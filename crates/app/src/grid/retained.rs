@@ -355,6 +355,105 @@ pub(super) fn resolve_cell_text_color(
 }
 
 #[inline]
+pub(super) fn resolve_error_mark_color(raw: Color32, pal: theme::ThemePalette) -> Color32 {
+    if !is_dark_canvas(pal) {
+        return raw;
+    }
+    if pal.theme == theme::AppTheme::HighContrast {
+        Color32::from_rgb(80, 255, 120)
+    } else if contrast_ratio(raw, pal.grid_bg) < 4.5 {
+        Color32::from_rgb(52, 211, 153)
+    } else {
+        raw
+    }
+}
+
+/// 当画布处于深色/高对比模式时，将透视表自动生成的浅色主题底色（表头、小计、总计、斑马条纹、页筛选）
+/// 和谐映射到深色/高对比层次表面，彻底消除“黑白斑马断裂”，同时原样保留浅色/护眼/暗色亮纸与用户自定义色。
+#[inline]
+pub(super) fn theme_pivot_fill(
+    pivot: &sheetcore::pivot_engine::PivotTableModel,
+    r: u32,
+    _c: u32,
+    raw_rgb: [u8; 3],
+    from_dynamic_vis: bool,
+    pal: theme::ThemePalette,
+) -> (Color32, bool) {
+    let base = Color32::from_rgb(raw_rgb[0], raw_rgb[1], raw_rgb[2]);
+    if !is_dark_canvas(pal) {
+        return (base, false);
+    }
+    let meta = &pivot.last_meta;
+    let Some(rel_r) = r.checked_sub(meta.anchor.0) else {
+        return (base, false);
+    };
+    let Some(rk) = meta.row_kinds.get(rel_r as usize).copied() else {
+        return (base, false);
+    };
+    let auto_pal = pivot.options.style_theme.palette();
+    let is_auto_fill = from_dynamic_vis
+        || raw_rgb == auto_pal.header_bg
+        || raw_rgb == auto_pal.subtotal_bg
+        || raw_rgb == auto_pal.grand_bg
+        || raw_rgb == auto_pal.banded_bg
+        || raw_rgb == auto_pal.filter_bg
+        || (rk == sheetcore::pivot_engine::PivotRowKind::PageFilter && raw_rgb == [255, 255, 255]);
+    if !is_auto_fill {
+        return (base, false);
+    }
+    use sheetcore::pivot_engine::PivotRowKind;
+    let mapped = match pal.theme.resolve() {
+        theme::AppTheme::HighContrast => match rk {
+            PivotRowKind::Header | PivotRowKind::GrandTotal => pal.header_sel,
+            PivotRowKind::PageFilter => {
+                if raw_rgb == [255, 255, 255] {
+                    pal.surface_subtle()
+                } else {
+                    pal.header_sel
+                }
+            }
+            PivotRowKind::Subtotal(_) | PivotRowKind::CalcItem => Color32::from_rgb(28, 28, 28),
+            PivotRowKind::Detail | PivotRowKind::GroupHeader(_) | PivotRowKind::Blank => {
+                pal.surface_subtle()
+            }
+        },
+        theme::AppTheme::Dark => {
+            let base_dark = relative_luminance(base) < 0.22;
+            match rk {
+                PivotRowKind::Header | PivotRowKind::GrandTotal => {
+                    if base_dark {
+                        base.lerp_to_gamma(pal.header_bg, 0.20)
+                    } else {
+                        pal.header_bg.lerp_to_gamma(base, 0.18)
+                    }
+                }
+                PivotRowKind::PageFilter => {
+                    if raw_rgb == [255, 255, 255] {
+                        pal.card_bg
+                    } else if base_dark {
+                        base.lerp_to_gamma(pal.header_bg, 0.20)
+                    } else {
+                        pal.header_bg.lerp_to_gamma(base, 0.16)
+                    }
+                }
+                PivotRowKind::Subtotal(_) | PivotRowKind::CalcItem => {
+                    pal.grid_bg.lerp_to_gamma(base, 0.14)
+                }
+                PivotRowKind::Detail | PivotRowKind::GroupHeader(_) | PivotRowKind::Blank => {
+                    if raw_rgb == auto_pal.subtotal_bg {
+                        pal.grid_bg.lerp_to_gamma(base, 0.12)
+                    } else {
+                        pal.grid_bg.lerp_to_gamma(base, 0.07)
+                    }
+                }
+            }
+        }
+        _ => base,
+    };
+    (mapped, true)
+}
+
+#[inline]
 pub(super) fn theme_table_fill(
     is_header: bool,
     raw_rgb: Option<[u8; 3]>,
@@ -706,34 +805,65 @@ pub(super) fn emit_filter_funnel_shapes(
 }
 
 impl SheetApp {
+    pub(crate) fn draw_filter_funnel_styled_pal(
+        painter: &egui::Painter,
+        rect: Rect,
+        active: bool,
+        hovered: bool,
+        pal: theme::ThemePalette,
+    ) {
+        let canvas_pal = pal.canvas_ui_palette();
+        let btn = Self::filter_button(rect);
+        emit_filter_funnel_shapes(btn, active, hovered, canvas_pal, |shape| {
+            painter.add(shape);
+        });
+    }
+
     pub(crate) fn draw_filter_funnel_styled(
         painter: &egui::Painter,
         rect: Rect,
         active: bool,
         hovered: bool,
     ) {
-        let pal = theme::palette();
-        let btn = Self::filter_button(rect);
-        emit_filter_funnel_shapes(btn, active, hovered, pal, |shape| {
-            painter.add(shape);
-        });
+        Self::draw_filter_funnel_styled_pal(painter, rect, active, hovered, theme::palette());
     }
 
+    pub(crate) fn draw_filter_funnel_pal(
+        painter: &egui::Painter,
+        rect: Rect,
+        active: bool,
+        pal: theme::ThemePalette,
+    ) {
+        Self::draw_filter_funnel_styled_pal(painter, rect, active, false, pal);
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn draw_filter_funnel(painter: &egui::Painter, rect: Rect, active: bool) {
         Self::draw_filter_funnel_styled(painter, rect, active, false);
     }
 
+    pub(crate) fn record_filter_funnel_pal(
+        rec: &mut grid_render_cache::BatchRecorder,
+        clip: Rect,
+        rect: Rect,
+        active: bool,
+        pal: theme::ThemePalette,
+    ) {
+        let canvas_pal = pal.canvas_ui_palette();
+        let button = Self::filter_button(rect);
+        emit_filter_funnel_shapes(button, active, false, canvas_pal, |shape| {
+            rec.push_overlay(clip, shape);
+        });
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn record_filter_funnel(
         rec: &mut grid_render_cache::BatchRecorder,
         clip: Rect,
         rect: Rect,
         active: bool,
     ) {
-        let pal = theme::palette();
-        let button = Self::filter_button(rect);
-        emit_filter_funnel_shapes(button, active, false, pal, |shape| {
-            rec.push_overlay(clip, shape);
-        });
+        Self::record_filter_funnel_pal(rec, clip, rect, active, theme::palette());
     }
 
     /// 合并单元格的从格若位于合并块外沿（如 OOXML 把外框右/下边框存在从格上），
@@ -1182,15 +1312,15 @@ impl SheetApp {
         } else {
             (false, None)
         };
-        let pivot_vis = if rc.wb.pivots.is_empty() {
+        let pivot_model = if rc.wb.pivots.is_empty() {
             None
         } else {
             rc.wb
                 .pivots
                 .iter()
                 .find(|p| p.target_sheet == rc.sheet_idx && p.last_meta.contains(r, c))
-                .and_then(|p| p.render_cell_style(r, c))
         };
+        let pivot_vis = pivot_model.and_then(|p| p.render_cell_style(r, c));
         let cell_bg = if let Some(p) = &pattern {
             if !p.kind.is_empty() && p.kind != "solid" && p.kind != "none" {
                 p.bg
@@ -1200,15 +1330,32 @@ impl SheetApp {
         } else {
             st.fill
         };
+        let mut pivot_bg_adapted = false;
         let bg_fill = ov
             .and_then(|o| o.fill)
-            .or(cell_bg)
             .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+            .or_else(|| {
+                cell_bg.map(|rgb| {
+                    if let Some(pm) = pivot_model {
+                        let (col, adapted) = theme_pivot_fill(pm, r, c, rgb, false, pal);
+                        pivot_bg_adapted = adapted;
+                        col
+                    } else {
+                        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                    }
+                })
+            })
             .or(table_fill)
             .or_else(|| {
-                pivot_vis
-                    .and_then(|pv| pv.fill)
-                    .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                pivot_vis.and_then(|pv| pv.fill).map(|rgb| {
+                    if let Some(pm) = pivot_model {
+                        let (col, adapted) = theme_pivot_fill(pm, r, c, rgb, true, pal);
+                        pivot_bg_adapted = adapted;
+                        col
+                    } else {
+                        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                    }
+                })
             });
         let cf_bar = ov.and_then(|o| {
             o.bar_ext.or_else(|| {
@@ -1322,7 +1469,7 @@ impl SheetApp {
                 let font = FontId::new(fs_bold, family);
                 let is_link = has_link;
                 let is_cf_fill_only = ov.and_then(|o| o.fill).is_some() && ov.and_then(|o| o.color).is_none();
-                let color = resolve_cell_text_color(
+                let mut color = resolve_cell_text_color(
                     base_color,
                     is_link,
                     explicit_color,
@@ -1330,6 +1477,18 @@ impl SheetApp {
                     bg_fill,
                     pal,
                 );
+                if pivot_bg_adapted
+                    && ov.and_then(|o| o.color).is_none()
+                    && fmt_color.is_none()
+                    && let Some(bg) = bg_fill
+                    && contrast_ratio(color, bg) < 5.5
+                {
+                    color = if pal.theme == theme::AppTheme::HighContrast {
+                        pal.text
+                    } else {
+                        pal.default_cell_text
+                    };
+                }
                 if st.underline && st.accounting_underline {
                     accounting_line = Some((color, st.double_underline));
                 }
@@ -2528,7 +2687,7 @@ impl SheetApp {
                 quad_clip,
                 egui::Shape::convex_polygon(
                     vec![rect.left_top(), rect.left_top() + egui::vec2(s, 0.0), rect.left_top() + egui::vec2(0.0, s)],
-                    rc.ec_color,
+                    resolve_error_mark_color(rc.ec_color, rc.grid_pal),
                     Stroke::NONE,
                 ),
             );
@@ -2846,6 +3005,71 @@ mod tests {
                 });
                 assert!(has_closed, "{theme:?} active funnel must emit crisp closed outline");
             }
+        }
+    }
+
+    #[test]
+    fn theme_pivot_fill_adapts_for_dark_and_high_contrast_preserving_light_and_paper() {
+        use sheetcore::pivot_multi::{PivotLayout, PivotSpec2};
+        use sheetcore::pivot_engine::{PivotRowKind, PivotTableModel};
+        let light = theme::palette_for(theme::AppTheme::Light);
+        let dark = theme::palette_for(theme::AppTheme::Dark);
+        let dark_paper = effective_grid_palette(dark, true);
+        let hc = theme::palette_for(theme::AppTheme::HighContrast);
+        let mut pivot = PivotTableModel::new(
+            "Pivot1".into(),
+            "Sheet1".into(),
+            None,
+            0,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 4, 2),
+                rows: Vec::new(),
+                cols: Vec::new(),
+                values: Vec::new(),
+                filters: Vec::new(),
+                layout: PivotLayout::default(),
+            },
+        );
+        pivot.last_meta.anchor = (0, 0);
+        pivot.last_meta.row_kinds = vec![PivotRowKind::Header, PivotRowKind::Detail];
+        let auto_pal = pivot.options.style_theme.palette();
+        let pastel_hdr = auto_pal.header_bg;
+        let pastel_stripe = auto_pal.banded_bg;
+        let vivid_user = [255u8, 199, 206];
+
+        // Light and Dark+Paper preserve original pastel pivot zebra fills verbatim.
+        assert_eq!(
+            theme_pivot_fill(&pivot, 1, 0, pastel_stripe, false, light),
+            (Color32::from_rgb(pastel_stripe[0], pastel_stripe[1], pastel_stripe[2]), false)
+        );
+        assert_eq!(
+            theme_pivot_fill(&pivot, 1, 0, pastel_stripe, false, dark_paper),
+            (Color32::from_rgb(pastel_stripe[0], pastel_stripe[1], pastel_stripe[2]), false)
+        );
+
+        // Dark and HighContrast transform pastel pivot fills into dark surfaces readable with light text.
+        for pal in [dark, hc] {
+            for (r, rgb) in [(0u32, pastel_hdr), (1u32, pastel_stripe)] {
+                let (adapted, did_adapt) = theme_pivot_fill(&pivot, r, 0, rgb, false, pal);
+                assert!(did_adapt, "{:?} row {r} should adapt auto pivot fill", pal.theme);
+                assert!(
+                    relative_luminance(adapted) < 0.20,
+                    "{:?} adapted pivot fill {adapted:?} must stay dark",
+                    pal.theme
+                );
+                let cr = contrast_ratio(pal.default_cell_text, adapted);
+                assert!(
+                    cr >= 4.5,
+                    "{:?} default text vs adapted pivot fill {adapted:?} must meet WCAG AA >= 4.5, got {cr:.2}",
+                    pal.theme
+                );
+            }
+            // User custom vivid fill (not in auto theme palette) is preserved untouched.
+            assert_eq!(
+                theme_pivot_fill(&pivot, 1, 0, vivid_user, false, pal),
+                (Color32::from_rgb(vivid_user[0], vivid_user[1], vivid_user[2]), false)
+            );
         }
     }
 }

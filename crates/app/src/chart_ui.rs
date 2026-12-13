@@ -1984,6 +1984,9 @@ impl SheetApp {
         if boxes.is_empty() {
             return;
         }
+        let grid_pal = self.effective_grid_palette();
+        let dark_canvas = grid_pal.is_dark_canvas();
+        let is_hc = grid_pal.theme == crate::theme::AppTheme::HighContrast;
         let p = painter.with_clip_rect(clip);
         for item in boxes {
             let (r1, c1, r2, c2) = item.rect;
@@ -1994,19 +1997,32 @@ impl SheetApp {
             if !rect.intersects(clip) {
                 continue;
             }
+            let paint_col = if is_hc || dark_canvas {
+                if item.color == CHART_SOURCE_VAL_COLOR {
+                    Color32::from_rgb(96, 165, 250)
+                } else if item.color == CHART_SOURCE_CAT_COLOR {
+                    Color32::from_rgb(167, 139, 250)
+                } else if item.color == CHART_SOURCE_NAME_COLOR {
+                    Color32::from_rgb(52, 211, 153)
+                } else {
+                    Color32::from_rgb(251, 191, 36)
+                }
+            } else {
+                item.color
+            };
             if item.fill_alpha > 0 {
                 let fill = Color32::from_rgba_unmultiplied(
-                    item.color.r(),
-                    item.color.g(),
-                    item.color.b(),
-                    item.fill_alpha,
+                    paint_col.r(),
+                    paint_col.g(),
+                    paint_col.b(),
+                    if is_hc { item.fill_alpha.max(40) } else { item.fill_alpha },
                 );
                 p.rect_filled(rect, 0.0, fill);
             }
             p.rect_stroke(
                 rect,
                 0.0,
-                Stroke::new(1.75_f32, item.color),
+                Stroke::new(if is_hc { 2.0_f32 } else { 1.75_f32 }, paint_col),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2044,7 +2060,7 @@ impl SheetApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(pick("数据区域", "Data Range"))
-                                    .font(ui_kit::medium_in(ui.ctx(), 12.5))
+                                    .font(ui_kit::medium_in(ui.ctx(), 12.0))
                                     .color(pal.text),
                             );
                             let resp = ui_kit::singleline_input(
@@ -2059,30 +2075,27 @@ impl SheetApp {
                                 reanalyze_range = true;
                             }
                             ui.separator();
-                            let badge = |ui: &mut egui::Ui, txt: &str, col: Color32| {
+                            let badge = |ui: &mut egui::Ui,
+                                         txt: &str,
+                                         bg: Color32,
+                                         border: Color32,
+                                         fg: Color32| {
                                 let galley = ui.painter().layout_no_wrap(
                                     txt.to_owned(),
                                     FontId::proportional(11.0),
-                                    col,
+                                    fg,
                                 );
                                 let size = galley.size() + Vec2::new(12.0, 4.0);
                                 let (r, _) = ui.allocate_exact_size(size, Sense::hover());
                                 let p = ui.painter();
-                                p.rect_filled(
-                                    r,
-                                    4.0,
-                                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26),
-                                );
+                                p.rect_filled(r, 4.0, bg);
                                 p.rect_stroke(
                                     r,
                                     4.0,
-                                    Stroke::new(
-                                        1.0_f32,
-                                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 105),
-                                    ),
+                                    Stroke::new(1.0_f32, border),
                                     egui::StrokeKind::Inside,
                                 );
-                                p.galley(r.min + Vec2::new(6.0, 2.0), galley, col);
+                                p.galley(r.min + Vec2::new(6.0, 2.0), galley, fg);
                             };
                             badge(
                                 ui,
@@ -2091,10 +2104,18 @@ impl SheetApp {
                                 } else {
                                     format!("{} 行 × {} 列", w.profile.rows, w.profile.cols)
                                 },
+                                pal.info_bg,
+                                pal.info_border(),
                                 pal.info_fg,
                             );
                             if w.profile.cat_looks_temporal {
-                                badge(ui, pick("时间序列", "Time Series"), pal.accent);
+                                badge(
+                                    ui,
+                                    pick("时间序列", "Time Series"),
+                                    pal.accent_tint,
+                                    pal.accent_border(),
+                                    pal.accent,
+                                );
                             }
                             if w.profile.scale_ratio >= 5.0 {
                                 badge(
@@ -2104,14 +2125,28 @@ impl SheetApp {
                                     } else {
                                         format!("量级差 {:.0}× · 宜双轴", w.profile.scale_ratio)
                                     },
+                                    pal.warn_bg,
+                                    pal.warn_border(),
                                     pal.warn_fg,
                                 );
                             }
                             if w.profile.has_negative {
-                                badge(ui, pick("含正负变动", "Pos/Neg Variance"), pal.err_fg);
+                                badge(
+                                    ui,
+                                    pick("含正负变动", "Pos/Neg Variance"),
+                                    pal.err_bg,
+                                    pal.err_border(),
+                                    pal.err_fg,
+                                );
                             }
                             if w.profile.monotonic_decreasing {
-                                badge(ui, pick("逐级递减 · 宜漏斗", "Decreasing · Funnel"), pal.brand_ink());
+                                badge(
+                                    ui,
+                                    pick("逐级递减 · 宜漏斗", "Decreasing · Funnel"),
+                                    pal.accent_tint,
+                                    pal.accent_border(),
+                                    pal.brand_ink(),
+                                );
                             }
                         });
                     });
@@ -2179,7 +2214,7 @@ impl SheetApp {
                                                             ui.horizontal(|ui| {
                                                                 ui.label(
                                                                     egui::RichText::new(chart_kind_label(rec.kind))
-                                                                        .font(ui_kit::medium_in(ui.ctx(), 12.5)),
+                                                                        .font(ui_kit::medium_in(ui.ctx(), 12.0)),
                                                                 );
                                                                 egui::Frame::NONE
                                                                     .fill(pal.info_bg)
@@ -2625,7 +2660,7 @@ impl SheetApp {
                             egui::Frame::NONE
                                 .fill(pal.card_bg)
                                 .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                .corner_radius(10.0)
+                                .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                 .shadow(ui_kit::card_shadow(pal, 5, 1))
                                 .inner_margin(egui::Margin::symmetric(12, 12))
                                 .show(ui, |ui| {
@@ -2723,16 +2758,14 @@ impl SheetApp {
                             if bg != Color32::TRANSPARENT || border.is_some() {
                                 ui.painter().rect(
                                     seg_r,
-                                    5.5,
+                                    4.0,
                                     bg,
                                     border.map_or(Stroke::NONE, |c| Stroke::new(1.0_f32, c)),
                                     egui::StrokeKind::Inside,
                                 );
                             }
-                            ui.painter().text(
-                                seg_r.center(),
-                                egui::Align2::CENTER_CENTER,
-                                name,
+                            let mut tab_job = egui::text::LayoutJob::simple_singleline(
+                                name.to_owned(),
                                 if sel {
                                     ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL)
                                 } else {
@@ -2740,9 +2773,21 @@ impl SheetApp {
                                 },
                                 fg,
                             );
+                            tab_job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                (seg_r.width() - 6.0).max(16.0),
+                            );
+                            let tab_g = ui.painter().layout_job(tab_job);
+                            let elided = tab_g.elided;
+                            let tpos = egui::Align2::CENTER_CENTER
+                                .anchor_size(seg_r.center(), tab_g.size())
+                                .min;
+                            ui.painter().galley(tpos, tab_g, fg);
+                            ui_kit::focus_ring(ui, &resp, seg_r, 4.0);
+                            ui_kit::a11y_name(&resp, name, true, Some(sel));
                             if resp.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
+                            let resp = if elided { resp.on_hover_text(name) } else { resp };
                             if resp.clicked() {
                                 self.chart_studio.active_tab = tab;
                             }
@@ -2770,7 +2815,7 @@ impl SheetApp {
                                     egui::Frame::NONE
                                         .fill(pal.card_bg)
                                         .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                        .corner_radius(10.0)
+                                        .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                         .shadow(ui_kit::card_shadow(pal, 5, 1))
                                         .inner_margin(egui::Margin::symmetric(11, 10))
                                         .show(ui, |ui| {
@@ -3040,7 +3085,7 @@ impl SheetApp {
         ui.add_space(6.0);
         ui_kit::dialog_section_title(ui, pick("出版配色主题", "Chart Themes"));
         ui.add_space(4.0);
-        let swatch_w = if en { 142.0_f32 } else { 132.0_f32 };
+        let swatch_w = ((ui.available_width() - 8.0) * 0.5).clamp(108.0, 160.0);
         ui.horizontal_wrapped(|ui| {
             for &tid in ChartThemeId::all() {
                 let spec = chart_view::effective_chart_theme_for_id(tid, false);
@@ -3050,10 +3095,10 @@ impl SheetApp {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 let p = ui.painter();
-                p.rect_filled(r, 5.0, rgb(spec.bg));
+                p.rect_filled(r, 4.0, rgb(spec.bg));
                 p.rect_stroke(
                     r,
-                    5.0,
+                    4.0,
                     if sel {
                         Stroke::new(1.8_f32, pal.accent)
                     } else if resp.hovered() {
@@ -3070,15 +3115,9 @@ impl SheetApp {
                         rgb(spec.palette[k]),
                     );
                 }
-                let txt_clip = Rect::from_min_max(
-                    Pos2::new(r.min.x + 47.0, r.min.y),
-                    Pos2::new((r.max.x - 4.0).max(r.min.x + 48.0), r.max.y),
-                )
-                .intersect(p.clip_rect());
-                p.with_clip_rect(txt_clip).text(
-                    Pos2::new(r.min.x + 48.0, r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    chart_theme_label(tid),
+                let lbl = chart_theme_label(tid);
+                let mut tjob = egui::text::LayoutJob::simple_singleline(
+                    lbl.to_owned(),
                     if sel {
                         ui_kit::medium_in(ui.ctx(), 11.0)
                     } else {
@@ -3086,6 +3125,17 @@ impl SheetApp {
                     },
                     rgb(spec.title_fg),
                 );
+                tjob.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - 52.0).max(20.0));
+                let tg = p.layout_job(tjob);
+                let elided = tg.elided;
+                p.galley(
+                    Pos2::new(r.min.x + 48.0, r.center().y - tg.size().y * 0.5),
+                    tg,
+                    rgb(spec.title_fg),
+                );
+                ui_kit::focus_ring(ui, &resp, r, 4.0);
+                ui_kit::a11y_name(&resp, lbl, true, Some(sel));
+                let resp = if elided { resp.on_hover_text(lbl) } else { resp };
                 if resp.clicked() && !sel {
                     self.mutate_chart_at(ci, "切换图表主题", |ch| {
                         ch.style.theme = tid;
@@ -3391,7 +3441,6 @@ impl SheetApp {
         // 系列清单条
         for (si, s) in snap.series.iter().enumerate() {
             let sel = self.chart_studio.selected_series == si;
-            let sc = rgb(series_rgb(snap, si));
             ui.horizontal(|ui| {
                 let mut vis = !s.hidden;
                 if ui
@@ -3408,22 +3457,18 @@ impl SheetApp {
                     });
                 }
                 let mut rgb_arr = s.color.unwrap_or_else(|| series_rgb(snap, si));
-                if ui.color_edit_button_srgb(&mut rgb_arr).changed() {
+                if ui_kit::color_swatch_picker(
+                    ui,
+                    ("chart_series_col", ci, si),
+                    &mut rgb_arr,
+                    pick("系列颜色", "Series Color"),
+                ) {
                     self.live_edit_chart(ci, "修改系列颜色", |ch| {
                         if let Some(t) = ch.series.get_mut(si) {
                             t.color = Some(rgb_arr);
                         }
                     });
                 }
-                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                let dot_col = if s.hidden {
-                    Color32::from_rgba_unmultiplied(sc.r(), sc.g(), sc.b(), 90)
-                } else {
-                    sc
-                };
-                ui.painter().circle_filled(dot_r.center(), 4.5, dot_col);
-                ui.painter()
-                    .circle_stroke(dot_r.center(), 4.5, Stroke::new(0.75_f32, pal.card_border));
                 let label = if s.name.is_empty() {
                     if en {
                         format!("Series {}", si + 1)
@@ -3493,7 +3538,8 @@ impl SheetApp {
                 let mut sname = s.name.clone();
                 ui.horizontal(|ui| {
                     ui.label(pick("名称", "Name"));
-                    let r = ui_kit::singleline_edit(ui, &mut sname, |te| te.desired_width(180.0));
+                    let name_w = (ui.available_width() - 4.0).clamp(100.0, 200.0);
+                    let r = ui_kit::singleline_edit(ui, &mut sname, |te| te.desired_width(name_w));
                     if r.changed() {
                         self.live_edit_chart(ci, "修改系列名称", |ch| {
                             if let Some(t) = ch.series.get_mut(si) {
@@ -4661,7 +4707,12 @@ impl SheetApp {
                 58.0,
                 pick("目标值", "Value"),
             );
-            ui.color_edit_button_srgb(&mut self.chart_studio.new_ref_color);
+            ui_kit::color_swatch_picker(
+                ui,
+                ("chart_new_ref_color", ci),
+                &mut self.chart_studio.new_ref_color,
+                pick("目标线颜色", "Reference Line Color"),
+            );
             if ui_kit::compact_button(ui, pick("+ 常量线", "+ Constant")).clicked()
                 && let Ok(v) = self.chart_studio.new_ref_val.trim().parse::<f64>()
                 && v.is_finite()

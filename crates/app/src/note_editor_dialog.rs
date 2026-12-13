@@ -365,32 +365,24 @@ pub(crate) fn show_note_dialog(
         },
         surf.border,
     );
-    let win_resp = egui::Window::new(&title)
-        .id(win_id)
+    let stroke_w = if matches!(pal.theme.resolve(), crate::theme::AppTheme::HighContrast) {
+        2.0_f32
+    } else {
+        1.0_f32
+    };
+    let win_resp = ui_kit::window(ctx, &title, layout.init_w)
+        .id_salt(win_id)
+        .block_background(false)
         .fade_in(false)
-        .collapsible(false)
+        .scrollable(false)
         .resizable(true)
         .default_pos(layout.default_pos)
-        .default_width(layout.init_w)
         .min_width(layout.min_w)
         .max_width(layout.max_w)
         .max_height(layout.max_h)
+        .fill_override(bg_col)
+        .stroke_override(stroke_w, border_col)
         .open(&mut open)
-        .frame(
-            egui::Frame::window(&ctx.style())
-                .fill(bg_col)
-                .stroke(Stroke::new(
-                    if matches!(pal.theme.resolve(), crate::theme::AppTheme::HighContrast) {
-                        2.0_f32
-                    } else {
-                        1.0_f32
-                    },
-                    border_col,
-                ))
-                .corner_radius(crate::tokens::surface::DIALOG_R)
-                .shadow(ui_kit::dialog_shadow(pal))
-                .inner_margin(egui::Margin::symmetric(12, 10)),
-        )
         .show(ctx, |ui| {
             if ui.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
@@ -1341,15 +1333,15 @@ fn paint_visible_find_highlights(
 ) {
     let vis_min_y = clip_rect.min.y - galley_pos.y;
     let vis_max_y = clip_rect.max.y - galley_pos.y;
-    let active_col = if pal.theme == crate::theme::AppTheme::HighContrast {
-        pal.accent.gamma_multiply(0.55)
-    } else {
-        Color32::from_rgba_unmultiplied(245, 158, 11, 138)
+    let active_col = match pal.theme.resolve() {
+        crate::theme::AppTheme::HighContrast => pal.accent.gamma_multiply(0.55),
+        crate::theme::AppTheme::Dark => Color32::from_rgba_unmultiplied(168, 92, 8, 175),
+        _ => Color32::from_rgba_unmultiplied(245, 158, 11, 138),
     };
-    let passive_col = if pal.theme == crate::theme::AppTheme::HighContrast {
-        pal.accent.gamma_multiply(0.30)
-    } else {
-        Color32::from_rgba_unmultiplied(250, 204, 21, 82)
+    let passive_col = match pal.theme.resolve() {
+        crate::theme::AppTheme::HighContrast => pal.accent.gamma_multiply(0.30),
+        crate::theme::AppTheme::Dark => Color32::from_rgba_unmultiplied(136, 78, 12, 108),
+        _ => Color32::from_rgba_unmultiplied(250, 204, 21, 82),
     };
 
     let mut row_start = 0usize;

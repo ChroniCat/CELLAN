@@ -12,7 +12,7 @@ use super::{
 };
 use crate::i18n::{is_en, pick};
 use crate::{SheetApp, theme, ui_kit};
-use eframe::egui::{self, Color32, Stroke};
+use eframe::egui;
 
 const OPTIONS_TABS: [&str; 6] = [
     "布局和格式",
@@ -636,29 +636,7 @@ impl SheetApp {
 
                 if let Some(err) = &draft.error_msg {
                     ui.add_space(6.0);
-                    let w = ui.available_width();
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(
-                            pal.err_fg.r(),
-                            pal.err_fg.g(),
-                            pal.err_fg.b(),
-                            22,
-                        ))
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(
-                                pal.err_fg.r(),
-                                pal.err_fg.g(),
-                                pal.err_fg.b(),
-                                110,
-                            ),
-                        ))
-                        .corner_radius(5.0)
-                        .inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.set_width((w - 18.0).max(200.0));
-                            ui.label(egui::RichText::new(err).size(12.0).color(pal.err_fg));
-                        });
+                    ui_kit::state_banner(ui, ui_kit::StateKind::Error, err, "");
                 }
 
                 let (ok_clicked, cancel_clicked) =

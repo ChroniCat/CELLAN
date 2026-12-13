@@ -326,6 +326,8 @@ impl SheetApp {
         let resp = surface.response;
         let painter = surface.painter;
         let grid_pal = self.effective_grid_palette();
+        let canvas_pal = grid_pal.canvas_ui_palette();
+        let dark_canvas = grid_pal.is_dark_canvas();
         // 文本框/矢量形状：画在格子与表格框之上、图表之下（严格裁剪到网格正文区，滚动时绝不溢出列标/行号）
         let grid_body_clip = Rect::from_min_max(
             egui::pos2(view.rect.min.x + view.header.x, view.rect.min.y + view.header.y),
@@ -352,7 +354,7 @@ impl SheetApp {
                 let lc = ds
                     .line
                     .map(|l| Color32::from_rgb(l[0], l[1], l[2]))
-                    .unwrap_or(grid_pal.info_fg);
+                    .unwrap_or(canvas_pal.info_fg);
                 let st = Stroke::new(ds.line_width_px * view.zoom, lc);
                 pt_body.line_segment([p0, p1], st);
                 if ds.head_arrow {
@@ -377,7 +379,7 @@ impl SheetApp {
                     ds.flip_v,
                     fill_c,
                     line_s,
-                    grid_pal.info_fg,
+                    canvas_pal.info_fg,
                 );
                 if !ds.text.is_empty() {
                     let text_clip = r.intersect(grid_body_clip);
@@ -389,7 +391,15 @@ impl SheetApp {
                         (cell_family(""), fs, false)
                     };
                     let font = FontId::new(fsz, fam);
-                    let col = Color32::from_rgb(ds.color[0], ds.color[1], ds.color[2]);
+                    let raw_col = Color32::from_rgb(ds.color[0], ds.color[1], ds.color[2]);
+                    let col = if ds.fill.is_none()
+                        && dark_canvas
+                        && theme::contrast_ratio(raw_col, grid_pal.grid_bg) < 3.0
+                    {
+                        grid_pal.default_cell_text
+                    } else {
+                        raw_col
+                    };
                     let max_w = (r.width() - 8.0).max(8.0);
                     let galley = cached_canvas_galley(
                         &tpt,
@@ -438,7 +448,7 @@ impl SheetApp {
             if !r.expand(expand_pad).intersects(grid_body_clip) {
                 continue;
             }
-            crate::shape_geometry::paint_textbox_shape(&pt_body, r, tb, view.zoom, grid_pal.info_fg);
+            crate::shape_geometry::paint_textbox_shape(&pt_body, r, tb, view.zoom, canvas_pal.info_fg);
 
             if !tb.text.is_empty() && !tb.kind.is_line_like() && editing_tb_idx != Some(i) {
                 let text_clip = r.expand(if tb.rot_deg.abs() > 0.5 { 24.0 } else { 0.0 }).intersect(grid_body_clip);
@@ -446,7 +456,15 @@ impl SheetApp {
                 let fs = (tb.size * 4.0 / 3.0 * self.interaction.paint_scale * view.zoom).max(6.0);
                 let (fam, fsz, _) = if tb.bold { bold_font("", fs) } else { (cell_family(""), fs, false) };
                 let font = FontId::new(fsz, fam);
-                let col = Color32::from_rgb(tb.color[0], tb.color[1], tb.color[2]);
+                let raw_col = Color32::from_rgb(tb.color[0], tb.color[1], tb.color[2]);
+                let col = if tb.fill.is_none()
+                    && dark_canvas
+                    && theme::contrast_ratio(raw_col, grid_pal.grid_bg) < 3.0
+                {
+                    grid_pal.default_cell_text
+                } else {
+                    raw_col
+                };
                 let pad_x = (5.0 * view.zoom).max(3.0);
                 let pad_y = (3.0 * view.zoom).max(2.0);
                 let max_w = if tb.wrap {
@@ -496,7 +514,13 @@ impl SheetApp {
 
         // 智能对齐参考线（拖拽移动期间实时提示与其他形状的左/中/右/顶/中/底对齐）
         if !self.interaction.tb_align_guides.is_empty() {
-            let guide_col = Color32::from_rgb(0xE9, 0x1E, 0x63);
+            let guide_col = if canvas_pal.theme == theme::AppTheme::HighContrast {
+                canvas_pal.accent
+            } else if dark_canvas {
+                Color32::from_rgb(0xF4, 0x72, 0xB6)
+            } else {
+                Color32::from_rgb(0xE9, 0x1E, 0x63)
+            };
             for &(is_vert, coord) in &self.interaction.tb_align_guides {
                 let seg = if is_vert {
                     [
@@ -530,8 +554,8 @@ impl SheetApp {
                             &pt_body,
                             r,
                             tb,
-                            grid_pal.accent,
-                            grid_pal.card_bg,
+                            canvas_pal.accent,
+                            canvas_pal.card_bg,
                             primary,
                         );
                     }
@@ -544,18 +568,42 @@ impl SheetApp {
             && !d.hud_text.is_empty()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            let hud_pos = egui::pos2(
-                (p.x + 14.0).min(grid_body_clip.right() - 120.0),
-                (p.y + 18.0).min(grid_body_clip.bottom() - 26.0),
-            );
+            let hud_pal = theme::palette();
             let galley = pt_body.layout_no_wrap(
                 d.hud_text.clone(),
                 FontId::proportional(11.0),
-                Color32::WHITE,
+                hud_pal.text,
             );
-            let bg_rect = Rect::from_min_size(hud_pos, galley.size() + Vec2::new(12.0, 6.0));
-            pt_body.rect_filled(bg_rect, 4.0, Color32::from_rgba_unmultiplied(28, 34, 46, 224));
-            pt_body.galley(hud_pos + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+            let bg_sz = galley.size() + Vec2::new(14.0, 8.0);
+            let hud_pos = egui::pos2(
+                (p.x + 14.0).clamp(
+                    grid_body_clip.left() + 4.0,
+                    (grid_body_clip.right() - bg_sz.x - 4.0).max(grid_body_clip.left() + 4.0),
+                ),
+                (p.y + 18.0).clamp(
+                    grid_body_clip.top() + 4.0,
+                    (grid_body_clip.bottom() - bg_sz.y - 4.0).max(grid_body_clip.top() + 4.0),
+                ),
+            );
+            let bg_rect = Rect::from_min_size(hud_pos, bg_sz);
+            let r_u8 = crate::tokens::surface::PILL_R;
+            let sh = ui_kit::card_shadow(hud_pal, 8, 2);
+            if sh != egui::epaint::Shadow::NONE {
+                pt_body.add(sh.as_shape(bg_rect, egui::CornerRadius::same(r_u8)));
+            }
+            let stroke_w = if hud_pal.theme == theme::AppTheme::HighContrast {
+                1.5_f32
+            } else {
+                1.0_f32
+            };
+            pt_body.rect(
+                bg_rect,
+                r_u8 as f32,
+                hud_pal.dialog_bg,
+                Stroke::new(stroke_w, hud_pal.card_border),
+                egui::StrokeKind::Inside,
+            );
+            pt_body.galley(hud_pos + Vec2::new(7.0, 4.0), galley, hud_pal.text);
         }
 
         tb_rects
@@ -739,11 +787,11 @@ impl SheetApp {
                     }
                 }
                 ImgTexState::Loading => {
-                    p2.rect_filled(rect, 2.0, grid_pal.surface_subtle());
+                    p2.rect_filled(rect, 2.0, grid_pal.canvas_ui_palette().surface_subtle());
                     p2.rect_stroke(
                         rect,
                         2.0,
-                        Stroke::new(1.0_f32, grid_pal.card_border),
+                        Stroke::new(1.0_f32, grid_pal.canvas_ui_palette().card_border),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -751,7 +799,7 @@ impl SheetApp {
                     p2.rect_stroke(
                         rect,
                         0.0,
-                        Stroke::new(1.0_f32, grid_pal.err_fg),
+                        Stroke::new(1.0_f32, grid_pal.canvas_ui_palette().err_fg),
                         egui::StrokeKind::Inside,
                     );
                     if dumping {
@@ -805,9 +853,10 @@ impl SheetApp {
                 );
                 if rect.intersects(clip) {
                     let p2 = painter.with_clip_rect(clip);
+                    let dark_canvas = grid_pal.is_dark_canvas();
                     if dumping {
                         let ch = &self.wb.sheet(self.sheet_idx).charts[ci];
-                        chart_view::paint_chart(&p2, rect, ch);
+                        chart_view::paint_chart_for_surface(&p2, rect, ch, dark_canvas);
                         dump.push(format!(
                             "chart {:?} 标题={:?} 系列={} 锚点=({},{},{},{})",
                             ch.kind, ch.title, ch.series.len(), r1, c1, r2, c2
@@ -815,7 +864,7 @@ impl SheetApp {
                     } else {
                         let sh = &self.wb.sheets[self.sheet_idx];
                         let ch = &sh.charts[ci];
-                        let shapes = self.caches.cf_inputs.chart_shapes_in(
+                        let shapes = self.caches.cf_inputs.chart_shapes_for_surface(
                             &p2,
                             sh,
                             self.doc_gen,
@@ -825,14 +874,16 @@ impl SheetApp {
                             rect,
                             ch,
                             date_sys,
+                            dark_canvas,
                         );
                         grid_render_cache::paint_translated_shapes(&p2, &shapes, rect.min.to_vec2());
                     }
                     if self.interaction.selected_chart() == Some(ci) {
+                        let canvas_pal = grid_pal.canvas_ui_palette();
                         p2.rect_stroke(
                             rect,
-                            4.0,
-                            Stroke::new(1.5_f32, grid_pal.accent),
+                            6.0,
+                            Stroke::new(1.5_f32, canvas_pal.accent),
                             egui::StrokeKind::Inside,
                         );
                         for p in [
@@ -845,15 +896,12 @@ impl SheetApp {
                             egui::pos2(rect.left(), rect.center().y),
                             egui::pos2(rect.right(), rect.center().y),
                         ] {
-                            p2.rect_filled(
-                                Rect::from_center_size(p, Vec2::splat(6.0)),
-                                1.0,
-                                grid_pal.card_bg,
-                            );
+                            let hr = Rect::from_center_size(p, Vec2::splat(7.0));
+                            p2.rect_filled(hr, 1.0, canvas_pal.card_bg);
                             p2.rect_stroke(
-                                Rect::from_center_size(p, Vec2::splat(6.0)),
+                                hr,
                                 1.0,
-                                Stroke::new(1.0_f32, grid_pal.accent),
+                                Stroke::new(1.2_f32, canvas_pal.accent),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -871,7 +919,7 @@ impl SheetApp {
                         {
                             let model = &self.wb.pivots[pidx];
                             let pid = model.id;
-                            let pal = theme::palette();
+                            let pal = grid_pal.canvas_ui_palette();
                             let src_names = self
                                 .wb
                                 .sheets
@@ -987,7 +1035,7 @@ impl SheetApp {
                     }
                     if !dumping && self.interaction.chart_drag.is_none() && (hovered_object == Some((true,ci)) || self.interaction.selected_chart() == Some(ci)) {
                         let ch = &self.wb.sheets[self.sheet_idx].charts[ci];
-                        let out = chart_view::paint_chart_interactive_overlay(
+                        let out = chart_view::paint_chart_interactive_overlay_for_surface(
                             &p2,
                             rect,
                             ch,
@@ -996,6 +1044,7 @@ impl SheetApp {
                             dbl_pos.filter(|_| hovered_object == Some((true,ci))),
                             self.interaction.selected_chart() == Some(ci),
                             date_sys,
+                            dark_canvas,
                         );
                         if out.hovered {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1024,7 +1073,8 @@ impl SheetApp {
                 .intersect(painter.clip_rect());
                 if rect.expand(4.0).intersects(pic_clip) {
                     let pic_sel_p = painter.with_clip_rect(pic_clip);
-                    let accent = grid_pal.accent;
+                    let canvas_pal = grid_pal.canvas_ui_palette();
+                    let accent = canvas_pal.accent;
                     pic_sel_p.rect_stroke(rect, 0.0, Stroke::new(1.5_f32, accent), egui::StrokeKind::Inside);
                     for pt in [
                         rect.left_top(),
@@ -1037,7 +1087,7 @@ impl SheetApp {
                         egui::pos2(rect.left(), rect.center().y),
                     ] {
                         let hr = Rect::from_center_size(pt, Vec2::splat(7.0));
-                        pic_sel_p.rect_filled(hr, 1.0, grid_pal.card_bg);
+                        pic_sel_p.rect_filled(hr, 1.0, canvas_pal.card_bg);
                         pic_sel_p.rect_stroke(hr, 1.0, Stroke::new(1.2_f32, accent), egui::StrokeKind::Inside);
                     }
                 }
@@ -1051,8 +1101,12 @@ impl SheetApp {
                             let pal = crate::theme::palette();
                             egui::Frame::NONE
                                 .fill(pal.card_bg)
-                                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                .corner_radius(4.0)
+                                .stroke(Stroke::new(
+                                    if pal.theme == theme::AppTheme::HighContrast { 1.5_f32 } else { 1.0_f32 },
+                                    pal.card_border,
+                                ))
+                                .corner_radius(crate::tokens::surface::PILL_R)
+                                .shadow(ui_kit::card_shadow(pal, 8, 2))
                                 .inner_margin(egui::Margin::symmetric(6, 3))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -1143,15 +1197,28 @@ impl SheetApp {
                         .fixed_pos(edit_rect.min)
                         .order(egui::Order::Foreground)
                         .show(ctx, |ui| {
-                            let pal = theme::palette();
+                            let canvas_pal = grid_pal.canvas_ui_palette();
+                            let eff_bg = tb_snap
+                                .fill
+                                .map(|f| Color32::from_rgb(f[0], f[1], f[2]))
+                                .unwrap_or(grid_pal.grid_bg);
+                            let raw_fg = Color32::from_rgb(
+                                tb_snap.color[0],
+                                tb_snap.color[1],
+                                tb_snap.color[2],
+                            );
+                            let eff_fg = if theme::contrast_ratio(raw_fg, eff_bg) < 3.0 {
+                                theme::best_contrast_ink(
+                                    eff_bg,
+                                    Color32::from_rgb(20, 24, 31),
+                                    Color32::WHITE,
+                                )
+                            } else {
+                                raw_fg
+                            };
                             egui::Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(
-                                    pal.card_bg.r(),
-                                    pal.card_bg.g(),
-                                    pal.card_bg.b(),
-                                    238,
-                                ))
-                                .stroke(Stroke::new(1.5_f32, pal.accent))
+                                .fill(eff_bg)
+                                .stroke(Stroke::new(1.5_f32, canvas_pal.accent))
                                 .corner_radius(3.0)
                                 .inner_margin(egui::Margin::symmetric(4, 2))
                                 .show(ui, |ui| {
@@ -1163,9 +1230,7 @@ impl SheetApp {
                                                 .font(FontId::proportional(
                                                     (tb_snap.size * 4.0 / 3.0 * view.zoom).clamp(9.0, 48.0),
                                                 ))
-                                                .text_color(Color32::from_rgb(
-                                                    tb_snap.color[0], tb_snap.color[1], tb_snap.color[2],
-                                                ))
+                                                .text_color(eff_fg)
                                         });
                                     if menu_was_open || crate::ui_kit::text_edit_context_menu_open(ctx, te_id)
                                         || crate::ui_kit::text_edit_ime_busy(ctx, te_id)

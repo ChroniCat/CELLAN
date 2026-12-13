@@ -1414,7 +1414,7 @@ pub(crate) fn formula_review_dialog(
                 if ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" }).clicked() {
                     decision = Some(false);
                 }
-                if ui_kit::secondary_button(ui, if en { "Replace All" } else { "确认替换" }).clicked() {
+                if ui_kit::danger_button(ui, if en { "Replace All" } else { "确认替换" }, true).clicked() {
                     decision = Some(true);
                 }
             });
@@ -1818,8 +1818,24 @@ pub(crate) fn show_find_dialog(
                 {
                     if en { "Replace with fixed value" } else { "替换为固定值" }
                 } else if en { "Replace" } else { "替换" };
+                // 与上方 `ui_kit::field` 的标签宽度对齐，杜绝按钮左缘与输入框错位
+                let field_lbl = if en { "Replace with" } else { "替换为" };
+                let label_w = if en {
+                    let gw = ui
+                        .painter()
+                        .layout_no_wrap(
+                            field_lbl.to_owned(),
+                            FontId::proportional(12.0),
+                            pal.text_weak,
+                        )
+                        .size()
+                        .x;
+                    (gw.ceil() + 2.0_f32).max(84.0_f32)
+                } else {
+                    64.0_f32
+                };
                 ui.horizontal(|ui| {
-                    ui.add_space(if en { 84.0_f32 } else { 64.0_f32 });
+                    ui.add_space(label_w + ui.spacing().item_spacing.x);
                     ui.add_enabled_ui(has_text_query && ui_ctx.find_jobs.find_scan.is_none(), |ui| {
                         if ui_kit::secondary_button(ui, replace_label)
                             .clicked()

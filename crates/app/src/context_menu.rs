@@ -526,7 +526,7 @@ impl MenuPanel<'_> {
                     CtxInlineCount::Rows => crate::i18n::pick("行", "rows"),
                     CtxInlineCount::Cols => crate::i18n::pick("列", "cols"),
                 };
-                let unit_font = FontId::proportional(11.5);
+                let unit_font = FontId::proportional(11.0);
                 let unit_galley = ui
                     .painter()
                     .layout_no_wrap(unit.to_string(), unit_font, secondary);
@@ -614,7 +614,7 @@ impl MenuPanel<'_> {
                 };
                 ui.painter().rect(
                     box_rect,
-                    3.5,
+                    4.0,
                     box_fill,
                     box_stroke,
                     egui::StrokeKind::Inside,

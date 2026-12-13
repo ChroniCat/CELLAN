@@ -11,21 +11,77 @@ use eframe::egui::{self, Color32, Rect, Stroke, Vec2};
 use sheetcore::sparkline::{EmptyAs, SparkKind, Sparkline};
 use sheetcore::Workbook;
 
-/// 迷你图主色（colorSeries）；深色/高对比模式下若为纯黑则切到默认单元格文字色保持可见
+/// 迷你图主色（colorSeries）；深色/高对比画布下对纯黑与低对比暗色自动提亮保持高可读性
 fn series_color(sp: &Sparkline, pal: &crate::theme::ThemePalette) -> Color32 {
-    if pal.theme.is_dark() && sp.color == [0, 0, 0] {
-        pal.default_cell_text
+    let raw = Color32::from_rgb(sp.color[0], sp.color[1], sp.color[2]);
+    if !pal.is_dark_canvas() {
+        return raw;
+    }
+    if pal.theme == crate::theme::AppTheme::HighContrast {
+        if sp.color == [0, 0, 0] {
+            return pal.default_cell_text;
+        }
+        return if crate::theme::contrast_ratio(raw, pal.grid_bg) < 5.0 {
+            pal.info_fg
+        } else {
+            raw
+        };
+    }
+    if sp.color == [0, 0, 0] {
+        return pal.default_cell_text;
+    }
+    if crate::theme::contrast_ratio(raw, pal.grid_bg) < 4.5 {
+        // Lift dark Excel palette blues/charcoals toward crisp pastel ink on dark canvas.
+        let lifted = raw.lerp_to_gamma(Color32::WHITE, 0.42);
+        if crate::theme::contrast_ratio(lifted, pal.grid_bg) >= 4.5 {
+            lifted
+        } else {
+            pal.accent
+        }
     } else {
-        Color32::from_rgb(sp.color[0], sp.color[1], sp.color[2])
+        raw
     }
 }
 
-const NEGATIVE: Color32 = Color32::from_rgb(0xD0, 0x00, 0x00);
-const HIGH_COL: Color32 = Color32::from_rgb(0x15, 0x80, 0x3D);
-const LOW_COL: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
-const FIRST_COL: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
-const LAST_COL: Color32 = Color32::from_rgb(0x7C, 0x3A, 0xED);
-const MARKER: Color32 = Color32::from_rgb(0xD0, 0x00, 0x00);
+struct SparkSemanticColors {
+    negative: Color32,
+    high: Color32,
+    low: Color32,
+    first: Color32,
+    last: Color32,
+    marker: Color32,
+}
+
+fn spark_semantic_colors(pal: crate::theme::ThemePalette) -> SparkSemanticColors {
+    if !pal.is_dark_canvas() {
+        SparkSemanticColors {
+            negative: Color32::from_rgb(0xD0, 0x00, 0x00),
+            high: Color32::from_rgb(0x15, 0x80, 0x3D),
+            low: Color32::from_rgb(0xDC, 0x26, 0x26),
+            first: Color32::from_rgb(0xD9, 0x77, 0x06),
+            last: Color32::from_rgb(0x7C, 0x3A, 0xED),
+            marker: Color32::from_rgb(0xD0, 0x00, 0x00),
+        }
+    } else if pal.theme == crate::theme::AppTheme::HighContrast {
+        SparkSemanticColors {
+            negative: pal.err_fg,
+            high: Color32::from_rgb(80, 255, 130),
+            low: pal.err_fg,
+            first: pal.accent,
+            last: pal.info_fg,
+            marker: pal.err_fg,
+        }
+    } else {
+        SparkSemanticColors {
+            negative: Color32::from_rgb(248, 113, 113),
+            high: Color32::from_rgb(52, 211, 153),
+            low: Color32::from_rgb(252, 165, 165),
+            first: Color32::from_rgb(251, 191, 36),
+            last: Color32::from_rgb(192, 132, 252),
+            marker: Color32::from_rgb(248, 113, 113),
+        }
+    }
+}
 
 /// 取迷你图的数据点（行优先；空/非数字按 empty 规则处理）
 pub fn values(wb: &Workbook, sheet_idx: usize, sp: &Sparkline) -> Vec<Option<f64>> {
@@ -77,8 +133,20 @@ fn num_at(sheet: &sheetcore::Sheet, r: u32, c: u32) -> Option<f64> {
     }
 }
 
-/// 把一条迷你图画进 rect（rect 是单元格矩形）
+/// 把一条迷你图画进 rect（rect 是单元格矩形），使用当前全局主题。
+#[allow(dead_code)]
 pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f64>]) {
+    draw_with_palette(painter, rect, sp, raw, crate::theme::palette());
+}
+
+/// 把一条迷你图画进 rect（感知 `effective_grid_palette` / `paper_canvas_in_dark`）。
+pub fn draw_with_palette(
+    painter: &egui::Painter,
+    rect: Rect,
+    sp: &Sparkline,
+    raw: &[Option<f64>],
+    grid_pal: crate::theme::ThemePalette,
+) {
     if rect.width() < 8.0 || rect.height() < 6.0 {
         return;
     }
@@ -106,9 +174,12 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
         return;
     }
     let n = vals.len().max(1);
-    let pal = crate::theme::palette();
+    let pal = grid_pal.canvas_ui_palette();
+    let sem = spark_semantic_colors(pal);
     let axis_color = pal.text_muted;
     let color = series_color(sp, &pal);
+    let ppp = painter.pixels_per_point().max(1.0);
+    let snap_y = |y: f32| ((y * ppp).floor() + 0.5) / ppp;
     // 横向位置：Excel 把 n 个点均分到宽度上，首末点贴边
     let x_at = |i: usize| -> f32 {
         if n <= 1 {
@@ -131,15 +202,15 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
         .map(|(i, _)| *i);
     let bar_color_for = |i: usize, v: f64| -> Color32 {
         if sp.high && high_idx == Some(i) {
-            HIGH_COL
+            sem.high
         } else if sp.low && low_idx == Some(i) {
-            LOW_COL
+            sem.low
         } else if sp.first && first_idx == Some(i) {
-            FIRST_COL
+            sem.first
         } else if sp.last && last_idx == Some(i) {
-            LAST_COL
+            sem.last
         } else if sp.negative && v < 0.0 {
-            NEGATIVE
+            sem.negative
         } else {
             color
         }
@@ -166,10 +237,11 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
                 painter.rect_filled(bar, 0.0, bar_color_for(i, *val));
             }
             if sp.axis {
+                let my = snap_y(mid);
                 painter.line_segment(
                     [
-                        egui::pos2(area.left(), mid),
-                        egui::pos2(area.right(), mid),
+                        egui::pos2(area.left(), my),
+                        egui::pos2(area.right(), my),
                     ],
                     Stroke::new(1.0_f32, axis_color),
                 );
@@ -203,10 +275,11 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
                 painter.rect_filled(bar, 0.0, bar_color_for(i, *v));
             }
             if sp.axis {
+                let sy0 = snap_y(y0);
                 painter.line_segment(
                     [
-                        egui::pos2(area.left(), y0),
-                        egui::pos2(area.right(), y0),
+                        egui::pos2(area.left(), sy0),
+                        egui::pos2(area.right(), sy0),
                     ],
                     Stroke::new(1.0_f32, axis_color),
                 );
@@ -233,9 +306,9 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
         area.bottom() - (((v - lo) / span) as f32) * area.height()
     };
     if sp.axis && crosses_zero {
-        let y0 = y_at(0.0);
+        let sy0 = snap_y(y_at(0.0));
         painter.line_segment(
-            [egui::pos2(area.left(), y0), egui::pos2(area.right(), y0)],
+            [egui::pos2(area.left(), sy0), egui::pos2(area.right(), sy0)],
             Stroke::new(1.0_f32, axis_color),
         );
     }
@@ -246,12 +319,12 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
             Some(v) => {
                 let p = egui::pos2(x_at(i), y_at(*v));
                 if let Some(q) = prev {
-                    let col = if sp.negative && (*v < 0.0) { NEGATIVE } else { color };
+                    let col = if sp.negative && (*v < 0.0) { sem.negative } else { color };
                     painter.line_segment([q, p], Stroke::new(1.0_f32, col));
                 } else if i > 0 && sp.empty == EmptyAs::Connect {
                     // 上一个可视点（跨过空值连线）
                     if let Some((j, pv)) = pts.iter().rev().find(|(j, _)| *j < i) {
-                        let col = if sp.negative && (*v < 0.0) { NEGATIVE } else { color };
+                        let col = if sp.negative && (*v < 0.0) { sem.negative } else { color };
                         painter.line_segment(
                             [egui::pos2(x_at(*j), y_at(*pv)), p],
                             Stroke::new(1.0_f32, col),
@@ -275,17 +348,17 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
     };
     let line_marker_color = |i: usize, v: f64| -> Option<Color32> {
         if sp.high && high_idx == Some(i) {
-            Some(HIGH_COL)
+            Some(sem.high)
         } else if sp.low && low_idx == Some(i) {
-            Some(LOW_COL)
+            Some(sem.low)
         } else if sp.first && first_idx == Some(i) {
-            Some(FIRST_COL)
+            Some(sem.first)
         } else if sp.last && last_idx == Some(i) {
-            Some(LAST_COL)
+            Some(sem.last)
         } else if sp.negative && v < 0.0 {
-            Some(NEGATIVE)
+            Some(sem.negative)
         } else if sp.markers {
-            Some(MARKER)
+            Some(sem.marker)
         } else {
             None
         }
@@ -498,9 +571,10 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let sem = spark_semantic_colors(crate::theme::palette_for(crate::theme::AppTheme::Light));
         assert_eq!(
             fills,
-            vec![FIRST_COL, NEGATIVE, HIGH_COL, LOW_COL, MARKER, LAST_COL]
+            vec![sem.first, sem.negative, sem.high, sem.low, sem.marker, sem.last]
         );
     }
 

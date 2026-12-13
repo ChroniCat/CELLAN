@@ -397,7 +397,12 @@ impl SheetApp {
                         ) {
                             self.dialogs.format.fmt_border_color = c;
                         }
-                        ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_border_color);
+                        crate::ui_kit::color_swatch_picker(
+                            ui,
+                            "fmt_border_custom_color",
+                            &mut self.dialogs.format.fmt_border_color,
+                            if en { "Custom Border Color" } else { "自定义边框颜色" },
+                        );
                     });
                 });
             });

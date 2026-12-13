@@ -405,23 +405,19 @@ pub(crate) fn draw_status_history_popup(
     let tr = crate::i18n::pick;
     let screen = ctx.screen_rect();
     let popup_w = (if en { 420.0_f32 } else { 396.0_f32 }).min((screen.width() - 16.0).max(240.0));
-    let est_h = if entries.is_empty() {
-        104.0
-    } else {
-        (68.0 + (entries.len().min(6) as f32) * 44.0).min(310.0)
-    };
     let raw_pos = anchor.unwrap_or_else(|| egui::pos2(screen.left() + 12.0, screen.bottom() - 28.0));
     let px = raw_pos
         .x
         .clamp(screen.left() + 8.0, (screen.right() - popup_w - 8.0).max(screen.left() + 8.0));
-    let py = (raw_pos.y - est_h - 6.0).clamp(screen.top() + 8.0, (screen.bottom() - 80.0).max(screen.top() + 8.0));
+    let bottom_y = (raw_pos.y - 6.0).clamp(screen.top() + 80.0, screen.bottom() - 8.0);
 
     let mut action: Option<StatusHistoryPopupAction> = None;
     let mut close_now = false;
 
     let area = egui::Area::new(egui::Id::new("status_history_popup"))
         .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(px, py))
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(egui::pos2(px, bottom_y))
         .show(ctx, |ui| {
             ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                 ui.set_width(popup_w);
@@ -766,14 +762,16 @@ pub(crate) fn merge_confirm_window(
                 if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                     choice = Some(MergeConfirmChoice::Cancel);
                 }
-                if !across
-                    && ui_kit::secondary_button(
-                        ui,
-                        tr("拼接显示文本并合并", "Join Text & Merge"),
-                    )
-                    .clicked()
-                {
-                    choice = Some(MergeConfirmChoice::JoinText);
+                if !across {
+                    let join_lbl = tr("拼接显示文本并合并", "Join Text & Merge");
+                    let join_clicked = if join_only {
+                        ui_kit::primary_button(ui, join_lbl).clicked()
+                    } else {
+                        ui_kit::secondary_button(ui, join_lbl).clicked()
+                    };
+                    if join_clicked {
+                        choice = Some(MergeConfirmChoice::JoinText);
+                    }
                 }
                 if !join_only
                     && ui_kit::primary_button(
@@ -1115,15 +1113,31 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                     ui.memory_mut(|m| m.toggle_popup(popup));
                 }
                 if ui.memory(|m| m.is_popup_open(popup)) {
-                    egui::popup_below_widget(
-                        ui,
-                        popup,
-                        &badge,
-                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                        |ui| {
-                            ui.label(&subtitle);
-                        },
-                    );
+                    let pop_pos = egui::pos2(vpill.left(), vpill.bottom() + 4.0);
+                    let area = egui::Area::new(popup.with("area"))
+                        .order(egui::Order::Tooltip)
+                        .fixed_pos(pop_pos)
+                        .show(ui.ctx(), |ui| {
+                            ui_kit::popup_frame(ui.style())
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&subtitle)
+                                            .size(11.0)
+                                            .color(pal.text),
+                                    );
+                                });
+                        });
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let outside = ui.input(|i| i.pointer.any_pressed())
+                        && ui.input(|i| {
+                            i.pointer.interact_pos().is_some_and(|p| {
+                                !vpill.contains(p) && !area.response.rect.contains(p)
+                            })
+                        });
+                    if esc || outside {
+                        ui.memory_mut(|m| m.close_popup());
+                    }
                 } else {
                     badge.on_hover_text(&subtitle);
                 }
@@ -1211,7 +1225,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                     );
                     let kf = FontId::monospace(11.0);
                     let kw = (rp
-                        .layout_no_wrap((*key).to_string(), kf.clone(), Color32::PLACEHOLDER)
+                        .layout_no_wrap((*key).to_string(), kf, Color32::PLACEHOLDER)
                         .size()
                         .x
                         + 16.0)
@@ -1220,25 +1234,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                         egui::pos2(cell.right() - kw, cell.center().y - 10.0),
                         Vec2::new(kw, 20.0),
                     );
-                    rp.rect_filled(
-                        kb.translate(Vec2::new(0.0, 1.0)),
-                        4.0,
-                        pal.card_border,
-                    );
-                    rp.rect(
-                        kb,
-                        4.0,
-                        pal.card_bg,
-                        Stroke::new(1.0_f32, pal.card_border),
-                        egui::StrokeKind::Inside,
-                    );
-                    rp.text(
-                        kb.center(),
-                        egui::Align2::CENTER_CENTER,
-                        *key,
-                        kf,
-                        pal.text,
-                    );
+                    ui_kit::paint_keycap(rp, kb, key, pal, false);
                 }
             }
             ui.add_space(6.0);
@@ -1385,7 +1381,7 @@ pub(crate) fn help_window(ctx: &egui::Context, help_open: &mut bool, about_open:
                                     let kw = (rp
                                         .layout_no_wrap(
                                             (*key).to_string(),
-                                            kf.clone(),
+                                            kf,
                                             Color32::PLACEHOLDER,
                                         )
                                         .size()
@@ -1396,14 +1392,7 @@ pub(crate) fn help_window(ctx: &egui::Context, help_open: &mut bool, about_open:
                                         egui::pos2(rr.right() - kw - 4.0, rr.center().y - 10.0),
                                         Vec2::new(kw, 20.0),
                                     );
-                                    rp.rect(
-                                        kb,
-                                        4.0,
-                                        pal.page_bg,
-                                        Stroke::new(1.0_f32, pal.card_border),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    rp.text(kb.center(), Align2::CENTER_CENTER, *key, kf, pal.text);
+                                    ui_kit::paint_keycap(rp, kb, key, pal, false);
                                 }
                             });
                         }

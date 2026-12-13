@@ -1544,7 +1544,7 @@ const SHEET_RENDER_LRU_CAP: usize = 16;
 const SHEET_STASH_MAX_CELLS: usize = 4_096;
 const CELL_GALLEY_CACHE_CAP: usize = 2_048;
 
-type ChartsEpochKey = (u64, u64, DateSystem, FontAtlasId);
+type ChartsEpochKey = (u64, u64, DateSystem, FontAtlasId, crate::theme::AppTheme, bool);
 
 struct CellGalleyEntry {
     text: Box<str>,
@@ -2319,6 +2319,33 @@ impl Rules {
         &mut self,
         painter: &egui::Painter,
         sh: &Sheet,
+        doc_gen: u64,
+        wb_epoch: u64,
+        fonts_gen: u64,
+        ci: usize,
+        rect: Rect,
+        ch: &sheetcore::charts::Chart,
+        date_system: DateSystem,
+    ) -> Arc<[Shape]> {
+        self.chart_shapes_for_surface(
+            painter,
+            sh,
+            doc_gen,
+            wb_epoch,
+            fonts_gen,
+            ci,
+            rect,
+            ch,
+            date_system,
+            crate::theme::palette().is_dark_canvas(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chart_shapes_for_surface(
+        &mut self,
+        painter: &egui::Painter,
+        sh: &Sheet,
         _doc_gen: u64,
         _wb_epoch: u64,
         fonts_gen: u64,
@@ -2326,8 +2353,16 @@ impl Rules {
         rect: Rect,
         ch: &sheetcore::charts::Chart,
         date_system: DateSystem,
+        dark_canvas: bool,
     ) -> Arc<[Shape]> {
-        let epoch = (sh.identity, fonts_gen, date_system, FontAtlasId::current(painter.ctx()));
+        let epoch = (
+            sh.identity,
+            fonts_gen,
+            date_system,
+            FontAtlasId::current(painter.ctx()),
+            crate::theme::current_theme(),
+            dark_canvas,
+        );
         if self.charts_epoch.as_ref() != Some(&epoch) {
             self.charts.clear();
             self.charts_epoch = Some(epoch);
@@ -2340,8 +2375,14 @@ impl Rules {
             }
         }
         let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
-        let built: Arc<[Shape]> =
-            crate::chart_view::build_chart_shapes_in(painter, local_rect, ch, date_system).into();
+        let built: Arc<[Shape]> = crate::chart_view::build_chart_shapes_for_surface(
+            painter,
+            local_rect,
+            ch,
+            date_system,
+            dark_canvas,
+        )
+        .into();
         if self.charts.len() > 256 {
             self.charts.clear();
         }

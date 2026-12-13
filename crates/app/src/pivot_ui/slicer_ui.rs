@@ -43,7 +43,7 @@ const SLICER_STYLE_NAMES: [(&str, &str); 6] = [
     ("青碧", "Teal"),
 ];
 
-fn slicer_preset_colors(
+pub(crate) fn slicer_preset_colors(
     preset: u8,
     pal: theme::ThemePalette,
 ) -> (Color32, Color32, Color32, Color32) {
@@ -61,10 +61,10 @@ fn slicer_preset_colors(
         (2, true) => Color32::from_rgb(251, 191, 36),
         // 3: Graphite Slate (石墨灰)
         (3, false) => Color32::from_rgb(71, 85, 105),
-        (3, true) => Color32::from_rgb(148, 163, 184),
+        (3, true) => Color32::from_rgb(156, 172, 194),
         // 4: Indigo (CELLAN 靛蓝)
         (4, false) => Color32::from_rgb(79, 70, 229),
-        (4, true) => Color32::from_rgb(129, 140, 248),
+        (4, true) => Color32::from_rgb(148, 158, 252),
         // 5: Teal (CELLAN 青碧)
         (5, false) => Color32::from_rgb(15, 118, 110),
         (5, true) => Color32::from_rgb(45, 212, 191),
@@ -74,11 +74,26 @@ fn slicer_preset_colors(
     };
     let header_bg = pal
         .surface_subtle()
-        .lerp_to_gamma(accent, if dark { 0.16 } else { 0.11 });
+        .lerp_to_gamma(accent, if dark { 0.14 } else { 0.10 });
     let active_fill = pal
         .card_bg
-        .lerp_to_gamma(accent, if dark { 0.24 } else { 0.15 });
-    let active_fg = if dark { pal.text } else { accent };
+        .lerp_to_gamma(accent, if dark { 0.22 } else { 0.13 });
+    let active_fg = if dark {
+        pal.text
+    } else if theme::contrast_ratio(accent, active_fill) >= 4.5 {
+        accent
+    } else {
+        // 浅色/护眼主题下保持品牌强调色不变，仅对浅染色选中胶囊上的前景墨水微加深至 WCAG AA >= 4.5:1
+        let mut ink = accent;
+        for step in 1..=6 {
+            let cand = accent.lerp_to_gamma(Color32::from_rgb(12, 18, 28), step as f32 * 0.10);
+            ink = cand;
+            if theme::contrast_ratio(cand, active_fill) >= 4.6 {
+                break;
+            }
+        }
+        ink
+    };
     (accent, header_bg, active_fill, active_fg)
 }
 
@@ -399,9 +414,9 @@ impl SheetApp {
 
                             if !dlg.timeline {
                                 ui.label(crate::i18n::pick("按钮列数：", "Columns:"));
-                                let mut c = dlg.columns.max(1) as u32;
-                                if ui.add(egui::DragValue::new(&mut c).range(1..=6)).changed() {
-                                    dlg.columns = c as u8;
+                                let mut c = dlg.columns.max(1) as f64;
+                                if ui_kit::spin(ui, &mut c, 1.0, 6.0, 1.0, 72.0) {
+                                    dlg.columns = c.round().clamp(1.0, 6.0) as u8;
                                 }
                                 ui.end_row();
                             }
@@ -423,16 +438,18 @@ impl SheetApp {
                             let selected = dlg.style_preset == i as u8;
                             let sel_fg = if pal.theme == theme::AppTheme::HighContrast {
                                 pal.on_accent()
-                            } else if pal.theme.is_dark() {
-                                Color32::from_rgb(14, 18, 24)
                             } else {
-                                Color32::WHITE
+                                theme::best_contrast_ink(
+                                    acc,
+                                    Color32::from_rgb(14, 18, 24),
+                                    Color32::WHITE,
+                                )
                             };
                             let label = crate::i18n::pick(zh, en);
                             let font = if selected {
-                                ui_kit::medium_in(ui.ctx(), 11.5)
+                                ui_kit::medium_in(ui.ctx(), 12.0)
                             } else {
-                                FontId::proportional(11.5)
+                                FontId::proportional(12.0)
                             };
                             let text_w = ui
                                 .painter()
@@ -614,7 +631,7 @@ impl SheetApp {
                             "勾选要由该切片器/日程表联动筛选的同源数据透视表：",
                             "Select PivotTables with the same data source to connect:",
                         ))
-                        .size(11.5)
+                        .size(12.0)
                         .color(pal.text_weak),
                     );
                     ui_kit::dialog_list_frame(pal).show(ui, |ui| {
@@ -638,7 +655,7 @@ impl SheetApp {
                                             "暂无可连接的同源数据透视表",
                                             "No PivotTables with the same data source available",
                                         ))
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(pal.text_weak),
                                     );
                                 }
@@ -691,7 +708,8 @@ impl SheetApp {
 
     pub(crate) fn draw_modern_pivot_slicers(&mut self, ctx: &egui::Context) {
         let sheet_idx = self.sheet_idx;
-        let pal = theme::palette();
+        // 悬浮在网格上的切片器/日程表跟随纸面语义：Dark + 白纸网格模式下渲染为浅色卡片
+        let pal = self.effective_grid_palette().canvas_ui_palette();
         let blocked = self.is_edit_blocked()
             || self.chrome.dialog_modal
             || ui_kit::is_dialog_blocking(ctx);
@@ -955,20 +973,20 @@ impl SheetApp {
                                     );
                                 }
 
-                                let title_clip = Rect::from_min_max(
-                                    Pos2::new(trect.left() + 8.0, trect.top()),
-                                    Pos2::new(
-                                        right_cursor.max(trect.left() + 24.0),
-                                        trect.bottom(),
-                                    ),
-                                );
-                                ui.painter().with_clip_rect(title_clip).text(
-                                    Pos2::new(trect.left() + 10.0, trect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    &sl.title,
+                                let title_max_w = (right_cursor - (trect.left() + 10.0)).max(24.0);
+                                let mut title_job = egui::text::LayoutJob::simple_singleline(
+                                    sl.title.clone(),
                                     ui_kit::medium_in(ui.ctx(), 12.0),
                                     pal.text,
                                 );
+                                title_job.wrap =
+                                    egui::text::TextWrapping::truncate_at_width(title_max_w);
+                                let title_g = ui.painter().layout_job(title_job);
+                                let title_pos = Pos2::new(
+                                    trect.left() + 10.0,
+                                    trect.center().y - title_g.size().y * 0.5,
+                                );
+                                ui.painter().galley(title_pos, title_g, pal.text);
                                 if tresp.drag_started() && !blocked {
                                     drag_started = true;
                                 }
@@ -1165,7 +1183,7 @@ impl SheetApp {
                                                                 };
                                                                 ui.label(
                                                                     egui::RichText::new(if grp_txt.is_empty() { " " } else { grp_txt })
-                                                                        .size(10.0)
+                                                                        .size(11.0)
                                                                         .color(pal.text_weak),
                                                                 );
                                                                 let tile_fill = if active {
@@ -1178,10 +1196,12 @@ impl SheetApp {
                                                                         == theme::AppTheme::HighContrast
                                                                     {
                                                                         pal.on_accent()
-                                                                    } else if pal.theme.is_dark() {
-                                                                        Color32::from_rgb(12, 18, 24)
                                                                     } else {
-                                                                        Color32::WHITE
+                                                                        theme::best_contrast_ink(
+                                                                            accent,
+                                                                            Color32::from_rgb(12, 18, 24),
+                                                                            Color32::WHITE,
+                                                                        )
                                                                     }
                                                                 } else {
                                                                     pal.text
@@ -1247,28 +1267,28 @@ impl SheetApp {
                                                     for (enabled, label, tip, lo, hi) in [
                                                         (
                                                             cur_lo > 0,
-                                                            pick("← 向左扩展", "← Expand Start"),
+                                                            pick("向左扩展", "Expand Start"),
                                                             pick("起始期间向左扩展 1 格", "Extend start period earlier by 1 unit"),
                                                             cur_lo.saturating_sub(1),
                                                             cur_hi,
                                                         ),
                                                         (
                                                             cur_lo < cur_hi,
-                                                            pick("收窄起点 →", "Trim Start →"),
+                                                            pick("收窄起点", "Trim Start"),
                                                             pick("起始期间向右收窄 1 格", "Trim start period later by 1 unit"),
                                                             cur_lo + 1,
                                                             cur_hi,
                                                         ),
                                                         (
                                                             cur_hi > cur_lo,
-                                                            pick("← 收窄终点", "← Trim End"),
+                                                            pick("收窄终点", "Trim End"),
                                                             pick("结束期间向左收窄 1 格", "Trim end period earlier by 1 unit"),
                                                             cur_lo,
                                                             cur_hi.saturating_sub(1),
                                                         ),
                                                         (
                                                             cur_hi + 1 < buckets.len(),
-                                                            pick("向右扩展 →", "Expand End →"),
+                                                            pick("向右扩展", "Expand End"),
                                                             pick("结束期间向右扩展 1 格", "Extend end period later by 1 unit"),
                                                             cur_lo,
                                                             cur_hi + 1,
@@ -1773,5 +1793,35 @@ mod tests {
             app.pivot_ui.report_connections_dialog = None;
         }
         theme::apply_app_theme(&ctx, theme::AppTheme::Light);
+    }
+
+    #[test]
+    fn slicer_preset_colors_meet_wcag_aa_across_all_themes() {
+        for th in theme::AppTheme::ALL {
+            let pal = theme::palette_for(th);
+            for preset in 0..6u8 {
+                let (accent, header_bg, active_fill, active_fg) = slicer_preset_colors(preset, pal);
+                let cr_active = theme::contrast_ratio(active_fg, active_fill);
+                assert!(
+                    cr_active >= 4.5,
+                    "slicer preset {preset} on {th:?}: active_fg vs active_fill contrast {cr_active:.2} < 4.5"
+                );
+                let cr_hdr = theme::contrast_ratio(pal.text, header_bg);
+                assert!(
+                    cr_hdr >= 4.5,
+                    "slicer preset {preset} on {th:?}: header text vs header_bg contrast {cr_hdr:.2} < 4.5"
+                );
+                let tile_fg = if th == theme::AppTheme::HighContrast {
+                    pal.on_accent()
+                } else {
+                    theme::best_contrast_ink(accent, Color32::from_rgb(14, 18, 24), Color32::WHITE)
+                };
+                let cr_tile = theme::contrast_ratio(tile_fg, accent);
+                assert!(
+                    cr_tile >= 4.5,
+                    "slicer preset {preset} on {th:?}: selected tile fg vs accent contrast {cr_tile:.2} < 4.5"
+                );
+            }
+        }
     }
 }

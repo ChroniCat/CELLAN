@@ -1334,7 +1334,7 @@ fn render_code_block(
                 lang
             };
             let copy_lbl = if show_copied {
-                crate::i18n::pick("✓ 已复制", "✓ Copied")
+                crate::i18n::pick("已复制", "Copied")
             } else {
                 crate::i18n::pick("复制", "Copy")
             };
@@ -1540,8 +1540,8 @@ fn render_table(
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-            // 顶部紧凑工具条（行数摘要 + 一键「复制 TSV」直贴表格）
-            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(inner_w, 22.0), Sense::hover());
+            // 顶部紧凑工具条（与代码块标题条高度 26px 统一 + 截断元数据 + 一键「复制 TSV」直贴表格）
+            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::hover());
             ui.painter().rect_filled(
                 bar_r,
                 egui::CornerRadius {
@@ -1552,28 +1552,33 @@ fn render_table(
                 },
                 tp.meta_bg,
             );
-            let table_meta = if crate::i18n::is_en() {
-                format!("Table · {} rows × {} cols", rows.len(), ncols)
-            } else {
-                format!("表格 · {} 行 × {} 列", rows.len(), ncols)
-            };
-            ui.painter().text(
-                egui::pos2(bar_r.left() + 8.0, bar_r.center().y),
-                Align2::LEFT_CENTER,
-                table_meta,
-                FontId::proportional(11.0),
-                pal.text_muted,
-            );
             let copy_lbl = if show_copied {
-                crate::i18n::pick("✓ 已复制", "✓ Copied")
+                crate::i18n::pick("已复制", "Copied")
             } else {
                 crate::i18n::pick("复制 TSV", "Copy TSV")
             };
             let copy_w = if crate::i18n::is_en() { 64.0_f32 } else { 54.0_f32 };
             let copy_rect = Rect::from_min_size(
-                egui::pos2(bar_r.right() - copy_w - 5.0, bar_r.top() + 3.0),
-                Vec2::new(copy_w, 16.0),
+                egui::pos2(bar_r.right() - copy_w - 5.0, bar_r.top() + 4.0),
+                Vec2::new(copy_w, 18.0),
             );
+            let table_meta = if crate::i18n::is_en() {
+                format!("Table · {} rows × {} cols", rows.len(), ncols)
+            } else {
+                format!("表格 · {} 行 × {} 列", rows.len(), ncols)
+            };
+            let meta_max_w = (copy_rect.left() - bar_r.left() - 14.0).max(24.0);
+            let mut meta_job = LayoutJob::simple_singleline(
+                table_meta,
+                FontId::proportional(11.0),
+                pal.text_weak,
+            );
+            meta_job.wrap = egui::text::TextWrapping::truncate_at_width(meta_max_w);
+            let meta_g = ui.painter().layout_job(meta_job);
+            let meta_pos = Align2::LEFT_CENTER
+                .anchor_size(egui::pos2(bar_r.left() + 8.0, bar_r.center().y), meta_g.size())
+                .min;
+            ui.painter().galley(meta_pos, meta_g, pal.text_weak);
             let copy_resp = ui.interact(copy_rect, table_id.with("copy_tsv"), Sense::click());
             let hover_t = crate::ui_kit::anim_hover(
                 ui.ctx(),

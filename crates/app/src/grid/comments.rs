@@ -436,11 +436,7 @@ impl SheetApp {
             let multi_mode = cards.len() > 1;
             let screen = ctx.screen_rect();
             let pal = theme::palette();
-            let body_color = if pal.theme.is_dark() {
-                pal.text
-            } else {
-                Color32::from_rgb(31, 41, 55)
-            };
+            let body_color = pal.text;
             let mut occupied: Vec<Rect> = Vec::with_capacity(cards.len());
             let mut actions: Vec<CalloutAction> = Vec::new();
             let mut hovered_card_key: Option<sheetcore::model::CellRef> = None;
@@ -689,7 +685,7 @@ impl SheetApp {
                                                     if bg != Color32::TRANSPARENT {
                                                         ui.painter().rect_filled(rect, 4.0, bg);
                                                     }
-                                                    if is_on
+                                                    if (is_on || resp.hovered())
                                                         && pal.theme
                                                             == theme::AppTheme::HighContrast
                                                     {
@@ -717,11 +713,7 @@ impl SheetApp {
                                                         resp
                                                     }
                                                 };
-                                                let subtle_hover = if pal.theme.is_dark() {
-                                                    Color32::from_white_alpha(22)
-                                                } else {
-                                                    Color32::from_black_alpha(16)
-                                                };
+                                                let subtle_hover = pal.hover;
                                                 if icon_btn(
                                                     ui,
                                                     "close",
@@ -871,9 +863,8 @@ impl SheetApp {
                                     });
                                 // 超长批注底栏提示：显式告知行数并支持一键回顶/到底或打开大窗编辑
                                 if needs_scroll {
-                                    egui::Frame::new()
+                                    let foot_frame = egui::Frame::new()
                                         .fill(hdr_bg)
-                                        .stroke(Stroke::new(0.5_f32, border_col))
                                         .corner_radius(egui::CornerRadius {
                                             nw: 0,
                                             ne: 0,
@@ -921,11 +912,7 @@ impl SheetApp {
                                                                 resp.id.with(tag),
                                                                 resp.hovered(),
                                                             );
-                                                            let hov_bg = if pal.theme.is_dark() {
-                                                                Color32::from_white_alpha(22)
-                                                            } else {
-                                                                Color32::from_black_alpha(14)
-                                                            };
+                                                            let hov_bg = pal.hover;
                                                             let bg = ui_kit::lerp_color(
                                                                 Color32::TRANSPARENT,
                                                                 hov_bg,
@@ -933,6 +920,17 @@ impl SheetApp {
                                                             );
                                                             if bg != Color32::TRANSPARENT {
                                                                 ui.painter().rect_filled(r, 3.0, bg);
+                                                            }
+                                                            if resp.hovered()
+                                                                && pal.theme
+                                                                    == theme::AppTheme::HighContrast
+                                                            {
+                                                                ui.painter().rect_stroke(
+                                                                    r,
+                                                                    3.0,
+                                                                    Stroke::new(1.0_f32, pal.accent),
+                                                                    egui::StrokeKind::Inside,
+                                                                );
                                                             }
                                                             let tp = egui::Align2::CENTER_CENTER
                                                                 .anchor_size(r.center(), g.size())
@@ -998,6 +996,12 @@ impl SheetApp {
                                                 );
                                             });
                                         });
+                                    let fr = foot_frame.response.rect;
+                                    ui.painter().hline(
+                                        (fr.left() + 1.0)..=(fr.right() - 1.0),
+                                        fr.top().round() + 0.5,
+                                        Stroke::new(1.0_f32, border_col),
+                                    );
                                 }
                             });
                     });
@@ -1011,7 +1015,16 @@ impl SheetApp {
                 // egui::Area 首帧会进入不可见的 sizing_pass 测量真实尺寸；
                 // 首帧直接用测得的 actual_rect 在同一前景层补绘卡片本体，彻底消除 1 帧闪烁并保证首帧即刻可见。
                 if area_first_frame {
-                    let card_r_f = f32::from(crate::tokens::surface::CARD_R);
+                    let card_r = crate::tokens::surface::CARD_R;
+                    let card_r_f = f32::from(card_r);
+                    let card_sh = ui_kit::card_shadow(
+                        pal,
+                        crate::tokens::elevation::CARD.0,
+                        crate::tokens::elevation::CARD.1,
+                    );
+                    if card_sh != egui::epaint::Shadow::NONE {
+                        measure_p.add(card_sh.as_shape(actual_rect, egui::CornerRadius::same(card_r)));
+                    }
                     let card_p = measure_p.with_clip_rect(actual_rect.expand(2.0));
                     card_p.rect_filled(actual_rect, card_r_f, bg_col);
                     let hdr_rect = Rect::from_min_max(
@@ -1021,14 +1034,22 @@ impl SheetApp {
                     card_p.rect_filled(
                         hdr_rect,
                         egui::CornerRadius {
-                            nw: crate::tokens::surface::CARD_R,
-                            ne: crate::tokens::surface::CARD_R,
+                            nw: card_r,
+                            ne: card_r,
                             sw: 0,
                             se: 0,
                         },
                         hdr_bg,
                     );
-                    card_p.rect_stroke(actual_rect, card_r_f, Stroke::new(1.0_f32, border_col), egui::StrokeKind::Inside);
+                    card_p.rect_stroke(
+                        actual_rect,
+                        card_r_f,
+                        Stroke::new(
+                            if pal.theme == theme::AppTheme::HighContrast { 1.5_f32 } else { 1.0_f32 },
+                            border_col,
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
                     crate::comments_panel::paint_author_avatar(
                         ctx,
                         &card_p,

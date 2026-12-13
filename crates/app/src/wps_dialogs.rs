@@ -138,20 +138,20 @@ pub(crate) fn fmt_color_dropdown(
     };
     ui.painter().rect(rect, 4.0, bg, border, egui::StrokeKind::Inside);
 
-    // 左侧 14×14 颜色色块（混合态画双色斜分示意）
+    // 左侧 14×14 颜色色块（混合态画双色斜分示意；深色主题下自动色 [0,0,0] 用主题文本色示意并加清晰描边，避免黑底融化）
     let sw = Rect::from_min_size(egui::pos2(rect.left() + 7.0, rect.center().y - 7.0), Vec2::splat(14.0));
     if mixed {
-        ui.painter().rect_filled(sw, 2.5, pal.page_bg);
+        ui.painter().rect_filled(sw, 3.0, pal.page_bg);
         ui.painter().line_segment([sw.left_bottom(), sw.right_top()], Stroke::new(1.2_f32, pal.text_muted));
+    } else if rgb == [0, 0, 0] && pal.theme.is_dark() {
+        ui.painter().rect_filled(sw, 3.0, pal.card_bg);
+        let inset = sw.shrink(2.5);
+        ui.painter().rect_filled(inset, 2.0, pal.text);
     } else {
-        let swatch_col = if rgb == [0, 0, 0] && pal.theme.is_dark() {
-            Color32::from_rgb(20, 20, 20)
-        } else {
-            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
-        };
-        ui.painter().rect_filled(sw, 2.5, swatch_col);
+        let swatch_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        ui.painter().rect_filled(sw, 3.0, swatch_col);
     }
-    ui.painter().rect_stroke(sw, 2.5, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(sw, 3.0, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
 
     let label_text = if mixed {
         tr("混合", "Mixed").to_owned()
@@ -3528,7 +3528,12 @@ impl SheetApp {
                                             self.dialogs.format.fmt_state.color = c;
                                             self.dialogs.format.fmt_touched.color = true;
                                         }
-                                        if ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_state.color).changed() {
+                                        if ui_kit::color_swatch_picker(
+                                            ui,
+                                            "fmt_font_custom_color",
+                                            &mut self.dialogs.format.fmt_state.color,
+                                            tr("自定义字体颜色", "Custom Font Color"),
+                                        ) {
                                             self.dialogs.format.fmt_touched.color = true;
                                         }
                                         ui.add_space(2.0);
@@ -3766,7 +3771,12 @@ impl SheetApp {
                                                 .color(pal.text_weak),
                                         );
                                         let mut col = self.dialogs.format.fmt_state.fill.unwrap_or([255, 255, 255]);
-                                        if ui.color_edit_button_srgb(&mut col).changed() {
+                                        if ui_kit::color_swatch_picker(
+                                            ui,
+                                            "fmt_fill_custom_color",
+                                            &mut col,
+                                            tr("自定义背景色", "Custom Fill Color"),
+                                        ) {
                                             self.dialogs.format.fmt_state.fill = Some(col);
                                             self.dialogs.format.fmt_touched.fill = true;
                                         }
@@ -3886,7 +3896,12 @@ impl SheetApp {
                                             self.dialogs.format.fmt_state.pattern_color = c;
                                             self.dialogs.format.fmt_touched.pattern_color = true;
                                         }
-                                        if ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_state.pattern_color).changed() {
+                                        if ui_kit::color_swatch_picker(
+                                            ui,
+                                            "fmt_pattern_custom_color",
+                                            &mut self.dialogs.format.fmt_state.pattern_color,
+                                            tr("自定义图案颜色", "Custom Pattern Color"),
+                                        ) {
                                             self.dialogs.format.fmt_touched.pattern_color = true;
                                         }
                                     });

@@ -798,11 +798,12 @@ pub(crate) fn show_data_dialog(
                                     tr("排序字体色", "Sort Font Color")
                                 });
                                 let mut custom = dlg.sort_color_rgb.unwrap_or([255; 3]);
-                                if ui
-                                    .color_edit_button_srgb(&mut custom)
-                                    .on_hover_text(tr("指定颜色", "Pick color"))
-                                    .changed()
-                                {
+                                if ui_kit::color_swatch_picker(
+                                    ui,
+                                    ("sort_color_picker", dlg.sort_mode),
+                                    &mut custom,
+                                    tr("指定颜色", "Pick color"),
+                                ) {
                                     dlg.sort_color_rgb = Some(custom);
                                 }
                                 if dlg.sort_mode == 4 {
@@ -836,13 +837,20 @@ pub(crate) fn show_data_dialog(
                                             egui::vec2(20.0, 18.0),
                                             egui::Sense::click(),
                                         );
-                                        ui.painter().rect_filled(sw, 2.0, pal.card_bg);
+                                        let fg = Color32::from_rgb(fc[0], fc[1], fc[2]);
+                                        // 根据字体色亮度自动选择对比衬底，防止白字在浅底或黑字在深底隐身
+                                        let swatch_bg = if crate::theme::relative_luminance(fg) > 0.42 {
+                                            Color32::from_rgb(24, 28, 36)
+                                        } else {
+                                            Color32::WHITE
+                                        };
+                                        ui.painter().rect_filled(sw, 2.0, swatch_bg);
                                         ui.painter().text(
                                             sw.center(),
                                             Align2::CENTER_CENTER,
                                             "A",
                                             FontId::proportional(11.0),
-                                            Color32::from_rgb(fc[0], fc[1], fc[2]),
+                                            fg,
                                         );
                                         ui.painter().rect_stroke(
                                             sw,

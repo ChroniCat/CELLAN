@@ -272,7 +272,7 @@ fn trigger_badge_colors(trigger: SnapshotTriggerKind, pal: ThemePalette) -> (Col
             (pal.info_bg, pal.info_border(), pal.info_fg)
         }
         SnapshotTriggerKind::TimedIncremental => (pal.surface_subtle(), pal.card_border, pal.text_weak),
-        SnapshotTriggerKind::LegacyVersion => (pal.page_bg, pal.card_border, pal.text_muted),
+        SnapshotTriggerKind::LegacyVersion => (pal.page_bg, pal.card_border, pal.text_weak),
     }
 }
 

@@ -95,7 +95,7 @@ pub(crate) fn show_with_usage(
             egui::Frame::NONE
                 .fill(pal.dialog_bg)
                 .stroke(Stroke::new(1.0_f32, pal.card_border))
-                .corner_radius(10)
+                .corner_radius(crate::tokens::surface::DIALOG_R)
                 .shadow(ui_kit::card_shadow(pal, 20, 8))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
@@ -253,6 +253,9 @@ pub(crate) fn show_with_usage(
                             let (selected_fill, selected_ink) =
                                 ui_kit::active_dialog_tab_colors(pal);
                             let sb_pad = if hits.len() as f32 > visible_rows { 12.0 } else { 4.0 };
+                            // 只要当前可见列表里存在快捷键，就统一预留固定右列宽度，避免路径列参差不齐
+                            let any_shortcut = hits[rows.clone()].iter().any(|e| !e.shortcut.is_empty());
+                            let shortcut_col_w = if any_shortcut { 92.0_f32 } else { 0.0_f32 };
                             for index in rows {
                                 let entry = &hits[index];
                                 let selected = index == *state.selected_idx;
@@ -272,7 +275,7 @@ pub(crate) fn show_with_usage(
                                     ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, row_hov)
                                 };
                                 if row_bg != Color32::TRANSPARENT {
-                                    ui.painter().rect_filled(rect, 5.0, row_bg);
+                                    ui.painter().rect_filled(rect, 4.0, row_bg);
                                 }
                                 // 左侧命令图标（与功能区保持一致）
                                 let icon_cx = rect.left() + 16.0;
@@ -288,36 +291,34 @@ pub(crate) fn show_with_usage(
                                     ui.painter().circle_filled(
                                         egui::pos2(icon_cx, rect.center().y),
                                         2.5,
-                                        pal.text_muted,
+                                        if selected { selected_ink } else { pal.text_muted },
                                     );
                                 }
-                                let mut right_edge = rect.right() - 8.0;
-                                // 右侧快捷键胶囊
+                                let right_edge = rect.right() - 8.0;
+                                // 右侧快捷键胶囊（固定列槽，11pt 等宽键帽）
                                 if !entry.shortcut.is_empty() {
-                                    let sc_font = FontId::proportional(10.0);
-                                    let sc_g = ui.painter().layout_no_wrap(
-                                        entry.shortcut.to_owned(),
-                                        sc_font,
-                                        pal.text_weak,
-                                    );
-                                    let sc_w = sc_g.size().x + 10.0;
+                                    let sc_w = (ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            entry.shortcut.to_owned(),
+                                            FontId::monospace(11.0),
+                                            Color32::PLACEHOLDER,
+                                        )
+                                        .size()
+                                        .x
+                                        + 12.0)
+                                        .min(shortcut_col_w.max(48.0));
                                     let sc_r = Rect::from_min_size(
-                                        egui::pos2(right_edge - sc_w, rect.center().y - 9.0),
-                                        Vec2::new(sc_w, 18.0),
+                                        egui::pos2(right_edge - sc_w, rect.center().y - 10.0),
+                                        Vec2::new(sc_w, 20.0),
                                     );
-                                    ui.painter().rect(
-                                        sc_r,
-                                        4.0,
-                                        pal.page_bg,
-                                        Stroke::new(1.0_f32, pal.card_border),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    let sc_pos = egui::Align2::CENTER_CENTER
-                                        .anchor_size(sc_r.center(), sc_g.size())
-                                        .min;
-                                    ui.painter().galley(sc_pos, sc_g, pal.text_weak);
-                                    right_edge = sc_r.left() - 8.0;
+                                    ui_kit::paint_keycap(ui.painter(), sc_r, &entry.shortcut, pal, selected);
                                 }
+                                let path_right = if shortcut_col_w > 0.0 {
+                                    right_edge - shortcut_col_w - 8.0
+                                } else {
+                                    right_edge
+                                };
                                 let path_font = FontId::proportional(11.0);
                                 let path_width = ui
                                     .painter()
@@ -328,10 +329,10 @@ pub(crate) fn show_with_usage(
                                     )
                                     .size()
                                     .x
-                                    .min(rect.width() * 0.36);
+                                    .min(rect.width() * 0.34);
                                 let path_rect = Rect::from_min_max(
-                                    egui::pos2((right_edge - path_width).max(rect.left() + 80.0), rect.top()),
-                                    egui::pos2(right_edge, rect.bottom()),
+                                    egui::pos2((path_right - path_width).max(rect.left() + 80.0), rect.top()),
+                                    egui::pos2(path_right.max(rect.left() + 80.0), rect.bottom()),
                                 );
                                 let label_rect = Rect::from_min_max(
                                     egui::pos2(rect.left() + 30.0, rect.top()),
@@ -353,7 +354,7 @@ pub(crate) fn show_with_usage(
                                     path_rect,
                                     &path,
                                     path_font,
-                                    if selected && is_hc {
+                                    if selected && (is_hc || !pal.theme.is_dark()) {
                                         selected_ink
                                     } else {
                                         pal.text_weak

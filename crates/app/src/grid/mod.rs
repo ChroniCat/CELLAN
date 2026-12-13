@@ -1668,7 +1668,7 @@ impl SheetApp {
                             } else {
                                 rect
                             };
-                            Self::draw_filter_funnel(&body_painter, arrow_rect, filter_headers.is_active(fr1, mc1));
+                            Self::draw_filter_funnel_pal(&body_painter, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                             dump.push(format!("filter-arrow ({},{})", fr1, mc1));
                         }
                     }
@@ -1704,7 +1704,7 @@ impl SheetApp {
                                     let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
                                     Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh))
                                 };
-                                Self::draw_filter_funnel(&body_painter, arrow_rect, filter_headers.is_active(r, c));
+                                Self::draw_filter_funnel_pal(&body_painter, arrow_rect, filter_headers.is_active(r, c), grid_pal);
                                 dump.push(format!("filter-arrow ({},{})", r, c));
                             }
                             continue;
@@ -1718,13 +1718,13 @@ impl SheetApp {
                     self.paint_cell(&body_painter, rect, r, c, cell_note, cf_map.get(&(r, c)), true, &mut dump);
                     if let Some((fr1, fc1, _, fc2)) = filter_range {
                         if r == fr1 && c >= fc1 && c <= fc2 {
-                            Self::draw_filter_funnel(&body_painter, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(r, c));
+                            Self::draw_filter_funnel_pal(&body_painter, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(r, c), grid_pal);
                             dump.push(format!("filter-arrow ({},{})", r, c));
                         }
                     }
                 }
             }
-            let tbl_border = grid_pal.accent;
+            let tbl_border = grid_pal.canvas_ui_palette().accent;
             let tbl_hdr_sep = if retained::is_dark_canvas(grid_pal) { grid_pal.card_border } else { grid_pal.grid_bg };
             for t in &self.wb.sheet(si).tables {
                 let (r1, c1, r2, c2) = t.range;
@@ -1814,7 +1814,7 @@ impl SheetApp {
                                 } else {
                                     rect
                                 };
-                                Self::record_filter_funnel(&mut text_rec, body_clip, arrow_rect, filter_headers.is_active(fr1, mc1));
+                                Self::record_filter_funnel_pal(&mut text_rec, body_clip, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                             }
                         }
                     }
@@ -1850,11 +1850,12 @@ impl SheetApp {
                                         let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
                                         Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh))
                                     };
-                                    Self::record_filter_funnel(
+                                    Self::record_filter_funnel_pal(
                                         &mut text_rec,
                                         body_clip,
                                         arrow_rect,
                                         filter_headers.is_active(r, c),
+                                        grid_pal,
                                     );
                                 }
                                 continue;
@@ -1878,11 +1879,12 @@ impl SheetApp {
                         );
                         if let Some((fr1, fc1, _, fc2)) = filter_range {
                             if r == fr1 && c >= fc1 && c <= fc2 {
-                                Self::record_filter_funnel(
+                                Self::record_filter_funnel_pal(
                                     &mut text_rec,
                                     body_clip,
                                     if split_horiz { cell_rect } else { rect },
                                     filter_headers.is_active(r, c),
+                                    grid_pal,
                                 );
                             }
                         }
@@ -1895,7 +1897,7 @@ impl SheetApp {
                 if let Some(bmesh) = border_builder.finish_with_palette(grid_pal) {
                     body_rec.push(body_clip, egui::Shape::Mesh(bmesh));
                 }
-                let tbl_border = grid_pal.accent;
+                let tbl_border = grid_pal.canvas_ui_palette().accent;
                 let tbl_hdr_sep = if retained::is_dark_canvas(grid_pal) { grid_pal.card_border } else { grid_pal.grid_bg };
                 for t in &self.wb.sheet(si).tables {
                     let (r1, c1, r2, c2) = t.range;
@@ -1962,7 +1964,7 @@ impl SheetApp {
                         .sparks
                         .get_or_load(&self.wb, si, self.doc_gen, self.workspace.wb_epoch, &sp);
                     let p = painter.with_clip_rect(clip);
-                    spark_view::draw(&p, rect, &sp, &vals);
+                    spark_view::draw_with_palette(&p, rect, &sp, &vals, grid_pal);
                 }
             }
             for (rect, clip, mark) in &self.caches.cf_inputs.grid.viewport.extra_icons {
@@ -1982,12 +1984,13 @@ impl SheetApp {
                 .at(self.sel.0, self.sel.1)
                 .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
             if (qr1, qc1, qr2, qc2) != (ar1, ac1, ar2, ac2) {
-                let alpha = match grid_pal.theme {
+                let canvas_pal = grid_pal.canvas_ui_palette();
+                let alpha = match canvas_pal.theme {
                     theme::AppTheme::HighContrast => 0.22,
                     theme::AppTheme::Dark => 0.18,
                     _ => 0.13,
                 };
-                let tint = grid_pal.accent.gamma_multiply(alpha);
+                let tint = canvas_pal.accent.gamma_multiply(alpha);
                 let root_clip = painter.clip_rect();
                 let mut parts: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(4);
                 // 抠掉活动块：上 / 下 / 左 / 右四块
@@ -2031,12 +2034,13 @@ impl SheetApp {
             .intersect(painter.clip_rect());
             if grid_area.width() > 0.0 && grid_area.height() > 0.0 {
                 let pt = painter.with_clip_rect(grid_area);
-                let alpha = match grid_pal.theme {
+                let canvas_pal = grid_pal.canvas_ui_palette();
+                let alpha = match canvas_pal.theme {
                     theme::AppTheme::HighContrast => 0.20,
                     theme::AppTheme::Dark => 0.16,
                     _ => 0.11,
                 };
-                let spot_col = grid_pal.accent.gamma_multiply(alpha);
+                let spot_col = canvas_pal.accent.gamma_multiply(alpha);
                 let (ar1, ac1, ar2, ac2) = self
                     .caches.cf_inputs
                     .merges
@@ -2196,7 +2200,7 @@ impl SheetApp {
                     } else {
                         0.0
                     };
-                    let accent = grid_pal.accent;
+                    let accent = grid_pal.canvas_ui_palette().accent;
                     let ants_bg = grid_pal.grid_bg;
                     for (qraw, grid_vis, [edge_l, edge_r, edge_t, edge_b]) in
                         selection_quads(&view, root_clip, (cr1, cc1, cr2, cc2))
@@ -2325,6 +2329,7 @@ impl SheetApp {
             .intersect(painter.clip_rect());
         let sel_quads = selection_quads(&view, painter.clip_rect(), (er1, ec1, er2, ec2));
         if !sel_quads.is_empty() {
+            let sel_canvas_pal = grid_pal.canvas_ui_palette();
             if !(grid_editing && self.is_on_edit_origin() && single_editor_cell) {
                 for &(qraw, qclip, edges) in &sel_quads {
                     let qp = painter.with_clip_rect(qclip);
@@ -2333,11 +2338,11 @@ impl SheetApp {
                         qp.rect_stroke(
                             qraw,
                             rounding,
-                            Stroke::new(2.0_f32, grid_pal.accent),
+                            Stroke::new(2.0_f32, sel_canvas_pal.accent),
                             egui::StrokeKind::Inside,
                         );
                     } else {
-                        draw_selection_quad_border(&qp, qraw, qclip, edges, grid_pal.accent);
+                        draw_selection_quad_border(&qp, qraw, qclip, edges, sel_canvas_pal.accent);
                     }
                 }
                 // 若选中格含批注，在 2px 选区框内侧补绘清晰的右上角批注红三角，防止被选区边框吃掉
@@ -2533,7 +2538,8 @@ impl SheetApp {
                 let halo_pad = pixel.max(1.25);
                 let handle_r = 1.5_f32;
                 let halo_r = handle_r + halo_pad * 0.5;
-                let fill_col = ui_kit::lerp_color(grid_pal.accent, grid_pal.accent_hover, hover_t);
+                let handle_canvas_pal = grid_pal.canvas_ui_palette();
+                let fill_col = ui_kit::lerp_color(handle_canvas_pal.accent, handle_canvas_pal.accent_hover, hover_t);
                 handle_painter.rect_filled(vis_handle.expand(halo_pad), halo_r, grid_pal.grid_bg);
                 handle_painter.rect_filled(vis_handle, handle_r, fill_col);
             }
@@ -2576,8 +2582,9 @@ impl SheetApp {
                             None
                         };
                         if let Some((pv, is_clear)) = preview {
+                            let pv_canvas_pal = grid_pal.canvas_ui_palette();
                             if is_clear {
-                                let tm = grid_pal.text_muted;
+                                let tm = pv_canvas_pal.text_muted;
                                 painter.rect_filled(pv, 0.0, Color32::from_rgba_unmultiplied(tm.r(), tm.g(), tm.b(), 64));
                                 self.status = "松开鼠标清除选中尾部（按 Esc 取消）".into();
                             } else {
@@ -2586,7 +2593,7 @@ impl SheetApp {
                             painter.rect_stroke(
                                 pv,
                                 0.0,
-                                Stroke::new(1.5_f32, if is_clear { grid_pal.text_muted } else { grid_pal.accent }),
+                                Stroke::new(1.5_f32, if is_clear { pv_canvas_pal.text_muted } else { pv_canvas_pal.accent }),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -2735,7 +2742,7 @@ impl SheetApp {
                         view.y.end_position(start.row.max(end.row)),
                     ),
                 );
-                let preview = Stroke::new(1.5_f32, grid_pal.accent);
+                let preview = Stroke::new(1.5_f32, grid_pal.canvas_ui_palette().accent);
                 match start.side.filter(|&s| {
                     mode != BorderBrush::Grid
                         && ((s < 2 && start.col == end.col) || (s >= 2 && start.row == end.row))
@@ -2846,7 +2853,7 @@ impl SheetApp {
                 let pointer_on_editor = pointer.is_some_and(|p| {
                     editor_hit_rect.is_some_and(|r| r.contains(p))
                 });
-                let fill_alpha = match grid_pal.theme {
+                let fill_alpha = match grid_pal.canvas_ui_palette().theme {
                     theme::AppTheme::HighContrast => 32,
                     theme::AppTheme::Dark => 28,
                     _ => 18,
@@ -2924,7 +2931,7 @@ impl SheetApp {
                     if quads.is_empty() {
                         continue;
                     }
-                    let col = ref_color(ci);
+                    let col = crate::formula_edit::references::ref_color_for_palette(ci, grid_pal);
                     let is_whole_axis = (rr1 == 0 && rr2 == 1_048_575) || (rc1 == 0 && rc2 == 16_383);
                     let caret_in_span =
                         (ed.buf[..bs].chars().count()..=ed.buf[..be].chars().count()).contains(&ed.caret);
@@ -3093,7 +3100,7 @@ impl SheetApp {
                 }
                 if local_refs.is_empty() {
                     if let Some((pr1, pc1, pr2, pc2)) = self.editor.pick_rect {
-                        let col = ref_color(0);
+                        let col = crate::formula_edit::references::ref_color_for_palette(0, grid_pal);
                         let st = egui::Stroke::new(1.5_f32, col);
                         for (qraw, qclip, edges) in split_ref_quads(pr1, pc1, pr2, pc2) {
                             let qpainter = painter.with_clip_rect(qclip);

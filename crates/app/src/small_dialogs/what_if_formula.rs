@@ -1684,17 +1684,18 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
             let hdr = |ui: &mut egui::Ui, text: &str| {
                 ui.label(
                     egui::RichText::new(text)
-                        .font(ui_kit::medium_in(egui_ctx, 11.5))
+                        .font(ui_kit::medium_in(egui_ctx, 12.0))
                         .color(pal.text_weak),
                 );
             };
+            let list_max_h = (ui.available_height() - 180.0).max(140.0);
             ui_kit::dialog_list_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let base_widgets = ui.visuals().widgets.clone();
                 ui_kit::style_list_scrollbar(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("name_mgr_scroll")
-                    .max_height(220.0)
+                    .max_height(list_max_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.visuals_mut().widgets = base_widgets;
@@ -1705,7 +1706,7 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                                     "当前工作簿尚无已定义名称。",
                                     "No defined names in this workbook yet.",
                                 ))
-                                .size(11.5)
+                                .size(12.0)
                                 .color(pal.text_weak),
                             );
                             ui.add_space(6.0);
@@ -1971,13 +1972,14 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
                         );
                     });
                 } else {
+                    let watch_max_h = (ui.available_height() - 62.0).max(160.0);
                     ui_kit::dialog_list_frame(pal).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let base_widgets = ui.visuals().widgets.clone();
                         ui_kit::style_list_scrollbar(ui);
                         egui::ScrollArea::vertical()
                             .id_salt("watch_grid_scroll")
-                            .max_height(280.0)
+                            .max_height(watch_max_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.visuals_mut().widgets = base_widgets;
@@ -1989,7 +1991,7 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
                                         let hdr = |ui: &mut egui::Ui, label: &str| {
                                             ui.label(
                                                 egui::RichText::new(label)
-                                                    .font(ui_kit::medium_in(egui_ctx, 11.5))
+                                                    .font(ui_kit::medium_in(egui_ctx, 12.0))
                                                     .color(pal.text_weak),
                                             );
                                         };
@@ -2017,6 +2019,9 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
                                     });
                             });
                     });
+                }
+                if ui_kit::footer_close(ui, tr("关闭", "Close")) {
+                    open = false;
                 }
             });
         (open, jump)

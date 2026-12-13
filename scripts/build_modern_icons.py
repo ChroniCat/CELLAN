@@ -44,10 +44,10 @@ META_RS = ROOT / "crates" / "app" / "src" / "ui_icons" / "atlas_meta.rs"
 NOTO_SC_BOLD = ROOT / "assets" / "fonts" / "subset" / "NotoSansSC-Bold.subset.ttf"
 
 MONO_COLS = 15
-MONO_ROWS = 11
+MONO_ROWS = 12
 ACCENT_COLS = 12
 
-# Exact declaration order of `pub enum Icon` in crates/app/src/ui_icons/mod.rs (165 variants).
+# Exact declaration order of `pub enum Icon` in crates/app/src/ui_icons/mod.rs (166 variants).
 ICON_ORDER: list[str] = [
     "Open", "Save", "SaveAs", "Print", "Undo", "Redo",
     "Paste", "Cut", "Copy", "Brush", "Fill", "FontColor",
@@ -78,9 +78,9 @@ ICON_ORDER: list[str] = [
     "Compare", "SyncScroll", "InvalidCircle", "PasteValues123", "StrikeThrough",
     "Spotlight", "SplitPanes", "HighlightDup", "RejectDup", "MergeSame",
     "AiSparkle", "InsertCell", "DeleteCell", "CellStyle", "FnBook",
-    "Transpose", "PasteLink", "PastePic", "NoBorder", "ColWidth",
+    "Transpose", "PasteLink", "PastePic", "NoBorder", "ColWidth", "Settings",
 ]
-assert len(ICON_ORDER) == 165, f"Expected 165 icons, got {len(ICON_ORDER)}"
+assert len(ICON_ORDER) == 166, f"Expected 166 icons, got {len(ICON_ORDER)}"
 
 # Direct Lucide 1.82.0 icon mappings (ISC / Feather MIT).
 # Icons not in this dict are custom Lucide-matched 24x24 spreadsheet SVGs below.
@@ -175,6 +175,7 @@ LUCIDE_MAP: dict[str, str] = {
     "DeleteCell": "grid-2x2-x",
     "FnBook": "book-open-text",
     "NoBorder": "grid-3x3-off",
+    "Settings": "settings",
 }
 
 

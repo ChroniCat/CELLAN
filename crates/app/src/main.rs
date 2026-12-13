@@ -4089,6 +4089,13 @@ impl SheetApp {
         if self.workspace.show_start && banner.target_doc_uid.is_some() {
             return;
         }
+        // 文档恢复侧边栏或备份中心已打开时，隐藏同源顶部恢复提示横幅，避免双份重复提示
+        if banner.tag == Some("recovery")
+            && (self.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::Recovery)
+                || self.app.backup_center.open)
+        {
+            return;
+        }
         let queued_count = self.doc.load.notice_queue.len();
         let pal = theme::palette();
         let (bg, border, accent) = match banner.level {

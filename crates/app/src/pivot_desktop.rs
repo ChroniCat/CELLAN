@@ -295,6 +295,7 @@ impl SheetApp {
             return false;
         };
         let out = crate::ui_kit::side_panel_card("pivot_external_fields", 340.0, 260.0..=520.0)
+            .with_header()
             .show(ctx, |ui, _inner_w| self.pivot_ui.desktop.show(ui, &p))
             .inner;
         if out.close_requested {
@@ -723,7 +724,7 @@ impl DesktopState {
     fn show(&mut self, ui: &mut egui::Ui, pivot: &ExternalPivot) -> DesktopPanelOutput {
         let pal = crate::theme::palette();
         let mut close_requested = false;
-        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
         crate::ui_kit::side_panel_header(
             ui,
             crate::ui_icons::Icon::Pivot,
@@ -739,164 +740,170 @@ impl DesktopState {
             },
         );
 
-        crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(&pivot.name)
-                    .font(crate::ui_kit::medium_in(ui.ctx(), crate::ui_kit::T_BODY))
-                    .color(pal.text),
-            );
-            ui.label(
-                egui::RichText::new(match pivot.cache.kind {
-                    SourceKind::WorkbookModel => "工作簿数据模型",
-                    SourceKind::Olap => "外部 OLAP 多维数据集",
-                    SourceKind::Relational => "外部数据连接",
-                    SourceKind::LinkedWorkbook => "外部工作簿数据源",
-                })
-                .size(crate::ui_kit::T_SMALL)
-                .color(pal.text_weak),
-            );
-            if !pivot.cache.connection_name.is_empty() {
-                ui.label(
-                    egui::RichText::new(&pivot.cache.connection_name)
-                        .size(crate::ui_kit::T_SMALL)
-                        .color(pal.text_muted),
-                );
-            }
-        });
-
-        crate::ui_kit::dialog_section_title(ui, "字段列表");
-        crate::ui_kit::dialog_list_frame(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let base_widgets = ui.visuals().widgets.clone();
-            crate::ui_kit::style_list_scrollbar(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("external_fields")
-                .max_height(230.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.visuals_mut().widgets = base_widgets;
-                    for field in &pivot.cache.fields {
-                        let caption = if field.measure {
-                            format!("Σ  {}", field.caption)
-                        } else {
-                            field.caption.clone()
-                        };
-                        if crate::ui_kit::selectable_item(ui, self.field == field.name, caption)
-                            .on_hover_text(&field.name)
-                            .clicked()
-                        {
-                            self.field.clone_from(&field.name);
-                        }
-                    }
-                });
-        });
-
-        crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            crate::ui_kit::dialog_section_title(ui, "操作设置");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("操作")
+        let mut run = false;
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(&pivot.name)
+                            .font(crate::ui_kit::medium_in(ui.ctx(), crate::ui_kit::T_BODY))
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        egui::RichText::new(match pivot.cache.kind {
+                            SourceKind::WorkbookModel => "工作簿数据模型",
+                            SourceKind::Olap => "外部 OLAP 多维数据集",
+                            SourceKind::Relational => "外部数据连接",
+                            SourceKind::LinkedWorkbook => "外部工作簿数据源",
+                        })
                         .size(crate::ui_kit::T_SMALL)
                         .color(pal.text_weak),
-                );
-                let mut picked_op: Option<Operation> = None;
-                crate::ui_kit::combo_box_custom(
-                    ui,
-                    "pivot_desktop_op",
-                    self.op.caption(),
-                    200.0,
-                    |ui, close| {
-                        for op in [
-                            Operation::Refresh,
-                            Operation::Layout,
-                            Operation::Drill,
-                            Operation::Slicer,
-                            Operation::Timeline,
-                            Operation::Chart,
-                        ] {
-                            if crate::ui_kit::combo_option_row(
-                                ui,
-                                op.caption(),
-                                self.op == op,
-                                188.0,
-                            )
-                            .clicked()
-                            {
-                                picked_op = Some(op);
-                                *close = true;
+                    );
+                    if !pivot.cache.connection_name.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&pivot.cache.connection_name)
+                                .size(crate::ui_kit::T_SMALL)
+                                .color(pal.text_muted),
+                        );
+                    }
+                });
+
+                crate::ui_kit::dialog_section_title(ui, "字段列表");
+                crate::ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let base_widgets = ui.visuals().widgets.clone();
+                    crate::ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("external_fields")
+                        .max_height(230.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.visuals_mut().widgets = base_widgets;
+                            for field in &pivot.cache.fields {
+                                let caption = if field.measure {
+                                    format!("Σ  {}", field.caption)
+                                } else {
+                                    field.caption.clone()
+                                };
+                                if crate::ui_kit::selectable_item(ui, self.field == field.name, caption)
+                                    .on_hover_text(&field.name)
+                                    .clicked()
+                                {
+                                    self.field.clone_from(&field.name);
+                                }
                             }
+                        });
+                });
+
+                crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    crate::ui_kit::dialog_section_title(ui, "操作设置");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("操作")
+                                .size(crate::ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                        );
+                        let mut picked_op: Option<Operation> = None;
+                        crate::ui_kit::combo_box_custom(
+                            ui,
+                            "pivot_desktop_op",
+                            self.op.caption(),
+                            200.0,
+                            |ui, close| {
+                                for op in [
+                                    Operation::Refresh,
+                                    Operation::Layout,
+                                    Operation::Drill,
+                                    Operation::Slicer,
+                                    Operation::Timeline,
+                                    Operation::Chart,
+                                ] {
+                                    if crate::ui_kit::combo_option_row(
+                                        ui,
+                                        op.caption(),
+                                        self.op == op,
+                                        188.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        picked_op = Some(op);
+                                        *close = true;
+                                    }
+                                }
+                                if !pivot.controls.is_empty()
+                                    && crate::ui_kit::combo_option_row(
+                                        ui,
+                                        Operation::Filter.caption(),
+                                        self.op == Operation::Filter,
+                                        188.0,
+                                    )
+                                    .clicked()
+                                {
+                                    picked_op = Some(Operation::Filter);
+                                    *close = true;
+                                }
+                            },
+                        );
+                        if let Some(op) = picked_op {
+                            self.op = op;
                         }
-                        if !pivot.controls.is_empty()
-                            && crate::ui_kit::combo_option_row(
+                    });
+                    if self.op == Operation::Filter {
+                        self.show_filter(ui, pivot);
+                    }
+                    if self.op == Operation::Layout {
+                        let labels: [(i32, &str); 5] = [
+                            (0, "移出报表"),
+                            (1, "行"),
+                            (2, "列"),
+                            (3, "筛选器"),
+                            (4, "值"),
+                        ];
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("字段位置")
+                                    .size(crate::ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            );
+                            crate::ui_kit::combo_box(
                                 ui,
-                                Operation::Filter.caption(),
-                                self.op == Operation::Filter,
-                                188.0,
-                            )
-                            .clicked()
-                        {
-                            picked_op = Some(Operation::Filter);
-                            *close = true;
-                        }
-                    },
-                );
-                if let Some(op) = picked_op {
-                    self.op = op;
-                }
-            });
-            if self.op == Operation::Filter {
-                self.show_filter(ui, pivot);
-            }
-            if self.op == Operation::Layout {
-                let labels: [(i32, &str); 5] = [
-                    (0, "移出报表"),
-                    (1, "行"),
-                    (2, "列"),
-                    (3, "筛选器"),
-                    (4, "值"),
-                ];
-                ui.horizontal(|ui| {
+                                "pivot_desktop_orientation",
+                                &mut self.orientation,
+                                &labels,
+                                148.0,
+                            );
+                        });
+                    }
+                    if self.op.needs_field() && !self.field.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.field)
+                                .size(crate::ui_kit::T_SMALL)
+                                .color(pal.accent),
+                        );
+                    }
+                    ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("字段位置")
+                        egui::RichText::new("字段与数值来自工作簿缓存。执行后允许本机 Excel 访问此工作簿的数据源。当前编辑将随快照送入 Excel，结果在 CELLAN 透视副本中打开。")
                             .size(crate::ui_kit::T_SMALL)
                             .color(pal.text_weak),
                     );
-                    crate::ui_kit::combo_box(
-                        ui,
-                        "pivot_desktop_orientation",
-                        &mut self.orientation,
-                        &labels,
-                        148.0,
-                    );
+                    if self.pending.is_some() {
+                        ui.spinner();
+                    }
                 });
-            }
-            if self.op.needs_field() && !self.field.is_empty() {
-                ui.label(
-                    egui::RichText::new(&self.field)
-                        .size(crate::ui_kit::T_SMALL)
-                        .color(pal.accent),
-                );
-            }
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("字段与数值来自工作簿缓存。执行后允许本机 Excel 访问此工作簿的数据源。当前编辑将随快照送入 Excel，结果在 CELLAN 透视副本中打开。")
-                    .size(crate::ui_kit::T_SMALL)
-                    .color(pal.text_weak),
-            );
-            if self.pending.is_some() {
-                ui.spinner();
-            }
-        });
 
-        let enabled = self.pending.is_none() && (!self.op.needs_field() || !self.field.is_empty());
-        let run = ui
-            .add_enabled_ui(enabled, |ui| {
-                crate::ui_kit::primary_button(ui, "允许访问数据源并应用到透视副本").clicked()
-            })
-            .inner;
+                let enabled = self.pending.is_none() && (!self.op.needs_field() || !self.field.is_empty());
+                run = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        crate::ui_kit::primary_button(ui, "允许访问数据源并应用到透视副本").clicked()
+                    })
+                    .inner;
+            });
         DesktopPanelOutput {
             run,
             close_requested,

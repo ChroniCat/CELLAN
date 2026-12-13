@@ -133,13 +133,13 @@ fn pivot_checklist_row(
     if let Some(or) = only_resp {
         let oh = or.hovered();
         let bg = if oh { pal.accent } else { pal.accent_tint };
-        let fg = if oh { Color32::WHITE } else { pal.accent };
-        ui.painter().rect_filled(only_rect, 8.5, bg);
+        let fg = if oh { pal.on_accent() } else { pal.accent };
+        ui.painter().rect_filled(only_rect, 8.0, bg);
         ui.painter().text(
             only_rect.center(),
             Align2::CENTER_CENTER,
             only_lbl,
-            FontId::proportional(10.0),
+            FontId::proportional(11.0),
             fg,
         );
         only_clicked = or
@@ -149,7 +149,7 @@ fn pivot_checklist_row(
     } else if let Some(cnt) = count_str {
         let g = ui.painter().layout_no_wrap(
             cnt.to_owned(),
-            FontId::proportional(10.5),
+            FontId::proportional(11.0),
             pal.text_muted,
         );
         let cw = g.size().x;

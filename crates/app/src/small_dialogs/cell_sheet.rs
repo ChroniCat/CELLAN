@@ -1391,11 +1391,12 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                         r.vert_align = if r.vert_align == 2 { 0 } else { 2 };
                     });
                 }
-                if ui
-                    .color_edit_button_srgb(&mut d.color)
-                    .on_hover_text(tr("选中文字颜色", "Selected text color"))
-                    .changed()
-                {
+                if ui_kit::color_swatch_picker(
+                    ui,
+                    "rich_text_dlg_color",
+                    &mut d.color,
+                    tr("选中文字颜色", "Selected text color"),
+                ) {
                     sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
                         r.color = Some(d.color)
                     });
@@ -1460,7 +1461,16 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                         };
                         let col = run
                             .color
-                            .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+                            .map(|c| {
+                                let raw = Color32::from_rgb(c[0], c[1], c[2]);
+                                if pal.theme.is_dark()
+                                    && crate::theme::contrast_ratio(raw, pal.card_bg) < 3.0
+                                {
+                                    def_col
+                                } else {
+                                    raw
+                                }
+                            })
                             .unwrap_or(def_col);
                         job.append(
                             &run.text,
@@ -2229,16 +2239,16 @@ pub(crate) fn symbol_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                         for &(sy, zh_tip, en_tip) in list {
-                                            if ui_kit::dialog_chip(
+                                            let tip = if en { en_tip } else { zh_tip };
+                                            let r = ui_kit::tile_button(
                                                 ui,
-                                                false,
-                                                sy,
-                                                false,
-                                                26.0,
-                                                if en { en_tip } else { zh_tip },
-                                            )
-                                            .clicked()
-                                            {
+                                                egui::RichText::new(sy).size(13.0).color(pal.text),
+                                                [34.0, 28.0],
+                                                pal.card_bg,
+                                                Stroke::new(1.0_f32, pal.card_border),
+                                            );
+                                            ui_kit::a11y_name(&r, tip, true, None);
+                                            if r.on_hover_text(tip).clicked() {
                                                 insert = sy.chars().next();
                                             }
                                         }
@@ -2450,14 +2460,13 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
                             ui.spacing_mut().item_spacing.y = 4.0;
                             for (i, v) in views.iter().enumerate() {
                                 ui.horizontal(|ui| {
-                                    let mark = if active == Some(i) { "● " } else { "　" };
-                                    if ui_kit::selectable_item(
-                                        ui,
-                                        active == Some(i),
-                                        format!("{mark}{}", v.name),
-                                    )
-                                        .clicked()
-                                    {
+                                    let is_cur = active == Some(i);
+                                    let (dot_r, _) =
+                                        ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::hover());
+                                    if is_cur {
+                                        ui.painter().circle_filled(dot_r.center(), 3.5, pal.accent);
+                                    }
+                                    if ui_kit::selectable_item(ui, is_cur, &v.name).clicked() {
                                         pick = Some(i);
                                     }
                                     let detail = if en {

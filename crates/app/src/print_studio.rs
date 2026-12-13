@@ -521,8 +521,19 @@ fn paint_margin_guide_lines(
     let rx = pr.max.x - margins[1] * 72.0 * s_pt;
     let ty = pr.min.y + margins[2] * 72.0 * s_pt;
     let by = pr.max.y - margins[3] * 72.0 * s_pt;
-    let guide_col = Color32::from_rgba_unmultiplied(37, 99, 235, 165);
-    let guide_stroke = Stroke::new(1.0f32, guide_col);
+    let pal = crate::theme::palette();
+    let (guide_col, guide_w) = if pal.theme == crate::theme::AppTheme::HighContrast {
+        (Color32::from_rgb(0, 56, 168), 1.5_f32)
+    } else {
+        let light_acc =
+            crate::theme::palette_for_accent(crate::theme::AppTheme::Light, pal.accent_preset)
+                .accent;
+        (
+            Color32::from_rgba_unmultiplied(light_acc.r(), light_acc.g(), light_acc.b(), 190),
+            1.0_f32,
+        )
+    };
+    let guide_stroke = Stroke::new(guide_w, guide_col);
     gp.add(egui::Shape::dashed_line(
         &[Pos2::new(lx, pr.min.y), Pos2::new(lx, pr.max.y)],
         guide_stroke,

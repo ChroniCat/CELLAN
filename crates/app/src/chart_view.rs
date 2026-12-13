@@ -39,9 +39,22 @@ fn rgba(c: [u8; 3], a: u8) -> Color32 {
 }
 
 #[inline]
+fn effective_custom_rgb(c: [u8; 3], th: &ChartThemeSpec) -> [u8; 3] {
+    if !th.is_dark {
+        return c;
+    }
+    if crate::theme::contrast_ratio(rgb(c), rgb(th.plot_bg)) < 3.0 {
+        let is_hc = crate::theme::current_theme() == crate::theme::AppTheme::HighContrast;
+        lift_color_for_dark_surface(c, is_hc)
+    } else {
+        c
+    }
+}
+
+#[inline]
 fn effective_series_rgb(chart: &Chart, th: &ChartThemeSpec, idx: usize) -> [u8; 3] {
     if let Some(c) = chart.series.get(idx).and_then(|s| s.color) {
-        return c;
+        return effective_custom_rgb(c, th);
     }
     th.palette[idx % th.palette.len()]
 }
@@ -155,13 +168,8 @@ fn single_end_bar_corner_radius(
 }
 
 #[inline]
-fn contrast_text_color(bg: Color32) -> Color32 {
-    let lum = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
-    if lum > 155.0 {
-        Color32::from_rgb(15, 23, 42)
-    } else {
-        Color32::WHITE
-    }
+pub(crate) fn contrast_text_color(bg: Color32) -> Color32 {
+    crate::theme::best_contrast_ink(bg, Color32::from_rgb(11, 15, 25), Color32::WHITE)
 }
 
 fn series_label_name(s: &Series, si: usize) -> String {
@@ -416,18 +424,30 @@ fn invert_monochrome_for_dark(c: [u8; 3], high_contrast: bool) -> [u8; 3] {
 
 /// 解析渲染时生效的图表配色：
 /// - 在浅色 / 护眼模式下严格保留全部 8 套出版主题原色；
-/// - 在深色 / 高对比模式下，保留 `DarkBi` 原样不变，将所有 7 套浅色图表主题的卡片、
-///   绘图区、网格、坐标轴、文本及过暗系列色优雅适配至深色画布；
-/// - SVG / PDF / OOXML 导出与打印仍直接调用 `sheetcore::chart_engine::theme_spec`，
-///   不受界面深色模式影响，确保导出出版纯净性。
-pub(crate) fn effective_chart_theme_for_id(
+/// - 在深色模式（`dark_canvas == true`）下，保留 `DarkBi` 原样不变，将所有 7 套浅色图表主题优雅适配至深色画布；
+///   当深色模式启用白纸画布（`dark_canvas == false`）且图表背景透明时，保持浅色可读文字与坐标轴，避免白底白字；
+/// - 在高对比度模式下，包括 `DarkBi` 在内的所有主题统一提升文字、边框、坐标轴与系列色对比度；
+/// - SVG / PDF / OOXML 导出与打印仍直接调用 `sheetcore::chart_engine::theme_spec`，不受界面主题影响。
+pub(crate) fn effective_chart_theme_for_surface(
     theme_id: ChartThemeId,
     transparent_bg: bool,
+    pal: crate::theme::ThemePalette,
+    dark_canvas: bool,
 ) -> ChartThemeSpec {
     let mut th = theme_spec(theme_id);
-    let pal = crate::theme::palette();
-    if pal.theme.is_dark() && !th.is_dark {
-        let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    if is_hc && th.is_dark {
+        // Keep DarkBi canvas/palette identity intact while lifting low-contrast secondary text, axis & border in HC.
+        th.border = [pal.card_border.r(), pal.card_border.g(), pal.card_border.b()];
+        th.axis_line = [224, 224, 224];
+        th.subtitle_fg = [pal.text_weak.r(), pal.text_weak.g(), pal.text_weak.b()];
+        th.text_fg = [pal.text.r(), pal.text.g(), pal.text.b()];
+        th.muted_fg = [pal.text_weak.r(), pal.text_weak.g(), pal.text_weak.b()];
+        return th;
+    }
+    let should_adapt_dark =
+        pal.theme.is_dark() && !th.is_dark && !(transparent_bg && !dark_canvas);
+    if should_adapt_dark {
         if is_hc {
             let bg_c = if transparent_bg { pal.grid_bg } else { pal.card_bg };
             let plot_c = if transparent_bg {
@@ -438,9 +458,9 @@ pub(crate) fn effective_chart_theme_for_id(
             th.bg = [bg_c.r(), bg_c.g(), bg_c.b()];
             th.plot_bg = [plot_c.r(), plot_c.g(), plot_c.b()];
             th.border = [pal.card_border.r(), pal.card_border.g(), pal.card_border.b()];
-            th.grid = [96, 96, 96];
-            th.minor_grid = [58, 58, 58];
-            th.axis_line = [210, 210, 210];
+            th.grid = [110, 110, 110];
+            th.minor_grid = [68, 68, 68];
+            th.axis_line = [224, 224, 224];
         } else {
             // Use the inspector surface for cards, keep authored tints for themed
             // cards and leave transparent charts on the grid.
@@ -515,15 +535,33 @@ pub(crate) fn effective_chart_theme_for_id(
     th
 }
 
+pub(crate) fn effective_chart_theme_for_id(
+    theme_id: ChartThemeId,
+    transparent_bg: bool,
+) -> ChartThemeSpec {
+    let pal = crate::theme::palette();
+    effective_chart_theme_for_surface(theme_id, transparent_bg, pal, pal.is_dark_canvas())
+}
+
+#[cfg(test)]
 fn effective_chart_theme(chart: &Chart) -> ChartThemeSpec {
     effective_chart_theme_for_id(chart.style.theme, chart.style.transparent_bg)
+}
+
+fn effective_chart_theme_on(chart: &Chart, dark_canvas: bool) -> ChartThemeSpec {
+    effective_chart_theme_for_surface(
+        chart.style.theme,
+        chart.style.transparent_bg,
+        crate::theme::palette(),
+        dark_canvas,
+    )
 }
 
 #[inline]
 fn chart_title_font(ctx: Option<&egui::Context>) -> FontId {
     ctx.map_or_else(
-        || FontId::proportional(14.5),
-        |c| crate::ui_kit::ui_bold_in(c, 14.5),
+        || FontId::proportional(14.0),
+        |c| crate::ui_kit::ui_bold_in(c, 14.0),
     )
 }
 
@@ -559,8 +597,8 @@ fn chart_axis_title_font(ctx: Option<&egui::Context>) -> FontId {
 #[inline]
 fn chart_emphasis_small_font(ctx: Option<&egui::Context>) -> FontId {
     ctx.map_or_else(
-        || FontId::proportional(10.0),
-        |c| crate::ui_kit::medium_in(c, 10.0),
+        || FontId::proportional(11.0),
+        |c| crate::ui_kit::medium_in(c, 11.0),
     )
 }
 
@@ -1347,7 +1385,14 @@ pub(crate) fn compute_chart_layout_in(
     chart: &Chart,
     sys: DateSystem,
 ) -> ChartLayout {
-    compute_chart_layout_in_hashed(painter, rect, chart, sys, chart.content_hash())
+    compute_chart_layout_in_hashed(
+        painter,
+        rect,
+        chart,
+        sys,
+        chart.content_hash(),
+        crate::theme::palette().is_dark_canvas(),
+    )
 }
 
 fn compute_chart_layout_in_hashed(
@@ -1356,13 +1401,14 @@ fn compute_chart_layout_in_hashed(
     chart: &Chart,
     sys: DateSystem,
     content_hash: u64,
+    dark_canvas: bool,
 ) -> ChartLayout {
     let key = LayoutCacheKey {
         chart_uid: chart.uid.raw(),
         content_hash,
         size_q: quantize_size(rect.size()),
         date_sys: sys,
-        app_theme: crate::theme::current_theme() as u8,
+        app_theme: (crate::theme::current_theme() as u8) | if dark_canvas { 0x80 } else { 0 },
         is_en: crate::i18n::is_en(),
         has_painter: painter.is_some(),
         fonts_gen: crate::system_fonts::generation(),
@@ -1387,7 +1433,8 @@ fn compute_chart_layout_in_hashed(
     #[cfg(test)]
     bump_counter(|c| c.layout_builds += 1);
     let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
-    let local_layout = compute_chart_layout_uncached(painter, local_rect, chart, sys, content_hash);
+    let local_layout =
+        compute_chart_layout_uncached(painter, local_rect, chart, sys, content_hash, dark_canvas);
     LAYOUT_CACHE.with(|cell| {
         let mut list = cell.borrow_mut();
         if list.len() >= LAYOUT_CACHE_CAP {
@@ -1407,6 +1454,7 @@ fn compute_chart_layout_uncached(
     chart: &Chart,
     sys: DateSystem,
     content_hash: u64,
+    dark_canvas: bool,
 ) -> ChartLayout {
     let ctx_opt = painter.map(|p| p.ctx());
     let mut inner = rect.shrink(10.0);
@@ -1442,7 +1490,7 @@ fn compute_chart_layout_uncached(
         inner.max.y -= 18.0;
     }
 
-    let th = effective_chart_theme(chart);
+    let th = effective_chart_theme_on(chart, dark_canvas);
     let mut legend_items = Vec::new();
     let show_legend = chart.legend && !chart.series.is_empty() && !matches!(chart.kind, ChartKind::Unknown);
     if show_legend {
@@ -1475,7 +1523,7 @@ fn compute_chart_layout_uncached(
                         .point_colors
                         .iter()
                         .find(|&&(pi, _)| pi == i)
-                        .map(|&(_, c)| rgb(c))
+                        .map(|&(_, c)| rgb(effective_custom_rgb(c, &th)))
                         .unwrap_or_else(|| rgb(th.palette[i % th.palette.len()]));
                     raw_entries.push((i, label, color, false, true, LegendSwatch::Box));
                     if raw_entries.len() >= 12 {
@@ -1800,6 +1848,22 @@ pub fn build_chart_shapes_in(
     chart: &Chart,
     sys: DateSystem,
 ) -> Vec<egui::Shape> {
+    build_chart_shapes_for_surface(
+        painter,
+        rect,
+        chart,
+        sys,
+        crate::theme::palette().is_dark_canvas(),
+    )
+}
+
+pub fn build_chart_shapes_for_surface(
+    painter: &egui::Painter,
+    rect: Rect,
+    chart: &Chart,
+    sys: DateSystem,
+    dark_canvas: bool,
+) -> Vec<egui::Shape> {
     if rect.width() < 48.0 || rect.height() < 36.0 {
         return Vec::new();
     }
@@ -1808,11 +1872,11 @@ pub fn build_chart_shapes_in(
         shapes: Vec::with_capacity(64),
     };
     if chart.rotation.rem_euclid(360 * 60_000) == 0 {
-        paint_chart_into(&mut cv, rect, chart, sys);
+        paint_chart_into(&mut cv, rect, chart, sys, dark_canvas);
         return cv.shapes;
     }
     let (local, rotation) = chart_local_rect(rect, chart);
-    paint_chart_into(&mut cv, local, chart, sys);
+    paint_chart_into(&mut cv, local, chart, sys, dark_canvas);
     rotate_shapes(painter, cv.shapes, rect.center(), rotation)
 }
 
@@ -1846,8 +1910,26 @@ pub fn paint_chart(painter: &egui::Painter, rect: Rect, chart: &Chart) {
     }
 }
 
-fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: DateSystem) {
-    let th = effective_chart_theme(chart);
+pub fn paint_chart_for_surface(
+    painter: &egui::Painter,
+    rect: Rect,
+    chart: &Chart,
+    dark_canvas: bool,
+) {
+    let shapes = build_chart_shapes_for_surface(painter, rect, chart, DateSystem::D1900, dark_canvas);
+    if !shapes.is_empty() {
+        painter.extend(shapes);
+    }
+}
+
+fn paint_chart_into(
+    cv: &mut ChartCanvas<'_>,
+    rect: Rect,
+    chart: &Chart,
+    sys: DateSystem,
+    dark_canvas: bool,
+) {
+    let th = effective_chart_theme_on(chart, dark_canvas);
     let cr = 6.0f32;
     if !chart.style.transparent_bg {
         if chart.style.show_card_shadow {
@@ -1878,7 +1960,7 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
     }
 
     let content_hash = chart.content_hash();
-    let layout = compute_chart_layout_in_hashed(Some(cv.painter), rect, chart, sys, content_hash);
+    let layout = compute_chart_layout_in_hashed(Some(cv.painter), rect, chart, sys, content_hash, dark_canvas);
     let ctx = cv.painter.ctx();
 
     // 预计算右上角首末变化徽章几何，以便主标题避让不重叠
@@ -1951,10 +2033,10 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
         );
     }
     if let Some((badge_r, badge_col, txt, badge_font)) = growth_badge {
-        cv.rect_filled(badge_r, 9.5, rgba(badge_col, 34));
+        cv.rect_filled(badge_r, 8.0, rgba(badge_col, 34));
         cv.rect_stroke(
             badge_r,
-            9.5,
+            8.0,
             Stroke::new(1.0_f32, rgba(badge_col, 130)),
             egui::StrokeKind::Inside,
         );
@@ -2236,6 +2318,7 @@ fn paint_reference_lines(
     cv: &mut ChartCanvas<'_>,
     plot: Rect,
     chart: &Chart,
+    th: &ChartThemeSpec,
     sc1: &AxisScale,
     sc2: &AxisScale,
     primary_vals: &[f64],
@@ -2249,18 +2332,19 @@ fn paint_reference_lines(
         let Some(res) = resolve_reference_line(rl, vals) else {
             continue;
         };
-        let c = rgb(rl.color);
+        let eff_rgb = effective_custom_rgb(rl.color, th);
+        let c = rgb(eff_rgb);
         match res {
             ResolvedRefLine::Line { value, label } => {
-                let y = plot.max.y - plot.height() * sc.norm(value);
+                let y = (plot.max.y - plot.height() * sc.norm(value)).round() + 0.5;
                 cv.dashed_segment(
                     Pos2::new(plot.min.x, y),
                     Pos2::new(plot.max.x, y),
                     Stroke::new(1.5_f32, c),
                     rl.dash,
                 );
-                let pill_pos = Pos2::new(plot.max.x - 4.0, (y - 3.0).max(plot.min.y + 11.0));
-                cv.text(pill_pos, Align2::RIGHT_BOTTOM, label, FontId::proportional(10.0), c);
+                let pill_pos = Pos2::new(plot.max.x - 4.0, (y - 3.0).max(plot.min.y + 12.0));
+                cv.text(pill_pos, Align2::RIGHT_BOTTOM, label, FontId::proportional(11.0), c);
             }
             ResolvedRefLine::Band { low, high, label } => {
                 let y1 = plot.max.y - plot.height() * sc.norm(high);
@@ -2269,11 +2353,11 @@ fn paint_reference_lines(
                     Pos2::new(plot.min.x, y1.min(y2)),
                     Pos2::new(plot.max.x, y1.max(y2)),
                 );
-                cv.rect_filled(br, 0.0, rgba(rl.color, 26));
+                cv.rect_filled(br, 0.0, rgba(eff_rgb, 26));
                 cv.dashed_segment(
                     Pos2::new(br.min.x, br.min.y),
                     Pos2::new(br.max.x, br.min.y),
-                    Stroke::new(1.0_f32, rgba(rl.color, 130)),
+                    Stroke::new(1.0_f32, rgba(eff_rgb, 130)),
                     LineDash::Dot,
                 );
                 cv.dashed_segment(
@@ -2633,7 +2717,7 @@ fn paint_cartesian(
                 .filter(|(_, s)| s.secondary)
                 .flat_map(|(_, s)| s.vals.iter().copied())
                 .collect();
-            paint_reference_lines(cv, plot, chart, sc1, sc2, &primary_vals, &secondary_vals);
+            paint_reference_lines(cv, plot, chart, th, sc1, sc2, &primary_vals, &secondary_vals);
         }
         if let Some(sink) = layers_out.as_deref_mut() {
             sink.bg_shapes.extend(cv.shapes.drain(bg_start..));
@@ -4085,7 +4169,7 @@ fn paint_funnel(
                 " · ",
             );
             if !full.is_empty() {
-                let font = FontId::proportional(10.5);
+                let font = FontId::proportional(11.0);
                 let (trunc, _) = truncate_to_width(Some(cv.painter), &full, &font, avail_right);
                 cv.text(Pos2::new(right_x, cy), Align2::LEFT_CENTER, trunc, font, rgb(th.text_fg));
             }
@@ -5471,7 +5555,7 @@ fn paint_pie(
                 .point_colors
                 .iter()
                 .find(|&&(pi, _)| pi == i)
-                .map(|&(_, c)| rgb(c))
+                .map(|&(_, c)| rgb(effective_custom_rgb(c, th)))
                 .unwrap_or_else(|| rgb(th.palette[i % th.palette.len()]));
             let is_dimmed = focus.is_some_and(|f| !f.is_focused_slice(i));
             let color = focus.map_or(base_color, |f| f.apply_slice_color(i, base_color));
@@ -5725,6 +5809,31 @@ pub fn paint_chart_interactive_overlay(
     selected: bool,
     sys: DateSystem,
 ) -> ChartInteractionOut {
+    paint_chart_interactive_overlay_for_surface(
+        painter,
+        rect,
+        chart,
+        pointer_pos,
+        clicked_pos,
+        double_clicked_pos,
+        selected,
+        sys,
+        crate::theme::palette().is_dark_canvas(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_chart_interactive_overlay_for_surface(
+    painter: &egui::Painter,
+    rect: Rect,
+    chart: &Chart,
+    pointer_pos: Option<Pos2>,
+    clicked_pos: Option<Pos2>,
+    double_clicked_pos: Option<Pos2>,
+    selected: bool,
+    sys: DateSystem,
+    dark_canvas: bool,
+) -> ChartInteractionOut {
     let mut bar_hovered = false;
     let mut bar_action = None;
     if selected && rect.width() >= 60.0 && rect.height() >= 45.0 && !matches!(chart.kind, ChartKind::Unknown) {
@@ -5742,6 +5851,7 @@ pub fn paint_chart_interactive_overlay(
             double_clicked_pos,
             suppress_tooltip,
             sys,
+            dark_canvas,
         )
     } else {
         let (local, rotation) = chart_local_rect(rect, chart);
@@ -5760,6 +5870,7 @@ pub fn paint_chart_interactive_overlay(
             double_clicked_pos.map(into_local),
             suppress_tooltip,
             sys,
+            dark_canvas,
         );
         let overlay = painter
             .ctx()
@@ -5786,19 +5897,20 @@ fn paint_chart_quick_bar(
     pointer_pos: Option<Pos2>,
     clicked_pos: Option<Pos2>,
 ) -> (bool, Option<ChartQuickAction>) {
+    let tr = crate::i18n::pick;
     let pills: &[(&str, ChartQuickAction)] = &[
-        ("主题", ChartQuickAction::CycleTheme),
-        ("行列", ChartQuickAction::SwitchRowCol),
-        ("标签", ChartQuickAction::ToggleLabels),
-        ("趋势", ChartQuickAction::ToggleTrendline),
-        ("设计", ChartQuickAction::OpenStudio),
-        ("图片", ChartQuickAction::CopyPicture),
-        ("旋转", ChartQuickAction::Rotate),
-        ("置顶", ChartQuickAction::BringToFront),
-        ("置底", ChartQuickAction::SendToBack),
+        (tr("主题", "Theme"), ChartQuickAction::CycleTheme),
+        (tr("行列", "Switch"), ChartQuickAction::SwitchRowCol),
+        (tr("标签", "Labels"), ChartQuickAction::ToggleLabels),
+        (tr("趋势", "Trend"), ChartQuickAction::ToggleTrendline),
+        (tr("设计", "Studio"), ChartQuickAction::OpenStudio),
+        (tr("图片", "Copy PNG"), ChartQuickAction::CopyPicture),
+        (tr("旋转", "Rotate"), ChartQuickAction::Rotate),
+        (tr("置顶", "Front"), ChartQuickAction::BringToFront),
+        (tr("置底", "Back"), ChartQuickAction::SendToBack),
         ("SVG", ChartQuickAction::ExportSvg),
-        ("复制", ChartQuickAction::Duplicate),
-        ("删除", ChartQuickAction::Delete),
+        (tr("复制", "Duplicate"), ChartQuickAction::Duplicate),
+        (tr("删除", "Delete"), ChartQuickAction::Delete),
     ];
     let pill_font = crate::ui_kit::medium_in(painter.ctx(), 11.0);
     let pill_h = 22.0f32;
@@ -5882,11 +5994,12 @@ fn paint_chart_quick_bar(
             if qshadow != egui::epaint::Shadow::NONE {
                 p.add(qshadow.as_shape(bar_r, 6.0));
             }
-            p.rect_filled(bar_r, 6.0, Color32::from_rgba_unmultiplied(24, 34, 52, 236));
+            let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+            p.rect_filled(bar_r, 6.0, pal.dialog_bg);
             p.rect_stroke(
                 bar_r,
                 6.0,
-                Stroke::new(1.0_f32, Color32::from_rgb(70, 92, 128)),
+                Stroke::new(if is_hc { 1.5_f32 } else { 1.0_f32 }, pal.card_border),
                 egui::StrokeKind::Inside,
             );
             let labels_active = chart_has_visible_data_labels(chart);
@@ -5897,24 +6010,38 @@ fn paint_chart_quick_bar(
                 let hov = resp.hovered() || pointer_pos.is_some_and(|pt| r.contains(pt));
                 let active = (act == ChartQuickAction::ToggleLabels && labels_active)
                     || (act == ChartQuickAction::ToggleTrendline && trend_active);
-                if hov {
-                    let bg = if act == ChartQuickAction::Delete {
-                        Color32::from_rgb(200, 56, 56)
+                let is_del = act == ChartQuickAction::Delete;
+                let (bg, fg, border_opt) = if hov {
+                    if is_del {
+                        (Some(pal.err_fg), pal.on_err(), is_hc.then_some(pal.err_fg))
                     } else {
-                        Color32::from_rgb(56, 110, 210)
-                    };
-                    p.rect_filled(r, 4.0, bg);
+                        (Some(pal.accent), pal.on_accent(), is_hc.then_some(pal.accent))
+                    }
+                } else if active {
+                    (
+                        Some(pal.accent_tint),
+                        if is_hc { pal.text } else { pal.accent },
+                        Some(if is_hc { pal.accent } else { pal.accent_border() }),
+                    )
+                } else {
+                    (None, if is_del { pal.err_fg } else { pal.text }, None)
+                };
+                if let Some(bg_c) = bg {
+                    p.rect_filled(r, 4.0, bg_c);
+                }
+                if let Some(bd_c) = border_opt {
+                    p.rect_stroke(r, 4.0, Stroke::new(1.0_f32, bd_c), egui::StrokeKind::Inside);
+                }
+                if hov {
                     hovered = true;
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                } else if active {
-                    p.rect_filled(r, 4.0, Color32::from_rgb(42, 84, 160));
                 }
                 p.text(
                     r.center(),
                     Align2::CENTER_CENTER,
                     lbl,
                     pill_font.clone(),
-                    Color32::WHITE,
+                    fg,
                 );
                 if resp.clicked() || clicked_pos.is_some_and(|pt| r.contains(pt)) {
                     action = Some(act);
@@ -7039,6 +7166,7 @@ fn paint_chart_overlay_local(
     double_clicked_pos: Option<Pos2>,
     suppress_tooltip: bool,
     sys: DateSystem,
+    dark_canvas: bool,
 ) -> ChartInteractionOut {
     let mut out = ChartInteractionOut::default();
     if rect.width() < 60.0 || rect.height() < 45.0 || matches!(chart.kind, ChartKind::Unknown) {
@@ -7069,8 +7197,8 @@ fn paint_chart_overlay_local(
     }
 
     let content_hash = chart.content_hash();
-    let layout = compute_chart_layout_in_hashed(Some(painter), rect, chart, sys, content_hash);
-    let th = effective_chart_theme(chart);
+    let layout = compute_chart_layout_in_hashed(Some(painter), rect, chart, sys, content_hash, dark_canvas);
+    let th = effective_chart_theme_on(chart, dark_canvas);
     let supports_focus = chart_supports_series_focus(chart);
 
     // 1. 双击标题判定
@@ -7289,10 +7417,16 @@ fn paint_hover_tooltip(
                     Vec2::new(t.w, t.h),
                 );
                 if r.contains(pp) {
-                    painter.rect_stroke(r, 3.0, Stroke::new(2.0_f32, Color32::WHITE), egui::StrokeKind::Inside);
+                    let tile_col = rgb(th.palette[i % th.palette.len()]);
+                    painter.rect_stroke(
+                        r,
+                        3.0,
+                        Stroke::new(2.0_f32, contrast_text_color(tile_col)),
+                        egui::StrokeKind::Inside,
+                    );
                     header = t.label.clone();
                     rows.push((
-                        Some(rgb(th.palette[i % th.palette.len()])),
+                        Some(tile_col),
                         format!("{} ({})", format_chart_number(t.value, &fmt, sys), format_percent(t.share)),
                         true,
                     ));
@@ -7767,15 +7901,23 @@ fn paint_hover_tooltip(
         return;
     }
     let pal = crate::theme::palette();
-    let bg = if th.is_dark {
+    let bg = if pal.theme == crate::theme::AppTheme::HighContrast {
+        pal.dialog_bg
+    } else if th.is_dark == pal.theme.is_dark() {
+        Color32::from_rgba_unmultiplied(pal.dialog_bg.r(), pal.dialog_bg.g(), pal.dialog_bg.b(), 248)
+    } else if th.is_dark {
         Color32::from_rgba_unmultiplied(15, 23, 42, 244)
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, 248)
     };
-    let border = rgb(th.border);
+    let border = if pal.theme == crate::theme::AppTheme::HighContrast {
+        pal.card_border
+    } else {
+        rgb(th.border)
+    };
     let fg = rgb(th.title_fg);
     let row_fg = rgb(th.text_fg);
-    let font_h = crate::ui_kit::medium_in(painter.ctx(), 11.5);
+    let font_h = crate::ui_kit::medium_in(painter.ctx(), 12.0);
     let font_r_em = crate::ui_kit::medium_in(painter.ctx(), 11.0);
     let font_r = FontId::proportional(11.0);
     let max_tip_w = (card.width() - 12.0).clamp(110.0, 260.0);
@@ -9333,5 +9475,18 @@ mod tests {
                 wl.len()
             );
         });
+    }
+
+    #[test]
+    fn contrast_text_color_meets_wcag_aa_across_all_palette_colors() {
+        for &c in &PALETTE {
+            let bg = Color32::from_rgb(c[0], c[1], c[2]);
+            let fg = contrast_text_color(c);
+            let cr = crate::theme::contrast_ratio(fg, bg);
+            assert!(
+                cr >= 4.5,
+                "chart palette {c:?}: contrast_text_color chose {fg:?} with contrast {cr:.2} < 4.5"
+            );
+        }
     }
 }

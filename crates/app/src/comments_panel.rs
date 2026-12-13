@@ -74,18 +74,18 @@ pub(crate) fn comment_surface_palette(
                 body_bg: Color32::from_rgb(228, 243, 232),
                 header_bg: Color32::from_rgb(210, 234, 217),
                 border: Color32::from_rgb(118, 182, 142),
-                header_fg: Color32::from_rgb(22, 114, 64),
+                header_fg: Color32::from_rgb(14, 102, 52),
                 badge_bg: Color32::from_rgb(204, 231, 212),
-                badge_fg: Color32::from_rgb(22, 114, 64),
+                badge_fg: Color32::from_rgb(14, 102, 52),
                 accent_bar: Color32::from_rgb(22, 148, 84),
             },
             theme::AppTheme::Light | theme::AppTheme::System => CommentSurfacePalette {
                 body_bg: Color32::from_rgb(242, 251, 245),
                 header_bg: Color32::from_rgb(224, 244, 232),
                 border: Color32::from_rgb(134, 198, 158),
-                header_fg: Color32::from_rgb(22, 128, 72),
+                header_fg: Color32::from_rgb(15, 108, 56),
                 badge_bg: Color32::from_rgb(218, 242, 228),
-                badge_fg: Color32::from_rgb(22, 128, 72),
+                badge_fg: Color32::from_rgb(15, 108, 56),
                 accent_bar: Color32::from_rgb(22, 163, 74),
             },
         },
@@ -118,7 +118,7 @@ pub(crate) fn comment_surface_palette(
                 accent_bar: pal.accent,
             },
             theme::AppTheme::Light | theme::AppTheme::System => CommentSurfacePalette {
-                body_bg: Color32::WHITE.lerp_to_gamma(pal.accent_tint, 0.34),
+                body_bg: pal.card_bg.lerp_to_gamma(pal.accent_tint, 0.34),
                 header_bg: pal.accent_tint,
                 border: pal.accent_border(),
                 header_fg: pal.accent,
@@ -213,16 +213,28 @@ pub(crate) fn author_avatar_colors(
             (Color32::from_rgb(24, 64, 62), Color32::from_rgb(52, 152, 144), Color32::from_rgb(128, 232, 222)),
         ];
         DARK_PALETTE[idx]
+    } else if pal.theme.resolve() == theme::AppTheme::EyeCare {
+        const EYECARE_PALETTE: [(Color32, Color32, Color32); 8] = [
+            (Color32::from_rgb(210, 228, 245), Color32::from_rgb(134, 182, 235), Color32::from_rgb(24, 72, 196)),
+            (Color32::from_rgb(200, 238, 218), Color32::from_rgb(104, 206, 162), Color32::from_rgb(4, 106, 76)),
+            (Color32::from_rgb(228, 224, 246), Color32::from_rgb(180, 166, 238), Color32::from_rgb(96, 36, 198)),
+            (Color32::from_rgb(244, 234, 192), Color32::from_rgb(224, 184, 82), Color32::from_rgb(132, 74, 4)),
+            (Color32::from_rgb(245, 220, 224), Color32::from_rgb(232, 150, 164), Color32::from_rgb(172, 16, 54)),
+            (Color32::from_rgb(198, 238, 242), Color32::from_rgb(98, 208, 224), Color32::from_rgb(12, 102, 128)),
+            (Color32::from_rgb(214, 222, 246), Color32::from_rgb(150, 166, 236), Color32::from_rgb(58, 48, 186)),
+            (Color32::from_rgb(196, 240, 230), Color32::from_rgb(88, 210, 190), Color32::from_rgb(13, 104, 96)),
+        ];
+        EYECARE_PALETTE[idx]
     } else {
         const LIGHT_PALETTE: [(Color32, Color32, Color32); 8] = [
             (Color32::from_rgb(219, 234, 254), Color32::from_rgb(147, 197, 253), Color32::from_rgb(29, 78, 216)),
-            (Color32::from_rgb(209, 250, 229), Color32::from_rgb(110, 231, 183), Color32::from_rgb(4, 120, 87)),
+            (Color32::from_rgb(209, 250, 229), Color32::from_rgb(110, 231, 183), Color32::from_rgb(4, 108, 78)),
             (Color32::from_rgb(237, 233, 254), Color32::from_rgb(196, 181, 253), Color32::from_rgb(109, 40, 217)),
-            (Color32::from_rgb(254, 243, 199), Color32::from_rgb(252, 211, 77), Color32::from_rgb(161, 98, 7)),
-            (Color32::from_rgb(255, 228, 230), Color32::from_rgb(253, 164, 175), Color32::from_rgb(190, 18, 60)),
-            (Color32::from_rgb(207, 250, 254), Color32::from_rgb(103, 232, 249), Color32::from_rgb(14, 116, 144)),
+            (Color32::from_rgb(254, 243, 199), Color32::from_rgb(252, 211, 77), Color32::from_rgb(138, 78, 4)),
+            (Color32::from_rgb(255, 228, 230), Color32::from_rgb(253, 164, 175), Color32::from_rgb(185, 18, 58)),
+            (Color32::from_rgb(207, 250, 254), Color32::from_rgb(103, 232, 249), Color32::from_rgb(14, 110, 138)),
             (Color32::from_rgb(224, 231, 255), Color32::from_rgb(165, 180, 252), Color32::from_rgb(67, 56, 202)),
-            (Color32::from_rgb(204, 251, 241), Color32::from_rgb(94, 234, 212), Color32::from_rgb(15, 118, 110)),
+            (Color32::from_rgb(204, 251, 241), Color32::from_rgb(94, 234, 212), Color32::from_rgb(13, 108, 100)),
         ];
         LIGHT_PALETTE[idx]
     }
@@ -2748,47 +2760,55 @@ impl SheetApp {
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            // 卡片头：作者圆形头像 + 坐标跳转 + 作者名 + 类型/状态徽标
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let avatar_author = if item.author.trim().is_empty() {
-                                    "CELLAN"
-                                } else {
-                                    item.author.as_str()
-                                };
-                                author_avatar_widget(ui, avatar_author, 20.0, pal);
-                                let loc_lbl = if self.comments_panel.scope_all_sheets {
-                                    format!("{}!{}", item.sheet_name, item.cell_addr)
-                                } else {
-                                    item.cell_addr.clone()
-                                };
-                                if mini_action_btn(ui, &loc_lbl, surf.header_fg, surf.header_bg)
-                                    .on_hover_text(tr("定位到该单元格", "Jump to cell"))
-                                    .clicked()
-                                {
-                                    actions.push(PanelAction::Jump(
-                                        item.sheet_idx,
-                                        item.row,
-                                        item.col,
-                                    ));
-                                }
-                                if !item.author.trim().is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(item.author.trim())
-                                                .font(ui_kit::medium_in(ctx, ui_kit::T_SMALL))
-                                                .color(pal.text),
-                                        )
-                                        .truncate(),
+                            // 卡片头：右侧优先保留类型/状态徽标，左侧头像 + 坐标跳转 + 截断作者名绝不挤压徽标
+                            let row_w = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(row_w, 22.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    card_kind.badge(ui, surf, item.is_thread.then_some(item.reply_count));
+                                    let left_w = ui.available_width().max(48.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(left_w, 22.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let avatar_author = if item.author.trim().is_empty() {
+                                                "CELLAN"
+                                            } else {
+                                                item.author.as_str()
+                                            };
+                                            author_avatar_widget(ui, avatar_author, 20.0, pal);
+                                            let loc_lbl = if self.comments_panel.scope_all_sheets {
+                                                format!("{}!{}", item.sheet_name, item.cell_addr)
+                                            } else {
+                                                item.cell_addr.clone()
+                                            };
+                                            if mini_action_btn(ui, &loc_lbl, surf.header_fg, surf.header_bg)
+                                                .on_hover_text(tr("定位到该单元格", "Jump to cell"))
+                                                .clicked()
+                                            {
+                                                actions.push(PanelAction::Jump(
+                                                    item.sheet_idx,
+                                                    item.row,
+                                                    item.col,
+                                                ));
+                                            }
+                                            if !item.author.trim().is_empty() {
+                                                let max_author_w = ui.available_width().max(18.0);
+                                                let mut ajob = egui::text::LayoutJob::simple_singleline(
+                                                    item.author.trim().to_owned(),
+                                                    ui_kit::medium_in(ctx, ui_kit::T_SMALL),
+                                                    pal.text,
+                                                );
+                                                ajob.wrap = egui::text::TextWrapping::truncate_at_width(max_author_w);
+                                                ui.add(egui::Label::new(ajob));
+                                            }
+                                        },
                                     );
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        card_kind.badge(ui, surf, item.is_thread.then_some(item.reply_count));
-                                    },
-                                );
-                            });
+                                },
+                            );
 
                             if !item.cell_value_snip.is_empty() {
                                 ui.label(

@@ -232,7 +232,7 @@ impl SheetApp {
                                 rect.set_width(cols.pos(c2 + 1) - cols.pos(c1));
                                 if r == r1 { rect.set_height(rows.pos(r2 + 1) - rows.pos(r1)); }
                             }
-                            Self::draw_filter_funnel(&pane, rect, filter_headers.is_active(r, c));
+                            Self::draw_filter_funnel_pal(&pane, rect, filter_headers.is_active(r, c), grid_pal);
                             dump.push(format!("filter-arrow ({},{})", r, c));
                         }
                     }
@@ -332,7 +332,7 @@ impl SheetApp {
                                         } else {
                                             rect
                                         };
-                                        Self::record_filter_funnel(&mut texts, clip_left, arrow_rect, filter_headers.is_active(fr1, mc1));
+                                        Self::record_filter_funnel_pal(&mut texts, clip_left, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                                     }
                                 }
                             }
@@ -361,7 +361,7 @@ impl SheetApp {
                                                     let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width());
                                                     Rect::from_min_size(egui::pos2(view.x.frozen(cc), y), Vec2::new(mw, h))
                                                 };
-                                                Self::record_filter_funnel(&mut texts, clip_left, arrow_rect, filter_headers.is_active(rr, cc));
+                                                Self::record_filter_funnel_pal(&mut texts, clip_left, arrow_rect, filter_headers.is_active(rr, cc), grid_pal);
                                             }
                                             continue;
                                         }
@@ -371,7 +371,7 @@ impl SheetApp {
                                     Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_left, clip_left, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
                                     if let Some((fr1, fc1, _, fc2)) = filter_range {
                                         if rr == fr1 && cc >= fc1 && cc <= fc2 {
-                                            Self::record_filter_funnel(&mut texts, clip_left, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc));
+                                            Self::record_filter_funnel_pal(&mut texts, clip_left, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc), grid_pal);
                                         }
                                     }
                                 }
@@ -434,7 +434,7 @@ impl SheetApp {
                                         } else {
                                             rect
                                         };
-                                        Self::record_filter_funnel(&mut texts, clip_top, arrow_rect, filter_headers.is_active(fr1, mc1));
+                                        Self::record_filter_funnel_pal(&mut texts, clip_top, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                                     }
                                 }
                             }
@@ -463,7 +463,7 @@ impl SheetApp {
                                                     let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(w);
                                                     Rect::from_min_size(egui::pos2(x, view.y.frozen(rr)), Vec2::new(mw, rows.size(rr)))
                                                 };
-                                                Self::record_filter_funnel(&mut texts, clip_top, arrow_rect, filter_headers.is_active(rr, cc));
+                                                Self::record_filter_funnel_pal(&mut texts, clip_top, arrow_rect, filter_headers.is_active(rr, cc), grid_pal);
                                             }
                                             continue;
                                         }
@@ -473,7 +473,7 @@ impl SheetApp {
                                     Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_top, clip_top, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
                                     if let Some((fr1, fc1, _, fc2)) = filter_range {
                                         if rr == fr1 && cc >= fc1 && cc <= fc2 {
-                                            Self::record_filter_funnel(&mut texts, clip_top, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc));
+                                            Self::record_filter_funnel_pal(&mut texts, clip_top, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc), grid_pal);
                                         }
                                     }
                                 }
@@ -524,7 +524,7 @@ impl SheetApp {
                                             } else {
                                                 rect
                                             };
-                                            Self::record_filter_funnel(&mut texts, clip_corner, arrow_rect, filter_headers.is_active(fr1, mc1));
+                                            Self::record_filter_funnel_pal(&mut texts, clip_corner, arrow_rect, filter_headers.is_active(fr1, mc1), grid_pal);
                                         }
                                     }
                                 }
@@ -552,7 +552,7 @@ impl SheetApp {
                                                 let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width());
                                                 Rect::from_min_size(egui::pos2(view.x.frozen(cc), view.y.frozen(rr)), Vec2::new(mw, rows.size(rr)))
                                             };
-                                            Self::record_filter_funnel(&mut texts, clip_corner, arrow_rect, filter_headers.is_active(rr, cc));
+                                            Self::record_filter_funnel_pal(&mut texts, clip_corner, arrow_rect, filter_headers.is_active(rr, cc), grid_pal);
                                         }
                                         continue;
                                     }
@@ -564,7 +564,7 @@ impl SheetApp {
                                 Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, qclip, qclip, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
                                 if let Some((fr1, fc1, _, fc2)) = filter_range {
                                     if rr == fr1 && cc >= fc1 && cc <= fc2 {
-                                        Self::record_filter_funnel(&mut texts, clip_corner, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc));
+                                        Self::record_filter_funnel_pal(&mut texts, clip_corner, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc), grid_pal);
                                     }
                                 }
                             }
@@ -582,7 +582,11 @@ impl SheetApp {
             // 冻结线 vs 拆分窗格双实线（拆分窗格可拖动 / 双击取消）
             if is_split {
                 let bar_fill = grid_pal.header_bg;
-                let bar_edge = grid_pal.text_muted;
+                let bar_edge = if grid_pal.theme == theme::AppTheme::HighContrast {
+                    grid_pal.card_border
+                } else {
+                    grid_pal.canvas_ui_palette().text_muted
+                };
                 if fx > 0 {
                     let bx = (body_x - 2.5).round();
                     let vbar = Rect::from_min_max(egui::pos2(bx, origin.y + hh), egui::pos2(bx + 5.0, origin.y + avail.y));
@@ -640,21 +644,31 @@ impl SheetApp {
                     }
                 }
             } else {
+                let canvas_pal = grid_pal.canvas_ui_palette();
                 let edge = if grid_pal.theme == theme::AppTheme::HighContrast {
                     grid_pal.card_border
                 } else {
-                    grid_pal.text_muted
+                    canvas_pal.text_muted
                 };
                 let div_w = if grid_pal.theme == theme::AppTheme::HighContrast {
                     (2.0 / ppp).max(1.5)
                 } else {
                     lines.pixel.max(1.0)
                 };
-                let shadow_max_a = match grid_pal.theme {
-                    theme::AppTheme::HighContrast => 0.0_f32,
-                    theme::AppTheme::Dark => 72.0_f32,
-                    _ => 28.0_f32,
+                let dark_canvas = grid_pal.is_dark_canvas();
+                let shadow_max_a = if grid_pal.theme == theme::AppTheme::HighContrast {
+                    0.0_f32
+                } else if dark_canvas {
+                    64.0_f32
+                } else {
+                    26.0_f32
                 };
+                let shadow_rgb = if canvas_pal.theme == theme::AppTheme::EyeCare {
+                    (15u8, 32u8, 20u8)
+                } else {
+                    (0u8, 0u8, 0u8)
+                };
+                let both_scrolled = fx > 0 && fy > 0 && view.x.scroll > 0.5 && view.y.scroll > 0.5;
                 if fx > 0 {
                     if shadow_max_a > 0.0 && view.x.scroll > 0.5 {
                         let t = ((view.x.scroll - 0.5) / 12.0).clamp(0.0, 1.0);
@@ -666,7 +680,12 @@ impl SheetApp {
                         if alpha > 0 && x1 > x0 && y1 > y0 {
                             let mut sh_mesh = egui::Mesh::default();
                             let uv = egui::epaint::WHITE_UV;
-                            let near = Color32::from_black_alpha(alpha);
+                            let near = Color32::from_rgba_unmultiplied(
+                                shadow_rgb.0,
+                                shadow_rgb.1,
+                                shadow_rgb.2,
+                                alpha,
+                            );
                             sh_mesh.vertices.extend_from_slice(&[
                                 egui::epaint::Vertex { pos: egui::pos2(x0, y0), uv, color: near },
                                 egui::epaint::Vertex { pos: egui::pos2(x1, y0), uv, color: Color32::TRANSPARENT },
@@ -690,22 +709,37 @@ impl SheetApp {
                     if shadow_max_a > 0.0 && view.y.scroll > 0.5 {
                         let t = ((view.y.scroll - 0.5) / 12.0).clamp(0.0, 1.0);
                         let alpha = (shadow_max_a * t).round() as u8;
-                        let x0 = origin.x + head_w;
-                        let x1 = origin.x + avail.x;
                         let y0 = body_y;
                         let y1 = (body_y + 4.0).min(origin.y + avail.y);
-                        if alpha > 0 && x1 > x0 && y1 > y0 {
-                            let mut sh_mesh = egui::Mesh::default();
+                        if alpha > 0 && y1 > y0 {
                             let uv = egui::epaint::WHITE_UV;
-                            let near = Color32::from_black_alpha(alpha);
-                            sh_mesh.vertices.extend_from_slice(&[
-                                egui::epaint::Vertex { pos: egui::pos2(x0, y0), uv, color: near },
-                                egui::epaint::Vertex { pos: egui::pos2(x1, y0), uv, color: near },
-                                egui::epaint::Vertex { pos: egui::pos2(x1, y1), uv, color: Color32::TRANSPARENT },
-                                egui::epaint::Vertex { pos: egui::pos2(x0, y1), uv, color: Color32::TRANSPARENT },
-                            ]);
-                            sh_mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-                            painter.add(egui::Shape::mesh(sh_mesh));
+                            let near = Color32::from_rgba_unmultiplied(
+                                shadow_rgb.0,
+                                shadow_rgb.1,
+                                shadow_rgb.2,
+                                alpha,
+                            );
+                            let emit_h_strip = |sx0: f32, sx1: f32| {
+                                if sx1 <= sx0 {
+                                    return;
+                                }
+                                let mut sh_mesh = egui::Mesh::default();
+                                sh_mesh.vertices.extend_from_slice(&[
+                                    egui::epaint::Vertex { pos: egui::pos2(sx0, y0), uv, color: near },
+                                    egui::epaint::Vertex { pos: egui::pos2(sx1, y0), uv, color: near },
+                                    egui::epaint::Vertex { pos: egui::pos2(sx1, y1), uv, color: Color32::TRANSPARENT },
+                                    egui::epaint::Vertex { pos: egui::pos2(sx0, y1), uv, color: Color32::TRANSPARENT },
+                                ]);
+                                sh_mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                                painter.add(egui::Shape::mesh(sh_mesh));
+                            };
+                            if both_scrolled {
+                                // Skip the 4x4 intersection already shaded by the vertical strip to prevent double-blending.
+                                emit_h_strip(origin.x + head_w, body_x);
+                                emit_h_strip((body_x + 4.0).min(origin.x + avail.x), origin.x + avail.x);
+                            } else {
+                                emit_h_strip(origin.x + head_w, origin.x + avail.x);
+                            }
                         }
                     }
                     let sy = super::headers::snap_hairline(body_y - lines.pixel * 0.5, ppp);

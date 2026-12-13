@@ -211,7 +211,7 @@ pub(crate) fn link_button(ui: &mut egui::Ui, label: &str) -> Response {
     inline_action(
         ui,
         RichText::new(label)
-            .size(11.5)
+            .size(12.0)
             .color(crate::theme::palette().info_fg),
     )
 }

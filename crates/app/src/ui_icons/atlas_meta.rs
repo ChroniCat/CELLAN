@@ -3,7 +3,7 @@
 use super::Icon;
 
 pub(super) const MONO_COLS: u32 = 15;
-pub(super) const MONO_ROWS: u32 = 11;
+pub(super) const MONO_ROWS: u32 = 12;
 pub(super) const ACCENT_COLS: u32 = 12;
 pub(super) const ACCENT_ROWS: u32 = 18;
 
@@ -202,6 +202,7 @@ pub(super) const fn icon_index(icon: Icon) -> usize {
         Icon::PastePic => 162,
         Icon::NoBorder => 163,
         Icon::ColWidth => 164,
+        Icon::Settings => 165,
     }
 }
 

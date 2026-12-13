@@ -74,8 +74,8 @@ pub(super) fn paint_outside_dropdown_button(
     btn: Rect,
     hovered: bool,
     open: bool,
+    pal: theme::ThemePalette,
 ) {
-    let pal = theme::palette();
     let fill = if open {
         pal.accent_tint
     } else if hovered {
@@ -95,8 +95,9 @@ pub(super) fn paint_outside_dropdown_button(
     } else {
         pal.text_weak
     };
-    painter.rect_filled(btn, 2.5, fill);
-    painter.rect_stroke(btn, 2.5, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    let r = tokens::radius::MD as f32;
+    painter.rect_filled(btn, r, fill);
+    painter.rect_stroke(btn, r, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
     let c = btn.center();
     painter.add(egui::Shape::line(
         vec![
@@ -392,20 +393,18 @@ impl SheetApp {
             };
             let mut rendered_editor_rect = rect;
             let pal = self.effective_grid_palette();
+            let canvas_pal = pal.canvas_ui_palette();
             if let Some(ed) = self.editing.as_mut() {
                 // 精致的 Excel/WPS 浮层细胞格：柔和阴影 + 主题网格底 + 0px 锐角 2px 主题内描边
-                let shadow = egui::epaint::Shadow {
-                    offset: [0, 2],
-                    blur: 6,
-                    spread: 0,
-                    color: pal.shadow_color(),
-                };
-                ui.painter().add(shadow.as_shape(rect, egui::CornerRadius::ZERO));
+                let shadow = ui_kit::card_shadow(canvas_pal, 6, 2);
+                if shadow != egui::epaint::Shadow::NONE {
+                    ui.painter().add(shadow.as_shape(rect, egui::CornerRadius::ZERO));
+                }
                 ui.painter().rect_filled(rect, 0.0, pal.grid_bg);
                 let border_color = if ed.dv_error.is_some() {
-                    pal.err_fg
+                    canvas_pal.err_fg
                 } else {
-                    pal.accent
+                    canvas_pal.accent
                 };
                 ui.painter().rect_stroke(
                     rect,
@@ -472,12 +471,13 @@ impl SheetApp {
                             return g.clone();
                         }
                     }
-                    let mut job = rich_edit::text_job(
+                    let mut job = rich_edit::text_job_in(
                         &ed.rich,
                         text,
                         caret_key,
                         layouter_font.clone(),
                         normal_color,
+                        canvas_pal,
                     );
                     job.wrap.max_width = wrap_width;
                     if multiline && wrap_width.is_finite() {
@@ -958,7 +958,13 @@ impl SheetApp {
             let hovered = arrow_allowed && resp.hover_pos().is_some_and(|p| btn.contains(p));
             let open = self.interaction.dv_open == Some(self.sel);
             let btn_painter = painter.with_clip_rect(grid_clip);
-            paint_outside_dropdown_button(&btn_painter, btn, hovered, open);
+            paint_outside_dropdown_button(
+                &btn_painter,
+                btn,
+                hovered,
+                open,
+                self.effective_grid_palette().canvas_ui_palette(),
+            );
             if dumping {
                 dump.push(format!("dv-arrow ({},{}) at=({:.0},{:.0}) 选项数={}", self.sel.0, self.sel.1, btn.center().x, btn.center().y, dump_list_count));
             }

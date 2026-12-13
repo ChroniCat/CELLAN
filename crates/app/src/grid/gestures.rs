@@ -1564,7 +1564,13 @@ impl SheetApp {
                 }
                 let open = ui.memory(|m| m.is_popup_open(id));
                 let btn_painter = painter.with_clip_rect(grid_clip);
-                editor::paint_outside_dropdown_button(&btn_painter, button, response.hovered(), open);
+                editor::paint_outside_dropdown_button(
+                    &btn_painter,
+                    button,
+                    response.hovered(),
+                    open,
+                    self.effective_grid_palette().canvas_ui_palette(),
+                );
                 if response.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }
                 if ui.memory(|m| m.is_popup_open(id)) {
                     egui::popup_below_widget(ui, id, &response, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {

@@ -215,7 +215,7 @@ impl<'a> Names<'a> {
 }
 
 // 只沿当前 builder 的方法链前进，跨过参数与闭包，不借用嵌套或相邻控件的配置。
-fn configured_scroll(t: &[Token<'_>], mut open: usize) -> bool {
+fn configured_chain_method(t: &[Token<'_>], mut open: usize, target_method: &str) -> bool {
     while let Some(end) = find_matching_close(t, open) {
         let Some(next) = t.get(end + 1..end + 4) else {
             break;
@@ -223,7 +223,7 @@ fn configured_scroll(t: &[Token<'_>], mut open: usize) -> bool {
         let [Dot, Ident(method), Open(Paren)] = [next[0].kind, next[1].kind, next[2].kind] else {
             break;
         };
-        if method == "auto_shrink" {
+        if method == target_method {
             return true;
         }
         if method.starts_with("show") {
@@ -232,6 +232,10 @@ fn configured_scroll(t: &[Token<'_>], mut open: usize) -> bool {
         open = end + 3;
     }
     false
+}
+
+fn configured_scroll(t: &[Token<'_>], open: usize) -> bool {
+    configured_chain_method(t, open, "auto_shrink")
 }
 
 fn pointer_button(t: &[Token<'_>], open: usize, names: &Names<'_>) -> bool {
@@ -322,12 +326,32 @@ fn inspect(rel: &str, parsed: &ParsedSource<'_>) -> Sites {
     let t = &parsed.tokens;
     let names = Names::collect(t);
     let host = is_ui_kit(rel);
+    let has_side_panel_header = !host
+        && t.iter()
+            .any(|tok| tok.kind == Ident("side_panel_header"));
     for (i, w) in t.windows(3).enumerate() {
         let hit = |detail: String| Hit {
             line: w[0].line,
             end_line: w[2].line,
             detail,
         };
+        // 禁止在 ui_kit 之外手写 `egui::Shadow { ... }` / `egui::epaint::Shadow { ... }`，
+        // 避免绕过 HighContrast 零阴影策略与统一阴影令牌（跳过函数返回类型 `-> egui::epaint::Shadow {`）。
+        if !host
+            && w[1].kind == Open(Brace)
+            && names.resolve(t, i) == Some("Shadow")
+            && !parsed.has_allow_tag_in_span(w[0].line, w[1].line, "manual-shadow")
+        {
+            let mut path_start = i;
+            while path_start >= 2 && t[path_start - 1].kind == ColonColon {
+                path_start -= 2;
+            }
+            let is_return_type =
+                path_start >= 1 && t[path_start - 1].kind == ThinArrow;
+            if !is_return_type {
+                sites.controls.push(hit("Shadow { … } (use ui_kit::*_shadow)".into()));
+            }
+        }
         let (ty, method) = match [w[0].kind, w[1].kind, w[2].kind] {
             [Dot, Ident("weak_bg_fill"), Eq] if !host => {
                 sites.controls.push(hit("widget.weak_bg_fill = …".into()));
@@ -345,6 +369,16 @@ fn inspect(rel: &str, parsed: &ParsedSource<'_>) -> Sites {
                 ("Ui", method)
             }
             [Ident(_), ColonColon, Ident(method)] => {
+                if !host
+                    && has_side_panel_header
+                    && method == "side_panel_card"
+                    && t.get(i + 3).is_some_and(|x| x.kind == Open(Paren))
+                    && !configured_chain_method(t, i + 3, "with_header")
+                {
+                    sites.panels.push(hit(
+                        "side_panel_card + side_panel_header missing .with_header()".into(),
+                    ));
+                }
                 let Some(ty) = names.resolve(t, i) else {
                     continue;
                 };
@@ -386,8 +420,16 @@ fn inspect(rel: &str, parsed: &ParsedSource<'_>) -> Sites {
                     sites.panels.push(hit(format!("SidePanel::{method}")));
                 }
             }
-            ("Ui", "button" | "small_button" | "selectable_label" | "selectable_value")
-            | ("Button", "new")
+            (
+                "Ui",
+                "button"
+                | "small_button"
+                | "selectable_label"
+                | "selectable_value"
+                | "color_edit_button_srgb"
+                | "color_edit_button_srgba",
+            )
+            | ("Button" | "Window", "new")
             | ("ComboBox" | "Slider" | "ProgressBar", _)
             | ("Frame", "popup") => {
                 sites.controls.push(hit(format!("{ty}::{method}")));
@@ -509,4 +551,36 @@ fn guard_engine_distinguishes_ui_controls_shortcuts_and_builder_chains() {
     assert!(safe.controls.is_empty(), "{:?}", safe.controls);
     assert!(safe.text.is_empty() && safe.panels.is_empty());
     assert_eq!((safe.scroll.len(), safe.scroll_count), (0, 1));
+
+    // 新增防返潮门禁：裸 Window::new / 手写 Shadow { } / 裸 color_edit_button / side_panel_card 漏 .with_header()
+    let bad_shells = r#"
+        fn bad(ctx: &egui::Context, ui: &mut egui::Ui, c: &mut [u8; 3], c32: &mut egui::Color32) {
+            egui::Window::new("raw").show(ctx, |_| {});
+            let _ = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: egui::Color32::BLACK };
+            let _ = ui.color_edit_button_srgb(c);
+            let _ = ui.color_edit_button_srgba(c32);
+            ui_kit::side_panel_card("p", 300.0, 240.0..=400.0).show(ctx, |ui, _| {
+                ui_kit::side_panel_header(ui, Icon::Pivot, c32, c32, c32, "t", None, |_| {});
+            });
+        }
+    "#;
+    let shell_hits = inspect(rel, &parse_production_source(bad_shells));
+    assert_eq!(shell_hits.controls.len(), 4, "{:?}", shell_hits.controls);
+    assert_eq!(shell_hits.panels.len(), 1, "{:?}", shell_hits.panels);
+
+    let ok_shells = r#"
+        fn paper_shadow() -> egui::epaint::Shadow {
+            egui::epaint::Shadow::NONE
+        }
+        fn good(ctx: &egui::Context, ui: &mut egui::Ui, c: &mut [u8; 3]) {
+            let _ = paper_shadow();
+            ui_kit::color_swatch_picker(ui, "id", c, "tip");
+            ui_kit::side_panel_card("p", 300.0, 240.0..=400.0).with_header().show(ctx, |ui, _| {
+                ui_kit::side_panel_header(ui, Icon::Pivot, c32, c32, c32, "t", None, |_| {});
+            });
+        }
+    "#;
+    let ok_shell_hits = inspect(rel, &parse_production_source(ok_shells));
+    assert!(ok_shell_hits.controls.is_empty(), "{:?}", ok_shell_hits.controls);
+    assert!(ok_shell_hits.panels.is_empty(), "{:?}", ok_shell_hits.panels);
 }

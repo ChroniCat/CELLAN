@@ -251,9 +251,25 @@ pub(super) fn draw_zone_chip(
             let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tip = crate::i18n::pick("移除字段", "Remove Field");
-                let remove = crate::ui_kit::inline_action(
-                    ui, egui::RichText::new("×").size(11.0).color(pal.text_weak),
+                let (rm_r, remove) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                if remove.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let rm_hov = crate::ui_kit::anim_hover(ui.ctx(), remove.id.with("piv_rm"), remove.hovered());
+                if rm_hov > 0.01 {
+                    ui.painter().rect_filled(
+                        rm_r,
+                        3.0,
+                        crate::ui_kit::lerp_color(egui::Color32::TRANSPARENT, pal.hover, rm_hov),
+                    );
+                }
+                crate::ui_icons::draw_mono(
+                    ui.painter(),
+                    rm_r.shrink(4.0),
+                    crate::ui_icons::Icon::Close,
+                    crate::ui_kit::lerp_color(pal.text_weak, pal.text, rm_hov),
                 );
+                crate::ui_kit::focus_ring(ui, &remove, rm_r, 3.0);
                 crate::ui_kit::a11y_name(&remove, tip, ui.is_enabled(), None);
                 if remove.on_hover_text(tip).clicked() {
                     action = ChipAct::Remove;

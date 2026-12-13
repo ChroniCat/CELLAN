@@ -89,7 +89,9 @@ impl SheetApp {
         let resp = surface.response;
         // 远端同事实时选区光标与单元格编辑锁定名牌（显示同事 ID + 禁用锁定标识；锁格斜纹覆盖层画在顶层以保护 viewport_hit）
         {
+            let shell_pal = theme::palette();
             let grid_pal = self.effective_grid_palette();
+            let canvas_pal = grid_pal.canvas_ui_palette();
             let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
             let min_vx = origin.x + head_w;
             let min_vy = origin.y + hh;
@@ -161,21 +163,22 @@ impl SheetApp {
                         .doc.collab.locks
                         .holder(self.sheet_idx, r1, c1)
                         .is_some_and(|h| h.site == psite);
+                let peer_painter = painter.with_clip_rect(grid_overlay_clip);
                 if !same_locked {
                     if (r1, c1) != (r2, c2) {
-                        painter.rect_filled(
+                        peer_painter.rect_filled(
                             crect,
                             0.0,
                             Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28),
                         );
                     }
-                    painter.rect_stroke(
+                    peer_painter.rect_stroke(
                         crect,
                         1.0,
                         Stroke::new(2.0_f32, col),
                         egui::StrokeKind::Inside,
                     );
-                    painter.rect_filled(
+                    peer_painter.rect_filled(
                         Rect::from_min_size(
                             egui::pos2(crect.right() - 5.0, crect.bottom() - 5.0),
                             Vec2::splat(5.0),
@@ -183,10 +186,15 @@ impl SheetApp {
                         1.0,
                         col,
                     );
+                    let badge_fg = theme::best_contrast_ink(
+                        col,
+                        Color32::from_rgb(15, 23, 42),
+                        Color32::WHITE,
+                    );
                     let ng = painter.layout_no_wrap(
                         name.clone(),
                         FontId::proportional(11.0),
-                        Color32::WHITE,
+                        badge_fg,
                     );
                     let tag_w = (ng.size().x + 12.0).max(28.0);
                     let tag_h = 18.0;
@@ -197,15 +205,23 @@ impl SheetApp {
                         (crect.bottom() + 1.0).min(max_vy - tag_h - 1.0)
                     };
                     let tag_rect = Rect::from_min_size(egui::pos2(tx, ty), Vec2::new(tag_w, tag_h));
-                    painter.rect_filled(tag_rect.expand(1.0), 5.0, grid_pal.grid_bg);
-                    painter.rect_filled(tag_rect, 4.0, col);
+                    peer_painter.rect_filled(tag_rect.expand(1.0), 5.0, grid_pal.grid_bg);
+                    peer_painter.rect_filled(tag_rect, 4.0, col);
+                    if canvas_pal.theme == theme::AppTheme::HighContrast {
+                        peer_painter.rect_stroke(
+                            tag_rect,
+                            4.0,
+                            Stroke::new(1.0_f32, canvas_pal.card_border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     ui_kit::paint_medium(
-                        &painter,
+                        &peer_painter,
                         tag_rect.center(),
                         Align2::CENTER_CENTER,
                         name,
                         11.0,
-                        Color32::WHITE,
+                        badge_fg,
                     );
                 }
             }
@@ -230,7 +246,7 @@ impl SheetApp {
                         continue;
                     }
                     // 顶层覆盖绘制他人锁格底色、斜纹与外边框
-                    let wf = grid_pal.warn_fg;
+                    let wf = canvas_pal.warn_fg;
                     lock_painter.rect_filled(
                         crect.shrink(0.5),
                         0.0,
@@ -253,14 +269,19 @@ impl SheetApp {
                     lock_painter.rect_stroke(
                         crect,
                         0.0,
-                        Stroke::new(1.8_f32, wf),
+                        Stroke::new(2.0_f32, wf),
                         egui::StrokeKind::Inside,
                     );
                     let label = format!("{lname} 正在编辑");
+                    let (lock_bg, lock_fg, lock_border) = if shell_pal.theme == theme::AppTheme::HighContrast {
+                        (shell_pal.warn_bg, shell_pal.warn_fg, Some(shell_pal.warn_fg))
+                    } else {
+                        (canvas_pal.warn_fg, canvas_pal.on_warn(), None)
+                    };
                     let lg = painter.layout_no_wrap(
                         label.clone(),
                         FontId::proportional(11.0),
-                        Color32::WHITE,
+                        lock_fg,
                     );
                     let badge_w = lg.size().x + 26.0;
                     let badge_h = 19.0;
@@ -274,28 +295,26 @@ impl SheetApp {
                         (crect.bottom() + 1.0).min(max_vy - badge_h - 1.0)
                     };
                     let brect = Rect::from_min_size(egui::pos2(bx, by), Vec2::new(badge_w, badge_h));
-                    let lock_bg = if grid_pal.theme.is_dark() {
-                        Color32::from_rgb(161, 78, 12)
-                    } else {
-                        Color32::from_rgb(180, 83, 9)
-                    };
-                    painter.rect_filled(brect.expand(1.0), 5.5, grid_pal.grid_bg);
-                    painter.rect_filled(brect, 4.5, lock_bg);
+                    lock_painter.rect_filled(brect.expand(1.0), 5.0, grid_pal.grid_bg);
+                    lock_painter.rect_filled(brect, 4.0, lock_bg);
+                    if let Some(bd) = lock_border {
+                        lock_painter.rect_stroke(brect, 4.0, Stroke::new(1.0_f32, bd), egui::StrokeKind::Inside);
+                    }
                     ui_kit::draw_padlock(
-                        &painter,
+                        &lock_painter,
                         Rect::from_center_size(
                             egui::pos2(brect.left() + 10.0, brect.center().y),
                             Vec2::splat(11.0),
                         ),
-                        Color32::WHITE,
+                        lock_fg,
                     );
                     ui_kit::paint_medium(
-                        &painter,
+                        &lock_painter,
                         egui::pos2(brect.left() + 19.0, brect.center().y),
                         Align2::LEFT_CENTER,
                         &label,
                         11.0,
-                        Color32::WHITE,
+                        lock_fg,
                     );
                 }
             }
@@ -318,7 +337,9 @@ impl SheetApp {
         let painter = surface.painter;
         let resp = surface.response;
         let readonly = surface.readonly;
+        let shell_pal = theme::palette();
         let grid_pal = self.effective_grid_palette();
+        let canvas_pal = grid_pal.canvas_ui_palette();
         // Ctrl+点击追加的选区：通过缓存的 SelectionIndex 按当前可视行带二分裁剪，
         // 并把各象限可见矩形合批到单个 egui::Mesh，彻底消除数千碎片选区每帧 O(K) 全扫与大量 Shape 细分。
         if !self.doc.view.extra_sel.is_empty() {
@@ -327,8 +348,8 @@ impl SheetApp {
             let body_x = if fx > 0 { view.x.body_start } else { origin.x + head_w };
             let body_y = if fy > 0 { view.y.body_start } else { origin.y + hh };
             let root_clip = painter.clip_rect();
-            let fill_col = grid_pal.accent.gamma_multiply(0.12);
-            let stroke_col = grid_pal.accent;
+            let fill_col = canvas_pal.accent.gamma_multiply(0.12);
+            let stroke_col = canvas_pal.accent;
             let border_t = 1.5_f32;
 
             let body_row_lo = visible.body_rows.first().copied().map(|r| r.saturating_sub(1));
@@ -505,14 +526,10 @@ impl SheetApp {
                 )
                 .intersect(painter.clip_rect());
                 let pp = painter.with_clip_rect(clip);
-                let wf = grid_pal.warn_fg;
+                let wf = canvas_pal.warn_fg;
                 let fill = Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 42);
                 let border = wf;
-                let tag_fg = if grid_pal.theme.is_dark() {
-                    Color32::from_rgb(18, 16, 12)
-                } else {
-                    Color32::WHITE
-                };
+                let tag_fg = canvas_pal.on_warn();
                 for (idx, &(pr1, pc1, pr2, pc2)) in preview.rects.iter().enumerate() {
                     let x0 = view.x.position(pc1);
                     let y0 = view.y.position(pr1);
@@ -564,13 +581,13 @@ impl SheetApp {
                                 .interactable(false)
                                 .show(ctx, |ui| {
                                     ui_kit::popup_frame(ui.style())
-                                        .fill(grid_pal.warn_bg)
-                                        .stroke(Stroke::new(1.0_f32, grid_pal.warn_border()))
+                                        .fill(shell_pal.warn_bg)
+                                        .stroke(Stroke::new(1.0_f32, shell_pal.warn_border()))
                                         .show(ui, |ui| {
                                             ui.label(
                                                 egui::RichText::new(tip_txt)
                                                     .size(11.0)
-                                                    .color(grid_pal.warn_fg),
+                                                    .color(shell_pal.warn_fg),
                                             );
                                         });
                                 });
@@ -588,7 +605,7 @@ impl SheetApp {
             )
             .intersect(painter.clip_rect());
             let tp = painter.with_clip_rect(clip);
-            let col = grid_pal.info_fg;
+            let col = canvas_pal.info_fg;
             for &(from, to) in &self.doc.analysis.trace_arrows {
                 let (sx0, sy0) = (view.x.body(from.1), view.y.body(from.0));
                 let (sx1, sy1) = (view.x.body(from.3 + 1), view.y.body(from.2 + 1));
@@ -639,7 +656,7 @@ impl SheetApp {
             )
             .intersect(painter.clip_rect());
             let tp = painter.with_clip_rect(clip);
-            let is_hc = grid_pal.theme == theme::AppTheme::HighContrast;
+            let is_hc = canvas_pal.theme == theme::AppTheme::HighContrast;
             let mut open_cross: Option<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)> = None;
             for (idx, &(cell_rc, ref targets)) in self.doc.analysis.cross_sheet_traces.iter().enumerate() {
                 let cx = view.x.body(cell_rc.1) + cols.size(cell_rc.1) * 0.5;
@@ -660,11 +677,11 @@ impl SheetApp {
                 }
                 let hover_t = ui_kit::anim_hover(ctx, icon_id.with("hov"), ir.hovered());
                 let dash_col = if is_hc {
-                    grid_pal.info_fg
+                    canvas_pal.info_fg
                 } else {
                     ui_kit::lerp_color(
-                        grid_pal.info_fg.lerp_to_gamma(grid_pal.text_weak, 0.35),
-                        grid_pal.info_fg,
+                        canvas_pal.info_fg.lerp_to_gamma(canvas_pal.text_weak, 0.35),
+                        canvas_pal.info_fg,
                         hover_t,
                     )
                 };
@@ -684,9 +701,9 @@ impl SheetApp {
                     tp.circle_filled(p0, dash_cap, dash_col);
                     tp.circle_filled(p1, dash_cap, dash_col);
                 }
-                tp.circle_filled(target_pt, 2.0, grid_pal.info_fg);
+                tp.circle_filled(target_pt, 2.0, canvas_pal.info_fg);
                 // 迷你工作表图标
-                paint_cross_sheet_trace_icon(&tp, icon_rect, hover_t, grid_pal);
+                paint_cross_sheet_trace_icon(&tp, icon_rect, hover_t, canvas_pal);
                 if ir
                     .on_hover_text(format!(
                         "跨表关联 {} 处引用（点击查看并跳转）",

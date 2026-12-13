@@ -621,7 +621,7 @@ pub(crate) fn style_preset_visuals(id: &str) -> (Color32, Color32, bool) {
         "StyleNeutral" => (Color32::from_rgb(255, 235, 156), Color32::from_rgb(156, 101, 0), false),
         "StyleInput" => (Color32::from_rgb(255, 204, 153), Color32::from_rgb(63, 63, 118), false),
         "StyleOutput" => (Color32::from_rgb(242, 242, 242), Color32::from_rgb(63, 63, 63), true),
-        "StyleCalc" => (Color32::from_rgb(242, 242, 242), Color32::from_rgb(250, 125, 0), true),
+        "StyleCalc" => (Color32::from_rgb(242, 242, 242), Color32::from_rgb(176, 74, 0), true),
         "StyleWarning" => (
             no_fill_bg,
             if dark { pal.err_fg } else { Color32::from_rgb(220, 38, 38) },
@@ -689,6 +689,8 @@ pub(crate) fn draw_cell_styles_gallery_popup(
                     );
                     let sw_border = if resp.hovered() || resp.has_focus() {
                         pal.accent
+                    } else if pal.theme == crate::theme::AppTheme::HighContrast {
+                        pal.text_weak
                     } else {
                         pal.card_border
                     };
@@ -5083,7 +5085,10 @@ impl SheetApp {
                                             .size(ui_kit::T_BODY)
                                             .color(pal.text_weak),
                                     );
-                                    ui.add(egui::DragValue::new(&mut st.top_n).range(1..=1000));
+                                    let mut n = st.top_n as f64;
+                                    if ui_kit::spin(ui, &mut n, 1.0, 1000.0, 1.0, 76.0) {
+                                        st.top_n = n.round().clamp(1.0, 1000.0) as u32;
+                                    }
                                     ui.add_space(8.0);
                                     ui.checkbox(&mut st.top_percent, tr("按百分比 (%)", "% of the selected range"));
                                 });
@@ -5277,10 +5282,16 @@ impl SheetApp {
                             let sw_bg = dxf
                                 .fill
                                 .map_or(pal.grid_bg, |c| Color32::from_rgb(c[0], c[1], c[2]));
-                            let sw_fg = dxf.color.map_or(
+                            let mut sw_fg = dxf.color.map_or(
                                 if dxf.fill.is_some() { Color32::from_rgb(31, 35, 41) } else { pal.text },
                                 |c| Color32::from_rgb(c[0], c[1], c[2]),
                             );
+                            if dxf.fill.is_none()
+                                && pal.theme.is_dark()
+                                && crate::theme::contrast_ratio(sw_fg, sw_bg) < 4.5
+                            {
+                                sw_fg = pal.err_fg;
+                            }
                             ui.painter().rect(
                                 sw,
                                 3.0,
@@ -5289,11 +5300,11 @@ impl SheetApp {
                                 egui::StrokeKind::Inside,
                             );
                             let sw_font = if st.bold {
-                                ui_kit::ui_bold_in(ui.ctx(), 10.5)
+                                ui_kit::ui_bold_in(ui.ctx(), 11.0)
                             } else if st.italic {
-                                ui_kit::ui_italic_in(ui.ctx(), 10.5).unwrap_or_else(|| FontId::proportional(10.5))
+                                ui_kit::ui_italic_in(ui.ctx(), 11.0).unwrap_or_else(|| FontId::proportional(11.0))
                             } else {
-                                FontId::proportional(10.5)
+                                FontId::proportional(11.0)
                             };
                             ui.painter().text(sw.center(), Align2::CENTER_CENTER, "Aa", sw_font, sw_fg);
                             ui.painter().text(

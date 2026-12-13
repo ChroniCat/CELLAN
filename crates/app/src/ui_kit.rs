@@ -24,8 +24,6 @@ pub(crate) mod workspace_panels;
 
 /// CELLAN 品牌主强调色默认值（极光钴蓝 Aurora Cobalt `#2563EB`，与 `theme::AppAccent::Cobalt` 一致）。
 pub const ACCENT: Color32 = Color32::from_rgb(37, 99, 235);
-/// 分区分隔线 / 控件边框
-pub const BORDER: Color32 = Color32::from_rgb(208, 208, 208);
 
 /// CELLAN 品牌色板：Material 3 双区极光流体 2×2 C-网格（蓝紫电光 C + 青翠翡翠叠角协同格）。
 /// `BRAND_NAVY` 保持高对比度墨水深蓝，供浅色主题徽章/按钮图标与无障碍文字墨水使用。
@@ -37,14 +35,6 @@ pub const BRAND_AQUA: Color32 = Color32::from_rgb(6, 182, 212);
 #[allow(dead_code)]
 pub const BRAND_AQUA_LIGHT: Color32 = Color32::from_rgb(153, 246, 228);
 
-/// 悬浮卡片：纯白四圆角卡片浮于柔和 PAGE_BG 之上，配清晰利落的 1px CARD_BORDER（与 Light 调色板对齐）。
-pub const PAGE_BG: Color32 = Color32::from_rgb(243, 245, 248);
-pub const CARD_BORDER: Color32 = Color32::from_rgb(218, 223, 231);
-/// 页签栏底色（Fluent 架构下直接与 PAGE_BG 融为一体，消除双拼色断层边框）
-pub const TABSTRIP_BG: Color32 = Color32::from_rgb(243, 245, 248);
-pub const TABSTRIP_LINE: Color32 = Color32::from_rgb(218, 223, 231);
-/// 灰底上的悬停色：与页面底色拉开明确明度差
-pub const HOVER_ON_PAGE: Color32 = Color32::from_rgb(231, 236, 243);
 /// 卡片圆角：功能区卡片 8px
 pub const CARD_R: u8 = crate::tokens::surface::CARD_R;
 /// 语义表面圆角：控件 4px / 胶囊 6px / 卡片与弹窗 8px
@@ -609,15 +599,13 @@ pub fn paint_chrome_tab_lifted(
 
     if lift_t > 0.01 {
         let pal = crate::theme::palette();
-        let dark = pal.theme.is_dark();
-        let shadow_alpha = (if dark { 88.0 } else { 34.0 } * lift_t).round().clamp(0.0, 255.0) as u8;
-        if shadow_alpha > 0 {
-            let shadow = egui::epaint::Shadow {
-                offset: [0, (2.0 * lift_t).round() as i8],
-                blur: (10.0 * lift_t).round().max(2.0) as u8,
-                spread: 0,
-                color: Color32::from_black_alpha(shadow_alpha),
-            };
+        let shadow = surface_shadow(
+            pal,
+            (10.0 * lift_t).round().max(2.0) as u8,
+            (2.0 * lift_t).round() as i8,
+            lift_t,
+        );
+        if shadow != egui::epaint::Shadow::NONE {
             painter.add(shadow.as_shape(body, corners));
         }
     }
@@ -997,22 +985,9 @@ pub fn draw_clean_icon(painter: &egui::Painter, rect: Rect, kind: u8, col: Color
 }
 /// 禁用态：Excel 的禁用图标是中性灰 #A6A6A6，比正文浅、比分隔线深
 pub const DISABLED: Color32 = Color32::from_rgb(166, 166, 166);
-/// 列头/行头与网格的分界线：Excel 实测 #ABABAB，比普通控件边框深
-pub const HEAD_LINE: Color32 = Color32::from_rgb(171, 171, 171);
-/// 功能区分组之间的竖线
-pub const SEP: Color32 = Color32::from_rgb(228, 232, 240);
 pub const TEXT: Color32 = Color32::from_rgb(26, 31, 39);
-pub const TEXT_WEAK: Color32 = Color32::from_rgb(92, 100, 112);
-pub const HEADER_BG: Color32 = Color32::from_rgb(247, 248, 251);
-pub const HEADER_SEL: Color32 = Color32::from_rgb(224, 241, 232);
-pub const GRID_LINE: Color32 = Color32::from_rgb(226, 230, 236);
-/// 页签行底色
-pub const TABBAR_BG: Color32 = Color32::from_rgb(243, 245, 248);
-/// 标题栏底色
-pub const TITLE_BG: Color32 = Color32::from_rgb(243, 245, 248);
 pub const HOVER: Color32 = Color32::from_rgb(238, 242, 247);
 pub const PRESSED: Color32 = Color32::from_rgb(222, 228, 237);
-pub const STATUS_BG: Color32 = Color32::from_rgb(245, 247, 250);
 
 /// 标题栏（自绘，含文档标签与窗口按钮）
 pub const TITLE_H: f32 = 38.0;
@@ -1051,10 +1026,6 @@ pub fn reset_groups() {
 /// 设置当前功能区每组左右内边距
 pub fn set_group_pad(pad: f32) {
     GROUP_PAD.with(|c| c.set(pad));
-}
-
-pub fn accent(_v: &egui::Visuals) -> Color32 {
-    crate::theme::palette().accent
 }
 
 pub(crate) fn text_color(v: &egui::Visuals) -> Color32 {
@@ -2649,14 +2620,18 @@ pub fn footer_split(
     right: impl FnOnce(&mut egui::Ui),
 ) {
     footer_separator(ui);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        left(ui);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), crate::tokens::dialog::ACTION_MIN[1]),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            right(ui);
-        });
-    });
+            left(ui);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                right(ui);
+            });
+        },
+    );
 }
 
 /// 标准 Windows / Fluent 底部确认栏：统一右对齐且固定顺序 **`[主按钮（确定）] [次按钮（取消）]`**。
@@ -4410,16 +4385,13 @@ pub fn paint_sheet_tab_face(
     };
 
     if lift_t > 0.01 {
-        let shadow_alpha = (if pal.theme.is_dark() { 92.0 } else { 38.0 } * lift_t)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        if shadow_alpha > 0 && !is_hc {
-            let shadow = egui::epaint::Shadow {
-                offset: [0, (2.0 * lift_t).round() as i8],
-                blur: (9.0 * lift_t).round().max(2.0) as u8,
-                spread: 0,
-                color: Color32::from_black_alpha(shadow_alpha),
-            };
+        let shadow = surface_shadow(
+            pal,
+            (9.0 * lift_t).round().max(2.0) as u8,
+            (2.0 * lift_t).round() as i8,
+            lift_t,
+        );
+        if shadow != egui::epaint::Shadow::NONE {
             painter.add(shadow.as_shape(chip, 5.0));
         }
     }
@@ -4583,10 +4555,17 @@ pub struct Dlg {
     id_salt: Option<egui::Id>,
     width: f32,
     min_width: f32,
+    max_width: Option<f32>,
     height: f32,
+    max_height: Option<f32>,
     open: Option<*mut bool>,
     resizable: bool,
     anchor: Option<(egui::Align2, [f32; 2])>,
+    default_pos: Option<egui::Pos2>,
+    fill_override: Option<Color32>,
+    stroke_override: Option<(f32, Color32)>,
+    fade_in: bool,
+    scrollable: bool,
     /// 插入函数向导「拾取」期间要临时放行背景点击，否则模态层会把拖选吃掉
     block_background: bool,
 }
@@ -4617,10 +4596,17 @@ pub fn window(_ctx: &egui::Context, title: impl Into<String>, width: f32) -> Dlg
         id_salt: None,
         width,
         min_width: 220.0,
+        max_width: None,
         height: 0.0,
+        max_height: None,
         open: None,
         resizable: false,
         anchor: None,
+        default_pos: None,
+        fill_override: None,
+        stroke_override: None,
+        fade_in: true,
+        scrollable: true,
         block_background: true,
     }
 }
@@ -4640,6 +4626,36 @@ impl Dlg {
     }
     pub fn min_width(mut self, w: f32) -> Self {
         self.min_width = w.max(200.0);
+        self
+    }
+    pub fn max_width(mut self, w: f32) -> Self {
+        self.max_width = Some(w.max(200.0));
+        self
+    }
+    pub fn max_height(mut self, h: f32) -> Self {
+        self.max_height = Some(h.max(120.0));
+        self
+    }
+    pub fn default_pos(mut self, pos: egui::Pos2) -> Self {
+        self.default_pos = Some(pos);
+        self
+    }
+    pub fn fill_override(mut self, fill: Color32) -> Self {
+        self.fill_override = Some(fill);
+        self
+    }
+    pub fn stroke_override(mut self, width: f32, color: Color32) -> Self {
+        self.stroke_override = Some((width, color));
+        self
+    }
+    /// 禁用 120ms 淡入动画（用于批注编辑器等需要首帧即时键入且零级联重绘的轻量浮窗）。
+    pub fn fade_in(mut self, v: bool) -> Self {
+        self.fade_in = v;
+        self
+    }
+    /// 关闭外层默认 `ScrollArea` 包装（用于内部已自管理独立虚拟化/非动画滚动区的浮窗，如批注编辑器）。
+    pub fn scrollable(mut self, v: bool) -> Self {
+        self.scrollable = v;
         self
     }
     pub fn default_size(mut self, s: [f32; 2]) -> Self {
@@ -4712,6 +4728,9 @@ impl Dlg {
         let mut pos = ctx
             .data(|d| d.get_temp::<egui::Pos2>(id.with("pos")))
             .unwrap_or_else(|| {
+                if let Some(p) = self.default_pos {
+                    return p;
+                }
                 let (a, off) = self
                     .anchor
                     .unwrap_or((egui::Align2::CENTER_CENTER, [0.0, 0.0]));
@@ -4730,6 +4749,9 @@ impl Dlg {
             .data(|d| d.get_temp::<f32>(id.with("w")))
             .unwrap_or(self.width);
         let mut w = dialog_width(w.max(min_w), screen);
+        if let Some(max_w) = self.max_width {
+            w = w.min(max_w.max(min_w));
+        }
         pos.x = pos.x.clamp(screen.left() + 4.0, (screen.right() - w - 4.0).max(screen.left() + 4.0));
         pos.y = pos.y.clamp(screen.top() + 4.0, (screen.bottom() - 40.0).max(screen.top() + 4.0));
         let mut h = ctx
@@ -4741,13 +4763,14 @@ impl Dlg {
             d.insert_temp(egui::Id::new("dlg_born"), born);
         });
         let pal = crate::theme::palette();
-        let enter = anim_enter(ctx, id);
+        let enter = if self.fade_in { anim_enter(ctx, id) } else { 1.0 };
         // 模态遮挡：半透明深灰蓝遮罩压暗底层密集网格线，让弹窗干净浮出，并吞掉背景点击
         if self.block_background {
             let scrim = lerp_color(Color32::TRANSPARENT, pal.dialog_scrim, enter);
             egui::Area::new(id.with("block"))
                 .order(egui::Order::Middle)
                 .fixed_pos(screen.min)
+                .fade_in(false)
                 .show(ctx, |ui| {
                     let r = egui::Rect::from_min_size(screen.min, screen.size());
                     if scrim != Color32::TRANSPARENT {
@@ -4758,10 +4781,13 @@ impl Dlg {
                     let _ = resp;
                 });
         }
+        let max_area_h = (screen.height() - 24.0).max(420.0);
         let area_h = if h > 0.0 {
             h + 80.0
         } else {
-            (screen.height() - 24.0).max(420.0)
+            let fit_from_pos = (screen.bottom() - pos.y - 8.0).clamp(240.0, max_area_h);
+            self.max_height
+                .map_or(fit_from_pos, |mh| fit_from_pos.min(mh.max(240.0)))
         };
         let slide_y = (1.0 - enter) * 3.0;
         let ppp = ctx.pixels_per_point().max(1.0);
@@ -4778,6 +4804,7 @@ impl Dlg {
             .order(egui::Order::Foreground)
             .fixed_pos(draw_pos)
             .default_size([w, area_h])
+            .fade_in(false)
             .show(ctx, |ui| {
                 let dlg_alpha = if enter >= 0.999 {
                     1.0
@@ -4790,9 +4817,14 @@ impl Dlg {
                 let high_contrast = pal.theme == crate::theme::AppTheme::HighContrast;
                 let hairline = 1.0 / ctx.pixels_per_point();
                 let radius = SURFACE_RADIUS_DIALOG;
+                let frame_fill = self.fill_override.unwrap_or(pal.dialog_bg);
+                let frame_stroke = self.stroke_override.map_or_else(
+                    || Stroke::new(if high_contrast { 1.0 } else { hairline }, pal.card_border),
+                    |(sw, sc)| Stroke::new(sw, sc),
+                );
                 let frame = egui::Frame::window(&ctx.style())
-                    .fill(pal.dialog_bg)
-                    .stroke(Stroke::new(if high_contrast { 1.0 } else { hairline }, pal.card_border))
+                    .fill(frame_fill)
+                    .stroke(frame_stroke)
                     .corner_radius(radius)
                     .shadow(dialog_shadow_scaled(pal, dlg_alpha))
                     .inner_margin(egui::Margin::same(0));
@@ -4805,10 +4837,17 @@ impl Dlg {
                             egui::vec2(w, dialog::TITLE_H),
                             drag_only_sense(),
                         );
+                        let title_fill = self.fill_override.map_or(pal.ribbon_bg, |bg| {
+                            if high_contrast {
+                                pal.ribbon_bg
+                            } else {
+                                lerp_color(bg, pal.ribbon_bg, 0.28)
+                            }
+                        });
                         ui.painter().rect_filled(
                             trect,
                             egui::CornerRadius { nw: radius - 1, ne: radius - 1, sw: 0, se: 0 },
-                            pal.ribbon_bg,
+                            title_fill,
                         );
                         ui.painter().line_segment(
                             [
@@ -4870,19 +4909,27 @@ impl Dlg {
                                 widgets.open.corner_radius = radius;
                                 // 标题与外边距留在视口内，未指定高度的对话框也可滚至底部。
                                 let top_inset = ui.cursor().top() - trect.top();
-                                let limit = (screen.height() - top_inset - 18.0 - 10.0).max(1.0);
+                                let mut limit = (screen.height() - top_inset - 18.0 - 10.0).max(1.0);
+                                if let Some(max_h) = self.max_height {
+                                    limit = limit.min((max_h - top_inset).max(120.0));
+                                }
                                 let body_height = if h > 0.0 { h.min(limit) } else { limit };
                                 ui.set_max_height(body_height);
-                                egui::ScrollArea::vertical()
-                                    .max_height(body_height)
-                                    .min_scrolled_height(0.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        let r = add(ui);
-                                        scroll_to_focused_control(ui);
-                                        r
-                                    })
-                                    .inner
+                                if self.scrollable {
+                                    egui::ScrollArea::vertical()
+                                        .max_height(body_height)
+                                        .min_scrolled_height(0.0)
+                                        .animated(false)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            let r = add(ui);
+                                            scroll_to_focused_control(ui);
+                                            r
+                                        })
+                                        .inner
+                                } else {
+                                    add(ui)
+                                }
                             })
                             .inner;
                         if self.resizable {
@@ -5618,7 +5665,8 @@ fn chip(
         egui::StrokeKind::Inside,
     );
     let ink = if !enabled {
-        disabled_color(pal)
+        // egui::Ui::add_enabled_ui(false, ...) 会再乘 0.5 透明度；深色主题下用 text_weak 避免双重变暗至不可辨认
+        if pal.theme.is_dark() { pal.text_weak } else { disabled_color(pal) }
     } else if active {
         if pal.theme.is_dark() { pal.text } else { pal.accent }
     } else {
@@ -5741,17 +5789,187 @@ pub fn field_with_label_width(
     });
 }
 
-/// 协同协作者高辨识度配色板（深色饱和度调优，确保白字名牌对比度 > 4.5:1）
+/// 协同协作者高辨识度配色板（深色饱和度调优，确保全部 7 槽位白字名牌 WCAG AA >= 4.5:1）
 pub fn peer_color(idx: u8) -> Color32 {
     match idx % 7 {
-        0 => Color32::from_rgb(217, 70, 31),
-        1 => Color32::from_rgb(13, 148, 136),
-        2 => Color32::from_rgb(124, 58, 237),
-        3 => Color32::from_rgb(2, 132, 199),
-        4 => Color32::from_rgb(190, 18, 60),
-        5 => Color32::from_rgb(22, 163, 74),
-        _ => Color32::from_rgb(180, 83, 9),
+        0 => Color32::from_rgb(196, 56, 22),
+        1 => Color32::from_rgb(11, 122, 112),
+        2 => Color32::from_rgb(109, 40, 217),
+        3 => Color32::from_rgb(2, 114, 174),
+        4 => Color32::from_rgb(185, 18, 58),
+        5 => Color32::from_rgb(17, 125, 58),
+        _ => Color32::from_rgb(166, 72, 6),
     }
+}
+
+/// 统一键帽芯片（用于命令面板、关于/快捷键弹窗等，11pt 等宽字体 + 主题自适应边框与底色）。
+pub fn paint_keycap(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    pal: crate::theme::ThemePalette,
+    selected: bool,
+) {
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let bg = if selected {
+        if is_hc {
+            pal.page_bg
+        } else if pal.theme.is_dark() {
+            pal.hover_on_page
+        } else {
+            pal.card_bg
+        }
+    } else {
+        pal.surface_subtle()
+    };
+    let border = if selected {
+        pal.accent_border()
+    } else {
+        pal.card_border
+    };
+    let ink = if selected {
+        if is_hc || !pal.theme.is_dark() { pal.accent } else { pal.text }
+    } else {
+        pal.text_weak
+    };
+    painter.rect(
+        rect,
+        f32::from(crate::tokens::surface::CONTROL_R),
+        bg,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::monospace(11.0),
+        ink,
+    );
+}
+
+/// 统一颜色色块选择器（Color32 版本）：圆角色块按钮 + 主题化 `popup_frame` 拾色浮层。
+/// 替代裸 `egui::Ui::color_edit_button_srgb` / `color_edit_button_srgba`。
+pub fn color_swatch_picker_color32(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    color: &mut Color32,
+    allow_alpha: bool,
+    tip: &str,
+) -> bool {
+    let pal = crate::theme::palette();
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let popup_id = ui.make_persistent_id(("ui_kit_color_swatch_picker", id_salt));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let open = ui.memory(|m| m.is_popup_open(popup_id));
+    let hov_t = anim_hover(ui.ctx(), resp.id.with("csw_hov"), !open && resp.hovered());
+    let border = if open || resp.has_focus() {
+        pal.accent
+    } else if is_hc {
+        pal.card_border
+    } else {
+        lerp_color(pal.card_border, pal.text_weak, hov_t)
+    };
+    let r = f32::from(crate::tokens::surface::CONTROL_R);
+    ui.painter().rect(
+        rect,
+        r,
+        pal.card_bg,
+        Stroke::new(if is_hc { 1.5_f32 } else { 1.0_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink(3.0);
+    let c32 = *color;
+    let inner_stroke = if crate::theme::contrast_ratio(
+        Color32::from_rgb(c32.r(), c32.g(), c32.b()),
+        pal.card_bg,
+    ) < 1.35
+    {
+        Stroke::new(1.0_f32, pal.card_border)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(
+        inner,
+        (r - 2.0).max(2.0),
+        c32,
+        inner_stroke,
+        egui::StrokeKind::Inside,
+    );
+    focus_ring(ui, &resp, rect, r);
+    let a11y_label = if tip.is_empty() {
+        crate::i18n::pick("选择颜色", "Pick color")
+    } else {
+        tip
+    };
+    a11y_name(&resp, a11y_label, ui.is_enabled(), Some(open));
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    if !tip.is_empty() {
+        resp.clone().on_hover_text(tip);
+    }
+    let mut changed = false;
+    if ui.memory(|m| m.is_popup_open(popup_id)) {
+        let screen = ui.ctx().screen_rect();
+        let pop_w = 248.0_f32;
+        let pop_h = 250.0_f32;
+        let px = rect
+            .left()
+            .clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(screen.left() + 8.0));
+        let py = if rect.bottom() + 4.0 + pop_h <= screen.bottom() - 8.0 {
+            rect.bottom() + 4.0
+        } else {
+            (rect.top() - pop_h - 4.0).max(screen.top() + 8.0)
+        };
+        let area_resp = egui::Area::new(popup_id.with("area"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(px, py))
+            .show(ui.ctx(), |ui| {
+                popup_frame(ui.style())
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 20.0);
+                        let alpha = if allow_alpha {
+                            egui::color_picker::Alpha::OnlyBlend
+                        } else {
+                            egui::color_picker::Alpha::Opaque
+                        };
+                        if egui::color_picker::color_picker_color32(ui, color, alpha) {
+                            changed = true;
+                        }
+                    });
+            });
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let clicked_outside = ui.input(|i| i.pointer.any_pressed())
+            && ui.input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !rect.contains(p) && !area_resp.response.rect.contains(p))
+            });
+        if esc || clicked_outside {
+            ui.memory_mut(|m| m.close_popup());
+        }
+    }
+    changed
+}
+
+/// 统一 RGB 颜色色块选择器：圆角色块按钮 + 主题化 `popup_frame` 拾色浮层。
+pub fn color_swatch_picker(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    rgb: &mut [u8; 3],
+    tip: &str,
+) -> bool {
+    let mut c32 = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let changed = color_swatch_picker_color32(ui, id_salt, &mut c32, false, tip);
+    if changed {
+        *rgb = [c32.r(), c32.g(), c32.b()];
+    }
+    changed
 }
 
 /// 纯矢量绘制清晰小挂锁图标（杜绝内嵌字体子集缺失 U+1F512 导致方框乱码）
@@ -6486,18 +6704,27 @@ pub fn style_list_scrollbar(ui: &mut egui::Ui) {
     ui.spacing_mut().scroll.floating = false;
     ui.spacing_mut().scroll.foreground_color = false;
     ui.spacing_mut().scroll.bar_width = 7.0;
-    let (thumb_idle, thumb_hover, thumb_active) = if pal.theme.is_dark() {
-        (
+    let (thumb_idle, thumb_hover, thumb_active) = match pal.theme.resolve() {
+        crate::theme::AppTheme::HighContrast => (
+            Color32::from_rgb(180, 180, 180),
+            Color32::from_rgb(224, 224, 224),
+            pal.accent,
+        ),
+        crate::theme::AppTheme::Dark => (
             Color32::from_rgb(112, 122, 138),
             Color32::from_rgb(148, 158, 174),
             Color32::from_rgb(180, 190, 204),
-        )
-    } else {
-        (
+        ),
+        crate::theme::AppTheme::EyeCare => (
+            Color32::from_rgb(152, 172, 156),
+            Color32::from_rgb(108, 132, 113),
+            Color32::from_rgb(78, 104, 84),
+        ),
+        crate::theme::AppTheme::Light | crate::theme::AppTheme::System => (
             Color32::from_rgb(168, 177, 190),
             Color32::from_rgb(122, 133, 148),
             Color32::from_rgb(92, 103, 118),
-        )
+        ),
     };
     ui.visuals_mut().widgets.inactive.bg_fill = thumb_idle;
     ui.visuals_mut().widgets.hovered.bg_fill = thumb_hover;
@@ -8892,6 +9119,18 @@ mod state_tests {
         assert_eq!(caret_paths.len(), 4, "all 4 carets should render as 3-point polylines");
         for w in caret_paths {
             assert!((w - CARET_STROKE_W).abs() < 1e-4, "expected unified caret stroke {CARET_STROKE_W}, got {w}");
+        }
+    }
+
+    #[test]
+    fn peer_color_meets_wcag_aa_contrast_with_white() {
+        for idx in 0..7u8 {
+            let bg = peer_color(idx);
+            let cr = crate::theme::contrast_ratio(Color32::WHITE, bg);
+            assert!(
+                cr >= 4.5,
+                "peer_color({idx}) = {bg:?} must meet WCAG AA >= 4.5:1 with white, got {cr:.2}"
+            );
         }
     }
 }

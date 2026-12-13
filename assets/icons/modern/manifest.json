@@ -3,8 +3,8 @@
   "license": "ISC (Feather-derived icons: MIT)",
   "mono_grid": {
     "cols": 15,
-    "rows": 11,
-    "count": 165
+    "rows": 12,
+    "count": 166
   },
   "accent_grid": {
     "cols": 12,
@@ -13,12 +13,12 @@
   },
   "files": {
     "atlas_64.png": {
-      "bytes": 131947,
+      "bytes": 133847,
       "cell_px": 64,
       "stroke_width": 1.7
     },
     "atlas_32.png": {
-      "bytes": 59747,
+      "bytes": 60468,
       "cell_px": 32,
       "stroke_width": 1.95
     },
@@ -33,7 +33,7 @@
       "stroke_width": 1.95
     }
   },
-  "total_png_bytes": 316978,
+  "total_png_bytes": 319599,
   "icons": [
     {
       "index": 0,
@@ -1024,6 +1024,12 @@
       "name": "ColWidth",
       "source": "custom:ColWidth",
       "has_color": true
+    },
+    {
+      "index": 165,
+      "name": "Settings",
+      "source": "lucide:settings",
+      "has_color": false
     }
   ]
 }

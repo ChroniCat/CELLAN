@@ -1137,7 +1137,7 @@ impl SheetApp {
             anchor.x.clamp(screen.left() + 4.0, (screen.right() - menu_w - 8.0).max(4.0)),
             anchor.y.clamp(screen.top() + 4.0, (screen.bottom() - 56.0).max(screen.top() + 4.0)),
         );
-        let avail_h = (screen.bottom() - pos.y - 6.0).max(160.0);
+        let avail_h = (screen.bottom() - pos.y - 28.0).max(160.0);
 
         let mut act: Option<FileMenuAction> = None;
         let mut active_sub = ctx.data_mut(|d| d.get_temp::<u8>(sub_id).unwrap_or(0));
@@ -1182,7 +1182,7 @@ impl SheetApp {
             .default_size(Vec2::new(menu_w, avail_h))
             .show(ctx, |ui| {
                 scrollable_file_menu(ui, menu_w, avail_h, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
                         ui_kit::style_list_scrollbar(ui);
 
                         let mut row = |ui: &mut egui::Ui,
@@ -1196,7 +1196,7 @@ impl SheetApp {
                             row_idx += 1;
                             let is_kb = kb_cell.get() == Some(my_idx);
                             let (r, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 28.0),
+                                Vec2::new(ui.available_width(), 26.0),
                                 Sense::click(),
                             );
                             if resp.hovered() {
@@ -1359,7 +1359,7 @@ impl SheetApp {
                         let r_up = row(ui, Icon::UpdateCheck, crate::i18n::pick("检查更新", "Check for Updates"), "", false, false);
                         emit(&r_up, cur_i, FileMenuAction::CheckUpdate);
                         cur_i += 1;
-                        let r_op = row(ui, Icon::PivotOptions, crate::i18n::pick("选项…", "Options…"), "", false, false);
+                        let r_op = row(ui, Icon::Settings, crate::i18n::pick("选项…", "Options…"), "", false, false);
                         emit(&r_op, cur_i, FileMenuAction::Options);
                         cur_i += 1;
                         let r_df = row(ui, Icon::AppDefault, crate::i18n::pick("设为默认电子表格应用", "Set as Default Spreadsheet App"), "", false, false);
@@ -1710,7 +1710,13 @@ impl SheetApp {
                             let mut c32 = Color32::from_rgb(cur[0], cur[1], cur[2]);
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(crate::i18n::pick("自选：", "Custom:")).size(12.0));
-                                if ui.color_edit_button_srgba(&mut c32).changed() {
+                                if ui_kit::color_swatch_picker_color32(
+                                    ui,
+                                    "wps_color_custom_picker",
+                                    &mut c32,
+                                    false,
+                                    crate::i18n::pick("自定义颜色", "Custom Color"),
+                                ) {
                                     cur = [c32.r(), c32.g(), c32.b()];
                                     ctx.data_mut(|d| d.insert_temp::<[u8; 3]>(rgb_state_id, cur));
                                 }
@@ -2209,17 +2215,14 @@ impl SheetApp {
                             );
                         } else {
                             if lift_t > 0.01 {
-                                let shadow_alpha = (if pal.theme.is_dark() { 84.0 } else { 32.0 } * lift_t)
-                                    .round()
-                                    .clamp(0.0, 255.0) as u8;
-                                if shadow_alpha > 0 {
-                                    let shadow = egui::epaint::Shadow {
-                                        offset: [0, (2.0 * lift_t).round() as i8],
-                                        blur: (9.0 * lift_t).round().max(2.0) as u8,
-                                        spread: 0,
-                                        color: Color32::from_black_alpha(shadow_alpha),
-                                    };
-                                    painter.add(shadow.as_shape(inactive_pill, 7.0));
+                                let shadow = ui_kit::surface_shadow(
+                                    pal,
+                                    (9.0 * lift_t).round().max(2.0) as u8,
+                                    (2.0 * lift_t).round() as i8,
+                                    lift_t,
+                                );
+                                if shadow != egui::epaint::Shadow::NONE {
+                                    painter.add(shadow.as_shape(inactive_pill, 6.0));
                                 }
                             }
                             let hover_bg = ui_kit::lerp_color(Color32::TRANSPARENT, tab_hover_fill, tab_hov);

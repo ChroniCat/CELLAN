@@ -745,7 +745,7 @@ fn draw_status_appearance_popover(
                                         .painter()
                                         .layout_no_wrap(
                                             short.to_owned(),
-                                            FontId::proportional(11.5),
+                                            FontId::proportional(11.0),
                                             pal.text,
                                         )
                                         .size()
@@ -787,9 +787,9 @@ fn draw_status_appearance_popover(
                                         Align2::CENTER_CENTER,
                                         short,
                                         if selected {
-                                            ui_kit::medium_in(ctx, 11.5)
+                                            ui_kit::medium_in(ctx, 11.0)
                                         } else {
-                                            FontId::proportional(11.5)
+                                            FontId::proportional(11.0)
                                         },
                                         ink,
                                     );
@@ -917,9 +917,9 @@ fn draw_status_appearance_popover(
                                         Align2::CENTER_CENTER,
                                         lbl,
                                         if selected {
-                                            ui_kit::medium_in(ctx, 11.5)
+                                            ui_kit::medium_in(ctx, 11.0)
                                         } else {
-                                            FontId::proportional(11.5)
+                                            FontId::proportional(11.0)
                                         },
                                         ink,
                                     );
@@ -2949,16 +2949,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     Sense::hover(),
                 );
                 if !host.ctx().chrome.ribbon_collapsed {
-                    let ribbon_shadow = if ribbon_pal.theme == theme::AppTheme::HighContrast {
-                        egui::epaint::Shadow::NONE
-                    } else {
-                        egui::epaint::Shadow {
-                            offset: [0, 2],
-                            blur: 8,
-                            spread: 0,
-                            color: Color32::from_black_alpha(if ribbon_dark { 42 } else { 14 }),
-                        }
-                    };
+                    let ribbon_shadow = ui_kit::surface_shadow(
+                        ribbon_pal,
+                        8,
+                        2,
+                        if ribbon_dark { 0.6 } else { 0.45 },
+                    );
                     egui::Frame::NONE
                         .fill(ribbon_pal.ribbon_bg)
                         .stroke(Stroke::new(1.0_f32, ribbon_pal.chrome_separator()))
@@ -3192,15 +3188,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 }
                 let cx = nb.right() - 10.0;
                 let cy = nb.center().y;
-                let caret = Stroke::new(1.0_f32, fx_pal.text_weak);
-                painter.line_segment(
-                    [egui::pos2(cx - 3.5, cy - 1.5), egui::pos2(cx, cy + 2.0)],
-                    caret,
-                );
-                painter.line_segment(
-                    [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.5, cy - 1.5)],
-                    caret,
-                );
+                ui_kit::caret(ui, egui::pos2(cx, cy), fx_pal.text_weak);
                 let caret_btn = Rect::from_min_max(
                     egui::pos2(nb.right() - 20.0, nb.top()),
                     nb.right_bottom(),
@@ -4554,22 +4542,16 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     let cur_accent = theme::AppAccent::from_u8(host.ctx().app.prefs.accent);
                     let theme_short = cur_theme.short_label();
                     let appearance_open = status_appearance_popover_open(ui.ctx());
-                    let theme_btn_w = if crate::i18n::is_en() {
-                        let tw = ui
-                            .painter()
-                            .layout_no_wrap(
-                                theme_short.to_owned(),
-                                FontId::proportional(11.0),
-                                status_pal.text,
-                            )
-                            .size()
-                            .x;
-                        (tw + 22.0).max(54.0)
-                    } else if cur_theme == theme::AppTheme::System {
-                        62.0
-                    } else {
-                        50.0
-                    };
+                    let tw = ui
+                        .painter()
+                        .layout_no_wrap(
+                            theme_short.to_owned(),
+                            FontId::proportional(11.0),
+                            status_pal.text,
+                        )
+                        .size()
+                        .x;
+                    let theme_btn_w = (tw + 22.0).max(50.0);
                     let (tr_rect, theme_response) =
                         ui.allocate_exact_size(Vec2::new(theme_btn_w, 18.0), Sense::click());
                     appearance_anchor = Some(tr_rect);

@@ -106,16 +106,17 @@ impl SheetApp {
             });
             (th, tf)
         };
-        let pivot_vis = if self.wb.pivots.is_empty() {
+        let pivot_model = if self.wb.pivots.is_empty() {
             None
         } else {
             self.wb
                 .pivots
                 .iter()
                 .find(|p| p.target_sheet == self.sheet_idx && p.last_meta.contains(r, c))
-                .and_then(|p| p.render_cell_style(r, c))
         };
+        let pivot_vis = pivot_model.and_then(|p| p.render_cell_style(r, c));
         let mut effective_bg: Option<Color32> = None;
+        let mut pivot_bg_adapted = false;
         // 选中不再用整格浅蓝填充（会和真实底色混淆），改成外描边，见选区绘制
         if let Some(tf) = table_fill {
             painter.rect_filled(rect, 0.0, tf);
@@ -124,7 +125,14 @@ impl SheetApp {
             && ov.and_then(|o| o.fill).is_none()
             && let Some(pfill) = pivot_vis.and_then(|pv| pv.fill)
         {
-            let col = Color32::from_rgb(pfill[0], pfill[1], pfill[2]);
+            let col = if let Some(pm) = pivot_model {
+                let (c_mapped, adapted) =
+                    super::retained::theme_pivot_fill(pm, r, c, pfill, true, pal);
+                pivot_bg_adapted = adapted;
+                c_mapped
+            } else {
+                Color32::from_rgb(pfill[0], pfill[1], pfill[2])
+            };
             painter.rect_filled(rect, 0.0, col);
             effective_bg = Some(col);
             if dumping {
@@ -141,7 +149,14 @@ impl SheetApp {
             .filter(|p| !p.kind.is_empty() && p.kind != "solid" && p.kind != "none");
         let cell_bg = if let Some(p) = non_solid_pat { p.bg } else { st.fill };
         if let Some(fill) = cell_bg {
-            let col = Color32::from_rgb(fill[0], fill[1], fill[2]);
+            let col = if let Some(pm) = pivot_model {
+                let (c_mapped, adapted) =
+                    super::retained::theme_pivot_fill(pm, r, c, fill, false, pal);
+                pivot_bg_adapted = adapted;
+                c_mapped
+            } else {
+                Color32::from_rgb(fill[0], fill[1], fill[2])
+            };
             painter.rect_filled(rect, 0.0, col);
             effective_bg = Some(col);
             if dumping {
@@ -287,7 +302,7 @@ impl SheetApp {
                 let font = FontId::new(fs_bold, family.clone());
                 let is_link = sh.hyperlinks.contains_key(&(r, c));
                 let is_cf_fill_only = ov.and_then(|o| o.fill).is_some() && ov.and_then(|o| o.color).is_none();
-                let color = super::retained::resolve_cell_text_color(
+                let mut color = super::retained::resolve_cell_text_color(
                     base_color,
                     is_link,
                     explicit_color,
@@ -295,6 +310,18 @@ impl SheetApp {
                     effective_bg,
                     pal,
                 );
+                if pivot_bg_adapted
+                    && ov.and_then(|o| o.color).is_none()
+                    && fmt_color.is_none()
+                    && let Some(bg) = effective_bg
+                    && theme::contrast_ratio(color, bg) < 5.5
+                {
+                    color = if pal.theme == theme::AppTheme::HighContrast {
+                        pal.text
+                    } else {
+                        pal.default_cell_text
+                    };
+                }
                 if st.underline && st.accounting_underline {
                     for line in accounting_underlines(rect, st.double_underline, color) {
                         painter.add(line);
@@ -731,7 +758,7 @@ impl SheetApp {
             if let Some(si) = sparks.iter().position(|s| (s.r, s.c) == (r, c)) {
                 let sp = &sparks[si];
                 let vals = spark_view::values(&self.wb, self.sheet_idx, sp);
-                spark_view::draw(painter, rect, sp, &vals);
+                spark_view::draw_with_palette(painter, rect, sp, &vals, pal);
                 if dumping {
                     dump.push(format!(
                         "sparkline ({},{}) {:?} 点={} 颜色={:?}",
@@ -747,7 +774,7 @@ impl SheetApp {
         // 别人正在编辑：暖琥珀禁用底纹 + 斜纹锁定纹理 + 醒目边框（明确传达「已禁用不可改」）
         if let Some(site) = self.net.as_ref().map(|n| n.site) {
             if self.doc.collab.locks.is_locked_by_other(self.sheet_idx, r, c, site) {
-                let wf = pal.warn_fg;
+                let wf = pal.canvas_ui_palette().warn_fg;
                 painter.rect_filled(
                     rect.shrink(0.5),
                     0.0,
@@ -852,7 +879,10 @@ impl SheetApp {
                     rect.left_top() + egui::vec2(s, 0.0),
                     rect.left_top() + egui::vec2(0.0, s),
                 ],
-                Color32::from_rgb(self.app.ec.color[0], self.app.ec.color[1], self.app.ec.color[2]),
+                super::retained::resolve_error_mark_color(
+                    Color32::from_rgb(self.app.ec.color[0], self.app.ec.color[1], self.app.ec.color[2]),
+                    pal,
+                ),
                 Stroke::NONE,
             ));
         }

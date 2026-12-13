@@ -339,7 +339,7 @@ pub(crate) fn draw_shapes_gallery(
             if ui
                 .checkbox(
                     &mut locked,
-                    egui::RichText::new(pick("锁定绘图模式", "Lock Drawing Mode")).size(11.5),
+                    egui::RichText::new(pick("锁定绘图模式", "Lock Drawing Mode")).size(12.0),
                 )
                 .on_hover_text(pick(
                     "开启后可连续绘制多个同类形状，按 Esc 退出",
@@ -489,43 +489,49 @@ pub(crate) fn draw_shape_float_toolbar(
 ) -> Option<ShapeQuickAction> {
     let mut act: Option<ShapeQuickAction> = None;
     let caps = tb.capabilities();
-    let bar_w = 430.0_f32;
+    let area_id = egui::Id::new("shape_float_toolbar");
+    let measured_w = ctx
+        .memory(|m| m.area_rect(area_id))
+        .map(|r| r.width())
+        .unwrap_or(430.0)
+        .min((grid_bounds.width() - 8.0).max(160.0));
     let bar_y = (anchor_rect.top() - 56.0).max(grid_bounds.top() + 4.0);
     let bar_x = anchor_rect
         .left()
-        .clamp(grid_bounds.left() + 4.0, (grid_bounds.right() - bar_w).max(grid_bounds.left() + 4.0));
-    egui::Area::new(egui::Id::new("shape_float_toolbar"))
+        .clamp(grid_bounds.left() + 4.0, (grid_bounds.right() - measured_w - 4.0).max(grid_bounds.left() + 4.0));
+    egui::Area::new(area_id)
         .fixed_pos(Pos2::new(bar_x, bar_y))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             let pal = theme::palette();
+            let is_hc = pal.theme == theme::AppTheme::HighContrast;
             egui::Frame::NONE
                 .fill(pal.card_bg)
-                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                .corner_radius(5.0)
-                .shadow(egui::Shadow {
-                    offset: [0, 2],
-                    blur: 8,
-                    spread: 0,
-                    color: Color32::from_black_alpha(32),
-                })
+                .stroke(Stroke::new(if is_hc { 1.5_f32 } else { 1.0_f32 }, pal.card_border))
+                .corner_radius(f32::from(crate::tokens::surface::PILL_R))
+                .shadow(ui_kit::popup_shadow(pal))
                 .inner_margin(egui::Margin::symmetric(6, 3))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_max_width((grid_bounds.width() - 20.0).max(160.0));
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if multi_count > 1 {
                             ui.label(
-                                egui::RichText::new(format!("已选 {multi_count}"))
-                                    .size(11.0)
-                                    .strong()
-                                    .color(pal.accent),
+                                egui::RichText::new(if is_en() {
+                                    format!("{multi_count} selected")
+                                } else {
+                                    format!("已选 {multi_count}")
+                                })
+                                .size(11.0)
+                                .strong()
+                                .color(pal.accent),
                             );
                         } else if caps.supports_text
                             && ui_kit::small_action(ui, pick("编辑文字", "Text")).clicked()
                         {
                             act = Some(ShapeQuickAction::EditText);
                         }
-                        let chg_resp = ui_kit::small_action(ui, pick("换形状 ▾", "Shape ▾"));
+                        let chg_resp = ui_kit::small_action(ui, pick("换形状", "Shape"));
                         if chg_resp.clicked() {
                             act = Some(ShapeQuickAction::OpenChangeShapePicker(
                                 chg_resp.rect.left_bottom(),
@@ -682,416 +688,542 @@ pub(crate) fn draw_shape_studio_panel(
         *active_tab = 0;
     }
 
-    ui_kit::side_panel_card("shape_studio_panel", 296.0, 260.0..=380.0).show(ctx, |ui, _inner_w| {
-        let title = match (en, multi_count) {
-            (_, 0 | 1) => pick("设置对象格式", "Format Shape").to_owned(),
-            (true, n) => format!("Format Shapes ({n})"),
-            (false, n) => format!("设置对象格式（已选 {n} 项）"),
-        };
-        ui_kit::side_panel_header(
-            ui, crate::ui_icons::Icon::TextBoxDraw, pal.info_bg, pal.info_border(),
-            pal.brand_ink(), &title, None, |ui| {
-                out.close_requested = ui_kit::close_icon_button(ui, pick("关闭", "Close")).clicked();
-            },
-        );
-        ui.add_space(4.0);
+    ui_kit::side_panel_card("shape_studio_panel", 296.0, 260.0..=380.0)
+        .with_header()
+        .show(ctx, |ui, _inner_w| {
+            let title = pick("设置对象格式", "Format Shape");
+            let count_pill = (multi_count > 1).then(|| {
+                if en {
+                    format!("{multi_count} selected")
+                } else {
+                    format!("已选 {multi_count} 项")
+                }
+            });
+            ui_kit::side_panel_header(
+                ui,
+                crate::ui_icons::Icon::TextBoxDraw,
+                pal.info_bg,
+                pal.info_border(),
+                pal.brand_ink(),
+                title,
+                count_pill
+                    .as_deref()
+                    .map(|p| (p, pal.accent_tint, pal.accent_border(), pal.accent)),
+                |ui| {
+                    out.close_requested =
+                        ui_kit::close_icon_button(ui, pick("关闭", "Close")).clicked();
+                },
+            );
 
-        // 页签：填充与线条 / 大小与变形（仅支持正文的形状显示「文本选项」，避免线条类暴露空壳页签）
-        let tabs = [
-            pick("填充与线条", "Fill & Line"),
-            pick("大小与变形", "Size & Shape"),
-            pick("文本选项", "Text"),
-        ];
-        ui_kit::dialog_tabs(ui, active_tab, &tabs[..if caps.supports_text { 3 } else { 2 }]);
-        ui.separator();
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    // 页签：填充与线条 / 大小与变形（仅支持正文的形状显示「文本选项」，避免线条类暴露空壳页签）
+                    let tabs = [
+                        pick("填充与线条", "Fill & Line"),
+                        pick("大小与变形", "Size & Shape"),
+                        pick("文本选项", "Text"),
+                    ];
+                    ui_kit::dialog_tabs(ui, active_tab, &tabs[..if caps.supports_text { 3 } else { 2 }]);
+                    ui.separator();
 
-        egui::ScrollArea::vertical()
-            .id_salt("shape_studio_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                match *active_tab {
-                    0 => {
-                        // 1. 预设主题样式
-                        ui.label(
-                            egui::RichText::new(pick("快捷样式", "Quick Styles"))
-                                .size(11.5)
-                                .strong()
-                                .color(pal.text_weak),
-                        );
-                        if let Some(pidx) = draw_shape_style_presets_grid(ui, Some(tb)) {
-                            out.action = Some(ShapeQuickAction::ApplyPreset(pidx));
-                        }
-                        ui.separator();
-
-                        // 2. 填充（查询 ShapeCapabilities 单一真源，开放轮廓线条/大括号不显示无效填充）
-                        if caps.supports_fill {
-                            ui.label(
-                                egui::RichText::new(pick("形状填充", "Fill"))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(pal.text_weak),
-                            );
-                            if let Some(next_fill) = draw_color_palette(
-                                ui,
-                                tb.fill,
-                                true,
-                                pick("无填充", "No Fill"),
-                            ) {
-                                tb.fill = next_fill;
-                                out.changed = true;
-                                out.commit_now = true;
-                            }
-                            if tb.fill.is_some() {
-                                let mut opacity_pct = (tb.fill_alpha as f32 / 255.0 * 100.0).round();
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(pick("不透明度", "Opacity")).size(11.5).weak());
-                                    let sl = ui.add(
-                                        ui_kit::VectorSlider::new(&mut opacity_pct, 5.0..=100.0).a11y_label(pick("不透明度", "Opacity"))
-                                            .suffix("%")
-                                            .fixed_decimals(0),
+                    let base_widgets = ui.visuals().widgets.clone();
+                    ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("shape_studio_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.visuals_mut().widgets = base_widgets;
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            match *active_tab {
+                                0 => {
+                                    // 1. 预设主题样式
+                                    ui.label(
+                                        egui::RichText::new(pick("快捷样式", "Quick Styles"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_weak),
                                     );
-                                    if sl.changed() {
-                                        tb.fill_alpha =
-                                            ((opacity_pct / 100.0) * 255.0).round().clamp(1.0, 255.0) as u8;
-                                        out.changed = true;
+                                    if let Some(pidx) = draw_shape_style_presets_grid(ui, Some(tb)) {
+                                        out.action = Some(ShapeQuickAction::ApplyPreset(pidx));
                                     }
-                                    if ui_kit::slider_edit_finished(&sl) {
-                                        out.commit_now = true;
-                                    }
-                                });
-                            }
-                            ui.separator();
-                        }
+                                    ui.separator();
 
-                        // 3. 轮廓线条
-                        ui.label(
-                            egui::RichText::new(pick("轮廓线条", "Outline"))
-                                .size(11.5)
-                                .strong()
-                                .color(pal.text_weak),
-                        );
-                        if let Some(next_line) = draw_color_palette(
-                            ui,
-                            tb.line,
-                            caps.supports_no_outline,
-                            pick("无轮廓", "No Outline"),
-                        ) {
-                            tb.line = next_line;
-                            out.changed = true;
-                            out.commit_now = true;
-                        }
-                        if tb.line.is_some() {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(pick("粗细", "Width")).size(11.5).weak());
-                                let sl = ui.add(
-                                    ui_kit::VectorSlider::new(&mut tb.line_width_pt, 0.5..=8.0).a11y_label(pick("粗细", "Width"))
-                                        .step_by(0.25)
-                                        .suffix(" pt")
-                                        .fixed_decimals(2),
-                                );
-                                if sl.changed() {
-                                    out.changed = true;
-                                }
-                                if ui_kit::slider_edit_finished(&sl) {
-                                    out.commit_now = true;
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new(pick("虚线", "Dash")).size(11.5).weak());
-                                for d in ShapeLineDash::ALL {
-                                    let lbl = if en { d.label_en() } else { d.label() };
-                                    if ui_kit::selectable_item(ui, tb.line_dash == d, lbl).clicked() {
-                                        tb.line_dash = d;
+                                    // 2. 填充（查询 ShapeCapabilities 单一真源，开放轮廓线条/大括号不显示无效填充）
+                                    if caps.supports_fill {
+                                        ui.label(
+                                            egui::RichText::new(pick("形状填充", "Fill"))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(pal.text_weak),
+                                        );
+                                        if let Some(next_fill) = draw_color_palette(
+                                            ui,
+                                            tb.fill,
+                                            true,
+                                            pick("无填充", "No Fill"),
+                                        ) {
+                                            tb.fill = next_fill;
+                                            out.changed = true;
+                                            out.commit_now = true;
+                                        }
+                                        if tb.fill.is_some() {
+                                            let mut opacity_pct =
+                                                (tb.fill_alpha as f32 / 255.0 * 100.0).round();
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(pick("不透明度", "Opacity"))
+                                                        .size(12.0)
+                                                        .weak(),
+                                                );
+                                                let sl = ui.add(
+                                                    ui_kit::VectorSlider::new(&mut opacity_pct, 5.0..=100.0)
+                                                        .a11y_label(pick("不透明度", "Opacity"))
+                                                        .suffix("%")
+                                                        .fixed_decimals(0),
+                                                );
+                                                if sl.changed() {
+                                                    tb.fill_alpha = ((opacity_pct / 100.0) * 255.0)
+                                                        .round()
+                                                        .clamp(1.0, 255.0)
+                                                        as u8;
+                                                    out.changed = true;
+                                                }
+                                                if ui_kit::slider_edit_finished(&sl) {
+                                                    out.commit_now = true;
+                                                }
+                                            });
+                                        }
+                                        ui.separator();
+                                    }
+
+                                    // 3. 轮廓线条
+                                    ui.label(
+                                        egui::RichText::new(pick("轮廓线条", "Outline"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_weak),
+                                    );
+                                    if let Some(next_line) = draw_color_palette(
+                                        ui,
+                                        tb.line,
+                                        caps.supports_no_outline,
+                                        pick("无轮廓", "No Outline"),
+                                    ) {
+                                        tb.line = next_line;
+                                        out.changed = true;
+                                        out.commit_now = true;
+                                    }
+                                    if tb.line.is_some() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(pick("粗细", "Width"))
+                                                    .size(12.0)
+                                                    .weak(),
+                                            );
+                                            let sl = ui.add(
+                                                ui_kit::VectorSlider::new(
+                                                    &mut tb.line_width_pt,
+                                                    0.5..=8.0,
+                                                )
+                                                .a11y_label(pick("粗细", "Width"))
+                                                .step_by(0.25)
+                                                .suffix(" pt")
+                                                .fixed_decimals(2),
+                                            );
+                                            if sl.changed() {
+                                                out.changed = true;
+                                            }
+                                            if ui_kit::slider_edit_finished(&sl) {
+                                                out.commit_now = true;
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(pick("虚线", "Dash"))
+                                                    .size(12.0)
+                                                    .weak(),
+                                            );
+                                            for d in ShapeLineDash::ALL {
+                                                let lbl = if en { d.label_en() } else { d.label() };
+                                                if ui_kit::selectable_item(ui, tb.line_dash == d, lbl)
+                                                    .clicked()
+                                                {
+                                                    tb.line_dash = d;
+                                                    out.changed = true;
+                                                    out.commit_now = true;
+                                                }
+                                            }
+                                        });
+                                        if caps.supports_arrows {
+                                            let options = ShapeArrowEnd::ALL.map(|a| {
+                                                (a, if en { a.label_en() } else { a.label() })
+                                            });
+                                            for (label, id, endpoint) in [
+                                                (
+                                                    pick("起点箭头", "Start"),
+                                                    "shape_head_arrow",
+                                                    &mut tb.head_arrow,
+                                                ),
+                                                (
+                                                    pick("终点箭头", "End"),
+                                                    "shape_tail_arrow",
+                                                    &mut tb.tail_arrow,
+                                                ),
+                                            ] {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(label)
+                                                            .size(12.0)
+                                                            .weak(),
+                                                    );
+                                                    if ui_kit::combo_box(
+                                                        ui, id, endpoint, &options, 124.0,
+                                                    ) {
+                                                        out.changed = true;
+                                                        out.commit_now = true;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    ui.separator();
+                                    // 4. 效果
+                                    if ui
+                                        .checkbox(&mut tb.shadow, pick("外阴影效果", "Drop Shadow"))
+                                        .changed()
+                                    {
                                         out.changed = true;
                                         out.commit_now = true;
                                     }
                                 }
-                            });
-                            if caps.supports_arrows {
-                                let options = ShapeArrowEnd::ALL.map(|a| (a, if en { a.label_en() } else { a.label() }));
-                                for (label, id, endpoint) in [
-                                    (pick("起点箭头", "Start"), "shape_head_arrow", &mut tb.head_arrow),
-                                    (pick("终点箭头", "End"), "shape_tail_arrow", &mut tb.tail_arrow),
-                                ] {
+                                1 => {
+                                    // 1. 精确尺寸
+                                    ui.label(
+                                        egui::RichText::new(pick("尺寸（像素）", "Size (px)"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_weak),
+                                    );
+                                    let mut w = size_px.0 as f64;
+                                    let mut h = size_px.1 as f64;
+                                    let mut size_changed = false;
                                     ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new(label).size(11.5).weak());
-                                        if ui_kit::combo_box(ui, id, endpoint, &options, 124.0) {
+                                        ui.label(
+                                            egui::RichText::new(pick("宽", "W")).size(12.0).weak(),
+                                        );
+                                        if ui_kit::spin(ui, &mut w, 16.0, 2400.0, 1.0, 74.0) {
+                                            if tb.lock_aspect && size_px.0 > 1.0 {
+                                                h = (w * f64::from(size_px.1)
+                                                    / f64::from(size_px.0))
+                                                .clamp(12.0, 2400.0);
+                                            }
+                                            size_changed = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(pick("高", "H")).size(12.0).weak(),
+                                        );
+                                        if ui_kit::spin(ui, &mut h, 12.0, 2400.0, 1.0, 74.0) {
+                                            if tb.lock_aspect && size_px.1 > 1.0 {
+                                                w = (h * f64::from(size_px.0)
+                                                    / f64::from(size_px.1))
+                                                .clamp(16.0, 2400.0);
+                                            }
+                                            size_changed = true;
+                                        }
+                                    });
+                                    if size_changed {
+                                        out.action =
+                                            Some(ShapeQuickAction::ResizePx(w as f32, h as f32));
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut tb.lock_aspect,
+                                            pick("锁定纵横比", "Lock Aspect Ratio"),
+                                        )
+                                        .changed()
+                                    {
+                                        out.changed = true;
+                                        out.commit_now = true;
+                                    }
+                                    ui.separator();
+
+                                    // 2. 旋转与翻转
+                                    ui.label(
+                                        egui::RichText::new(pick("旋转与翻转", "Rotate & Flip"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_weak),
+                                    );
+                                    if caps.supports_rotation {
+                                        let sl = ui.add(
+                                            ui_kit::VectorSlider::new(&mut tb.rot_deg, 0.0..=359.0)
+                                                .a11y_label(pick("旋转角度", "Rotation"))
+                                                .suffix("°")
+                                                .fixed_decimals(0),
+                                        );
+                                        if sl.changed() {
+                                            out.changed = true;
+                                        }
+                                        if ui_kit::slider_edit_finished(&sl) {
+                                            out.commit_now = true;
+                                        }
+                                        ui.horizontal(|ui| {
+                                            for deg in [0.0f32, 90.0, 180.0, 270.0] {
+                                                if ui_kit::small_action(ui, format!("{:.0}°", deg))
+                                                    .clicked()
+                                                {
+                                                    tb.rot_deg = deg;
+                                                    out.changed = true;
+                                                    out.commit_now = true;
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui_kit::small_action(ui, pick("水平翻转", "Flip H"))
+                                            .clicked()
+                                        {
+                                            out.action = Some(ShapeQuickAction::FlipH);
+                                        }
+                                        if ui_kit::small_action(ui, pick("垂直翻转", "Flip V"))
+                                            .clicked()
+                                        {
+                                            out.action = Some(ShapeQuickAction::FlipV);
+                                        }
+                                        if ui_kit::small_action(ui, pick("吸附网格", "Snap Grid"))
+                                            .clicked()
+                                        {
+                                            out.action = Some(ShapeQuickAction::SnapToGrid);
+                                        }
+                                    });
+
+                                    // 3. 黄色控制点变形参数（区间直接来自 ShapeCapabilities 单一真源）
+                                    if caps.supports_adj1
+                                        && let Some((min1, max1)) = caps.adj1_range
+                                    {
+                                        let (def1, def2) = tb.kind.default_adjs();
+                                        ui.separator();
+                                        ui.label(
+                                            egui::RichText::new(pick(
+                                                "形状变形控制（也可拖画布黄点）",
+                                                "Shape Deformation",
+                                            ))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_weak),
+                                        );
+                                        let mut v1 = tb.adj1.unwrap_or_else(|| def1.unwrap_or(min1));
+                                        let sl1 = ui.add(
+                                            ui_kit::VectorSlider::new(&mut v1, min1..=max1)
+                                                .text(pick("参数 1", "Adj 1"))
+                                                .fixed_decimals(2),
+                                        );
+                                        if sl1.changed() {
+                                            tb.adj1 = Some(v1);
+                                            out.changed = true;
+                                        }
+                                        if ui_kit::slider_edit_finished(&sl1) {
+                                            out.commit_now = true;
+                                        }
+                                        if caps.supports_adj2
+                                            && let Some((min2, max2)) = caps.adj2_range
+                                        {
+                                            let mut v2 =
+                                                tb.adj2.unwrap_or_else(|| def2.unwrap_or(min2));
+                                            let sl2 = ui.add(
+                                                ui_kit::VectorSlider::new(&mut v2, min2..=max2)
+                                                    .text(pick("参数 2", "Adj 2"))
+                                                    .fixed_decimals(2),
+                                            );
+                                            if sl2.changed() {
+                                                tb.adj2 = Some(v2);
+                                                out.changed = true;
+                                            }
+                                            if ui_kit::slider_edit_finished(&sl2) {
+                                                out.commit_now = true;
+                                            }
+                                        }
+                                        if ui_kit::small_action(
+                                            ui,
+                                            pick("恢复默认形态", "Reset Geometry"),
+                                        )
+                                        .clicked()
+                                        {
+                                            out.action = Some(ShapeQuickAction::ResetAdj);
+                                        }
+                                    }
+
+                                    ui.separator();
+                                    // 4. 叠放次序
+                                    ui.label(
+                                        egui::RichText::new(pick("排列层级", "Layer Order"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_weak),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui_kit::small_action(ui, pick("置于顶层", "Front"))
+                                            .clicked()
+                                        {
+                                            out.action = Some(ShapeQuickAction::BringToFront);
+                                        }
+                                        if ui_kit::small_action(ui, pick("上移一层", "Forward"))
+                                            .clicked()
+                                        {
+                                            out.action = Some(ShapeQuickAction::BringForward);
+                                        }
+                                        if ui_kit::small_action(ui, pick("下移一层", "Backward"))
+                                            .clicked()
+                                        {
+                                            out.action = Some(ShapeQuickAction::SendBackward);
+                                        }
+                                        if ui_kit::small_action(ui, pick("置于底层", "Back"))
+                                            .clicked()
+                                        {
+                                            out.action = Some(ShapeQuickAction::SendToBack);
+                                        }
+                                    });
+                                }
+                                _ if caps.supports_text => {
+                                    // 文本选项页签（走 ui_kit::multiline_edit，自带右键菜单与中文 IME 守卫）
+                                    ui.label(
+                                        egui::RichText::new(pick(
+                                            "形状文字（双击画布形状也可直接编辑）",
+                                            "Shape Text",
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(pal.text_weak),
+                                    );
+                                    let text_w = ui.available_width() - 4.0;
+                                    let te = ui_kit::multiline_input(
+                                        ui,
+                                        &mut tb.text,
+                                        text_w,
+                                        4,
+                                        pick("输入形状内文字，支持多行", "Type shape text…"),
+                                    );
+                                    if te.changed() {
+                                        out.changed = true;
+                                    }
+                                    if te.lost_focus() {
+                                        out.commit_now = true;
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(pick("字号", "Size"))
+                                                .size(12.0)
+                                                .weak(),
+                                        );
+                                        let mut sz = tb.size as f64;
+                                        if ui_kit::spin(ui, &mut sz, 6.0, 72.0, 1.0, 62.0) {
+                                            tb.size = sz as f32;
+                                            out.changed = true;
+                                            out.commit_now = true;
+                                        }
+                                        if ui_kit::selectable_item(
+                                            ui,
+                                            tb.bold,
+                                            egui::RichText::new("B").strong(),
+                                        )
+                                        .clicked()
+                                        {
+                                            tb.bold = !tb.bold;
+                                            out.changed = true;
+                                            out.commit_now = true;
+                                        }
+                                        if ui_kit::selectable_item(
+                                            ui,
+                                            tb.italic,
+                                            egui::RichText::new("I").italics(),
+                                        )
+                                        .clicked()
+                                        {
+                                            tb.italic = !tb.italic;
+                                            out.changed = true;
+                                            out.commit_now = true;
+                                        }
+                                        if ui_kit::selectable_item(
+                                            ui,
+                                            tb.underline,
+                                            egui::RichText::new("U").underline(),
+                                        )
+                                        .clicked()
+                                        {
+                                            tb.underline = !tb.underline;
                                             out.changed = true;
                                             out.commit_now = true;
                                         }
                                     });
-                                }
-                            }
-                        }
-
-                        ui.separator();
-                        // 4. 效果
-                        if ui
-                            .checkbox(&mut tb.shadow, pick("外阴影效果", "Drop Shadow"))
-                            .changed()
-                        {
-                            out.changed = true;
-                            out.commit_now = true;
-                        }
-                    }
-                    1 => {
-                        // 1. 精确尺寸
-                        ui.label(
-                            egui::RichText::new(pick("尺寸（像素）", "Size (px)"))
-                                .size(11.5)
-                                .strong()
-                                .color(pal.text_weak),
-                        );
-                        let mut w = size_px.0;
-                        let mut h = size_px.1;
-                        let mut size_changed = false;
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(pick("宽", "W")).size(11.5).weak());
-                            let rw = ui.add(
-                                egui::DragValue::new(&mut w)
-                                    .range(16.0..=2400.0)
-                                    .speed(1.0)
-                                    .suffix(" px"),
-                            );
-                            if rw.changed() {
-                                if tb.lock_aspect && size_px.0 > 1.0 {
-                                    h = (w * size_px.1 / size_px.0).clamp(12.0, 2400.0);
-                                }
-                                size_changed = true;
-                            }
-                            ui.label(egui::RichText::new(pick("高", "H")).size(11.5).weak());
-                            let rh = ui.add(
-                                egui::DragValue::new(&mut h)
-                                    .range(12.0..=2400.0)
-                                    .speed(1.0)
-                                    .suffix(" px"),
-                            );
-                            if rh.changed() {
-                                if tb.lock_aspect && size_px.1 > 1.0 {
-                                    w = (h * size_px.0 / size_px.1).clamp(16.0, 2400.0);
-                                }
-                                size_changed = true;
-                            }
-                        });
-                        if size_changed {
-                            out.action = Some(ShapeQuickAction::ResizePx(w, h));
-                        }
-                        if ui
-                            .checkbox(&mut tb.lock_aspect, pick("锁定纵横比", "Lock Aspect Ratio"))
-                            .changed()
-                        {
-                            out.changed = true;
-                            out.commit_now = true;
-                        }
-                        ui.separator();
-
-                        // 2. 旋转与翻转
-                        ui.label(
-                            egui::RichText::new(pick("旋转与翻转", "Rotate & Flip"))
-                                .size(11.5)
-                                .strong()
-                                .color(pal.text_weak),
-                        );
-                        if caps.supports_rotation {
-                            let sl = ui.add(
-                                ui_kit::VectorSlider::new(&mut tb.rot_deg, 0.0..=359.0).a11y_label(pick("旋转角度", "Rotation"))
-                                    .suffix("°")
-                                    .fixed_decimals(0),
-                            );
-                            if sl.changed() {
-                                out.changed = true;
-                            }
-                            if ui_kit::slider_edit_finished(&sl) {
-                                out.commit_now = true;
-                            }
-                            ui.horizontal(|ui| {
-                                for deg in [0.0f32, 90.0, 180.0, 270.0] {
-                                    if ui_kit::small_action(ui, format!("{:.0}°", deg)).clicked() {
-                                        tb.rot_deg = deg;
+                                    if ui
+                                        .checkbox(&mut tb.wrap, pick("自动换行", "Wrap Text"))
+                                        .changed()
+                                    {
+                                        out.changed = true;
+                                        out.commit_now = true;
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(pick("水平对齐", "H-Align"))
+                                                .size(12.0)
+                                                .weak(),
+                                        );
+                                        for (v, lbl) in [
+                                            (0u8, pick("左", "Left")),
+                                            (1, pick("中", "Center")),
+                                            (2, pick("右", "Right")),
+                                        ] {
+                                            if ui_kit::selectable_item(ui, tb.align == v, lbl)
+                                                .clicked()
+                                            {
+                                                tb.align = v;
+                                                out.changed = true;
+                                                out.commit_now = true;
+                                            }
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(pick("垂直对齐", "V-Align"))
+                                                .size(12.0)
+                                                .weak(),
+                                        );
+                                        for (v, lbl) in [
+                                            (0u8, pick("顶", "Top")),
+                                            (1, pick("居中", "Mid")),
+                                            (2, pick("底", "Bot")),
+                                        ] {
+                                            if ui_kit::selectable_item(ui, tb.v_align == v, lbl)
+                                                .clicked()
+                                            {
+                                                tb.v_align = v;
+                                                out.changed = true;
+                                                out.commit_now = true;
+                                            }
+                                        }
+                                    });
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(pick("文字颜色", "Text Color"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_weak),
+                                    );
+                                    if let Some(Some(rgb)) =
+                                        draw_color_palette(ui, Some(tb.color), false, "")
+                                    {
+                                        tb.color = rgb;
                                         out.changed = true;
                                         out.commit_now = true;
                                     }
                                 }
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            if ui_kit::small_action(ui, pick("水平翻转", "Flip H")).clicked() {
-                                out.action = Some(ShapeQuickAction::FlipH);
-                            }
-                            if ui_kit::small_action(ui, pick("垂直翻转", "Flip V")).clicked() {
-                                out.action = Some(ShapeQuickAction::FlipV);
-                            }
-                            if ui_kit::small_action(ui, pick("吸附网格", "Snap Grid")).clicked() {
-                                out.action = Some(ShapeQuickAction::SnapToGrid);
+                                _ => {}
                             }
                         });
-
-                        // 3. 黄色控制点变形参数（区间直接来自 ShapeCapabilities 单一真源）
-                        if caps.supports_adj1
-                            && let Some((min1, max1)) = caps.adj1_range
-                        {
-                            let (def1, def2) = tb.kind.default_adjs();
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new(pick("形状变形控制（也可拖画布黄点）", "Shape Deformation"))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(pal.text_weak),
-                            );
-                            let mut v1 = tb.adj1.unwrap_or_else(|| def1.unwrap_or(min1));
-                            let sl1 = ui.add(
-                                ui_kit::VectorSlider::new(&mut v1, min1..=max1)
-                                    .text(pick("参数 1", "Adj 1"))
-                                    .fixed_decimals(2),
-                            );
-                            if sl1.changed() {
-                                tb.adj1 = Some(v1);
-                                out.changed = true;
-                            }
-                            if ui_kit::slider_edit_finished(&sl1) {
-                                out.commit_now = true;
-                            }
-                            if caps.supports_adj2
-                                && let Some((min2, max2)) = caps.adj2_range
-                            {
-                                let mut v2 = tb.adj2.unwrap_or_else(|| def2.unwrap_or(min2));
-                                let sl2 = ui.add(
-                                    ui_kit::VectorSlider::new(&mut v2, min2..=max2)
-                                        .text(pick("参数 2", "Adj 2"))
-                                        .fixed_decimals(2),
-                                );
-                                if sl2.changed() {
-                                    tb.adj2 = Some(v2);
-                                    out.changed = true;
-                                }
-                                if ui_kit::slider_edit_finished(&sl2) {
-                                    out.commit_now = true;
-                                }
-                            }
-                            if ui_kit::small_action(ui, pick("恢复默认形态", "Reset Geometry")).clicked() {
-                                out.action = Some(ShapeQuickAction::ResetAdj);
-                            }
-                        }
-
-                        ui.separator();
-                        // 4. 叠放次序
-                        ui.label(
-                            egui::RichText::new(pick("排列层级", "Layer Order"))
-                                .size(11.5)
-                                .strong()
-                                .color(pal.text_weak),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            if ui_kit::small_action(ui, pick("置于顶层", "Front")).clicked() {
-                                out.action = Some(ShapeQuickAction::BringToFront);
-                            }
-                            if ui_kit::small_action(ui, pick("上移一层", "Forward")).clicked() {
-                                out.action = Some(ShapeQuickAction::BringForward);
-                            }
-                            if ui_kit::small_action(ui, pick("下移一层", "Backward")).clicked() {
-                                out.action = Some(ShapeQuickAction::SendBackward);
-                            }
-                            if ui_kit::small_action(ui, pick("置于底层", "Back")).clicked() {
-                                out.action = Some(ShapeQuickAction::SendToBack);
-                            }
-                        });
-                    }
-                    _ if caps.supports_text => {
-                        // 文本选项页签（走 ui_kit::multiline_edit，自带右键菜单与中文 IME 守卫）
-                        ui.label(
-                            egui::RichText::new(pick("形状文字（双击画布形状也可直接编辑）", "Shape Text"))
-                                .size(11.5)
-                                .strong()
-                                .color(pal.text_weak),
-                        );
-                        let text_w = ui.available_width() - 4.0;
-                        let te = ui_kit::multiline_input(
-                            ui,
-                            &mut tb.text,
-                            text_w,
-                            4,
-                            pick("输入形状内文字，支持多行", "Type shape text…"),
-                        );
-                        if te.changed() {
-                            out.changed = true;
-                        }
-                        if te.lost_focus() {
-                            out.commit_now = true;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(pick("字号", "Size")).size(11.5).weak());
-                            let mut sz = tb.size as f64;
-                            if ui_kit::spin(ui, &mut sz, 6.0, 72.0, 1.0, 62.0) {
-                                tb.size = sz as f32;
-                                out.changed = true;
-                                out.commit_now = true;
-                            }
-                            if ui_kit::selectable_item(ui, tb.bold, egui::RichText::new("B").strong()).clicked() {
-                                tb.bold = !tb.bold;
-                                out.changed = true;
-                                out.commit_now = true;
-                            }
-                            if ui_kit::selectable_item(ui, tb.italic, egui::RichText::new("I").italics()).clicked() {
-                                tb.italic = !tb.italic;
-                                out.changed = true;
-                                out.commit_now = true;
-                            }
-                            if ui_kit::selectable_item(ui, tb.underline, egui::RichText::new("U").underline()).clicked() {
-                                tb.underline = !tb.underline;
-                                out.changed = true;
-                                out.commit_now = true;
-                            }
-                        });
-                        if ui.checkbox(&mut tb.wrap, pick("自动换行", "Wrap Text")).changed() {
-                            out.changed = true;
-                            out.commit_now = true;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(pick("水平对齐", "H-Align")).size(11.5).weak());
-                            for (v, lbl) in [
-                                (0u8, pick("左", "Left")),
-                                (1, pick("中", "Center")),
-                                (2, pick("右", "Right")),
-                            ] {
-                                if ui_kit::selectable_item(ui, tb.align == v, lbl).clicked() {
-                                    tb.align = v;
-                                    out.changed = true;
-                                    out.commit_now = true;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(pick("垂直对齐", "V-Align")).size(11.5).weak());
-                            for (v, lbl) in [
-                                (0u8, pick("顶", "Top")),
-                                (1, pick("居中", "Mid")),
-                                (2, pick("底", "Bot")),
-                            ] {
-                                if ui_kit::selectable_item(ui, tb.v_align == v, lbl).clicked() {
-                                    tb.v_align = v;
-                                    out.changed = true;
-                                    out.commit_now = true;
-                                }
-                            }
-                        });
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(pick("文字颜色", "Text Color"))
-                                .size(11.5)
-                                .strong()
-                                .color(pal.text_weak),
-                        );
-                        if let Some(Some(rgb)) = draw_color_palette(ui, Some(tb.color), false, "") {
-                            tb.color = rgb;
-                            out.changed = true;
-                            out.commit_now = true;
-                        }
-                    }
-                    _ => {}
-                }
-            });
-    });
+                });
+        });
     out
 }
 

@@ -82,11 +82,7 @@ pub(crate) fn show_backstage(
     let mut actions = Vec::new();
     let mut render_audit = Some(render_audit);
     let bs_pal = theme::palette();
-    let bs_home_col = if bs_pal.theme.is_dark() {
-        bs_pal.info_fg
-    } else {
-        ui_kit::BRAND_NAVY
-    };
+    let bs_home_col = bs_pal.brand_ink();
 
     egui::Area::new(egui::Id::new("backstage"))
         .order(egui::Order::Foreground)
@@ -97,7 +93,8 @@ pub(crate) fn show_backstage(
             let full = Rect::from_min_size(ui.min_rect().min, Vec2::new(screen.width(), h));
             ui.painter().rect_filled(full, 0.0, bs_pal.dialog_bg);
             let _block = ui.interact(full, egui::Id::new("bs_block"), Sense::click());
-            let nav = Rect::from_min_size(full.min, Vec2::new(240.0, h));
+            let nav_w = 240.0_f32.min((screen.width() * 0.30).max(176.0));
+            let nav = Rect::from_min_size(full.min, Vec2::new(nav_w, h));
             ui.painter().rect_filled(nav, 0.0, bs_pal.page_bg);
             ui.painter().rect_filled(
                 Rect::from_min_max(
@@ -157,7 +154,7 @@ pub(crate) fn show_backstage(
                 (pick("打印", "Print"), 3, Icon::Print),
                 (pick("导出", "Export"), 4, Icon::PdfExport),
                 (pick("共享", "Share"), 5, Icon::Share),
-                (pick("选项", "Options"), 8, Icon::PivotOptions),
+                (pick("选项", "Options"), 8, Icon::Settings),
                 (pick("关闭", "Close"), 6, Icon::Close),
             ];
             let mut y = nav.top() + 56.0;
@@ -991,16 +988,18 @@ pub(crate) fn show_options_dialog(
                             let w = if lang == i18n::AppLang::Auto { 118.0 } else { 96.0 };
                             let (btn_rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let hov = ui_kit::anim_hover(ctx, resp.id.with("lang_hov"), !selected && resp.hovered());
                             let fill = if selected {
                                 pal.accent_tint
-                            } else if resp.hovered() {
-                                pal.hover
                             } else {
-                                pal.card_bg
+                                ui_kit::lerp_color(pal.card_bg, pal.hover, hov)
                             };
                             ui.painter().rect(
                                 btn_rect,
-                                5.0,
+                                f32::from(crate::tokens::surface::CONTROL_R),
                                 fill,
                                 Stroke::new(
                                     if selected { 1.5_f32 } else { 1.0_f32 },
@@ -1021,7 +1020,7 @@ pub(crate) fn show_options_dialog(
                                 true,
                                 Some(selected),
                             );
-                            ui_kit::focus_ring(ui, &resp, btn_rect, 5.0);
+                            ui_kit::focus_ring(ui, &resp, btn_rect, f32::from(crate::tokens::surface::CONTROL_R));
                             if resp.clicked() && !selected {
                                 opts.prefs.lang = lang as u8;
                                 i18n::set_current_lang(lang);
@@ -1057,16 +1056,18 @@ pub(crate) fn show_options_dialog(
                             let lbl = format!("{pct}%");
                             let (btn_rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(72.0, 28.0), Sense::click());
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let hov = ui_kit::anim_hover(ctx, resp.id.with("scale_hov"), !selected && resp.hovered());
                             let fill = if selected {
                                 pal.accent_tint
-                            } else if resp.hovered() {
-                                pal.hover
                             } else {
-                                pal.card_bg
+                                ui_kit::lerp_color(pal.card_bg, pal.hover, hov)
                             };
                             ui.painter().rect(
                                 btn_rect,
-                                5.0,
+                                f32::from(crate::tokens::surface::CONTROL_R),
                                 fill,
                                 Stroke::new(
                                     if selected { 1.5_f32 } else { 1.0_f32 },
@@ -1087,7 +1088,7 @@ pub(crate) fn show_options_dialog(
                                 true,
                                 Some(selected),
                             );
-                            ui_kit::focus_ring(ui, &resp, btn_rect, 5.0);
+                            ui_kit::focus_ring(ui, &resp, btn_rect, f32::from(crate::tokens::surface::CONTROL_R));
                             if resp.clicked() && !selected {
                                 opts.prefs.ui_scale_pct = pct;
                                 prefs_dirty = true;
@@ -1432,7 +1433,7 @@ pub(crate) fn show_options_dialog(
                         prefs_dirty = true;
                     }
                     if ui.add_enabled_ui(opts.has_wb_path, |ui| {
-                        ui_kit::compact_button(ui, pick(
+                        ui_kit::secondary_button(ui, pick(
                             "查看当前工作簿版本历史…",
                             "View Version History for Current Workbook…",
                         ))
@@ -1493,13 +1494,10 @@ pub(crate) fn show_options_dialog(
                             } else {
                                 0.001
                             };
-                            let resp = ui.add(
-                                egui::DragValue::new(&mut max_change)
-                                    .range(1e-10..=1e6)
-                                    .speed(0.0001)
-                                    .max_decimals(10),
-                            );
-                            if resp.changed() && max_change.is_finite() && max_change > 0.0 {
+                            if ui_kit::spin(ui, &mut max_change, 1e-10, 1e6, 0.0001, 96.0)
+                                && max_change.is_finite()
+                                && max_change > 0.0
+                            {
                                 *opts.calc_max_change = max_change;
                                 calc_dirty = true;
                                 if !*opts.manual_calc {

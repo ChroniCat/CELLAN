@@ -539,7 +539,7 @@ impl SheetApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(&w.name)
-                                        .font(ui_kit::bold(15.0))
+                                        .font(ui_kit::bold(16.0))
                                         .color(pal.text),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

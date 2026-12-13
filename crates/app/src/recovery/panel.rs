@@ -588,12 +588,17 @@ impl SheetApp {
                     badge_bg,
                     badge_border,
                     badge_fg,
-                    "文档恢复",
+                    crate::i18n::pick("文档恢复", "Document Recovery"),
                     count_pill
                         .as_deref()
                         .map(|txt| (txt, pal.warn_bg, pal.warn_border(), pal.warn_fg)),
                     |ui| {
-                        if ui_kit::close_icon_button(ui, "关闭文档恢复面板").clicked() {
+                        if ui_kit::close_icon_button(
+                            ui,
+                            crate::i18n::pick("关闭文档恢复面板", "Close Document Recovery"),
+                        )
+                        .clicked()
+                        {
                             open = false;
                         }
                     },
@@ -611,7 +616,7 @@ impl SheetApp {
                             egui::Frame::NONE
                                 .fill(pal.card_bg)
                                 .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                .corner_radius(10.0)
+                                .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                 .shadow(ui_kit::card_shadow(pal, 6, 1))
                                 .inner_margin(egui::Margin::symmetric(14, 16))
                                 .show(ui, |ui| {
@@ -654,7 +659,7 @@ impl SheetApp {
                             egui::Frame::NONE
                                 .fill(pal.card_bg)
                                 .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                .corner_radius(10.0)
+                                .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                 .shadow(ui_kit::card_shadow(pal, 6, 1))
                                 .inner_margin(egui::Margin::symmetric(16, 20))
                                 .show(ui, |ui| {
@@ -798,7 +803,7 @@ impl SheetApp {
                                     let banner = egui::Frame::NONE
                                         .fill(pal.warn_bg)
                                         .stroke(Stroke::new(1.0_f32, pal.warn_border()))
-                                        .corner_radius(10.0)
+                                        .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                         .shadow(ui_kit::card_shadow(pal, 4, 1))
                                         .inner_margin(egui::Margin {
                                             left: 13,
@@ -851,7 +856,7 @@ impl SheetApp {
                                                     pal.card_border
                                                 },
                                             ))
-                                            .corner_radius(10.0)
+                                            .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                             .shadow(ui_kit::card_shadow(pal, 5, 1))
                                             .inner_margin(egui::Margin::symmetric(11, 10))
                                             .show(ui, |ui| {
@@ -914,11 +919,11 @@ impl SheetApp {
                                                             };
                                                             let eg = ui.painter().layout_no_wrap(
                                                                 ext_lbl.clone(),
-                                                                FontId::proportional(10.0),
+                                                                FontId::proportional(11.0),
                                                                 pal.text_weak,
                                                             );
                                                             let (er, _) = ui.allocate_exact_size(
-                                                                Vec2::new(eg.size().x + 10.0, 16.0),
+                                                                Vec2::new(eg.size().x + 10.0, 18.0),
                                                                 Sense::hover(),
                                                             );
                                                             ui.painter().rect(
@@ -935,7 +940,7 @@ impl SheetApp {
                                                                 er.center(),
                                                                 Align2::CENTER_CENTER,
                                                                 ext_lbl,
-                                                                FontId::proportional(10.0),
+                                                                FontId::proportional(11.0),
                                                                 pal.text_weak,
                                                             );
                                                         });
@@ -946,13 +951,24 @@ impl SheetApp {
                                                 let (sub_short, sub_full) =
                                                     match &item.original_path {
                                                         Some(p) => (
-                                                            format!("原路径：{p}"),
+                                                            if crate::i18n::is_en() {
+                                                                format!("Original: {p}")
+                                                            } else {
+                                                                format!("原路径：{p}")
+                                                            },
                                                             p.clone(),
                                                         ),
                                                         None => (
-                                                            "未命名新建工作簿".into(),
-                                                            "恢复前尚未保存到磁盘的新建工作簿"
-                                                                .into(),
+                                                            crate::i18n::pick(
+                                                                "未命名新建工作簿",
+                                                                "Untitled New Workbook",
+                                                            )
+                                                            .into(),
+                                                            crate::i18n::pick(
+                                                                "恢复前尚未保存到磁盘的新建工作簿",
+                                                                "Unsaved new workbook before recovery",
+                                                            )
+                                                            .into(),
                                                         ),
                                                     };
                                                 egui::Frame::NONE

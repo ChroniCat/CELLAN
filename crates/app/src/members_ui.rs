@@ -192,15 +192,15 @@ fn render_protocol_upgrade_card(
     is_rejection: bool,
     do_check_update: &mut bool,
 ) {
-    let (bg, fg) = if is_rejection {
-        (pal.warn_bg, pal.warn_fg)
+    let (bg, border, fg) = if is_rejection {
+        (pal.warn_bg, pal.warn_border(), pal.warn_fg)
     } else {
-        (pal.info_bg, pal.info_fg)
+        (pal.info_bg, pal.info_border(), pal.info_fg)
     };
     egui::Frame::NONE
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.45)))
-        .corner_radius(egui::CornerRadius::same(7))
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(egui::CornerRadius::same(crate::tokens::surface::PILL_R))
         .inner_margin(egui::Margin::same(9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -377,10 +377,17 @@ pub(crate) fn show(
         tr("共享与局域网协作", "Share & LAN Collaboration")
     };
 
-    ui_kit::window(ctx, win_title, 436.0)
+    let dlg_w = if en && state.connected && !state.hosting {
+        520.0_f32
+    } else if en {
+        468.0_f32
+    } else {
+        436.0_f32
+    };
+    ui_kit::window(ctx, win_title, dlg_w)
         .block_background(false)
         .open(&mut open)
-        .default_width(436.0)
+        .default_width(dlg_w)
         .show(ctx, |ui| {
             let pal = theme::palette();
 
@@ -389,7 +396,7 @@ pub(crate) fn show(
             egui::Frame::NONE
                 .fill(pal.card_bg)
                 .stroke(Stroke::new(1.0_f32, pal.card_border))
-                .corner_radius(egui::CornerRadius::same(7))
+                .corner_radius(egui::CornerRadius::same(crate::tokens::surface::PILL_R))
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -405,7 +412,7 @@ pub(crate) fn show(
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(tr("显示名", "Name"))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(pal.text_weak),
                             );
                             let input_w = (ui.available_width() - 108.0).max(120.0);
@@ -459,7 +466,7 @@ pub(crate) fn show(
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(tr("当前显示名：", "Display Name:"))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(pal.text_weak),
                             );
                             let shown_name = crate::small_dialogs::elide_middle(&state.my_name, 24);
@@ -495,7 +502,7 @@ pub(crate) fn show(
                 // 首页入口：不新建空白工作簿，直接展示精简的「加入局域网协作」卡片
                 egui::Frame::NONE
                     .fill(pal.accent_tint)
-                    .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.38)))
+                    .stroke(Stroke::new(1.0_f32, pal.accent_border()))
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
@@ -604,7 +611,7 @@ pub(crate) fn show(
                 // 1. 主推卡片：仅共享当前这一个表格（不共享文件夹）
                 egui::Frame::NONE
                     .fill(pal.accent_tint)
-                    .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.38)))
+                    .stroke(Stroke::new(1.0_f32, pal.accent_border()))
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
@@ -879,7 +886,7 @@ pub(crate) fn show(
                 let (bg_col, bd_col, dot_col, headline, subtitle) = if state.hosting {
                     (
                         pal.accent_tint,
-                        pal.accent.gamma_multiply(0.45),
+                        pal.accent_border(),
                         pal.accent,
                         if en {
                             format!(
@@ -914,7 +921,7 @@ pub(crate) fn show(
                     };
                     (
                         pal.info_bg,
-                        pal.info_fg.gamma_multiply(0.45),
+                        pal.info_border(),
                         pal.info_fg,
                         if en {
                             format!(
@@ -1096,19 +1103,31 @@ pub(crate) fn show(
                                 Vec2::splat(24.0),
                             );
                             ui.painter().circle_filled(av.center(), 12.0, c);
+                            if pal.theme == theme::AppTheme::HighContrast {
+                                ui.painter().circle_stroke(
+                                    av.center(),
+                                    12.0,
+                                    Stroke::new(1.0_f32, pal.card_border),
+                                );
+                            }
                             let initial: String = peer
                                 .name
                                 .chars()
                                 .next()
                                 .map(|ch| ch.to_uppercase().to_string())
                                 .unwrap_or_else(|| "U".to_string());
+                            let av_ink = theme::best_contrast_ink(
+                                c,
+                                Color32::from_rgb(16, 20, 28),
+                                Color32::WHITE,
+                            );
                             ui_kit::paint_medium(
                                 ui.painter(),
                                 av.center(),
                                 Align2::CENTER_CENTER,
                                 &initial,
                                 11.0,
-                                Color32::WHITE,
+                                av_ink,
                             );
                             let disp_name = if peer.is_me {
                                 if en {
@@ -1217,6 +1236,13 @@ pub(crate) fn show(
                                         tr("定位", "Go"),
                                         FontId::proportional(11.0),
                                         pal.info_fg,
+                                    );
+                                    ui_kit::focus_ring(ui, &jresp, jrect, 4.0);
+                                    ui_kit::a11y_name(
+                                        &jresp,
+                                        &format!("{} {}", tr("定位到", "Jump to"), peer.name),
+                                        true,
+                                        None,
                                     );
                                     if jresp
                                         .on_hover_text(tr(

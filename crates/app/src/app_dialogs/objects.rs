@@ -120,7 +120,15 @@ impl SheetApp {
                         ui.label(pick("系列引用", "Series Refs"));
                         ui.allocate_ui(egui::vec2(col2_w, 0.0), |ui| {
                             ui.set_max_width(col2_w);
-                            ui.collapsing(pick("逐系列引用（高级）", "Per-Series References (Advanced)"), |ui| {
+                            let disc_id = egui::Id::new("chart_series_refs_disclosure");
+                            let mut disc_open = ui.ctx().data(|d| d.get_temp::<bool>(disc_id).unwrap_or(false));
+                            ui_kit::disclosure_header(
+                                ui,
+                                &mut disc_open,
+                                pick("逐系列引用（高级）", "Per-Series References (Advanced)"),
+                            );
+                            ui.ctx().data_mut(|d| d.insert_temp(disc_id, disc_open));
+                            if disc_open {
                                 let base_widgets = ui.visuals().widgets.clone();
                                 ui_kit::dialog_list_frame(pal).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -162,7 +170,7 @@ impl SheetApp {
                                             }
                                         });
                                 });
-                            });
+                            }
                         });
                         ui.end_row();
 
@@ -319,7 +327,12 @@ impl SheetApp {
                                     for (si, srs) in ch.series.iter_mut().enumerate() {
                                         ui.horizontal(|ui| {
                                             let mut c = srs.color.unwrap_or([0x4F, 0x81, 0xBD]);
-                                            if ui.color_edit_button_srgb(&mut c).changed() {
+                                            if ui_kit::color_swatch_picker(
+                                                ui,
+                                                ("chart_dlg_series_color", si),
+                                                &mut c,
+                                                pick("系列颜色", "Series Color"),
+                                            ) {
                                                 srs.color = Some(c);
                                             }
                                             let combo_w = if en { 114.0_f32 } else { 96.0_f32 };

@@ -1409,7 +1409,8 @@ impl SheetApp {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             let pane_painter = surface.painter.with_clip_rect(pane_clip);
             let active = headers.is_active(header, target_col);
-            Self::draw_filter_funnel_styled(&pane_painter, rect, active, true);
+            let grid_pal = self.effective_grid_palette();
+            Self::draw_filter_funnel_styled_pal(&pane_painter, rect, active, true, grid_pal);
             if clicked {
                 self.dialogs.data.filter_popup = FilterPopup::open_for_range(
                     self.wb.sheet(self.sheet_idx), &self.wb.styles, self.wb.date_system,self.doc_gen,

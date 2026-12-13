@@ -71,7 +71,7 @@ fn page_view_colors(pal: theme::ThemePalette, paper_canvas_in_dark: bool) -> Pag
                 pal.info_fg.r(),
                 pal.info_fg.g(),
                 pal.info_fg.b(),
-                48,
+                120,
             ),
             pb_tag: pal.info_fg,
         },
@@ -103,7 +103,7 @@ fn page_view_colors(pal: theme::ThemePalette, paper_canvas_in_dark: bool) -> Pag
                 pal.info_fg.r(),
                 pal.info_fg.g(),
                 pal.info_fg.b(),
-                48,
+                120,
             ),
             pb_tag: pal.info_fg,
         },
@@ -191,7 +191,7 @@ fn page_view_colors(pal: theme::ThemePalette, paper_canvas_in_dark: bool) -> Pag
                 pal.info_fg.r(),
                 pal.info_fg.g(),
                 pal.info_fg.b(),
-                48,
+                120,
             ),
             pb_tag: pal.info_fg,
         },
@@ -360,26 +360,26 @@ fn paint_gap_restored_paper_shadow(
     let pad_side = 10.0_f32;
     let pad_top = 5.0_f32;
     let pad_bot = 13.0_f32;
-    let top_left_x = if k > 0 { paper_rect.left() } else { paper_rect.left() - pad_side };
-
+    // 仅在被页缝/右外桌面/底外桌面覆盖的区域补绘阴影；k==0 左侧与 j==0 顶侧外围从未被 draw_page_gaps 重绘，
+    // 因此避免在首列左外缘与首行顶外缘二次叠加造成暗边。
     let mut strips = [None; 4];
     strips[0] = Some(Rect::from_min_max(
-        egui::pos2(paper_rect.right(), paper_rect.top() - pad_top),
+        egui::pos2(paper_rect.right(), if j > 0 { paper_rect.top() - pad_top } else { paper_rect.top() }),
         egui::pos2(paper_rect.right() + pad_side, paper_rect.bottom() + pad_bot),
     ));
     strips[1] = Some(Rect::from_min_max(
-        egui::pos2(paper_rect.left() - pad_side, paper_rect.bottom()),
+        egui::pos2(if k > 0 { paper_rect.left() - pad_side } else { paper_rect.left() }, paper_rect.bottom()),
         egui::pos2(paper_rect.right(), paper_rect.bottom() + pad_bot),
     ));
     if k > 0 {
         strips[2] = Some(Rect::from_min_max(
-            egui::pos2(paper_rect.left() - pad_side, paper_rect.top() - pad_top),
+            egui::pos2(paper_rect.left() - pad_side, if j > 0 { paper_rect.top() - pad_top } else { paper_rect.top() }),
             egui::pos2(paper_rect.left(), paper_rect.bottom()),
         ));
     }
     if j > 0 {
         strips[3] = Some(Rect::from_min_max(
-            egui::pos2(top_left_x, paper_rect.top() - pad_top),
+            egui::pos2(paper_rect.left(), paper_rect.top() - pad_top),
             egui::pos2(paper_rect.right(), paper_rect.top()),
         ));
     }
@@ -675,7 +675,8 @@ impl SheetApp {
                 let j_range = visible_page_index_range(
                     base_y, stride_y, g.paper_h, g.pages_y, body_clip.min.y, body_clip.max.y,
                 );
-                let wm_font = FontId::new(34.0, family_named("default-bold"));
+                let wm_sz = (34.0 * view.zoom).clamp(16.0, 44.0).round();
+                let wm_font = FontId::new(wm_sz, family_named("default-bold"));
                 let tag_font = FontId::proportional(11.0);
                 for k in k_range {
                     let left = base_x + k as f32 * stride_x;

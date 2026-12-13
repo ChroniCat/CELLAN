@@ -1054,15 +1054,15 @@ pub(crate) fn ref_spans(buf: &str) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// 主题感知的引用配色（亮色沿用 Excel 经典多引用循环；暗色与高对比度使用高亮度高对比色）。
+/// 主题感知的引用配色（亮色沿用 Excel 经典多引用循环并确保在浅色/护眼纸面上均达 WCAG AA；暗色与高对比度使用高亮度高对比色）。
 pub(crate) fn ref_color_for_theme(idx: usize, theme: crate::theme::AppTheme) -> egui::Color32 {
     const LIGHT_PALETTE: [egui::Color32; 6] = [
         egui::Color32::from_rgb(31, 111, 208),
-        egui::Color32::from_rgb(26, 138, 59),
+        egui::Color32::from_rgb(20, 122, 50),
         egui::Color32::from_rgb(138, 63, 176),
         egui::Color32::from_rgb(161, 92, 0),
         egui::Color32::from_rgb(201, 55, 86),
-        egui::Color32::from_rgb(14, 138, 148),
+        egui::Color32::from_rgb(11, 118, 128),
     ];
     const DARK_PALETTE: [egui::Color32; 6] = [
         egui::Color32::from_rgb(96, 165, 250),
@@ -1088,6 +1088,11 @@ pub(crate) fn ref_color_for_theme(idx: usize, theme: crate::theme::AppTheme) -> 
         | crate::theme::AppTheme::System => &LIGHT_PALETTE,
     };
     pal[idx % pal.len()]
+}
+
+/// 按具体目标表面调色板解析引用色（支持 `paper_canvas_in_dark` 下白纸画布采用高对比亮色引用色）。
+pub(crate) fn ref_color_for_palette(idx: usize, pal: crate::theme::ThemePalette) -> egui::Color32 {
+    ref_color_for_theme(idx, pal.canvas_ui_palette().theme)
 }
 
 /// 引用配色（按当前主题自动适配 Excel 习惯的多引用颜色循环）。
@@ -1331,6 +1336,16 @@ pub(crate) fn formula_layout_job(
     font: egui::FontId,
     normal: egui::Color32,
 ) -> egui::text::LayoutJob {
+    formula_layout_job_in(text, font, normal, crate::theme::palette())
+}
+
+/// 按指定承载表面调色板排版的公式着色（用于格内白纸编辑与暗色公式栏各自保证对比度）。
+pub(crate) fn formula_layout_job_in(
+    text: &str,
+    font: egui::FontId,
+    normal: egui::Color32,
+    surface_pal: crate::theme::ThemePalette,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     if !text.starts_with('=') {
         job.append(
@@ -1355,7 +1370,11 @@ pub(crate) fn formula_layout_job(
         job.append(
             &text[bs..be],
             0.0,
-            egui::TextFormat { font_id: font.clone(), color: ref_color(ci), ..Default::default() },
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: ref_color_for_palette(ci, surface_pal),
+                ..Default::default()
+            },
         );
         last = be;
     }
@@ -1385,8 +1404,19 @@ pub(crate) fn formula_layout_job_with_caret(
     font: egui::FontId,
     normal: egui::Color32,
 ) -> egui::text::LayoutJob {
+    formula_layout_job_with_caret_in(text, caret_chars, font, normal, crate::theme::palette())
+}
+
+/// Caret-aware formula layout job with explicit surface palette (supports Dark + white paper cell editor).
+pub(crate) fn formula_layout_job_with_caret_in(
+    text: &str,
+    caret_chars: Option<usize>,
+    font: egui::FontId,
+    normal: egui::Color32,
+    surface_pal: crate::theme::ThemePalette,
+) -> egui::text::LayoutJob {
     if !text.starts_with('=') {
-        return formula_layout_job(text, font, normal);
+        return formula_layout_job_in(text, font, normal, surface_pal);
     }
     let parens = match caret_chars {
         Some(c) => super::smart::analyze_formula_parens(text, c),
@@ -1397,7 +1427,7 @@ pub(crate) fn formula_layout_job_with_caret(
         }
     };
     if parens.active_pair.is_none() && parens.unmatched.is_empty() {
-        return formula_layout_job(text, font, normal);
+        return formula_layout_job_in(text, font, normal, surface_pal);
     }
 
     #[derive(Clone, Copy)]
@@ -1430,7 +1460,7 @@ pub(crate) fn formula_layout_job_with_caret(
     }
     spans.sort_by_key(|&(s, e, _)| (s, e));
 
-    let pal = crate::theme::palette();
+    let pal = surface_pal.canvas_ui_palette();
     let mut job = egui::text::LayoutJob::default();
     let mut last = 0usize;
     for (bs, be, kind) in spans {
@@ -1451,7 +1481,7 @@ pub(crate) fn formula_layout_job_with_caret(
         let fmt = match kind {
             SpanKind::Ref(ci) => egui::TextFormat {
                 font_id: font.clone(),
-                color: ref_color(ci),
+                color: ref_color_for_palette(ci, pal),
                 ..Default::default()
             },
             SpanKind::MatchedParen => egui::TextFormat {

@@ -1,6 +1,6 @@
 //! Modern Fluent-2 / Lucide-grade icon system for CELLAN.
 //!
-//! All 165 icons are pre-rasterized from clean 24×24 smooth-Bezier, round-cap
+//! All 166 icons are pre-rasterized from clean 24×24 smooth-Bezier, round-cap
 //! SVGs (Lucide ISC + matching custom spreadsheet SVGs, see
 //! `assets/icons/modern/LICENSE-LUCIDE.txt` and `scripts/build_modern_icons.py`)
 //! into two supersampled, stroke-tuned L8 grayscale alpha atlases:
@@ -230,9 +230,11 @@ pub enum Icon {
     NoBorder,
     /// 保留源列宽
     ColWidth,
+    /// 通用设置 / 选项（标准 Lucide 齿轮）
+    Settings,
 }
 
-/// 全部图标（保持既有 163 项公开清单兼容；图集覆盖全部 165 个枚举变体）
+/// 全部图标（保持既有 163 项公开清单兼容；图集覆盖全部 166 个枚举变体）
 pub const ALL_ICONS: [Icon; 163] = [
     Icon::Open, Icon::Save, Icon::SaveAs, Icon::Print, Icon::Undo, Icon::Redo,
     Icon::Paste, Icon::Cut, Icon::Copy, Icon::Brush, Icon::Fill, Icon::FontColor,
@@ -1042,7 +1044,7 @@ pub(crate) fn draw_control(ui: &egui::Ui, rect: Rect, icon: Icon, color: Color32
 mod tests {
     use super::*;
 
-    const ALL_ENUM_ICONS: [Icon; 165] = [
+    const ALL_ENUM_ICONS: [Icon; 166] = [
         Icon::Open, Icon::Save, Icon::SaveAs, Icon::Print, Icon::Undo, Icon::Redo,
         Icon::Paste, Icon::Cut, Icon::Copy, Icon::Brush, Icon::Fill, Icon::FontColor,
         Icon::AlignL, Icon::AlignC, Icon::AlignR, Icon::Top, Icon::Middle, Icon::Bottom,
@@ -1073,6 +1075,7 @@ mod tests {
         Icon::Spotlight, Icon::SplitPanes, Icon::HighlightDup, Icon::RejectDup, Icon::MergeSame,
         Icon::AiSparkle, Icon::InsertCell, Icon::DeleteCell, Icon::CellStyle, Icon::FnBook,
         Icon::Transpose, Icon::PasteLink, Icon::PastePic, Icon::NoBorder, Icon::ColWidth,
+        Icon::Settings,
     ];
 
     #[test]
@@ -1080,10 +1083,10 @@ mod tests {
         assert_eq!(ALL_ICONS.len(), 163);
         assert_eq!(SHEET_ICONS.len(), 46);
         assert_eq!(RIBBON_COMMANDS, "cellan_ribbon_commands");
-        let mut seen = [false; 165];
+        let mut seen = [false; 166];
         for icon in ALL_ENUM_ICONS {
             let idx = icon_index(icon);
-            assert!(idx < 165, "{icon:?} index out of range: {idx}");
+            assert!(idx < 166, "{icon:?} index out of range: {idx}");
             assert!(!seen[idx], "duplicate atlas index {idx} for {icon:?}");
             seen[idx] = true;
         }

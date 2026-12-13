@@ -4436,9 +4436,9 @@ impl SheetApp {
         let mut chip_mid_ys: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
         let default_w = if self.pivot_ui.sidebar_layout == 1 { 420.0 } else { 326.0 };
-        ui_kit::side_panel_card("pivot_field_sidebar", default_w, 240.0..=560.0)
+        ui_kit::side_panel_card("pivot_field_sidebar", default_w, 280.0..=560.0)
             .with_header()
-            .show(ctx, |ui, _inner_w| {
+            .show(ctx, |ui, inner_w| {
                 // 侧边栏支持拖拽字段到四宫格，禁用 Label 文字划选防止拖动时误选整片字段名（搜索框 TextEdit 不受影响）
                 ui.style_mut().interaction.selectable_labels = false;
                 let panel_rect = ui.max_rect();
@@ -4493,6 +4493,13 @@ impl SheetApp {
                             crate::ui_icons::Icon::PivotOptions,
                             ui_kit::lerp_color(pal.text_weak, pal.text, ghov),
                         );
+                        ui_kit::focus_ring(ui, &gresp, gr, 4.0);
+                        ui_kit::a11y_name(
+                            &gresp,
+                            crate::i18n::pick("字段列表布局与选项", "Field list layout and options"),
+                            true,
+                            Some(menu_open),
+                        );
                         if gresp
                             .on_hover_text(crate::i18n::pick(
                                 "切换字段列表 5 种布局、排序方式与透视表选项",
@@ -4527,6 +4534,13 @@ impl SheetApp {
                             crate::ui_icons::Icon::Refresh,
                             ui_kit::lerp_color(pal.text_weak, pal.text, rhov),
                         );
+                        ui_kit::focus_ring(ui, &rresp, rr, 4.0);
+                        ui_kit::a11y_name(
+                            &rresp,
+                            crate::i18n::pick("刷新透视表", "Refresh PivotTable"),
+                            true,
+                            None,
+                        );
                         if rresp
                             .on_hover_text(crate::i18n::pick(
                                 "立即刷新数据透视表",
@@ -4537,25 +4551,32 @@ impl SheetApp {
                             manual_refresh = true;
                         }
 
-                        // 固定侧边栏切换胶囊
+                        // 固定侧边栏切换（窄宽或英文窄屏时切为紧凑矢量图钉，确保标题完整可读）
                         let pinned = self.pivot_ui.sidebar_pinned;
+                        let compact_pin = inner_w < if crate::i18n::is_en() { 344.0 } else { 296.0 };
                         let pin_lbl = if pinned {
                             crate::i18n::pick("已固定", "Pinned")
                         } else {
                             crate::i18n::pick("固定", "Pin")
                         };
-                        let pfont = if pinned {
-                            ui_kit::medium_in(ui.ctx(), 11.0)
+                        let (pr, presp, pg_opt) = if compact_pin {
+                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                            (r, resp, None)
                         } else {
-                            FontId::proportional(11.0)
+                            let pfont = if pinned {
+                                ui_kit::medium_in(ui.ctx(), 11.0)
+                            } else {
+                                FontId::proportional(11.0)
+                            };
+                            let pg = ui
+                                .painter()
+                                .layout_no_wrap(pin_lbl.to_owned(), pfont, Color32::PLACEHOLDER);
+                            let (r, resp) = ui.allocate_exact_size(
+                                Vec2::new((pg.size().x + 12.0).max(36.0), 22.0),
+                                Sense::click(),
+                            );
+                            (r, resp, Some(pg))
                         };
-                        let pg = ui
-                            .painter()
-                            .layout_no_wrap(pin_lbl.to_owned(), pfont, Color32::PLACEHOLDER);
-                        let (pr, presp) = ui.allocate_exact_size(
-                            Vec2::new((pg.size().x + 12.0).max(36.0), 22.0),
-                            Sense::click(),
-                        );
                         if presp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -4575,15 +4596,26 @@ impl SheetApp {
                         };
                         ui.painter().rect(
                             pr,
-                            5.0,
+                            4.0,
                             pfill,
                             Stroke::new(1.0_f32, pborder),
                             egui::StrokeKind::Inside,
                         );
-                        let ppos = Align2::CENTER_CENTER
-                            .anchor_size(pr.center(), pg.size())
-                            .min;
-                        ui.painter().galley_with_override_text_color(ppos, pg, pink);
+                        if let Some(pg) = pg_opt {
+                            let ppos = Align2::CENTER_CENTER
+                                .anchor_size(pr.center(), pg.size())
+                                .min;
+                            ui.painter().galley_with_override_text_color(ppos, pg, pink);
+                        } else {
+                            crate::ui_icons::draw_mono(
+                                ui.painter(),
+                                pr.shrink(4.0),
+                                crate::ui_icons::Icon::Pin,
+                                pink,
+                            );
+                        }
+                        ui_kit::focus_ring(ui, &presp, pr, 4.0);
+                        ui_kit::a11y_name(&presp, pin_lbl, true, Some(pinned));
                         if presp
                             .on_hover_text(crate::i18n::pick(
                                 "固定侧边栏（点选透视表外时不自动收起）",
@@ -5314,24 +5346,69 @@ impl SheetApp {
                                     FieldKind::Date => pal.info_fg,
                                     FieldKind::Text => pal.text_weak,
                                 };
+                                let badge_bg = match prof.kind {
+                                    FieldKind::Numeric => pal.accent_tint,
+                                    FieldKind::Date => pal.info_bg,
+                                    FieldKind::Text => pal.surface_subtle(),
+                                };
                                 let filter_btn_w = if filter_target.is_some() { 20.0 } else { 0.0 };
                                 let lbl_max_w = (ui.available_width() - filter_btn_w - 4.0).max(40.0);
-                                let drag_lbl = ui.add_sized(
-                                    [lbl_max_w, 18.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(format!(
-                                            "[{}] {}",
-                                            crate::i18n::tr(prof.kind.badge()),
-                                            prof.name
-                                        ))
-                                        .size(12.0)
-                                        .color(if checked { pal.text } else { pal.text_weak })
-                                        .strong(),
+                                let drag_lbl = ui
+                                    .allocate_ui_with_layout(
+                                        Vec2::new(lbl_max_w, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            let badge_txt = crate::i18n::tr(prof.kind.badge());
+                                            let badge_g = ui.painter().layout_no_wrap(
+                                                badge_txt.to_owned(),
+                                                FontId::proportional(11.0),
+                                                badge_col,
+                                            );
+                                            let bw = (badge_g.size().x + 8.0).max(22.0);
+                                            let (br, bresp) = ui.allocate_exact_size(
+                                                Vec2::new(bw, 16.0),
+                                                Sense::click_and_drag(),
+                                            );
+                                            ui.painter().rect(
+                                                br,
+                                                3.0,
+                                                badge_bg,
+                                                Stroke::new(
+                                                    1.0_f32,
+                                                    if pal.theme == theme::AppTheme::HighContrast {
+                                                        badge_col
+                                                    } else {
+                                                        pal.card_border
+                                                    },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let bpos = Align2::CENTER_CENTER
+                                                .anchor_size(br.center(), badge_g.size())
+                                                .min;
+                                            ui.painter().galley(bpos, badge_g, badge_col);
+                                            let name_w = (ui.available_width() - 2.0).max(24.0);
+                                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                                prof.name.clone(),
+                                                if checked {
+                                                    ui_kit::medium_in(ui.ctx(), 12.0)
+                                                } else {
+                                                    FontId::proportional(12.0)
+                                                },
+                                                if checked { pal.text } else { pal.text_weak },
+                                            );
+                                            job.wrap =
+                                                egui::text::TextWrapping::truncate_at_width(name_w);
+                                            let nresp = ui.add(
+                                                egui::Label::new(job)
+                                                    .selectable(false)
+                                                    .sense(Sense::click_and_drag()),
+                                            );
+                                            bresp.union(nresp)
+                                        },
                                     )
-                                    .truncate()
-                                    .selectable(false)
-                                    .sense(Sense::click_and_drag()),
-                                );
+                                    .inner;
                                 if let Some(ft) = filter_target {
                                     let (frect, fresp) =
                                         ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
@@ -7875,7 +7952,9 @@ impl SheetApp {
             return;
         }
 
-        let pal = theme::palette();
+        // 透视表画布浮层（[+]/[-] 折叠钮、筛选漏斗、数据条、过期胶囊）必须跟随纸面语义：
+        // Dark + 白纸网格模式下切换到浅色纸面控件，避免白底上出现黑方块按钮。
+        let pal = self.effective_grid_palette().canvas_ui_palette();
         let pass_nr = ui.ctx().cumulative_pass_nr();
         let mut collapse_click: Option<(u64, bool, Vec<String>)> = None;
         let mut filter_click: Option<(u64, PivotFilterTarget, Pos2)> = None;
@@ -8040,14 +8119,21 @@ impl SheetApp {
                                 Vec2::new(bar_w, (h - 6.0).max(4.0)),
                             );
                             let [br, bg, bb] = if val < 0.0 {
-                                [220, 38, 38]
+                                [pal.err_fg.r(), pal.err_fg.g(), pal.err_fg.b()]
                             } else {
                                 st.bar_color
+                            };
+                            let bar_alpha = if pal.theme == theme::AppTheme::HighContrast {
+                                96
+                            } else if pal.theme.is_dark() {
+                                72
+                            } else {
+                                44
                             };
                             cp.rect_filled(
                                 bar_r,
                                 2.0,
-                                Color32::from_rgba_unmultiplied(br, bg, bb, 44),
+                                Color32::from_rgba_unmultiplied(br, bg, bb, bar_alpha),
                             );
                         }
                         if st.highlight_outliers {
@@ -8055,14 +8141,26 @@ impl SheetApp {
                                 cp.rect_stroke(
                                     cell_r.shrink(1.0),
                                     2.0,
-                                    Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(220, 38, 38, 150)),
+                                    Stroke::new(
+                                        1.2_f32,
+                                        if pal.theme == theme::AppTheme::HighContrast {
+                                            pal.err_fg
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(
+                                                pal.err_fg.r(),
+                                                pal.err_fg.g(),
+                                                pal.err_fg.b(),
+                                                165,
+                                            )
+                                        },
+                                    ),
                                     egui::StrokeKind::Inside,
                                 );
                             } else if val >= st.p90 && st.max > st.min {
                                 cp.circle_filled(
                                     Pos2::new(cell_r.left() + 6.0, cell_r.center().y),
                                     2.8,
-                                    Color32::from_rgb(16, 185, 129),
+                                    pal.accent,
                                 );
                             }
                         }
@@ -8435,11 +8533,7 @@ impl SheetApp {
                         pal.warn_bg
                     };
                     let pill_fg = if resp.hovered() && !bg_busy {
-                        if pal.theme.is_dark() {
-                            Color32::BLACK
-                        } else {
-                            Color32::WHITE
-                        }
+                        pal.on_warn()
                     } else {
                         pal.warn_fg
                     };

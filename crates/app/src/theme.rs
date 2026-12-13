@@ -488,19 +488,46 @@ impl ThemePalette {
         }
     }
 
-    /// Accessible brand navy/blue ink for assistant accents and context badges across all themes.
+    /// Accessible brand ink harmonized with the active accent preset across all themes.
     pub fn brand_ink(self) -> Color32 {
         match self.theme.resolve() {
-            AppTheme::Light | AppTheme::System => crate::ui_kit::BRAND_NAVY,
-            AppTheme::EyeCare => Color32::from_rgb(24, 82, 152),
-            AppTheme::Dark => Color32::from_rgb(122, 174, 255),
-            AppTheme::HighContrast => self.info_fg,
+            AppTheme::Light | AppTheme::System | AppTheme::EyeCare => self.accent_hover,
+            AppTheme::Dark => self.accent,
+            AppTheme::HighContrast => self.accent,
+        }
+    }
+
+    /// True when the active spreadsheet grid canvas (`grid_bg`) is a dark surface.
+    /// Returns `false` for Dark + `paper_canvas_in_dark`, Light, and EyeCare.
+    #[inline]
+    pub fn is_dark_canvas(self) -> bool {
+        relative_luminance(self.grid_bg) < 0.2
+    }
+
+    /// Palette tuned for UI controls and overlays painted directly onto the worksheet canvas.
+    /// Under Dark + `paper_canvas_in_dark`, returns the matching Light accent palette so
+    /// selection rings, filter buttons, slicers, formula refs, and alerts remain crisp on white paper.
+    #[inline]
+    pub fn canvas_ui_palette(self) -> ThemePalette {
+        if self.theme.resolve() == AppTheme::Dark && !self.is_dark_canvas() {
+            palette_for_accent(AppTheme::Light, self.accent_preset)
+        } else {
+            self
         }
     }
 
     /// High-contrast foreground color for text placed on solid `self.accent` fills.
     pub fn on_accent(self) -> Color32 {
         accent_spec(self.theme, self.accent_preset).on_accent
+    }
+
+    /// High-contrast foreground color for text placed on solid `self.warn_fg` fills.
+    pub fn on_warn(self) -> Color32 {
+        if self.theme.is_dark() {
+            Color32::from_rgb(24, 20, 10)
+        } else {
+            Color32::WHITE
+        }
     }
 
     /// High-contrast foreground color for text placed on solid `self.err_fg` fills.
@@ -510,6 +537,37 @@ impl ThemePalette {
         } else {
             Color32::WHITE
         }
+    }
+}
+
+/// WCAG 2.1 linearized sRGB relative luminance (`0.0..=1.0`).
+#[inline]
+pub fn relative_luminance(c: Color32) -> f64 {
+    let ch = |v: u8| {
+        let s = v as f64 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+}
+
+/// WCAG 2.1 contrast ratio (`1.0..=21.0`) between two sRGB colors.
+#[inline]
+pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Choose between `dark_ink` and `light_ink` for whichever achieves higher WCAG 2.1 contrast on `bg`.
+#[inline]
+pub fn best_contrast_ink(bg: Color32, dark_ink: Color32, light_ink: Color32) -> Color32 {
+    if contrast_ratio(dark_ink, bg) >= contrast_ratio(light_ink, bg) {
+        dark_ink
+    } else {
+        light_ink
     }
 }
 
@@ -777,21 +835,8 @@ pub fn apply_app_theme(ctx: &egui::Context, theme: AppTheme) {
 mod tests {
     use super::*;
 
-    fn rel_lum(c: Color32) -> f64 {
-        let ch = |v: u8| {
-            let s = v as f64 / 255.0;
-            if s <= 0.03928 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
-    }
-
     fn contrast(a: Color32, b: Color32) -> f64 {
-        let (la, lb) = (rel_lum(a), rel_lum(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        contrast_ratio(a, b)
     }
 
     #[test]
@@ -863,9 +908,50 @@ mod tests {
                     "{theme:?}/{accent:?} on_err/err_fg contrast too low"
                 );
                 assert!(
+                    contrast(p.on_warn(), p.warn_fg) >= 4.5,
+                    "{theme:?}/{accent:?} on_warn/warn_fg contrast too low ({:.2})",
+                    contrast(p.on_warn(), p.warn_fg)
+                );
+                assert!(
                     contrast(p.brand_ink(), p.card_bg) >= 4.5,
                     "{theme:?}/{accent:?} brand_ink/card_bg contrast too low"
                 );
+                assert!(
+                    contrast(p.brand_ink(), p.accent_tint) >= 4.5,
+                    "{theme:?}/{accent:?} brand_ink/accent_tint contrast too low ({:.2})",
+                    contrast(p.brand_ink(), p.accent_tint)
+                );
+                if theme == AppTheme::Dark {
+                    let light = palette_for_accent(AppTheme::Light, accent);
+                    let paper = ThemePalette {
+                        grid_bg: light.grid_bg,
+                        grid_line: light.grid_line,
+                        default_cell_text: light.default_cell_text,
+                        ..p
+                    };
+                    assert!(!paper.is_dark_canvas());
+                    let cp = paper.canvas_ui_palette();
+                    assert!(
+                        contrast(cp.accent, cp.grid_bg) >= 4.5,
+                        "Dark+Paper/{accent:?} canvas accent/paper contrast too low ({:.2})",
+                        contrast(cp.accent, cp.grid_bg)
+                    );
+                    assert!(
+                        contrast(cp.warn_fg, cp.grid_bg) >= 4.5,
+                        "Dark+Paper/{accent:?} canvas warn_fg/paper contrast too low ({:.2})",
+                        contrast(cp.warn_fg, cp.grid_bg)
+                    );
+                    assert!(
+                        contrast(cp.info_fg, cp.grid_bg) >= 4.5,
+                        "Dark+Paper/{accent:?} canvas info_fg/paper contrast too low ({:.2})",
+                        contrast(cp.info_fg, cp.grid_bg)
+                    );
+                    assert!(
+                        contrast(cp.err_fg, cp.grid_bg) >= 4.5,
+                        "Dark+Paper/{accent:?} canvas err_fg/paper contrast too low ({:.2})",
+                        contrast(cp.err_fg, cp.grid_bg)
+                    );
+                }
                 let st = ctx.style();
                 assert!(
                     contrast(st.visuals.selection.bg_fill, st.visuals.selection.stroke.color) >= 4.5,

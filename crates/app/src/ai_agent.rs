@@ -3486,7 +3486,13 @@ impl SheetApp {
                             had_focus,
                             0.12,
                         );
-                        let box_bg = ui_kit::lerp_color(pal.card_bg, pal.grid_bg, focus_t);
+                        // 深色主题下聚焦保持柔和提亮（card_bg -> hover），避免反向下陷至更暗的 grid_bg
+                        let focus_target = if pal.theme.is_dark() {
+                            ui_kit::lerp_color(pal.card_bg, pal.hover, 0.45)
+                        } else {
+                            pal.grid_bg
+                        };
+                        let box_bg = ui_kit::lerp_color(pal.card_bg, focus_target, focus_t);
                         let border_col = ui_kit::lerp_color(pal.card_border, pal.accent, focus_t);
                         let border_w = 1.0 + 0.5 * focus_t;
 
@@ -3494,7 +3500,7 @@ impl SheetApp {
                         let box_resp = egui::Frame::NONE
                             .fill(box_bg)
                             .stroke(Stroke::new(border_w, border_col))
-                            .corner_radius(12.0)
+                            .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                             .shadow(ui_kit::card_shadow(pal, 8, 2))
                             .inner_margin(egui::Margin {
                                 left: if compact_composer { 4 } else { 12 },
@@ -5294,13 +5300,8 @@ impl SheetApp {
                     egui::Frame::NONE
                         .fill(pal.dialog_bg)
                         .stroke(Stroke::new(1.0_f32, pal.card_border))
-                        .corner_radius(8.0)
-                        .shadow(egui::epaint::Shadow {
-                            offset: [0, 4],
-                            blur: 12,
-                            spread: 0,
-                            color: Color32::from_black_alpha(36),
-                        })
+                        .corner_radius(f32::from(crate::tokens::surface::DIALOG_R))
+                        .shadow(ui_kit::popup_shadow(pal))
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
                             ui.set_width(menu_w - 12.0);
@@ -6312,7 +6313,11 @@ fn ai_execution_mode_pill(
         let is_turbo = mode == AiExecutionMode::Turbo;
         let (bg, border, fg) = if is_active {
             match mode {
-                AiExecutionMode::Confirm => (pal.grid_bg, Some(pal.card_border), pal.text),
+                AiExecutionMode::Confirm => (
+                    if pal.theme.is_dark() { pal.card_bg } else { pal.grid_bg },
+                    Some(pal.card_border),
+                    pal.text,
+                ),
                 AiExecutionMode::Auto => (pal.accent_tint, Some(pal.accent), pal.accent),
                 AiExecutionMode::Turbo => (pal.err_bg, Some(pal.err_border()), pal.err_fg),
             }
@@ -6334,7 +6339,7 @@ fn ai_execution_mode_pill(
         if bg != Color32::TRANSPARENT || border.is_some() {
             ui.painter().rect(
                 seg_rect,
-                4.5,
+                4.0,
                 bg,
                 border.map_or(Stroke::NONE, |c| Stroke::new(1.0_f32, c)),
                 egui::StrokeKind::Inside,
@@ -6346,7 +6351,7 @@ fn ai_execution_mode_pill(
         } else {
             normal_font.clone()
         };
-        let warning_w = if is_turbo { 10.0 } else { 0.0 };
+        let warning_w = if is_turbo { 13.0 } else { 0.0 };
         let mut job = egui::text::LayoutJob::simple_singleline(lbl.to_owned(), font, fg);
         job.wrap = egui::text::TextWrapping::truncate_at_width(
             (seg_rect.width() - warning_w - 4.0).max(1.0),
@@ -6437,13 +6442,7 @@ fn ai_attachment_chip(
         } else {
             pal.text_weak
         };
-        ui.painter().text(
-            close_rect.center(),
-            Align2::CENTER_CENTER,
-            "×",
-            FontId::proportional(13.0),
-            x_fg,
-        );
+        ui_icons::draw_mono(ui.painter(), close_rect.shrink(4.0), Icon::Close, x_fg);
         if close_hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -6562,11 +6561,10 @@ fn draw_ai_tool_step(
 
     let mc = egui::pos2(row_rect.right() - 8.0, row_rect.center().y);
     if is_err {
-        ui.painter().text(
-            mc,
-            Align2::CENTER_CENTER,
-            "!",
-            ui_kit::medium_in(ui.ctx(), 12.0),
+        ui_icons::draw_mono(
+            ui.painter(),
+            Rect::from_center_size(mc, Vec2::splat(12.0)),
+            Icon::InvalidCircle,
             pal.err_fg,
         );
     } else {

@@ -663,12 +663,10 @@ fn draw_signature_section(
                                         } else {
                                             arg_font.clone()
                                         };
-                                        let text_col =
-                                            if is_active { pal.accent } else { pal.text_weak };
                                         let galley = ui.painter().layout_no_wrap(
                                             (*part).trim().to_string(),
                                             font,
-                                            text_col,
+                                            Color32::PLACEHOLDER,
                                         );
                                         // Keep commas tight against non-active args; give active arg a crisp pill.
                                         let pad_x = if is_active { 6.0 } else { 1.0 };
@@ -1058,11 +1056,19 @@ pub(crate) fn draw_formula_help(
                                         if bg != Color32::TRANSPARENT {
                                             ui.painter().rect_filled(
                                                 row_rect,
-                                                CornerRadius::same(5),
+                                                CornerRadius::same(tokens::radius::LG as u8),
                                                 bg,
                                             );
                                         }
                                         if is_sel {
+                                            if pal.theme == theme::AppTheme::HighContrast {
+                                                ui.painter().rect_stroke(
+                                                    row_rect,
+                                                    CornerRadius::same(tokens::radius::LG as u8),
+                                                    Stroke::new(tokens::stroke::HAIR, pal.accent),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
                                             let bar = Rect::from_min_size(
                                                 Pos2::new(
                                                     row_rect.left() + 3.0,
@@ -1090,16 +1096,16 @@ pub(crate) fn draw_formula_help(
                                         let (cat_bg, cat_border, cat_fg) = cat_badge.colors(pal);
                                         let cat_galley = ui.painter().layout_no_wrap(
                                             cat_badge.label().to_owned(),
-                                            FontId::proportional(10.0),
+                                            FontId::proportional(tokens::text::SMALL),
                                             cat_fg,
                                         );
                                         let cat_w = (cat_galley.size().x + 10.0).ceil();
                                         let cat_rect = Rect::from_min_size(
                                             Pos2::new(
                                                 row_rect.right() - 8.0 - cat_w,
-                                                row_rect.center().y - 8.5,
+                                                (row_rect.center().y - 9.0).round(),
                                             ),
-                                            Vec2::new(cat_w, 17.0),
+                                            Vec2::new(cat_w, 18.0),
                                         );
                                         ui.painter().rect(
                                             cat_rect,
@@ -1256,7 +1262,10 @@ pub(crate) fn draw_formula_help(
                     ui.painter().with_clip_rect(hint_clip).text(
                         Pos2::new(left_text_x, foot_rect.center().y),
                         Align2::LEFT_CENTER,
-                        "Tab / Enter / 单击补全 · Esc 关闭",
+                        crate::i18n::pick(
+                            "Tab / Enter / 单击补全 · Esc 关闭",
+                            "Tab / Enter / Click to complete · Esc to close",
+                        ),
                         hint_font,
                         pal.text_muted,
                     );

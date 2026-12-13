@@ -93,12 +93,34 @@ pub(super) fn text_job(
     font: FontId,
     color: Color32,
 ) -> egui::text::LayoutJob {
+    text_job_in(runs, text, caret, font, color, crate::theme::palette())
+}
+
+pub(super) fn text_job_in(
+    runs: &Runs,
+    text: &str,
+    caret: Option<usize>,
+    font: FontId,
+    color: Color32,
+    surface_pal: crate::theme::ThemePalette,
+) -> egui::text::LayoutJob {
     if text.starts_with('=') {
-        return crate::formula_layout_job_with_caret(text, caret, font, color);
+        return crate::formula_edit::references::formula_layout_job_with_caret_in(
+            text,
+            caret,
+            font,
+            color,
+            surface_pal,
+        );
     }
     let mut draft = runs.borrow_mut();
     let Some(runs) = draft.as_mut() else {
-        return crate::formula_layout_job(text, font, color);
+        return crate::formula_edit::references::formula_layout_job_in(
+            text,
+            font,
+            color,
+            surface_pal,
+        );
     };
     align_runs(runs, text);
     let mut job = egui::text::LayoutJob::default();
@@ -265,11 +287,12 @@ impl EditState {
                             }
                         });
                         let mut color = self.rich_color;
-                        if ui
-                            .color_edit_button_srgb(&mut color)
-                            .on_hover_text("选中文字颜色")
-                            .changed()
-                        {
+                        if crate::ui_kit::color_swatch_picker(
+                            ui,
+                            "rich_edit_selection_color",
+                            &mut color,
+                            crate::i18n::pick("选中文字颜色", "Selected Text Color"),
+                        ) {
                             self.rich_color = color;
                             self.format_selection(selection.clone(), |r| r.color = Some(color));
                         }

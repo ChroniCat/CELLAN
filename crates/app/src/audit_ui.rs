@@ -3258,10 +3258,17 @@ impl SheetApp {
             ui.painter().rect_filled(rect, 3.0, fill);
         }
         if !normal {
+            let border = if fg == pal.err_fg {
+                pal.err_border()
+            } else if fg == pal.warn_fg {
+                pal.warn_border()
+            } else {
+                pal.info_border()
+            };
             ui.painter().rect_stroke(
                 rect,
                 3.0,
-                egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.55)),
+                egui::Stroke::new(1.0_f32, border),
                 egui::StrokeKind::Inside,
             );
         }
@@ -3865,7 +3872,7 @@ impl SheetApp {
         let my_pk = self.my_audit_pubkey().map(|s| s.to_string());
 
         // 5. 统一记录表：外层横向滚动同步固定表头与虚拟化行区，内层 `show_rows` 仅布局可见行
-        const AUDIT_ROW_H: f32 = 24.0;
+        const AUDIT_ROW_H: f32 = 26.0;
         let has_rollups = log_opt.as_ref().is_some_and(|l| !l.rollups.is_empty());
         let mut rendered_rows = 0usize;
         ui_kit::dialog_list_frame(pal).show(ui, |ui| {
@@ -3878,26 +3885,32 @@ impl SheetApp {
                 .show(ui, |ui| {
                     ui.visuals_mut().widgets = base_widgets;
                     ui.set_min_width(table_w);
-                    ui.horizontal(|ui| {
-                        crate::dlg_col(ui, ts_w, |ui| {
-                            ui.label(RichText::new("时间").size(11.0).color(pal.text_weak));
+                    egui::Frame::NONE
+                        .fill(pal.surface_subtle())
+                        .inner_margin(egui::Margin::symmetric(4, 4))
+                        .show(ui, |ui| {
+                            ui.set_min_width(table_w);
+                            ui.horizontal(|ui| {
+                                crate::dlg_col(ui, ts_w, |ui| {
+                                    ui.label(RichText::new("时间").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                });
+                                crate::dlg_col(ui, user_w, |ui| {
+                                    ui.label(RichText::new("用户").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                });
+                                crate::dlg_col(ui, action_w, |ui| {
+                                    ui.label(RichText::new("动作").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                });
+                                crate::dlg_col(ui, loc_w, |ui| {
+                                    ui.label(RichText::new("位置").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                });
+                                crate::dlg_col(ui, detail_w, |ui| {
+                                    ui.label(RichText::new("改动").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                });
+                                crate::dlg_col(ui, status_w, |ui| {
+                                    ui.label(RichText::new("状态").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                });
+                            });
                         });
-                        crate::dlg_col(ui, user_w, |ui| {
-                            ui.label(RichText::new("用户").size(11.0).color(pal.text_weak));
-                        });
-                        crate::dlg_col(ui, action_w, |ui| {
-                            ui.label(RichText::new("动作").size(11.0).color(pal.text_weak));
-                        });
-                        crate::dlg_col(ui, loc_w, |ui| {
-                            ui.label(RichText::new("位置").size(11.0).color(pal.text_weak));
-                        });
-                        crate::dlg_col(ui, detail_w, |ui| {
-                            ui.label(RichText::new("改动").size(11.0).color(pal.text_weak));
-                        });
-                        crate::dlg_col(ui, status_w, |ui| {
-                            ui.label(RichText::new("状态").size(11.0).color(pal.text_weak));
-                        });
-                    });
                     ui.separator();
 
                     if filtered_indices.is_empty() && !has_rollups {
@@ -3927,6 +3940,22 @@ impl SheetApp {
                                         let idx = filtered_indices[pos];
                                         let row = &all_rows[idx];
                                         ui.push_id(pos, |ui| {
+                                            let row_bg_rect = egui::Rect::from_min_size(
+                                                ui.cursor().min,
+                                                egui::Vec2::new(table_w, AUDIT_ROW_H),
+                                            );
+                                            let row_hovered = ui.rect_contains_pointer(row_bg_rect);
+                                            if row_hovered {
+                                                ui.painter().rect_filled(row_bg_rect, 2.0, pal.hover);
+                                            } else if pos % 2 == 1
+                                                && pal.theme != crate::theme::AppTheme::HighContrast
+                                            {
+                                                ui.painter().rect_filled(
+                                                    row_bg_rect,
+                                                    0.0,
+                                                    ui_kit::lerp_color(pal.card_bg, pal.surface_subtle(), 0.5),
+                                                );
+                                            }
                                             let row_resp = ui.allocate_ui_with_layout(
                                                 egui::Vec2::new(table_w, AUDIT_ROW_H),
                                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -4022,7 +4051,22 @@ impl SheetApp {
                                                     });
                                                     crate::dlg_col(ui, loc_w, |ui| {
                                                         if let Some((ref sh, r, c)) = row.jump {
-                                                            if ui.link(&row.location).clicked() {
+                                                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                                                row.location.clone(),
+                                                                egui::FontId::proportional(11.0),
+                                                                pal.accent,
+                                                            );
+                                                            job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                                                (loc_w - 6.0).max(20.0),
+                                                            );
+                                                            let resp = ui.add(
+                                                                egui::Label::new(job)
+                                                                    .sense(egui::Sense::click()),
+                                                            );
+                                                            if resp.hovered() {
+                                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                            }
+                                                            if resp.on_hover_text(&row.location).clicked() {
                                                                 *jump = Some((sh.clone(), r, c));
                                                             }
                                                         } else {

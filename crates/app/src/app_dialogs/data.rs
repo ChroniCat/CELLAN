@@ -1976,7 +1976,11 @@ impl SheetApp {
                                                     ui_kit::focus_ring(ui, &tri_resp, tri_r, 3.0);
                                                     ui_kit::a11y_name(
                                                         &tri_resp,
-                                                        if expanded { "▼" } else { "▶" },
+                                                        if expanded {
+                                                            crate::i18n::pick("折叠年份", "Collapse year")
+                                                        } else {
+                                                            crate::i18n::pick("展开年份", "Expand year")
+                                                        },
                                                         !searching,
                                                         Some(expanded),
                                                     );
@@ -2030,7 +2034,11 @@ impl SheetApp {
                                                     ui_kit::focus_ring(ui, &tri_resp, tri_r, 3.0);
                                                     ui_kit::a11y_name(
                                                         &tri_resp,
-                                                        if m_exp { "▼" } else { "▶" },
+                                                        if m_exp {
+                                                            crate::i18n::pick("折叠月份", "Collapse month")
+                                                        } else {
+                                                            crate::i18n::pick("展开月份", "Expand month")
+                                                        },
                                                         !searching,
                                                         Some(m_exp),
                                                     );

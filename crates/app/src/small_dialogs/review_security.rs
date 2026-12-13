@@ -2471,13 +2471,14 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
                         .color(color),
                 );
             });
+        let list_max_h = (ui.available_height() - 62.0).max(160.0);
         let base_widgets = ui.visuals().widgets.clone();
         ui_kit::dialog_list_frame(a11y_pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui_kit::style_list_scrollbar(ui);
             egui::ScrollArea::vertical()
                 .id_salt("a11y_list_scroll")
-                .max_height(260.0)
+                .max_height(list_max_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.visuals_mut().widgets = base_widgets;

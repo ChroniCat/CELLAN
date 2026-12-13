@@ -343,7 +343,7 @@ fn draw_home_page(
     ui_icons::draw_mono(
         &p,
         settings_ir,
-        Icon::PivotOptions,
+        Icon::Settings,
         ui_kit::lerp_color(pal.text_weak, pal.text, rs_hov),
     );
     if mini_rail {
@@ -884,7 +884,7 @@ fn recent_list(
     if rect.height() >= 155.0 {
         let y = rect.top() + 15.0;
         let label = |x, align, s| {
-            p.text(egui::pos2(x, y), align, s, FontId::proportional(11.5), pal.text_weak);
+            p.text(egui::pos2(x, y), align, s, FontId::proportional(11.0), pal.text_weak);
         };
         label(rect.left() + 12.0, Align2::LEFT_CENTER, pick("文件名称", "Name"));
         if let Some(x) = location_x {
@@ -925,7 +925,7 @@ fn recent_list(
                     strip.left_center() + Vec2::new(12.0, 1.0),
                     Align2::LEFT_CENTER,
                     label,
-                    ui_kit::medium_in(ui.ctx(), 11.5),
+                    ui_kit::medium_in(ui.ctx(), 11.0),
                     ink,
                 );
                 ui.painter().hline(
@@ -1006,7 +1006,7 @@ fn recent_row(
     let dir = path.parent().map(|d| d.to_string_lossy());
     let dir = dir.as_deref().unwrap_or(&ent.short_dir);
     let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir);
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(11.0);
     let dir_w = bp.layout_no_wrap(dir.to_owned(), font.clone(), pal.text_weak).size().x;
     let subtitle = if dir_w <= dir_cell.width() || ent.short_dir.is_empty() { dir } else { &ent.short_dir };
     let network =
@@ -1021,7 +1021,7 @@ fn recent_row(
             clip.right_center(),
             Align2::RIGHT_CENTER,
             text,
-            FontId::proportional(11.5),
+            FontId::proportional(11.0),
             pal.text_weak,
         );
     };

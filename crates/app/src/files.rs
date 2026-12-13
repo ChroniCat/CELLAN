@@ -701,14 +701,24 @@ impl FileTree {
                             continue;
                         }
                         if shown == MAX_ROWS {
-                            ui.label(
-                                egui::RichText::new(format!(
+                            let pal = crate::theme::palette();
+                            let msg = if crate::i18n::is_en() {
+                                format!(
+                                    "{}… ({} items total; filter to narrow)",
+                                    "   ".repeat(depth + 1),
+                                    children.len()
+                                )
+                            } else {
+                                format!(
                                     "{}……（共 {} 项，用过滤框收窄）",
                                     "   ".repeat(depth + 1),
                                     children.len()
-                                ))
-                                .size(11.0)
-                                .color(ui.visuals().weak_text_color()),
+                                )
+                            };
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .size(11.0)
+                                    .color(pal.text_weak),
                             );
                             break;
                         }
@@ -793,25 +803,26 @@ impl FileTree {
         match &kind {
             RowKind::Dir(open) => chevron(&clip, Pos2::new(x + 5.0, cy), *open, pal.text_weak),
             RowKind::Loading => {
-                clip.text(
-                    Pos2::new(x, cy),
-                    Align2::LEFT_CENTER,
-                    "…",
-                    FontId::proportional(12.0),
-                    pal.text_weak,
-                );
+                // 轻量三点加载态矢量指示
+                for k in 0..3 {
+                    clip.circle_filled(
+                        Pos2::new(x + 1.5 + k as f32 * 3.5, cy),
+                        1.1,
+                        pal.text_weak,
+                    );
+                }
             }
             _ => {}
         }
         x += 15.0;
 
         match &kind {
-            RowKind::Dir(_) => folder_icon(&clip, Pos2::new(x, cy)),
+            RowKind::Dir(_) => folder_icon(&clip, Pos2::new(x, cy), pal),
             RowKind::QuickFolder => {
                 let ir = Rect::from_center_size(Pos2::new(x + 1.0, cy), Vec2::splat(14.0));
                 crate::ui_icons::draw_excel(&clip, ir, crate::ui_icons::Icon::Open, pal.brand_ink(), true);
             }
-            RowKind::File(ext) => file_icon(&clip, Pos2::new(x, cy), ext),
+            RowKind::File(ext) => file_icon(&clip, Pos2::new(x, cy), ext, pal),
             RowKind::Loading => {}
         }
         x += 20.0;
@@ -857,10 +868,10 @@ impl FileTree {
         let is_dir = matches!(kind, RowKind::Dir(_) | RowKind::QuickFolder | RowKind::Loading);
         let is_quick = matches!(kind, RowKind::QuickFolder);
         let open_lbl = match kind {
-            RowKind::Dir(true) => "折叠",
-            RowKind::Dir(false) | RowKind::Loading => "展开",
-            RowKind::QuickFolder => "加入目录树",
-            RowKind::File(_) => "打开",
+            RowKind::Dir(true) => crate::i18n::pick("折叠", "Collapse"),
+            RowKind::Dir(false) | RowKind::Loading => crate::i18n::pick("展开", "Expand"),
+            RowKind::QuickFolder => crate::i18n::pick("加入目录树", "Add to Tree"),
+            RowKind::File(_) => crate::i18n::pick("打开", "Open"),
         };
         let mut pending: Option<Act> = None;
         resp.clone().context_menu(|ui| {
@@ -868,21 +879,37 @@ impl FileTree {
                 pending = Some(Act::Open);
                 ui.close_menu();
             }
-            if ui_kit::popup_item(ui, "在资源管理器中显示", true, 0.0).clicked() {
+            if ui_kit::popup_item(
+                ui,
+                crate::i18n::pick("在资源管理器中显示", "Reveal in Explorer"),
+                true,
+                0.0,
+            )
+            .clicked()
+            {
                 pending = Some(Act::Reveal);
                 ui.close_menu();
             }
-            if ui_kit::popup_item(ui, "复制路径", true, 0.0).clicked() {
+            if ui_kit::popup_item(ui, crate::i18n::pick("复制路径", "Copy Path"), true, 0.0).clicked() {
                 pending = Some(Act::CopyPath);
                 ui.close_menu();
             }
             if is_dir {
                 ui.separator();
-                if !is_quick && ui_kit::popup_item(ui, "刷新", true, 0.0).clicked() {
+                if !is_quick
+                    && ui_kit::popup_item(ui, crate::i18n::pick("刷新", "Refresh"), true, 0.0).clicked()
+                {
                     pending = Some(Act::Refresh);
                     ui.close_menu();
                 }
-                if ui_kit::popup_item(ui, "加入根目录", true, 0.0).clicked() {
+                if ui_kit::popup_item(
+                    ui,
+                    crate::i18n::pick("加入根目录", "Add as Root Folder"),
+                    true,
+                    0.0,
+                )
+                .clicked()
+                {
                     pending = Some(Act::AddRoot);
                     ui.close_menu();
                 }
@@ -920,36 +947,49 @@ fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
     }
 }
 
-fn folder_icon(p: &egui::Painter, c: Pos2) {
+fn folder_icon(p: &egui::Painter, c: Pos2, pal: crate::theme::ThemePalette) {
     let body = Rect::from_center_size(Pos2::new(c.x + 1.0, c.y + 1.5), Vec2::new(14.0, 10.0));
     let tab = Rect::from_min_size(Pos2::new(body.left(), body.top() - 2.5), Vec2::new(6.0, 3.0));
-    p.rect_filled(tab, 1.0, Color32::from_rgb(229, 176, 74));
-    p.rect_filled(body, 2.0, Color32::from_rgb(240, 190, 96));
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let tab_fill = if is_hc { pal.warn_fg } else { Color32::from_rgb(229, 176, 74) };
+    let body_fill = if is_hc { pal.card_bg } else { Color32::from_rgb(240, 190, 96) };
+    let stroke_col = if is_hc { pal.warn_fg } else { Color32::from_rgb(198, 148, 58) };
+    p.rect_filled(tab, 1.0, tab_fill);
+    p.rect_filled(body, 2.0, body_fill);
     p.rect_stroke(
         body,
         2.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(198, 148, 58)),
+        Stroke::new(if is_hc { 1.25_f32 } else { 1.0_f32 }, stroke_col),
         egui::StrokeKind::Inside,
     );
 }
 
-fn file_icon(p: &egui::Painter, c: Pos2, ext: &str) {
+fn file_icon(p: &egui::Painter, c: Pos2, ext: &str, pal: crate::theme::ThemePalette) {
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
     let (fill, ink, letter) = match ext {
-        "xlsx" | "xlsm" | "xltx" | "xltm" => (Color32::from_rgb(33, 115, 70), Color32::WHITE, "X"),
-        "xls" | "xlsb" => (Color32::from_rgb(46, 125, 82), Color32::WHITE, "X"),
-        "et" | "ett" => (Color32::from_rgb(24, 134, 98), Color32::WHITE, "E"),
-        "ods" => (Color32::from_rgb(30, 116, 168), Color32::WHITE, "O"),
-        "csv" | "tsv" => (Color32::from_rgb(70, 110, 90), Color32::WHITE, "C"),
-        _ => (Color32::from_rgb(120, 128, 140), Color32::WHITE, "F"),
+        "xlsx" | "xlsm" | "xltx" | "xltm" => (Color32::from_rgb(26, 108, 64), Color32::WHITE, "X"),
+        "xls" | "xlsb" => (Color32::from_rgb(38, 118, 74), Color32::WHITE, "X"),
+        "et" | "ett" => (Color32::from_rgb(20, 122, 90), Color32::WHITE, "E"),
+        "ods" => (Color32::from_rgb(24, 108, 158), Color32::WHITE, "O"),
+        "csv" | "tsv" => (Color32::from_rgb(58, 102, 82), Color32::WHITE, "C"),
+        _ => (Color32::from_rgb(92, 100, 112), Color32::WHITE, "F"),
     };
-    let r = Rect::from_center_size(c, Vec2::new(13.0, 15.0));
-    p.rect_filled(r, 2.0, fill);
+    let r = Rect::from_center_size(c, Vec2::new(14.0, 16.0));
+    let (badge_fill, badge_ink) = if is_hc {
+        (pal.card_bg, pal.text)
+    } else {
+        (fill, ink)
+    };
+    p.rect_filled(r, 2.0, badge_fill);
+    if is_hc {
+        p.rect_stroke(r, 2.0, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
+    }
     p.text(
         r.center(),
         Align2::CENTER_CENTER,
         letter,
-        FontId::proportional(9.0),
-        ink,
+        FontId::proportional(10.0),
+        badge_ink,
     );
 }
 
