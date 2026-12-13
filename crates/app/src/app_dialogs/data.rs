@@ -1826,13 +1826,20 @@ impl SheetApp {
                         );
                         child.set_clip_rect(r.shrink(1.0).intersect(ui.clip_rect()));
                         if st.date_mode && has_dates {
-                            let dates = st.meta.as_ref().map(|m| m.dates.clone()).unwrap_or_default();
-                            let date_counts = st
-                                .meta
-                                .as_ref()
-                                .map(|m| m.date_counts.clone())
-                                .unwrap_or_default();
-                            let query = st.search.trim().to_lowercase();
+                            let query_owned: String;
+                            let query: &str = {
+                                let trimmed = st.search.trim();
+                                if trimmed.is_empty() {
+                                    ""
+                                } else if trimmed.is_ascii()
+                                    && !trimmed.bytes().any(|b| b.is_ascii_uppercase())
+                                {
+                                    trimmed
+                                } else {
+                                    query_owned = trimmed.to_lowercase();
+                                    &query_owned
+                                }
+                            };
                             let searching = !query.is_empty();
                             if !searching {
                                 if !st.list.date_search_query.is_empty() {
@@ -1840,36 +1847,44 @@ impl SheetApp {
                                     st.list.date_search_unchecked.clear();
                                     st.list.date_search_blank_unchecked = false;
                                     st.list.add_search_to_selection = false;
+                                    st.list.date_tree.mark_selection_changed();
                                 }
                             } else if st.list.date_search_query != query {
-                                st.list.date_search_query = query.clone();
+                                st.list.date_search_query.clear();
+                                st.list.date_search_query.push_str(query);
                                 st.list.date_search_unchecked.clear();
                                 st.list.date_search_blank_unchecked = false;
+                                st.list.date_tree.mark_selection_changed();
                             }
-                            let total_days: usize = dates
-                                .values()
-                                .flat_map(|ms| ms.values())
-                                .map(|ds| ds.len())
-                                .sum();
-                            let mut visible_days: Vec<(i32, u32, u32)> = Vec::new();
-                            if searching {
-                                for (&y, ms) in &dates {
-                                    for (&m, ds) in ms {
-                                        for &d in ds {
-                                            if filter_choices::date_day_matches_query(y, m, d, &query) {
-                                                visible_days.push((y, m, d));
-                                            }
-                                        }
-                                    }
-                                }
+
+                            if let Some(meta) = st.meta.as_ref() {
+                                st.list.date_tree.sync(
+                                    meta,
+                                    query,
+                                    date_has_blanks,
+                                    &self.dialogs.data.filter_expanded_years,
+                                    &self.dialogs.data.filter_expanded_months,
+                                    &st.date_selected,
+                                    st.list.date_include_blanks,
+                                    &st.list.date_search_unchecked,
+                                    st.list.date_search_blank_unchecked,
+                                );
                             }
-                            let blank_rows = u64::from(
-                                st.meta.as_ref().map_or(0, |m| m.blank_count),
-                            );
-                            let blank_visible = date_has_blanks
-                                && (!searching || filter_choices::date_blank_matches_query(&query));
+
+                            enum DateTreeUiAction {
+                                SelectAllSearch(bool),
+                                SelectAllDates(bool),
+                                ToggleYearExpand(i32),
+                                YearToggle(usize, bool),
+                                ToggleMonthExpand(i32, u32),
+                                MonthToggle(usize, usize, bool),
+                                DayToggle((i32, u32, u32), bool),
+                                BlankToggle(bool),
+                            }
+                            let mut pending_action: Option<DateTreeUiAction> = None;
 
                             ui_kit::style_list_scrollbar(&mut child);
+                            let flat_len = st.list.date_tree.flat_rows.len();
                             egui::ScrollArea::vertical()
                                 .id_salt("filter_date_tree")
                                 .max_height(list_h - 4.0)
@@ -1877,70 +1892,260 @@ impl SheetApp {
                                 .scroll_bar_visibility(
                                     egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                                 )
-                                .show(&mut child, |ui| {
-                                if searching {
-                                    let vis_total = visible_days.len() + usize::from(blank_visible);
-                                    let vis_checked = visible_days
-                                        .iter()
-                                        .filter(|k| !st.list.date_search_unchecked.contains(k))
-                                        .count()
-                                        + usize::from(blank_visible && !st.list.date_search_blank_unchecked);
-                                    let vis_rows: u64 = visible_days
-                                        .iter()
-                                        .map(|k| u64::from(date_counts.get(k).copied().unwrap_or(0)))
-                                        .sum::<u64>()
-                                        + if blank_visible { blank_rows } else { 0 };
-                                    let all_checked = vis_total > 0 && vis_checked == vis_total;
-                                    let all_mixed = vis_checked > 0 && !all_checked;
-                                    let vis_cnt_str = (vis_rows > 0)
-                                        .then(|| ui_kit::format_count(vis_rows));
-                                    if ui_kit::checklist_row_with_count(
-                                        ui,
-                                        tr("(全选搜索结果)", "(Select All Search Results)"),
-                                        vis_cnt_str.as_deref(),
-                                        all_checked,
-                                        all_mixed,
-                                        20.0,
-                                    ) {
+                                .show_rows(&mut child, 20.0, flat_len, |ui, row_range| {
+                                    let cache = &st.list.date_tree;
+                                    for row_i in row_range {
+                                        match cache.flat_rows[row_i] {
+                                            filter_choices::AutoFilterDateRow::SelectAll => {
+                                                if searching {
+                                                    let vis_total = cache.visible_days.len()
+                                                        + usize::from(cache.blank_visible);
+                                                    let vis_checked = cache.vis_checked_days
+                                                        + usize::from(
+                                                            cache.blank_visible
+                                                                && !st.list.date_search_blank_unchecked,
+                                                        );
+                                                    let all_checked =
+                                                        vis_total > 0 && vis_checked == vis_total;
+                                                    let all_mixed = vis_checked > 0 && !all_checked;
+                                                    if ui_kit::checklist_row_with_count(
+                                                        ui,
+                                                        tr("(全选搜索结果)", "(Select All Search Results)"),
+                                                        cache.vis_count_label.as_deref(),
+                                                        all_checked,
+                                                        all_mixed,
+                                                        20.0,
+                                                    ) {
+                                                        pending_action = Some(
+                                                            DateTreeUiAction::SelectAllSearch(all_checked),
+                                                        );
+                                                    }
+                                                } else {
+                                                    let total_slots = cache.total_days
+                                                        + usize::from(date_has_blanks);
+                                                    let sel_slots = st.date_selected.len()
+                                                        + usize::from(
+                                                            date_has_blanks
+                                                                && st.list.date_include_blanks,
+                                                        );
+                                                    let all_checked =
+                                                        total_slots > 0 && sel_slots == total_slots;
+                                                    let all_mixed = sel_slots > 0 && !all_checked;
+                                                    if ui_kit::checklist_row_with_count(
+                                                        ui,
+                                                        tr("(全选日期)", "(Select All Dates)"),
+                                                        cache.total_count_label.as_deref(),
+                                                        all_checked,
+                                                        all_mixed,
+                                                        20.0,
+                                                    ) {
+                                                        pending_action = Some(
+                                                            DateTreeUiAction::SelectAllDates(all_checked),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            filter_choices::AutoFilterDateRow::Year { yi } => {
+                                                let ynode = &cache.years[yi];
+                                                let year = ynode.year;
+                                                let y_len = ynode.day_end - ynode.day_start;
+                                                let y_sel = cache.year_sel[yi];
+                                                let y_on = y_len > 0 && y_sel == y_len;
+                                                let y_mixed = y_sel > 0 && !y_on;
+                                                let expanded = searching
+                                                    || self.dialogs.data.filter_expanded_years.contains(&year);
+                                                let y_str = if en {
+                                                    year.to_string()
+                                                } else {
+                                                    format!("{year}年")
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                                    let (tri_r, tri_resp) = ui.allocate_exact_size(
+                                                        egui::vec2(18.0, 20.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    if tri_resp.hovered() {
+                                                        ui.painter().rect_filled(tri_r, 3.0, pal.hover);
+                                                    }
+                                                    if expanded {
+                                                        ui_kit::caret(ui, tri_r.center(), pal.text_weak);
+                                                    } else {
+                                                        ui_kit::caret_right(ui, tri_r.center(), pal.text_weak);
+                                                    }
+                                                    ui_kit::focus_ring(ui, &tri_resp, tri_r, 3.0);
+                                                    ui_kit::a11y_name(
+                                                        &tri_resp,
+                                                        if expanded { "▼" } else { "▶" },
+                                                        !searching,
+                                                        Some(expanded),
+                                                    );
+                                                    if tri_resp.clicked() && !searching {
+                                                        pending_action =
+                                                            Some(DateTreeUiAction::ToggleYearExpand(year));
+                                                    }
+                                                    if ui_kit::checklist_row_with_count(
+                                                        ui,
+                                                        &y_str,
+                                                        ynode.count_label.as_deref(),
+                                                        y_on,
+                                                        y_mixed,
+                                                        20.0,
+                                                    ) {
+                                                        pending_action =
+                                                            Some(DateTreeUiAction::YearToggle(yi, !y_on));
+                                                    }
+                                                });
+                                            }
+                                            filter_choices::AutoFilterDateRow::Month { yi, mi } => {
+                                                let ynode = &cache.years[yi];
+                                                let mnode = &ynode.months[mi];
+                                                let year = ynode.year;
+                                                let month = mnode.month;
+                                                let m_len = mnode.day_end - mnode.day_start;
+                                                let m_sel = cache.month_sel[yi][mi];
+                                                let m_on = m_len > 0 && m_sel == m_len;
+                                                let m_mixed = m_sel > 0 && !m_on;
+                                                let m_exp = searching
+                                                    || self
+                                                        .dialogs
+                                                        .data
+                                                        .filter_expanded_months
+                                                        .contains(&(year, month));
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(16.0);
+                                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                                    let (tri_r, tri_resp) = ui.allocate_exact_size(
+                                                        egui::vec2(18.0, 20.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    if tri_resp.hovered() {
+                                                        ui.painter().rect_filled(tri_r, 3.0, pal.hover);
+                                                    }
+                                                    if m_exp {
+                                                        ui_kit::caret(ui, tri_r.center(), pal.text_weak);
+                                                    } else {
+                                                        ui_kit::caret_right(ui, tri_r.center(), pal.text_weak);
+                                                    }
+                                                    ui_kit::focus_ring(ui, &tri_resp, tri_r, 3.0);
+                                                    ui_kit::a11y_name(
+                                                        &tri_resp,
+                                                        if m_exp { "▼" } else { "▶" },
+                                                        !searching,
+                                                        Some(m_exp),
+                                                    );
+                                                    if tri_resp.clicked() && !searching {
+                                                        pending_action = Some(
+                                                            DateTreeUiAction::ToggleMonthExpand(year, month),
+                                                        );
+                                                    }
+                                                    let m_lbl = if en {
+                                                        let name = en_month_name(month);
+                                                        if name.is_empty() {
+                                                            month.to_string()
+                                                        } else {
+                                                            name.to_string()
+                                                        }
+                                                    } else {
+                                                        format!("{month}月")
+                                                    };
+                                                    if ui_kit::checklist_row_with_count(
+                                                        ui,
+                                                        &m_lbl,
+                                                        mnode.count_label.as_deref(),
+                                                        m_on,
+                                                        m_mixed,
+                                                        20.0,
+                                                    ) {
+                                                        pending_action = Some(
+                                                            DateTreeUiAction::MonthToggle(yi, mi, !m_on),
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                            filter_choices::AutoFilterDateRow::Day { day_idx, .. } => {
+                                                let (key, d_rows) = cache.visible_days[day_idx];
+                                                let day = key.2;
+                                                let d_on = if searching {
+                                                    !st.list.date_search_unchecked.contains(&key)
+                                                } else {
+                                                    st.date_selected.contains(&key)
+                                                };
+                                                let d_cnt = (d_rows > 0)
+                                                    .then(|| ui_kit::format_count(u64::from(d_rows)));
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(36.0);
+                                                    let d_lbl = if en {
+                                                        day.to_string()
+                                                    } else {
+                                                        format!("{day}日")
+                                                    };
+                                                    if ui_kit::checklist_row_with_count(
+                                                        ui,
+                                                        &d_lbl,
+                                                        d_cnt.as_deref(),
+                                                        d_on,
+                                                        false,
+                                                        20.0,
+                                                    ) {
+                                                        pending_action =
+                                                            Some(DateTreeUiAction::DayToggle(key, !d_on));
+                                                    }
+                                                });
+                                            }
+                                            filter_choices::AutoFilterDateRow::Blanks => {
+                                                let b_on = if searching {
+                                                    !st.list.date_search_blank_unchecked
+                                                } else {
+                                                    st.list.date_include_blanks
+                                                };
+                                                if ui_kit::checklist_row_with_count(
+                                                    ui,
+                                                    tr("(空白)", "(Blanks)"),
+                                                    cache.blank_count_label.as_deref(),
+                                                    b_on,
+                                                    false,
+                                                    20.0,
+                                                ) {
+                                                    pending_action =
+                                                        Some(DateTreeUiAction::BlankToggle(b_on));
+                                                }
+                                            }
+                                            filter_choices::AutoFilterDateRow::NoMatches => {
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(8.0);
+                                                    ui.label(
+                                                        egui::RichText::new(tr("无匹配项", "No matches"))
+                                                            .size(12.0)
+                                                            .weak(),
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+
+                            if let Some(action) = pending_action {
+                                match action {
+                                    DateTreeUiAction::SelectAllSearch(all_checked) => {
                                         if all_checked {
-                                            st.list.date_search_unchecked.extend(visible_days.iter().copied());
-                                            if blank_visible {
+                                            st.list.date_search_unchecked.extend(
+                                                st.list.date_tree.visible_days.iter().map(|&(k, _)| k),
+                                            );
+                                            if st.list.date_tree.blank_visible {
                                                 st.list.date_search_blank_unchecked = true;
                                             }
                                         } else {
                                             st.list.date_search_unchecked.clear();
                                             st.list.date_search_blank_unchecked = false;
                                         }
+                                        st.list.date_tree.mark_selection_changed();
                                     }
-                                } else {
-                                    let total_date_rows: u64 = date_counts
-                                        .values()
-                                        .map(|&c| u64::from(c))
-                                        .sum::<u64>()
-                                        + if date_has_blanks { blank_rows } else { 0 };
-                                    let total_slots = total_days + usize::from(date_has_blanks);
-                                    let sel_slots = st.date_selected.len()
-                                        + usize::from(date_has_blanks && st.list.date_include_blanks);
-                                    let all_checked = total_slots > 0 && sel_slots == total_slots;
-                                    let all_mixed = sel_slots > 0 && !all_checked;
-                                    let total_cnt_str = (total_date_rows > 0)
-                                        .then(|| ui_kit::format_count(total_date_rows));
-                                    if ui_kit::checklist_row_with_count(
-                                        ui,
-                                        tr("(全选日期)", "(Select All Dates)"),
-                                        total_cnt_str.as_deref(),
-                                        all_checked,
-                                        all_mixed,
-                                        20.0,
-                                    ) {
+                                    DateTreeUiAction::SelectAllDates(all_checked) => {
                                         if !all_checked {
-                                            for (&y, ms) in &dates {
-                                                for (&m, ds) in ms {
-                                                    for &d in ds {
-                                                        st.date_selected.insert((y, m, d));
-                                                    }
-                                                }
-                                            }
+                                            st.date_selected.extend(
+                                                st.list.date_tree.visible_days.iter().map(|&(k, _)| k),
+                                            );
                                             if date_has_blanks {
                                                 st.list.date_include_blanks = true;
                                             }
@@ -1948,295 +2153,99 @@ impl SheetApp {
                                             st.date_selected.clear();
                                             st.list.date_include_blanks = false;
                                         }
+                                        st.list.date_tree.mark_selection_changed();
                                     }
-                                }
-                                let mut any_rendered = false;
-                                let q_ref = query.as_str();
-                                for (&year, months) in &dates {
-                                    let y_days: Vec<(i32, u32, u32)> = months
-                                        .iter()
-                                        .flat_map(|(&m, ds)| {
-                                            ds.iter().filter_map(move |&d| {
-                                                if !searching
-                                                    || filter_choices::date_day_matches_query(year, m, d, q_ref)
-                                                {
-                                                    Some((year, m, d))
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                        })
-                                        .collect();
-                                    if y_days.is_empty() {
-                                        continue;
+                                    DateTreeUiAction::ToggleYearExpand(year) => {
+                                        if !self.dialogs.data.filter_expanded_years.remove(&year) {
+                                            self.dialogs.data.filter_expanded_years.insert(year);
+                                        }
+                                        st.list.date_tree.mark_expand_changed();
                                     }
-                                    any_rendered = true;
-                                    let y_str = if en {
-                                        year.to_string()
-                                    } else {
-                                        format!("{year}年")
-                                    };
-                                    let expanded = searching || self.dialogs.data.filter_expanded_years.contains(&year);
-                                    let y_rows: u64 = y_days
-                                        .iter()
-                                        .map(|k| u64::from(date_counts.get(k).copied().unwrap_or(0)))
-                                        .sum();
-                                    let y_sel = if searching {
-                                        y_days
-                                            .iter()
-                                            .filter(|k| !st.list.date_search_unchecked.contains(k))
-                                            .count()
-                                    } else {
-                                        y_days
-                                            .iter()
-                                            .filter(|k| st.date_selected.contains(k))
-                                            .count()
-                                    };
-                                    let y_on = !y_days.is_empty() && y_sel == y_days.len();
-                                    let y_mixed = y_sel > 0 && !y_on;
-                                    let y_cnt = (y_rows > 0).then(|| ui_kit::format_count(y_rows));
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        let (tri_r, tri_resp) = ui.allocate_exact_size(
-                                            egui::vec2(18.0, 20.0),
-                                            egui::Sense::click(),
-                                        );
-                                        if tri_resp.hovered() {
-                                            ui.painter().rect_filled(tri_r, 3.0, pal.hover);
-                                        }
-                                        if expanded {
-                                            ui_kit::caret(ui, tri_r.center(), pal.text_weak);
-                                        } else {
-                                            ui_kit::caret_right(ui, tri_r.center(), pal.text_weak);
-                                        }
-                                        ui_kit::focus_ring(ui, &tri_resp, tri_r, 3.0);
-                                        ui_kit::a11y_name(
-                                            &tri_resp,
-                                            if expanded { "▼" } else { "▶" },
-                                            !searching,
-                                            Some(expanded),
-                                        );
-                                        if tri_resp.clicked() {
-                                            if !searching {
-                                                if expanded {
-                                                    self.dialogs.data.filter_expanded_years.remove(&year);
+                                    DateTreeUiAction::YearToggle(yi, target) => {
+                                        let ynode = &st.list.date_tree.years[yi];
+                                        for &(k, _) in &st.list.date_tree.visible_days[ynode.day_start..ynode.day_end] {
+                                            if searching {
+                                                if target {
+                                                    st.list.date_search_unchecked.remove(&k);
                                                 } else {
-                                                    self.dialogs.data.filter_expanded_years.insert(year);
+                                                    st.list.date_search_unchecked.insert(k);
                                                 }
-                                            }
-                                        }
-                                        if ui_kit::checklist_row_with_count(
-                                            ui,
-                                            &y_str,
-                                            y_cnt.as_deref(),
-                                            y_on,
-                                            y_mixed,
-                                            20.0,
-                                        ) {
-                                            let target = !y_on;
-                                            for k in y_days {
-                                                if searching {
-                                                    if target {
-                                                        st.list.date_search_unchecked.remove(&k);
-                                                    } else {
-                                                        st.list.date_search_unchecked.insert(k);
-                                                    }
-                                                } else if target {
-                                                    st.date_selected.insert(k);
-                                                } else {
-                                                    st.date_selected.remove(&k);
-                                                }
-                                            }
-                                        }
-                                    });
-                                    if expanded {
-                                        for (&month, days) in months {
-                                            let m_days: Vec<(i32, u32, u32)> = days
-                                                .iter()
-                                                .filter_map(|&d| {
-                                                    if !searching
-                                                        || filter_choices::date_day_matches_query(year, month, d, &query)
-                                                    {
-                                                        Some((year, month, d))
-                                                    } else {
-                                                        None
-                                                    }
-                                                })
-                                                .collect();
-                                            if m_days.is_empty() {
-                                                continue;
-                                            }
-                                            let m_rows: u64 = m_days
-                                                .iter()
-                                                .map(|k| {
-                                                    u64::from(date_counts.get(k).copied().unwrap_or(0))
-                                                })
-                                                .sum();
-                                            let m_sel = if searching {
-                                                m_days
-                                                    .iter()
-                                                    .filter(|k| !st.list.date_search_unchecked.contains(k))
-                                                    .count()
+                                            } else if target {
+                                                st.date_selected.insert(k);
                                             } else {
-                                                m_days
-                                                    .iter()
-                                                    .filter(|k| st.date_selected.contains(k))
-                                                    .count()
-                                            };
-                                            let m_on = !m_days.is_empty() && m_sel == m_days.len();
-                                            let m_mixed = m_sel > 0 && !m_on;
-                                            let m_cnt = (m_rows > 0)
-                                                .then(|| ui_kit::format_count(m_rows));
-                                            let m_exp = searching
-                                                || self.dialogs.data.filter_expanded_months.contains(&(year, month));
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(16.0);
-                                                ui.spacing_mut().item_spacing.x = 2.0;
-                                                let (tri_r, tri_resp) = ui.allocate_exact_size(
-                                                    egui::vec2(18.0, 20.0),
-                                                    egui::Sense::click(),
-                                                );
-                                                if tri_resp.hovered() {
-                                                    ui.painter().rect_filled(tri_r, 3.0, pal.hover);
-                                                }
-                                                if m_exp {
-                                                    ui_kit::caret(ui, tri_r.center(), pal.text_weak);
-                                                } else {
-                                                    ui_kit::caret_right(ui, tri_r.center(), pal.text_weak);
-                                                }
-                                                ui_kit::focus_ring(ui, &tri_resp, tri_r, 3.0);
-                                                ui_kit::a11y_name(
-                                                    &tri_resp,
-                                                    if m_exp { "▼" } else { "▶" },
-                                                    !searching,
-                                                    Some(m_exp),
-                                                );
-                                                if tri_resp.clicked() {
-                                                    if !searching {
-                                                        if m_exp {
-                                                            self.dialogs.data.filter_expanded_months.remove(&(year, month));
-                                                        } else {
-                                                            self.dialogs.data.filter_expanded_months.insert((year, month));
-                                                        }
-                                                    }
-                                                }
-                                                let m_lbl = if en {
-                                                    let name = en_month_name(month);
-                                                    if name.is_empty() {
-                                                        month.to_string()
-                                                    } else {
-                                                        name.to_string()
-                                                    }
-                                                } else {
-                                                    format!("{month}月")
-                                                };
-                                                if ui_kit::checklist_row_with_count(
-                                                    ui,
-                                                    &m_lbl,
-                                                    m_cnt.as_deref(),
-                                                    m_on,
-                                                    m_mixed,
-                                                    20.0,
-                                                ) {
-                                                    let target = !m_on;
-                                                    for k in &m_days {
-                                                        if searching {
-                                                            if target {
-                                                                st.list.date_search_unchecked.remove(k);
-                                                            } else {
-                                                                st.list.date_search_unchecked.insert(*k);
-                                                            }
-                                                        } else if target {
-                                                            st.date_selected.insert(*k);
-                                                        } else {
-                                                            st.date_selected.remove(k);
-                                                        }
-                                                    }
-                                                }
-                                            });
-                                            if m_exp {
-                                                for &(_, _, day) in &m_days {
-                                                    let key = (year, month, day);
-                                                    let d_on = if searching {
-                                                        !st.list.date_search_unchecked.contains(&key)
-                                                    } else {
-                                                        st.date_selected.contains(&key)
-                                                    };
-                                                    let d_rows = date_counts
-                                                        .get(&key)
-                                                        .copied()
-                                                        .unwrap_or(0);
-                                                    let d_cnt = (d_rows > 0).then(|| {
-                                                        ui_kit::format_count(u64::from(d_rows))
-                                                    });
-                                                    ui.horizontal(|ui| {
-                                                        ui.add_space(36.0);
-                                                        let d_lbl = if en {
-                                                            day.to_string()
-                                                        } else {
-                                                            format!("{day}日")
-                                                        };
-                                                        if ui_kit::checklist_row_with_count(
-                                                            ui,
-                                                            &d_lbl,
-                                                            d_cnt.as_deref(),
-                                                            d_on,
-                                                            false,
-                                                            20.0,
-                                                        ) {
-                                                            let target = !d_on;
-                                                            if searching {
-                                                                if target {
-                                                                    st.list.date_search_unchecked.remove(&key);
-                                                                } else {
-                                                                    st.list.date_search_unchecked.insert(key);
-                                                                }
-                                                            } else if target {
-                                                                st.date_selected.insert(key);
-                                                            } else {
-                                                                st.date_selected.remove(&key);
-                                                            }
-                                                        }
-                                                    });
-                                                }
+                                                st.date_selected.remove(&k);
                                             }
                                         }
+                                        st.list.date_tree.mark_selection_changed();
                                     }
-                                }
-                                if blank_visible {
-                                    any_rendered = true;
-                                    let b_on = if searching {
-                                        !st.list.date_search_blank_unchecked
-                                    } else {
-                                        st.list.date_include_blanks
-                                    };
-                                    let b_cnt = (blank_rows > 0).then(|| ui_kit::format_count(blank_rows));
-                                    if ui_kit::checklist_row_with_count(
-                                        ui,
-                                        tr("(空白)", "(Blanks)"),
-                                        b_cnt.as_deref(),
-                                        b_on,
-                                        false,
-                                        20.0,
-                                    ) {
+                                    DateTreeUiAction::ToggleMonthExpand(year, month) => {
+                                        if !self
+                                            .dialogs
+                                            .data
+                                            .filter_expanded_months
+                                            .remove(&(year, month))
+                                        {
+                                            self.dialogs
+                                                .data
+                                                .filter_expanded_months
+                                                .insert((year, month));
+                                        }
+                                        st.list.date_tree.mark_expand_changed();
+                                    }
+                                    DateTreeUiAction::MonthToggle(yi, mi, target) => {
+                                        let mnode = &st.list.date_tree.years[yi].months[mi];
+                                        for &(k, _) in &st.list.date_tree.visible_days[mnode.day_start..mnode.day_end] {
+                                            if searching {
+                                                if target {
+                                                    st.list.date_search_unchecked.remove(&k);
+                                                } else {
+                                                    st.list.date_search_unchecked.insert(k);
+                                                }
+                                            } else if target {
+                                                st.date_selected.insert(k);
+                                            } else {
+                                                st.date_selected.remove(&k);
+                                            }
+                                        }
+                                        st.list.date_tree.mark_selection_changed();
+                                    }
+                                    DateTreeUiAction::DayToggle(key, target) => {
+                                        if searching {
+                                            if target {
+                                                st.list.date_search_unchecked.remove(&key);
+                                            } else {
+                                                st.list.date_search_unchecked.insert(key);
+                                            }
+                                        } else if target {
+                                            st.date_selected.insert(key);
+                                        } else {
+                                            st.date_selected.remove(&key);
+                                        }
+                                        st.list.date_tree.mark_selection_changed();
+                                    }
+                                    DateTreeUiAction::BlankToggle(b_on) => {
                                         if searching {
                                             st.list.date_search_blank_unchecked = b_on;
                                         } else {
                                             st.list.date_include_blanks = !b_on;
                                         }
+                                        st.list.date_tree.mark_selection_changed();
                                     }
                                 }
-                                if searching && !any_rendered {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new(tr("无匹配项", "No matches"))
-                                                .size(12.0)
-                                                .weak(),
-                                        );
-                                    });
+                                if let Some(meta) = st.meta.as_ref() {
+                                    st.list.date_tree.sync(
+                                        meta,
+                                        query,
+                                        date_has_blanks,
+                                        &self.dialogs.data.filter_expanded_years,
+                                        &self.dialogs.data.filter_expanded_months,
+                                        &st.date_selected,
+                                        st.list.date_include_blanks,
+                                        &st.list.date_search_unchecked,
+                                        st.list.date_search_blank_unchecked,
+                                    );
                                 }
-                            });
+                            }
                         } else {
                             st.list.draw(&mut child, list_h - 2.0, &st.search, &mut st.changed_choices);
                         }
@@ -2256,52 +2265,17 @@ impl SheetApp {
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
                         let (summary_text, summary_tip) = if st.date_mode && has_dates {
-                            let blank_r = if date_has_blanks {
-                                u64::from(st.meta.as_ref().map_or(0, |m| m.blank_count))
-                            } else {
-                                0
-                            };
-                            let total_r: u64 = st
-                                .meta
-                                .as_ref()
-                                .map(|m| m.date_counts.values().map(|&c| u64::from(c)).sum())
-                                .unwrap_or(0)
-                                + blank_r;
-                            let total_days: usize = st
-                                .meta
-                                .as_ref()
-                                .map(|m| m.dates.values().flat_map(|ms| ms.values()).map(|ds| ds.len()).sum())
-                                .unwrap_or(0);
-                            let query = st.search.trim().to_lowercase();
-                            if !query.is_empty() {
-                                let mut matched_days = 0usize;
-                                let mut sel_vis_days = 0usize;
-                                let mut sel_vis_r = 0u64;
-                                if let Some(m) = st.meta.as_ref() {
-                                    for (&y, ms) in &m.dates {
-                                        for (&mo, ds) in ms {
-                                            for &d in ds {
-                                                if filter_choices::date_day_matches_query(y, mo, d, &query) {
-                                                    matched_days += 1;
-                                                    if !st.list.date_search_unchecked.contains(&(y, mo, d)) {
-                                                        sel_vis_days += 1;
-                                                        sel_vis_r += u64::from(
-                                                            m.date_counts.get(&(y, mo, d)).copied().unwrap_or(0),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                let blank_vis = date_has_blanks
-                                    && filter_choices::date_blank_matches_query(&query);
-                                let matched_slots = matched_days + usize::from(blank_vis);
-                                let sel_vis_slots = sel_vis_days
-                                    + usize::from(blank_vis && !st.list.date_search_blank_unchecked);
-                                if blank_vis && !st.list.date_search_blank_unchecked {
-                                    sel_vis_r += blank_r;
-                                }
+                            let cache = &st.list.date_tree;
+                            let total_r = cache.total_date_rows;
+                            let total_days = cache.total_days;
+                            if !st.search.trim().is_empty() {
+                                let matched_slots = cache.visible_days.len()
+                                    + usize::from(cache.blank_visible);
+                                let sel_vis_slots = cache.vis_checked_days
+                                    + usize::from(
+                                        cache.blank_visible && !st.list.date_search_blank_unchecked,
+                                    );
+                                let sel_vis_r = cache.vis_checked_rows;
                                 let txt = if en {
                                     format!(
                                         "{} match · {} rows",
@@ -2334,21 +2308,7 @@ impl SheetApp {
                                 };
                                 (txt, tip)
                             } else {
-                                let sel_r: u64 = st
-                                    .meta
-                                    .as_ref()
-                                    .map(|m| {
-                                        st.date_selected
-                                            .iter()
-                                            .map(|k| u64::from(m.date_counts.get(k).copied().unwrap_or(0)))
-                                            .sum()
-                                    })
-                                    .unwrap_or(0)
-                                    + if date_has_blanks && st.list.date_include_blanks {
-                                        blank_r
-                                    } else {
-                                        0
-                                    };
+                                let sel_r = cache.all_selected_rows;
                                 let txt = if sel_r == total_r {
                                     if en {
                                         format!("{} rows", ui_kit::format_count(total_r))
@@ -3176,12 +3136,11 @@ impl SheetApp {
         }
         if apply {
             if st.date_mode && has_dates {
-                let dates = st.meta.as_ref().map(|m| m.dates.clone()).unwrap_or_default();
-                let total_days: usize = dates
-                    .values()
-                    .flat_map(|ms| ms.values())
-                    .map(|ds| ds.len())
-                    .sum();
+                let total_days: usize = st
+                    .meta
+                    .as_ref()
+                    .map(|m| m.dates.values().flat_map(|ms| ms.values()).map(|ds| ds.len()).sum())
+                    .unwrap_or(0);
                 let query = st.search.trim().to_lowercase();
                 let (final_dates, final_include_blanks) = if query.is_empty() {
                     (
@@ -3194,12 +3153,15 @@ impl SheetApp {
                         st.list.date_search_unchecked.clear();
                         st.list.date_search_blank_unchecked = false;
                     }
+                    let compiled = filter_choices::CompiledDateQuery::compile(&query);
                     let mut visible_set = std::collections::HashSet::new();
-                    for (&y, ms) in &dates {
-                        for (&m, ds) in ms {
-                            for &d in ds {
-                                if filter_choices::date_day_matches_query(y, m, d, &query) {
-                                    visible_set.insert((y, m, d));
+                    if let Some(m) = st.meta.as_ref() {
+                        for (&y, ms) in &m.dates {
+                            for (&mo, ds) in ms {
+                                for &d in ds {
+                                    if compiled.matches(y, mo, d) {
+                                        visible_set.insert((y, mo, d));
+                                    }
                                 }
                             }
                         }
@@ -3506,5 +3468,83 @@ mod selection_edit_ui_tests {
             assert!(!ctx.input(|i| i.key_pressed(key)));
             assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(expected));
         }
+    }
+
+    #[test]
+    fn autofilter_date_tree_popup_renders_virtualized_and_caches_across_frames() {
+        let _env = TestEnv::new("autofilter-date-tree-virtualized");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let date_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("日期".into()), formula: None });
+            let mut r = 1u32;
+            for y in 2023..=2026 {
+                for m in 1..=6u32 {
+                    for d in [1u32, 15] {
+                        let serial = sheetcore::formula::functions::date_to_serial_in(
+                            sheetcore::model::DateSystem::D1900,
+                            y,
+                            m,
+                            d,
+                        )
+                        .unwrap();
+                        sh.set(r, 0, Cell { value: Value::Number(serial), formula: None });
+                        sh.set_style(r, 0, date_sid);
+                        r += 1;
+                    }
+                }
+            }
+            sh.filter = Some(sheetcore::sort_filter::Filter::new(0, 0, r - 1, 0));
+        }
+        let range = app.wb.sheet(0).filter.as_ref().unwrap().range;
+        let mut popup = crate::FilterPopup::open_for_range(
+            app.wb.sheet(0),
+            &app.wb.styles,
+            app.wb.date_system,
+            app.doc_gen,
+            range,
+            0,
+            egui::pos2(20.0, 20.0),
+            None,
+        )
+        .expect("open filter popup");
+        let meta = sheetcore::sort_filter::collect_column_dates_and_colors(
+            app.wb.sheet(0),
+            &app.wb.styles,
+            app.wb.date_system,
+            range,
+            0,
+        );
+        popup.set_filter_meta(app.wb.sheet(0).filter.as_ref().unwrap(), meta);
+        assert!(popup.date_mode);
+        app.dialogs.data.filter_popup = Some(popup);
+
+        // Render 4 steady frames -> date tree cache must build exactly ONCE and never rebuild.
+        for _ in 0..4 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                app.filter_dialog(ctx);
+            });
+        }
+        let pop = app.dialogs.data.filter_popup.as_ref().expect("popup stays open");
+        assert_eq!(pop.list.date_tree.tree_rebuilds, 1);
+        assert_eq!(pop.list.date_tree.flat_rebuilds, 1);
+        assert_eq!(pop.list.date_tree.count_rebuilds, 1);
+        assert_eq!(pop.list.date_tree.total_days, 4 * 6 * 2);
+
+        // Search narrows visible days and rebuilds tree once.
+        app.dialogs.data.filter_popup.as_mut().unwrap().search = "2026-06".into();
+        for _ in 0..3 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                app.filter_dialog(ctx);
+            });
+        }
+        let pop = app.dialogs.data.filter_popup.as_ref().expect("popup stays open");
+        assert_eq!(pop.list.date_tree.tree_rebuilds, 2);
+        assert_eq!(pop.list.date_tree.visible_days.len(), 2);
     }
 }

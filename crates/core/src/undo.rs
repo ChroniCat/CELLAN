@@ -5172,8 +5172,610 @@ struct NumericSortAction {
     by_site: u32,
 }
 
+#[inline]
+fn cell_views_same_input(
+    a: Option<crate::store::CellView<'_>>,
+    b: Option<crate::store::CellView<'_>>,
+) -> bool {
+    use crate::store::CellView;
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            if x.formula().is_some() || y.formula().is_some() {
+                return x.formula() == y.formula();
+            }
+            match (x, y) {
+                (CellView::Number(an), CellView::Number(bn)) => an.to_bits() == bn.to_bits(),
+                (CellView::Value(av), CellView::Value(bv)) => av.same_stored_value(bv),
+                (CellView::Cell(ac), CellView::Cell(bc)) => ac.value.same_stored_value(&bc.value),
+                _ => x.value().as_ref().same_stored_value(y.value().as_ref()),
+            }
+        }
+        (Some(x), None) => x.formula().is_none() && x.value().as_ref().is_empty(),
+        (None, Some(y)) => y.formula().is_none() && y.value().as_ref().is_empty(),
+    }
+}
+
+#[inline]
+fn cell_views_exact_eq(
+    a: Option<crate::store::CellView<'_>>,
+    b: Option<crate::store::CellView<'_>>,
+) -> bool {
+    use crate::store::CellView;
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.formula() == y.formula()
+                && match (x, y) {
+                    (CellView::Number(an), CellView::Number(bn)) => an == bn,
+                    (CellView::Value(av), CellView::Value(bv)) => av == bv,
+                    (CellView::Cell(ac), CellView::Cell(bc)) => ac.value == bc.value,
+                    _ => x.value().as_ref() == y.value().as_ref(),
+                }
+        }
+        (Some(x), None) => x.formula().is_none() && x.value().as_ref().is_empty(),
+        (None, Some(y)) => y.formula().is_none() && y.value().as_ref().is_empty(),
+    }
+}
+
+#[inline]
+fn slab_read_view<'a>(
+    slabs: &[Option<&'a crate::store::ColSlab>],
+    p_lo: u32,
+    row: u32,
+) -> Option<crate::store::CellView<'a>> {
+    let page_idx = (row / crate::store::PAGE_ROWS - p_lo) as usize;
+    slabs[page_idx].and_then(|s| s.get_view(row % crate::store::PAGE_ROWS))
+}
+
+#[inline]
+fn slab_read_plain_f64(
+    slabs: &[Option<&crate::store::ColSlab>],
+    p_lo: u32,
+    row: u32,
+) -> Option<f64> {
+    let page_idx = (row / crate::store::PAGE_ROWS - p_lo) as usize;
+    let r_off = row % crate::store::PAGE_ROWS;
+    match slabs[page_idx]? {
+        crate::store::ColSlab::Numbers(ns) => ns.get(r_off),
+        crate::store::ColSlab::Values(vs) => match vs.get_val(r_off as usize) {
+            Some(crate::model::Value::Number(n)) => Some(*n),
+            _ => None,
+        },
+        crate::store::ColSlab::Mixed(cs) => match cs.get_cell(r_off as usize) {
+            Some(c) if c.formula.is_none() => match c.value {
+                crate::model::Value::Number(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        },
+    }
+}
+
+struct StyleColCache<'a> {
+    has_styles: bool,
+    has_row_styles: bool,
+    p_lo: u32,
+    c1: u32,
+    col_fbs: Vec<u16>,
+    pages: Vec<Vec<Option<&'a crate::store::StyleColumn>>>,
+    row_styles: &'a crate::model::CellMetadata<u32, u16>,
+}
+
+impl<'a> StyleColCache<'a> {
+    fn new(sheet: &'a Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> Self {
+        let p_lo = r1 / crate::store::PAGE_ROWS;
+        let p_hi = r2 / crate::store::PAGE_ROWS;
+        let has_styles =
+            !sheet.styles.is_empty() || !sheet.row_styles.is_empty() || !sheet.col_styles.is_empty();
+        let has_row_styles = !sheet.row_styles.is_empty();
+        let width = (c2 - c1 + 1) as usize;
+        let mut col_fbs = Vec::new();
+        let mut pages = Vec::new();
+        if has_styles {
+            col_fbs.reserve(width);
+            pages.reserve(width);
+            let n_pages = (p_hi - p_lo + 1) as usize;
+            for c in c1..=c2 {
+                col_fbs.push(sheet.col_styles.get(&c).copied().unwrap_or(0));
+                let mut col_pages = Vec::with_capacity(n_pages);
+                for pi in p_lo..=p_hi {
+                    col_pages.push(sheet.styles.page_col(pi, c).map(std::sync::Arc::as_ref));
+                }
+                pages.push(col_pages);
+            }
+        }
+        Self {
+            has_styles,
+            has_row_styles,
+            p_lo,
+            c1,
+            col_fbs,
+            pages,
+            row_styles: &sheet.row_styles,
+        }
+    }
+
+    #[inline]
+    fn style_of(&self, row: u32, col: u32) -> u16 {
+        if !self.has_styles {
+            return 0;
+        }
+        let col_off = (col - self.c1) as usize;
+        let page_idx = (row / crate::store::PAGE_ROWS - self.p_lo) as usize;
+        let r_off = row % crate::store::PAGE_ROWS;
+        if let Some(sc) = self.pages[col_off][page_idx]
+            && let Some(&sid) = sc.get(r_off)
+        {
+            return sid;
+        }
+        if self.has_row_styles
+            && let Some(&sid) = self.row_styles.get(&row)
+        {
+            return sid;
+        }
+        self.col_fbs[col_off]
+    }
+}
+
+/// Restore styles on moved rows of `region` directly from `source` via page-level `StyleColumn`
+/// installation, matching `CellDelta::replay` (`set_style` + `style_edits` + dirty flags).
+fn restore_vertical_styles_from_source(
+    source: &Sheet,
+    sheet: &mut Sheet,
+    region: (u32, u32, u32, u32),
+    order: &[u32],
+) {
+    let has_styles = !source.styles.is_empty()
+        || !source.row_styles.is_empty()
+        || !source.col_styles.is_empty()
+        || !sheet.styles.is_empty();
+    if !has_styles {
+        return;
+    }
+    let (r1, c1, r2, c2) = region;
+    let p_lo = r1 / crate::store::PAGE_ROWS;
+    let p_hi = r2 / crate::store::PAGE_ROWS;
+    let n_pages = (p_hi - p_lo + 1) as usize;
+    let has_row_styles = !sheet.row_styles.is_empty();
+    let src_cache = StyleColCache::new(source, r1, c1, r2, c2);
+    let mut any_style_changed = false;
+
+    for col in c1..=c2 {
+        let has_col_style = sheet.col_styles.contains_key(&col);
+        let mut slabs = Vec::with_capacity(n_pages);
+        let mut edits = Vec::new();
+        let mut col_changed = false;
+        for page_idx in 0..n_pages {
+            let pi = p_lo + page_idx as u32;
+            let base = pi * crate::store::PAGE_ROWS;
+            let lo = r1.saturating_sub(base) as usize;
+            let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1) as usize;
+            let mut dense = [None::<u16>; crate::store::PAGE_ROWS as usize];
+            let old_sc = sheet.styles.page_col(pi, col);
+            if let Some(osc) = old_sc {
+                for r in 0..lo {
+                    dense[r] = osc.get(r as u32).copied();
+                }
+                for r in (hi + 1)..crate::store::PAGE_ROWS as usize {
+                    dense[r] = osc.get(r as u32).copied();
+                }
+            }
+            let mut edit_mask = [0u64; 4];
+            for r_off in lo..=hi {
+                let dst_r = base + r_off as u32;
+                let src_r = order[(dst_r - r1) as usize];
+                if dst_r == src_r {
+                    dense[r_off] = old_sc.and_then(|osc| osc.get(r_off as u32).copied());
+                    continue;
+                }
+                let before_st = src_cache.style_of(dst_r, col);
+                let after_st = src_cache.style_of(src_r, col);
+                if before_st != after_st {
+                    col_changed = true;
+                    edit_mask[r_off / 64] |= 1u64 << (r_off % 64);
+                    let explicit = (before_st != 0
+                        || has_col_style
+                        || (has_row_styles && sheet.row_styles.contains_key(&dst_r)))
+                    .then_some(before_st);
+                    dense[r_off] = explicit;
+                } else {
+                    dense[r_off] = old_sc.and_then(|osc| osc.get(r_off as u32).copied());
+                }
+            }
+            slabs.push(crate::store::StyleColumn::from_dense(&dense));
+            if edit_mask != [0; 4] {
+                edits.push((pi, edit_mask));
+            }
+        }
+        if col_changed {
+            any_style_changed = true;
+            sheet.styles.install_col_pages(col, p_lo, slabs);
+            for (pi, mask) in edits {
+                sheet.style_edits.or_page_mask(pi, col, mask);
+            }
+        }
+    }
+    if any_style_changed {
+        sheet.bump_display_style_revision();
+        if !sheet.loading {
+            sheet.styles_dirty = true;
+        }
+    }
+}
+
 impl NumericSortAction {
-    fn apply(&mut self, stamp: &mut EntryStamp, sheets: &mut [Sheet], redo: bool, mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool) -> (Applied, Vec<(usize, crate::sync::SheetMetaKind)>) {
+    /// Columnar gather fast path for conflict-free offline sort undo/redo.
+    /// Verifies CAS + `guard` invariants across `region` directly on column slabs before mutating
+    /// anything; returns `None` on any conflict, spill, merge, or guard rejection so the caller
+    /// falls back cleanly to per-cell delta replay.
+    fn try_apply_columnar(
+        &self,
+        sheet: &mut Sheet,
+        redo: bool,
+        guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> Option<(usize, Vec<(usize, u32, u32)>, Vec<(usize, u32, u32)>)> {
+        const TOUCHED_CAP: usize = 2_001;
+        if self.sort.moved_lines() == 0 {
+            return Some((0, Vec::new(), Vec::new()));
+        }
+        let (region, horizontal, abs_order) = self.sort.permutation();
+        let (r1, c1, r2, c2) = region;
+        if r1 > r2 || c1 > c2 || abs_order.is_empty() {
+            return Some((0, Vec::new(), Vec::new()));
+        }
+        if !sheet.spilled.is_empty()
+            && sheet
+                .spilled
+                .iter()
+                .any(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
+        {
+            return None;
+        }
+        if !sheet.merges.is_empty()
+            && sheet
+                .merges
+                .iter()
+                .any(|&(mr1, mc1, mr2, mc2)| mr1 <= r2 && mr2 >= r1 && mc1 <= c2 && mc2 >= c1)
+        {
+            return None;
+        }
+
+        let p_lo = r1 / crate::store::PAGE_ROWS;
+        let p_hi = r2 / crate::store::PAGE_ROWS;
+        let width = (c2 - c1 + 1) as usize;
+        let sheet_idx = self.sort.sheet();
+
+        match &self.sort {
+            crate::data_tools::CompactSort::Numeric(num_sort) => {
+                if !sheet.declared_dynamic_formulas.is_empty()
+                    && sheet
+                        .declared_dynamic_formulas
+                        .iter()
+                        .any(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
+                {
+                    return None;
+                }
+                let rows = (r2 - r1 + 1) as usize;
+                let tau: Vec<u32> = if redo {
+                    abs_order.clone()
+                } else {
+                    let mut inv = vec![0u32; rows];
+                    for (dst, &src) in abs_order.iter().enumerate() {
+                        inv[(src - r1) as usize] = r1 + dst as u32;
+                    }
+                    inv
+                };
+
+                let mut total_changed = 0usize;
+                let mut sample_touched = Vec::new();
+                let mut sample_style_changes = Vec::new();
+                {
+                    let col_slabs: Vec<Vec<Option<&crate::store::ColSlab>>> = (c1..=c2)
+                        .map(|col| sheet.cells().col_page_slices(col, p_lo, p_hi))
+                        .collect();
+                    let style_cache = StyleColCache::new(sheet, r1, c1, r2, c2);
+
+                    let check_unemitted = |r: u32, c: u32| -> bool {
+                        let r_idx = (r - r1) as usize;
+                        if abs_order[r_idx] == r {
+                            return true;
+                        }
+                        let col_off = (c - c1) as usize;
+                        let Some(cur_n) = slab_read_plain_f64(&col_slabs[col_off], p_lo, r) else {
+                            return false;
+                        };
+                        let src_r = tau[r_idx];
+                        let Some(src_n) = slab_read_plain_f64(&col_slabs[col_off], p_lo, src_r) else {
+                            return false;
+                        };
+                        cur_n.to_bits() == src_n.to_bits()
+                            && style_cache.style_of(r, c) == style_cache.style_of(src_r, c)
+                    };
+
+                    let mut cur_r = r1;
+                    let mut cur_c = c1;
+                    let advance_before = |cur_r: &mut u32, cur_c: &mut u32, tgt_r: u32, tgt_c: u32| -> bool {
+                        while *cur_r < tgt_r || (*cur_r == tgt_r && *cur_c < tgt_c) {
+                            let r_idx = (*cur_r - r1) as usize;
+                            if abs_order[r_idx] == *cur_r {
+                                *cur_r += 1;
+                                *cur_c = c1;
+                                continue;
+                            }
+                            let end_c = if *cur_r == tgt_r { tgt_c } else { c2 + 1 };
+                            for c in *cur_c..end_c {
+                                if !check_unemitted(*cur_r, c) {
+                                    return false;
+                                }
+                            }
+                            if *cur_r == tgt_r {
+                                *cur_c = tgt_c;
+                            } else {
+                                *cur_r += 1;
+                                *cur_c = c1;
+                            }
+                        }
+                        true
+                    };
+
+                    for d in num_sort.deltas() {
+                        if !advance_before(&mut cur_r, &mut cur_c, d.row, d.col) {
+                            return None;
+                        }
+                        if cur_c == c2 {
+                            cur_r += 1;
+                            cur_c = c1;
+                        } else {
+                            cur_c += 1;
+                        }
+                        let col_off = (d.col - c1) as usize;
+                        let exp_v = if redo { &d.before.value } else { &d.after.value };
+                        let tgt_v = if redo { &d.after.value } else { &d.before.value };
+                        let cur_n = slab_read_plain_f64(&col_slabs[col_off], p_lo, d.row)?;
+                        if !crate::model::Value::Number(cur_n).same_stored_value(exp_v) {
+                            return None;
+                        }
+                        let src_r = tau[(d.row - r1) as usize];
+                        let src_n = slab_read_plain_f64(&col_slabs[col_off], p_lo, src_r)?;
+                        if !crate::model::Value::Number(src_n).same_stored_value(tgt_v) {
+                            return None;
+                        }
+                        let cur_st = style_cache.style_of(d.row, d.col);
+                        let src_st = style_cache.style_of(src_r, d.col);
+                        if d.before_style != d.after_style {
+                            let exp_st = if redo { d.before_style } else { d.after_style };
+                            let tgt_st = if redo { d.after_style } else { d.before_style };
+                            if cur_st != exp_st || src_st != tgt_st {
+                                return None;
+                            }
+                        } else if cur_st != src_st {
+                            return None;
+                        }
+                        let cur_cell = Cell {
+                            value: crate::model::Value::Number(cur_n),
+                            formula: None,
+                        };
+                        if !guard(d.sheet, d.row, d.col, &cur_cell) {
+                            return None;
+                        }
+                        total_changed += 1;
+                        if sample_touched.len() < TOUCHED_CAP {
+                            sample_touched.push((d.sheet, d.row, d.col));
+                        }
+                        if d.before_style != d.after_style && sample_style_changes.len() < TOUCHED_CAP {
+                            sample_style_changes.push((d.sheet, d.row, d.col));
+                        }
+                    }
+                    if !advance_before(&mut cur_r, &mut cur_c, r2 + 1, c1) {
+                        return None;
+                    }
+                }
+
+                if total_changed == 0 {
+                    return Some((0, Vec::new(), Vec::new()));
+                }
+                let saved_notes = std::mem::take(&mut sheet.notes);
+                let saved_threads = std::mem::take(&mut sheet.threads);
+                let saved_links = std::mem::take(&mut sheet.hyperlinks);
+                let saved_rich = std::mem::take(&mut sheet.rich);
+                crate::data_tools::apply_line_permutation(sheet, region, tau, false);
+                sheet.notes = saved_notes;
+                sheet.threads = saved_threads;
+                sheet.hyperlinks = saved_links;
+                sheet.rich = saved_rich;
+                Some((total_changed, sample_touched, sample_style_changes))
+            }
+            crate::data_tools::CompactSort::Mixed {
+                source,
+                order,
+                ..
+            } => {
+                let any_formulas = source.cells().has_formulas() || sheet.cells().has_formulas();
+                if horizontal && any_formulas && !redo {
+                    return None;
+                }
+                let has_dynamic = !source.dynamic_formula_declarations().is_empty()
+                    || !sheet.dynamic_formula_declarations().is_empty();
+                let mut total_changed = 0usize;
+                let mut sample_touched = Vec::new();
+                let mut sample_style_changes = Vec::new();
+                {
+                    let cur_slabs: Vec<Vec<Option<&crate::store::ColSlab>>> = (c1..=c2)
+                        .map(|col| sheet.cells().col_page_slices(col, p_lo, p_hi))
+                        .collect();
+                    let src_slabs: Vec<Vec<Option<&crate::store::ColSlab>>> = (c1..=c2)
+                        .map(|col| source.cells().col_page_slices(col, p_lo, p_hi))
+                        .collect();
+                    let cur_styles = StyleColCache::new(sheet, r1, c1, r2, c2);
+                    let src_styles = StyleColCache::new(source, r1, c1, r2, c2);
+                    let mut fill_cache = any_formulas.then(crate::refs::FillFormulas::default);
+                    let blank = Cell::default();
+                    let first = if horizontal { c1 } else { r1 };
+                    let (start, end) = if horizontal { (r1, r2) } else { (c1, c2) };
+
+                    for (dst_off, &src_line) in order.iter().enumerate() {
+                        let dst_line = first + dst_off as u32;
+                        let moved = dst_line != src_line;
+                        for offset in start..=end {
+                            let (row, col) = if horizontal { (offset, dst_line) } else { (dst_line, offset) };
+                            let (sr, sc) = if horizontal { (offset, src_line) } else { (src_line, offset) };
+                            let col_off = (col - c1) as usize;
+                            let cur_v = slab_read_view(&cur_slabs[col_off], p_lo, row);
+                            let before_v = slab_read_view(&src_slabs[col_off], p_lo, row);
+                            let cur_st = cur_styles.style_of(row, col);
+                            let before_st = src_styles.style_of(row, col);
+                            let cur_dyn = has_dynamic && sheet.is_declared_dynamic_formula(row, col);
+                            let before_dyn = has_dynamic && source.is_declared_dynamic_formula(row, col);
+
+                            if !moved {
+                                if !cell_views_same_input(cur_v, before_v)
+                                    || cur_st != before_st
+                                    || cur_dyn != before_dyn
+                                {
+                                    return None;
+                                }
+                                continue;
+                            }
+
+                            let src_col_off = (sc - c1) as usize;
+                            let src_v = slab_read_view(&src_slabs[src_col_off], p_lo, sr);
+                            let after_st = src_styles.style_of(sr, sc);
+                            let after_dyn = has_dynamic && source.is_declared_dynamic_formula(sr, sc);
+
+                            let translated: Option<String> = src_v.and_then(|v| v.formula()).map(|formula| {
+                                let shift = i64::from(dst_line) - i64::from(src_line);
+                                let dr = if horizontal { 0 } else { shift };
+                                let dc = if horizontal { shift } else { 0 };
+                                if !formula.contains('!') {
+                                    fill_cache
+                                        .as_mut()
+                                        .expect("fill_cache when formulas exist")
+                                        .translate(formula, dr, dc)
+                                } else {
+                                    crate::refs::translate(formula, dr, dc, &source.name)
+                                }
+                            });
+
+                            let cell_changed = if let Some(ref tf) = translated {
+                                match (before_v, src_v) {
+                                    (Some(bv), Some(sv)) => {
+                                        bv.formula() != Some(tf.as_str())
+                                            || bv.value().as_ref() != sv.value().as_ref()
+                                    }
+                                    _ => true,
+                                }
+                            } else {
+                                !cell_views_exact_eq(before_v, src_v)
+                            };
+                            let style_changed = before_st != after_st;
+                            let dyn_changed = before_dyn != after_dyn;
+                            let is_delta = cell_changed || style_changed || dyn_changed;
+
+                            let expected_st = if redo { before_st } else { after_st };
+                            let expected_dyn = if redo { before_dyn } else { after_dyn };
+                            if cur_st != expected_st || cur_dyn != expected_dyn {
+                                return None;
+                            }
+                            let input_ok = if redo {
+                                cell_views_same_input(cur_v, before_v)
+                            } else if let Some(ref tf) = translated {
+                                cur_v.and_then(|v| v.formula()) == Some(tf.as_str())
+                            } else {
+                                cell_views_same_input(cur_v, src_v)
+                            };
+                            if !input_ok {
+                                return None;
+                            }
+
+                            if is_delta {
+                                let owned_cell;
+                                let guard_cell: &Cell = match cur_v {
+                                    Some(crate::store::CellView::Cell(c)) => c,
+                                    Some(v) => {
+                                        owned_cell = v.to_cell();
+                                        &owned_cell
+                                    }
+                                    None => &blank,
+                                };
+                                if !guard(sheet_idx, row, col, guard_cell) {
+                                    return None;
+                                }
+                                total_changed += 1;
+                                if sample_touched.len() < TOUCHED_CAP {
+                                    sample_touched.push((sheet_idx, row, col));
+                                }
+                                if style_changed && sample_style_changes.len() < TOUCHED_CAP {
+                                    sample_style_changes.push((sheet_idx, row, col));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if total_changed == 0 {
+                    return Some((0, Vec::new(), Vec::new()));
+                }
+                let saved_notes = std::mem::take(&mut sheet.notes);
+                let saved_threads = std::mem::take(&mut sheet.threads);
+                let saved_links = std::mem::take(&mut sheet.hyperlinks);
+                let saved_rich = std::mem::take(&mut sheet.rich);
+                if redo {
+                    let had_formulas = sheet.has_formulas() || source.has_formulas();
+                    self.sort.apply_to_sheet(sheet);
+                    if had_formulas {
+                        sheet.bump_formula_revision();
+                    }
+                } else if !horizontal {
+                    let had_formulas = sheet.has_formulas() || source.has_formulas();
+                    let identity: Vec<u32> = (r1..=r2).collect();
+                    let (cells, cleared) = sheet.cells_and_cleared_mut();
+                    cells.gather_rows(source.cells(), region, &identity, &source.name, cleared);
+                    if had_formulas {
+                        sheet.bump_formula_revision();
+                    }
+                    restore_vertical_styles_from_source(source, sheet, region, order);
+                    if has_dynamic {
+                        for (dst_off, &src_r) in order.iter().enumerate() {
+                            let dst_r = r1 + dst_off as u32;
+                            if dst_r == src_r {
+                                continue;
+                            }
+                            for col in c1..=c2 {
+                                let before_dyn = source.is_declared_dynamic_formula(dst_r, col);
+                                if sheet.is_declared_dynamic_formula(dst_r, col) != before_dyn {
+                                    sheet.set_dynamic_formula_declaration(dst_r, col, before_dyn);
+                                }
+                            }
+                        }
+                    }
+                    if !sheet.loading {
+                        sheet.edited = true;
+                    }
+                } else {
+                    let mut inv = vec![0u32; width];
+                    for (dst, &src) in order.iter().enumerate() {
+                        inv[(src - c1) as usize] = c1 + dst as u32;
+                    }
+                    crate::data_tools::apply_line_permutation(sheet, region, inv, true);
+                }
+                sheet.notes = saved_notes;
+                sheet.threads = saved_threads;
+                sheet.hyperlinks = saved_links;
+                sheet.rich = saved_rich;
+                Some((total_changed, sample_touched, sample_style_changes))
+            }
+        }
+    }
+
+    fn apply(
+        &mut self,
+        site: u32,
+        stamp: &mut EntryStamp,
+        sheets: &mut [Sheet],
+        redo: bool,
+        mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> (Applied, Vec<(usize, crate::sync::SheetMetaKind)>) {
         let previous_capacity = self.excluded.capacity();
         let mut applied = Applied {
             touched: Vec::new(), style_changes: Vec::new(), label: self.label.clone(), focus: self.focus,
@@ -5182,20 +5784,32 @@ impl NumericSortAction {
             recalc_journal: None,
             style_only: false,
         };
+        let mut used_columnar = false;
         if let Some(sheet) = sheets.get_mut(self.sort.sheet()) {
-            let mut apply = |d: CellDelta| {
-                let key = (d.row,d.col);
-                if self.excluded.contains(&key) { return; }
-                if !d.can_replay(sheet, redo, &mut guard) {
-                    self.excluded.insert(key);
-                    applied.skipped += 1;
-                    return;
-                }
-                d.replay(sheet, redo, &mut applied.style_changes);
-                applied.touched.push((d.sheet, d.row, d.col));
-            };
-            if redo { self.sort.deltas().for_each(&mut apply); }
-            else { self.sort.deltas().rev().for_each(apply); }
+            if site == 0 && self.by_site == 0 && self.excluded.is_empty()
+                && let Some((total_touched, sample_touched, sample_style_changes)) =
+                    self.try_apply_columnar(sheet, redo, &mut guard)
+            {
+                applied.touched = sample_touched;
+                applied.style_changes = sample_style_changes;
+                applied.total_touched = total_touched;
+                used_columnar = true;
+            }
+            if !used_columnar {
+                let mut apply = |d: CellDelta| {
+                    let key = (d.row,d.col);
+                    if self.excluded.contains(&key) { return; }
+                    if !d.can_replay(sheet, redo, &mut guard) {
+                        self.excluded.insert(key);
+                        applied.skipped += 1;
+                        return;
+                    }
+                    d.replay(sheet, redo, &mut applied.style_changes);
+                    applied.touched.push((d.sheet, d.row, d.col));
+                };
+                if redo { self.sort.deltas().for_each(&mut apply); }
+                else { self.sort.deltas().rev().for_each(apply); }
+            }
         }
         let meta_sync = if applied.skipped == 0 {
             if let Some(ref mut note_edit) = self.notes {
@@ -5206,7 +5820,9 @@ impl NumericSortAction {
         } else {
             Vec::new()
         };
-        applied.total_touched = applied.touched.len();
+        if !used_columnar {
+            applied.total_touched = applied.touched.len();
+        }
         stamp.payload_bytes += (self.excluded.capacity() - previous_capacity) * (size_of::<(u32,u32)>() + 1);
         (applied, meta_sync)
     }
@@ -7967,7 +8583,7 @@ impl UndoStack {
             return Some(applied);
         }
         if let Some(Entry::NumericSort(stamp, action)) = self.done.last_mut() {
-            let (applied, meta_sync) = action.apply(stamp, sheets, false, guard);
+            let (applied, meta_sync) = action.apply(site, stamp, sheets, false, guard);
             self.last_meta_sync = meta_sync;
             let entry = self.pop_done()?;
             if !applied.touched.is_empty() || !self.last_meta_sync.is_empty() { self.push_undone(entry); }
@@ -8255,7 +8871,7 @@ impl UndoStack {
             return Some(applied);
         }
         if let Some(Entry::NumericSort(stamp, action)) = self.undone.last_mut() {
-            let (applied, meta_sync) = action.apply(stamp, sheets, true, guard);
+            let (applied, meta_sync) = action.apply(site, stamp, sheets, true, guard);
             self.last_meta_sync = meta_sync;
             let entry = self.pop_undone()?;
             if !applied.touched.is_empty() || !self.last_meta_sync.is_empty() { self.push_done(entry); }
@@ -9796,5 +10412,222 @@ mod array_edit_tests {
         let skipped = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("skipped report");
         assert_eq!(skipped.skipped, count as usize);
         assert_eq!(wb.sheets[0].value(0, 0), Value::Number(0.0));
+    }
+
+    #[test]
+    fn numeric_sort_undo_redo_columnar_gather_preserves_values_styles_row_heights_and_has_formulas() {
+        use crate::data_tools::CompactSort;
+        use crate::model::Value;
+
+        // 25,000 rows x 5 cols = 125,000 cells (> 100,000 NumericSort threshold)
+        let rows = 25_000u32;
+        let cols = 5u32;
+        let mut sh = Sheet::new("NumSort");
+        for r in 0..rows {
+            let key = ((r.wrapping_mul(2654435761)) % rows) as f64;
+            sh.set(r, 0, Cell { value: Value::Number(key), formula: None });
+            for c in 1..cols {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Number((r * 10 + c) as f64),
+                        formula: None,
+                    },
+                );
+            }
+            if r % 7 == 0 {
+                sh.set_style(r, 2, 3);
+            }
+        }
+        sh.rows.set(10, 36.0);
+        sh.rows.set(12_345, 42.5);
+        assert!(!sh.cells().has_formulas());
+
+        let original = sh.clone();
+        let region = (0, 0, rows - 1, cols - 1);
+        let sort = CompactSort::plan(&sh, 0, region, 0, true, false)
+            .expect("plan ok")
+            .expect("numeric CompactSort");
+        assert!(matches!(sort, CompactSort::Numeric(_)));
+        let forward_changed = sort.apply_to_sheet(&mut sh);
+        assert!(forward_changed > 0);
+        let sorted_snap = sh.clone();
+
+        let mut undo = UndoStack::new();
+        undo.push_compact_sort("排序", sort, (0, 0, 0));
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0] = sh;
+
+        // Undo via columnar gather
+        let t0 = std::time::Instant::now();
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        let undo_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(undone.skipped, 0);
+        assert_eq!(undone.touched_count(), forward_changed);
+        assert!(!wb.sheets[0].cells().has_formulas());
+        assert_eq!(wb.sheets[0].used_bounds(), original.used_bounds());
+        assert_eq!(wb.sheets[0].rows.size(10), 36.0);
+        assert_eq!(wb.sheets[0].rows.size(12_345), 42.5);
+        for &r in &[0u32, 1, 7, 100, 12_345, rows - 1] {
+            for c in 0..cols {
+                assert_eq!(wb.sheets[0].value(r, c), original.value(r, c), "undo mismatch ({r},{c})");
+                assert_eq!(wb.sheets[0].style_of(r, c), original.style_of(r, c), "undo style ({r},{c})");
+            }
+        }
+
+        // Redo via columnar gather
+        let t1 = std::time::Instant::now();
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo ok");
+        let redo_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(redone.skipped, 0);
+        assert_eq!(redone.touched_count(), forward_changed);
+        assert!(!wb.sheets[0].cells().has_formulas());
+        assert_eq!(wb.sheets[0].used_bounds(), sorted_snap.used_bounds());
+        assert_eq!(wb.sheets[0].rows.size(10), 36.0);
+        assert_eq!(wb.sheets[0].rows.size(12_345), 42.5);
+        for &r in &[0u32, 1, 7, 100, 12_345, rows - 1] {
+            for c in 0..cols {
+                assert_eq!(wb.sheets[0].value(r, c), sorted_snap.value(r, c), "redo mismatch ({r},{c})");
+                assert_eq!(wb.sheets[0].style_of(r, c), sorted_snap.style_of(r, c), "redo style ({r},{c})");
+            }
+        }
+        eprintln!("[perf] NumericSort 125k cells: undo={undo_ms:.2}ms redo={redo_ms:.2}ms");
+    }
+
+    #[test]
+    fn mixed_sort_undo_redo_columnar_gather_handles_formulas_styles_dynamic_and_conflicts() {
+        use crate::data_tools::CompactSort;
+        use crate::model::Value;
+
+        // 1) Conflict-free Mixed sort with DictText, numbers, relative formulas (including one that
+        // shifts toward row 0 -> #REF! on forward sort and must restore verbatim on undo!), styles,
+        // custom row heights, and dynamic formula declarations.
+        let mut sh = Sheet::new("MixedSort");
+        let rows = 12u32;
+        let depts = ["Sales", "Ops", "Eng"];
+        for r in 0..rows {
+            let key = (rows - 1 - r) as f64;
+            sh.set(r, 0, Cell { value: Value::Number(key), formula: None });
+            sh.set(r, 1, Cell { value: Value::Text(depts[(r as usize) % 3].into()), formula: None });
+            sh.set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number(r as f64),
+                    formula: Some(format!("=A{}+$A$1", r + 1).into()),
+                },
+            );
+            sh.set(r, 3, Cell { value: Value::Number(10.0), formula: None });
+            if r % 2 == 0 {
+                sh.set_style(r, 1, 5);
+            }
+        }
+        // Row 10 references A2 (offset -8); when moved to row 1 (shift -9), row becomes < 0 -> #REF!
+        sh.set(10, 2, Cell { value: Value::Number(99.0), formula: Some("=A2".into()) });
+        sh.set_with_dynamic_declaration(
+            3,
+            3,
+            Cell { value: Value::Number(1.0), formula: Some("=SEQUENCE(1)".into()) },
+            true,
+        );
+        sh.rows.set(5, 29.0);
+
+        let original = sh.clone();
+        let region = (0, 0, rows - 1, 3);
+        let sort = CompactSort::plan_with_min_area(&sh, 0, region, 0, true, false, 0)
+            .expect("plan ok")
+            .expect("mixed CompactSort");
+        assert!(matches!(sort, CompactSort::Mixed { .. }));
+        let expected_changed = sort.deltas().count();
+        assert_eq!(sort.apply_to_sheet(&mut sh), expected_changed);
+        let sorted_snap = sh.clone();
+        assert!(sh.cells().has_formulas());
+        assert_eq!(sh.formula_of(1, 2), Some("=#REF!"));
+
+        let mut undo = UndoStack::new();
+        undo.push_compact_sort("混合排序", sort, (0, 0, 0));
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0] = sh;
+
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        assert_eq!(undone.skipped, 0);
+        assert_eq!(undone.touched_count(), expected_changed);
+        assert_eq!(wb.sheets[0].formula_of(10, 2), Some("=A2"), "undo must restore pre-clamp formula verbatim");
+        assert_eq!(wb.sheets[0].rows.size(5), 29.0);
+        assert_eq!(wb.sheets[0].used_bounds(), original.used_bounds());
+        assert_eq!(wb.sheets[0].cells().has_formulas(), original.cells().has_formulas());
+        assert_eq!(
+            wb.sheets[0].dynamic_formula_declarations(),
+            original.dynamic_formula_declarations()
+        );
+        for r in 0..rows {
+            for c in 0..4 {
+                assert_eq!(wb.sheets[0].get(r, c), original.get(r, c), "undo cell ({r},{c})");
+                assert_eq!(wb.sheets[0].style_of(r, c), original.style_of(r, c), "undo style ({r},{c})");
+            }
+        }
+
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo ok");
+        assert_eq!(redone.skipped, 0);
+        assert_eq!(redone.touched_count(), expected_changed);
+        assert_eq!(wb.sheets[0].formula_of(1, 2), Some("=#REF!"));
+        for r in 0..rows {
+            for c in 0..4 {
+                assert_eq!(wb.sheets[0].get(r, c), sorted_snap.get(r, c), "redo cell ({r},{c})");
+                assert_eq!(wb.sheets[0].style_of(r, c), sorted_snap.style_of(r, c), "redo style ({r},{c})");
+            }
+        }
+
+        // 2) External edit on a non-emitted equal-value cell (col 3 = 10.0 on rows 0 & 11)
+        // AND an external edit on a moved cell (0, 0) must fall back to per-cell replay
+        // without overwriting either external edit!
+        wb.sheets[0].set(0, 3, Cell { value: Value::Number(999.0), formula: None });
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(-555.0), formula: None });
+        let partial = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("partial undo");
+        assert_eq!(partial.skipped, 1, "only the externally edited delta (0,0) is skipped");
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(-555.0), "external edit preserved");
+        assert_eq!(wb.sheets[0].value(0, 3), Value::Number(999.0), "equal-value external edit preserved");
+        assert_eq!(wb.sheets[0].value(11, 3), Value::Number(10.0), "partner equal-value cell untouched");
+        assert_eq!(wb.sheets[0].value(1, 0), original.value(1, 0), "unaffected cells reverted");
+    }
+
+    #[test]
+    fn numeric_sort_undo_conflict_on_equal_value_cycle_falls_back_cleanly() {
+        use crate::data_tools::NumericSort;
+        use crate::model::Value;
+
+        // 3-cycle where col 1 has [10, 10, 20] -> one cell is non-emitted; editing it post-sort
+        // must be caught by our cycle check and fall back to per-cell replay without shifting 999.
+        let mut sh = Sheet::new("Cycle");
+        let rows = [
+            (3.0, 10.0),
+            (1.0, 10.0),
+            (2.0, 20.0),
+        ];
+        for (r, &(k, v)) in rows.iter().enumerate() {
+            sh.set(r as u32, 0, Cell { value: Value::Number(k), formula: None });
+            sh.set(r as u32, 1, Cell { value: Value::Number(v), formula: None });
+        }
+        let sort = NumericSort::plan_with_min_area(&sh, 0, (0, 0, 2, 1), 0, true, 0)
+            .expect("plan")
+            .expect("numeric sort");
+        sort.apply_to_sheet(&mut sh);
+        // Sorted rows: (1, 10), (2, 20), (3, 10). Row 0 col 1 had before=10, after=10 -> non-emitted.
+        let mut undo = UndoStack::new();
+        undo.push_numeric_sort("sort", sort, (0, 0, 0));
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0] = sh;
+
+        // Externally edit non-emitted (0, 1) to 999.
+        wb.sheets[0].set(0, 1, Cell { value: Value::Number(999.0), formula: None });
+        let res = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo");
+        assert_eq!(res.skipped, 0);
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(999.0), "external edit at (0,1) must stay at (0,1)");
+        assert_eq!(wb.sheets[0].value(1, 1), Value::Number(10.0));
+        assert_eq!(wb.sheets[0].value(2, 1), Value::Number(20.0));
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(3.0));
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(1.0));
+        assert_eq!(wb.sheets[0].value(2, 0), Value::Number(2.0));
     }
 }
