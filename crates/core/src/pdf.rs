@@ -459,15 +459,57 @@ fn note_glyphs(hex: &str, set: &mut HashSet<u16>) {
     }
 }
 
-fn compress_stream(data: &[u8]) -> (Vec<u8>, bool) {
+fn compress_stream_level(data: &[u8], level: u32) -> (Vec<u8>, bool) {
     use std::io::Write;
-    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
     if enc.write_all(data).is_ok()
         && let Ok(v) = enc.finish()
     {
         return (v, true);
     }
     (data.to_vec(), false)
+}
+
+fn compress_stream(data: &[u8]) -> (Vec<u8>, bool) {
+    compress_stream_level(data, 2)
+}
+
+struct CountingWriter<W: std::io::Write> {
+    inner: W,
+    pos: usize,
+}
+
+impl<W: std::io::Write> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, pos: 0 }
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(buf)?;
+        self.pos += buf.len();
+        Ok(())
+    }
+
+    #[inline]
+    fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+        struct Adapter<'a, W: std::io::Write>(&'a mut CountingWriter<W>);
+        impl<W: std::io::Write> std::io::Write for Adapter<'_, W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = self.0.inner.write(buf)?;
+                self.0.pos += n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.inner.flush()
+            }
+        }
+        std::io::Write::write_fmt(&mut Adapter(self), args)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn tounicode_cmap(font: &Font, used: &HashSet<u16>) -> String {
@@ -1024,6 +1066,8 @@ pub struct Doc {
     image_baked_crop: HashMap<String, bool>,
     pub meta: DocMeta,
     pub bookmarks: Vec<Bookmark>,
+    /// Reusable scratch buffer for `draw_text_auto` glyph runs (avoids per-cell Vec allocations).
+    run_gids: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -1051,6 +1095,7 @@ impl Doc {
                 ..Default::default()
             },
             bookmarks: Vec::new(),
+            run_gids: Vec::with_capacity(64),
         }
     }
 
@@ -1120,8 +1165,8 @@ impl Doc {
         let fb_f = self.fallback.as_ref();
         let fb_bold_f = self.fallback_bold.as_ref();
         let page = self.pages.last_mut().expect("先 add_page");
-
-        let mut run_gids: Vec<u16> = Vec::with_capacity(text.len().min(64));
+        let run_gids = &mut self.run_gids;
+        run_gids.clear();
         let mut cur_slot = 0u8;
         let mut cur_synth = false;
         let mut pen = 0.0f32;
@@ -1269,6 +1314,9 @@ impl Doc {
     }
 
     pub fn write(&self, path: &Path) -> Result<()> {
+        const PAGE_COMPRESS_BATCH: usize = 32;
+        const TOUNICODE_COMPRESS_THRESHOLD: usize = 2048;
+
         let mut used: HashSet<u16> = HashSet::new();
         let mut used_bold: HashSet<u16> = HashSet::new();
         let mut used_fb: HashSet<u16> = HashSet::new();
@@ -1289,24 +1337,52 @@ impl Doc {
             crate::font_subset::subset(reg_bytes, &used).filter(|v| v.len() < reg_bytes.len());
         let regular_slice: &[u8] = regular_sub.as_deref().unwrap_or(reg_bytes);
 
+        // Only subset and embed F2 bold font when bold runs actually appear in the document.
+        let emit_bold = self.bold.is_some() && !used_bold.is_empty();
         let emit_fb = self.fallback.is_some() && !used_fb.is_empty();
         let emit_fb_bold = self.fallback_bold.is_some() && !used_fb_bold.is_empty();
 
-        let mut out: Vec<u8> = Vec::with_capacity(65_536 + self.pages.len() * 4096);
-        out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
-        let mut offsets: Vec<usize> = Vec::with_capacity(24 + self.pages.len() * 2 + self.images.len());
-        let obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &[u8]| {
-            offsets.push(out.len());
-            let _ = std::io::Write::write_fmt(out, format_args!("{} 0 obj\n", offsets.len()));
-            out.extend_from_slice(body);
-            out.extend_from_slice(b"\nendobj\n");
-        };
+        let file = std::fs::File::create(path)?;
+        let mut w = CountingWriter::new(std::io::BufWriter::with_capacity(256 * 1024, file));
+        w.write_all(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")?;
+        let mut offsets: Vec<usize> =
+            Vec::with_capacity(24 + self.pages.len() * 2 + self.images.len());
+
+        let write_obj =
+            |w: &mut CountingWriter<std::io::BufWriter<std::fs::File>>,
+             offsets: &mut Vec<usize>,
+             body: &[u8]|
+             -> std::io::Result<()> {
+                offsets.push(w.pos);
+                w.write_fmt(format_args!("{} 0 obj\n", offsets.len()))?;
+                w.write_all(body)?;
+                w.write_all(b"\nendobj\n")
+            };
+
+        let write_obj_stream =
+            |w: &mut CountingWriter<std::io::BufWriter<std::fs::File>>,
+             offsets: &mut Vec<usize>,
+             dict_header: &str,
+             payload: &[u8],
+             newline_before_endstream: bool|
+             -> std::io::Result<()> {
+                offsets.push(w.pos);
+                w.write_fmt(format_args!("{} 0 obj\n", offsets.len()))?;
+                w.write_all(dict_header.as_bytes())?;
+                w.write_all(b"\nstream\n")?;
+                w.write_all(payload)?;
+                if newline_before_endstream {
+                    w.write_all(b"\nendstream\nendobj\n")
+                } else {
+                    w.write_all(b"endstream\nendobj\n")
+                }
+            };
 
         // 对象编号规划（严格保持 1..7 兼容已有结构测试）：
         // 1 Catalog, 2 Pages, 3..7 F1 Regular,
         // 8..8+2*n_pages-1 Pages & Contents (或空页 1 个占位),
         // image_base.. images,
-        // bold_base.. F2 (5 objs if present),
+        // bold_base.. F2 (5 objs if emit_bold),
         // fb_base.. F3 (5 objs if emit_fb),
         // fb_bold_base.. F4 (5 objs if emit_fb_bold),
         // gs_base.. ExtGState (1 per alpha key),
@@ -1325,7 +1401,7 @@ impl Doc {
         let blank_page = usize::from(self.pages.is_empty());
         let image_base = 8 + self.pages.len() * 2 + blank_page;
         let bold_base = image_base + self.images.len();
-        let fb_base = bold_base + if self.bold.is_some() { 5 } else { 0 };
+        let fb_base = bold_base + if emit_bold { 5 } else { 0 };
         let fb_bold_base = fb_base + if emit_fb { 5 } else { 0 };
         let gs_base = fb_bold_base + if emit_fb_bold { 5 } else { 0 };
         let gs_keys: Vec<u8> = all_alphas.keys().copied().collect();
@@ -1340,84 +1416,103 @@ impl Doc {
 
         // 1: Catalog
         let catalog = if has_outlines {
-            format!("<< /Type /Catalog /Pages 2 0 R /Outlines {outlines_base} 0 R /PageMode /UseOutlines >>")
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R /Outlines {outlines_base} 0 R /PageMode /UseOutlines >>"
+            )
         } else {
             "<< /Type /Catalog /Pages 2 0 R >>".to_string()
         };
-        obj(&mut out, &mut offsets, catalog.as_bytes());
+        write_obj(&mut w, &mut offsets, catalog.as_bytes())?;
 
         // 2: Pages
-        obj(
-            &mut out,
+        write_obj(
+            &mut w,
             &mut offsets,
             format!("<< /Type /Pages /Count {n_pages} /Kids [{kids}] >>").as_bytes(),
-        );
+        )?;
 
-        // 3..7: F1 Regular
-        let emit_font_objs = |out: &mut Vec<u8>,
-                              offsets: &mut Vec<usize>,
-                              id0: usize,
-                              base_name: &str,
-                              stem_v: u32,
-                              f: &Font,
-                              f_used: &HashSet<u16>,
-                              f_slice: &[u8]| {
-            let upm = f.units_per_em.max(1) as f32;
-            obj(
-                out,
-                offsets,
-                format!(
-                    "<< /Type /Font /Subtype /Type0 /BaseFont /{base_name} /Encoding /Identity-H /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >>",
-                    id0 + 1,
-                    id0 + 4
-                )
-                .as_bytes(),
-            );
-            let w = build_widths_array(&f.inner.widths, f_used);
-            obj(
-                out,
-                offsets,
-                format!(
-                    "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{base_name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /DW 1000 /W {w} /CIDToGIDMap /Identity >>",
-                    id0 + 2
-                )
-                .as_bytes(),
-            );
-            obj(
-                out,
-                offsets,
-                format!(
-                    "<< /Type /FontDescriptor /FontName /{base_name} /Flags 4 /FontBBox [{} {} {} {}] /ItalicAngle 0 /Ascent {:.0} /Descent {:.0} /CapHeight {:.0} /StemV {stem_v} /FontFile2 {} 0 R >>",
-                    f.inner.bbox[0] as f32 * 1000.0 / upm,
-                    f.inner.bbox[1] as f32 * 1000.0 / upm,
-                    f.inner.bbox[2] as f32 * 1000.0 / upm,
-                    f.inner.bbox[3] as f32 * 1000.0 / upm,
-                    f.inner.ascender as f32 * 1000.0 / upm,
-                    f.inner.descender as f32 * 1000.0 / upm,
-                    f.inner.ascender as f32 * 1000.0 / upm * 0.7,
-                    id0 + 3
-                )
-                .as_bytes(),
-            );
-            let (packed, _) = compress_stream(f_slice);
-            let mut body: Vec<u8> = format!(
-                "<< /Length {} /Length1 {} /Filter /FlateDecode >>\nstream\n",
-                packed.len(),
-                f_slice.len()
-            )
-            .into_bytes();
-            body.extend_from_slice(&packed);
-            body.extend_from_slice(b"\nendstream");
-            obj(out, offsets, &body);
+        // 3..7: F1 Regular (and reusable helper for F2/F3/F4)
+        let emit_font_objs =
+            |w: &mut CountingWriter<std::io::BufWriter<std::fs::File>>,
+             offsets: &mut Vec<usize>,
+             id0: usize,
+             base_name: &str,
+             stem_v: u32,
+             f: &Font,
+             f_used: &HashSet<u16>,
+             f_slice: &[u8]|
+             -> std::io::Result<()> {
+                let upm = f.units_per_em.max(1) as f32;
+                write_obj(
+                    w,
+                    offsets,
+                    format!(
+                        "<< /Type /Font /Subtype /Type0 /BaseFont /{base_name} /Encoding /Identity-H /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >>",
+                        id0 + 1,
+                        id0 + 4
+                    )
+                    .as_bytes(),
+                )?;
+                let widths_str = build_widths_array(&f.inner.widths, f_used);
+                write_obj(
+                    w,
+                    offsets,
+                    format!(
+                        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{base_name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /DW 1000 /W {widths_str} /CIDToGIDMap /Identity >>",
+                        id0 + 2
+                    )
+                    .as_bytes(),
+                )?;
+                write_obj(
+                    w,
+                    offsets,
+                    format!(
+                        "<< /Type /FontDescriptor /FontName /{base_name} /Flags 4 /FontBBox [{} {} {} {}] /ItalicAngle 0 /Ascent {:.0} /Descent {:.0} /CapHeight {:.0} /StemV {stem_v} /FontFile2 {} 0 R >>",
+                        f.inner.bbox[0] as f32 * 1000.0 / upm,
+                        f.inner.bbox[1] as f32 * 1000.0 / upm,
+                        f.inner.bbox[2] as f32 * 1000.0 / upm,
+                        f.inner.bbox[3] as f32 * 1000.0 / upm,
+                        f.inner.ascender as f32 * 1000.0 / upm,
+                        f.inner.descender as f32 * 1000.0 / upm,
+                        f.inner.ascender as f32 * 1000.0 / upm * 0.7,
+                        id0 + 3
+                    )
+                    .as_bytes(),
+                )?;
+                let (packed, _) = compress_stream(f_slice);
+                let font_hdr = format!(
+                    "<< /Length {} /Length1 {} /Filter /FlateDecode >>",
+                    packed.len(),
+                    f_slice.len()
+                );
+                write_obj_stream(w, offsets, &font_hdr, &packed, true)?;
 
-            let cmap = tounicode_cmap(f, f_used);
-            let mut cbody = format!("<< /Length {} >>\nstream\n", cmap.len()).into_bytes();
-            cbody.extend_from_slice(cmap.as_bytes());
-            cbody.extend_from_slice(b"endstream");
-            obj(out, offsets, &cbody);
-        };
+                let cmap = tounicode_cmap(f, f_used);
+                let cmap_bytes = cmap.as_bytes();
+                if cmap_bytes.len() >= TOUNICODE_COMPRESS_THRESHOLD {
+                    let (packed_cmap, ok) = compress_stream_level(cmap_bytes, 2);
+                    if ok && packed_cmap.len() < cmap_bytes.len() {
+                        let chdr = format!(
+                            "<< /Length {} /Filter /FlateDecode >>",
+                            packed_cmap.len()
+                        );
+                        return write_obj_stream(w, offsets, &chdr, &packed_cmap, true);
+                    }
+                }
+                let chdr = format!("<< /Length {} >>", cmap_bytes.len());
+                write_obj_stream(w, offsets, &chdr, cmap_bytes, false)
+            };
 
-        emit_font_objs(&mut out, &mut offsets, 3, "Embedded", 80, &self.font, &used, regular_slice);
+        emit_font_objs(
+            &mut w,
+            &mut offsets,
+            3,
+            "Embedded",
+            80,
+            &self.font,
+            &used,
+            regular_slice,
+        )?;
 
         // 资源字典片段
         let xobjects = if self.images.is_empty() {
@@ -1442,7 +1537,7 @@ impl Doc {
             format!(" /ExtGState << {} >>", items.join(" "))
         };
         let mut fonts_res = String::from("/Font << /F1 3 0 R");
-        if self.bold.is_some() {
+        if emit_bold {
             let _ = write!(fonts_res, " /F2 {bold_base} 0 R");
         }
         if emit_fb {
@@ -1453,40 +1548,79 @@ impl Doc {
         }
         fonts_res.push_str(" >>");
 
-        // Pages & Contents
-        for (i, p) in self.pages.iter().enumerate() {
-            let content_id = page_ids[i] + 1;
-            let body = format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << {fonts_res}{xobjects}{ext_gstates} >> /Contents {content_id} 0 R >>",
-                p.width, p.height
-            );
-            obj(&mut out, &mut offsets, body.as_bytes());
-            let stream = p.ops.as_bytes();
-            if stream.len() >= 2048 {
-                let (packed, ok) = compress_stream(stream);
-                if ok && packed.len() < stream.len() {
-                    let mut c = format!(
-                        "<< /Length {} /Filter /FlateDecode >>\nstream\n",
-                        packed.len()
-                    )
-                    .into_bytes();
-                    c.extend_from_slice(&packed);
-                    c.extend_from_slice(b"\nendstream");
-                    obj(&mut out, &mut offsets, &c);
-                    continue;
+        // Pages & Contents: compress page streams in parallel batches (zlib level 2 on `formula::pool`)
+        // and stream directly to `BufWriter<File>`, keeping peak RAM bounded even on 1000-page reports.
+        let mut page_cursor = 0usize;
+        for batch in self.pages.chunks(PAGE_COMPRESS_BATCH) {
+            let compress_count = batch.iter().filter(|p| p.ops.len() >= 2048).count();
+            let compressed_batch: Vec<Option<Vec<u8>>> = if compress_count >= 2 {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                use std::sync::Mutex;
+                let slots: Vec<Mutex<Option<Vec<u8>>>> =
+                    (0..batch.len()).map(|_| Mutex::new(None)).collect();
+                let next = AtomicUsize::new(0);
+                let workers = crate::formula::pool::max_workers()
+                    .min(8)
+                    .min(compress_count)
+                    .max(1);
+                crate::formula::pool::run_parallel(workers, |_| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= batch.len() {
+                        break;
+                    }
+                    let stream = batch[idx].ops.as_bytes();
+                    if stream.len() >= 2048 {
+                        let (packed, ok) = compress_stream_level(stream, 2);
+                        if ok && packed.len() < stream.len() {
+                            *slots[idx].lock().unwrap() = Some(packed);
+                        }
+                    }
+                });
+                slots
+                    .into_iter()
+                    .map(|s| s.into_inner().unwrap())
+                    .collect()
+            } else {
+                batch
+                    .iter()
+                    .map(|p| {
+                        let stream = p.ops.as_bytes();
+                        if stream.len() >= 2048 {
+                            let (packed, ok) = compress_stream_level(stream, 2);
+                            if ok && packed.len() < stream.len() {
+                                return Some(packed);
+                            }
+                        }
+                        None
+                    })
+                    .collect()
+            };
+
+            for (offset, (p, packed_opt)) in batch.iter().zip(compressed_batch).enumerate() {
+                let i = page_cursor + offset;
+                let content_id = page_ids[i] + 1;
+                let body = format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << {fonts_res}{xobjects}{ext_gstates} >> /Contents {content_id} 0 R >>",
+                    p.width, p.height
+                );
+                write_obj(&mut w, &mut offsets, body.as_bytes())?;
+                if let Some(packed) = packed_opt {
+                    let hdr = format!("<< /Length {} /Filter /FlateDecode >>", packed.len());
+                    write_obj_stream(&mut w, &mut offsets, &hdr, &packed, true)?;
+                } else {
+                    let stream = p.ops.as_bytes();
+                    let hdr = format!("<< /Length {} >>", stream.len());
+                    write_obj_stream(&mut w, &mut offsets, &hdr, stream, false)?;
                 }
             }
-            let mut c = format!("<< /Length {} >>\nstream\n", stream.len()).into_bytes();
-            c.extend_from_slice(stream);
-            c.extend_from_slice(b"endstream");
-            obj(&mut out, &mut offsets, &c);
+            page_cursor += batch.len();
         }
         if self.pages.is_empty() {
             let body = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> >>";
-            obj(&mut out, &mut offsets, body);
+            write_obj(&mut w, &mut offsets, body)?;
         }
 
-        // Images
+        // Images (streamed directly to BufWriter without intermediate copy)
         for im in &self.images {
             let filter = if im.dct {
                 "/Filter /DCTDecode"
@@ -1498,26 +1632,23 @@ impl Doc {
             } else {
                 "/DeviceRGB"
             };
-            let mut body = format!(
-                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs} /BitsPerComponent 8 {filter} /Length {} >>\nstream\n",
+            let hdr = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs} /BitsPerComponent 8 {filter} /Length {} >>",
                 im.width,
                 im.height,
                 im.data.len()
-            )
-            .into_bytes();
-            body.extend_from_slice(&im.data);
-            body.extend_from_slice(b"\nendstream");
-            obj(&mut out, &mut offsets, &body);
+            );
+            write_obj_stream(&mut w, &mut offsets, &hdr, &im.data, true)?;
         }
 
-        // F2 Bold
-        if let Some(bf) = &self.bold {
+        // F2 Bold (only when bold runs actually appeared)
+        if emit_bold && let Some(bf) = &self.bold {
             let b_bytes: &[u8] = &bf.inner.data;
             let b_sub = crate::font_subset::subset(b_bytes, &used_bold)
                 .filter(|v| v.len() < b_bytes.len());
             let b_slice: &[u8] = b_sub.as_deref().unwrap_or(b_bytes);
             emit_font_objs(
-                &mut out,
+                &mut w,
                 &mut offsets,
                 bold_base,
                 "EmbeddedBold",
@@ -1525,7 +1656,7 @@ impl Doc {
                 bf,
                 &used_bold,
                 b_slice,
-            );
+            )?;
         }
 
         // F3 Fallback Regular
@@ -1535,7 +1666,7 @@ impl Doc {
                 .filter(|v| v.len() < fb_bytes.len());
             let fb_slice: &[u8] = fb_sub.as_deref().unwrap_or(fb_bytes);
             emit_font_objs(
-                &mut out,
+                &mut w,
                 &mut offsets,
                 fb_base,
                 "EmbeddedFallback",
@@ -1543,7 +1674,7 @@ impl Doc {
                 fb,
                 &used_fb,
                 fb_slice,
-            );
+            )?;
         }
 
         // F4 Fallback Bold
@@ -1553,7 +1684,7 @@ impl Doc {
                 .filter(|v| v.len() < fbb_bytes.len());
             let fbb_slice: &[u8] = fbb_sub.as_deref().unwrap_or(fbb_bytes);
             emit_font_objs(
-                &mut out,
+                &mut w,
                 &mut offsets,
                 fb_bold_base,
                 "EmbeddedFallbackBold",
@@ -1561,14 +1692,14 @@ impl Doc {
                 fbb,
                 &used_fb_bold,
                 fbb_slice,
-            );
+            )?;
         }
 
         // ExtGState 透明度字典
         for &k in &gs_keys {
             let a = all_alphas[&k];
             let body = format!("<< /Type /ExtGState /ca {a:.2} /CA {a:.2} >>");
-            obj(&mut out, &mut offsets, body.as_bytes());
+            write_obj(&mut w, &mut offsets, body.as_bytes())?;
         }
 
         // PDF 书签目录 Outlines
@@ -1579,7 +1710,7 @@ impl Doc {
                 "<< /Type /Outlines /First {first_item} 0 R /Last {last_item} 0 R /Count {} >>",
                 valid_bms.len()
             );
-            obj(&mut out, &mut offsets, root.as_bytes());
+            write_obj(&mut w, &mut offsets, root.as_bytes())?;
             for (i, bm) in valid_bms.iter().enumerate() {
                 let item_id = first_item + i;
                 let dest_page = page_ids[bm.page_index];
@@ -1594,7 +1725,7 @@ impl Doc {
                     let _ = write!(dict, " /Next {} 0 R", item_id + 1);
                 }
                 dict.push_str(" >>");
-                obj(&mut out, &mut offsets, dict.as_bytes());
+                write_obj(&mut w, &mut offsets, dict.as_bytes())?;
             }
         }
 
@@ -1618,24 +1749,18 @@ impl Doc {
             info.push_str(&pdf_utf16be_hex(&self.meta.subject));
         }
         info.push_str(" >>");
-        obj(&mut out, &mut offsets, info.as_bytes());
+        write_obj(&mut w, &mut offsets, info.as_bytes())?;
 
-        let xref_at = out.len();
+        let xref_at = w.pos;
         let count = offsets.len() + 1;
-        let _ = std::io::Write::write_fmt(
-            &mut out,
-            format_args!("xref\n0 {count}\n0000000000 65535 f \n"),
-        );
+        w.write_fmt(format_args!("xref\n0 {count}\n0000000000 65535 f \n"))?;
         for off in offsets.iter() {
-            let _ = std::io::Write::write_fmt(&mut out, format_args!("{off:010} 00000 n \n"));
+            w.write_fmt(format_args!("{off:010} 00000 n \n"))?;
         }
-        let _ = std::io::Write::write_fmt(
-            &mut out,
-            format_args!(
-                "trailer\n<< /Size {count} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
-            ),
-        );
-        std::fs::write(path, out)?;
+        w.write_fmt(format_args!(
+            "trailer\n<< /Size {count} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
+        ))?;
+        w.flush()?;
         Ok(())
     }
 }
@@ -1661,5 +1786,169 @@ mod tests {
             "subsequent normal text must not inherit 2 Tr: {}",
             lines[1]
         );
+    }
+
+    fn verify_pdf_xref_and_structure(bytes: &[u8], expected_pages: usize) {
+        assert!(bytes.starts_with(b"%PDF-1.7\n"), "missing PDF header");
+        assert!(bytes.ends_with(b"%%EOF\n"), "missing %%EOF trailer");
+        let text = String::from_utf8_lossy(bytes);
+        let startxref_pos = text.rfind("startxref\n").expect("missing startxref");
+        let after = &text[startxref_pos + "startxref\n".len()..];
+        let xref_off: usize = after
+            .lines()
+            .next()
+            .expect("missing xref offset line")
+            .trim()
+            .parse()
+            .expect("invalid startxref offset");
+        assert_eq!(&bytes[xref_off..xref_off + 5], b"xref\n", "startxref must point to xref");
+
+        let xref_section = std::str::from_utf8(&bytes[xref_off..]).expect("xref must be UTF-8");
+        let mut lines = xref_section.lines();
+        assert_eq!(lines.next(), Some("xref"));
+        let header = lines.next().expect("missing xref count line");
+        let total_objs: usize = header
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Entry 0 is free head
+        assert_eq!(lines.next(), Some("0000000000 65535 f "));
+        for obj_id in 1..total_objs {
+            let entry = lines.next().expect("missing xref entry");
+            let off: usize = entry[..10].parse().expect("invalid object offset");
+            let expected_prefix = format!("{obj_id} 0 obj\n");
+            assert!(
+                bytes[off..].starts_with(expected_prefix.as_bytes()),
+                "xref offset {off} for object {obj_id} did not start with `{expected_prefix}`"
+            );
+        }
+        assert!(
+            text.contains(&format!("/Count {expected_pages} /Kids")),
+            "expected /Count {expected_pages} in Pages dict"
+        );
+    }
+
+    #[test]
+    fn pdf_skips_unused_bold_compresses_large_tounicode_and_streams_valid_multipage_xref() {
+        let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/subset");
+        let reg = Font::load(&fonts_dir.join("NotoSansSC-Regular.subset.ttf")).unwrap();
+        let bold = Font::load(&fonts_dir.join("NotoSansSC-Bold.subset.ttf")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Bold font attached, but NO bold text drawn -> F2 (/EmbeddedBold) MUST NOT be emitted!
+        let mut doc_no_bold = Doc::new(reg.clone());
+        doc_no_bold.set_bold_font(bold.clone());
+        doc_no_bold.add_page(595.0, 842.0);
+        doc_no_bold.draw_text_auto(40.0, 780.0, 12.0, "普通文本无粗体 12345", [0, 0, 0], false, false, 0.0, 1.0);
+        let p1 = dir.path().join("no_bold.pdf");
+        doc_no_bold.write(&p1).unwrap();
+        let b1 = std::fs::read(&p1).unwrap();
+        verify_pdf_xref_and_structure(&b1, 1);
+        assert!(
+            !b1.windows(b"/EmbeddedBold".len()).any(|w| w == b"/EmbeddedBold"),
+            "unused bold font F2 must be omitted"
+        );
+        assert!(
+            !b1.windows(b"/F2 ".len()).any(|w| w == b"/F2 "),
+            "unused /F2 font resource must be omitted"
+        );
+
+        // 2. Multi-page (40 pages > PAGE_COMPRESS_BATCH=32, > 2 KiB ops/page to exercise parallel
+        //    compression & BufWriter streaming) + bold text + > 180 unique chars (compressed /ToUnicode).
+        use std::io::Read as _;
+        let mut doc_big = Doc::new(reg);
+        doc_big.set_bold_font(bold);
+        let mut unique_chars = String::new();
+        for cp in 0x4E00u32..0x9FFFu32 {
+            if let Some(ch) = char::from_u32(cp)
+                && doc_big.font().gid(ch) != 0
+            {
+                unique_chars.push(ch);
+                if unique_chars.chars().count() >= 150 {
+                    break;
+                }
+            }
+        }
+        // Also include ASCII + punctuation to guarantee >= 200 glyphs (/ToUnicode >= 2048 bytes).
+        for ch in '!'..='~' {
+            unique_chars.push(ch);
+        }
+        let line_payload = format!("报表数据行-{}", unique_chars);
+        for page_i in 0..40usize {
+            doc_big.add_page(595.0, 842.0);
+            doc_big.draw_text_auto(
+                36.0,
+                800.0,
+                11.0,
+                &format!("第 {} 页 粗体标题", page_i + 1),
+                [0, 0, 0],
+                true,
+                false,
+                0.0,
+                1.0,
+            );
+            for row_i in 0..30usize {
+                doc_big.draw_text_auto(
+                    36.0,
+                    770.0 - (row_i as f32) * 14.0,
+                    9.0,
+                    &line_payload,
+                    [20, 20, 20],
+                    false,
+                    false,
+                    0.0,
+                    1.0,
+                );
+            }
+        }
+        let p2 = dir.path().join("multipage_bold_cmap.pdf");
+        doc_big.write(&p2).unwrap();
+        let b2 = std::fs::read(&p2).unwrap();
+        verify_pdf_xref_and_structure(&b2, 40);
+        assert!(
+            b2.windows(b"/EmbeddedBold".len()).any(|w| w == b"/EmbeddedBold"),
+            "bold text must emit /EmbeddedBold"
+        );
+        assert!(
+            b2.windows(b"/F2 ".len()).any(|w| w == b"/F2 "),
+            "bold text must emit /F2 resource"
+        );
+
+        // Verify object 7 (F1 /ToUnicode) is FlateDecode-compressed and inflates to valid CMap!
+        let obj7_marker = b"\n7 0 obj\n";
+        let obj7_start = b2
+            .windows(obj7_marker.len())
+            .position(|w| w == obj7_marker)
+            .expect("object 7 (F1 ToUnicode) must exist")
+            + obj7_marker.len();
+        let obj7_end = b2[obj7_start..]
+            .windows(b"\nendobj\n".len())
+            .position(|w| w == b"\nendobj\n")
+            .expect("object 7 endobj")
+            + obj7_start;
+        let obj7 = &b2[obj7_start..obj7_end];
+        let header_end = obj7
+            .windows(b"\nstream\n".len())
+            .position(|w| w == b"\nstream\n")
+            .expect("object 7 stream");
+        let hdr = std::str::from_utf8(&obj7[..header_end]).unwrap();
+        assert!(
+            hdr.contains("/Filter /FlateDecode"),
+            "large /ToUnicode stream must be FlateDecode compressed, got header: {hdr}"
+        );
+        let stream_start = header_end + b"\nstream\n".len();
+        let stream_end = obj7[stream_start..]
+            .windows(b"\nendstream".len())
+            .position(|w| w == b"\nendstream")
+            .expect("object 7 endstream")
+            + stream_start;
+        let mut inflated = String::new();
+        flate2::read::ZlibDecoder::new(&obj7[stream_start..stream_end])
+            .read_to_string(&mut inflated)
+            .expect("compressed /ToUnicode must inflate cleanly");
+        assert!(inflated.contains("begincmap") && inflated.contains("beginbfchar") && inflated.contains("endcmap"));
     }
 }

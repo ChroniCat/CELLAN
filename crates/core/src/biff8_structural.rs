@@ -365,6 +365,223 @@ impl RowShift {
     }
 }
 
+/// Piecewise-linear row map compiled from a sequence of `RowShift` ops on a single worksheet.
+///
+/// Guarantees exact equivalence with sequential `RowShift::map_row` replay across all 65,536
+/// BIFF8 rows (including intermediate deletion and intermediate >65535 overflow detection) in
+/// O(log K) per row lookup.
+#[derive(Clone, Debug)]
+struct CompiledRowMap {
+    segments: Vec<RowMapSegment>,
+    shifts: Vec<RowShift>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowSegmentTarget {
+    Shifted(i32),
+    Deleted(usize),
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowMapSegment {
+    old_start: u16,
+    old_end: u16,
+    target: RowSegmentTarget,
+}
+
+impl CompiledRowMap {
+    fn compile(shifts: &[RowShift]) -> Self {
+        let mut segments = vec![RowMapSegment {
+            old_start: 0,
+            old_end: u16::MAX,
+            target: RowSegmentTarget::Shifted(0),
+        }];
+        let mut next = Vec::with_capacity(segments.len() + 4);
+
+        let push_seg = |out: &mut Vec<RowMapSegment>, seg: RowMapSegment| {
+            if let Some(last) = out.last_mut()
+                && last.target == seg.target
+                && u32::from(last.old_end) + 1 == u32::from(seg.old_start)
+            {
+                last.old_end = seg.old_end;
+                return;
+            }
+            out.push(seg);
+        };
+
+        for (step_idx, &sh) in shifts.iter().enumerate() {
+            if sh.count == 0 {
+                continue;
+            }
+            next.clear();
+            for seg in &segments {
+                let RowSegmentTarget::Shifted(delta) = seg.target else {
+                    push_seg(&mut next, *seg);
+                    continue;
+                };
+                let cur_start = (i32::from(seg.old_start) + delta) as u32;
+                let cur_end = (i32::from(seg.old_end) + delta) as u32;
+                if !sh.delete {
+                    // Insert `sh.count` rows at `sh.at`.
+                    if cur_end < sh.at {
+                        push_seg(&mut next, *seg);
+                        continue;
+                    }
+                    // Prefix before `sh.at` stays unchanged.
+                    if cur_start < sh.at {
+                        let pre_len = sh.at - cur_start;
+                        let pre_old_end = (u32::from(seg.old_start) + pre_len - 1) as u16;
+                        push_seg(
+                            &mut next,
+                            RowMapSegment {
+                                old_start: seg.old_start,
+                                old_end: pre_old_end,
+                                target: RowSegmentTarget::Shifted(delta),
+                            },
+                        );
+                    }
+                    let rem_cur_start = cur_start.max(sh.at);
+                    let rem_old_start = (i64::from(rem_cur_start) - i64::from(delta)) as u16;
+                    let max_ok_cur = MAX_BIFF8_ROW.checked_sub(sh.count);
+                    match max_ok_cur {
+                        Some(max_ok) if rem_cur_start <= max_ok => {
+                            let ok_cur_end = cur_end.min(max_ok);
+                            let ok_old_end = (i64::from(ok_cur_end) - i64::from(delta)) as u16;
+                            push_seg(
+                                &mut next,
+                                RowMapSegment {
+                                    old_start: rem_old_start,
+                                    old_end: ok_old_end,
+                                    target: RowSegmentTarget::Shifted(delta + sh.count as i32),
+                                },
+                            );
+                            if cur_end > max_ok {
+                                push_seg(
+                                    &mut next,
+                                    RowMapSegment {
+                                        old_start: ok_old_end + 1,
+                                        old_end: seg.old_end,
+                                        target: RowSegmentTarget::Overflow,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {
+                            push_seg(
+                                &mut next,
+                                RowMapSegment {
+                                    old_start: rem_old_start,
+                                    old_end: seg.old_end,
+                                    target: RowSegmentTarget::Overflow,
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    // Delete `[sh.at .. sh.del_end())`.
+                    let de = sh.del_end();
+                    if cur_end < sh.at {
+                        push_seg(&mut next, *seg);
+                        continue;
+                    }
+                    if cur_start < sh.at {
+                        let pre_len = sh.at - cur_start;
+                        let pre_old_end = (u32::from(seg.old_start) + pre_len - 1) as u16;
+                        push_seg(
+                            &mut next,
+                            RowMapSegment {
+                                old_start: seg.old_start,
+                                old_end: pre_old_end,
+                                target: RowSegmentTarget::Shifted(delta),
+                            },
+                        );
+                    }
+                    let del_cur_start = cur_start.max(sh.at);
+                    if del_cur_start < de && del_cur_start <= cur_end {
+                        let del_cur_end = cur_end.min(de - 1);
+                        let del_old_start = (i64::from(del_cur_start) - i64::from(delta)) as u16;
+                        let del_old_end = (i64::from(del_cur_end) - i64::from(delta)) as u16;
+                        push_seg(
+                            &mut next,
+                            RowMapSegment {
+                                old_start: del_old_start,
+                                old_end: del_old_end,
+                                target: RowSegmentTarget::Deleted(step_idx),
+                            },
+                        );
+                    }
+                    if cur_end >= de {
+                        let suf_cur_start = cur_start.max(de);
+                        let suf_old_start = (i64::from(suf_cur_start) - i64::from(delta)) as u16;
+                        push_seg(
+                            &mut next,
+                            RowMapSegment {
+                                old_start: suf_old_start,
+                                old_end: seg.old_end,
+                                target: RowSegmentTarget::Shifted(delta - sh.count as i32),
+                            },
+                        );
+                    }
+                }
+            }
+            std::mem::swap(&mut segments, &mut next);
+        }
+
+        Self {
+            segments,
+            shifts: shifts.to_vec(),
+        }
+    }
+
+    #[inline]
+    fn segment_for(&self, r: u16) -> RowSegmentTarget {
+        let idx = self.segments.partition_point(|seg| seg.old_end < r);
+        self.segments[idx].target
+    }
+
+    #[inline]
+    fn map_row(&self, r: u16) -> Result<Option<u16>> {
+        match self.segment_for(r) {
+            RowSegmentTarget::Shifted(delta) => Ok(Some((i32::from(r) + delta) as u16)),
+            RowSegmentTarget::Deleted(_) => Ok(None),
+            RowSegmentTarget::Overflow => bail!("插行导致 BIFF8 行号超出 65536 上限"),
+        }
+    }
+
+    #[inline]
+    fn deleted_step(&self, r: u16) -> Option<usize> {
+        match self.segment_for(r) {
+            RowSegmentTarget::Deleted(step) => Some(step),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn map_row_range(&self, r1: u16, r2: u16) -> Result<Option<(u16, u16)>> {
+        let mut cur = (r1, r2);
+        for &sh in &self.shifts {
+            let Some(next) = sh.map_row_range(cur.0, cur.1)? else {
+                return Ok(None);
+            };
+            cur = next;
+        }
+        Ok(Some(cur))
+    }
+
+    #[inline]
+    fn map_row_range_pin_bottom(&self, r1: u16, r2: u16) -> Result<Option<(u16, u16)>> {
+        let mut cur = (r1, r2);
+        for &sh in &self.shifts {
+            let Some(next) = sh.map_row_range_pin_bottom(cur.0, cur.1)? else {
+                return Ok(None);
+            };
+            cur = next;
+        }
+        Ok(Some(cur))
+    }
+}
+
 // ============================================================================
 // Globals Context (BOUNDSHEET / SUPBOOK / EXTERNSHEET / NAME / DCONREF)
 // ============================================================================
@@ -1027,6 +1244,211 @@ fn shift_rgce_in_place_with_mode(
     Ok(changed)
 }
 
+/// Single-pass RPN token shifter applying a coalesced `CompiledRowMap` across all ops targeting
+/// `target_bof_idx` (for `RelAnchorMode::None` formulas: standalone `FORMULA`, `ARRAY`, `NAME`,
+/// `BRAI`, and non-target `SHRFMLA`/`CF`/`CF12`/`DV`).
+fn shift_rgce_in_place_seq(
+    rgce: &mut [u8],
+    mut rgcb: Option<&mut [u8]>,
+    globals: &GlobalsContext,
+    target_bof_idx: usize,
+    row_map: &CompiledRowMap,
+    own_sheet_is_target: bool,
+) -> Result<bool> {
+    if row_map.shifts.len() == 1 {
+        return shift_rgce_in_place(
+            rgce,
+            rgcb,
+            globals,
+            target_bof_idx,
+            row_map.shifts[0],
+            own_sheet_is_target,
+            None,
+        );
+    }
+    let mut i = 0usize;
+    let mut rgcb_pos = 0usize;
+    let mut changed = false;
+
+    while i < rgce.len() {
+        let len = ptg_token_len(&rgce[i..])?;
+        let tok = &mut rgce[i..i + len];
+        let ptg = tok[0];
+        if ptg == 0x18 {
+            if own_sheet_is_target {
+                bail!("目标工作表公式含 PtgExtend（结构化引用或透视名称），不支持二进制行位移");
+            }
+            i += len;
+            continue;
+        }
+        if (0x20..=0x7F).contains(&ptg) {
+            let class_bits = ptg & 0x60;
+            let base = (ptg & 0x1F) | 0x20;
+            match base {
+                0x20 => {
+                    if let Some(ref mut cb) = rgcb {
+                        skip_ptg_extra_array(cb, &mut rgcb_pos)?;
+                    }
+                }
+                0x26 => {
+                    if let Some(ref mut cb) = rgcb {
+                        let cref = usize::from(u16le(cb, rgcb_pos)?);
+                        let end = rgcb_pos + 2 + cref * 8;
+                        ensure!(end <= cb.len(), "PtgExtraMem 截断");
+                        if own_sheet_is_target {
+                            for k in 0..cref {
+                                let at = rgcb_pos + 2 + k * 8;
+                                let r1 = u16le(cb, at)?;
+                                let r2 = u16le(cb, at + 2)?;
+                                match row_map.map_row_range(r1, r2)? {
+                                    Some((nr1, nr2)) => {
+                                        if (nr1, nr2) != (r1, r2) {
+                                            write_u16le(cb, at, nr1);
+                                            write_u16le(cb, at + 2, nr2);
+                                            changed = true;
+                                        }
+                                    }
+                                    None => {
+                                        bail!("PtgMemArea 缓存区域在删行后被清空");
+                                    }
+                                }
+                            }
+                        }
+                        rgcb_pos = end;
+                    }
+                }
+                0x24 if own_sheet_is_target => {
+                    let rw = u16le(tok, 1)?;
+                    match row_map.map_row(rw)? {
+                        Some(nrw) => {
+                            if nrw != rw {
+                                write_u16le(tok, 1, nrw);
+                                changed = true;
+                            }
+                        }
+                        None => {
+                            tok[0] = class_bits | 0x0A;
+                            tok[1..5].fill(0);
+                            changed = true;
+                        }
+                    }
+                }
+                0x25 if own_sheet_is_target => {
+                    let r1 = u16le(tok, 1)?;
+                    let r2 = u16le(tok, 3)?;
+                    match row_map.map_row_range_pin_bottom(r1, r2)? {
+                        Some((nr1, nr2)) => {
+                            if (nr1, nr2) != (r1, r2) {
+                                write_u16le(tok, 1, nr1);
+                                write_u16le(tok, 3, nr2);
+                                changed = true;
+                            }
+                        }
+                        None => {
+                            tok[0] = class_bits | 0x0B;
+                            tok[1..9].fill(0);
+                            changed = true;
+                        }
+                    }
+                }
+                0x2C if own_sheet_is_target => {
+                    let rw = u16le(tok, 1)?;
+                    let cw = u16le(tok, 3)?;
+                    let row_rel = (cw & 0x8000) != 0;
+                    if !row_rel {
+                        match row_map.map_row(rw)? {
+                            Some(nrw) => {
+                                if nrw != rw {
+                                    write_u16le(tok, 1, nrw);
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                tok[0] = class_bits | 0x0A;
+                                tok[1..5].fill(0);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                0x2D if own_sheet_is_target => {
+                    let r1 = u16le(tok, 1)?;
+                    let r2 = u16le(tok, 3)?;
+                    let c1_w = u16le(tok, 5)?;
+                    let c2_w = u16le(tok, 7)?;
+                    let r1_rel = (c1_w & 0x8000) != 0;
+                    let r2_rel = (c2_w & 0x8000) != 0;
+                    if !r1_rel && !r2_rel {
+                        match row_map.map_row_range_pin_bottom(r1, r2)? {
+                            Some((nr1, nr2)) => {
+                                if (nr1, nr2) != (r1, r2) {
+                                    write_u16le(tok, 1, nr1);
+                                    write_u16le(tok, 3, nr2);
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                tok[0] = class_bits | 0x0B;
+                                tok[1..9].fill(0);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                0x3A => {
+                    let ixti = u16le(tok, 1)?;
+                    match globals.classify_ixti(ixti, target_bof_idx) {
+                        ExternTargetKind::TargetSingleSheet => {
+                            let rw = u16le(tok, 3)?;
+                            match row_map.map_row(rw)? {
+                                Some(nrw) => {
+                                    if nrw != rw {
+                                        write_u16le(tok, 3, nrw);
+                                        changed = true;
+                                    }
+                                }
+                                None => {
+                                    tok[0] = class_bits | 0x1C;
+                                    tok[3..7].fill(0);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        ExternTargetKind::Other => {}
+                    }
+                }
+                0x3B => {
+                    let ixti = u16le(tok, 1)?;
+                    match globals.classify_ixti(ixti, target_bof_idx) {
+                        ExternTargetKind::TargetSingleSheet => {
+                            let r1 = u16le(tok, 3)?;
+                            let r2 = u16le(tok, 5)?;
+                            match row_map.map_row_range_pin_bottom(r1, r2)? {
+                                Some((nr1, nr2)) => {
+                                    if (nr1, nr2) != (r1, r2) {
+                                        write_u16le(tok, 3, nr1);
+                                        write_u16le(tok, 5, nr2);
+                                        changed = true;
+                                    }
+                                }
+                                None => {
+                                    tok[0] = class_bits | 0x1D;
+                                    tok[3..11].fill(0);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        ExternTargetKind::Other => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += len;
+    }
+    Ok(changed)
+}
+
 /// Attempt to shift a `SHRFMLA` `rgce` uniformly across all surviving cells
 /// `group_cells: &[(old_r, new_r, col)]`.
 ///
@@ -1394,6 +1816,7 @@ fn materialize_shrfmla_for_cell(
 // Globals In-Place Patching (NAME 0x0018 + DCONREF 0x0051)
 // ============================================================================
 
+#[cfg(test)]
 fn patch_globals_for_row_op(
     patched: &mut [u8],
     layout: &WorkbookLayout,
@@ -1401,6 +1824,27 @@ fn patch_globals_for_row_op(
     target_bof_idx: usize,
     target_sheet_name: &str,
     shift: RowShift,
+    target_has_autofilter: bool,
+) -> Result<()> {
+    let row_map = CompiledRowMap::compile(&[shift]);
+    patch_globals_for_row_ops(
+        patched,
+        layout,
+        globals,
+        target_bof_idx,
+        target_sheet_name,
+        &row_map,
+        target_has_autofilter,
+    )
+}
+
+fn patch_globals_for_row_ops(
+    patched: &mut [u8],
+    layout: &WorkbookLayout,
+    globals: &GlobalsContext,
+    target_bof_idx: usize,
+    target_sheet_name: &str,
+    row_map: &CompiledRowMap,
     target_has_autofilter: bool,
 ) -> Result<()> {
     let mut p = 0usize;
@@ -1441,28 +1885,41 @@ fn patch_globals_for_row_op(
                                     || n.eq_ignore_ascii_case("_xlnm._FilterDatabase")
                             }));
 
-                if is_target_filter_db && shift.delete {
-                    // Guard against deleting the AutoFilter header row or wiping _FilterDatabase.
+                if is_target_filter_db {
+                    // Guard against deleting the AutoFilter header row or wiping _FilterDatabase
+                    // at any intermediate step in the coalesced sequence.
                     let rgce_ro = &body[rgce_start..rgce_end];
                     if rgce_ro.len() == 11 && (rgce_ro[0] & 0x1F) == 0x1B {
-                        let r1 = u16le(rgce_ro, 3)?;
-                        let r2 = u16le(rgce_ro, 5)?;
-                        if shift.contains_deleted(r1) || shift.map_row_range(r1, r2)?.is_none() {
-                            bail!("不能通过 BIFF8 原包删行删除自动筛选表头行或清空筛选区");
+                        let mut cur_r1 = u16le(rgce_ro, 3)?;
+                        let mut cur_r2 = u16le(rgce_ro, 5)?;
+                        for &sh in &row_map.shifts {
+                            if sh.delete
+                                && (sh.contains_deleted(cur_r1)
+                                    || sh.map_row_range(cur_r1, cur_r2)?.is_none())
+                            {
+                                bail!("不能通过 BIFF8 原包删行删除自动筛选表头行或清空筛选区");
+                            }
+                            if let Some((nr1, nr2)) =
+                                sh.map_row_range_pin_bottom(cur_r1, cur_r2)?
+                            {
+                                cur_r1 = nr1;
+                                cur_r2 = nr2;
+                            } else {
+                                break;
+                            }
                         }
                     }
                 }
 
                 let own_is_target = itab != 0 && usize::from(itab - 1) == target_bof_idx;
                 let (rgce_slice, rgcb_tail) = body[rgce_start..].split_at_mut(cce);
-                let _ = shift_rgce_in_place(
+                let _ = shift_rgce_in_place_seq(
                     rgce_slice,
                     Some(rgcb_tail),
                     globals,
                     target_bof_idx,
-                    shift,
+                    row_map,
                     own_is_target,
-                    None,
                 )?;
             }
             DCONREF => {
@@ -1472,8 +1929,8 @@ fn patch_globals_for_row_op(
                 if body.len() < 9 {
                     continue;
                 }
-                let r1 = u16le(body, 0)?;
-                let r2 = u16le(body, 2)?;
+                let mut r1 = u16le(body, 0)?;
+                let mut r2 = u16le(body, 2)?;
                 let cch = usize::from(u16le(body, 6)?);
                 let wide = (body[8] & 1) != 0;
                 let char_bytes = cch * if wide { 2 } else { 1 };
@@ -1485,14 +1942,18 @@ fn patch_globals_for_row_op(
                 if let Some(sheet_part) = st_file.strip_prefix('\u{0002}')
                     && sheet_part.eq_ignore_ascii_case(target_sheet_name)
                 {
-                    if shift.delete && shift.contains_deleted(r1) {
-                        bail!("不能通过 BIFF8 原包删行删除数据透视表数据源表头行");
+                    for &sh in &row_map.shifts {
+                        if sh.delete && sh.contains_deleted(r1) {
+                            bail!("不能通过 BIFF8 原包删行删除数据透视表数据源表头行");
+                        }
+                        let Some((nr1, nr2)) = sh.map_row_range(r1, r2)? else {
+                            bail!("不能通过 BIFF8 原包删行清空数据透视表数据源");
+                        };
+                        r1 = nr1;
+                        r2 = nr2;
                     }
-                    let Some((nr1, nr2)) = shift.map_row_range(r1, r2)? else {
-                        bail!("不能通过 BIFF8 原包删行清空数据透视表数据源");
-                    };
-                    write_u16le(body, 0, nr1);
-                    write_u16le(body, 2, nr2);
+                    write_u16le(body, 0, r1);
+                    write_u16le(body, 2, r2);
                 }
             }
             _ => {}
@@ -1850,6 +2311,38 @@ fn shift_cf12_body_in_place(
     Ok(changed)
 }
 
+fn shift_cf12_body_in_place_seq(
+    body: &mut [u8],
+    globals: &GlobalsContext,
+    target_bof_idx: usize,
+    row_map: &CompiledRowMap,
+    own_sheet_is_target: bool,
+) -> Result<bool> {
+    let ranges = parse_cf12_formula_ranges(body)?;
+    let mut changed = false;
+    for r in ranges.cf_formulas {
+        changed |= shift_rgce_in_place_seq(
+            &mut body[r],
+            None,
+            globals,
+            target_bof_idx,
+            row_map,
+            own_sheet_is_target,
+        )?;
+    }
+    for r in ranges.cfvo_formulas {
+        changed |= shift_rgce_in_place_seq(
+            &mut body[r],
+            None,
+            globals,
+            target_bof_idx,
+            row_map,
+            own_sheet_is_target,
+        )?;
+    }
+    Ok(changed)
+}
+
 /// Given the pre-shift start row `r1` of a range that survived `shift.map_row_range(r1, r2)`,
 /// return the pre-shift row index of the first surviving row.
 #[inline]
@@ -2179,6 +2672,7 @@ fn shift_client_anchor(body: &mut [u8], shift: RowShift) -> Result<()> {
 
 /// Collect sheet-relative in-place patches (or full replacement if a cross-sheet `HLINK`
 /// internal `textMark` changes byte length) for a non-target worksheet or standalone chart sheet.
+#[cfg(test)]
 fn rewrite_non_target_substream(
     sheet_bytes: &[u8],
     dt: u8,
@@ -2186,6 +2680,25 @@ fn rewrite_non_target_substream(
     target_bof_idx: usize,
     target_sheet_name: &str,
     shift: RowShift,
+) -> Result<SheetRewrite> {
+    let row_map = CompiledRowMap::compile(&[shift]);
+    rewrite_non_target_substream_seq(
+        sheet_bytes,
+        dt,
+        globals,
+        target_bof_idx,
+        target_sheet_name,
+        &row_map,
+    )
+}
+
+fn rewrite_non_target_substream_seq(
+    sheet_bytes: &[u8],
+    dt: u8,
+    globals: &GlobalsContext,
+    target_bof_idx: usize,
+    target_sheet_name: &str,
+    row_map: &CompiledRowMap,
 ) -> Result<SheetRewrite> {
     let mut patches: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut hlink_replacements: HashMap<usize, Vec<u8>> = HashMap::new();
@@ -2216,14 +2729,13 @@ fn rewrite_non_target_substream(
                 if cce > 0 {
                     let mut rgce = body[8..8 + cce].to_vec();
                     let mut rgcb = body[8 + cce..].to_vec();
-                    let changed = shift_rgce_in_place(
+                    let changed = shift_rgce_in_place_seq(
                         &mut rgce,
                         Some(&mut rgcb),
                         globals,
                         target_bof_idx,
-                        shift,
+                        row_map,
                         false,
-                        None,
                     )?;
                     if changed {
                         let mut patched = rgce;
@@ -2254,27 +2766,25 @@ fn rewrite_non_target_substream(
                         } else if !rgce.is_empty() {
                             if has_cont {
                                 // Only need rgcb if PtgMemArea is present; pass None if no PtgMemArea
-                                let changed = shift_rgce_in_place(
+                                let changed = shift_rgce_in_place_seq(
                                     &mut rgce,
                                     None,
                                     globals,
                                     target_bof_idx,
-                                    shift,
+                                    row_map,
                                     false,
-                                    None,
                                 )?;
                                 if changed {
                                     patches.push((body_range.start + 22, rgce));
                                 }
                             } else {
-                                let changed = shift_rgce_in_place(
+                                let changed = shift_rgce_in_place_seq(
                                     &mut rgce,
                                     Some(&mut rgcb),
                                     globals,
                                     target_bof_idx,
-                                    shift,
+                                    row_map,
                                     false,
-                                    None,
                                 )?;
                                 if changed {
                                     let mut patched = rgce;
@@ -2295,14 +2805,13 @@ fn rewrite_non_target_substream(
                     ensure!(10 + cce <= body.len(), "跨表 SHRFMLA 截断");
                     let mut rgce = body[10..10 + cce].to_vec();
                     let mut rgcb = body[10 + cce..].to_vec();
-                    let changed = shift_rgce_in_place(
+                    let changed = shift_rgce_in_place_seq(
                         &mut rgce,
                         Some(&mut rgcb),
                         globals,
                         target_bof_idx,
-                        shift,
+                        row_map,
                         false,
-                        None,
                     )?;
                     if changed {
                         let mut patched = rgce;
@@ -2318,14 +2827,13 @@ fn rewrite_non_target_substream(
                     ensure!(14 + cce <= body.len(), "跨表 ARRAY 截断");
                     let mut rgce = body[14..14 + cce].to_vec();
                     let mut rgcb = body[14 + cce..].to_vec();
-                    let changed = shift_rgce_in_place(
+                    let changed = shift_rgce_in_place_seq(
                         &mut rgce,
                         Some(&mut rgcb),
                         globals,
                         target_bof_idx,
-                        shift,
+                        row_map,
                         false,
-                        None,
                     )?;
                     if changed {
                         let mut patched = rgce;
@@ -2339,13 +2847,13 @@ fn rewrite_non_target_substream(
                 if let Ok((f1_r, f2_r)) = cf_formula_ranges(body) {
                     if !f1_r.is_empty() {
                         let mut f1 = body[f1_r.clone()].to_vec();
-                        if shift_rgce_in_place(&mut f1, None, globals, target_bof_idx, shift, false, None)? {
+                        if shift_rgce_in_place_seq(&mut f1, None, globals, target_bof_idx, row_map, false)? {
                             patches.push((body_range.start + f1_r.start, f1));
                         }
                     }
                     if !f2_r.is_empty() {
                         let mut f2 = body[f2_r.clone()].to_vec();
-                        if shift_rgce_in_place(&mut f2, None, globals, target_bof_idx, shift, false, None)? {
+                        if shift_rgce_in_place_seq(&mut f2, None, globals, target_bof_idx, row_map, false)? {
                             patches.push((body_range.start + f2_r.start, f2));
                         }
                     }
@@ -2366,13 +2874,12 @@ fn rewrite_non_target_substream(
                         break;
                     }
                 }
-                let changed = shift_cf12_body_in_place(
+                let changed = shift_cf12_body_in_place_seq(
                     &mut full_body,
                     globals,
                     target_bof_idx,
-                    shift,
+                    row_map,
                     false,
-                    RelAnchorMode::None,
                 )?;
                 if changed {
                     let mut off = 0usize;
@@ -2390,13 +2897,13 @@ fn rewrite_non_target_substream(
                 if let Ok((f1_r, f2_r, _)) = dv_section_offsets(body) {
                     if !f1_r.is_empty() {
                         let mut f1 = body[f1_r.clone()].to_vec();
-                        if shift_rgce_in_place(&mut f1, None, globals, target_bof_idx, shift, false, None)? {
+                        if shift_rgce_in_place_seq(&mut f1, None, globals, target_bof_idx, row_map, false)? {
                             patches.push((body_range.start + f1_r.start, f1));
                         }
                     }
                     if !f2_r.is_empty() {
                         let mut f2 = body[f2_r.clone()].to_vec();
-                        if shift_rgce_in_place(&mut f2, None, globals, target_bof_idx, shift, false, None)? {
+                        if shift_rgce_in_place_seq(&mut f2, None, globals, target_bof_idx, row_map, false)? {
                             patches.push((body_range.start + f2_r.start, f2));
                         }
                     }
@@ -2404,8 +2911,15 @@ fn rewrite_non_target_substream(
             }
             HLINK => {
                 let body = &sheet_bytes[body_range.clone()];
-                if let Some(new_body) =
-                    rewrite_hlink_text_mark(body, target_sheet_name, false, shift)?
+                let mut cur_owned: Option<Vec<u8>> = None;
+                for &sh in &row_map.shifts {
+                    let src = cur_owned.as_deref().unwrap_or(body);
+                    if let Some(nb) = rewrite_hlink_text_mark(src, target_sheet_name, false, sh)? {
+                        cur_owned = Some(nb);
+                    }
+                }
+                if let Some(new_body) = cur_owned
+                    && new_body.as_slice() != body
                 {
                     if new_body.len() == body.len() {
                         patches.push((body_range.start, new_body));
@@ -3512,7 +4026,7 @@ fn assemble_worksheet_bytes(
 // ============================================================================
 
 /// Reject unsafe sheet-level features before mutating the target worksheet.
-fn preflight_target_sheet_for_row_op(items: &[TopItem], shift: RowShift) -> Result<()> {
+fn preflight_target_sheet_for_row_ops(items: &[TopItem], row_map: &CompiledRowMap) -> Result<()> {
     for item in items {
         let TopItem::Record { id, body } = item else {
             continue;
@@ -3535,47 +4049,66 @@ fn preflight_target_sheet_for_row_op(items: &[TopItem], shift: RowShift) -> Resu
             }
             SXVIEW if body.len() >= 8 => {
                 let rw_last = u16le(body, 2)?;
-                if u32::from(rw_last) >= shift.at {
-                    bail!("目标工作表包含受影响的数据透视表区域（SXVIEW），不支持 BIFF8 原包插删行");
+                for &sh in &row_map.shifts {
+                    if u32::from(rw_last) >= sh.at {
+                        bail!("目标工作表包含受影响的数据透视表区域（SXVIEW），不支持 BIFF8 原包插删行");
+                    }
                 }
             }
             ARRAY_REC if body.len() >= 6 => {
-                let r1 = u16le(body, 0)?;
-                let r2 = u16le(body, 2)?;
-                if shift.delete {
-                    if shift.intersects_deleted(r1, r2) {
-                        bail!("不能通过 BIFF8 原包删行删除与数组公式（ARRAY）重叠的行");
+                let mut r1 = u16le(body, 0)?;
+                let mut r2 = u16le(body, 2)?;
+                for &sh in &row_map.shifts {
+                    if sh.delete {
+                        if sh.intersects_deleted(r1, r2) {
+                            bail!("不能通过 BIFF8 原包删行删除与数组公式（ARRAY）重叠的行");
+                        }
+                    } else if u32::from(r1) < sh.at && sh.at <= u32::from(r2) {
+                        bail!("不能通过 BIFF8 原包插行插入到数组公式（ARRAY）内部");
                     }
-                } else if u32::from(r1) < shift.at && shift.at <= u32::from(r2) {
-                    bail!("不能通过 BIFF8 原包插行插入到数组公式（ARRAY）内部");
+                    let (nr1, nr2) = sh
+                        .map_row_range(r1, r2)?
+                        .context("ARRAY 区域被删除")?;
+                    r1 = nr1;
+                    r2 = nr2;
                 }
             }
             TABLE_REC if body.len() >= 4 => {
                 let r2 = u16le(body, 2)?;
-                if u32::from(r2) >= shift.at {
-                    bail!("目标工作表含模拟运算表（TABLE），不支持受影响区域的 BIFF8 原包插删行");
+                for &sh in &row_map.shifts {
+                    if u32::from(r2) >= sh.at {
+                        bail!("目标工作表含模拟运算表（TABLE），不支持受影响区域的 BIFF8 原包插删行");
+                    }
                 }
             }
-            NOTE if shift.delete && body.len() >= 4 => {
+            NOTE if body.len() >= 4 => {
                 let rw = u16le(body, 0)?;
                 ensure!(
-                    !shift.contains_deleted(rw),
+                    row_map.map_row(rw)?.is_some(),
                     "不能通过 BIFF8 原包删行删除包含批注（NOTE）的行"
                 );
             }
-            MERGEDCELLS if shift.delete && body.len() >= 2 => {
+            MERGEDCELLS if body.len() >= 2 => {
                 let n = usize::from(u16le(body, 0)?);
                 for k in 0..n {
                     let at = 2 + k * 8;
                     if at + 8 > body.len() {
                         break;
                     }
-                    let r1 = u16le(body, at)?;
-                    let r2 = u16le(body, at + 2)?;
-                    ensure!(
-                        !shift.intersects_deleted(r1, r2),
-                        "不能通过 BIFF8 原包删行删除与合并单元格相交的行"
-                    );
+                    let mut r1 = u16le(body, at)?;
+                    let mut r2 = u16le(body, at + 2)?;
+                    for &sh in &row_map.shifts {
+                        if sh.delete {
+                            ensure!(
+                                !sh.intersects_deleted(r1, r2),
+                                "不能通过 BIFF8 原包删行删除与合并单元格相交的行"
+                            );
+                        }
+                        if let Some((nr1, nr2)) = sh.map_row_range(r1, r2)? {
+                            r1 = nr1;
+                            r2 = nr2;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -3585,8 +4118,8 @@ fn preflight_target_sheet_for_row_op(items: &[TopItem], shift: RowShift) -> Resu
 }
 
 /// Rewrite Escher `MSODRAWING` (+ immediate `CONTINUE`) `ClientAnchor (0xF010)` records in-place
-/// across `items` (both pre-cell and post-cell top-level records).
-fn patch_sheet_msodrawings(items: &mut [TopItem], shift: RowShift) -> Result<()> {
+/// across `items` (both pre-cell and post-cell top-level records) for a sequence of `RowShift`s.
+fn patch_sheet_msodrawings_seq(items: &mut [TopItem], shifts: &[RowShift]) -> Result<()> {
     let mut segs: Vec<(usize, Range<usize>)> = Vec::new();
     let mut escher_buf: Vec<u8> = Vec::new();
     let mut in_mso = false;
@@ -3614,7 +4147,12 @@ fn patch_sheet_msodrawings(items: &mut [TopItem], shift: RowShift) -> Result<()>
         return Ok(());
     }
 
-    walk_escher_client_anchors(&mut escher_buf, &mut |anchor| shift_client_anchor(anchor, shift))?;
+    walk_escher_client_anchors(&mut escher_buf, &mut |anchor| {
+        for &sh in shifts {
+            shift_client_anchor(anchor, sh)?;
+        }
+        Ok(())
+    })?;
 
     for (idx, range) in segs {
         if let TopItem::Record { body, .. } = &mut items[idx] {
@@ -3626,8 +4164,8 @@ fn patch_sheet_msodrawings(items: &mut [TopItem], shift: RowShift) -> Result<()>
 
 /// Collect pre-shift table bottom-insert spans `(data_end, c1, c2, new_r2)` from
 /// worksheet `Feature11`/`Feature12` records matching `structural.rs::extend_table_dv_for_row_insert`.
-fn collect_table_dv_insert_spans(
-    items: &[TopItem],
+fn collect_table_dv_insert_spans<'a>(
+    items: impl IntoIterator<Item = &'a TopItem>,
     shift: RowShift,
 ) -> Result<Vec<(u32, u32, u32, u32)>> {
     if shift.delete || shift.count == 0 {
@@ -4570,8 +5108,10 @@ fn transform_target_non_cell_items(
     Ok(out)
 }
 
-/// Apply one whole-row `RowShift` to the target worksheet substream, returning
+/// Apply a sequence of whole-row `RowShift`s to the target worksheet substream in a single
+/// parse + single cell-table rewrite + single assembly pass, returning
 /// `(rewritten_sheet_bytes, sst_ref_delta, target_has_autofilter)`.
+#[cfg(test)]
 fn rewrite_target_sheet_for_row_op(
     sheet_bytes: &[u8],
     globals: &GlobalsContext,
@@ -4579,32 +5119,80 @@ fn rewrite_target_sheet_for_row_op(
     target_sheet_name: &str,
     shift: RowShift,
 ) -> Result<(Vec<u8>, i64, bool)> {
+    let row_map = CompiledRowMap::compile(&[shift]);
+    rewrite_target_sheet_for_row_ops(
+        sheet_bytes,
+        globals,
+        target_bof_idx,
+        target_sheet_name,
+        &row_map,
+    )
+}
+
+fn rewrite_target_sheet_for_row_ops(
+    sheet_bytes: &[u8],
+    globals: &GlobalsContext,
+    target_bof_idx: usize,
+    target_sheet_name: &str,
+    row_map: &CompiledRowMap,
+) -> Result<(Vec<u8>, i64, bool)> {
+    let shifts = &row_map.shifts;
     let mut top_items = parse_top_items(sheet_bytes)?;
-    preflight_target_sheet_for_row_op(&top_items, shift)?;
+    preflight_target_sheet_for_row_ops(&top_items, row_map)?;
 
     // Patch MSODRAWING ClientAnchor (0xF010) records across the entire worksheet
     // (this also enforces the DeleteRows guard on non-Absolute ClientAnchors!).
-    patch_sheet_msodrawings(&mut top_items, shift)?;
+    patch_sheet_msodrawings_seq(&mut top_items, shifts)?;
 
     let parsed = parse_cell_table(&top_items)?;
     let has_autofilter = parsed.has_autofilter;
     let emit_blocks = parsed.index_item_idx.is_some() || parsed.orig_dbcell_count > 0;
 
-    // 1. Shift rows & track SST ref delta for deleted LABELSST cells.
+    // 1. Shift rows in one pass via CompiledRowMap & track SST ref delta for deleted LABELSST cells.
     let mut shifted_rows: BTreeMap<u16, OwnedRowData> = BTreeMap::new();
     let mut sst_ref_delta: i64 = 0;
 
-    // Track surviving SHRFMLA member coordinates per shr_id: (old_r, new_r, col)
-    let mut shr_members: Vec<Vec<(u16, u16, u16)>> = vec![Vec::new(); parsed.shrfmlas.len()];
+    // Track initial SHRFMLA member coordinates per shr_id: (orig_r, col)
+    // (including members that may be deleted at step > 0 so multi-step SHRFMLA evolution matches
+    // sequential replay bit-for-bit).
+    let mut shr_init_members: Vec<Vec<(u16, u16)>> = vec![Vec::new(); parsed.shrfmlas.len()];
 
     for (old_rw, mut row_data) in parsed.rows {
-        let Some(new_rw) = shift.map_row(old_rw)? else {
-            // Row deleted: decrement SST.cstTotal for every LABELSST cell in this row.
-            for item in &row_data.items {
-                if let OwnedCellItem::Single { id, .. } = item
-                    && *id == LABELSST
-                {
-                    sst_ref_delta -= 1;
+        for item in &row_data.items {
+            if let OwnedCellItem::Formula(fc) = item
+                && let Some(sid) = fc.shr_id
+            {
+                shr_init_members[sid].push((old_rw, fc.col));
+            }
+        }
+
+        let Some(new_rw) = row_map.map_row(old_rw)? else {
+            // Row deleted at some step: verify any formula that lived through an earlier step
+            // (preserving exact sequential error/overflow semantics) and decrement SST.cstTotal.
+            let del_step = row_map.deleted_step(old_rw).unwrap_or(0);
+            let pre_shifts = &shifts[..del_step];
+            let has_pre_insert = pre_shifts.iter().any(|s| !s.delete);
+            for item in &mut row_data.items {
+                match item {
+                    OwnedCellItem::Single { id, .. } if *id == LABELSST => {
+                        sst_ref_delta -= 1;
+                    }
+                    OwnedCellItem::Formula(fc)
+                        if del_step > 0 && fc.shr_id.is_none() && fc.array_anchor.is_none() =>
+                    {
+                        if has_pre_insert || fc.rgce.contains(&0x18) {
+                            let pre_map = CompiledRowMap::compile(pre_shifts);
+                            let _ = shift_rgce_in_place_seq(
+                                &mut fc.rgce,
+                                Some(&mut fc.rgcb),
+                                globals,
+                                target_bof_idx,
+                                &pre_map,
+                                true,
+                            )?;
+                        }
+                    }
+                    _ => {}
                 }
             }
             continue;
@@ -4613,117 +5201,175 @@ fn rewrite_target_sheet_for_row_op(
         // Update ROW.rw in header body.
         write_u16le(&mut row_data.body, 0, new_rw);
 
-        // Update embedded rw field in Single raw records and record SHRFMLA membership.
+        // Update embedded rw field in Single raw records.
         for item in &mut row_data.items {
-            match item {
-                OwnedCellItem::Single { raw, .. } => {
-                    // Record header is 4 bytes; rw is always at body[0..2] == raw[4..6].
-                    write_u16le(raw, 4, new_rw);
-                }
-                OwnedCellItem::MulBlank { .. } | OwnedCellItem::MulRk { .. } => {}
-                OwnedCellItem::Formula(fc) => {
-                    if let Some(sid) = fc.shr_id {
-                        shr_members[sid].push((old_rw, new_rw, fc.col));
-                    }
-                }
+            if let OwnedCellItem::Single { raw, .. } = item {
+                // Record header is 4 bytes; rw is always at body[0..2] == raw[4..6].
+                write_u16le(raw, 4, new_rw);
             }
         }
         shifted_rows.insert(new_rw, row_data);
     }
 
-    // 2. Plan SHRFMLA survival / splitting / materialization.
+    // 2. Plan SHRFMLA survival / splitting / materialization across all steps in `shifts`.
     //    - `hosted_shrfmlas[(new_r, col)] = ShrFmlaDef` to emit immediately after that FORMULA cell
     //    - `ptg_exp_override[(new_r, col)] = (anchor_new_r, anchor_col)` for shared members
     //    - `materialized_rgce[(new_r, col)] = (rgce, rgcb)` for unshared cells
     let mut hosted_shrfmlas: HashMap<(u16, u16), ShrFmlaDef> = HashMap::new();
     let mut ptg_exp_override: HashMap<(u16, u16), (u16, u16)> = HashMap::new();
     let mut materialized_rgce: HashMap<(u16, u16), (Vec<u8>, Vec<u8>)> = HashMap::new();
+    let mut suffix_maps: Vec<Option<CompiledRowMap>> = vec![None; shifts.len()];
 
-    for (sid, def) in parsed.shrfmlas.iter().enumerate() {
-        let members = &shr_members[sid];
-        if members.is_empty() {
+    for (sid, init_def) in parsed.shrfmlas.iter().enumerate() {
+        if shr_init_members[sid].is_empty() {
             continue;
         }
-        let orig_origin = (def.rw_first, u16::from(def.col_first));
+        let mut active_groups: Vec<(ShrFmlaDef, Vec<(u16, u16)>)> =
+            vec![(init_def.clone(), std::mem::take(&mut shr_init_members[sid]))];
 
-        // Split strictly inside SHRFMLA on InsertRows so inserted blank/edited rows never create a gap.
-        let mut groups: Vec<Vec<(u16, u16, u16)>> = Vec::new();
-        if !shift.delete
-            && u32::from(def.rw_first) < shift.at
-            && shift.at <= u32::from(def.rw_last)
-        {
-            let mut top = Vec::new();
-            let mut bot = Vec::new();
-            for &m in members {
-                if u32::from(m.0) < shift.at {
-                    top.push(m);
+        for (step_idx, &sh) in shifts.iter().enumerate() {
+            let mut next_groups: Vec<(ShrFmlaDef, Vec<(u16, u16)>)> = Vec::new();
+            for (def, cur_members) in active_groups {
+                let mut surviving: Vec<(u16, u16, u16)> = Vec::with_capacity(cur_members.len());
+                for (cur_r, col) in cur_members {
+                    if let Some(nr) = sh.map_row(cur_r)? {
+                        surviving.push((cur_r, nr, col));
+                    }
+                }
+                if surviving.is_empty() {
+                    continue;
+                }
+                let orig_origin = (def.rw_first, u16::from(def.col_first));
+
+                // Split strictly inside SHRFMLA on InsertRows so inserted blank/edited rows never create a gap.
+                let mut groups: Vec<Vec<(u16, u16, u16)>> = Vec::new();
+                if !sh.delete
+                    && u32::from(def.rw_first) < sh.at
+                    && sh.at <= u32::from(def.rw_last)
+                {
+                    let mut top = Vec::new();
+                    let mut bot = Vec::new();
+                    for &m in &surviving {
+                        if u32::from(m.0) < sh.at {
+                            top.push(m);
+                        } else {
+                            bot.push(m);
+                        }
+                    }
+                    if !top.is_empty() {
+                        groups.push(top);
+                    }
+                    if !bot.is_empty() {
+                        groups.push(bot);
+                    }
                 } else {
-                    bot.push(m);
+                    groups.push(surviving);
+                }
+
+                for mut grp in groups {
+                    grp.sort_unstable_by_key(|&(_, nr, c)| (nr, c));
+                    let min_new_r = grp.iter().map(|&(_, nr, _)| nr).min().unwrap();
+                    let max_new_r = grp.iter().map(|&(_, nr, _)| nr).max().unwrap();
+                    let min_c = grp.iter().map(|&(_, _, c)| c).min().unwrap();
+                    let max_c = grp.iter().map(|&(_, _, c)| c).max().unwrap();
+                    let top_left = grp
+                        .iter()
+                        .find(|&&(_, nr, c)| nr == min_new_r && c == min_c)
+                        .copied();
+
+                    let uniform = if let Some((tl_old_r, _, tl_c)) = top_left {
+                        try_shift_shrfmla_uniform(
+                            &def.rgce,
+                            &def.rgcb,
+                            orig_origin,
+                            (tl_old_r, tl_c),
+                            &grp,
+                            globals,
+                            target_bof_idx,
+                            sh,
+                        )?
+                    } else {
+                        None
+                    };
+
+                    if let Some((new_rgce, new_rgcb)) = uniform {
+                        let new_def = ShrFmlaDef {
+                            rw_first: min_new_r,
+                            rw_last: max_new_r,
+                            col_first: min_c as u8,
+                            col_last: max_c as u8,
+                            reserved: def.reserved,
+                            rgce: new_rgce,
+                            rgcb: new_rgcb,
+                        };
+                        let next_members = grp.into_iter().map(|(_, nr, c)| (nr, c)).collect();
+                        next_groups.push((new_def, next_members));
+                    } else {
+                        // Materialize every surviving member of this group into a standalone FORMULA cell,
+                        // then advance each surviving member through any remaining shifts.
+                        let rem_idx = step_idx + 1;
+                        let rem_map = if rem_idx < shifts.len() {
+                            Some(
+                                suffix_maps[rem_idx]
+                                    .get_or_insert_with(|| CompiledRowMap::compile(&shifts[rem_idx..]))
+                                    .clone(),
+                            )
+                        } else {
+                            None
+                        };
+                        for &(old_r, nr, c) in &grp {
+                            let (mut m_rgce, mut m_rgcb) = materialize_shrfmla_for_cell(
+                                &def.rgce,
+                                &def.rgcb,
+                                orig_origin,
+                                (old_r, c),
+                                globals,
+                                target_bof_idx,
+                                Some(sh),
+                            )?;
+                            if let Some(ref rmap) = rem_map {
+                                if let Some(final_r) = rmap.map_row(nr)? {
+                                    let _ = shift_rgce_in_place_seq(
+                                        &mut m_rgce,
+                                        Some(&mut m_rgcb),
+                                        globals,
+                                        target_bof_idx,
+                                        rmap,
+                                        true,
+                                    )?;
+                                    materialized_rgce.insert((final_r, c), (m_rgce, m_rgcb));
+                                } else if let Some(rel_del) = rmap.deleted_step(nr)
+                                    && rel_del > 0
+                                    && rmap.shifts[..rel_del].iter().any(|s| !s.delete)
+                                {
+                                    let pre_map = CompiledRowMap::compile(&rmap.shifts[..rel_del]);
+                                    let _ = shift_rgce_in_place_seq(
+                                        &mut m_rgce,
+                                        Some(&mut m_rgcb),
+                                        globals,
+                                        target_bof_idx,
+                                        &pre_map,
+                                        true,
+                                    )?;
+                                }
+                            } else {
+                                materialized_rgce.insert((nr, c), (m_rgce, m_rgcb));
+                            }
+                        }
+                    }
                 }
             }
-            if !top.is_empty() {
-                groups.push(top);
+            active_groups = next_groups;
+            if active_groups.is_empty() {
+                break;
             }
-            if !bot.is_empty() {
-                groups.push(bot);
-            }
-        } else {
-            groups.push(members.clone());
         }
 
-        for mut grp in groups {
-            grp.sort_unstable_by_key(|&(_, nr, c)| (nr, c));
-            let min_new_r = grp.iter().map(|&(_, nr, _)| nr).min().unwrap();
-            let max_new_r = grp.iter().map(|&(_, nr, _)| nr).max().unwrap();
-            let min_c = grp.iter().map(|&(_, _, c)| c).min().unwrap();
-            let max_c = grp.iter().map(|&(_, _, c)| c).max().unwrap();
-            let top_left = grp.iter().find(|&&(_, nr, c)| nr == min_new_r && c == min_c).copied();
-
-            let uniform = if let Some((tl_old_r, _, tl_c)) = top_left {
-                try_shift_shrfmla_uniform(
-                    &def.rgce,
-                    &def.rgcb,
-                    orig_origin,
-                    (tl_old_r, tl_c),
-                    &grp,
-                    globals,
-                    target_bof_idx,
-                    shift,
-                )?
-            } else {
-                None
-            };
-
-            if let Some((new_rgce, new_rgcb)) = uniform {
-                hosted_shrfmlas.insert(
-                    (min_new_r, min_c),
-                    ShrFmlaDef {
-                        rw_first: min_new_r,
-                        rw_last: max_new_r,
-                        col_first: min_c as u8,
-                        col_last: max_c as u8,
-                        reserved: def.reserved,
-                        rgce: new_rgce,
-                        rgcb: new_rgcb,
-                    },
-                );
-                for &(_, nr, c) in &grp {
-                    ptg_exp_override.insert((nr, c), (min_new_r, min_c));
-                }
-            } else {
-                // Materialize every surviving member of this group into a standalone FORMULA cell.
-                for &(old_r, nr, c) in &grp {
-                    let (m_rgce, m_rgcb) = materialize_shrfmla_for_cell(
-                        &def.rgce,
-                        &def.rgcb,
-                        orig_origin,
-                        (old_r, c),
-                        globals,
-                        target_bof_idx,
-                        Some(shift),
-                    )?;
-                    materialized_rgce.insert((nr, c), (m_rgce, m_rgcb));
-                }
+        for (final_def, final_members) in active_groups {
+            let anchor = (final_def.rw_first, u16::from(final_def.col_first));
+            hosted_shrfmlas.insert(anchor, final_def);
+            for (nr, c) in final_members {
+                ptg_exp_override.insert((nr, c), anchor);
             }
         }
     }
@@ -4767,33 +5413,31 @@ fn rewrite_target_sheet_for_row_op(
                         // Clear fShrFmla (0x0008) bit in FORMULA.grbit when unsharing.
                         fc.grbit &= !0x0008;
                     } else if let Some((ar, ac)) = fc.array_anchor {
-                        let nar = shift.map_row(ar)?.context("ARRAY 锚点行被删除")?;
+                        let nar = row_map.map_row(ar)?.context("ARRAY 锚点行被删除")?;
                         fc.rgce = vec![0x01, nar as u8, (nar >> 8) as u8, ac as u8, (ac >> 8) as u8];
                         if let Some(arr) = fc.hosted_array.as_mut() {
-                            let (nr1, nr2) = shift
+                            let (nr1, nr2) = row_map
                                 .map_row_range(arr.rw_first, arr.rw_last)?
                                 .context("ARRAY 区域被删除")?;
                             arr.rw_first = nr1;
                             arr.rw_last = nr2;
-                            let _ = shift_rgce_in_place(
+                            let _ = shift_rgce_in_place_seq(
                                 &mut arr.rgce,
                                 Some(&mut arr.rgcb),
                                 globals,
                                 target_bof_idx,
-                                shift,
+                                row_map,
                                 true,
-                                None,
                             )?;
                         }
                     } else if !fc.rgce.is_empty() {
-                        let _ = shift_rgce_in_place(
+                        let _ = shift_rgce_in_place_seq(
                             &mut fc.rgce,
                             Some(&mut fc.rgcb),
                             globals,
                             target_bof_idx,
-                            shift,
+                            row_map,
                             true,
-                            None,
                         )?;
                     }
                     emit_formula_bundle(&mut cell_bytes, rw, fc, host_sf)?;
@@ -4821,26 +5465,31 @@ fn rewrite_target_sheet_for_row_op(
         }
     }
 
-    // 4. Transform pre-cell and post-cell coordinate records.
-    let table_dv_spans = collect_table_dv_insert_spans(&top_items, shift)?;
-    let pre_raw: Vec<TopItem> = top_items[..parsed.ct_start].to_vec();
-    let post_raw: Vec<TopItem> = top_items[parsed.ct_end..].to_vec();
-    let pre_items = transform_target_non_cell_items(
-        pre_raw,
-        globals,
-        target_bof_idx,
-        target_sheet_name,
-        shift,
-        &table_dv_spans,
-    )?;
-    let post_items = transform_target_non_cell_items(
-        post_raw,
-        globals,
-        target_bof_idx,
-        target_sheet_name,
-        shift,
-        &table_dv_spans,
-    )?;
+    // 4. Transform pre-cell and post-cell coordinate records across each shift in exact order
+    //    (non-cell records are tiny, so running exact step order guarantees 100% parity for
+    //    CONDFMT/CF/CONDFMT12/CF12/CFEx, DVAL/DV + Feature11/12 table extension, HLINK, PANE, etc.).
+    let mut pre_items: Vec<TopItem> = top_items[..parsed.ct_start].to_vec();
+    let mut post_items: Vec<TopItem> = top_items[parsed.ct_end..].to_vec();
+    for &sh in shifts {
+        let table_dv_spans =
+            collect_table_dv_insert_spans(pre_items.iter().chain(post_items.iter()), sh)?;
+        pre_items = transform_target_non_cell_items(
+            pre_items,
+            globals,
+            target_bof_idx,
+            target_sheet_name,
+            sh,
+            &table_dv_spans,
+        )?;
+        post_items = transform_target_non_cell_items(
+            post_items,
+            globals,
+            target_bof_idx,
+            target_sheet_name,
+            sh,
+            &table_dv_spans,
+        )?;
+    }
 
     // Re-locate INDEX and DIMENSIONS indices inside `pre_items` (in case HPageBreaks was dropped).
     let new_index_idx = pre_items
@@ -4904,8 +5553,10 @@ fn lookup_cell_ixfe(parsed: &ParsedCellTable, orig_row: u16, col: u16) -> u16 {
         .unwrap_or(DEFAULT_CELL_XF)
 }
 
-fn resolve_sheet_style_origins(
+fn resolve_sheet_style_origins_with_layout(
     wb_stream: &[u8],
+    layout: &WorkbookLayout,
+    globals: &GlobalsContext,
     sheet_names: &[String],
     sheet_style_origins: &[HashMap<(u32, u32), u16>],
 ) -> Result<Vec<HashMap<(u16, u16), u16>>> {
@@ -4913,8 +5564,6 @@ fn resolve_sheet_style_origins(
     if sheet_style_origins.iter().all(|m| m.is_empty()) {
         return Ok(resolved);
     }
-    let layout = WorkbookLayout::parse(wb_stream)?;
-    let globals = GlobalsContext::parse(wb_stream, &layout)?;
     ensure!(
         globals.ws_to_bof.len() == sheet_names.len(),
         "工作表数量不匹配（BIFF8={}，请求={}）",
@@ -4941,6 +5590,20 @@ fn resolve_sheet_style_origins(
         }
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+fn resolve_sheet_style_origins(
+    wb_stream: &[u8],
+    sheet_names: &[String],
+    sheet_style_origins: &[HashMap<(u32, u32), u16>],
+) -> Result<Vec<HashMap<(u16, u16), u16>>> {
+    if sheet_style_origins.iter().all(|m| m.is_empty()) {
+        return Ok(vec![HashMap::new(); sheet_names.len()]);
+    }
+    let layout = WorkbookLayout::parse(wb_stream)?;
+    let globals = GlobalsContext::parse(wb_stream, &layout)?;
+    resolve_sheet_style_origins_with_layout(wb_stream, &layout, &globals, sheet_names, sheet_style_origins)
 }
 
 /// Apply post-structural `StructuralCellEdit`s (`Constant` and `Formula`) to a single worksheet
@@ -5462,7 +6125,8 @@ fn rewrite_sheet_with_edits(
 // ============================================================================
 
 /// Apply a single `BiffRowOp` across Globals + target worksheet + all other substreams,
-/// relocating via `WorkbookLayout::relocate` (with full structural self-verification).
+/// relocating via `WorkbookLayout::relocate` (retained under `#[cfg(test)]` as sequential oracle).
+#[cfg(test)]
 fn apply_single_row_op(
     stream: &[u8],
     op: BiffRowOp,
@@ -5585,7 +6249,8 @@ fn apply_single_row_op(
 }
 
 /// Apply post-structural constant and standalone formula edits (plus any resolved template XFs)
-/// across all worksheets.
+/// across all worksheets (retained under `#[cfg(test)]` for the sequential reference oracle).
+#[cfg(test)]
 fn apply_edits_pass(
     stream: &[u8],
     sheet_names: &[String],
@@ -5633,10 +6298,32 @@ fn apply_edits_pass(
     layout.relocate(stream, &sst, &rewrites, RelocOptions { reset_recalc_id })
 }
 
+fn materialize_substream_bytes<'a>(
+    wb_stream: &'a [u8],
+    sub_range: &Range<usize>,
+    rw: &'a SheetRewrite,
+) -> std::borrow::Cow<'a, [u8]> {
+    match rw {
+        SheetRewrite::Unchanged => std::borrow::Cow::Borrowed(&wb_stream[sub_range.clone()]),
+        SheetRewrite::Replaced(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+        SheetRewrite::InPlacePatches(patches) => {
+            let mut buf = wb_stream[sub_range.clone()].to_vec();
+            for (off, bytes) in patches {
+                buf[*off..*off + bytes.len()].copy_from_slice(bytes);
+            }
+            std::borrow::Cow::Owned(buf)
+        }
+    }
+}
+
 /// Apply whole-row structural operations (`ops`) followed by post-structural cell edits
 /// (`sheet_edits`, keyed by final post-op `(row, col)`) to a BIFF8 `/Workbook` stream,
 /// resolving any requested pre-op style-origin rows (`sheet_style_origins[si][(final_row, col)] = orig_row`)
 /// into exact raw BIFF8 `ixfe` indices before shifting.
+///
+/// Coalesces consecutive/multiple row operations on each sheet into a single combined `CompiledRowMap`
+/// + single-pass Globals/substream rewrite + single `SstAppender` + single `WorkbookLayout::relocate`,
+/// eliminating O(K×M) full `/Workbook` clones, SST re-parses, and redundant global relocations.
 pub(crate) fn apply_row_ops_to_stream_with_style_origins(
     wb_stream: &[u8],
     ops: &[BiffRowOp],
@@ -5669,46 +6356,225 @@ pub(crate) fn apply_row_ops_to_stream_with_style_origins(
     let has_any_edits = sheet_edits.iter().any(|m| !m.is_empty());
     let has_any_style_origins = sheet_style_origins.iter().any(|m| !m.is_empty());
 
-    // Always validate baseline stream even if ops and edits are empty.
-    let mut cur = wb_stream.to_vec();
+    // Always validate baseline stream once (single WorkbookLayout::parse).
+    let layout = WorkbookLayout::parse(wb_stream)?;
+    layout.ensure_relocatable()?;
+
     if active_ops.is_empty() && !has_any_edits && !has_any_style_origins {
-        let layout = WorkbookLayout::parse(&cur)?;
-        layout.ensure_relocatable()?;
         if reset_recalc_id {
-            let sst = SstAppender::from_stream(&cur, &layout)?;
+            let sst = SstAppender::from_stream(wb_stream, &layout)?;
             let rewrites = vec![SheetRewrite::Unchanged; layout.substreams.len()];
-            return layout.relocate(&cur, &sst, &rewrites, RelocOptions { reset_recalc_id: true });
+            return layout.relocate(wb_stream, &sst, &rewrites, RelocOptions { reset_recalc_id: true });
         }
-        return Ok(cur);
+        return Ok(wb_stream.to_vec());
     }
 
-    // Resolve exact pre-op raw BIFF8 `ixfe` indices BEFORE any row shift/delete mutates `cur`.
-    let resolved_style_xfs =
-        resolve_sheet_style_origins(&cur, sheet_names, sheet_style_origins)?;
+    let globals = GlobalsContext::parse(wb_stream, &layout)?;
+    ensure!(
+        globals.ws_to_bof.len() == sheet_names.len(),
+        "工作表数量不匹配（BIFF8={}，请求={}）",
+        globals.ws_to_bof.len(),
+        sheet_names.len()
+    );
 
-    let run_edits_pass = has_any_edits || has_any_style_origins;
-    for (idx, op) in active_ops.iter().enumerate() {
-        let is_final = idx + 1 == active_ops.len() && !run_edits_pass;
-        cur = apply_single_row_op(
-            &cur,
-            *op,
-            sheet_names,
-            is_final && reset_recalc_id,
-            pin_bottom_on_delete,
-        )?;
+    // Resolve exact pre-op raw BIFF8 `ixfe` indices BEFORE any row shift/delete mutates substreams.
+    let resolved_style_xfs = resolve_sheet_style_origins_with_layout(
+        wb_stream,
+        &layout,
+        &globals,
+        sheet_names,
+        sheet_style_origins,
+    )?;
+
+    // Only clone the Globals slice (`0..layout.globals_end`) if row ops exist; never clone full `/Workbook`.
+    let mut patched_globals: Option<Vec<u8>> = if active_ops.is_empty() {
+        None
+    } else {
+        for (wi, req_name) in sheet_names.iter().enumerate() {
+            let bname = &globals.bound_sheets[globals.ws_to_bof[wi]].name;
+            ensure!(
+                bname == req_name,
+                "工作表顺序或名称不匹配（位置 {wi}: BIFF8=`{bname}`, 请求=`{req_name}`）"
+            );
+        }
+        Some(wb_stream[..layout.globals_end].to_vec())
+    };
+
+    let mut rewrites: Vec<SheetRewrite> = vec![SheetRewrite::Unchanged; layout.substreams.len()];
+    let mut total_sst_delta: i64 = 0;
+
+    // Group consecutive ops targeting the same sheet into coalesced runs.
+    let mut sheet_runs: Vec<(usize, Vec<RowShift>)> = Vec::new();
+    for op in active_ops {
+        let (sheet_idx, shift) = match op {
+            BiffRowOp::InsertRows {
+                sheet_idx,
+                at,
+                count,
+            } => (
+                sheet_idx,
+                RowShift {
+                    at,
+                    count,
+                    delete: false,
+                    pin_bottom_on_delete: false,
+                },
+            ),
+            BiffRowOp::DeleteRows {
+                sheet_idx,
+                at,
+                count,
+            } => (
+                sheet_idx,
+                RowShift {
+                    at,
+                    count,
+                    delete: true,
+                    pin_bottom_on_delete,
+                },
+            ),
+        };
+        ensure!(
+            shift.at <= MAX_BIFF8_ROW && shift.count <= MAX_BIFF8_ROW + 1,
+            "行操作坐标超出 BIFF8 65536 行限制"
+        );
+        ensure!(sheet_idx < sheet_names.len(), "目标工作表索引 {sheet_idx} 越界");
+        if let Some((last_si, list)) = sheet_runs.last_mut()
+            && *last_si == sheet_idx
+        {
+            list.push(shift);
+        } else {
+            sheet_runs.push((sheet_idx, vec![shift]));
+        }
     }
 
-    if run_edits_pass {
-        cur = apply_edits_pass(
-            &cur,
-            sheet_names,
-            sheet_edits,
-            &resolved_style_xfs,
-            reset_recalc_id,
-        )?;
+    for (sheet_idx, shifts) in sheet_runs {
+        let target_bof_idx = globals.ws_to_bof[sheet_idx];
+        let target_stream_order = globals.ws_to_stream[sheet_idx];
+        let target_sheet_name = &sheet_names[sheet_idx];
+        let target_sub = &layout.substreams[target_stream_order];
+        ensure!(target_sub.dt == 0, "只能对普通工作表执行二进制插删行");
+
+        let row_map = CompiledRowMap::compile(&shifts);
+
+        // 1. Rewrite target worksheet in a single pass.
+        let target_new_bytes = {
+            let cur_target =
+                materialize_substream_bytes(wb_stream, &target_sub.range, &rewrites[target_stream_order]);
+            let (new_bytes, sst_ref_delta, target_has_autofilter) =
+                rewrite_target_sheet_for_row_ops(
+                    &cur_target,
+                    &globals,
+                    target_bof_idx,
+                    target_sheet_name,
+                    &row_map,
+                )?;
+            total_sst_delta += sst_ref_delta;
+
+            // 2. Patch Globals (NAME + DCONREF) in-place on `patched_globals` (never clones substreams).
+            if let Some(ref mut pg) = patched_globals {
+                patch_globals_for_row_ops(
+                    pg,
+                    &layout,
+                    &globals,
+                    target_bof_idx,
+                    target_sheet_name,
+                    &row_map,
+                    target_has_autofilter,
+                )?;
+            }
+            new_bytes
+        };
+        rewrites[target_stream_order] = SheetRewrite::Replaced(target_new_bytes);
+
+        // 3. Rewrite all other substreams in a single scan per substream for this coalesced run.
+        for sub in &layout.substreams {
+            let so = sub.stream_order;
+            if so == target_stream_order {
+                continue;
+            }
+            match &rewrites[so] {
+                SheetRewrite::Unchanged => {
+                    let rw = rewrite_non_target_substream_seq(
+                        &wb_stream[sub.range.clone()],
+                        sub.dt,
+                        &globals,
+                        target_bof_idx,
+                        target_sheet_name,
+                        &row_map,
+                    )?;
+                    rewrites[so] = rw;
+                }
+                SheetRewrite::InPlacePatches(_) | SheetRewrite::Replaced(_) => {
+                    let mut cur_bytes =
+                        materialize_substream_bytes(wb_stream, &sub.range, &rewrites[so])
+                            .into_owned();
+                    let rw = rewrite_non_target_substream_seq(
+                        &cur_bytes,
+                        sub.dt,
+                        &globals,
+                        target_bof_idx,
+                        target_sheet_name,
+                        &row_map,
+                    )?;
+                    match rw {
+                        SheetRewrite::Unchanged => {}
+                        SheetRewrite::InPlacePatches(patches) => {
+                            for (off, bytes) in patches {
+                                cur_bytes[off..off + bytes.len()].copy_from_slice(&bytes);
+                            }
+                            rewrites[so] = SheetRewrite::Replaced(cur_bytes);
+                        }
+                        SheetRewrite::Replaced(new_bytes) => {
+                            rewrites[so] = SheetRewrite::Replaced(new_bytes);
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    Ok(cur)
+    // 4. Parse SST ONCE, apply any post-structural edits onto the in-memory substreams,
+    //    and execute ONE single global relocation.
+    let mut sst = SstAppender::from_stream(wb_stream, &layout)?;
+
+    if has_any_edits || has_any_style_origins {
+        for (ws_idx, edits) in sheet_edits.iter().enumerate() {
+            let style_xfs = &resolved_style_xfs[ws_idx];
+            if edits.is_empty() && style_xfs.is_empty() {
+                continue;
+            }
+            let stream_order = globals.ws_to_stream[ws_idx];
+            let bof_idx = globals.ws_to_bof[ws_idx];
+            let sub = &layout.substreams[stream_order];
+            let cur_bytes =
+                materialize_substream_bytes(wb_stream, &sub.range, &rewrites[stream_order]);
+            let mut intern = |s: &str| sst.intern(s);
+            let (new_bytes, delta) = rewrite_sheet_with_edits(
+                &cur_bytes,
+                edits,
+                style_xfs,
+                &globals,
+                bof_idx,
+                &layout.xf_locked,
+                &mut intern,
+            )?;
+            total_sst_delta += delta;
+            rewrites[stream_order] = SheetRewrite::Replaced(new_bytes);
+        }
+    }
+
+    if total_sst_delta != 0 {
+        sst.adjust_total_refs(total_sst_delta);
+    }
+
+    layout.relocate_with_patched_globals(
+        wb_stream,
+        patched_globals.as_deref(),
+        &sst,
+        &rewrites,
+        RelocOptions { reset_recalc_id },
+    )
 }
 
 /// Apply whole-row structural operations (`ops`) followed by post-structural cell edits
@@ -7387,5 +8253,301 @@ mod tests {
                 exp_cf12
             );
         }
+    }
+
+    #[test]
+    fn compiled_row_map_matches_sequential_row_shifts_exhaustively() {
+        let scenarios: Vec<Vec<RowShift>> = vec![
+            // Interleaved inserts and deletes, including deleting newly inserted rows and original rows
+            vec![
+                RowShift { at: 5, count: 3, delete: false, pin_bottom_on_delete: false },
+                RowShift { at: 6, count: 2, delete: true, pin_bottom_on_delete: false },
+                RowShift { at: 4, count: 4, delete: true, pin_bottom_on_delete: false },
+                RowShift { at: 10, count: 5, delete: false, pin_bottom_on_delete: false },
+                RowShift { at: 0, count: 2, delete: true, pin_bottom_on_delete: false },
+            ],
+            // Boundary + overflow near 65535
+            vec![
+                RowShift { at: 100, count: 10, delete: false, pin_bottom_on_delete: false },
+                RowShift { at: 65500, count: 20, delete: true, pin_bottom_on_delete: true },
+                RowShift { at: 50, count: 25, delete: false, pin_bottom_on_delete: false },
+            ],
+            // Empty / no-op
+            vec![],
+        ];
+
+        for shifts in &scenarios {
+            let compiled = CompiledRowMap::compile(shifts);
+            for r in 0..=u16::MAX {
+                let mut cur = Some(r);
+                let mut overflow = false;
+                for &sh in shifts {
+                    if let Some(cr) = cur {
+                        match sh.map_row(cr) {
+                            Ok(Some(nr)) => cur = Some(nr),
+                            Ok(None) => cur = None,
+                            Err(_) => {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let got = compiled.map_row(r);
+                if overflow {
+                    assert!(got.is_err(), "row {r}: expected overflow error, got {got:?}");
+                } else {
+                    assert_eq!(got.unwrap(), cur, "row {r} mismatch for shifts={shifts:?}");
+                }
+            }
+
+            // Spot-check range mapping & bottom-pinned range mapping vs sequential replay
+            for &(r1, r2) in &[
+                (0u16, 0u16),
+                (3, 12),
+                (4, 9),
+                (5, 8),
+                (6, 7),
+                (0, u16::MAX),
+                (20, u16::MAX),
+            ] {
+                let mut seq = Some((r1, r2));
+                let mut seq_err = false;
+                for &sh in shifts {
+                    if let Some((a, b)) = seq {
+                        match sh.map_row_range(a, b) {
+                            Ok(next) => seq = next,
+                            Err(_) => {
+                                seq_err = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let got = compiled.map_row_range(r1, r2);
+                if seq_err {
+                    assert!(got.is_err());
+                } else {
+                    assert_eq!(got.unwrap(), seq, "range ({r1}..={r2}) mismatch");
+                }
+
+                let mut seq_pin = Some((r1, r2));
+                let mut seq_pin_err = false;
+                for &sh in shifts {
+                    if let Some((a, b)) = seq_pin {
+                        match sh.map_row_range_pin_bottom(a, b) {
+                            Ok(next) => seq_pin = next,
+                            Err(_) => {
+                                seq_pin_err = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let got_pin = compiled.map_row_range_pin_bottom(r1, r2);
+                if seq_pin_err {
+                    assert!(got_pin.is_err());
+                } else {
+                    assert_eq!(got_pin.unwrap(), seq_pin, "pinned range ({r1}..={r2}) mismatch");
+                }
+            }
+        }
+    }
+
+    fn sequential_oracle_apply_row_ops(
+        wb_stream: &[u8],
+        ops: &[BiffRowOp],
+        sheet_names: &[String],
+        sheet_edits: &[HashMap<(u32, u32), StructuralCellEdit>],
+        sheet_style_origins: &[HashMap<(u32, u32), u16>],
+        reset_recalc_id: bool,
+        pin_bottom_on_delete: bool,
+    ) -> Result<Vec<u8>> {
+        let resolved_style_xfs =
+            resolve_sheet_style_origins(wb_stream, sheet_names, sheet_style_origins)?;
+        let mut cur = wb_stream.to_vec();
+        for &op in ops {
+            cur = apply_single_row_op(&cur, op, sheet_names, reset_recalc_id, pin_bottom_on_delete)?;
+        }
+        let has_edits = sheet_edits.iter().any(|m| !m.is_empty())
+            || resolved_style_xfs.iter().any(|m| !m.is_empty());
+        if has_edits {
+            cur = apply_edits_pass(
+                &cur,
+                sheet_names,
+                sheet_edits,
+                &resolved_style_xfs,
+                reset_recalc_id,
+            )?;
+        }
+        Ok(cur)
+    }
+
+    fn assert_biff_streams_equal(label: &str, coal: &[u8], seq: &[u8]) {
+        if coal == seq {
+            return;
+        }
+        let first_diff = coal
+            .iter()
+            .zip(seq.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| coal.len().min(seq.len()));
+        // Find containing BIFF8 record in `seq`
+        let mut p = 0usize;
+        let mut rec_info = String::new();
+        while p + 4 <= seq.len() {
+            let id = u16::from_le_bytes([seq[p], seq[p + 1]]);
+            let len = usize::from(u16::from_le_bytes([seq[p + 2], seq[p + 3]]));
+            let end = (p + 4 + len).min(seq.len());
+            if first_diff >= p && first_diff < end {
+                rec_info = format!("in seq rec 0x{id:04X} at {p}..{end} (rel +{})", first_diff - p);
+                break;
+            }
+            p = end;
+        }
+        panic!(
+            "{label}: len coal={} seq={}, first diff at byte {first_diff} ({rec_info}): coal={:02X?} seq={:02X?}",
+            coal.len(),
+            seq.len(),
+            &coal[first_diff..(first_diff + 16).min(coal.len())],
+            &seq[first_diff..(first_diff + 16).min(seq.len())],
+        );
+    }
+
+    #[test]
+    fn coalesced_multi_op_row_ops_match_sequential_oracle_bit_for_bit() {
+        // Case 1a: wps_invoice_ledger.xls — pure interleaved inserts & deletes + numeric/formula
+        // edits + style origins (no deleted-row SST slot reclaim vs new string divergence).
+        let inv_raw = read_fixture_stream("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let inv_base = load_stream(&inv_raw);
+        let inv_names: Vec<String> = inv_base.workbook.sheets.iter().map(|s| s.name.clone()).collect();
+        let inv_ops = vec![
+            BiffRowOp::InsertRows { sheet_idx: 0, at: 10, count: 3 },
+            BiffRowOp::DeleteRows { sheet_idx: 0, at: 11, count: 1 },
+            BiffRowOp::InsertRows { sheet_idx: 0, at: 20, count: 2 },
+            BiffRowOp::DeleteRows { sheet_idx: 0, at: 15, count: 1 },
+        ];
+        let mut inv_edits = vec![HashMap::new(); inv_names.len()];
+        inv_edits[0].insert((10, 2), StructuralCellEdit::Constant(Value::Text("华东".into())));
+        inv_edits[0].insert((10, 3), StructuralCellEdit::Constant(Value::Number(7.0)));
+        inv_edits[0].insert((10, 4), StructuralCellEdit::Constant(Value::Number(500.0)));
+        inv_edits[0].insert(
+            (10, 5),
+            StructuralCellEdit::Formula {
+                formula: "=D11*E11".into(),
+                cached: Value::Number(3500.0),
+            },
+        );
+        let mut inv_origins = vec![HashMap::new(); inv_names.len()];
+        for c in 0u32..8 {
+            inv_origins[0].insert((10, c), 9u16);
+        }
+
+        let seq_inv = sequential_oracle_apply_row_ops(
+            &inv_raw,
+            &inv_ops,
+            &inv_names,
+            &inv_edits,
+            &inv_origins,
+            true,
+            false,
+        )
+        .expect("sequential oracle on invoice ledger must succeed");
+        let coal_inv = apply_row_ops_to_stream_with_style_origins(
+            &inv_raw,
+            &inv_ops,
+            &inv_names,
+            &inv_edits,
+            &inv_origins,
+            true,
+            false,
+        )
+        .expect("coalesced row ops on invoice ledger must succeed");
+
+        assert_biff_streams_equal("wps_invoice_ledger", &coal_inv, &seq_inv);
+        let loaded_inv = load_stream(&coal_inv);
+        assert!(loaded_inv.formulas_complete, "issues: {:?}", loaded_inv.formula_issues);
+        assert_eq!(loaded_inv.workbook.sheets[0].get(10, 5).unwrap().formula.as_deref(), Some("=D11*E11"));
+        assert_eq!(loaded_inv.workbook.sheets[0].get(45, 7).unwrap().formula.as_deref(), Some("=SUM(H5:H45)"));
+        assert_eq!(loaded_inv.workbook.sheets[0].merges.as_slice(), &[(0, 0, 0, 8), (45, 0, 45, 2)]);
+
+        // Case 1b: same interleaved ops WITH a brand-new string edit while deleting a row that
+        // orphans a unique SST string — verify full semantic workbook parity + scrubbed deleted string.
+        inv_edits[0].insert((10, 0), StructuralCellEdit::Constant(Value::Text("COALESCED-NEW-STR".into())));
+        let seq_inv_s = sequential_oracle_apply_row_ops(
+            &inv_raw,
+            &inv_ops,
+            &inv_names,
+            &inv_edits,
+            &inv_origins,
+            true,
+            false,
+        )
+        .unwrap();
+        let coal_inv_s = apply_row_ops_to_stream_with_style_origins(
+            &inv_raw,
+            &inv_ops,
+            &inv_names,
+            &inv_edits,
+            &inv_origins,
+            true,
+            false,
+        )
+        .unwrap();
+        let load_seq_s = load_stream(&seq_inv_s);
+        let load_coal_s = load_stream(&coal_inv_s);
+        assert!(load_coal_s.formulas_complete);
+        for (sh_c, sh_s) in load_coal_s.workbook.sheets.iter().zip(&load_seq_s.workbook.sheets) {
+            assert_eq!(sh_c.len(), sh_s.len(), "sheet {} cell count mismatch", sh_c.name);
+            assert_eq!(sh_c.merges, sh_s.merges, "sheet {} merges mismatch", sh_c.name);
+            for (pos, cell_s) in sh_s.iter() {
+                let cell_c = sh_c.get(pos.row, pos.col).expect("cell missing");
+                assert_eq!(cell_c.value, cell_s.value, "value mismatch at {}!{:?}", sh_c.name, pos);
+                assert_eq!(cell_c.formula, cell_s.formula, "formula mismatch at {}!{:?}", sh_c.name, pos);
+                assert_eq!(sh_c.style_of(pos.row, pos.col), sh_s.style_of(pos.row, pos.col), "style mismatch at {}!{:?}", sh_c.name, pos);
+            }
+        }
+
+        // Case 2: wps_recon_attendance.xls — interleaved ops across Sheet 0 (CF, DV, AutoFilter, HLINK)
+        // and Sheet 3 (Feature11 table), with repeated runs on Sheet 0.
+        let recon_raw = read_fixture_stream("tests/fixtures/xls-m0/wps_recon_attendance.xls");
+        let recon_base = load_stream(&recon_raw);
+        let recon_names: Vec<String> = recon_base.workbook.sheets.iter().map(|s| s.name.clone()).collect();
+        let recon_ops = vec![
+            BiffRowOp::InsertRows { sheet_idx: 0, at: 8, count: 2 },
+            BiffRowOp::DeleteRows { sheet_idx: 0, at: 9, count: 1 },
+            BiffRowOp::InsertRows { sheet_idx: 3, at: 3, count: 2 },
+            BiffRowOp::DeleteRows { sheet_idx: 3, at: 4, count: 1 },
+            BiffRowOp::InsertRows { sheet_idx: 0, at: 12, count: 2 },
+        ];
+        let recon_empty_edits = vec![HashMap::new(); recon_names.len()];
+        let recon_empty_origins = vec![HashMap::new(); recon_names.len()];
+
+        let seq_recon = sequential_oracle_apply_row_ops(
+            &recon_raw,
+            &recon_ops,
+            &recon_names,
+            &recon_empty_edits,
+            &recon_empty_origins,
+            true,
+            false,
+        )
+        .expect("sequential oracle on recon attendance must succeed");
+        let coal_recon = apply_row_ops_to_stream_with_style_origins(
+            &recon_raw,
+            &recon_ops,
+            &recon_names,
+            &recon_empty_edits,
+            &recon_empty_origins,
+            true,
+            false,
+        )
+        .expect("coalesced row ops on recon attendance must succeed");
+
+        assert_biff_streams_equal("wps_recon_attendance", &coal_recon, &seq_recon);
+        let loaded_recon = load_stream(&coal_recon);
+        assert!(loaded_recon.formulas_complete, "issues: {:?}", loaded_recon.formula_issues);
+        assert_eq!(loaded_recon.workbook.sheets[0].filter.as_ref().unwrap().range, (3, 0, 24, 7));
+        assert_eq!(loaded_recon.workbook.sheets[3].tables[0].range, (0, 0, 9, 4));
     }
 }

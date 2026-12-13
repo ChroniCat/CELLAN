@@ -259,6 +259,149 @@ pub fn effective_page_setup(wb: &Workbook, sheet_idx: usize) -> PageSetup {
     setup
 }
 
+#[inline]
+fn rects_overlap(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
+    a.0 <= b.2 && a.2 >= b.0 && a.1 <= b.3 && a.3 >= b.1
+}
+
+#[inline]
+fn row_mask_in_range(mask: &[u64; 4], lo_ro: u32, hi_ro: u32) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for (w, slot) in out.iter_mut().enumerate() {
+        let w_lo = (w as u32) * 64;
+        let w_hi = w_lo + 63;
+        if hi_ro < w_lo || lo_ro > w_hi {
+            continue;
+        }
+        let a = lo_ro.saturating_sub(w_lo);
+        let b = hi_ro.min(w_hi) - w_lo;
+        let bits = if a == 0 && b == 63 {
+            u64::MAX
+        } else {
+            ((1u64 << (b - a + 1)) - 1) << a
+        };
+        *slot = mask[w] & bits;
+    }
+    out
+}
+
+#[inline]
+fn style_col_has_row(sc: &crate::store::StyleColumn, ro: u32) -> bool {
+    match sc {
+        crate::store::StyleColumn::Uniform(_) => true,
+        crate::store::StyleColumn::Sparse { rows, .. } => {
+            (rows[(ro / 64) as usize] & (1u64 << (ro % 64))) != 0
+        }
+    }
+}
+
+fn page_span_has_cells_or_styles(sheet: &Sheet, r1: u32, r2: u32, c1: u32, c2: u32) -> bool {
+    if r1 > r2 || c1 > c2 {
+        return false;
+    }
+    if !sheet.row_styles.is_empty() && sheet.row_styles.keys().any(|&r| r >= r1 && r <= r2) {
+        return true;
+    }
+    if !sheet.col_styles.is_empty() && sheet.col_styles.keys().any(|&c| c >= c1 && c <= c2) {
+        return true;
+    }
+    let p_start = r1 / crate::store::PAGE_ROWS;
+    let p_end = r2 / crate::store::PAGE_ROWS;
+    for pi in p_start..=p_end {
+        let base = pi * crate::store::PAGE_ROWS;
+        let lo_ro = r1.saturating_sub(base);
+        let hi_ro = (r2 - base).min(crate::store::PAGE_ROWS - 1);
+        if let Some(page) = sheet.cells().page(pi) {
+            let rm = row_mask_in_range(&page.row_mask, lo_ro, hi_ro);
+            if rm != [0; 4] {
+                for (_, slab) in page.cols.iter_entries_in(c1, c2) {
+                    for (w_idx, &word_mask) in rm.iter().enumerate() {
+                        let mut bits = word_mask;
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let ro = (w_idx as u32) * 64 + tz;
+                            if slab.get_view(ro).is_some() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sp) = sheet.styles.page(pi) {
+            for c in sp.iter_nonempty_cols(c1, c2) {
+                if let Some(sc) = sp.get_col(c) {
+                    match sc.as_ref() {
+                        crate::store::StyleColumn::Uniform(_) => return true,
+                        crate::store::StyleColumn::Sparse { rows, .. } => {
+                            if row_mask_in_range(rows, lo_ro, hi_ro) != [0; 4] {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn page_span_has_any_content(sheet: &Sheet, span: &PageSpan) -> bool {
+    let (r1, r2) = span.rows;
+    let (c1, c2) = span.cols;
+    if page_span_has_cells_or_styles(sheet, r1, r2, c1, c2) {
+        return true;
+    }
+    let rect = (r1, c1, r2, c2);
+    if sheet.merges.iter().any(|&m| rects_overlap(m, rect)) {
+        return true;
+    }
+    if sheet
+        .cf
+        .blocks
+        .iter()
+        .any(|b| b.ranges.iter().any(|&r| rects_overlap(r, rect)))
+    {
+        return true;
+    }
+    if sheet
+        .sparklines
+        .iter()
+        .any(|sp| sp.r >= r1 && sp.r <= r2 && sp.c >= c1 && sp.c <= c2)
+    {
+        return true;
+    }
+    if sheet
+        .notes
+        .keys()
+        .any(|p| p.row >= r1 && p.row <= r2 && p.col >= c1 && p.col <= c2)
+    {
+        return true;
+    }
+    if sheet
+        .threads
+        .keys()
+        .any(|p| p.row >= r1 && p.row <= r2 && p.col >= c1 && p.col <= c2)
+    {
+        return true;
+    }
+    if sheet.charts.iter().any(|ch| rects_overlap(ch.anchor, rect)) {
+        return true;
+    }
+    if sheet.pictures.iter().any(|pic| rects_overlap(pic.rect, rect)) {
+        return true;
+    }
+    if sheet
+        .textboxes
+        .iter()
+        .any(|tb| rects_overlap((tb.from.2, tb.from.0, tb.to.2, tb.to.0), rect))
+    {
+        return true;
+    }
+    false
+}
+
 /// 分页：按列宽/行高累加，超出可打印区就换页。
 ///
 /// 完整支持：fitToWidth=0(自动)/fitToHeight=0(自动)、行列号表头占位、
@@ -399,6 +542,13 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
                 pages.push(PageSpan { rows, cols });
             }
         }
+    }
+    if setup.print_area.is_none()
+        && !setup.gridlines
+        && !setup.headings
+        && pages.len() > 1
+    {
+        pages.retain(|span| page_span_has_any_content(sheet, span));
     }
     if pages.is_empty() {
         pages.push(PageSpan {
@@ -4562,18 +4712,122 @@ fn render_page(
         });
     }
 
-    // 4. 正文区
-    let mut cursor_y = y;
-    for_each_visible_index(&sheet.rows, hr1, hr2, span.rows.0, span.rows.1, |r, rsz| {
-        let h = rsz * px;
-        let mut x = body_x0;
+    // 4. 正文区（预计算可见列位置，按页/按行/按格跳过完全空白区域，避免稀疏大表稠密 (r, c) 空转）
+    let mut body_cols: Vec<(u32, f32, f32)> = Vec::new();
+    {
+        let mut cx = body_x0;
         for_each_visible_index(&sheet.cols, hc, &[], span.cols.0, span.cols.1, |c, csz| {
             let w = csz * px;
-            draw_cell(wb, sheet, sheet_idx, setup, state, r, c, x, cursor_y - h, w, h, px, layout.scale, &mut out);
-            x += w;
+            body_cols.push((c, cx, w));
+            cx += w;
         });
-        cursor_y -= h;
-    });
+    }
+    let body_rect = (span.rows.0, span.cols.0, span.rows.1, span.cols.1);
+    let has_page_col_styles = !sheet.col_styles.is_empty()
+        && body_cols.iter().any(|&(c, _, _)| sheet.col_styles.contains_key(&c));
+    let has_page_cf = !sheet.cf.blocks.is_empty()
+        && sheet
+            .cf
+            .blocks
+            .iter()
+            .any(|b| b.ranges.iter().any(|&r| rects_overlap(r, body_rect)));
+    let has_page_merges =
+        !sheet.merges.is_empty() && sheet.merges.iter().any(|&m| rects_overlap(m, body_rect));
+    let has_page_sparks = !state.spark_anchors.is_empty()
+        && sheet.sparklines.iter().any(|sp| {
+            sp.r >= span.rows.0
+                && sp.r <= span.rows.1
+                && sp.c >= span.cols.0
+                && sp.c <= span.cols.1
+        });
+    let has_page_pivots = !wb.pivots.is_empty()
+        && wb
+            .pivots
+            .iter()
+            .any(|p| p.target_sheet == sheet_idx && rects_overlap(p.rect, body_rect));
+    let has_page_comment_marks = setup.print_comments == 2
+        && (sheet.notes.keys().any(|p| {
+            p.row >= span.rows.0
+                && p.row <= span.rows.1
+                && p.col >= span.cols.0
+                && p.col <= span.cols.1
+        }) || sheet.threads.keys().any(|p| {
+            p.row >= span.rows.0
+                && p.row <= span.rows.1
+                && p.col >= span.cols.0
+                && p.col <= span.cols.1
+        }));
+    let has_page_overlays =
+        has_page_cf || has_page_merges || has_page_sparks || has_page_pivots || has_page_comment_marks;
+    let page_has_body_work = !body_cols.is_empty()
+        && (has_page_overlays
+            || has_page_col_styles
+            || page_span_has_cells_or_styles(
+                sheet,
+                span.rows.0,
+                span.rows.1,
+                span.cols.0,
+                span.cols.1,
+            ));
+
+    if page_has_body_work {
+        let mut cursor_y = y;
+        let has_any_row_styles = !sheet.row_styles.is_empty();
+        for_each_visible_index(&sheet.rows, hr1, hr2, span.rows.0, span.rows.1, |r, rsz| {
+            let h = rsz * px;
+            let pi = r / crate::store::PAGE_ROWS;
+            let ro = r % crate::store::PAGE_ROWS;
+            let page = sheet.cells().page(pi);
+            let style_page = sheet.styles.page(pi);
+            let row_has_cell = page.is_some_and(|p| {
+                (p.row_mask[(ro / 64) as usize] & (1u64 << (ro % 64))) != 0
+            });
+            let row_has_style = has_any_row_styles && sheet.row_styles.contains_key(&r);
+            if !has_page_overlays
+                && !has_page_col_styles
+                && !row_has_style
+                && !row_has_cell
+                && style_page.is_none()
+            {
+                cursor_y -= h;
+                return;
+            }
+            for &(c, x, w) in &body_cols {
+                if !has_page_overlays && !row_has_style {
+                    let cell_here = row_has_cell
+                        && page.is_some_and(|p| {
+                            p.cols.get(c).is_some_and(|s| s.get_view(ro).is_some())
+                        });
+                    if !cell_here {
+                        let styled_here = (has_page_col_styles && sheet.col_styles.contains_key(&c))
+                            || style_page
+                                .and_then(|sp| sp.get_col(c))
+                                .is_some_and(|sc| style_col_has_row(sc, ro));
+                        if !styled_here {
+                            continue;
+                        }
+                    }
+                }
+                draw_cell(
+                    wb,
+                    sheet,
+                    sheet_idx,
+                    setup,
+                    state,
+                    r,
+                    c,
+                    x,
+                    cursor_y - h,
+                    w,
+                    h,
+                    px,
+                    layout.scale,
+                    &mut out,
+                );
+            }
+            cursor_y -= h;
+        });
+    }
 
     // 5. 网格线（覆盖标题区 + 正文区；跳过隐藏行列，避免筛选百万行生成百万条重叠网格线）
     if setup.gridlines {
@@ -4983,5 +5237,45 @@ mod wave5_print_tests {
         assert!(elapsed_ms < 30.0, "render_page took {elapsed_ms:.2} ms");
         // 30 visible rows -> 31 horizontal gridlines + 3 visible cols -> 4 vertical gridlines = 35 lines
         assert_eq!(out.lines.len(), 35, "must not emit hidden-row duplicate gridlines");
+    }
+
+    #[test]
+    fn paginate_skips_empty_pages_by_default_and_preserves_with_gridlines_or_print_area() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("TopLeft".into()), formula: None });
+        wb.sheets[0].set(300, 20, Cell { value: Value::Text("BottomRight".into()), formula: None });
+
+        // Default setup (gridlines=false, headings=false, print_area=None): skip empty pages!
+        let default_setup = PageSetup::default();
+        let sparse_layout = paginate(&wb.sheets[0], &default_setup);
+        assert_eq!(
+            sparse_layout.pages.len(),
+            2,
+            "sparse sheet with only A1 and U301 should skip all intermediate empty pages"
+        );
+        let p0 = page_ops(&wb, 0, &sparse_layout, 0);
+        let p1 = page_ops(&wb, 0, &sparse_layout, 1);
+        assert!(p0.texts.iter().any(|t| t.text == "TopLeft"));
+        assert!(p1.texts.iter().any(|t| t.text == "BottomRight"));
+
+        // With gridlines enabled, empty intermediate pages must be preserved.
+        let mut grid_setup = PageSetup::default();
+        grid_setup.gridlines = true;
+        let grid_layout = paginate(&wb.sheets[0], &grid_setup);
+        assert!(
+            grid_layout.pages.len() > 2,
+            "gridlines=true must keep full page grid, got {}",
+            grid_layout.pages.len()
+        );
+
+        // With explicit print_area, all pages inside print_area must be preserved.
+        let mut area_setup = PageSetup::default();
+        area_setup.print_area = Some((0, 0, 300, 20));
+        let area_layout = paginate(&wb.sheets[0], &area_setup);
+        assert!(
+            area_layout.pages.len() > 2,
+            "explicit print_area must keep all pages in range, got {}",
+            area_layout.pages.len()
+        );
     }
 }
