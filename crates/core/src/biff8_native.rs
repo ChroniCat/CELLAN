@@ -906,7 +906,7 @@ enum CellDiffValue {
 #[derive(Clone, Debug)]
 struct CellIncrementalDiff {
     value: CellDiffValue,
-    new_style: Option<CellStyle>,
+    new_style: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1349,8 +1349,8 @@ fn diff_sheet_incremental_with_equiv(
         }
     }
 
-    // 7. Cell style diffs (O(1) StyleEquiv lookup, zero 400k HashSet allocations).
-    let mut cell_style_diffs: HashMap<Pos, CellStyle> = HashMap::new();
+    // 7. Cell style diffs (O(1) StyleEquiv lookup, storing only u16 style IDs without cloning CellStyle).
+    let mut cell_style_diffs: HashMap<Pos, u16> = HashMap::new();
     let skip_identical_cell_styles = style_equiv.identity_same
         && base_wb.styles.len() == wb.styles.len()
         && before.styles == after.styles
@@ -1366,7 +1366,7 @@ fn diff_sheet_incremental_with_equiv(
                 None => after.style_of(pos.row, pos.col),
             };
             if !style_equiv.same(sid_b, sid_a) {
-                cell_style_diffs.insert((pos.row, pos.col), wb.styles.get(sid_a).clone());
+                cell_style_diffs.insert((pos.row, pos.col), sid_a);
             }
         }
         for (pos, &sid_a) in after.styles.iter() {
@@ -1377,7 +1377,7 @@ fn diff_sheet_incremental_with_equiv(
                     before.style_of(pos.row, pos.col)
                 };
                 if !style_equiv.same(sid_b, sid_a) {
-                    cell_style_diffs.insert((pos.row, pos.col), wb.styles.get(sid_a).clone());
+                    cell_style_diffs.insert((pos.row, pos.col), sid_a);
                 }
             }
         }
@@ -1387,7 +1387,7 @@ fn diff_sheet_incremental_with_equiv(
                 let sid_b = before.style_of(r, c);
                 let sid_a = after.style_of(r, c);
                 if !style_equiv.same(sid_b, sid_a) {
-                    cell_style_diffs.insert((r, c), wb.styles.get(sid_a).clone());
+                    cell_style_diffs.insert((r, c), sid_a);
                 }
             }
         }
@@ -2922,8 +2922,8 @@ fn apply_phase2_incremental(
         cell_coords.sort_unstable();
         for coord in cell_coords {
             let cd = &diff.cells[&coord];
-            let ixfe = if let Some(ref st) = cd.new_style {
-                let resolved = style_appender.resolve_or_append(st)?;
+            let ixfe = if let Some(sid) = cd.new_style {
+                let resolved = style_appender.resolve_or_append_style_id(&wb.styles, sid)?;
                 projected_styles[si].insert(coord, style_appender.projected_style(resolved));
                 Some(resolved)
             } else {

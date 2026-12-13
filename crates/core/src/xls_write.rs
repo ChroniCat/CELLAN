@@ -1050,6 +1050,51 @@ fn sheet_stream(
     } else {
         Vec::new()
     };
+    let can_parallel_bands = !sheet.has_formulas() && (sheet.len() + sheet.styles.len()) >= 16_384;
+    if can_parallel_bands {
+        let mut ensure_sid = |sid: u16| {
+            let index = usize::from(sid);
+            if index >= styles_cache.len() {
+                styles_cache.resize(index + 1, u16::MAX);
+            }
+            if styles_cache[index] == u16::MAX {
+                styles_cache[index] = tables.xf_for_id(style_table, sid);
+            }
+        };
+        ensure_sid(0);
+        for &sid in sheet.col_styles.values() {
+            ensure_sid(sid);
+        }
+        for &sid in sheet.row_styles.values() {
+            ensure_sid(sid);
+        }
+        sheet
+            .styles
+            .visit_column_style_runs(|_, _, _, sid| ensure_sid(sid));
+        let ro_cache: &[u16] = styles_cache.as_slice();
+        let mut cell_xf = |sid: u16| -> u16 {
+            ro_cache
+                .get(usize::from(sid))
+                .copied()
+                .filter(|&v| v != u16::MAX)
+                .unwrap_or(0x0F)
+        };
+        return sheet_stream_with_xf(
+            sheet,
+            sheet_index,
+            all_sheets,
+            Some((externs, names)),
+            books,
+            &mut cell_xf,
+            Some(ro_cache),
+            sst,
+            note_drawings,
+            calc_manual,
+            &cf_tail,
+            &table_tail,
+        );
+    }
+
     let mut cell_xf = |sid: u16| {
         let index = usize::from(sid);
         if index >= styles_cache.len() {
@@ -1067,12 +1112,30 @@ fn sheet_stream(
         Some((externs, names)),
         books,
         &mut cell_xf,
+        None,
         sst,
         note_drawings,
         calc_manual,
         &cf_tail,
         &table_tail,
     )
+}
+
+#[inline]
+fn style_column_get(sc: &crate::store::StyleColumn, ro: u32) -> Option<u16> {
+    match sc {
+        crate::store::StyleColumn::Uniform(id) => Some(*id),
+        crate::store::StyleColumn::Sparse { rows, ids } => {
+            let word = (ro / 64) as usize;
+            let bit = 1u64 << (ro % 64);
+            if (rows[word] & bit) == 0 {
+                return None;
+            }
+            let rank = rows[..word].iter().map(|w| w.count_ones()).sum::<u32>()
+                + (rows[word] & (bit - 1)).count_ones();
+            ids.get(rank as usize).copied()
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1083,13 +1146,22 @@ fn sheet_stream_with_xf(
     mut formula_env: Option<(&mut crate::xls_formula::Externs, &mut crate::xls_formula::NameSpace)>,
     books: &[crate::xls_formula::BookSheets],
     cell_xf: &mut dyn FnMut(u16) -> u16,
+    ro_xf_table: Option<&[u16]>,
     sst: &XlsSst<'_>,
     note_drawings: &notes::NoteDrawings,
     calc_manual: bool,
     cf_tail: &[u8],
     table_tail: &[u8],
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(256 + sheet.len().saturating_mul(14));
+    let use_parallel_bands = !sheet.has_formulas()
+        && ro_xf_table.is_some()
+        && (sheet.len() + sheet.styles.len()) >= 16_384;
+    // Avoid pre-allocating a full-size `out` buffer before parallel band chunks exist (cuts peak 2× RAM).
+    let mut out = Vec::with_capacity(if use_parallel_bands {
+        4096
+    } else {
+        256 + sheet.len().saturating_mul(14)
+    });
     {
         let s = begin_rec(&mut out, BOF);
         push_u16(&mut out, 0x0600);
@@ -1349,157 +1421,336 @@ fn sheet_stream_with_xf(
         run.clear();
     };
 
-    if !sheet.has_formulas() && sheet.styles.is_empty() && !has_axis_styles && sheet.len() >= 16_384 {
-        let default_xf = cell_xf(0);
-        let pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> =
-            sheet.cells().iter_pages().collect();
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .min(8);
-        let band_pages = (pages.len() / workers).max(8);
-        let bands: Vec<&[(u32, &std::sync::Arc<crate::store::Page>)]> =
-            pages.chunks(band_pages).collect();
-        let emit_band = |band: &[(u32, &std::sync::Arc<crate::store::Page>)]| -> Vec<u8> {
-            let mut local = Vec::with_capacity(band.len().saturating_mul(2048));
-            let mut run: Vec<(u16, u32)> = Vec::with_capacity(64);
-            let mut run_row = 0u32;
-            let mut run_start_col = 0u32;
-            let mut run_next_col = 0u32;
-            let mut cols: Vec<(u32, &crate::store::ColSlab)> = Vec::new();
-            for &(pi, page) in band {
-                let base_row = pi * crate::store::PAGE_ROWS;
-                cols.clear();
-                for (c, slab) in page.cols.iter_entries() {
-                    cols.push((c, slab.as_ref()));
+    if use_parallel_bands && let Some(xf_table) = ro_xf_table {
+        let ro_xf = |sid: u16| -> u16 {
+            xf_table
+                .get(usize::from(sid))
+                .copied()
+                .filter(|&v| v != u16::MAX)
+                .unwrap_or(0x0F)
+        };
+        let default_xf = ro_xf(0);
+        let emit_cell_view = |local: &mut Vec<u8>,
+                              run: &mut Vec<(u16, u32)>,
+                              run_row: &mut u32,
+                              run_start_col: &mut u32,
+                              run_next_col: &mut u32,
+                              r: u32,
+                              c: u32,
+                              xf: u16,
+                              view: crate::store::CellView<'_>| {
+            match view {
+                crate::store::CellView::Number(n) => {
+                    if let Some(rk) = encode_rk(n) {
+                        if !run.is_empty() && (r != *run_row || c != *run_next_col) {
+                            flush_mulrk(local, run, *run_row, *run_start_col);
+                        }
+                        if run.is_empty() {
+                            *run_row = r;
+                            *run_start_col = c;
+                        }
+                        run.push((xf, rk));
+                        *run_next_col = c + 1;
+                    } else {
+                        flush_mulrk(local, run, *run_row, *run_start_col);
+                        let s = begin_rec(local, NUMBER);
+                        push_u16(local, r as u16);
+                        push_u16(local, c as u16);
+                        push_u16(local, xf);
+                        local.extend_from_slice(&n.to_le_bytes());
+                        end_rec(local, s);
+                    }
                 }
-                if cols.is_empty() {
-                    continue;
-                }
-                for ro in 0..crate::store::PAGE_ROWS {
-                    let r = base_row + ro;
-                    for &(c, slab) in &cols {
-                        let Some(view) = slab.get_view(ro) else {
+                crate::store::CellView::Value(val)
+                | crate::store::CellView::Cell(crate::Cell { value: val, .. }) => match val {
+                    Value::Number(n) => {
+                        if let Some(rk) = encode_rk(*n) {
+                            if !run.is_empty() && (r != *run_row || c != *run_next_col) {
+                                flush_mulrk(local, run, *run_row, *run_start_col);
+                            }
+                            if run.is_empty() {
+                                *run_row = r;
+                                *run_start_col = c;
+                            }
+                            run.push((xf, rk));
+                            *run_next_col = c + 1;
+                        } else {
+                            flush_mulrk(local, run, *run_row, *run_start_col);
+                            let s = begin_rec(local, NUMBER);
+                            push_u16(local, r as u16);
+                            push_u16(local, c as u16);
+                            push_u16(local, xf);
+                            local.extend_from_slice(&n.to_le_bytes());
+                            end_rec(local, s);
+                        }
+                    }
+                    Value::Text(t) => {
+                        flush_mulrk(local, run, *run_row, *run_start_col);
+                        if let Some(sst_idx) = sst.get(sheet_index, r, c, t) {
+                            let s = begin_rec(local, LABELSST);
+                            push_u16(local, r as u16);
+                            push_u16(local, c as u16);
+                            push_u16(local, xf);
+                            push_u32(local, sst_idx);
+                            end_rec(local, s);
+                        } else {
+                            let s = begin_rec(local, LABEL);
+                            push_u16(local, r as u16);
+                            push_u16(local, c as u16);
+                            push_u16(local, xf);
+                            push_unicode_str(local, t);
+                            end_rec(local, s);
+                        }
+                    }
+                    Value::Bool(v) => {
+                        flush_mulrk(local, run, *run_row, *run_start_col);
+                        let s = begin_rec(local, BOOLERR);
+                        push_u16(local, r as u16);
+                        push_u16(local, c as u16);
+                        push_u16(local, xf);
+                        local.push(if *v { 1 } else { 0 });
+                        local.push(0);
+                        end_rec(local, s);
+                    }
+                    Value::Error(e) => {
+                        flush_mulrk(local, run, *run_row, *run_start_col);
+                        let s = begin_rec(local, BOOLERR);
+                        push_u16(local, r as u16);
+                        push_u16(local, c as u16);
+                        push_u16(local, xf);
+                        local.push(biff_error_code(*e));
+                        local.push(1);
+                        end_rec(local, s);
+                    }
+                    Value::Empty => {}
+                },
+            }
+        };
+
+        let workers = crate::formula::pool::max_workers().min(8).max(1);
+        if sheet.styles.is_empty() && !has_axis_styles {
+            let pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> =
+                sheet.cells().iter_pages().collect();
+            let band_pages = (pages.len() / workers).max(8);
+            let bands: Vec<&[(u32, &std::sync::Arc<crate::store::Page>)]> =
+                pages.chunks(band_pages).collect();
+            let emit_unstyled_band =
+                |band: &[(u32, &std::sync::Arc<crate::store::Page>)], local: &mut Vec<u8>| {
+                    let mut run: Vec<(u16, u32)> = Vec::with_capacity(64);
+                    let mut run_row = 0u32;
+                    let mut run_start_col = 0u32;
+                    let mut run_next_col = 0u32;
+                    let mut cols: Vec<(u32, &crate::store::ColSlab)> = Vec::new();
+                    for &(pi, page) in band {
+                        let base_row = pi * crate::store::PAGE_ROWS;
+                        cols.clear();
+                        for (c, slab) in page.cols.iter_entries() {
+                            cols.push((c, slab.as_ref()));
+                        }
+                        if cols.is_empty() {
                             continue;
-                        };
-                        match view {
-                            crate::store::CellView::Number(n) => {
-                                if let Some(rk) = encode_rk(n) {
-                                    if !run.is_empty() && (r != run_row || c != run_next_col) {
-                                        flush_mulrk(&mut local, &mut run, run_row, run_start_col);
-                                    }
-                                    if run.is_empty() {
-                                        run_row = r;
-                                        run_start_col = c;
-                                    }
-                                    run.push((default_xf, rk));
-                                    run_next_col = c + 1;
-                                } else {
-                                    flush_mulrk(&mut local, &mut run, run_row, run_start_col);
-                                    let s = begin_rec(&mut local, NUMBER);
-                                    push_u16(&mut local, r as u16);
-                                    push_u16(&mut local, c as u16);
-                                    push_u16(&mut local, default_xf);
-                                    local.extend_from_slice(&n.to_le_bytes());
-                                    end_rec(&mut local, s);
+                        }
+                        for (w_idx, &word_mask) in page.row_mask.iter().enumerate() {
+                            let mut bits = word_mask;
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ro = (w_idx as u32) * 64 + tz;
+                                let r = base_row + ro;
+                                for &(c, slab) in &cols {
+                                    let Some(view) = slab.get_view(ro) else {
+                                        continue;
+                                    };
+                                    emit_cell_view(
+                                        local,
+                                        &mut run,
+                                        &mut run_row,
+                                        &mut run_start_col,
+                                        &mut run_next_col,
+                                        r,
+                                        c,
+                                        default_xf,
+                                        view,
+                                    );
                                 }
                             }
-                            crate::store::CellView::Value(val)
-                            | crate::store::CellView::Cell(crate::Cell { value: val, .. }) => {
-                                match val {
-                                    Value::Number(n) => {
-                                        if let Some(rk) = encode_rk(*n) {
-                                            if !run.is_empty() && (r != run_row || c != run_next_col) {
-                                                flush_mulrk(&mut local, &mut run, run_row, run_start_col);
-                                            }
-                                            if run.is_empty() {
-                                                run_row = r;
-                                                run_start_col = c;
-                                            }
-                                            run.push((default_xf, rk));
-                                            run_next_col = c + 1;
-                                        } else {
-                                            flush_mulrk(&mut local, &mut run, run_row, run_start_col);
-                                            let s = begin_rec(&mut local, NUMBER);
-                                            push_u16(&mut local, r as u16);
-                                            push_u16(&mut local, c as u16);
-                                            push_u16(&mut local, default_xf);
-                                            local.extend_from_slice(&n.to_le_bytes());
-                                            end_rec(&mut local, s);
-                                        }
+                        }
+                    }
+                    flush_mulrk(local, &mut run, run_row, run_start_col);
+                };
+            if bands.len() >= 2 {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let slots: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..bands.len())
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect();
+                crate::formula::pool::run_parallel(bands.len().min(workers), |_| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= bands.len() {
+                        break;
+                    }
+                    let mut buf = Vec::with_capacity(bands[idx].len().saturating_mul(2048));
+                    emit_unstyled_band(bands[idx], &mut buf);
+                    *slots[idx].lock().unwrap() = Some(buf);
+                });
+                let chunks: Vec<Vec<u8>> = slots
+                    .into_iter()
+                    .map(|s| s.into_inner().unwrap().unwrap_or_default())
+                    .collect();
+                let total: usize = chunks.iter().map(Vec::len).sum();
+                out.reserve_exact(total + 512);
+                for chunk in chunks {
+                    out.extend_from_slice(&chunk);
+                }
+            } else if let Some(&band) = bands.first() {
+                out.reserve_exact(sheet.len().saturating_mul(14));
+                emit_unstyled_band(band, &mut out);
+            }
+        } else {
+            // Parallel banding for styled sheets (explicit cell styles, row_styles, col_styles, and styled BLANKs).
+            let mut all_pages: Vec<u32> = sheet
+                .cells()
+                .iter_pages()
+                .map(|(p, _)| p)
+                .chain(sheet.styles.iter_pages().map(|(p, _)| p))
+                .collect();
+            all_pages.sort_unstable();
+            all_pages.dedup();
+            let band_pages = (all_pages.len() / workers).max(8);
+            let bands: Vec<&[u32]> = all_pages.chunks(band_pages).collect();
+            let has_row_styles = !sheet.row_styles.is_empty();
+            let has_col_styles = !sheet.col_styles.is_empty();
+
+            let emit_styled_band = |band: &[u32], local: &mut Vec<u8>| {
+                let mut run: Vec<(u16, u32)> = Vec::with_capacity(64);
+                let mut run_row = 0u32;
+                let mut run_start_col = 0u32;
+                let mut run_next_col = 0u32;
+                let mut merged_cols: Vec<u32> = Vec::new();
+                let mut col_views: Vec<(
+                    u32,
+                    Option<&crate::store::ColSlab>,
+                    Option<&crate::store::StyleColumn>,
+                    Option<u16>,
+                )> = Vec::new();
+                for &pi in band {
+                    let base_row = pi * crate::store::PAGE_ROWS;
+                    let page = sheet.cells().page(pi);
+                    let style_page = sheet.styles.page(pi);
+                    merged_cols.clear();
+                    if let Some(p) = page {
+                        merged_cols.extend(p.iter_nonempty_cols(0, u32::MAX));
+                    }
+                    if let Some(sp) = style_page {
+                        merged_cols.extend(sp.iter_nonempty_cols(0, u32::MAX));
+                    }
+                    if merged_cols.is_empty() {
+                        continue;
+                    }
+                    merged_cols.sort_unstable();
+                    merged_cols.dedup();
+                    let mut row_words = page.map_or([0u64; 4], |p| p.row_mask);
+                    col_views.clear();
+                    for &c in &merged_cols {
+                        let slab = page.and_then(|p| p.cols.get(c)).map(std::sync::Arc::as_ref);
+                        let sc = style_page
+                            .and_then(|sp| sp.get_col(c))
+                            .map(std::sync::Arc::as_ref);
+                        if let Some(sc) = sc {
+                            match sc {
+                                crate::store::StyleColumn::Uniform(_) => row_words = [u64::MAX; 4],
+                                crate::store::StyleColumn::Sparse { rows, .. } => {
+                                    for w in 0..4 {
+                                        row_words[w] |= rows[w];
                                     }
-                                    Value::Text(t) => {
-                                        flush_mulrk(&mut local, &mut run, run_row, run_start_col);
-                                        if let Some(sst_idx) = sst.get(sheet_index, r, c, t) {
-                                            let s = begin_rec(&mut local, LABELSST);
-                                            push_u16(&mut local, r as u16);
-                                            push_u16(&mut local, c as u16);
-                                            push_u16(&mut local, default_xf);
-                                            push_u32(&mut local, sst_idx);
-                                            end_rec(&mut local, s);
-                                        } else {
-                                            let s = begin_rec(&mut local, LABEL);
-                                            push_u16(&mut local, r as u16);
-                                            push_u16(&mut local, c as u16);
-                                            push_u16(&mut local, default_xf);
-                                            push_unicode_str(&mut local, t);
-                                            end_rec(&mut local, s);
-                                        }
+                                }
+                            }
+                        }
+                        let col_xf = if has_col_styles {
+                            sheet.col_styles.get(&c).copied().map(ro_xf)
+                        } else {
+                            None
+                        };
+                        col_views.push((c, slab, sc, col_xf));
+                    }
+                    for (w_idx, &word_mask) in row_words.iter().enumerate() {
+                        let mut bits = word_mask;
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let ro = (w_idx as u32) * 64 + tz;
+                            let r = base_row + ro;
+                            let row_xf = if has_row_styles {
+                                sheet.row_styles.get(&r).copied().map(ro_xf)
+                            } else {
+                                None
+                            };
+                            for &(c, slab_opt, sc_opt, col_xf) in &col_views {
+                                let cell_view = slab_opt.and_then(|slab| slab.get_view(ro));
+                                let explicit_sid = sc_opt.and_then(|sc| style_column_get(sc, ro));
+                                if cell_view.is_none() && explicit_sid.is_none() {
+                                    continue;
+                                }
+                                let xf = match explicit_sid {
+                                    Some(sid) => ro_xf(sid),
+                                    None => row_xf.or(col_xf).unwrap_or(default_xf),
+                                };
+                                match cell_view {
+                                    None => {
+                                        flush_mulrk(local, &mut run, run_row, run_start_col);
+                                        let s = begin_rec(local, BLANK);
+                                        push_u16(local, r as u16);
+                                        push_u16(local, c as u16);
+                                        push_u16(local, xf);
+                                        end_rec(local, s);
                                     }
-                                    Value::Bool(v) => {
-                                        flush_mulrk(&mut local, &mut run, run_row, run_start_col);
-                                        let s = begin_rec(&mut local, BOOLERR);
-                                        push_u16(&mut local, r as u16);
-                                        push_u16(&mut local, c as u16);
-                                        push_u16(&mut local, default_xf);
-                                        local.push(if *v { 1 } else { 0 });
-                                        local.push(0);
-                                        end_rec(&mut local, s);
+                                    Some(view) => {
+                                        emit_cell_view(
+                                            local,
+                                            &mut run,
+                                            &mut run_row,
+                                            &mut run_start_col,
+                                            &mut run_next_col,
+                                            r,
+                                            c,
+                                            xf,
+                                            view,
+                                        );
                                     }
-                                    Value::Error(e) => {
-                                        flush_mulrk(&mut local, &mut run, run_row, run_start_col);
-                                        let s = begin_rec(&mut local, BOOLERR);
-                                        push_u16(&mut local, r as u16);
-                                        push_u16(&mut local, c as u16);
-                                        push_u16(&mut local, default_xf);
-                                        local.push(biff_error_code(*e));
-                                        local.push(1);
-                                        end_rec(&mut local, s);
-                                    }
-                                    Value::Empty => {}
                                 }
                             }
                         }
                     }
                 }
-            }
-            flush_mulrk(&mut local, &mut run, run_row, run_start_col);
-            local
-        };
-        let chunks: Vec<Vec<u8>> = if bands.len() >= 2 {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..bands.len())
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-            crate::formula::pool::run_parallel(bands.len().min(workers), |_| loop {
-                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if idx >= bands.len() {
-                    break;
+                flush_mulrk(local, &mut run, run_row, run_start_col);
+            };
+
+            if bands.len() >= 2 {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let slots: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..bands.len())
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect();
+                crate::formula::pool::run_parallel(bands.len().min(workers), |_| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= bands.len() {
+                        break;
+                    }
+                    let mut buf = Vec::with_capacity(bands[idx].len().saturating_mul(2048));
+                    emit_styled_band(bands[idx], &mut buf);
+                    *slots[idx].lock().unwrap() = Some(buf);
+                });
+                let chunks: Vec<Vec<u8>> = slots
+                    .into_iter()
+                    .map(|s| s.into_inner().unwrap().unwrap_or_default())
+                    .collect();
+                let total: usize = chunks.iter().map(Vec::len).sum();
+                out.reserve_exact(total + 512);
+                for chunk in chunks {
+                    out.extend_from_slice(&chunk);
                 }
-                let buf = emit_band(bands[idx]);
-                *slots[idx].lock().unwrap() = Some(buf);
-            });
-            slots
-                .into_iter()
-                .map(|s| s.into_inner().unwrap().unwrap_or_default())
-                .collect()
-        } else {
-            bands.into_iter().map(emit_band).collect()
-        };
-        let total: usize = chunks.iter().map(Vec::len).sum();
-        out.reserve(total);
-        for chunk in chunks {
-            out.extend_from_slice(&chunk);
+            } else if let Some(&band) = bands.first() {
+                out.reserve_exact((sheet.len() + sheet.styles.len()).saturating_mul(14));
+                emit_styled_band(band, &mut out);
+            }
         }
     } else {
     for (cref, cell, explicit_sid) in sheet.iter_with_styles() {
@@ -2147,9 +2398,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         }
 
         let mut results: Vec<Option<Vec<u8>>> = (0..wb.sheets.len()).map(|_| None).collect();
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let workers = crate::formula::pool::max_workers()
             .min(12)
             .min(parallel_indices.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -2162,40 +2411,35 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         let books_ref = &books;
         let sst_ref = &sst;
         let note_drawings_ref = &note_drawings;
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                let next_idx = &next_idx;
-                let par_out = &par_out;
-                s.spawn(move || loop {
-                    let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if pos >= parallel_indices_ref.len() {
-                        break;
-                    }
-                    let si = parallel_indices_ref[pos];
-                    let sh = &wb.sheets[si];
-                    let mut ro_xf = |sid: u16| -> u16 {
-                        cache_ro
-                            .get(usize::from(sid))
-                            .copied()
-                            .filter(|&v| v != u16::MAX)
-                            .unwrap_or(0x0F)
-                    };
-                    let res = sheet_stream_with_xf(
-                        sh,
-                        si,
-                        sheet_names_ref,
-                        None,
-                        books_ref,
-                        &mut ro_xf,
-                        sst_ref,
-                        note_drawings_ref,
-                        wb.calc_manual,
-                        &[],
-                        &[],
-                    );
-                    *par_out[pos].lock().unwrap() = Some(res);
-                });
+        crate::formula::pool::run_parallel(workers, |_| loop {
+            let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if pos >= parallel_indices_ref.len() {
+                break;
             }
+            let si = parallel_indices_ref[pos];
+            let sh = &wb.sheets[si];
+            let mut ro_xf = |sid: u16| -> u16 {
+                cache_ro
+                    .get(usize::from(sid))
+                    .copied()
+                    .filter(|&v| v != u16::MAX)
+                    .unwrap_or(0x0F)
+            };
+            let res = sheet_stream_with_xf(
+                sh,
+                si,
+                sheet_names_ref,
+                None,
+                books_ref,
+                &mut ro_xf,
+                Some(cache_ro.as_slice()),
+                sst_ref,
+                note_drawings_ref,
+                wb.calc_manual,
+                &[],
+                &[],
+            );
+            *par_out[pos].lock().unwrap() = Some(res);
         });
         for (pos, &si) in parallel_indices.iter().enumerate() {
             let s = &wb.sheets[si];
@@ -2437,7 +2681,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
     let mut stream = g;
     let target_cap = (base as usize).max(4096);
     if target_cap > stream.capacity() {
-        stream.reserve(target_cap - stream.len());
+        stream.reserve_exact(target_cap - stream.len());
     }
     for s in sheets {
         stream.extend_from_slice(&s);
@@ -3066,6 +3310,165 @@ mod tests {
         assert_eq!(re_b.tables[0].name, "ValidTableB");
         assert_eq!(re_b.tables[0].range, (0, 8, 1, 9));
         assert_eq!(re_b.tables[0].style_name, "TableStyleMedium9");
+    }
+
+    #[test]
+    fn styled_parallel_banding_matches_sequential_bytes_and_roundtrips_styles() {
+        use crate::model::Cell;
+        let mut wb = Workbook::new_blank();
+        let s_bold = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            color: [180, 0, 0],
+            format: "#,##0.00".into(),
+            ..Default::default()
+        });
+        let s_row = wb.styles.intern(crate::style::CellStyle {
+            italic: true,
+            fill: Some([230, 240, 255]),
+            ..Default::default()
+        });
+        let s_col = wb.styles.intern(crate::style::CellStyle {
+            halign: 2,
+            format: "0.00%".into(),
+            ..Default::default()
+        });
+        let s_uniform = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            halign: 1,
+            ..Default::default()
+        });
+        let s_blank = wb.styles.intern(crate::style::CellStyle {
+            fill: Some([255, 250, 200]),
+            ..Default::default()
+        });
+
+        let sh = &mut wb.sheets[0];
+        // 2,500 rows × 8 cols = 20,000 cells (>= 16,384 threshold across 10 pages -> multiple parallel bands)
+        sh.col_styles.insert(2, s_col);
+        for r in 0..2_500u32 {
+            if r % 10 == 0 {
+                sh.row_styles.insert(r, s_row);
+            }
+            sh.set(r, 0, Cell { value: Value::Number(r as f64), formula: None }); // RK int
+            sh.set(r, 1, Cell { value: Value::Number(r as f64 + 0.123456789), formula: None }); // IEEE float
+            sh.set(r, 2, Cell { value: Value::Number((r % 100) as f64 / 100.0), formula: None }); // inherits col_style (or row_style on r%10==0)
+            sh.set(r, 3, Cell { value: Value::Text(format!("ROW-{}", r % 17).into()), formula: None });
+            sh.set(r, 4, Cell { value: Value::Bool(r % 2 == 0), formula: None });
+            sh.set(r, 5, Cell { value: Value::Error(crate::formula::ErrKind::Div0), formula: None });
+            sh.set(r, 6, Cell { value: Value::Number((r * 3) as f64), formula: None });
+            sh.set(r, 7, Cell { value: Value::Number((r * 5) as f64), formula: None });
+            if r % 7 == 0 {
+                sh.set_style(r, 0, s_bold);
+            }
+            if r % 13 == 0 {
+                // Styled empty cell -> BLANK record with explicit style
+                sh.set_style(r, 8, s_blank);
+            }
+        }
+        // Create a Uniform StyleColumn on col 6 across an entire 256-row page (rows 256..512)
+        for r in 256..512u32 {
+            sh.set_style(r, 6, s_uniform);
+        }
+
+        // Compare parallel styled banding stream vs sequential stream byte-for-byte!
+        let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+        let books: Vec<crate::xls_formula::BookSheets> = Vec::new();
+        let mut tables = Tables::new();
+        let sst = XlsSst::from_workbook(&wb, &mut tables).unwrap();
+        let mut styles_cache = Vec::new();
+        let mut xf_table = vec![u16::MAX; wb.styles.len()];
+        for sid in 0..wb.styles.len() {
+            xf_table[sid] = tables.xf_for_id(&wb.styles, sid as u16);
+        }
+        let note_drawings = notes::NoteDrawings::new(&wb).unwrap();
+        let mut externs = crate::xls_formula::Externs::default();
+        let mut names = crate::xls_formula::NameSpace::default();
+        let mut par_xf = |sid: u16| xf_table[usize::from(sid)];
+        let par_bytes = sheet_stream_with_xf(
+            &wb.sheets[0],
+            0,
+            &sheet_names,
+            None,
+            &books,
+            &mut par_xf,
+            Some(&xf_table),
+            &sst,
+            &note_drawings,
+            false,
+            &[],
+            &[],
+        )
+        .expect("parallel styled sheet_stream must succeed");
+
+        let mut next_table_id = 1u32;
+        let mut seen_table_names = std::collections::HashSet::new();
+        let seq_bytes = sheet_stream(
+            &wb.sheets[0],
+            0,
+            &sheet_names,
+            &mut externs,
+            &mut names,
+            &books,
+            &wb.styles,
+            &mut tables,
+            &mut styles_cache,
+            &sst,
+            &note_drawings,
+            false,
+            &mut next_table_id,
+            &mut seen_table_names,
+        )
+        .expect("sheet_stream must succeed");
+        // Also compare directly against forced-sequential `ro_xf_table: None`.
+        let mut seq_xf = |sid: u16| xf_table[usize::from(sid)];
+        let forced_seq_bytes = sheet_stream_with_xf(
+            &wb.sheets[0],
+            0,
+            &sheet_names,
+            Some((&mut externs, &mut names)),
+            &books,
+            &mut seq_xf,
+            None,
+            &sst,
+            &note_drawings,
+            false,
+            &[],
+            &[],
+        )
+        .expect("forced sequential sheet_stream_with_xf must succeed");
+        assert_eq!(par_bytes, forced_seq_bytes, "styled parallel banding must match sequential BIFF8 stream byte-for-byte");
+        assert_eq!(par_bytes, seq_bytes);
+
+        // Full .xls write + reload roundtrip check on values & style precedence (explicit > row > col > 0)
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("styled_parallel.xls");
+        write(&path, &wb).expect("xls_write::write must succeed");
+        let (re, diag) = crate::xlsx::load_diag(&path).expect("reload styled_parallel.xls");
+        assert!(!diag.has_fatal(), "fatal load diagnostics: {:?}", diag.problems);
+        let rsh = &re.sheets[0];
+        assert_eq!(rsh.value(0, 0), Value::Number(0.0));
+        match rsh.value(1000, 1) {
+            Value::Number(n) => assert!((n - 1000.123456789).abs() < 1e-9),
+            other => panic!("expected IEEE float at (1000, 1), got {other:?}"),
+        }
+        assert_eq!(rsh.value(1234, 3), Value::Text(format!("ROW-{}", 1234 % 17).into()));
+        assert_eq!(rsh.value(2499, 4), Value::Bool(false));
+        assert_eq!(rsh.value(2499, 5), Value::Error(crate::formula::ErrKind::Div0));
+        // Explicit cell style wins over row_style at (0, 0)
+        let st_0_0 = re.styles.get(rsh.style_of(0, 0));
+        assert!(st_0_0.bold && st_0_0.format == "#,##0.00");
+        // Row style wins over col_style at (10, 2)
+        let st_10_2 = re.styles.get(rsh.style_of(10, 2));
+        assert!(st_10_2.italic && st_10_2.fill.is_some());
+        // Col style applies at (11, 2)
+        let st_11_2 = re.styles.get(rsh.style_of(11, 2));
+        assert_eq!(st_11_2.format, "0.00%");
+        // Uniform page style on col 6 row 300
+        let st_300_6 = re.styles.get(rsh.style_of(300, 6));
+        assert!(st_300_6.bold && st_300_6.halign == 1);
+        // Styled blank cell at (13, 8)
+        assert!(rsh.get(13, 8).is_none());
+        assert!(re.styles.get(rsh.style_of(13, 8)).fill.is_some());
     }
 
 }

@@ -276,67 +276,10 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     );
     let (sheets, _, _, _) = format::parts(&mut zip)?;
     let mut replaced = HashMap::new();
-    let mut sst = if zip.index_for_name("xl/sharedStrings.bin").is_some() {
-        read(&mut zip, "xl/sharedStrings.bin")?
-    } else {
-        Vec::new()
-    };
-    let mut shared = Shared {
-        can_replace: crate::office_compat::inspect(source).is_ok(),
-        ..Default::default()
-    };
-    let mut originals = HashMap::<String, u32>::new();
-    let mut pos = 0;
-    while let Some((id, r)) = next(&sst, &mut pos)? {
-        if id == 0x9f && r.len() == 8 {
-            shared.total = usize::try_from(word(&sst, r.start))?;
-        }
-        if id == 0x13 {
-            let entry = plain_string(&sst[r]);
-            if let Some(value) = &entry {
-                originals
-                    .entry(value.clone())
-                    .or_insert(u32::try_from(shared.plain.len())?);
-            }
-            shared.plain.push(entry.is_some());
-        }
-    }
-    // Reserve all original strings requested by edits up front, independent of
-    // iteration order (including swaps). Never rewrite a reserved item's text.
-    for (before, after) in base.sheets.iter().zip(&wb.sheets) {
-        for (pos, cell) in after.iter() {
-            if let Value::Text(text) = &cell.value
-                && before
-                    .get(pos.row, pos.col)
-                    .is_some_and(|old| old.value != cell.value)
-                && let Some(&id) = originals.get(text.as_ref())
-            {
-                shared.reserved.insert(id);
-                shared.indices.insert(text.to_string(), id);
-            }
-        }
-    }
-    shared.uses = vec![0; shared.plain.len()];
-    if !sst.is_empty() {
-        for part in sheets.values() {
-            let source = read(&mut zip, part)?;
-            let mut at = 0;
-            while let Some((id, r)) = next(&source, &mut at)? {
-                if id == 7
-                    && r.len() == 12
-                    && let Some(count) = shared.uses.get_mut(word(&source, r.start + 8) as usize)
-                {
-                    *count += 1;
-                }
-            }
-        }
-    }
-    let refs_counted = shared
-        .uses
-        .iter()
-        .map(|&count| u64::from(count))
-        .sum::<u64>()
-        == shared.total as u64;
+
+    // First validate workbook.bin protection & calc mode (tiny part) and collect
+    // per-sheet diffs in memory so unmodified sheets are never decompressed when
+    // no text cells changed.
     let mut book = read(&mut zip, "xl/workbook.bin")?;
     let mut pos = 0;
     let mut calc = None;
@@ -353,7 +296,9 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             calc = Some(r);
         }
     }
-    let mut changed_input = false;
+
+    let mut per_sheet_changes: Vec<(String, HashMap<(u32, u32), crate::Cell>)> = Vec::new();
+    let mut has_text_edits = false;
     for (before, after) in base.sheets.iter().zip(&wb.sheets) {
         ensure!(
             super::super::biff8::same_sheet_metadata(before, after) && after.protection.is_none(),
@@ -365,14 +310,94 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             let old = before.get(p.row, p.col).context("只能写回原有单元格")?;
             ensure!(c.formula == old.formula, "尚不支持重写 XLSB 公式");
             if c.value != old.value {
+                if c.formula.is_none() && matches!(c.value, Value::Text(_)) {
+                    has_text_edits = true;
+                }
                 changes.insert((p.row, p.col), c.into_owned());
             }
         }
-        if changes.is_empty() {
-            continue;
+        if !changes.is_empty() {
+            let part = sheets.get(&after.name).context("缺少工作表关系")?.clone();
+            per_sheet_changes.push((part, changes));
         }
-        let part = sheets.get(&after.name).context("缺少工作表关系")?;
-        let mut data = read(&mut zip, part)?;
+    }
+
+    let mut sst = Vec::new();
+    let mut shared = Shared::default();
+    let mut refs_counted = true;
+    let mut decompressed_modified: HashMap<String, Vec<u8>> = HashMap::new();
+
+    if has_text_edits {
+        sst = if zip.index_for_name("xl/sharedStrings.bin").is_some() {
+            read(&mut zip, "xl/sharedStrings.bin")?
+        } else {
+            Vec::new()
+        };
+        shared.can_replace = crate::office_compat::inspect(source).is_ok();
+        let mut originals = HashMap::<String, u32>::new();
+        let mut pos = 0;
+        while let Some((id, r)) = next(&sst, &mut pos)? {
+            if id == 0x9f && r.len() == 8 {
+                shared.total = usize::try_from(word(&sst, r.start))?;
+            }
+            if id == 0x13 {
+                let entry = plain_string(&sst[r]);
+                if let Some(value) = &entry {
+                    originals
+                        .entry(value.clone())
+                        .or_insert(u32::try_from(shared.plain.len())?);
+                }
+                shared.plain.push(entry.is_some());
+            }
+        }
+        // Reserve all original strings requested by edits up front, independent of
+        // iteration order (including swaps). Never rewrite a reserved item's text.
+        for (_, changes) in &per_sheet_changes {
+            for cell in changes.values() {
+                if let Value::Text(text) = &cell.value
+                    && let Some(&id) = originals.get(text.as_ref())
+                {
+                    shared.reserved.insert(id);
+                    shared.indices.insert(text.to_string(), id);
+                }
+            }
+        }
+        shared.uses = vec![0; shared.plain.len()];
+        if !sst.is_empty() {
+            let modified_parts: HashSet<&str> = per_sheet_changes
+                .iter()
+                .map(|(part, _)| part.as_str())
+                .collect();
+            for part in sheets.values() {
+                let source = read(&mut zip, part)?;
+                let mut at = 0;
+                while let Some((id, r)) = next(&source, &mut at)? {
+                    if id == 7
+                        && r.len() == 12
+                        && let Some(count) = shared.uses.get_mut(word(&source, r.start + 8) as usize)
+                    {
+                        *count += 1;
+                    }
+                }
+                if modified_parts.contains(part.as_str()) {
+                    decompressed_modified.insert(part.clone(), source);
+                }
+            }
+        }
+        refs_counted = shared
+            .uses
+            .iter()
+            .map(|&count| u64::from(count))
+            .sum::<u64>()
+            == shared.total as u64;
+    }
+
+    let mut changed_input = false;
+    for (part, mut changes) in per_sheet_changes {
+        let mut data = match decompressed_modified.remove(&part) {
+            Some(buf) => buf,
+            None => read(&mut zip, &part)?,
+        };
         let mut pos = 0;
         let mut row = u32::MAX;
         while let Some((id, r)) = next(&data, &mut pos)? {
@@ -421,7 +446,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             }
         }
         ensure!(changes.is_empty(), "现有单元格没有匹配的 BIFF12 记录");
-        replaced.insert(part.clone(), data);
+        replaced.insert(part, data);
     }
     if changed_input {
         let calc = calc.context("缺少工作簿计算配置")?;
@@ -443,7 +468,10 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         std::fs::copy(source, staged)?;
         return digest(staged);
     }
-    let mut out = zip::ZipWriter::new(File::create(staged)?);
+    let mut out = zip::ZipWriter::new(std::io::BufWriter::with_capacity(
+        256 * 1024,
+        File::create(staged)?,
+    ));
     out.set_raw_comment(zip.comment().into())?;
     // Older ZIP writers used this optional field; carry existing bytes through
     // without defining any new application metadata in it.
@@ -460,7 +488,11 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         }
     }
     ensure!(replaced.is_empty(), "待写部件未匹配");
-    out.finish()?.sync_all()?;
+    let file = out
+        .finish()?
+        .into_inner()
+        .map_err(|e| anyhow::Error::from(e.into_error()))?;
+    file.sync_all()?;
     let (verified, _) = load_xlsb(staged, wb.has_vba, None)?;
     for (expected, actual) in wb.sheets.iter().zip(&verified.sheets) {
         ensure!(
@@ -472,4 +504,111 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         );
     }
     digest(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn xlsb_native_stage_numeric_and_text_edits_roundtrip_with_buffered_zip() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let (orig_wb, _) = load_xlsb(&src, false, None).expect("load real.xlsb");
+        let dir = tempfile::tempdir().unwrap();
+
+        // Find an editable numeric cell (non-formula) and an editable plain text cell (non-formula).
+        let mut num_target = None;
+        let mut text_target = None;
+        for (si, sh) in orig_wb.sheets.iter().enumerate() {
+            for (pos, cell) in sh.iter() {
+                if cell.formula.is_some() {
+                    continue;
+                }
+                if num_target.is_none() && matches!(cell.value, Value::Number(_)) {
+                    num_target = Some((si, pos.row, pos.col));
+                }
+                if text_target.is_none() && matches!(cell.value, Value::Text(_)) {
+                    text_target = Some((si, pos.row, pos.col));
+                }
+            }
+        }
+
+        // 1. Numeric-only edit exercises the `!has_text_edits` fast path (skips sharedStrings.bin
+        //    and skips decompressing unmodified worksheets) + 256 KiB BufWriter ZipWriter.
+        if let Some((si, r, c)) = num_target {
+            let mut wb_num = orig_wb.clone();
+            wb_num.sheets[si].set(
+                r,
+                c,
+                crate::Cell {
+                    value: Value::Number(42.0),
+                    formula: None,
+                },
+            );
+            let out_num = dir.path().join("staged_num.xlsb");
+            let d = stage(&src, &out_num, &wb_num).expect("numeric-only XLSB stage must succeed");
+            assert_eq!(d, digest(&out_num).unwrap());
+            let (re_num, _) = load_xlsb(&out_num, false, None).unwrap();
+            assert_eq!(re_num.sheets[si].value(r, c), Value::Number(42.0));
+            assert_eq!(re_num.sheets.len(), orig_wb.sheets.len());
+        } else {
+            panic!("expected at least one numeric cell in real.xlsb");
+        }
+
+        // 2. Text edit exercises `has_text_edits` single-pass decompression cache + buffered ZipWriter.
+        if let Some((si, r, c)) = text_target {
+            let mut wb_txt = orig_wb.clone();
+            wb_txt.sheets[si].set(
+                r,
+                c,
+                crate::Cell {
+                    value: Value::Text("XLSB-Buffered-Edit-OK".into()),
+                    formula: None,
+                },
+            );
+            let out_txt = dir.path().join("staged_txt.xlsb");
+            let d = stage(&src, &out_txt, &wb_txt).expect("text XLSB stage must succeed");
+            assert_eq!(d, digest(&out_txt).unwrap());
+            let (re_txt, _) = load_xlsb(&out_txt, false, None).unwrap();
+            assert_eq!(
+                re_txt.sheets[si].value(r, c),
+                Value::Text("XLSB-Buffered-Edit-OK".into())
+            );
+        }
+
+        // 3. Boolean fixture edit also exercises `!has_text_edits` fast path.
+        let bool_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/boolean.xlsb");
+        let (mut bool_wb, _) = load_xlsb(&bool_src, false, None).expect("load boolean.xlsb");
+        let mut flipped = None;
+        for (si, sh) in bool_wb.sheets.iter().enumerate() {
+            for (pos, cell) in sh.iter() {
+                if cell.formula.is_none()
+                    && let Value::Bool(b) = cell.value
+                {
+                    flipped = Some((si, pos.row, pos.col, !b));
+                    break;
+                }
+            }
+            if flipped.is_some() {
+                break;
+            }
+        }
+        if let Some((si, r, c, next_b)) = flipped {
+            bool_wb.sheets[si].set(
+                r,
+                c,
+                crate::Cell {
+                    value: Value::Bool(next_b),
+                    formula: None,
+                },
+            );
+            let out_bool = dir.path().join("staged_bool.xlsb");
+            stage(&bool_src, &out_bool, &bool_wb).expect("boolean XLSB stage must succeed");
+            let (re_bool, _) = load_xlsb(&out_bool, false, None).unwrap();
+            assert_eq!(re_bool.sheets[si].value(r, c), Value::Bool(next_b));
+        }
+    }
 }

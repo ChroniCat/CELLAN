@@ -22,12 +22,14 @@ use catalog::{
     read_manifest, save_catalog, scan_object_disk_usage, summarize_doc, try_load_catalog,
     write_manifest_noclobber, write_manifest_replace,
 };
-use crypto::{open_lock_file, VaultKeys};
+use crypto::{open_lock_file, write_file_atomic_replace, VaultKeys};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
@@ -37,6 +39,240 @@ const STREAM_BUF_SIZE: usize = 256 * 1024;
 const CAPTURE_BUFFER_LIMIT: u64 = 16 * 1024 * 1024;
 const LARGE_WORKSHEET_BYTES: u64 = 2 * 1024 * 1024;
 const SMALL_PART_CDC_THRESHOLD: u64 = cdc::AVG_CHUNK_SIZE as u64;
+const DOC_META_INDEX_VERSION: u32 = 1;
+const DOC_META_INDEX_FILE: &str = ".meta-index.json";
+const DOC_META_INDEX_TMP_PREFIX: &str = ".meta-index.json.tmp-";
+const CHUNK_BATCH_SIZE: usize = 24;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DocMetaIndexEntry {
+    file_name: String,
+    file_len: u64,
+    modified_ns: u128,
+    meta: SnapshotMeta,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DocMetaIndex {
+    version: u32,
+    entries: Vec<DocMetaIndexEntry>,
+}
+
+#[inline]
+fn file_stamp(meta: &fs::Metadata) -> (u64, u128) {
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (len, mtime_ns)
+}
+
+enum PrefixScan {
+    Complete {
+        version: u32,
+        meta_range: Range<usize>,
+    },
+    NeedMore,
+    Fallback,
+}
+
+fn skip_json_ws(buf: &[u8], i: &mut usize) {
+    while *i < buf.len() && matches!(buf[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn skip_json_string(buf: &[u8], i: &mut usize) -> Option<Range<usize>> {
+    if *i >= buf.len() || buf[*i] != b'"' {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    while *i < buf.len() {
+        match buf[*i] {
+            b'\\' => {
+                if *i + 1 >= buf.len() {
+                    return None;
+                }
+                *i += 2;
+            }
+            b'"' => {
+                let end = *i;
+                *i += 1;
+                return Some(start..end);
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(buf: &[u8], i: &mut usize) -> Option<Range<usize>> {
+    skip_json_ws(buf, i);
+    if *i >= buf.len() {
+        return None;
+    }
+    let start = *i;
+    match buf[*i] {
+        b'"' => {
+            skip_json_string(buf, i)?;
+            Some(start..*i)
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while *i < buf.len() {
+                match buf[*i] {
+                    b'"' => {
+                        skip_json_string(buf, i)?;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        *i += 1;
+                        if depth == 0 {
+                            return Some(start..*i);
+                        }
+                    }
+                    _ => *i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            while *i < buf.len()
+                && !matches!(buf[*i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+            {
+                *i += 1;
+            }
+            if *i == buf.len() {
+                // Primitive token might be truncated at buffer boundary.
+                None
+            } else {
+                Some(start..*i)
+            }
+        }
+    }
+}
+
+fn scan_manifest_meta_prefix(buf: &[u8]) -> PrefixScan {
+    let mut i = 0usize;
+    skip_json_ws(buf, &mut i);
+    if i >= buf.len() {
+        return PrefixScan::NeedMore;
+    }
+    if buf[i] != b'{' {
+        return PrefixScan::Fallback;
+    }
+    i += 1;
+
+    let mut version: Option<u32> = None;
+    let mut meta_range: Option<Range<usize>> = None;
+
+    loop {
+        skip_json_ws(buf, &mut i);
+        if i >= buf.len() {
+            return PrefixScan::NeedMore;
+        }
+        if buf[i] == b'}' {
+            return PrefixScan::Fallback;
+        }
+        let Some(key_range) = skip_json_string(buf, &mut i) else {
+            return PrefixScan::NeedMore;
+        };
+        skip_json_ws(buf, &mut i);
+        if i >= buf.len() {
+            return PrefixScan::NeedMore;
+        }
+        if buf[i] != b':' {
+            return PrefixScan::Fallback;
+        }
+        i += 1;
+
+        let key = &buf[key_range];
+        if key == b"payload" {
+            // Payload appeared before meta/version; fall back to full read.
+            return PrefixScan::Fallback;
+        }
+        let Some(val_range) = skip_json_value(buf, &mut i) else {
+            return PrefixScan::NeedMore;
+        };
+        if key == b"version" {
+            let Ok(s) = std::str::from_utf8(&buf[val_range]) else {
+                return PrefixScan::Fallback;
+            };
+            let Ok(v) = s.parse::<u32>() else {
+                return PrefixScan::Fallback;
+            };
+            version = Some(v);
+        } else if key == b"meta" {
+            if buf[val_range.start] != b'{' {
+                return PrefixScan::Fallback;
+            }
+            meta_range = Some(val_range);
+        }
+
+        if let (Some(ver), Some(mr)) = (version, meta_range.clone()) {
+            return PrefixScan::Complete {
+                version: ver,
+                meta_range: mr,
+            };
+        }
+
+        skip_json_ws(buf, &mut i);
+        if i >= buf.len() {
+            return PrefixScan::NeedMore;
+        }
+        if buf[i] == b',' {
+            i += 1;
+        } else {
+            return PrefixScan::Fallback;
+        }
+    }
+}
+
+/// Fast header-only `.snap` metadata reader that skips the large `"payload"` chunk list while
+/// remaining 100% compatible with all legacy `.snap` files on disk.
+fn read_manifest_meta_fast(path: &Path) -> Result<SnapshotMeta, VaultError> {
+    const INIT_READ: usize = 8 * 1024;
+    const MAX_PREFIX_READ: usize = 256 * 1024;
+    let mut file = File::open(path)?;
+    let mut buf = Vec::with_capacity(INIT_READ);
+    let mut chunk = [0u8; INIT_READ];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        match scan_manifest_meta_prefix(&buf) {
+            PrefixScan::Complete {
+                version,
+                meta_range,
+            } => {
+                if version != MANIFEST_VERSION {
+                    return read_manifest(path).map(|m| m.meta);
+                }
+                if let Ok(meta) = serde_json::from_slice::<SnapshotMeta>(&buf[meta_range]) {
+                    return Ok(meta);
+                }
+                return read_manifest(path).map(|m| m.meta);
+            }
+            PrefixScan::NeedMore => {
+                if buf.len() >= MAX_PREFIX_READ {
+                    break;
+                }
+            }
+            PrefixScan::Fallback => break,
+        }
+    }
+    read_manifest(path).map(|m| m.meta)
+}
 
 trait CaptureReader: Read + Seek {}
 impl<T: Read + Seek> CaptureReader for T {}
@@ -379,10 +615,13 @@ fn parse_snap_ts_us(snap_id: &str) -> u128 {
 
 // Only trade part-level deduplication for a byte-exact first checkpoint when
 // chunking the package will process at most half the worksheet bytes. Retain
-// the ordinary ZIP content checks before publishing any object.
+// the ordinary ZIP content checks before publishing any object; when the source
+// bytes match the exact SHA-256 digest already verified by CELLAN's own load/save
+// pipeline (`skip_full_crc`), skip the redundant serial full-ZIP inflation pass.
 fn validate_large_package<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     package_bytes: u64,
+    skip_full_crc: bool,
 ) -> Result<bool, VaultError> {
     let mut worksheet_bytes = 0u64;
     for i in 0..zip.len() {
@@ -401,6 +640,9 @@ fn validate_large_package<R: Read + Seek>(
     }
     if worksheet_bytes < LARGE_WORKSHEET_BYTES || package_bytes > worksheet_bytes / 2 {
         return Ok(false);
+    }
+    if skip_full_crc {
+        return Ok(true);
     }
 
     let mut buf = vec![0u8; STREAM_BUF_SIZE];
@@ -548,6 +790,117 @@ impl Vault {
         }
     }
 
+    /// Store a batch of plaintext chunks in parallel on `formula::pool` (compress + encrypt +
+    /// content-addressed atomic write), deduplicating both against existing on-disk chunks and
+    /// duplicate chunks within the same batch.
+    fn put_chunk_batch(
+        &self,
+        batch: &[(Vec<u8>, bool)],
+    ) -> Result<(Vec<String>, u64, u64, usize), VaultError> {
+        if batch.is_empty() {
+            return Ok((Vec::new(), 0, 0, 0));
+        }
+        if batch.len() < 4 {
+            let mut ids = Vec::with_capacity(batch.len());
+            let mut added_bytes = 0u64;
+            let mut reused_bytes = 0u64;
+            let mut added_chunks = 0usize;
+            for (raw, try_compress) in batch {
+                let (id, added, reused) = self.put_chunk(raw, *try_compress)?;
+                added_bytes = added_bytes.saturating_add(added);
+                reused_bytes = reused_bytes.saturating_add(reused);
+                added_chunks += usize::from(added > 0);
+                ids.push(id);
+            }
+            return Ok((ids, added_bytes, reused_bytes, added_chunks));
+        }
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        // Phase A: compute keyed chunk IDs + check on-disk presence in parallel.
+        let n = batch.len();
+        let workers = crate::formula::pool::max_workers().min(8).min(n).max(1);
+        let id_slots: Vec<Mutex<Option<Result<(String, PathBuf, bool), VaultError>>>> =
+            (0..n).map(|_| Mutex::new(None)).collect();
+        let next_a = AtomicUsize::new(0);
+        crate::formula::pool::run_parallel(workers, |_| loop {
+            let idx = next_a.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
+                break;
+            }
+            let id = self.keys.chunk_id(&batch[idx].0);
+            let res = self.object_path(&id).map(|path| {
+                let exists = path.is_file();
+                (id, path, exists)
+            });
+            *id_slots[idx].lock().unwrap() = Some(res);
+        });
+
+        let mut ids = Vec::with_capacity(n);
+        let mut to_seal: Vec<(usize, String, PathBuf)> = Vec::new();
+        let mut seen_new: HashSet<String> = HashSet::new();
+        let mut reused_bytes = 0u64;
+        for (idx, slot) in id_slots.into_iter().enumerate() {
+            let (id, path, exists) = slot.into_inner().unwrap().expect("chunk id missing")?;
+            if exists || !seen_new.insert(id.clone()) {
+                reused_bytes = reused_bytes.saturating_add(batch[idx].0.len() as u64);
+            } else {
+                to_seal.push((idx, id.clone(), path));
+            }
+            ids.push(id);
+        }
+
+        if to_seal.is_empty() {
+            return Ok((ids, 0, reused_bytes, 0));
+        }
+
+        // Phase B: compress, encrypt, authenticate, and persist unique new chunks in parallel.
+        let m = to_seal.len();
+        let seal_workers = crate::formula::pool::max_workers().min(8).min(m).max(1);
+        let seal_slots: Vec<Mutex<Option<Result<(u64, u64), VaultError>>>> =
+            (0..m).map(|_| Mutex::new(None)).collect();
+        let next_b = AtomicUsize::new(0);
+        let to_seal_ref = &to_seal;
+        crate::formula::pool::run_parallel(seal_workers, |_| loop {
+            let pos = next_b.fetch_add(1, Ordering::Relaxed);
+            if pos >= m {
+                break;
+            }
+            let (batch_idx, _, ref obj_path) = to_seal_ref[pos];
+            let (ref raw, try_compress) = batch[batch_idx];
+            let res = (|| -> Result<(u64, u64), VaultError> {
+                let sealed = self.keys.seal_chunk(raw, try_compress)?;
+                let bucket_dir = obj_path
+                    .parent()
+                    .ok_or_else(|| VaultError::Other("缺少对象分桶目录".into()))?;
+                fs::create_dir_all(bucket_dir)?;
+                let mut tmp = tempfile::Builder::new()
+                    .prefix(".chk.tmp-")
+                    .tempfile_in(bucket_dir)?;
+                tmp.write_all(&sealed)?;
+                match tmp.persist_noclobber(obj_path) {
+                    Ok(_) => Ok((sealed.len() as u64, 0)),
+                    Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                        Ok((0, raw.len() as u64))
+                    }
+                    Err(e) => Err(VaultError::Io(e.error)),
+                }
+            })();
+            *seal_slots[pos].lock().unwrap() = Some(res);
+        });
+
+        let mut added_bytes = 0u64;
+        let mut added_chunks = 0usize;
+        for slot in seal_slots {
+            let (added, reused) = slot.into_inner().unwrap().expect("seal result missing")?;
+            added_bytes = added_bytes.saturating_add(added);
+            reused_bytes = reused_bytes.saturating_add(reused);
+            added_chunks += usize::from(added > 0);
+        }
+        Ok((ids, added_bytes, reused_bytes, added_chunks))
+    }
+
     fn read_chunk(&self, chunk_id: &str) -> Result<Vec<u8>, VaultError> {
         let obj_path = self.object_path(chunk_id)?;
         let sealed = match fs::read(&obj_path) {
@@ -561,6 +914,161 @@ impl Vault {
             Err(e) => return Err(VaultError::Io(e)),
         };
         self.keys.unseal_chunk(chunk_id, &sealed)
+    }
+
+    fn meta_index_path(&self, doc_id: &str) -> Result<PathBuf, VaultError> {
+        Ok(self.doc_dir(doc_id)?.join(DOC_META_INDEX_FILE))
+    }
+
+    fn try_load_doc_meta_index(&self, doc_id: &str) -> Option<DocMetaIndex> {
+        let path = self.meta_index_path(doc_id).ok()?;
+        let bytes = fs::read(&path).ok()?;
+        let idx: DocMetaIndex = serde_json::from_slice(&bytes).ok()?;
+        (idx.version == DOC_META_INDEX_VERSION).then_some(idx)
+    }
+
+    fn save_doc_meta_index(&self, doc_id: &str, entries: &[DocMetaIndexEntry]) {
+        let Ok(doc_dir) = self.doc_dir(doc_id) else {
+            return;
+        };
+        if entries.is_empty() {
+            let _ = fs::remove_file(doc_dir.join(DOC_META_INDEX_FILE));
+            return;
+        }
+        let idx = DocMetaIndex {
+            version: DOC_META_INDEX_VERSION,
+            entries: entries.to_vec(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&idx) {
+            let _ = write_file_atomic_replace(
+                &doc_dir,
+                DOC_META_INDEX_TMP_PREFIX,
+                &doc_dir.join(DOC_META_INDEX_FILE),
+                &bytes,
+            );
+        }
+    }
+
+    fn remove_empty_doc_dir(&self, doc_id: &str) {
+        if let Ok(doc_dir) = self.doc_dir(doc_id) {
+            let _ = fs::remove_file(doc_dir.join(DOC_META_INDEX_FILE));
+            let _ = fs::remove_dir(&doc_dir);
+        }
+    }
+
+    /// Load lightweight `SnapshotMeta` entries for `doc_id`, newest-first, using the per-doc
+    /// `.meta-index.json` sidecar + header-only `.snap` prefix parsing so 50+ `.snap` chunk lists
+    /// (~20 MB JSON) are never parsed during captures or listings.
+    fn load_doc_meta_entries_unlocked(
+        &self,
+        doc_id: &str,
+        persist_index: bool,
+    ) -> Result<Vec<DocMetaIndexEntry>, VaultError> {
+        let dir = self.doc_dir(doc_id)?;
+        let iter = match fs::read_dir(&dir) {
+            Ok(i) => i,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(VaultError::Io(e)),
+        };
+        let mut cached: HashMap<String, DocMetaIndexEntry> = self
+            .try_load_doc_meta_index(doc_id)
+            .map(|idx| {
+                idx.entries
+                    .into_iter()
+                    .map(|e| (e.file_name.clone(), e))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let had_cache = !cached.is_empty();
+        let mut dirty = false;
+        let mut out = Vec::new();
+        for entry in iter.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "snap")
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                let (file_len, modified_ns) = entry
+                    .metadata()
+                    .map(|m| file_stamp(&m))
+                    .unwrap_or((0, 0));
+                if let Some(hit) = cached.remove(&file_name)
+                    && hit.file_len == file_len
+                    && hit.modified_ns == modified_ns
+                    && modified_ns != 0
+                {
+                    out.push(hit);
+                    continue;
+                }
+                dirty = true;
+                if let Ok(meta) = read_manifest_meta_fast(&p) {
+                    out.push(DocMetaIndexEntry {
+                        file_name,
+                        file_len,
+                        modified_ns,
+                        meta,
+                    });
+                }
+            }
+        }
+        if !cached.is_empty() || (!had_cache && !out.is_empty()) {
+            dirty = true;
+        }
+        out.sort_by(|a, b| {
+            b.meta
+                .created_unix_ms
+                .cmp(&a.meta.created_unix_ms)
+                .then_with(|| b.meta.snap_id.cmp(&a.meta.snap_id))
+        });
+        if persist_index && dirty {
+            self.save_doc_meta_index(doc_id, &out);
+        }
+        Ok(out)
+    }
+
+    fn upsert_doc_meta_index_entry(
+        &self,
+        doc_id: &str,
+        snap_path: &Path,
+        meta: &SnapshotMeta,
+    ) -> Result<Vec<SnapshotMeta>, VaultError> {
+        let mut entries = self.load_doc_meta_entries_unlocked(doc_id, false)?;
+        let file_name = format!("{}.snap", meta.snap_id);
+        let (file_len, modified_ns) = fs::metadata(snap_path)
+            .map(|m| file_stamp(&m))
+            .unwrap_or((0, 0));
+        if let Some(existing) = entries.iter_mut().find(|e| e.file_name == file_name) {
+            existing.file_len = file_len;
+            existing.modified_ns = modified_ns;
+            existing.meta = meta.clone();
+        } else {
+            entries.push(DocMetaIndexEntry {
+                file_name,
+                file_len,
+                modified_ns,
+                meta: meta.clone(),
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.meta
+                .created_unix_ms
+                .cmp(&a.meta.created_unix_ms)
+                .then_with(|| b.meta.snap_id.cmp(&a.meta.snap_id))
+        });
+        self.save_doc_meta_index(doc_id, &entries);
+        Ok(entries.into_iter().map(|e| e.meta).collect())
+    }
+
+    fn load_doc_metas_unlocked(
+        &self,
+        doc_id: &str,
+        persist_index: bool,
+    ) -> Result<Vec<SnapshotMeta>, VaultError> {
+        Ok(self
+            .load_doc_meta_entries_unlocked(doc_id, persist_index)?
+            .into_iter()
+            .map(|e| e.meta)
+            .collect())
     }
 
     fn load_doc_manifests_unlocked(&self, doc_id: &str) -> Result<Vec<SnapshotManifest>, VaultError> {
@@ -590,7 +1098,7 @@ impl Vault {
         Ok(out)
     }
 
-    fn allocate_snap_id(&self, doc_id: &str, existing: &[SnapshotManifest]) -> String {
+    fn allocate_snap_id(&self, doc_id: &str, existing: &[DocMetaIndexEntry]) -> String {
         let newest_ts = existing
             .iter()
             .map(|m| parse_snap_ts_us(&m.meta.snap_id))
@@ -747,23 +1255,28 @@ impl Vault {
         let _doc_lock = self.doc_lock(&doc_id)?;
 
         let (mut source, source_len) = open(&req.source_path)?;
-        let existing = self.load_doc_manifests_unlocked(&doc_id)?;
-        let mut latest = existing
+        let mut existing = self.load_doc_meta_entries_unlocked(&doc_id, true)?;
+        let latest_meta = existing
             .first()
-            .filter(|m| m.meta.doc_id == doc_id && m.meta.doc_key == doc_key);
+            .filter(|e| e.meta.doc_id == doc_id && e.meta.doc_key == doc_key)
+            .map(|e| &e.meta);
+        let mut latest_manifest: Option<SnapshotManifest> = None;
+        let mut use_latest = latest_meta.is_some();
+
         if req.trigger == BackupTrigger::PreSave
             && let Some(expected) = expected
-            && let Some(m) = latest
-            && m.meta.logical_bytes == source_len
-            && m.meta.file_sha256 == crate::audit::hex_encode(&expected)
+            && let Some(m_meta) = latest_meta
+            && m_meta.logical_bytes == source_len
+            && m_meta.file_sha256 == crate::audit::hex_encode(&expected)
             && matches!(&doc_key, DocKey::Path(p) if *p == normalize_doc_path(&req.source_path))
         {
-            if self.presave_objects_available(m)? {
-                return Ok(CaptureOutcome::Unchanged(m.meta.clone()));
+            let m = read_manifest(&self.snap_path(&doc_id, &m_meta.snap_id)?)?;
+            if self.presave_objects_available(&m)? {
+                return Ok(CaptureOutcome::Unchanged(m.meta));
             }
             // Also bypass both ordinary duplicate checks and parent reuse so
             // that missing objects are really ingested again.
-            latest = None;
+            use_latest = false;
         }
 
         let ext = req
@@ -812,12 +1325,15 @@ impl Vault {
             }
         }
         let file_sha256 = crate::audit::hex_encode(&hasher.finalize());
+        let expected_digest_matches =
+            expected.is_some_and(|exp| file_sha256 == crate::audit::hex_encode(&exp));
 
         if req.trigger.skips_identical_content()
-            && let Some(latest) = latest
-            && latest.meta.file_sha256 == file_sha256
+            && use_latest
+            && let Some(m_meta) = latest_meta
+            && m_meta.file_sha256 == file_sha256
         {
-            return Ok(CaptureOutcome::Unchanged(latest.meta.clone()));
+            return Ok(CaptureOutcome::Unchanged(m_meta.clone()));
         }
 
         // Reuse exactly the bytes hashed above for format detection and ingestion.
@@ -852,7 +1368,17 @@ impl Vault {
                 is_signed = crate::document_sign::signed_opc(&mut zip).unwrap_or(false);
             }
         }
-        let parent_ooxml = latest.and_then(|m| match &m.payload {
+        // Only parse the single newest `.snap` payload when we actually need `parent_ooxml`.
+        if use_latest
+            && looks_like_zip
+            && ooxml_ext
+            && !is_encrypted
+            && !is_signed
+            && let Some(m_meta) = latest_meta
+        {
+            latest_manifest = read_manifest(&self.snap_path(&doc_id, &m_meta.snap_id)?).ok();
+        }
+        let parent_ooxml = latest_manifest.as_ref().and_then(|m| match &m.payload {
             SnapshotPayload::OoxmlParts { entries } => Some(entries.as_slice()),
             SnapshotPayload::RawChunks { .. } => None,
         });
@@ -865,7 +1391,7 @@ impl Vault {
                     &mut src_file,
                     parent_ooxml,
                     &mut sheet_names,
-                    first_package.then_some((logical_bytes, file_sha256.as_str())),
+                    first_package.then_some((logical_bytes, file_sha256.as_str(), expected_digest_matches)),
                 )? {
                     Some(res) => res,
                     None => {
@@ -889,11 +1415,12 @@ impl Vault {
             };
 
         if req.trigger.skips_identical_content()
-            && let Some(latest) = latest
-            && !latest.meta.content_hash.is_empty()
-            && latest.meta.content_hash == content_hash
+            && use_latest
+            && let Some(m_meta) = latest_meta
+            && !m_meta.content_hash.is_empty()
+            && m_meta.content_hash == content_hash
         {
-            return Ok(CaptureOutcome::Unchanged(latest.meta.clone()));
+            return Ok(CaptureOutcome::Unchanged(m_meta.clone()));
         }
 
         let snap_id = self.allocate_snap_id(&doc_id, &existing);
@@ -949,8 +1476,32 @@ impl Vault {
         let snap_path = self.snap_path(&doc_id, &snap_id)?;
         write_manifest_noclobber(&doc_dir, &snap_path, &manifest)?;
 
+        // Update per-doc sidecar meta index & catalog directly from in-memory `existing`
+        // (eliminating the redundant second full-directory `.snap` parse pass).
+        let (new_len, new_mtime_ns) = fs::metadata(&snap_path)
+            .map(|m| file_stamp(&m))
+            .unwrap_or((0, 0));
+        existing.push(DocMetaIndexEntry {
+            file_name: format!("{snap_id}.snap"),
+            file_len: new_len,
+            modified_ns: new_mtime_ns,
+            meta: meta.clone(),
+        });
+        existing.sort_by(|a, b| {
+            b.meta
+                .created_unix_ms
+                .cmp(&a.meta.created_unix_ms)
+                .then_with(|| b.meta.snap_id.cmp(&a.meta.snap_id))
+        });
+        self.save_doc_meta_index(&doc_id, &existing);
+        let all_metas: Vec<SnapshotMeta> = existing.into_iter().map(|e| e.meta).collect();
+
         // Update catalog cache atomically under catalog.lock (incremental object stats, no full objects/ walk).
-        self.update_catalog_for_doc(&doc_id, Some((added_chunks, added_bytes)))?;
+        self.update_catalog_for_doc_with_metas(
+            &doc_id,
+            &all_metas,
+            Some((added_chunks, added_bytes)),
+        )?;
 
         Ok(CaptureOutcome::Created(meta))
     }
@@ -960,7 +1511,7 @@ impl Vault {
         src_file: &mut impl CaptureReader,
         parent_entries: Option<&[ZipPartRef]>,
         sheet_names: &mut Vec<String>,
-        first_package: Option<(u64, &str)>,
+        first_package: Option<(u64, &str, bool)>,
     ) -> Result<Option<(SnapshotPayload, String, u64, u64, usize)>, VaultError> {
         let Ok(mut zip) = ZipArchive::new(BufReader::with_capacity(64 * 1024, &mut *src_file))
         else {
@@ -972,8 +1523,8 @@ impl Vault {
         if sheet_names.is_empty() {
             *sheet_names = extract_ooxml_sheet_names(&mut zip);
         }
-        if let Some((len, hash)) = first_package
-            && validate_large_package(&mut zip, len)?
+        if let Some((len, hash, skip_full_crc)) = first_package
+            && validate_large_package(&mut zip, len, skip_full_crc)?
         {
             drop(zip);
             src_file.rewind()?;
@@ -1092,15 +1643,27 @@ impl Vault {
                 let entry = zip
                     .by_index(i)
                     .map_err(|e| VaultError::Other(format!("读取 OOXML 部件 {name} 失败：{e}")))?;
+                let mut pending: Vec<(Vec<u8>, bool)> = Vec::with_capacity(CHUNK_BATCH_SIZE);
                 let total = cdc::chunk_stream(entry, |chunk| -> Result<(), VaultError> {
                     crc_check.update(chunk);
-                    let (id, added, reused) = self.put_chunk(chunk, try_compress)?;
-                    added_bytes = added_bytes.saturating_add(added);
-                    reused_bytes = reused_bytes.saturating_add(reused);
-                    added_chunks += usize::from(added > 0);
-                    chunks.push(id);
+                    pending.push((chunk.to_vec(), try_compress));
+                    if pending.len() >= CHUNK_BATCH_SIZE {
+                        let (ids, added, reused, cnt) = self.put_chunk_batch(&pending)?;
+                        added_bytes = added_bytes.saturating_add(added);
+                        reused_bytes = reused_bytes.saturating_add(reused);
+                        added_chunks += cnt;
+                        chunks.extend(ids);
+                        pending.clear();
+                    }
                     Ok(())
                 })?;
+                if !pending.is_empty() {
+                    let (ids, added, reused, cnt) = self.put_chunk_batch(&pending)?;
+                    added_bytes = added_bytes.saturating_add(added);
+                    reused_bytes = reused_bytes.saturating_add(reused);
+                    added_chunks += cnt;
+                    chunks.extend(ids);
+                }
                 if total != uncompressed_size || crc_check.sum() != crc32 {
                     return Err(VaultError::Other(format!(
                         "OOXML 部件 {name} 流式完整性校验失败，已中止备份"
@@ -1158,16 +1721,28 @@ impl Vault {
         let mut reused_bytes = 0u64;
         let mut added_chunks = 0usize;
         let mut hash = Sha256::new();
+        let mut pending: Vec<(Vec<u8>, bool)> = Vec::with_capacity(CHUNK_BATCH_SIZE);
 
         let total = cdc::chunk_stream(reader, |chunk| -> Result<(), VaultError> {
             hash.update(chunk);
-            let (id, added, reused) = self.put_chunk(chunk, try_compress)?;
-            added_bytes = added_bytes.saturating_add(added);
-            reused_bytes = reused_bytes.saturating_add(reused);
-            added_chunks += usize::from(added > 0);
-            chunks.push(id);
+            pending.push((chunk.to_vec(), try_compress));
+            if pending.len() >= CHUNK_BATCH_SIZE {
+                let (ids, added, reused, cnt) = self.put_chunk_batch(&pending)?;
+                added_bytes = added_bytes.saturating_add(added);
+                reused_bytes = reused_bytes.saturating_add(reused);
+                added_chunks += cnt;
+                chunks.extend(ids);
+                pending.clear();
+            }
             Ok(())
         })?;
+        if !pending.is_empty() {
+            let (ids, added, reused, cnt) = self.put_chunk_batch(&pending)?;
+            added_bytes = added_bytes.saturating_add(added);
+            reused_bytes = reused_bytes.saturating_add(reused);
+            added_chunks += cnt;
+            chunks.extend(ids);
+        }
 
         let content_hash = crate::audit::hex_encode(&hash.finalize());
         if total != expected_bytes || content_hash != expected_sha256 {
@@ -1189,6 +1764,16 @@ impl Vault {
         doc_id: &str,
         added_objects: Option<(usize, u64)>,
     ) -> Result<(), VaultError> {
+        let snaps = self.load_doc_metas_unlocked(doc_id, true)?;
+        self.update_catalog_for_doc_with_metas(doc_id, &snaps, added_objects)
+    }
+
+    fn update_catalog_for_doc_with_metas(
+        &self,
+        doc_id: &str,
+        snaps: &[SnapshotMeta],
+        added_objects: Option<(usize, u64)>,
+    ) -> Result<(), VaultError> {
         let _cat_lock = self.catalog_lock()?;
         let Some(mut catalog) = try_load_catalog(&self.root) else {
             let rebuilt = self.build_catalog_from_disk_unlocked(false)?;
@@ -1196,12 +1781,7 @@ impl Vault {
             return Ok(());
         };
 
-        let snaps: Vec<SnapshotMeta> = self
-            .load_doc_manifests_unlocked(doc_id)?
-            .into_iter()
-            .map(|m| m.meta)
-            .collect();
-        if let Some(summary) = summarize_doc(&snaps) {
+        if let Some(summary) = summarize_doc(snaps) {
             catalog.docs.insert(doc_id.to_owned(), summary);
         } else {
             catalog.docs.remove(doc_id);
@@ -1252,11 +1832,7 @@ impl Vault {
                 if validate_doc_id(&doc_id).is_err() {
                     continue;
                 }
-                let snaps: Vec<SnapshotMeta> = self
-                    .load_doc_manifests_unlocked(&doc_id)?
-                    .into_iter()
-                    .map(|m| m.meta)
-                    .collect();
+                let snaps = self.load_doc_metas_unlocked(&doc_id, false)?;
                 if let Some(summary) = summarize_doc(&snaps) {
                     docs.insert(doc_id, summary);
                 }
@@ -1328,11 +1904,7 @@ impl Vault {
     pub fn list_snapshots(&self, doc_id: &str) -> Result<Vec<SnapshotMeta>, VaultError> {
         validate_doc_id(doc_id)?;
         let _gc = self.gc_lock_shared()?;
-        Ok(self
-            .load_doc_manifests_unlocked(doc_id)?
-            .into_iter()
-            .map(|m| m.meta)
-            .collect())
+        self.load_doc_metas_unlocked(doc_id, false)
     }
 
     /// Fetch metadata for a single snapshot.
@@ -1349,7 +1921,7 @@ impl Vault {
                 snap_id: snap_id.to_owned(),
             });
         }
-        Ok(read_manifest(&path)?.meta)
+        read_manifest_meta_fast(&path)
     }
 
     /// Return aggregate vault storage & deduplication statistics.
@@ -1381,7 +1953,8 @@ impl Vault {
         manifest.meta.pinned = pinned;
         let doc_dir = self.doc_dir(doc_id)?;
         write_manifest_replace(&doc_dir, &path, &manifest)?;
-        self.update_catalog_for_doc(doc_id, Some((0, 0)))?;
+        let snaps = self.upsert_doc_meta_index_entry(doc_id, &path, &manifest.meta)?;
+        self.update_catalog_for_doc_with_metas(doc_id, &snaps, Some((0, 0)))?;
         Ok(manifest.meta)
     }
 
@@ -1407,7 +1980,8 @@ impl Vault {
         manifest.meta.note = note;
         let doc_dir = self.doc_dir(doc_id)?;
         write_manifest_replace(&doc_dir, &path, &manifest)?;
-        self.update_catalog_for_doc(doc_id, Some((0, 0)))?;
+        let snaps = self.upsert_doc_meta_index_entry(doc_id, &path, &manifest.meta)?;
+        self.update_catalog_for_doc_with_metas(doc_id, &snaps, Some((0, 0)))?;
         Ok(manifest.meta)
     }
 
@@ -1424,8 +1998,8 @@ impl Vault {
                 snap_id: snap_id.to_owned(),
             });
         }
-        if let Ok(manifest) = read_manifest(&path)
-            && manifest.meta.pinned
+        if let Ok(meta) = read_manifest_meta_fast(&path)
+            && meta.pinned
         {
             return Err(VaultError::SnapshotPinned {
                 doc_id: doc_id.to_owned(),
@@ -1433,11 +2007,12 @@ impl Vault {
             });
         }
         fs::remove_file(&path)?;
-        let doc_dir = self.doc_dir(doc_id)?;
-        if self.load_doc_manifests_unlocked(doc_id)?.is_empty() {
-            let _ = fs::remove_dir(&doc_dir);
+        let remaining = self.load_doc_meta_entries_unlocked(doc_id, true)?;
+        if remaining.is_empty() {
+            self.remove_empty_doc_dir(doc_id);
         }
-        self.update_catalog_for_doc(doc_id, Some((0, 0)))?;
+        let snaps: Vec<SnapshotMeta> = remaining.into_iter().map(|e| e.meta).collect();
+        self.update_catalog_for_doc_with_metas(doc_id, &snaps, Some((0, 0)))?;
         Ok(())
     }
 
@@ -1514,8 +2089,7 @@ impl Vault {
             migrated += 1;
         }
 
-        let old_doc_dir = self.doc_dir(&old_doc_id)?;
-        let _ = fs::remove_dir(&old_doc_dir);
+        self.remove_empty_doc_dir(&old_doc_id);
 
         self.update_catalog_for_doc(&old_doc_id, Some((0, 0)))?;
         self.update_catalog_for_doc(&new_doc_id, Some((0, 0)))?;
@@ -1901,7 +2475,10 @@ impl Vault {
                     for f in files.flatten() {
                         let p = f.path();
                         let fname = f.file_name().to_string_lossy().into_owned();
-                        if fname.starts_with(".snap.tmp-") || fname.ends_with(".tmp") {
+                        if fname.starts_with(".snap.tmp-")
+                            || fname.starts_with(DOC_META_INDEX_TMP_PREFIX)
+                            || fname.ends_with(".tmp")
+                        {
                             if fs::remove_file(&p).is_ok() {
                                 removed_temp_files += 1;
                             }
@@ -1923,6 +2500,7 @@ impl Vault {
                 if !list.is_empty() {
                     per_doc.insert(doc_id, list);
                 } else {
+                    let _ = fs::remove_file(entry.path().join(DOC_META_INDEX_FILE));
                     let _ = fs::remove_dir(entry.path());
                 }
             }
@@ -2124,10 +2702,28 @@ impl Vault {
         let mut total_logical_bytes = 0u64;
         for (doc_id, list) in per_doc {
             if list.is_empty() {
-                if let Ok(d) = self.doc_dir(&doc_id) {
-                    let _ = fs::remove_dir(&d);
-                }
+                self.remove_empty_doc_dir(&doc_id);
                 continue;
+            }
+            if deleted_snapshots > 0 {
+                // Keep per-doc `.meta-index.json` sidecar in sync after retention deletions.
+                let mut entries = Vec::with_capacity(list.len());
+                for m in &list {
+                    let file_name = format!("{}.snap", m.meta.snap_id);
+                    let (file_len, modified_ns) = self
+                        .snap_path(&doc_id, &m.meta.snap_id)
+                        .ok()
+                        .and_then(|p| fs::metadata(p).ok())
+                        .map(|md| file_stamp(&md))
+                        .unwrap_or((0, 0));
+                    entries.push(DocMetaIndexEntry {
+                        file_name,
+                        file_len,
+                        modified_ns,
+                        meta: m.meta.clone(),
+                    });
+                }
+                self.save_doc_meta_index(&doc_id, &entries);
             }
             let snaps: Vec<SnapshotMeta> = list.into_iter().map(|m| m.meta).collect();
             if let Some(summary) = summarize_doc(&snaps) {
@@ -2192,7 +2788,10 @@ impl Vault {
                     for f in files.flatten() {
                         let p = f.path();
                         let fname = f.file_name().to_string_lossy().into_owned();
-                        if fname.starts_with(".snap.tmp-") || fname.ends_with(".tmp") {
+                        if fname.starts_with(".snap.tmp-")
+                            || fname.starts_with(DOC_META_INDEX_TMP_PREFIX)
+                            || fname.ends_with(".tmp")
+                        {
                             if fs::remove_file(&p).is_ok() {
                                 removed_temp_files += 1;
                             }
@@ -2269,5 +2868,289 @@ impl Vault {
             live_chunks: live_present,
             live_bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod perf_w3_tests {
+    use super::*;
+    use crate::model::{Cell, Value, Workbook};
+
+    #[test]
+    fn legacy_snap_without_meta_index_and_fast_header_parser_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let src = tmp.path().join("legacy_compat.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("LegacyCompat".into()), formula: None });
+        crate::xlsx::save_atomic(&src, &wb).unwrap();
+
+        let tricky_note = "note with {\"braces\": \"escaped \\\"}\\\" inside\"} & 中文".to_owned();
+        let first = vault
+            .capture_file(CaptureFileRequest {
+                source_path: src.clone(),
+                doc_key: DocKey::Path(normalize_doc_path(&src)),
+                title: "legacy_compat.xlsx".into(),
+                original_path: Some(src.clone()),
+                ext: Some("xlsx".into()),
+                trigger: BackupTrigger::Manual,
+                note: tricky_note.clone(),
+                is_unsigned_draft: false,
+                load_incomplete: false,
+                sheet_names: vec!["Sheet1".into()],
+            })
+            .unwrap()
+            .meta()
+            .clone();
+
+        // Delete `.meta-index.json` to simulate a pre-Wave-3 legacy vault directory on disk.
+        let index_path = vault.meta_index_path(&first.doc_id).unwrap();
+        assert!(index_path.is_file(), "capture must populate .meta-index.json");
+        fs::remove_file(&index_path).unwrap();
+        assert!(!index_path.exists());
+
+        // Fast prefix parser must decode `"meta"` accurately even with braces/quotes inside strings.
+        let snap_path = vault.snap_path(&first.doc_id, &first.snap_id).unwrap();
+        let fast_meta = read_manifest_meta_fast(&snap_path).unwrap();
+        assert_eq!(fast_meta.snap_id, first.snap_id);
+        assert_eq!(fast_meta.note, tricky_note);
+
+        // Re-order keys in the `.snap` file (`payload` BEFORE `meta`) to simulate a non-standard
+        // legacy JSON layout and confirm seamless fallback to full `read_manifest`.
+        let raw_manifest = read_manifest(&snap_path).unwrap();
+        let reordered = format!(
+            "{{\"payload\":{},\"meta\":{},\"version\":{}}}",
+            serde_json::to_string(&raw_manifest.payload).unwrap(),
+            serde_json::to_string(&raw_manifest.meta).unwrap(),
+            raw_manifest.version
+        );
+        fs::write(&snap_path, reordered).unwrap();
+        let fallback_meta = read_manifest_meta_fast(&snap_path).unwrap();
+        assert_eq!(fallback_meta.snap_id, first.snap_id);
+        assert_eq!(fallback_meta.note, tricky_note);
+
+        // `list_snapshots` reads legacy `.snap` without `.meta-index.json` (read-only, no disk write),
+        // and a subsequent mutating call rebuilds `.meta-index.json` transparently; restore/verify succeed.
+        let listed = vault.list_snapshots(&first.doc_id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].note, tricky_note);
+        let _ = vault
+            .set_pinned(&first.doc_id, &first.snap_id, false)
+            .unwrap();
+        assert!(index_path.is_file(), "mutating call must rebuild .meta-index.json");
+
+        let report = vault.verify_snapshot(&first.doc_id, &first.snap_id).unwrap();
+        assert!(report.ok);
+        let restored = vault.materialize_to_temp(&first.doc_id, &first.snap_id).unwrap();
+        let re_wb = crate::xlsx::load(restored.path()).unwrap();
+        assert_eq!(re_wb.sheets[0].value(0, 0), Value::Text("LegacyCompat".into()));
+    }
+
+    #[test]
+    fn set_note_and_set_pinned_same_length_invalidate_meta_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let src = tmp.path().join("note_pin.bin");
+        fs::write(&src, b"payload-for-note-and-pin-test").unwrap();
+
+        let snap = vault
+            .capture_file(CaptureFileRequest {
+                source_path: src.clone(),
+                doc_key: DocKey::Path(normalize_doc_path(&src)),
+                title: "note_pin.bin".into(),
+                original_path: Some(src.clone()),
+                ext: Some("bin".into()),
+                trigger: BackupTrigger::Manual,
+                note: "AAAA".into(),
+                is_unsigned_draft: false,
+                load_incomplete: false,
+                sheet_names: Vec::new(),
+            })
+            .unwrap()
+            .meta()
+            .clone();
+
+        // Same-length note update within the same filesystem timestamp tick must not hit stale cache.
+        let updated_note = vault
+            .set_note(&snap.doc_id, &snap.snap_id, "BBBB".into())
+            .unwrap();
+        assert_eq!(updated_note.note, "BBBB");
+        let listed = vault.list_snapshots(&snap.doc_id).unwrap();
+        assert_eq!(listed[0].note, "BBBB");
+        assert_eq!(
+            vault.get_snapshot_meta(&snap.doc_id, &snap.snap_id).unwrap().note,
+            "BBBB"
+        );
+
+        let pinned = vault.set_pinned(&snap.doc_id, &snap.snap_id, true).unwrap();
+        assert!(pinned.pinned);
+        assert!(vault.list_snapshots(&snap.doc_id).unwrap()[0].pinned);
+    }
+
+    #[test]
+    fn parallel_chunk_batch_ingestion_and_intra_batch_dedup_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let src = tmp.path().join("large_raw.bin");
+
+        // Build > 3 MiB payload (> 48 average FastCDC chunks, exceeding CHUNK_BATCH_SIZE = 24)
+        // with repeated pseudo-random blocks >= MAX_CHUNK_SIZE so FastCDC resynchronizes inside
+        // each copy and hits intra-batch dedup cleanly.
+        let blk_size = cdc::MAX_CHUNK_SIZE;
+        let mut raw = Vec::with_capacity(14 * blk_size + 123);
+        let mut s = 0x5EED_CAFE_1234_5678u64;
+        let mut block_a = vec![0u8; blk_size];
+        for b in &mut block_a {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (s >> 33) as u8;
+        }
+        // Consecutive copies of `block_a` inside the first batch guarantee identical CDC chunks in the same batch.
+        raw.extend_from_slice(&block_a);
+        raw.extend_from_slice(&block_a);
+        raw.extend_from_slice(&block_a);
+        for _ in 0..11usize {
+            let mut blk = vec![0u8; blk_size];
+            for b in &mut blk {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (s >> 33) as u8;
+            }
+            raw.extend_from_slice(&blk);
+        }
+        raw.extend_from_slice(&[0xABu8; 123]);
+        fs::write(&src, &raw).unwrap();
+
+        let snap = vault
+            .capture_file(CaptureFileRequest {
+                source_path: src.clone(),
+                doc_key: DocKey::Path(normalize_doc_path(&src)),
+                title: "large_raw.bin".into(),
+                original_path: Some(src.clone()),
+                ext: Some("bin".into()),
+                trigger: BackupTrigger::Manual,
+                note: String::new(),
+                is_unsigned_draft: false,
+                load_incomplete: false,
+                sheet_names: Vec::new(),
+            })
+            .unwrap()
+            .meta()
+            .clone();
+
+        assert!(snap.reused_bytes > 0, "intra-batch duplicate blocks must dedup");
+        let report = vault.verify_snapshot(&snap.doc_id, &snap.snap_id).unwrap();
+        assert!(report.ok, "verify_snapshot failed: {:?}", report.detail);
+        assert!(
+            report.checked_chunks > CHUNK_BATCH_SIZE,
+            "expected > {} unique chunks to exercise multi-batch parallel sealing, got {}",
+            CHUNK_BATCH_SIZE,
+            report.checked_chunks
+        );
+
+        let restored = vault.materialize_to_temp(&snap.doc_id, &snap.snap_id).unwrap();
+        assert_eq!(fs::read(restored.path()).unwrap(), raw);
+    }
+
+    #[test]
+    fn large_autosave_skips_redundant_crc_only_when_expected_digest_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let book = tmp.path().join("autosave_large.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("TrustedSave".into()), formula: None });
+        crate::xlsx::save_atomic(&book, &wb).unwrap();
+
+        // Inflate sheet1.xml uncompressed size >= LARGE_WORKSHEET_BYTES (2 MiB of compressible spaces)
+        // so `capture_before_large_autosave` enters `validate_large_package(..., skip_full_crc)` + `RawChunks`.
+        {
+            let orig = fs::read(&book).unwrap();
+            let mut zip = ZipArchive::new(io::Cursor::new(orig)).unwrap();
+            let mut out = ZipWriter::new(io::Cursor::new(Vec::new()));
+            for i in 0..zip.len() {
+                let raw = zip.by_index_raw(i).unwrap();
+                if raw.name() != "xl/worksheets/sheet1.xml" {
+                    out.raw_copy_file(raw).unwrap();
+                    continue;
+                }
+                drop(raw);
+                let mut part = zip.by_index(i).unwrap();
+                out.start_file(
+                    part.name(),
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+                io::copy(&mut part, &mut out).unwrap();
+                out.write_all(&vec![b' '; LARGE_WORKSHEET_BYTES as usize]).unwrap();
+            }
+            fs::write(&book, out.finish().unwrap().into_inner()).unwrap();
+        }
+
+        let file_bytes = fs::read(&book).unwrap();
+        let digest: [u8; 32] = Sha256::digest(&file_bytes).into();
+
+        // Trusted fast path: matching `expected` digest enters RawChunks fast path and restores bit-for-bit.
+        let req = CaptureFileRequest {
+            source_path: book.clone(),
+            doc_key: DocKey::Path(normalize_doc_path(&book)),
+            title: "autosave_large.xlsx".into(),
+            original_path: Some(book.clone()),
+            ext: Some("xlsx".into()),
+            trigger: BackupTrigger::PreSave,
+            note: String::new(),
+            is_unsigned_draft: false,
+            load_incomplete: false,
+            sheet_names: vec!["Sheet1".into()],
+        };
+        let cap = vault
+            .capture_before_large_autosave(req.clone(), Some(digest))
+            .expect("verified digest fast path must succeed")
+            .meta()
+            .clone();
+        let manifest = read_manifest(&vault.snap_path(&cap.doc_id, &cap.snap_id).unwrap()).unwrap();
+        assert!(matches!(manifest.payload, SnapshotPayload::RawChunks { .. }));
+        let restored = vault.materialize_to_temp(&cap.doc_id, &cap.snap_id).unwrap();
+        assert_eq!(fs::read(restored.path()).unwrap(), file_bytes);
+
+        // Untrusted / mismatched `expected` digest on a corrupted ZIP must NOT skip CRC and must fail closed!
+        let book2 = tmp.path().join("autosave_corrupt.xlsx");
+        {
+            let mut zip = ZipArchive::new(io::Cursor::new(&file_bytes)).unwrap();
+            let mut out = ZipWriter::new(io::Cursor::new(Vec::new()));
+            for i in 0..zip.len() {
+                out.raw_copy_file(zip.by_index_raw(i).unwrap()).unwrap();
+            }
+            out.start_file(
+                "xl/media/crc_probe.bin",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            out.write_all(b"corrupt-me-probe-123456").unwrap();
+            let mut damaged = out.finish().unwrap().into_inner();
+            let off = damaged
+                .windows(b"corrupt-me-probe-123456".len())
+                .position(|w| w == b"corrupt-me-probe-123456")
+                .unwrap();
+            damaged[off] ^= 0x01;
+            fs::write(&book2, damaged).unwrap();
+        }
+        let mut wrong = digest;
+        wrong[0] ^= 0xFF;
+        let req2 = CaptureFileRequest {
+            source_path: book2.clone(),
+            doc_key: DocKey::Path(normalize_doc_path(&book2)),
+            title: "autosave_corrupt.xlsx".into(),
+            original_path: Some(book2.clone()),
+            ext: Some("xlsx".into()),
+            trigger: BackupTrigger::PreSave,
+            note: String::new(),
+            is_unsigned_draft: false,
+            load_incomplete: false,
+            sheet_names: vec!["Sheet1".into()],
+        };
+        assert!(
+            vault.capture_before_large_autosave(req2, Some(wrong)).is_err(),
+            "mismatched expected digest must enforce full ZIP CRC check and reject corrupted ZIP"
+        );
     }
 }

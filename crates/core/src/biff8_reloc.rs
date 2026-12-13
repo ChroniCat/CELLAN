@@ -26,7 +26,9 @@
 //!   `MSODRAWINGGROUP` `OfficeArtFBSE.foDelay == 0`) and known-safe CFB sibling streams.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use crate::sort_filter::{FxHashMap, FxHasher};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hasher;
 use std::ops::Range;
 
 pub(crate) const BOF: u16 = 0x0809;
@@ -1957,7 +1959,36 @@ impl WorkbookLayout {
         rewrites: &[SheetRewrite],
         opts: RelocOptions,
     ) -> Result<Vec<u8>> {
-        let res = self.relocate_with_globals(data, sst, &GlobalsAppend::default(), rewrites, opts)?;
+        let res = self.relocate_with_globals_inner(
+            data,
+            None,
+            sst,
+            &GlobalsAppend::default(),
+            rewrites,
+            opts,
+        )?;
+        Ok(res.bytes)
+    }
+
+    /// Relocate the BIFF8 `Workbook` stream using an in-place patched copy of the Globals
+    /// section (`patched_globals.len() == self.globals_end`) without cloning the entire
+    /// `/Workbook` stream.
+    pub(crate) fn relocate_with_patched_globals(
+        &self,
+        data: &[u8],
+        patched_globals: Option<&[u8]>,
+        sst: &SstAppender,
+        rewrites: &[SheetRewrite],
+        opts: RelocOptions,
+    ) -> Result<Vec<u8>> {
+        let res = self.relocate_with_globals_inner(
+            data,
+            patched_globals,
+            sst,
+            &GlobalsAppend::default(),
+            rewrites,
+            opts,
+        )?;
         Ok(res.bytes)
     }
 
@@ -1972,8 +2003,24 @@ impl WorkbookLayout {
         rewrites: &[SheetRewrite],
         opts: RelocOptions,
     ) -> Result<RelocResult> {
+        self.relocate_with_globals_inner(data, None, sst, globals_append, rewrites, opts)
+    }
+
+    fn relocate_with_globals_inner(
+        &self,
+        data: &[u8],
+        patched_globals: Option<&[u8]>,
+        sst: &SstAppender,
+        globals_append: &GlobalsAppend,
+        rewrites: &[SheetRewrite],
+        opts: RelocOptions,
+    ) -> Result<RelocResult> {
         self.ensure_relocatable()?;
         ensure!(data.len() == self.original_len, "工作簿流长度已变化");
+        if let Some(pg) = patched_globals {
+            ensure!(pg.len() == self.globals_end, "修补后的全局流长度不匹配");
+        }
+        let globals_src = patched_globals.unwrap_or(&data[..self.globals_end]);
         ensure!(
             rewrites.len() == self.substreams.len(),
             "工作表重写清单数量与工作簿子流数不符"
@@ -2144,7 +2191,7 @@ impl WorkbookLayout {
                 splice.old_range.start,
                 splice.old_range.end
             );
-            out.extend_from_slice(&data[cursor..splice.old_range.start]);
+            out.extend_from_slice(&globals_src[cursor..splice.old_range.start]);
             let new_start = out.len();
             match splice.kind {
                 SpliceKind::Bytes(bytes) => out.extend_from_slice(&bytes),
@@ -2160,7 +2207,7 @@ impl WorkbookLayout {
             applied_splices.push((splice.old_range.clone(), new_start..new_end));
             cursor = splice.old_range.end;
         }
-        out.extend_from_slice(&data[cursor..self.globals_end]);
+        out.extend_from_slice(&globals_src[cursor..self.globals_end]);
         let new_globals_end = out.len();
 
         // Map an original Globals byte offset into its relocated offset inside `out`.
@@ -2452,6 +2499,77 @@ fn encode_font_body(
 
 /// Incremental Globals style table appender for pure-Rust BIFF8 patching.
 ///
+#[inline]
+fn canon_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0u32 } else { v.to_bits() }
+}
+
+/// Hash every field of `CellStyle` consistently with `PartialEq` so `a == b => hash(a) == hash(b)`.
+fn hash_cell_style(st: &crate::style::CellStyle) -> u64 {
+    let mut h = FxHasher::default();
+    let flags: u32 = u32::from(st.bold)
+        | (u32::from(st.italic) << 1)
+        | (u32::from(st.underline) << 2)
+        | (u32::from(st.double_underline) << 3)
+        | (u32::from(st.accounting_underline) << 4)
+        | (u32::from(st.vertical_text) << 5)
+        | (u32::from(st.strikethrough) << 6)
+        | (u32::from(st.wrap) << 7)
+        | (u32::from(st.shrink_to_fit) << 8)
+        | (u32::from(st.locked) << 9)
+        | (u32::from(st.hidden) << 10)
+        | (u32::from(st.vert_align) << 11)
+        | (u32::from(st.halign) << 14)
+        | (u32::from(st.valign) << 18)
+        | (u32::from(st.indent) << 22);
+    h.write_u32(flags);
+    h.write_i16(st.rotation);
+    h.write_u32(canon_f32_bits(st.size));
+    h.write(&st.color);
+    h.write_usize(st.font.len());
+    h.write(st.font.as_bytes());
+    h.write_usize(st.format.len());
+    h.write(st.format.as_bytes());
+    match st.fill {
+        Some(rgb) => {
+            h.write_u8(1);
+            h.write(&rgb);
+        }
+        None => h.write_u8(0),
+    }
+    match st.fill_pattern {
+        Some(fp) => {
+            h.write_u8(1);
+            h.write_u8(fp.kind);
+            h.write(&fp.fg);
+        }
+        None => h.write_u8(0),
+    }
+    for b in &st.border {
+        h.write_u8(b.style);
+        h.write(&b.color);
+    }
+    match &st.diagonal {
+        Some(d) => {
+            h.write_u8(1);
+            h.write_u8(u8::from(d.up) | (u8::from(d.down) << 1));
+            h.write_usize(d.style.len());
+            h.write(d.style.as_bytes());
+            h.write(&d.color);
+            match d.color_theme {
+                Some((theme, tint)) => {
+                    h.write_u8(1);
+                    h.write_u8(theme);
+                    h.write_u32(canon_f32_bits(tint));
+                }
+                None => h.write_u8(0),
+            }
+        }
+        None => h.write_u8(0),
+    }
+    h.finish()
+}
+
 /// Decodes the workbook's existing `PALETTE`, `FORMAT`, `FONT`, `XF`, and `XFExt` records using
 /// `crate::xls_style::BiffStyleBuilder`, reuses existing cell XFs whenever possible, and appends
 /// minimal new `FORMAT` / `FONT` / `XF` records while keeping every existing index unchanged.
@@ -2478,6 +2596,12 @@ pub(crate) struct StyleAppender {
     xf_locked: Vec<bool>,
     /// Default cell XF index (typically 15).
     default_cell_xf: u16,
+    /// O(1) hash index: `hash_cell_style(&st) -> ascending cell XF indices`.
+    xf_hash_index: FxHashMap<u64, Vec<u16>>,
+    /// Smallest cell XF index whose decoded style is `None` (implicit default).
+    first_none_cell_xf: Option<u16>,
+    /// O(1) cache from `Workbook::styles` `style_id` to resolved BIFF8 `ixfe`.
+    style_id_cache: FxHashMap<u16, u16>,
     /// Newly appended Globals record bodies.
     new_fonts: Vec<Vec<u8>>,
     new_formats: Vec<Vec<u8>>,
@@ -2622,12 +2746,34 @@ impl StyleAppender {
             .saturating_add(1)
             .max(164);
 
+        let mut xf_hash_index: FxHashMap<u64, Vec<u16>> =
+            FxHashMap::with_capacity_and_hasher(orig_xf_count, Default::default());
+        let mut first_none_cell_xf: Option<u16> = None;
+        for (i, decoded) in decoded_xfs.iter().enumerate() {
+            if !xf_is_cell[i] {
+                continue;
+            }
+            if let Ok(ixfe) = u16::try_from(i) {
+                match decoded {
+                    Some(st) => {
+                        xf_hash_index
+                            .entry(hash_cell_style(st))
+                            .or_default()
+                            .push(ixfe);
+                    }
+                    None => {
+                        if first_none_cell_xf.is_none() {
+                            first_none_cell_xf = Some(ixfe);
+                        }
+                    }
+                }
+            }
+        }
+
         let default_cell_xf = if 15 < orig_xf_count && xf_is_cell[15] && decoded_xfs[15].is_none() {
             15
-        } else if let Some(idx) = (0..orig_xf_count)
-            .find(|&i| xf_is_cell[i] && decoded_xfs[i].is_none())
-        {
-            idx as u16
+        } else if let Some(idx) = first_none_cell_xf {
+            idx
         } else if 15 < orig_xf_count && xf_is_cell[15] {
             15
         } else {
@@ -2651,6 +2797,9 @@ impl StyleAppender {
             xf_is_cell,
             xf_locked,
             default_cell_xf,
+            xf_hash_index,
+            first_none_cell_xf,
+            style_id_cache: FxHashMap::default(),
             new_fonts: Vec::new(),
             new_formats: Vec::new(),
             new_xfs: Vec::new(),
@@ -2809,9 +2958,11 @@ impl StyleAppender {
     }
 
     fn find_matching_cell_xf(&self, target: &crate::style::CellStyle) -> Option<u16> {
-        for (i, decoded) in self.decoded_xfs.iter().enumerate() {
-            if self.xf_is_cell[i] && decoded.as_ref() == Some(target) {
-                return Some(i as u16);
+        let h = hash_cell_style(target);
+        let bucket = self.xf_hash_index.get(&h)?;
+        for &ixfe in bucket {
+            if self.decoded_xfs[usize::from(ixfe)].as_ref() == Some(target) {
+                return Some(ixfe);
             }
         }
         None
@@ -2895,6 +3046,20 @@ impl StyleAppender {
         Ok((logical_idx as u16, quant_color))
     }
 
+    /// Cached O(1) resolution for a `StyleTable` style ID.
+    pub(crate) fn resolve_or_append_style_id(
+        &mut self,
+        styles: &crate::style::StyleTable,
+        style_id: u16,
+    ) -> Result<u16> {
+        if let Some(&ixfe) = self.style_id_cache.get(&style_id) {
+            return Ok(ixfe);
+        }
+        let ixfe = self.resolve_or_append(styles.get(style_id))?;
+        self.style_id_cache.insert(style_id, ixfe);
+        Ok(ixfe)
+    }
+
     /// Resolve `style` to an existing matching cell `ixfe`, or append minimal new
     /// `FORMAT` / `FONT` / `XF` records and return the new `ixfe`.
     pub(crate) fn resolve_or_append(&mut self, style: &crate::style::CellStyle) -> Result<u16> {
@@ -2902,10 +3067,8 @@ impl StyleAppender {
             if self.decoded_xfs.get(usize::from(self.default_cell_xf)) == Some(&None) {
                 return Ok(self.default_cell_xf);
             }
-            if let Some(idx) = (0..self.decoded_xfs.len())
-                .find(|&i| self.xf_is_cell[i] && self.decoded_xfs[i].is_none())
-            {
-                return Ok(idx as u16);
+            if let Some(idx) = self.first_none_cell_xf {
+                return Ok(idx);
             }
         }
 
@@ -2954,10 +3117,9 @@ impl StyleAppender {
         };
 
         if self.matches_implicit_default(&quant)
-            && let Some(idx) = (0..self.decoded_xfs.len())
-                .find(|&i| self.xf_is_cell[i] && self.decoded_xfs[i].is_none())
+            && let Some(idx) = self.first_none_cell_xf
         {
-            return Ok(idx as u16);
+            return Ok(idx);
         }
         if let Some(ixfe) = self.find_matching_cell_xf(&quant) {
             return Ok(ixfe);
@@ -3037,8 +3199,15 @@ impl StyleAppender {
         self.xf_is_cell.push(true);
         self.xf_locked.push(quant.locked);
         let decoded = if self.matches_implicit_default(&quant) {
+            if self.first_none_cell_xf.is_none() {
+                self.first_none_cell_xf = Some(new_ixfe);
+            }
             None
         } else {
+            self.xf_hash_index
+                .entry(hash_cell_style(&quant))
+                .or_default()
+                .push(new_ixfe);
             Some(quant)
         };
         self.decoded_xfs.push(decoded);
@@ -4036,5 +4205,92 @@ mod tests {
         let er1 = layout1.extsst_range.as_ref().unwrap();
         validate_extsst(&out, sr1, &out[er1.start + 4..er1.end])
             .expect("rebuilt EXTSST must pass strict pointer validation");
+    }
+
+    #[test]
+    fn style_appender_hash_index_and_style_id_cache_match_linear_scan() {
+        for rel in [
+            "tests/fixtures/office-compat/metadata.xls",
+            "tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+        ] {
+            let stream = read_workbook_stream(rel);
+            let layout = WorkbookLayout::parse(&stream).unwrap();
+            let mut sa = StyleAppender::from_stream(&stream, &layout).unwrap();
+
+            // Verify hash lookup matches brute-force linear scan for every existing cell XF.
+            for idx in 0..sa.decoded_xfs.len() {
+                if !sa.xf_is_cell[idx] {
+                    continue;
+                }
+                if let Some(st) = sa.decoded_xfs[idx].clone() {
+                    let linear_first = sa
+                        .decoded_xfs
+                        .iter()
+                        .enumerate()
+                        .find(|&(i, x)| sa.xf_is_cell[i] && x.as_ref() == Some(&st))
+                        .map(|(i, _)| i as u16);
+                    assert_eq!(
+                        sa.find_matching_cell_xf(&st),
+                        linear_first,
+                        "{rel}: hash index mismatch at XF {idx}"
+                    );
+                }
+            }
+
+            // Build a StyleTable with edge cases: default, -0.0 size, custom colors, borders, diagonal.
+            let mut st_table = crate::style::StyleTable::default();
+            let s_neg_zero = crate::style::CellStyle {
+                size: -0.0,
+                ..Default::default()
+            };
+            assert_eq!(
+                hash_cell_style(&s_neg_zero),
+                hash_cell_style(&crate::style::CellStyle::default()),
+                "-0.0 and +0.0 font sizes must hash identically"
+            );
+            let id_def = st_table.intern(crate::style::CellStyle::default());
+            let mut s_rich = crate::style::CellStyle {
+                bold: true,
+                color: [12, 34, 200],
+                fill: Some([250, 240, 200]),
+                size: 11.5,
+                format: "0.00%".into(),
+                halign: 2,
+                valign: 1,
+                diagonal: Some(crate::style_ext::DiagBorder {
+                    up: true,
+                    down: false,
+                    style: "thin".into(),
+                    color: [10, 20, 30],
+                    color_theme: None,
+                }),
+                ..Default::default()
+            };
+            s_rich.set_all_borders(1, [40, 50, 60]);
+            let id_rich = st_table.intern(s_rich.clone());
+            let id_rich_dup = st_table.intern(crate::style::CellStyle {
+                // Slightly perturbed RGB that quantizes to the same palette entry
+                color: [13, 35, 201],
+                ..s_rich.clone()
+            });
+
+            let xf_def_1 = sa.resolve_or_append_style_id(&st_table, id_def).unwrap();
+            let xf_def_2 = sa.resolve_or_append_style_id(&st_table, id_def).unwrap();
+            assert_eq!(xf_def_1, xf_def_2);
+            assert_eq!(xf_def_1, sa.resolve_or_append(&crate::style::CellStyle::default()).unwrap());
+
+            let xf_rich_1 = sa.resolve_or_append_style_id(&st_table, id_rich).unwrap();
+            let xf_rich_2 = sa.resolve_or_append_style_id(&st_table, id_rich).unwrap();
+            let xf_rich_direct = sa.resolve_or_append(&s_rich).unwrap();
+            assert_eq!(xf_rich_1, xf_rich_2);
+            assert_eq!(xf_rich_1, xf_rich_direct);
+
+            // Confirm cached ID lookup agrees with uncached lookup on newly appended XF too.
+            let xf_dup = sa.resolve_or_append_style_id(&st_table, id_rich_dup).unwrap();
+            assert_eq!(
+                xf_dup,
+                sa.resolve_or_append(st_table.get(id_rich_dup)).unwrap()
+            );
+        }
     }
 }

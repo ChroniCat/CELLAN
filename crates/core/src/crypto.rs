@@ -279,6 +279,36 @@ fn aes_cbc_encrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// HMAC-SHA512（RFC 2104）流式分块版：直接对 `header || chunks[0] || ...` 计算，避免额外整包拼接拷贝。
+fn hmac_sha512_chunks(key: &[u8], header: &[u8], chunks: &[Vec<u8>]) -> [u8; 64] {
+    let mut k = [0u8; 128];
+    if key.len() > 128 {
+        let mut d = Sha512::new();
+        d.update(key);
+        let h = d.finalize();
+        k[..64].copy_from_slice(&h);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 128];
+    let mut opad = [0x5cu8; 128];
+    for i in 0..128 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha512::new();
+    inner.update(ipad);
+    inner.update(header);
+    for c in chunks {
+        inner.update(c);
+    }
+    let ih = inner.finalize();
+    let mut outer = Sha512::new();
+    outer.update(opad);
+    outer.update(ih);
+    outer.finalize().into()
+}
+
 /// HMAC-SHA512（RFC 2104），密钥按 128 字节块补齐
 fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
     let mut k = [0u8; 128];
@@ -304,6 +334,25 @@ fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
     outer.update(opad);
     outer.update(ih);
     outer.finalize().into()
+}
+
+fn dataspaces_templates() -> &'static [(&'static str, Vec<u8>); 4] {
+    static TEMPLATES: std::sync::OnceLock<[(&'static str, Vec<u8>); 4]> = std::sync::OnceLock::new();
+    TEMPLATES.get_or_init(|| {
+        let dec = |v: &str| b64(v).unwrap_or_default();
+        [
+            ("\u{6}DataSpaces/Version", dec(DS_VERSION)),
+            ("\u{6}DataSpaces/DataSpaceMap", dec(DS_MAP)),
+            (
+                "\u{6}DataSpaces/DataSpaceInfo/StrongEncryptionDataSpace",
+                dec(DS_STRONG),
+            ),
+            (
+                "\u{6}DataSpaces/TransformInfo/StrongEncryptionTransform/\u{6}Primary",
+                dec(DS_PRIMARY),
+            ),
+        ]
+    })
 }
 
 struct SegmentIvGen<'a> {
@@ -357,7 +406,7 @@ fn segment_workers(payload_len: usize, num_segments: usize) -> usize {
     if payload_len < PARALLEL_THRESHOLD || num_segments < 16 {
         return 1;
     }
-    let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let avail = crate::formula::pool::max_workers();
     avail.min(8).min(num_segments / 8).max(1)
 }
 
@@ -1108,26 +1157,52 @@ pub(crate) fn decrypt_with_fingerprint(
     const RETAIN_MEM_LIMIT: usize = 64 * 1024 * 1024;
     let bytes = std::fs::read(path).with_context(|| format!("读取 {} 失败", path.display()))?;
     let len = bytes.len() as u64;
-    // Overlap full-file SHA-256 + fingerprint computation with the 100k-round KDF inside `decrypt_bytes`.
-    let (plain_res, (fp, digest)) = std::thread::scope(|s| {
-        let hash_handle = s.spawn(|| {
-            let fp = cfb_fingerprint_bytes(&bytes);
-            let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            (fp, digest)
-        });
-        let plain = decrypt_bytes(&bytes, password);
-        (plain, hash_handle.join().expect("crypto hash thread panicked"))
+    let (plain, meta) = decrypt_bytes_inner(&bytes, password, true)?;
+    let (fp, digest) = meta.unwrap_or_else(|| {
+        let fp = cfb_fingerprint_bytes(&bytes);
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        (fp, digest)
     });
-    let plain = plain_res?;
     let raw = (bytes.len() <= RETAIN_MEM_LIMIT).then_some(bytes);
     Ok((plain, len, fp, digest, raw))
 }
 
 pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
+    decrypt_bytes_inner(bytes, password, false).map(|(plain, _)| plain)
+}
+
+fn decrypt_bytes_inner(
+    bytes: &[u8],
+    password: &str,
+    compute_file_meta: bool,
+) -> Result<(Vec<u8>, Option<([u8; 32], [u8; 32])>)> {
     use aes::cipher::KeyInit;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
     let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| anyhow!("不是有效的 CFB 容器：{e}"))?;
-    if !cf.is_stream("EncryptionInfo") { return biff::decrypt(bytes,password); }
+    if !cf.is_stream("EncryptionInfo") {
+        if compute_file_meta {
+            let meta_claimed = AtomicBool::new(false);
+            let meta_slot: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
+            let biff_slot: Mutex<Option<Result<Vec<u8>>>> = Mutex::new(None);
+            crate::formula::pool::run_parallel(2, |tid| {
+                if tid == 0 {
+                    let res = biff::decrypt(bytes, password);
+                    *biff_slot.lock().unwrap() = Some(res);
+                }
+                if !meta_claimed.swap(true, Ordering::AcqRel) {
+                    let fp = cfb_fingerprint_bytes(bytes);
+                    let digest: [u8; 32] = Sha256::digest(bytes).into();
+                    *meta_slot.lock().unwrap() = Some((fp, digest));
+                }
+            });
+            let plain = biff_slot.into_inner().unwrap().expect("biff decrypt missing")?;
+            return Ok((plain, meta_slot.into_inner().unwrap()));
+        }
+        return Ok((biff::decrypt(bytes, password)?, None));
+    }
     let mut info = Vec::new();
     {
         let s = cf
@@ -1143,18 +1218,39 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
 
     // 分支 1：Excel 2007 Standard Encryption（AES-128/192/256-ECB + SHA-1）
     if is_standard_encryption_info(&info) {
-        let key = verify_and_extract_standard_key(&info, password)?;
         let mut pkg = Vec::new();
         cf.open_stream("EncryptedPackage")
             .map_err(|e| anyhow!("缺少 EncryptedPackage：{e}"))?
             .read_to_end(&mut pkg)?;
+        let (key_res, file_meta) = if compute_file_meta {
+            let meta_claimed = AtomicBool::new(false);
+            let meta_slot: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
+            let key_slot: Mutex<Option<Result<Vec<u8>>>> = Mutex::new(None);
+            crate::formula::pool::run_parallel(2, |tid| {
+                if tid == 0 {
+                    *key_slot.lock().unwrap() = Some(verify_and_extract_standard_key(&info, password));
+                }
+                if !meta_claimed.swap(true, Ordering::AcqRel) {
+                    let fp = cfb_fingerprint_bytes(bytes);
+                    let digest: [u8; 32] = Sha256::digest(bytes).into();
+                    *meta_slot.lock().unwrap() = Some((fp, digest));
+                }
+            });
+            (
+                key_slot.into_inner().unwrap().expect("standard kdf missing"),
+                meta_slot.into_inner().unwrap(),
+            )
+        } else {
+            (verify_and_extract_standard_key(&info, password), None)
+        };
+        let key = key_res?;
         if pkg.len() < 8 {
             bail!("EncryptedPackage 太短");
         }
         let size_u64 = u64::from_le_bytes(pkg[..8].try_into().unwrap());
         let payload = &pkg[8..];
         if payload.is_empty() || size_u64 == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), file_meta));
         }
         if size_u64 > payload.len() as u64 {
             bail!("EncryptedPackage 声明大小超出密文长度");
@@ -1162,23 +1258,50 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
         let size = size_u64 as usize;
         let mut out = aes_ecb_decrypt_any(&key, payload)?;
         out.truncate(size);
-        return Ok(out);
+        return Ok((out, file_meta));
     }
 
     // 分支 2：Excel 2010/2013/2016/365 Agile Encryption（AES-128/192/256-CBC + SHA1/256/384/512 + HMAC 校验）
-    let (key_res, pkg_res) = std::thread::scope(|s| {
-        let kdf = s.spawn(|| verify_and_extract_key(&info, password));
-        let pkg = (|| -> Result<Vec<u8>> {
-            let mut st = cf
-                .open_stream("EncryptedPackage")
-                .map_err(|e| anyhow!("缺少 EncryptedPackage：{e}"))?;
-            let cap = (st.len() as usize).min(bytes.len());
-            let mut buf = Vec::with_capacity(cap);
-            st.read_to_end(&mut buf)?;
-            Ok(buf)
-        })();
-        (kdf.join().expect("kdf thread panicked"), pkg)
-    });
+    // Phase 1: Overlap 100k-round KDF + CFB EncryptedPackage read + optional file fingerprint/SHA-256
+    // on the persistent `formula::pool` (zero OS thread spawn / zero nested scopes).
+    let (key_res, pkg_res, file_meta) = {
+        let kdf_claimed = AtomicBool::new(false);
+        let meta_claimed = AtomicBool::new(!compute_file_meta);
+        let key_slot: Mutex<Option<Result<AgileKeyMaterial>>> = Mutex::new(None);
+        let pkg_slot: Mutex<Option<Result<Vec<u8>>>> = Mutex::new(None);
+        let meta_slot: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
+        let cf_slot = Mutex::new(cf);
+        let phase1_threads = if compute_file_meta { 3 } else { 2 };
+        crate::formula::pool::run_parallel(phase1_threads, |tid| {
+            if tid == 0 {
+                let pkg = (|| -> Result<Vec<u8>> {
+                    let mut cf_guard = cf_slot.lock().unwrap();
+                    let mut st = cf_guard
+                        .open_stream("EncryptedPackage")
+                        .map_err(|e| anyhow!("缺少 EncryptedPackage：{e}"))?;
+                    let cap = (st.len() as usize).min(bytes.len());
+                    let mut buf = Vec::with_capacity(cap);
+                    st.read_to_end(&mut buf)?;
+                    Ok(buf)
+                })();
+                *pkg_slot.lock().unwrap() = Some(pkg);
+            }
+            if !kdf_claimed.swap(true, Ordering::AcqRel) {
+                let res = verify_and_extract_key(&info, password);
+                *key_slot.lock().unwrap() = Some(res);
+            }
+            if !meta_claimed.swap(true, Ordering::AcqRel) {
+                let fp = cfb_fingerprint_bytes(bytes);
+                let digest: [u8; 32] = Sha256::digest(bytes).into();
+                *meta_slot.lock().unwrap() = Some((fp, digest));
+            }
+        });
+        (
+            key_slot.into_inner().unwrap().expect("kdf result missing"),
+            pkg_slot.into_inner().unwrap().expect("pkg read missing"),
+            meta_slot.into_inner().unwrap(),
+        )
+    };
     let mat = key_res?;
     let pkg = pkg_res?;
     if pkg.len() < 8 {
@@ -1231,7 +1354,7 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
 
     if payload.is_empty() || size_u64 == 0 {
         verify_hmac_sync(&hmac_check)?;
-        return Ok(Vec::new());
+        return Ok((Vec::new(), file_meta));
     }
     if size_u64 > payload.len() as u64 {
         verify_hmac_sync(&hmac_check)?;
@@ -1249,7 +1372,7 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
             out.extend_from_slice(&pt);
         }
         out.truncate(size);
-        return Ok(out);
+        return Ok((out, file_meta));
     }
 
     let cipher = aes::Aes256::new_from_slice(&mat.key[..32]).map_err(|e| anyhow!("AES key: {e}"))?;
@@ -1260,49 +1383,26 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     let iv_gen = SegmentIvGen::new(&mat.salt_pkg);
     let workers = segment_workers(payload.len(), n_segs);
 
-    // Overlap HMAC-SHA512 verification in parallel with AES-256 segment decryption,
-    // still failing closed before ever returning `out` if HMAC mismatches.
+    // Phase 2: Overlap HMAC-SHA512 verification in parallel with AES-256 segment decryption
+    // on the persistent `formula::pool`, still failing closed before returning `out` on mismatch.
     let mut hmac_mismatch = false;
-    if workers == 1 {
-        if let Some((dec_hk, dec_hv, hlen)) = &hmac_check
-            && payload.len() >= PARALLEL_THRESHOLD
-        {
-            let computed = std::thread::scope(|s| {
-                let hmac_h = s.spawn(|| hmac_sha512(&dec_hk[..*hlen], &pkg));
-                for (i, seg) in payload.chunks(SEGMENT).enumerate() {
-                    let dst_off = i * SEGMENT;
-                    let dst_len = seg.len().div_ceil(16) * 16;
-                    let iv = iv_gen.iv(i as u32);
-                    decrypt_chunk_into(&cipher, &iv, seg, &mut out[dst_off..dst_off + dst_len]);
-                }
-                hmac_h.join().expect("hmac thread panicked")
-            });
-            let mut diff = 0u8;
-            for i in 0..*hlen {
-                diff |= computed[i] ^ dec_hv[i];
-            }
-            hmac_mismatch = diff != 0;
-        } else {
-            verify_hmac_sync(&hmac_check)?;
-            for (i, seg) in payload.chunks(SEGMENT).enumerate() {
-                let dst_off = i * SEGMENT;
-                let dst_len = seg.len().div_ceil(16) * 16;
-                let iv = iv_gen.iv(i as u32);
-                decrypt_chunk_into(&cipher, &iv, seg, &mut out[dst_off..dst_off + dst_len]);
-            }
+    if workers == 1 && payload.len() < PARALLEL_THRESHOLD {
+        verify_hmac_sync(&hmac_check)?;
+        for (i, seg) in payload.chunks(SEGMENT).enumerate() {
+            let dst_off = i * SEGMENT;
+            let dst_len = seg.len().div_ceil(16) * 16;
+            let iv = iv_gen.iv(i as u32);
+            decrypt_chunk_into(&cipher, &iv, seg, &mut out[dst_off..dst_off + dst_len]);
         }
     } else {
-        let segs_per_worker = n_segs.div_ceil(workers);
-        let hmac_computed = std::thread::scope(|s| {
-            let hmac_h = hmac_check.as_ref().map(|(dec_hk, _, hlen)| {
-                let hk = &dec_hk[..*hlen];
-                let pkg_ref = &pkg;
-                s.spawn(move || hmac_sha512(hk, pkg_ref))
-            });
+        const CHUNK_SEGS: usize = 16; // 64 KiB per work unit
+        let mut chunk_tasks: Vec<Mutex<Option<(usize, &[u8], &mut [u8])>>> =
+            Vec::with_capacity(n_segs.div_ceil(CHUNK_SEGS));
+        {
             let mut rem_out = out.as_mut_slice();
             let mut seg_start = 0usize;
             while seg_start < n_segs {
-                let seg_end = (seg_start + segs_per_worker).min(n_segs);
+                let seg_end = (seg_start + CHUNK_SEGS).min(n_segs);
                 let src_start = seg_start * SEGMENT;
                 let src_end = (seg_end * SEGMENT).min(payload.len());
                 let src_slice = &payload[src_start..src_end];
@@ -1313,21 +1413,59 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
                 };
                 let (dst_slice, rest) = rem_out.split_at_mut(out_len);
                 rem_out = rest;
-                let cipher = &cipher;
-                let iv_gen = &iv_gen;
-                s.spawn(move || {
+                chunk_tasks.push(Mutex::new(Some((seg_start, src_slice, dst_slice))));
+                seg_start = seg_end;
+            }
+        }
+        let next_chunk = AtomicUsize::new(0);
+        let hmac_claimed = AtomicBool::new(hmac_check.is_none());
+        let hmac_slot: Mutex<Option<[u8; 64]>> = Mutex::new(None);
+        let total_threads = workers + usize::from(hmac_check.is_some());
+        let cipher_ref = &cipher;
+        let iv_gen_ref = &iv_gen;
+        let hmac_check_ref = &hmac_check;
+        let pkg_ref = &pkg;
+
+        crate::formula::pool::run_parallel(total_threads, |tid| {
+            // Let the first helper take HMAC so `tid == 0` starts decrypting immediately.
+            if tid >= 1
+                && !hmac_claimed.swap(true, Ordering::AcqRel)
+                && let Some((dec_hk, _, hlen)) = hmac_check_ref
+            {
+                *hmac_slot.lock().unwrap() = Some(hmac_sha512(&dec_hk[..*hlen], pkg_ref));
+            }
+            loop {
+                let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if idx >= chunk_tasks.len() {
+                    break;
+                }
+                if let Some((seg_start, src_slice, dst_slice)) =
+                    chunk_tasks[idx].lock().unwrap().take()
+                {
                     for (local_i, seg) in src_slice.chunks(SEGMENT).enumerate() {
                         let dst_off = local_i * SEGMENT;
                         let dst_len = seg.len().div_ceil(16) * 16;
-                        let iv = iv_gen.iv((seg_start + local_i) as u32);
-                        decrypt_chunk_into(cipher, &iv, seg, &mut dst_slice[dst_off..dst_off + dst_len]);
+                        let iv = iv_gen_ref.iv((seg_start + local_i) as u32);
+                        decrypt_chunk_into(
+                            cipher_ref,
+                            &iv,
+                            seg,
+                            &mut dst_slice[dst_off..dst_off + dst_len],
+                        );
                     }
-                });
-                seg_start = seg_end;
+                }
             }
-            hmac_h.map(|h| h.join().expect("hmac thread panicked"))
+            // Fallback if no helper joined (e.g., nested inside a pool worker).
+            if !hmac_claimed.swap(true, Ordering::AcqRel)
+                && let Some((dec_hk, _, hlen)) = hmac_check_ref
+            {
+                *hmac_slot.lock().unwrap() = Some(hmac_sha512(&dec_hk[..*hlen], pkg_ref));
+            }
         });
-        if let (Some(computed), Some((_, dec_hv, hlen))) = (hmac_computed, &hmac_check) {
+
+        if let (Some(computed), Some((_, dec_hv, hlen))) =
+            (hmac_slot.into_inner().unwrap(), &hmac_check)
+        {
             let mut diff = 0u8;
             for i in 0..*hlen {
                 diff |= computed[i] ^ dec_hv[i];
@@ -1340,7 +1478,7 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
         bail!("加密包 HMAC 完整性校验失败：文件可能已被篡改或损坏");
     }
     out.truncate(size);
-    Ok(out)
+    Ok((out, file_meta))
 }
 
 struct InfoXml {
@@ -1451,19 +1589,32 @@ pub(crate) struct EncryptedStageMeta {
     pub(crate) bytes: Vec<u8>,
 }
 
-/// 把明文 xlsx 加密写成 CFB 容器（Agile，AES-256-CBC/SHA-512）
+/// 把明文 xlsx 加密写成 CFB 容器（Agile，AES-256-CBC/SHA-512），始终经临时文件原子替换。
 pub fn encrypt(path: &Path, plain: &[u8], settings: &EncryptionSettings) -> Result<()> {
-    encrypt_with_fingerprint(path, plain, settings).map(|_| ())
+    encrypt_to_path(path, plain, settings, true).map(|_| ())
 }
 
 /// 同 `encrypt`，并在内存构建 CFB 时顺手校验必要流并返回 `EncryptedStageMeta`，
-/// 让原子保存直接复用内存字节与 SHA-256，免去立即二次 `File::open` 重读刚写出的 CFB 文件。
+/// 让原子保存直接复用内存字节与 SHA-256，免去立即二次 `File::open` 重读刚写出的 CFB 文件；
+/// 当 `path` 本身就是原子保存创建的空暂存文件时直接顺序写盘 + `sync_all()`，避免冗余的 `.~cipher-` 二次改名开销。
 pub(crate) fn encrypt_with_fingerprint(
     path: &Path,
     plain: &[u8],
     settings: &EncryptionSettings,
 ) -> Result<Option<EncryptedStageMeta>> {
+    encrypt_to_path(path, plain, settings, false)
+}
+
+fn encrypt_to_path(
+    path: &Path,
+    plain: &[u8],
+    settings: &EncryptionSettings,
+    force_atomic_temp: bool,
+) -> Result<Option<EncryptedStageMeta>> {
     use aes::cipher::KeyInit;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+
     let salt = random_bytes(16)?;      // 口令派生/验证器
     let salt_pkg = random_bytes(16)?;  // 包分段 IV
     let verifier = random_bytes(16)?;
@@ -1472,7 +1623,9 @@ pub(crate) fn encrypt_with_fingerprint(
     let spin = settings.spin.max(1);
     let cipher = aes::Aes256::new_from_slice(&key).map_err(|e| anyhow!("AES key: {e}"))?;
 
-    // 包：8 字节长度 + 4096 字节分段；与 10 万轮口令 KDF 并行执行，掩盖正文加密与 HMAC 开销
+    // 包：8 字节长度 + 4096 字节分段；在常驻线程池中一次性扁平并行执行：
+    // 10 万轮口令 KDF || 多核 AES-256-CBC 分块加密 -> 流式 HMAC-SHA512（零嵌套 OS 线程、零整包 pkg 拷贝）。
+    let len_header = (plain.len() as u64).to_le_bytes();
     let n_segs = plain.len().div_ceil(SEGMENT);
     let enc_payload_len = if n_segs == 0 {
         0
@@ -1480,63 +1633,127 @@ pub(crate) fn encrypt_with_fingerprint(
         let last_len = plain.len() - (n_segs - 1) * SEGMENT;
         (n_segs - 1) * SEGMENT + last_len.div_ceil(16) * 16
     };
-    let mut pkg = vec![0u8; 8 + enc_payload_len];
-    pkg[..8].copy_from_slice(&(plain.len() as u64).to_le_bytes());
+    let pkg_total_len = 8 + enc_payload_len;
 
-    let (h, hmac_value) = std::thread::scope(|s| {
-        let kdf_handle = s.spawn(|| hash_final(&settings.password, &salt, spin));
+    const CHUNK_SEGS: usize = 16; // 64 KiB per work unit
+    let total_chunks = n_segs.div_ceil(CHUNK_SEGS);
+    let iv_gen = SegmentIvGen::new(&salt_pkg);
+    let workers = segment_workers(plain.len(), n_segs);
 
-        let iv_gen = SegmentIvGen::new(&salt_pkg);
-        let workers = segment_workers(plain.len(), n_segs);
-        let out_payload = &mut pkg[8..];
-        if workers == 1 {
-            for (i, seg) in plain.chunks(SEGMENT).enumerate() {
-                let dst_off = i * SEGMENT;
+    let (h, hmac_value, enc_chunks) = {
+        let kdf_claimed = AtomicBool::new(false);
+        let h_slot: Mutex<Option<[u8; 64]>> = Mutex::new(None);
+        let hmac_slot: Mutex<Option<[u8; 64]>> = Mutex::new(None);
+        let chunk_slots: Vec<Mutex<Option<Vec<u8>>>> =
+            (0..total_chunks).map(|_| Mutex::new(None)).collect();
+        let next_chunk = AtomicUsize::new(0);
+        let done_state = (Mutex::new(0usize), Condvar::new());
+        let cipher_ref = &cipher;
+        let iv_gen_ref = &iv_gen;
+        let hmac_key_ref = &hmac_key;
+        let salt_ref = &salt;
+        let password_ref = settings.password.as_str();
+
+        let encrypt_one_chunk = |chunk_idx: usize| {
+            let seg_start = chunk_idx * CHUNK_SEGS;
+            let seg_end = (seg_start + CHUNK_SEGS).min(n_segs);
+            let src_start = seg_start * SEGMENT;
+            let src_end = (seg_end * SEGMENT).min(plain.len());
+            let src_slice = &plain[src_start..src_end];
+            let out_len = if seg_end == n_segs {
+                let last_len = plain.len() - (n_segs - 1) * SEGMENT;
+                (seg_end - 1 - seg_start) * SEGMENT + last_len.div_ceil(16) * 16
+            } else {
+                (seg_end - seg_start) * SEGMENT
+            };
+            let mut buf = vec![0u8; out_len];
+            for (local_i, seg) in src_slice.chunks(SEGMENT).enumerate() {
+                let dst_off = local_i * SEGMENT;
                 let dst_len = seg.len().div_ceil(16) * 16;
-                let iv = iv_gen.iv(i as u32);
-                encrypt_chunk_into(&cipher, &iv, seg, &mut out_payload[dst_off..dst_off + dst_len]);
+                let iv = iv_gen_ref.iv((seg_start + local_i) as u32);
+                encrypt_chunk_into(cipher_ref, &iv, seg, &mut buf[dst_off..dst_off + dst_len]);
             }
-        } else {
-            let segs_per_worker = n_segs.div_ceil(workers);
-            std::thread::scope(|inner| {
-                let mut rem_out = out_payload;
-                let mut seg_start = 0usize;
-                while seg_start < n_segs {
-                    let seg_end = (seg_start + segs_per_worker).min(n_segs);
-                    let src_start = seg_start * SEGMENT;
-                    let src_end = (seg_end * SEGMENT).min(plain.len());
-                    let src_slice = &plain[src_start..src_end];
-                    let out_len = if seg_end == n_segs {
-                        rem_out.len()
-                    } else {
-                        (seg_end - seg_start) * SEGMENT
-                    };
-                    let (dst_slice, rest) = rem_out.split_at_mut(out_len);
-                    rem_out = rest;
-                    let cipher = &cipher;
-                    let iv_gen = &iv_gen;
-                    inner.spawn(move || {
-                        for (local_i, seg) in src_slice.chunks(SEGMENT).enumerate() {
-                            let dst_off = local_i * SEGMENT;
-                            let dst_len = seg.len().div_ceil(16) * 16;
-                            let iv = iv_gen.iv((seg_start + local_i) as u32);
-                            encrypt_chunk_into(
-                                cipher,
-                                &iv,
-                                seg,
-                                &mut dst_slice[dst_off..dst_off + dst_len],
-                            );
-                        }
-                    });
-                    seg_start = seg_end;
+            *chunk_slots[chunk_idx].lock().unwrap() = Some(buf);
+            let mut done = done_state.0.lock().unwrap();
+            *done += 1;
+            if *done == total_chunks {
+                done_state.1.notify_one();
+            }
+        };
+
+        let requested = (1 + workers).min(crate::formula::pool::max_workers());
+        crate::formula::pool::run_parallel(requested, |tid| {
+            if tid >= 1 && !kdf_claimed.swap(true, Ordering::AcqRel) {
+                let res = hash_final(password_ref, salt_ref, spin);
+                *h_slot.lock().unwrap() = Some(res);
+                // After finishing KDF, assist with any remaining AES chunks.
+                loop {
+                    let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_chunks {
+                        break;
+                    }
+                    encrypt_one_chunk(idx);
                 }
-            });
-        }
-        // 数据完整性：对「长度头 + 密文」做 HMAC-SHA512
-        let hmac_val = hmac_sha512(&hmac_key, &pkg);
-        let h = kdf_handle.join().expect("kdf thread panicked");
-        (h, hmac_val)
-    });
+                return;
+            }
+            loop {
+                let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if idx >= total_chunks {
+                    break;
+                }
+                encrypt_one_chunk(idx);
+            }
+            if tid == 0 {
+                // Wait only for in-flight AES chunks (not KDF!), then compute streaming HMAC-SHA512
+                // while helper 1 is still finishing the 100k-round KDF.
+                if total_chunks > 0 {
+                    let mut done = done_state.0.lock().unwrap();
+                    while *done < total_chunks {
+                        done = done_state.1.wait(done).unwrap();
+                    }
+                }
+                let mut k = [0u8; 128];
+                k[..hmac_key_ref.len()].copy_from_slice(hmac_key_ref);
+                let mut ipad = [0x36u8; 128];
+                let mut opad = [0x5cu8; 128];
+                for i in 0..128 {
+                    ipad[i] ^= k[i];
+                    opad[i] ^= k[i];
+                }
+                let mut inner = Sha512::new();
+                inner.update(ipad);
+                inner.update(len_header);
+                for slot in &chunk_slots {
+                    let guard = slot.lock().unwrap();
+                    if let Some(chunk) = guard.as_deref() {
+                        inner.update(chunk);
+                    }
+                }
+                let ih = inner.finalize();
+                let mut outer = Sha512::new();
+                outer.update(opad);
+                outer.update(ih);
+                *hmac_slot.lock().unwrap() = Some(outer.finalize().into());
+
+                // Fallback if no helper joined the pool (single-threaded / nested call).
+                if !kdf_claimed.swap(true, Ordering::AcqRel) {
+                    let res = hash_final(password_ref, salt_ref, spin);
+                    *h_slot.lock().unwrap() = Some(res);
+                }
+            }
+        });
+
+        let enc_chunks: Vec<Vec<u8>> = chunk_slots
+            .into_iter()
+            .map(|s| s.into_inner().unwrap().unwrap_or_default())
+            .collect();
+        let hmac_val = hmac_slot
+            .into_inner()
+            .unwrap()
+            .unwrap_or_else(|| hmac_sha512_chunks(&hmac_key, &len_header, &enc_chunks));
+        let h = h_slot.into_inner().unwrap().expect("kdf result missing");
+        (h, hmac_val, enc_chunks)
+    };
 
     let k_verifier = derive_key(&h, &BLOCK_VERIFIER_INPUT, 32);
     let k_hash = derive_key(&h, &BLOCK_VERIFIER_HASH, 32);
@@ -1598,32 +1815,19 @@ encryptedVerifierHashValue=\"{evh}\" encryptedKeyValue=\"{ekv}\"/>\
 
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let mut staged = tempfile::Builder::new().prefix(".~cipher-").tempfile_in(dir)?;
     let write_cfb = |writer: &mut dyn WriteSeek| -> Result<()> {
         let mut cf = cfb::CompoundFile::create(writer)
             .map_err(|e| anyhow!("创建 CFB 失败：{e}"))?;
         // DataSpaces：Excel 打开强加密文件必需
-        let dec = |v: &str| b64(v).unwrap_or_default();
         cf.create_storage_all("\u{6}DataSpaces")?;
         cf.create_storage_all("\u{6}DataSpaces/DataSpaceInfo")?;
         cf.create_storage_all("\u{6}DataSpaces/TransformInfo")?;
         cf.create_storage_all("\u{6}DataSpaces/TransformInfo/StrongEncryptionTransform")?;
-        for (name, data) in [
-            ("\u{6}DataSpaces/Version", dec(DS_VERSION)),
-            ("\u{6}DataSpaces/DataSpaceMap", dec(DS_MAP)),
-            (
-                "\u{6}DataSpaces/DataSpaceInfo/StrongEncryptionDataSpace",
-                dec(DS_STRONG),
-            ),
-            (
-                "\u{6}DataSpaces/TransformInfo/StrongEncryptionTransform/\u{6}Primary",
-                dec(DS_PRIMARY),
-            ),
-        ] {
-            let mut st = cf.create_stream(name)?;
+        for (name, data) in dataspaces_templates() {
+            let mut st = cf.create_stream(*name)?;
             st.set_len(data.len() as u64)?;
             st.seek(std::io::SeekFrom::Start(0))?;
-            st.write_all(&data)?;
+            st.write_all(data)?;
         }
         {
             let mut s = cf.create_stream("EncryptionInfo")?;
@@ -1633,41 +1837,66 @@ encryptedVerifierHashValue=\"{evh}\" encryptedKeyValue=\"{ekv}\"/>\
         }
         {
             let mut s = cf.create_stream("EncryptedPackage")?;
-            s.set_len(pkg.len() as u64)?;
+            s.set_len(pkg_total_len as u64)?;
             s.seek(std::io::SeekFrom::Start(0))?;
-            s.write_all(&pkg)?;
+            s.write_all(&len_header)?;
+            for chunk in &enc_chunks {
+                s.write_all(chunk)?;
+            }
         }
         cf.flush()?;
         Ok(())
     };
-    let meta_info = if pkg.len() <= 64 * 1024 * 1024 {
+
+    // When `encrypt_with_fingerprint` is invoked by `xlsx::save_atomic_model` targeting an already
+    // isolated empty staging file, write + sync directly to avoid redundant `.~cipher-` tempfile
+    // creation and rename churn. Public `encrypt()` or existing non-empty targets still use
+    // atomic `.~cipher-` tempfile + `persist()`.
+    let write_directly = !force_atomic_temp
+        && std::fs::metadata(path).map_or(true, |m| m.is_file() && m.len() == 0);
+
+    let meta_info = if pkg_total_len <= 64 * 1024 * 1024 {
         // 内存构建 CFB 再一次性顺序写出，消除 Windows 上数百次 512B/4KB 随机 seek/write 系统调用
-        let mut mem = std::io::Cursor::new(Vec::with_capacity(pkg.len() + 32 * 1024));
+        let mut mem = std::io::Cursor::new(Vec::with_capacity(pkg_total_len + 32 * 1024));
         write_cfb(&mut mem)?;
+        drop(enc_chunks);
         let cfb_bytes = mem.into_inner();
         // O(1) header + size sanity check on the freshly flushed in-memory CFB container
         // (avoids re-parsing the entire FAT sector chain via `CompoundFile::open`).
         if !cfb_bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
             || info.len() < 8
-            || pkg.len() < 8
-            || cfb_bytes.len() < 512 + pkg.len()
+            || pkg_total_len < 8
+            || cfb_bytes.len() < 512 + pkg_total_len
         {
             bail!(
                 "生成的加密流长度异常（cfb={}, EncryptionInfo={}, EncryptedPackage={}）",
                 cfb_bytes.len(),
                 info.len(),
-                pkg.len()
+                pkg_total_len
             );
         }
         let fp = cfb_fingerprint_bytes(&cfb_bytes);
-        let digest: [u8; 32] = {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(&cfb_bytes).into()
-        };
+        let digest: [u8; 32] = Sha256::digest(&cfb_bytes).into();
         let total_len = cfb_bytes.len() as u64;
-        staged.as_file_mut().write_all(&cfb_bytes)?;
-        staged.as_file_mut().flush()?;
-        staged.as_file().sync_all()?;
+        if write_directly {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .with_context(|| format!("写入 {} 失败", path.display()))?;
+            f.write_all(&cfb_bytes)?;
+            f.flush()?;
+            f.sync_all()?;
+        } else {
+            let mut staged = tempfile::Builder::new().prefix(".~cipher-").tempfile_in(dir)?;
+            staged.as_file_mut().write_all(&cfb_bytes)?;
+            staged.as_file_mut().flush()?;
+            staged.as_file().sync_all()?;
+            staged
+                .persist(path)
+                .with_context(|| format!("写入 {} 失败", path.display()))?;
+        }
         Some(EncryptedStageMeta {
             len: total_len,
             fingerprint: fp,
@@ -1675,12 +1904,28 @@ encryptedVerifierHashValue=\"{evh}\" encryptedKeyValue=\"{ekv}\"/>\
             bytes: cfb_bytes,
         })
     } else {
-        write_cfb(staged.as_file_mut())?;
-        staged.as_file_mut().flush()?;
-        staged.as_file().sync_all()?;
+        if write_directly {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .with_context(|| format!("写入 {} 失败", path.display()))?;
+            write_cfb(&mut f)?;
+            f.flush()?;
+            f.sync_all()?;
+        } else {
+            let mut staged = tempfile::Builder::new().prefix(".~cipher-").tempfile_in(dir)?;
+            write_cfb(staged.as_file_mut())?;
+            staged.as_file_mut().flush()?;
+            staged.as_file().sync_all()?;
+            staged
+                .persist(path)
+                .with_context(|| format!("写入 {} 失败", path.display()))?;
+        }
         None
     };
-    staged.persist(path).with_context(|| format!("写入 {} 失败", path.display()))?;
     Ok(meta_info)
 }
 
@@ -1763,5 +2008,66 @@ mod tests {
         verify_password(&p, pw).unwrap();
         assert!(verify_password(&p, "bad").is_err());
         assert_eq!(decrypt(&p, pw).unwrap(), plain);
+    }
+
+    #[test]
+    fn pool_encrypt_with_fingerprint_direct_and_atomic_paths_roundtrip_and_reject_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = EncryptionSettings {
+            password: "VaultCryptoPool!2026".into(),
+            spin: 64,
+        };
+
+        // 1. Direct write path on an empty pre-created staging file (as used by save_atomic_model)
+        //    with > 256 KiB payload (exercises multi-chunk `formula::pool` AES-CBC + streaming HMAC).
+        let direct_path = dir.path().join("staged_empty.xlsx");
+        std::fs::File::create(&direct_path).unwrap();
+        let big_plain: Vec<u8> = (0usize..(300 * 1024 + 7))
+            .map(|i| ((i.wrapping_mul(251) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let meta = encrypt_with_fingerprint(&direct_path, &big_plain, &settings)
+            .expect("direct encrypt_with_fingerprint must succeed")
+            .expect("<=64MiB must return EncryptedStageMeta");
+        let on_disk = std::fs::read(&direct_path).unwrap();
+        assert_eq!(meta.len, on_disk.len() as u64);
+        assert_eq!(meta.bytes, on_disk);
+        assert_eq!(meta.fingerprint, cfb_fingerprint_bytes(&on_disk));
+        let expected_sha: [u8; 32] = Sha256::digest(&on_disk).into();
+        assert_eq!(meta.digest, expected_sha);
+
+        // Verify decrypt_with_fingerprint matches on_disk & plaintext identically.
+        let (dec_plain, dec_len, dec_fp, dec_sha, dec_raw) =
+            decrypt_with_fingerprint(&direct_path, &settings.password).unwrap();
+        assert_eq!(dec_plain, big_plain);
+        assert_eq!(dec_len, meta.len);
+        assert_eq!(dec_fp, meta.fingerprint);
+        assert_eq!(dec_sha, meta.digest);
+        assert_eq!(dec_raw.as_deref(), Some(on_disk.as_slice()));
+
+        // Verify parallel HMAC rejects a 1-bit ciphertext tamper inside EncryptedPackage.
+        let mut tampered = on_disk.clone();
+        let flip_pos = tampered.len() / 2;
+        tampered[flip_pos] ^= 0x01;
+        assert!(
+            decrypt_bytes(&tampered, &settings.password).is_err(),
+            "1-bit tamper must fail closed on parallel HMAC / CFB verification"
+        );
+
+        // 2. Existing non-empty target path exercises atomic `.~cipher-` tempfile + persist.
+        let empty_plain: Vec<u8> = Vec::new();
+        let meta2 = encrypt_with_fingerprint(&direct_path, &empty_plain, &settings)
+            .expect("atomic overwrite encrypt_with_fingerprint must succeed")
+            .expect("empty payload returns EncryptedStageMeta");
+        assert_eq!(decrypt(&direct_path, &settings.password).unwrap(), empty_plain);
+        assert_eq!(meta2.len, std::fs::metadata(&direct_path).unwrap().len());
+
+        // Ensure zero leftover `.~cipher-` temp files remain in the directory.
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".~cipher-"),
+                "unexpected leftover temp file: {name}"
+            );
+        }
     }
 }
