@@ -658,7 +658,7 @@ impl Choices {
 
 /// 栈上日期格式化缓冲（最多 32 字节，零堆分配，用于零分配日期搜索子串匹配）。
 struct StackDateBuf {
-    buf: [u8; 32],
+    buf: [u8; 64],
     len: usize,
 }
 
@@ -666,7 +666,7 @@ impl StackDateBuf {
     #[inline]
     fn new() -> Self {
         Self {
-            buf: [0u8; 32],
+            buf: [0u8; 64],
             len: 0,
         }
     }
@@ -687,9 +687,10 @@ impl StackDateBuf {
     #[inline]
     fn push_str(&mut self, s: &str) {
         let bytes = s.as_bytes();
-        let n = bytes.len().min(self.buf.len() - self.len);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
-        self.len += n;
+        if self.len + bytes.len() <= self.buf.len() {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
     }
 
     #[inline]
@@ -736,8 +737,7 @@ impl StackDateBuf {
 
     #[inline]
     fn as_str(&self) -> &str {
-        // SAFETY: only valid ASCII bytes and valid UTF-8 `&str` literals are pushed.
-        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 }
 
@@ -1373,8 +1373,7 @@ pub(crate) fn date_blank_matches_query(raw_query: &str) -> bool {
         for (dst, &src) in stack.iter_mut().zip(trimmed.as_bytes()) {
             *dst = src.to_ascii_lowercase();
         }
-        // SAFETY: lowercasing ASCII bytes preserves valid UTF-8.
-        unsafe { std::str::from_utf8_unchecked(&stack[..trimmed.len()]) }
+        std::str::from_utf8(&stack[..trimmed.len()]).unwrap_or("")
     } else {
         owned = trimmed.to_lowercase();
         &owned
@@ -1400,8 +1399,7 @@ pub(crate) fn date_day_matches_query(year: i32, month: u32, day: u32, raw_query:
         for (dst, &src) in stack.iter_mut().zip(trimmed.as_bytes()) {
             *dst = src.to_ascii_lowercase();
         }
-        // SAFETY: lowercasing ASCII bytes preserves valid UTF-8.
-        unsafe { std::str::from_utf8_unchecked(&stack[..trimmed.len()]) }
+        std::str::from_utf8(&stack[..trimmed.len()]).unwrap_or("")
     } else if !trimmed.chars().any(char::is_uppercase) {
         trimmed
     } else {
@@ -4109,5 +4107,11 @@ mod tests {
         list.sync_search("");
         assert_eq!(list.preview_apply_rows(), 23);
         assert_eq!(list.preview_apply_rows(), exact_oracle(&list));
+
+        // Boundary check on StackDateBuf / CompiledDateQuery with extreme i32/u32 values
+        // ("-2147483648年4294967295月4294967295日" = 40 bytes, must never truncate mid-UTF-8).
+        assert!(CompiledDateQuery::compile("年").matches(i32::MIN, u32::MAX, u32::MAX));
+        assert!(CompiledDateQuery::compile("日").matches(i32::MIN, u32::MAX, u32::MAX));
+        assert!(CompiledDateQuery::compile("4294967295").matches(i32::MIN, u32::MAX, u32::MAX));
     }
 }

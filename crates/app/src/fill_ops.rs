@@ -2445,99 +2445,129 @@ pub(crate) fn smart_fill_to_mode_checked(
 // 2. Clear Commands, Style Presets & Ribbon Fill Down
 // ============================================================================
 
-fn clear_populated_bounds(sh: &sheetcore::Sheet) -> Option<(u32, u32, u32, u32)> {
-    let mut bounds = sh.used_bounds();
-    let mut expand = |r1: u32, c1: u32, r2: u32, c2: u32| {
-        bounds = Some(match bounds {
-            Some((br1, bc1, br2, bc2)) => (br1.min(r1), bc1.min(c1), br2.max(r2), bc2.max(c2)),
-            None => (r1, c1, r2, c2),
-        });
-    };
-    for k in sh.notes.keys() {
-        expand(k.row, k.col, k.row, k.col);
-    }
-    for k in sh.threads.keys() {
-        expand(k.row, k.col, k.row, k.col);
-    }
-    for &(r, c) in sh.hyperlinks.keys() {
-        expand(r, c, r, c);
-    }
-    for &(r, c) in sh.rich.keys() {
-        expand(r, c, r, c);
-    }
-    for &(mr1, mc1, mr2, mc2) in &sh.merges {
-        expand(mr1, mc1, mr2, mc2);
-    }
-    bounds
-}
+const COLLAB_STYLE_CLEAR_CAP: usize = 200_000;
+const COLLAB_STYLE_CLEAR_TOO_LARGE_MSG: &str =
+    "选区包含过多带格式单元格（超过 20 万格），协作模式下不能整块清除格式，请缩小选区";
 
-/// Push every populated/annotated/merged coordinate inside `rect` that currently carries a non-zero
-/// effective style, without enumerating empty rows between sparse cells.
-fn push_populated_styled_coords(
+/// Count non-zero styled cells inside a single `rect` without allocating cell coordinates,
+/// aborting immediately once `limit` is exceeded. Used before allocating keys on giant rects
+/// so collab full-column / `Ctrl+A` style clears never enumerate 1M empty rows or silently drop
+/// non-zero styles.
+fn count_styled_cells_in_rect_bounded(
     sh: &sheetcore::Sheet,
     rect: (u32, u32, u32, u32),
-    keys: &mut Vec<(u32, u32)>,
-) {
+    limit: usize,
+) -> Option<usize> {
     let (r1, c1, r2, c2) = rect;
-    for (k, _) in sh.iter_rect(rect) {
-        if sh.style_of(k.row, k.col) != 0 {
-            keys.push((k.row, k.col));
+    let mut total = 0usize;
+
+    if !sh.styles.is_empty() {
+        let mut exceeded = false;
+        sh.styles.visit_rect_style_runs(rect, |_col, run_r1, run_r2, sid| {
+            if sid != 0 {
+                let len = (run_r2 - run_r1 + 1) as usize;
+                total = total.saturating_add(len);
+                if total > limit {
+                    exceeded = true;
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        if exceeded {
+            return None;
         }
     }
-    for k in sh.notes.keys() {
-        if k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2 && sh.style_of(k.row, k.col) != 0 {
-            keys.push((k.row, k.col));
-        }
-    }
-    for k in sh.threads.keys() {
-        if k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2 && sh.style_of(k.row, k.col) != 0 {
-            keys.push((k.row, k.col));
-        }
-    }
-    for &(r, c) in sh.hyperlinks.keys() {
-        if r >= r1 && r <= r2 && c >= c1 && c <= c2 && sh.style_of(r, c) != 0 {
-            keys.push((r, c));
-        }
-    }
-    for &(r, c) in sh.rich.keys() {
-        if r >= r1 && r <= r2 && c >= c1 && c <= c2 && sh.style_of(r, c) != 0 {
-            keys.push((r, c));
-        }
-    }
-    for &(mr1, mc1, mr2, mc2) in &sh.merges {
-        let ir1 = mr1.max(r1);
-        let ic1 = mc1.max(c1);
-        let ir2 = mr2.min(r2);
-        let ic2 = mc2.min(c2);
-        if ir1 <= ir2 && ic1 <= ic2 {
-            let area = u64::from(ir2 - ir1 + 1).saturating_mul(u64::from(ic2 - ic1 + 1));
-            if area <= sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
-                for r in ir1..=ir2 {
-                    for c in ic1..=ic2 {
-                        if sh.style_of(r, c) != 0 {
-                            keys.push((r, c));
-                        }
+
+    if !sh.col_styles.is_empty() {
+        let col_rows = (r2 - r1 + 1) as usize;
+        for (&col, &sid) in &sh.col_styles {
+            if sid == 0 || col < c1 || col > c2 {
+                continue;
+            }
+            // Count rows in `r1..=r2` covered by explicit `sh.styles` entries (both `sid != 0`
+            // already counted above and `sid == 0` explicit overrides that clear the col style).
+            let mut explicit_rows = 0usize;
+            if !sh.styles.is_empty() {
+                sh.styles
+                    .visit_rect_style_runs((r1, col, r2, col), |_c, rr1, rr2, _sid| {
+                        explicit_rows = explicit_rows.saturating_add((rr2 - rr1 + 1) as usize);
+                        std::ops::ControlFlow::Continue(())
+                    });
+            }
+            let mut inherited = col_rows.saturating_sub(explicit_rows);
+            if !sh.row_styles.is_empty() && inherited > 0 {
+                for (&row, &rsid) in &sh.row_styles {
+                    if rsid == 0 && row >= r1 && row <= r2 && sh.explicit_style_of(row, col).is_none()
+                    {
+                        inherited = inherited.saturating_sub(1);
                     }
                 }
-            } else if sh.style_of(mr1, mc1) != 0 && mr1 >= r1 && mr1 <= r2 && mc1 >= c1 && mc1 <= c2 {
-                keys.push((mr1, mc1));
+            }
+            total = total.saturating_add(inherited);
+            if total > limit {
+                return None;
             }
         }
     }
+
+    if !sh.row_styles.is_empty() {
+        let row_cols = (c2 - c1 + 1) as usize;
+        for (&row, &sid) in &sh.row_styles {
+            if sid == 0 || row < r1 || row > r2 {
+                continue;
+            }
+            if sh.styles.is_empty() && sh.col_styles.is_empty() {
+                total = total.saturating_add(row_cols);
+                if total > limit {
+                    return None;
+                }
+            } else {
+                for c in c1..=c2 {
+                    if sh.explicit_style_of(row, c).is_none()
+                        && sh.col_styles.get(&c).copied().unwrap_or(0) == 0
+                        && sh.style_of(row, c) != 0
+                    {
+                        total = total.saturating_add(1);
+                        if total > limit {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(total)
 }
 
-/// Tightly collect coordinates inside `rects` that can actually be modified by a clear operation on
-/// `sh` (contents and/or styles), never densely enumerating 1,048,576 empty rows or cloning 1M
-/// `CellStyle::default()` values on full-column / `Ctrl+A` collab clears.
+/// Collect the exact coordinates inside `rects` that will be modified by a clear operation on
+/// `sh` (contents and/or styles).
+/// - `ClearContents` is strictly O(populated) via `sh.iter_rect` + `authored_input.is_some()`.
+/// - `ClearFormats` / `ClearAll` skips `sid == 0` empty rows via `visit_rect_style_runs`, never
+///   silently drops non-zero styled cells, and returns `Err` pre-mutation if styled cells exceed
+///   `style_cap` (preventing 1M-row delta / `CellStyle::default()` explosions in collab mode).
 fn collect_clear_keys_for_sheet(
     sh: &sheetcore::Sheet,
     rects: &[(u32, u32, u32, u32)],
     policy: CellTransferPolicy,
-) -> Vec<(u32, u32)> {
+    style_cap: Option<usize>,
+) -> Result<Vec<(u32, u32)>, &'static str> {
     let mut keys = Vec::new();
-    let mut pop_bounds_cached: Option<Option<(u32, u32, u32, u32)>> = None;
-    let mut get_pop_bounds = || -> Option<(u32, u32, u32, u32)> {
-        *pop_bounds_cached.get_or_insert_with(|| clear_populated_bounds(sh))
+    let mut style_keys = Vec::new();
+    let check_style_cap = |style_keys: &mut Vec<(u32, u32)>| -> Result<(), &'static str> {
+        if let Some(cap) = style_cap
+            && style_keys.len() > cap
+        {
+            if rects.len() > 1 {
+                style_keys.sort_unstable();
+                style_keys.dedup();
+            }
+            if style_keys.len() > cap {
+                return Err(COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+            }
+        }
+        Ok(())
     };
 
     for &rect in rects {
@@ -2553,123 +2583,121 @@ fn collect_clear_keys_for_sheet(
             }
         }
         if policy.writes_styles() {
-            let rect_area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
-            let is_giant_rect = rect_area > sheetcore::undo::COW_BATCH_THRESHOLD as u64;
-            let mut used_sparse_fallback = false;
+            if let Some(cap) = style_cap {
+                let rect_area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+                if rect_area > cap as u64 {
+                    let Some(rect_styled) = count_styled_cells_in_rect_bounded(sh, rect, cap) else {
+                        return Err(COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+                    };
+                    if rects.len() == 1 && style_keys.len().saturating_add(rect_styled) > cap {
+                        return Err(COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+                    }
+                }
+            }
 
             if !sh.styles.is_empty() {
-                let clamp_uniform = if is_giant_rect && sh.styles.uniform_page_count() > 0 {
-                    let mut uniform_rows = 0u64;
-                    sh.styles.visit_rect_style_runs(rect, |_col, run_r1, run_r2, sid| {
-                        if sid != 0 && run_r2 > run_r1 {
-                            uniform_rows =
-                                uniform_rows.saturating_add(u64::from(run_r2 - run_r1 + 1));
-                            if uniform_rows > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
-                                return std::ops::ControlFlow::Break(());
-                            }
-                        }
-                        std::ops::ControlFlow::Continue(())
-                    });
-                    uniform_rows > sheetcore::undo::COW_BATCH_THRESHOLD as u64
-                } else {
-                    false
-                };
-                let pop_bounds = if clamp_uniform { get_pop_bounds() } else { None };
-                let pop_dense_ok = pop_bounds.is_some_and(|(pr1, pc1, pr2, pc2)| {
-                    let br1 = r1.max(pr1);
-                    let bc1 = c1.max(pc1);
-                    let br2 = r2.min(pr2);
-                    let bc2 = c2.min(pc2);
-                    br1 <= br2
-                        && bc1 <= bc2
-                        && u64::from(br2 - br1 + 1).saturating_mul(u64::from(bc2 - bc1 + 1))
-                            <= sheetcore::undo::COW_BATCH_THRESHOLD as u64
-                });
-                let mut need_sparse_populated = false;
+                let mut exceeded = false;
                 sh.styles.visit_rect_style_runs(rect, |col, run_r1, run_r2, sid| {
                     if sid == 0 {
                         return std::ops::ControlFlow::Continue(());
                     }
-                    if run_r1 == run_r2 {
-                        keys.push((run_r1, col));
-                    } else if clamp_uniform {
-                        if pop_dense_ok {
-                            if let Some((pr1, pc1, pr2, pc2)) = pop_bounds
-                                && col >= pc1
-                                && col <= pc2
-                            {
-                                let lo = run_r1.max(pr1);
-                                let hi = run_r2.min(pr2);
-                                for r in lo..=hi {
-                                    keys.push((r, col));
-                                }
-                            }
-                        } else {
-                            need_sparse_populated = true;
+                    let run_len = (run_r2 - run_r1 + 1) as usize;
+                    if let Some(cap) = style_cap
+                        && run_len > cap
+                    {
+                        exceeded = true;
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    if let Some(cap) = style_cap
+                        && style_keys.len().saturating_add(run_len) > cap
+                    {
+                        if rects.len() > 1 {
+                            style_keys.sort_unstable();
+                            style_keys.dedup();
                         }
-                    } else {
-                        for r in run_r1..=run_r2 {
-                            keys.push((r, col));
+                        if style_keys.len().saturating_add(run_len) > cap {
+                            exceeded = true;
+                            return std::ops::ControlFlow::Break(());
                         }
+                    }
+                    for r in run_r1..=run_r2 {
+                        style_keys.push((r, col));
                     }
                     std::ops::ControlFlow::Continue(())
                 });
-                if need_sparse_populated {
-                    push_populated_styled_coords(sh, rect, &mut keys);
-                    used_sparse_fallback = true;
+                if exceeded {
+                    return Err(COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
                 }
             }
 
-            if !sh.col_styles.is_empty() || !sh.row_styles.is_empty() {
-                let bound_rect = if is_giant_rect {
-                    get_pop_bounds().and_then(|(pr1, pc1, pr2, pc2)| {
-                        let br1 = r1.max(pr1);
-                        let bc1 = c1.max(pc1);
-                        let br2 = r2.min(pr2);
-                        let bc2 = c2.min(pc2);
-                        (br1 <= br2 && bc1 <= bc2).then_some((br1, bc1, br2, bc2))
-                    })
-                } else {
-                    Some(rect)
-                };
-                if let Some((br1, bc1, br2, bc2)) = bound_rect {
-                    let bounded_area =
-                        u64::from(br2 - br1 + 1).saturating_mul(u64::from(bc2 - bc1 + 1));
-                    if is_giant_rect && bounded_area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
-                        if !used_sparse_fallback {
-                            push_populated_styled_coords(sh, rect, &mut keys);
-                        }
-                    } else {
-                        if !sh.col_styles.is_empty() {
-                            for (&col, &sid) in &sh.col_styles {
-                                if sid != 0 && col >= bc1 && col <= bc2 {
-                                    for r in br1..=br2 {
-                                        if sh.style_of(r, col) != 0 {
-                                            keys.push((r, col));
+            if !sh.col_styles.is_empty() {
+                let end = u64::from(r2);
+                for (&col, &sid) in &sh.col_styles {
+                    if sid == 0 || col < c1 || col > c2 {
+                        continue;
+                    }
+                    // Walk gaps between explicit `sh.styles` runs in `col` so even full-column
+                    // selections with mostly explicit overrides stay O(pages + inherited_rows).
+                    let mut cursor = u64::from(r1);
+                    let mut exceeded = false;
+                    if !sh.styles.is_empty() {
+                        sh.styles.visit_rect_style_runs(
+                            (r1, col, r2, col),
+                            |_c, run_r1, run_r2, _esid| {
+                                let gap_end = u64::from(run_r1);
+                                while cursor < gap_end {
+                                    let r = cursor as u32;
+                                    if sh.style_of(r, col) != 0 {
+                                        style_keys.push((r, col));
+                                        if check_style_cap(&mut style_keys).is_err() {
+                                            exceeded = true;
+                                            return std::ops::ControlFlow::Break(());
                                         }
                                     }
+                                    cursor += 1;
                                 }
-                            }
+                                cursor = cursor.max(u64::from(run_r2) + 1);
+                                std::ops::ControlFlow::Continue(())
+                            },
+                        );
+                    }
+                    if exceeded {
+                        return Err(COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+                    }
+                    while cursor <= end {
+                        let r = cursor as u32;
+                        if sh.style_of(r, col) != 0 {
+                            style_keys.push((r, col));
+                            check_style_cap(&mut style_keys)?;
                         }
-                        if !sh.row_styles.is_empty() {
-                            for (&row, &sid) in &sh.row_styles {
-                                if sid != 0 && row >= br1 && row <= br2 {
-                                    for c in bc1..=bc2 {
-                                        if sh.style_of(row, c) != 0 {
-                                            keys.push((row, c));
-                                        }
-                                    }
-                                }
-                            }
+                        cursor += 1;
+                    }
+                }
+            }
+
+            if !sh.row_styles.is_empty() {
+                for (&row, &sid) in &sh.row_styles {
+                    if sid == 0 || row < r1 || row > r2 {
+                        continue;
+                    }
+                    for c in c1..=c2 {
+                        if sh.explicit_style_of(row, c).is_none()
+                            && sh.col_styles.get(&c).copied().unwrap_or(0) == 0
+                            && sh.style_of(row, c) != 0
+                        {
+                            style_keys.push((row, c));
+                            check_style_cap(&mut style_keys)?;
                         }
                     }
                 }
             }
         }
     }
+    check_style_cap(&mut style_keys)?;
+    keys.extend(style_keys);
     keys.sort_unstable();
     keys.dedup();
-    keys
+    Ok(keys)
 }
 
 /// 只清内容，保留格式/批注（Excel「清除内容」）。
@@ -2974,6 +3002,23 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             return;
         }
     }
+    let style_cap = (host.in_room() || host.has_net()).then_some(COLLAB_STYLE_CLEAR_CAP);
+    let mut target_keys: Vec<(usize, Vec<(u32, u32)>, Vec<(u32, u32, u32, u32)>)> =
+        Vec::with_capacity(targets.len());
+    {
+        let ctx = host.ctx_mut();
+        for (target_si, rects) in targets {
+            let sh = ctx.wb.sheet(target_si);
+            let keys = match collect_clear_keys_for_sheet(sh, &rects, policy, style_cap) {
+                Ok(keys) => keys,
+                Err(msg) => {
+                    *ctx.status = msg.into();
+                    return;
+                }
+            };
+            target_keys.push((target_si, keys, rects));
+        }
+    }
     let room_original = host.room_paste_original(carry_dv || change_runs);
     let (before_dvs, all_deltas, clear_note_edit) = {
         let ctx = host.ctx_mut();
@@ -2985,12 +3030,8 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         };
         let mut all_deltas = Vec::new();
         let mut clear_note_edit = sheetcore::undo::NoteUndoEdit::default();
-        for (target_si, rects) in targets {
+        for (target_si, keys, rects) in target_keys {
             let sh = ctx.wb.sheet_mut(target_si);
-            // Keys are local to the target tab. Collect only actually populated cells and
-            // non-zero styles (tightly bounded on full-column / Ctrl+A selections) so collab
-            // clears never densely enumerate 1M empty rows or clone 1M default styles.
-            let keys = collect_clear_keys_for_sheet(sh, &rects, policy);
             let before = sheetcore::undo::capture(sh, target_si, &keys);
             for &(r, c) in &keys {
                 if policy.writes_cells() && sh.authored_input(r, c).is_some() {
@@ -5611,7 +5652,7 @@ mod tests {
 
         let mut fill_st = sheetcore::style::CellStyle::default();
         fill_st.fill = Some([0xEE, 0xEE, 0xAA]);
-        let fill_sid = host.wb.styles.intern(fill_st);
+        let fill_sid = host.wb.styles.intern(fill_st.clone());
 
         // Populate sparse data in col 0 and col 2, plus a full-column uniform style on col 0,
         // a col_style default on col 2, a single explicit sparse style far down in col 1,
@@ -5675,31 +5716,53 @@ mod tests {
         assert_eq!(host.wb.sheet(0).value(5, 0), Value::Text("keep-until-cleared".into()));
         assert_eq!(host.wb.sheet(0).formula_of(10, 0), Some("=A1*2"));
 
-        // 3) Full-column ClearFormats on col 0 (1M uniform style): tightly bounded to
-        // populated_bounds (rows 0..=10), never enumerating 1M styles!
+        // 3) Full-column ClearFormats & ClearAll on col 0 (1M uniform style) and on empty formatted
+        // template col 4 (1M col_style, zero populated cells): must refuse pre-mutation with clear
+        // status message and ZERO partial mutations / broadcasts / undo pushes (never silently drop
+        // unpopulated styled rows or pretend to succeed as a no-op!).
+        host.wb.sheet_mut(0).col_styles.insert(4, fill_sid);
         host.broadcast_cells_log.clear();
         host.broadcast_styles_log.clear();
+        let undo_depth_before = host.undo.depth();
+        let doc_gen_before = host.doc_gen;
         host.sel = (0, 0);
         host.sel_end = (sheetcore::sync::MAX_ROWS - 1, 0);
         clear_formats(&mut host);
-        assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(10.0), "ClearFormats keeps values");
-        assert_eq!(host.wb.sheet(0).style_of(0, 0), 0);
-        assert_eq!(host.wb.sheet(0).style_of(10, 0), 0);
-        assert_eq!(host.broadcast_styles_log.len(), 1);
-        let style_items = &host.broadcast_styles_log[0].1;
-        assert!(
-            style_items.len() <= 32,
-            "full-col uniform ClearFormats must stay tightly bounded, got {} style items",
-            style_items.len()
-        );
-        assert!(
-            style_items.iter().any(|&(r, c, _)| (r, c) == (0, 0))
-                && style_items.iter().any(|&(r, c, _)| (r, c) == (10, 0)),
-            "populated cells in col 0 must have default style broadcast"
-        );
+        assert_eq!(host.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+        assert_eq!(host.wb.sheet(0).style_of(0, 0), bold_sid, "refusal leaves row 0 intact");
+        assert_eq!(host.wb.sheet(0).style_of(500_000, 0), bold_sid, "refusal leaves row 500k intact");
+        assert_eq!(host.undo.depth(), undo_depth_before);
+        assert_eq!(host.doc_gen, doc_gen_before);
+        assert!(host.broadcast_cells_log.is_empty());
+        assert!(host.broadcast_styles_log.is_empty());
 
-        // 4) Full-column ClearFormats on col 1 (single sparse styled cell at row 777_777):
-        // must find and clear the sparse styled cell even though it is far outside populated cell bounds.
+        host.status.clear();
+        clear_all(&mut host);
+        assert_eq!(host.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+        assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(10.0), "ClearAll refusal keeps values");
+        assert_eq!(host.wb.sheet(0).style_of(0, 0), bold_sid, "ClearAll refusal keeps styles");
+        assert!(
+            host.wb.sheet(0).notes.contains_key(&sheetcore::CellRef::new(5, 0)),
+            "ClearAll refusal keeps notes"
+        );
+        assert_eq!(host.undo.depth(), undo_depth_before);
+        assert_eq!(host.doc_gen, doc_gen_before);
+        assert!(host.broadcast_cells_log.is_empty());
+        assert!(host.broadcast_styles_log.is_empty());
+
+        host.status.clear();
+        host.sel = (0, 4);
+        host.sel_end = (sheetcore::sync::MAX_ROWS - 1, 4);
+        clear_formats(&mut host);
+        assert_eq!(
+            host.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG,
+            "formatted empty template column must refuse cleanly rather than no-op"
+        );
+        assert_eq!(host.wb.sheet(0).style_of(0, 4), fill_sid);
+        assert!(host.broadcast_styles_log.is_empty());
+
+        // 4) Full-column ClearFormats on col 1 (single sparse explicit styled cell at row 777_777):
+        // skips 1,048,575 empty rows and clears the exact sparse styled cell atomically.
         host.broadcast_styles_log.clear();
         host.sel = (0, 1);
         host.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
@@ -5710,51 +5773,75 @@ mod tests {
         assert_eq!(host.broadcast_styles_log[0].1[0].0, 777_777);
         assert_eq!(host.broadcast_styles_log[0].1[0].1, 1);
 
-        // 5) Ctrl+A ClearAll with sparse populated cells far apart (row 500_000 -> bounded area
-        // exceeds COW_BATCH_THRESHOLD, triggering sparse populated fallback) plus a fresh full-col
-        // 1M Uniform style on col 3: must clear values, populated styles (including col_styles on
-        // col 2 and populated cell on col 3), and notes without enumerating 1M uniform empty rows.
-        host.set_val(500_000, 2, Value::Number(99.0));
-        host.set_val(500_000, 3, Value::Number(77.0));
-        host.wb.sheet_mut(0).set_style_rect(0, 3, sheetcore::sync::MAX_ROWS - 1, 3, bold_sid);
-        host.broadcast_cells_log.clear();
+        // 5) Bounded ClearFormats on col 0 (rows 0..=20, uniform style) & col 2 (rows 0..=15,
+        // col_styles) fits within COLLAB_STYLE_CLEAR_CAP -> clears EVERY styled cell in range
+        // with zero leftovers and full undo restoration!
         host.broadcast_styles_log.clear();
         host.sel = (0, 0);
-        host.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
-        clear_all(&mut host);
-        assert_eq!(host.wb.sheet(0).value(0, 0), Value::Empty);
-        assert_eq!(host.wb.sheet(0).value(2, 2), Value::Empty);
-        assert_eq!(host.wb.sheet(0).value(500_000, 2), Value::Empty);
-        assert_eq!(host.wb.sheet(0).value(500_000, 3), Value::Empty);
-        assert_eq!(host.wb.sheet(0).style_of(2, 2), 0);
-        assert_eq!(host.wb.sheet(0).style_of(500_000, 2), 0);
-        assert_eq!(host.wb.sheet(0).style_of(500_000, 3), 0);
-        assert!(host.wb.sheet(0).notes.is_empty(), "ClearAll removes notes");
-        assert_eq!(host.broadcast_cells_log.len(), 1);
-        assert!(
-            host.broadcast_cells_log[0].len() <= 16,
-            "Ctrl+A ClearAll must only broadcast populated cells, got {}",
-            host.broadcast_cells_log[0].len()
-        );
+        host.sel_end = (20, 0);
+        clear_formats(&mut host);
+        for r in 0..=20 {
+            assert_eq!(host.wb.sheet(0).style_of(r, 0), 0, "bounded col 0 row {r} cleared");
+        }
+        assert_eq!(host.wb.sheet(0).style_of(21, 0), bold_sid, "row 21 outside selection untouched");
         assert_eq!(host.broadcast_styles_log.len(), 1);
-        let ctrl_a_styles = &host.broadcast_styles_log[0].1;
-        // Col 0 had 245 remaining explicit dense styles in page 0 (rows 11..255) from step 3,
-        // col 2 has 2 populated styled cells (2,2) & (500_000,2), col 3 has 1 populated styled
-        // cell (500_000,3); ALL >2,000,000 uniform empty rows on cols 0 & 3 must be skipped!
-        assert_eq!(
-            ctrl_a_styles.len(),
-            245 + 2 + 1,
-            "Ctrl+A ClearAll must clear only explicit dense + populated styles, never 1M uniform rows"
-        );
-        assert!(
-            !ctrl_a_styles.iter().any(|&(r, c, _)| c == 3 && r != 500_000),
-            "col 3 1M Uniform style must only broadcast populated (500_000, 3)"
-        );
+        assert_eq!(host.broadcast_styles_log[0].1.len(), 21);
+
+        host.broadcast_styles_log.clear();
+        host.sel = (0, 2);
+        host.sel_end = (15, 2);
+        clear_formats(&mut host);
+        for r in 0..=15 {
+            assert_eq!(host.wb.sheet(0).style_of(r, 2), 0, "bounded col_styles row {r} cleared");
+        }
+        assert_eq!(host.wb.sheet(0).style_of(16, 2), fill_sid, "row 16 outside selection untouched");
+        assert_eq!(host.broadcast_styles_log.len(), 1);
+        assert_eq!(host.broadcast_styles_log[0].1.len(), 16);
+        assert!(host.undo.undo_workbook(&mut host.wb, |_, _, _, _| true).is_some());
+        assert_eq!(host.wb.sheet(0).style_of(0, 2), fill_sid);
+        assert_eq!(host.wb.sheet(0).style_of(15, 2), fill_sid);
+
+        // 6) Ctrl+A ClearAll on a sheet with populated cells & sparse explicit styles far apart
+        // (row 500_000, <= COLLAB_STYLE_CLEAR_CAP total styled cells) clears ALL values, styles,
+        // and notes atomically without enumerating 1M empty rows, and undo restores everything.
+        let mut sparse_host = MockFillHost::new();
+        sparse_host.in_room = true;
+        sparse_host.has_net = true;
+        let s_fill_sid = sparse_host.wb.styles.intern(fill_st);
+        sparse_host.set_val(0, 0, Value::Number(10.0));
+        sparse_host.set_val(500_000, 2, Value::Number(99.0));
+        {
+            let sh = sparse_host.wb.sheet_mut(0);
+            sh.set_style(0, 0, s_fill_sid);
+            sh.set_style(500_000, 2, s_fill_sid);
+            sh.set_style(999_999, 5, s_fill_sid);
+            sh.notes.insert(
+                sheetcore::CellRef::new(5, 0),
+                sheetcore::notes::Note {
+                    r: 5,
+                    c: 0,
+                    author: "alice".into(),
+                    text: "audit note".into(),
+                },
+            );
+        }
+        sparse_host.sel = (0, 0);
+        sparse_host.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
+        clear_all(&mut sparse_host);
+        assert_eq!(sparse_host.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(sparse_host.wb.sheet(0).value(500_000, 2), Value::Empty);
+        assert_eq!(sparse_host.wb.sheet(0).style_of(0, 0), 0);
+        assert_eq!(sparse_host.wb.sheet(0).style_of(500_000, 2), 0);
+        assert_eq!(sparse_host.wb.sheet(0).style_of(999_999, 5), 0);
+        assert!(sparse_host.wb.sheet(0).notes.is_empty());
+        assert_eq!(sparse_host.broadcast_cells_log, vec![vec![(0, 0, 0), (0, 500_000, 2)]]);
+        assert_eq!(sparse_host.broadcast_styles_log.len(), 1);
+        assert_eq!(sparse_host.broadcast_styles_log[0].1.len(), 3);
 
         // Undo Ctrl+A ClearAll restores values, styles, and notes atomically.
-        assert!(host.undo.undo_workbook(&mut host.wb, |_, _, _, _| true).is_some());
-        assert_eq!(host.wb.sheet(0).value(500_000, 2), Value::Number(99.0));
-        assert_eq!(host.wb.sheet(0).style_of(2, 2), fill_sid);
-        assert!(host.wb.sheet(0).notes.contains_key(&sheetcore::CellRef::new(5, 0)));
+        assert!(sparse_host.undo.undo_workbook(&mut sparse_host.wb, |_, _, _, _| true).is_some());
+        assert_eq!(sparse_host.wb.sheet(0).value(500_000, 2), Value::Number(99.0));
+        assert_eq!(sparse_host.wb.sheet(0).style_of(999_999, 5), s_fill_sid);
+        assert!(sparse_host.wb.sheet(0).notes.contains_key(&sheetcore::CellRef::new(5, 0)));
     }
 }

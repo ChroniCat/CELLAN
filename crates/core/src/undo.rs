@@ -5629,7 +5629,7 @@ impl NumericSortAction {
                             let before_dyn = has_dynamic && source.is_declared_dynamic_formula(row, col);
 
                             if !moved {
-                                if !cell_views_same_input(cur_v, before_v)
+                                if !cell_views_exact_eq(cur_v, before_v)
                                     || cur_st != before_st
                                     || cur_dyn != before_dyn
                                 {
@@ -5685,6 +5685,9 @@ impl NumericSortAction {
                                 cell_views_same_input(cur_v, src_v)
                             };
                             if !input_ok {
+                                return None;
+                            }
+                            if !is_delta && !cell_views_exact_eq(cur_v, before_v) {
                                 return None;
                             }
 
@@ -10629,5 +10632,48 @@ mod array_edit_tests {
         assert_eq!(wb.sheets[0].value(0, 0), Value::Number(3.0));
         assert_eq!(wb.sheets[0].value(1, 0), Value::Number(1.0));
         assert_eq!(wb.sheets[0].value(2, 0), Value::Number(2.0));
+    }
+
+    #[test]
+    fn mixed_sort_vertical_undo_preserves_stationary_formula_updated_cache_via_fallback() {
+        use crate::data_tools::CompactSort;
+        use crate::model::Value;
+
+        // Row 0 stays stationary (key 1.0) while rows 1 & 2 swap (keys 3.0 & 2.0).
+        // Row 0 col 1 is a formula referencing an external cell whose cached value updates
+        // post-sort; vertical Mixed undo must detect the updated cached value on the stationary
+        // row and fall back to per-cell replay so it never overwrites the fresh cache with stale
+        // pre-sort cache from `source`.
+        let mut sh = Sheet::new("StationaryFormula");
+        sh.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        sh.set(0, 1, Cell { value: Value::Number(100.0), formula: Some("=E1*10".into()) });
+        sh.set(1, 0, Cell { value: Value::Number(3.0), formula: None });
+        sh.set(1, 1, Cell { value: Value::Text("row1".into()), formula: None });
+        sh.set(2, 0, Cell { value: Value::Number(2.0), formula: None });
+        sh.set(2, 1, Cell { value: Value::Text("row2".into()), formula: None });
+
+        let sort = CompactSort::plan_with_min_area(&sh, 0, (0, 0, 2, 1), 0, true, false, 0)
+            .expect("plan ok")
+            .expect("mixed sort");
+        assert!(matches!(sort, CompactSort::Mixed { .. }));
+        sort.apply_to_sheet(&mut sh);
+        // Simulate recalc updating stationary formula row 0's cached value after sort.
+        sh.cells_mut().set_formula_cache(0, 1, Value::Number(250.0));
+
+        let mut undo = UndoStack::new();
+        undo.push_compact_sort("排序", sort, (0, 0, 0));
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0] = sh;
+
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        assert_eq!(undone.skipped, 0);
+        // Moved rows reverted cleanly:
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(3.0));
+        assert_eq!(wb.sheets[0].value(1, 1), Value::Text("row1".into()));
+        assert_eq!(wb.sheets[0].value(2, 0), Value::Number(2.0));
+        assert_eq!(wb.sheets[0].value(2, 1), Value::Text("row2".into()));
+        // Stationary formula row 0 keeps its post-sort updated cached value (250.0, NOT stale 100.0):
+        assert_eq!(wb.sheets[0].formula_of(0, 1), Some("=E1*10"));
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(250.0));
     }
 }
