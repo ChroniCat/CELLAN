@@ -1484,6 +1484,68 @@ mod tests {
     }
 
     #[test]
+    fn full_column_with_col_styles_nonzero_source_col_pastes_without_underflow() {
+        let _env = crate::test_env::TestEnv::new("full-col-style-col-b-to-d");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let col_style = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            fill: Some([255, 240, 200]),
+            ..Default::default()
+        });
+        // Styled full column B (sc1 = 1 > 0) -> paste onto column D (dest = 3).
+        app.wb.sheets[0].col_styles.insert(1, col_style);
+        app.wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Text("ColB".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            12,
+            1,
+            Cell {
+                value: Value::Number(123.0),
+                formula: None,
+            },
+        );
+
+        app.sel = (0, 1);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+        app.clip_copy(false, &ctx);
+        let range = app
+            .clipboard
+            .clip
+            .as_ref()
+            .and_then(|c| c.deferred.clone())
+            .expect("full-column B copy should produce deferred Range");
+        assert_eq!(range.col_styles(), vec![(0, col_style)]);
+
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        app.clip_paste(false, None);
+
+        assert!(range.cells.get().is_none());
+        assert_eq!(app.wb.sheets[0].value(0, 3), Value::Text("ColB".into()));
+        assert_eq!(app.wb.sheets[0].value(12, 3), Value::Number(123.0));
+        let dst_sid = app.wb.sheets[0].col_styles.get(&3).copied().unwrap_or(0);
+        assert_ne!(dst_sid, 0, "Col D must receive Col B's column style");
+        assert_eq!(app.wb.styles.get(dst_sid), app.wb.styles.get(col_style));
+
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets[0].col_styles.get(&3).copied().unwrap_or(0), 0);
+        assert!(app.wb.sheets[0].get(0, 3).is_none());
+        app.do_undo(true);
+        assert_eq!(
+            app.wb.styles.get(app.wb.sheets[0].col_styles.get(&3).copied().unwrap_or(0)),
+            app.wb.styles.get(col_style)
+        );
+        assert_eq!(app.wb.sheets[0].value(12, 3), Value::Number(123.0));
+    }
+
+    #[test]
     fn delayed_range_crops_snapshot_dropping_uncopied_cells_and_hidden_rows() {
         let mut wb = Workbook::new_blank();
         let accent = wb.styles.intern(sheetcore::style::CellStyle {

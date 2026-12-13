@@ -165,11 +165,13 @@ impl SheetApp {
                         s_id != t_id
                             || range.book().styles.get(s_id) != self.wb.styles.get(t_id)
                             || range.book().styles.quote_of(s_id) != self.wb.styles.quote_of(t_id)
+                            || range.book().styles.theme_of(s_id) != self.wb.styles.theme_of(t_id)
+                            || range.book().styles.pattern_of(s_id) != self.wb.styles.pattern_of(t_id)
                     };
-                    src_col_styles.iter().any(|&(sc, s_id)| {
+                    src_col_styles.iter().any(|&(rel_c, s_id)| {
                         let t_id = target
                             .col_styles
-                            .get(&(dest + (sc - sc1)))
+                            .get(&(dest + rel_c))
                             .copied()
                             .unwrap_or(0);
                         style_diff(s_id, t_id)
