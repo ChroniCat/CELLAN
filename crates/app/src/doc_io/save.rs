@@ -735,7 +735,14 @@ pub(super) fn start_csv_export(
         } else if let Some(message) = check_save_host(target.path(), session.as_deref()) {
             Err(message)
         } else {
-            snapshot.write_to_target(&target, delim, encoding, bom).map_err(|e| e.to_string())
+            target
+                .resolve()
+                .and_then(|resolved| {
+                    snapshot
+                        .write_to_target(&resolved, delim, encoding, bom)
+                        .map_err(anyhow::Error::from)
+                })
+                .map_err(|e| format!("{e:#}"))
         };
         let _ = tx.send(result);
     }).map_err(|e| format!("无法启动后台 CSV 导出线程：{e}"))?;
@@ -749,7 +756,7 @@ pub(super) fn start_csv_export(
 pub(crate) fn confirm_export_path(
     path: &Path,
 ) -> anyhow::Result<Option<sheetcore::xlsx::SaveTarget>> {
-    let target = sheetcore::xlsx::SaveTarget::capture(path)?;
+    let target = sheetcore::xlsx::SaveTarget::capture_deferred(path)?;
     Ok(confirm_bound_export(target))
 }
 
@@ -780,7 +787,7 @@ pub(crate) fn pick_save_path(
         if wb.has_vba && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")) {
             return Err("此工作簿含宏，请在另存为窗口选择 .xlsm 文件名以保留宏。".into());
         }
-        sheetcore::xlsx::SaveTarget::for_workbook(wb, &path).map_err(|e| format!("{e:#}"))
+        sheetcore::xlsx::SaveTarget::prepare_deferred(wb, &path).map_err(|e| format!("{e:#}"))
     };
     if let Ok(path) = std::env::var("SC_SAVE_AS")
         && !path.trim().is_empty()
@@ -898,7 +905,7 @@ pub(crate) fn start_document_save_to(
     let selection = match (chosen, &wb.path, force_dialog) {
         (Some(selection), _, _) => selection,
         (_, Some(path), false) => {
-            sheetcore::xlsx::SaveTarget::for_workbook(wb, path).map_err(|e| format!("{e:#}"))?
+            sheetcore::xlsx::SaveTarget::prepare_deferred(wb, path).map_err(|e| format!("{e:#}"))?
         }
         _ => pick_save_path(wb, false)?.ok_or_else(|| "已取消保存".to_string())?,
     };

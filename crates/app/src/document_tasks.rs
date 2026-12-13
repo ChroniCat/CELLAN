@@ -1446,7 +1446,7 @@ impl DocumentTasks {
         signing_certificate: Option<crate::document_sign_ui::SignatureChoice>,
         check_target: impl FnOnce(&Path) -> Option<String> + Send + 'static,
     ) {
-        let approved = sheetcore::xlsx::SaveTarget::for_workbook(wb, &target);
+        let approved = sheetcore::xlsx::SaveTarget::prepare_deferred(wb, &target);
         self.start_save_bound(wb, target, approved, deps, generation, signing_certificate, check_target);
     }
 
@@ -1536,7 +1536,13 @@ impl DocumentTasks {
         };
         if let Err(err) = pool.submit(move || {
             let approved = match approved {
-                Ok(approved) if approved.path() == target => approved,
+                Ok(approved) if approved.path() == target => match approved.resolve() {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        let _ = tx.send(Err(humanize_save_anyhow(&e)));
+                        return;
+                    }
+                },
                 Ok(_) => { let _ = tx.send(Err("保存目标与已确认路径不符".into())); return; }
                 Err(e) => { let _ = tx.send(Err(format!("{e:#}"))); return; }
             };
@@ -3248,5 +3254,75 @@ mod partial_calc_tests {
             },
         );
         assert!(workbook_has_env_formula(&wb));
+    }
+
+    #[test]
+    fn deferred_save_target_rejects_external_overwrite_without_clobbering() {
+        let env = crate::test_env::TestEnv::new("deferred-save-target-conflict");
+        let path = env.path("report.xlsx");
+
+        let mut initial = Workbook::new_blank();
+        initial.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("v1".into()),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save(&path, &initial).unwrap();
+
+        // Simulate Save As onto an existing file where wb has no precomputed digest for `path`.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("ours".into()),
+                formula: None,
+            },
+        );
+        let approved = sheetcore::xlsx::SaveTarget::prepare_deferred(&wb, &path).unwrap();
+        assert!(
+            approved.is_deferred(),
+            "UI-thread target prep must defer whole-file SHA-256 to the save worker"
+        );
+
+        // Another process atomically replaces the target before the save worker runs.
+        let external_path = env.path("external.xlsx");
+        let mut external_wb = Workbook::new_blank();
+        external_wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("external-concurrent-edit".into()),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save(&external_path, &external_wb).unwrap();
+        let expected_bytes = std::fs::read(&external_path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&external_path, &path).unwrap();
+
+        let mut tasks = DocumentTasks::default();
+        tasks.start_save_bound(&mut wb, path.clone(), Ok(approved), None, None, None, |_| None);
+        let started = Instant::now();
+        let outcome = loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                break res;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let err = outcome.expect_err("worker resolve must reject externally modified target");
+        assert!(
+            err.contains("其他进程"),
+            "expected external modification conflict message, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            expected_bytes,
+            "externally modified file must never be clobbered"
+        );
     }
 }

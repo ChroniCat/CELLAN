@@ -295,6 +295,7 @@ impl SheetApp {
                     }
                     Some(e) => {
                         self.status = format!("自动恢复草稿未写入，本轮修改仍需保存：{e}");
+                        self.app.recovery_last_tick = std::time::Instant::now();
                     }
                 }
             }
@@ -306,6 +307,11 @@ impl SheetApp {
         if !recovery::recovery_dir().starts_with(crate::test_env::run_root()) {
             return;
         }
+        // Bounded in-flight backpressure: the single recovery worker writes one snapshot at a time,
+        // so never clone another dirty workbook until the in-flight job completes.
+        if !self.app.recovery_inflight_gen.is_empty() {
+            return;
+        }
         // Dispatching a document save clears dirty on the live workbook. A new
         // dirty generation belongs to subsequent edits, even while that save
         // is still writing the older snapshot or archiving its history.
@@ -314,39 +320,91 @@ impl SheetApp {
                 && self.app.recovery_saved_gen.get(&uid).copied() != Some(generation)
                 && !self.app.recovery_inflight_gen.contains_key(&uid)
         };
-        let active_needs_snapshot = needs_snapshot(
-            self.doc_uid, self.doc_gen, self.wb.dirty, self.tasks.open_rx.is_some(),
-        );
-        if !active_needs_snapshot
-            && !self.workspace.tabs.iter().any(|tab| {
-                matches!(tab, TabSlot::Parked(doc)
-                if needs_snapshot(doc.core.doc_uid, doc.core.doc_gen, doc.core.wb.dirty, doc.core.tasks.open_rx.is_some()))
-            })
-        {
-            return;
+        #[derive(Clone, Copy)]
+        enum RecoveryPick {
+            Active,
+            Parked(usize),
         }
+        struct RecoveryCandidate {
+            pick: RecoveryPick,
+            uid: u64,
+            cells: usize,
+            never_saved: bool,
+            dirty_since: Option<std::time::Instant>,
+        }
+        let candidate_key = |c: &RecoveryCandidate| {
+            (!c.never_saved, c.dirty_since.is_none(), c.dirty_since, c.uid)
+        };
         // Compute cell volume across ONLY the tabs that actually need a recovery snapshot so a
-        // clean 30MB active tab never throttles a small dirty parked tab (and vice versa).
+        // clean 30MB active tab never throttles a small dirty parked tab (and vice versa),
+        // while selecting at most one oldest-due tab to clone per frame.
         let mut dirty_cells: usize = 0;
         let mut dirty_tab_opening_or_saving = false;
-        if active_needs_snapshot {
-            dirty_cells = dirty_cells.saturating_add(self.wb.sheets.iter().map(|s| s.len()).sum::<usize>());
+        let mut eligible_count: usize = 0;
+        let mut chosen: Option<RecoveryCandidate> = None;
+        let mut consider = |cand: RecoveryCandidate| {
+            eligible_count += 1;
+            if chosen
+                .as_ref()
+                .is_none_or(|best| candidate_key(&cand) < candidate_key(best))
+            {
+                chosen = Some(cand);
+            }
+        };
+        if needs_snapshot(
+            self.doc_uid,
+            self.doc_gen,
+            self.wb.dirty,
+            self.tasks.open_rx.is_some(),
+        ) {
+            let cells = self.wb.sheets.iter().map(|s| s.len()).sum::<usize>();
+            dirty_cells = dirty_cells.saturating_add(cells);
             dirty_tab_opening_or_saving |= self.tasks.saving.is_some() || self.tasks.open_rx.is_some();
+            consider(RecoveryCandidate {
+                pick: RecoveryPick::Active,
+                uid: self.doc_uid,
+                cells,
+                never_saved: !self.app.recovery_saved_gen.contains_key(&self.doc_uid),
+                dirty_since: self.tasks.autosave_dirty_since.or(self.tasks.last_edit),
+            });
         }
-        for tab in &self.workspace.tabs {
+        for (idx, tab) in self.workspace.tabs.iter().enumerate() {
             let TabSlot::Parked(doc) = tab else { continue };
-            if needs_snapshot(doc.core.doc_uid, doc.core.doc_gen, doc.core.wb.dirty, doc.core.tasks.open_rx.is_some()) {
-                dirty_cells = dirty_cells.saturating_add(doc.core.wb.sheets.iter().map(|s| s.len()).sum::<usize>());
-                dirty_tab_opening_or_saving |= doc.core.tasks.saving.is_some() || doc.core.tasks.open_rx.is_some();
+            if needs_snapshot(
+                doc.core.doc_uid,
+                doc.core.doc_gen,
+                doc.core.wb.dirty,
+                doc.core.tasks.open_rx.is_some(),
+            ) {
+                let cells = doc.core.wb.sheets.iter().map(|s| s.len()).sum::<usize>();
+                dirty_cells = dirty_cells.saturating_add(cells);
+                dirty_tab_opening_or_saving |=
+                    doc.core.tasks.saving.is_some() || doc.core.tasks.open_rx.is_some();
+                consider(RecoveryCandidate {
+                    pick: RecoveryPick::Parked(idx),
+                    uid: doc.core.doc_uid,
+                    cells,
+                    never_saved: !self.app.recovery_saved_gen.contains_key(&doc.core.doc_uid),
+                    dirty_since: doc
+                        .core
+                        .tasks
+                        .autosave_dirty_since
+                        .or(doc.core.tasks.last_edit),
+                });
             }
         }
-        let mut interval =
+        let Some(chosen) = chosen else {
+            return;
+        };
+        let base_interval =
             std::time::Duration::from_secs(u64::from(self.app.prefs.autorecover_secs.clamp(10, 3600)));
-        if dirty_cells >= 100_000 {
+        let interval = if dirty_cells >= 100_000 {
             // Large workbooks (e.g. 30MB / 100k+ cells) take multiple seconds to zip and clone
             // heavily; enforce a sensible 3-minute floor so AutoRecover never causes 1-minute stalls.
-            interval = interval.max(std::time::Duration::from_secs(180));
-        }
+            base_interval.max(std::time::Duration::from_secs(180))
+        } else {
+            base_interval
+        };
         let elapsed = self.app.recovery_last_tick.elapsed();
         let remaining = interval.saturating_sub(elapsed);
         if !remaining.is_zero() {
@@ -386,43 +444,58 @@ impl SheetApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(1500));
             return;
         }
-        self.app.recovery_last_tick = std::time::Instant::now();
-        let mut jobs: Vec<(u64, String, Option<PathBuf>, Workbook, u64)> = Vec::new();
-        if active_needs_snapshot {
-            jobs.push((
+        // Mirror `tick_autosave`: clone and enqueue at most 1 dirty tab per frame so multi-tab
+        // sessions never spike frame time or pin N full workbook snapshots on the worker queue.
+        let now = std::time::Instant::now();
+        const RECOVERY_STAGGER_GAP: std::time::Duration = std::time::Duration::from_millis(250);
+        if eligible_count > 1 {
+            let remaining_cells = dirty_cells.saturating_sub(chosen.cells);
+            let next_interval = if remaining_cells >= 100_000 {
+                base_interval.max(std::time::Duration::from_secs(180))
+            } else {
+                base_interval
+            };
+            let advance = next_interval.saturating_sub(RECOVERY_STAGGER_GAP);
+            self.app.recovery_last_tick = now
+                .checked_sub(advance)
+                .unwrap_or(self.app.recovery_last_tick);
+        } else {
+            self.app.recovery_last_tick = now;
+        }
+        let (uid, title, orig, wb, doc_gen_now) = match chosen.pick {
+            RecoveryPick::Active => (
                 self.doc_uid,
                 self.tab_title(self.workspace.active_tab),
                 self.wb.path.clone(),
                 self.wb.clone(),
                 self.doc_gen,
-            ));
-        }
-        for tab in &self.workspace.tabs {
-            let TabSlot::Parked(doc) = tab else { continue };
-            if needs_snapshot(doc.core.doc_uid, doc.core.doc_gen, doc.core.wb.dirty, doc.core.tasks.open_rx.is_some()) {
-                jobs.push((
+            ),
+            RecoveryPick::Parked(idx) => {
+                let TabSlot::Parked(doc) = &self.workspace.tabs[idx] else {
+                    return;
+                };
+                (
                     doc.core.doc_uid,
                     doc.title.clone(),
                     doc.core.wb.path.clone(),
                     doc.core.wb.clone(),
                     doc.core.doc_gen,
-                ));
+                )
             }
-        }
+        };
         let worker = self
-            .app.recovery_worker
+            .app
+            .recovery_worker
             .get_or_insert_with(|| recovery::RecoveryWorker::new(Some(ctx.clone())));
-        for (uid, title, orig, wb, doc_gen_now) in jobs {
-            let entry = recovery::build_entry(uid, &title, orig.as_deref(), wb.has_vba);
-            if worker.enqueue_save(entry, wb, doc_gen_now) {
-                self.app.recovery_inflight_gen.insert(uid, doc_gen_now);
-            } else {
-                self.app.recovery_worker = None;
-                self.app.recovery_inflight_gen.clear();
-                self.status = "自动恢复线程中断，稍后重试".into();
-                ctx.request_repaint_after(interval);
-                break;
-            }
+        let entry = recovery::build_entry(uid, &title, orig.as_deref(), wb.has_vba);
+        if worker.enqueue_save(entry, wb, doc_gen_now) {
+            self.app.recovery_inflight_gen.insert(uid, doc_gen_now);
+        } else {
+            self.app.recovery_worker = None;
+            self.app.recovery_inflight_gen.clear();
+            self.app.recovery_last_tick = now;
+            self.status = "自动恢复线程中断，稍后重试".into();
+            ctx.request_repaint_after(interval);
         }
     }
 
@@ -1079,5 +1152,96 @@ fn format_recovery_age(saved_unix_secs: u64) -> String {
         format!("{} 小时前保存", diff / 3600)
     } else {
         format!("{} 天前保存", diff / 86400)
+    }
+}
+
+#[cfg(test)]
+mod stagger_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn tick_recovery_staggers_one_dirty_tab_per_tick_with_inflight_backpressure() {
+        let _env = crate::test_env::TestEnv::new("recovery-stagger-tabs");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.prefs.autorecover = true;
+        app.app.prefs.autorecover_secs = 10;
+
+        // Open 3 distinct dirty tabs (2 parked + 1 active).
+        let mut uids = Vec::new();
+        for i in 0..3u32 {
+            if i > 0 {
+                app.open_in_new_tab(PathBuf::new());
+            }
+            app.wb.sheets[0].set(
+                0,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Text(format!("tab-{i}").into()),
+                    formula: None,
+                },
+            );
+            app.wb.dirty = true;
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            app.tasks.last_edit = Some(Instant::now() - Duration::from_secs(10));
+            app.tasks.autosave_dirty_since = Some(Instant::now() - Duration::from_secs(10));
+            uids.push(app.doc_uid);
+        }
+        assert_eq!(uids.len(), 3);
+
+        // 1. Backpressure: while an in-flight recovery job exists, tick_recovery must not enqueue another.
+        let sentinel_uid = u64::MAX - 1;
+        app.app.recovery_inflight_gen.insert(sentinel_uid, 1);
+        app.app.recovery_last_tick = Instant::now() - Duration::from_secs(30);
+        app.tick_recovery(&ctx);
+        assert_eq!(
+            app.app.recovery_inflight_gen.len(),
+            1,
+            "tick_recovery must respect in-flight backpressure and enqueue zero new snapshots"
+        );
+        assert!(app.app.recovery_inflight_gen.contains_key(&sentinel_uid));
+        app.app.recovery_inflight_gen.remove(&sentinel_uid);
+
+        // 2. Staggering: first due tick must clone and enqueue at most 1 of the 3 dirty tabs.
+        app.app.recovery_last_tick = Instant::now() - Duration::from_secs(30);
+        app.tick_recovery(&ctx);
+        assert_eq!(
+            app.app.recovery_inflight_gen.len(),
+            1,
+            "first tick must dispatch exactly 1 dirty tab instead of cloning all 3 in one frame"
+        );
+        let first_uid = *app.app.recovery_inflight_gen.keys().next().unwrap();
+        assert!(uids.contains(&first_uid));
+
+        // 3. Across subsequent waves, all 3 dirty tabs must be covered and saved to disk.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.app.recovery_saved_gen.len() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for all 3 dirty tabs to save recovery snapshots: saved={:?}, inflight={:?}",
+                app.app.recovery_saved_gen,
+                app.app.recovery_inflight_gen
+            );
+            app.tick_recovery(&ctx);
+            assert!(
+                app.app.recovery_inflight_gen.len() <= 1,
+                "at most 1 recovery snapshot may be in-flight at once"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        for uid in &uids {
+            assert!(
+                app.app.recovery_saved_gen.contains_key(uid),
+                "expected tab uid {uid} to have a saved recovery generation"
+            );
+            assert!(
+                recovery::build_entry(*uid, "draft", None, false)
+                    .snapshot_path()
+                    .exists(),
+                "expected recovery snapshot file on disk for tab uid {uid}"
+            );
+        }
     }
 }

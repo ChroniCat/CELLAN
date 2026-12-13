@@ -5,20 +5,125 @@ use crate::{SheetApp, column_clip, office_clipboard};
 use eframe::egui;
 use sheetcore::Workbook;
 
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            '\n' => out.push_str("<br style=\"mso-data-placement:same-cell;\">"),
-            _ => out.push(ch),
+fn html_escape_into(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            b'\n' => "<br style=\"mso-data-placement:same-cell;\">",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
         }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+/// Compute sorted disjoint visible row intervals within `r1..=r2` in `O(intervals)` using
+/// `HiddenIndices::complement_in` (avoiding per-row scans across 1M rows).
+fn visible_row_intervals(sh: &sheetcore::Sheet, r1: u32, r2: u32) -> Vec<(u32, u32)> {
+    if r1 > r2 {
+        return Vec::new();
+    }
+    let after_filter = sh.hidden_rows.complement_in(r1, r2);
+    if sh.hidden_rows_user.is_empty() {
+        return after_filter;
+    }
+    let mut out = Vec::with_capacity(after_filter.len());
+    for (a, b) in after_filter {
+        out.extend(sh.hidden_rows_user.complement_in(a, b));
     }
     out
+}
+
+/// Highest used row intersecting columns `c1..=c2` (cells, explicit/row styles, merges, notes,
+/// threads, rich text, hyperlinks) for bounding oversized filtered selections without scanning
+/// 1,048,576 empty rows.
+fn sheet_used_max_row_in_cols(sh: &sheetcore::Sheet, c1: u32, c2: u32) -> Option<u32> {
+    let mut max_r: Option<u32> = None;
+    let mut include = |r: u32| {
+        max_r = Some(max_r.map_or(r, |m| m.max(r)));
+    };
+    if let Some((_, _, ur2, uc2)) = sh.used_bounds()
+        && uc2 >= c1
+    {
+        include(ur2);
+    }
+    if let Some((sr2, sc2)) = sh.styles.max_coords()
+        && sc2 >= c1
+    {
+        include(sr2);
+    }
+    if let Some(&rr) = sh.row_styles.keys().max() {
+        include(rr);
+    }
+    for &(_, b, mr2, d) in &sh.merges {
+        if b <= c2 && d >= c1 {
+            include(mr2);
+        }
+    }
+    for k in sh.notes.keys() {
+        if k.col >= c1 && k.col <= c2 {
+            include(k.row);
+        }
+    }
+    for k in sh.threads.keys() {
+        if k.col >= c1 && k.col <= c2 {
+            include(k.row);
+        }
+    }
+    for &(r, c) in sh.rich.keys() {
+        if c >= c1 && c <= c2 {
+            include(r);
+        }
+    }
+    for (&pos, link) in &sh.hyperlinks {
+        let (_, b, hr2, d) = link.rect(pos);
+        if b <= c2 && d >= c1 {
+            include(hr2);
+        }
+    }
+    max_r
+}
+
+/// Compute `(effective_r2, visible_rows)` for a filtered selection using `HiddenIndices::complement_in`.
+/// Oversized selections (full columns or >65,536 rows) are bounded to the sheet's used row extent
+/// so copying filtered columns never iterates 1,048,576 rows.
+pub(super) fn filtered_visible_rows_in_rect(
+    sh: &sheetcore::Sheet,
+    (r1, c1, r2, c2): (u32, u32, u32, u32),
+) -> (u32, Vec<u32>) {
+    let eff_r2 = if r2 >= 1_000_000 || r2.saturating_sub(r1) >= 65_536 {
+        let Some(used_max_r) = sheet_used_max_row_in_cols(sh, c1, c2) else {
+            return (r1, Vec::new());
+        };
+        if used_max_r < r1 {
+            return (r1, Vec::new());
+        }
+        r2.min(used_max_r)
+    } else {
+        r2
+    };
+    let intervals = visible_row_intervals(sh, r1, eff_r2);
+    let total: usize = intervals
+        .iter()
+        .map(|&(a, b)| (b - a) as usize + 1)
+        .sum();
+    let mut rows = Vec::with_capacity(total);
+    for (a, b) in intervals {
+        rows.extend(a..=b);
+    }
+    (eff_r2, rows)
 }
 
 /// 多选区已验证为行列的笛卡尔积。按实际复制的行列压紧合并坐标，
@@ -276,7 +381,7 @@ impl SheetApp {
                 }
                 if let Some(f) = &cell.formula {
                     out.push_str(" x:fmla=\"");
-                    out.push_str(&html_escape(f));
+                    html_escape_into(&mut out, f);
                     out.push('"');
                 }
                 if let sheetcore::model::Value::Number(n) = &cell.value {
@@ -284,7 +389,7 @@ impl SheetApp {
                 }
                 out.push('>');
                 if !formatted.is_empty() {
-                    out.push_str(&html_escape(&formatted));
+                    html_escape_into(&mut out, &formatted);
                 }
                 out.push_str("</td>");
             }
@@ -464,24 +569,35 @@ impl SheetApp {
         }
         // Excel 的筛选复制只带走可见行；hidden_rows 是被筛选/分级折叠掉的行，
         // 单独手动隐藏时使用普通复制；有筛选隐藏行时只取实际可见的行。
-        let filter_hidden = &self.wb.sheet(si).hidden_rows;
-        let filtered = filter_hidden.intersects_range(r1,r2);
-        if full_columns && column_clip::intersects_array(self.wb.sheet(si), c1, c2) {
-            self.status = "整列包含数组公式或溢出区域，请选中具体数据区域后复制".into();
-            return;
-        }
-        if full_columns && self.wb.sheet(si).merges.iter().any(|&(top, left, bottom, right)| {
-            left <= c2 && right >= c1 && (top > bottom || bottom >= sheetcore::sync::MAX_ROWS)
-        }) {
-            self.status = "整列选区包含无效合并单元格范围".into();
-            return;
-        }
-        if full_columns && filtered {
-            self.status = "整列包含筛选隐藏行，请选中要复制的数据区域".into();
-            return;
-        }
-        let precomputed_visible: Option<Vec<u32>> =
-            filtered.then(|| (r1..=r2).filter(|r| !filter_hidden.contains(r) && !self.wb.sheet(si).hidden_rows_user.contains(r)).collect());
+        let filtered = self.wb.sheet(si).hidden_rows.intersects_range(r1, r2);
+        let (full_columns, r2, rect, precomputed_visible) = if filtered {
+            let (eff_r2, visible_rows) = filtered_visible_rows_in_rect(self.wb.sheet(si), rect);
+            if full_columns && visible_rows.is_empty() {
+                self.status = "所选区域内没有可复制的可见单元格".into();
+                return;
+            }
+            (false, eff_r2, (r1, c1, eff_r2, c2), Some(visible_rows))
+        } else {
+            if full_columns && column_clip::intersects_array(self.wb.sheet(si), c1, c2) {
+                self.status = "整列包含数组公式或溢出区域，请选中具体数据区域后复制".into();
+                return;
+            }
+            if full_columns
+                && self
+                    .wb
+                    .sheet(si)
+                    .merges
+                    .iter()
+                    .any(|&(top, left, bottom, right)| {
+                        left <= c2 && right >= c1 && (top > bottom || bottom >= sheetcore::sync::MAX_ROWS)
+                    })
+            {
+                self.status = "整列选区包含无效合并单元格范围".into();
+                return;
+            }
+            (full_columns, r2, rect, None)
+        };
+        let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
         let filtered_merges = |visible: &[u32]| {
             self.wb.sheet(si).merges.iter().filter_map(|&(top,left,bottom,right)| {
                 if top < r1 || left < c1 || bottom > r2 || right > c2 { return None; }
@@ -668,4 +784,76 @@ pub(crate) fn format_copy_status(cut: bool, (r1, c1, r2, c2): (u32, u32, u32, u3
         r2 - r1 + 1,
         c2 - c1 + 1
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetcore::{Cell, Value};
+
+    #[test]
+    fn filtered_full_column_copy_bounds_to_used_visible_intervals_and_pastes_cleanly() {
+        let _env = crate::test_env::TestEnv::new("filtered-full-col-copy-bounds");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        {
+            let sh = &mut app.wb.sheets[0];
+            for r in 0..=50u32 {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Number(f64::from(r + 1)),
+                        formula: None,
+                    },
+                );
+            }
+            // Hide rows 10..=40 via filter and row 5 manually.
+            sh.hidden_rows.insert_range(10, 40);
+            sh.hidden_rows_user.insert(5);
+        }
+
+        let full_col = (0, 0, sheetcore::sync::MAX_ROWS - 1, 0);
+        let (eff_r2, visible_rows) = filtered_visible_rows_in_rect(app.wb.sheet(0), full_col);
+        let expected_rows: Vec<u32> = (0..=4).chain(6..=9).chain(41..=50).collect();
+        assert_eq!(eff_r2, 50, "filtered full-column copy must tighten end row to used max row");
+        assert_eq!(
+            visible_rows, expected_rows,
+            "filtered full-column copy must collect only used visible intervals"
+        );
+
+        // End-to-end clip_copy on filtered full column A -> paste onto unfiltered Dest sheet.
+        app.wb.sheets.push(sheetcore::Sheet::new("Dest"));
+        app.sheet_idx = 0;
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 0);
+        app.clip_copy(false, &ctx);
+        let clip = app.clipboard.clip.as_ref().expect("clip populated");
+        assert_eq!(clip.rect, (0, 0, 50, 0));
+        assert_eq!(clip.source_rows.as_deref(), Some(expected_rows.as_slice()));
+
+        app.sheet_idx = 1;
+        app.sel = (0, 2);
+        app.sel_end = (0, 2);
+        app.clip_paste(false, None);
+
+        for (idx, &src_row) in expected_rows.iter().enumerate() {
+            assert_eq!(
+                app.wb.sheets[1].value(idx as u32, 2),
+                Value::Number(f64::from(src_row + 1)),
+                "mismatch at pasted row {idx} (source row {src_row})"
+            );
+        }
+        assert!(
+            app.wb.sheets[1].get(expected_rows.len() as u32, 2).is_none(),
+            "no trailing empty rows beyond used visible rows should be pasted"
+        );
+
+        app.do_undo(false);
+        assert!(app.wb.sheets[1].get(0, 2).is_none());
+        app.do_undo(true);
+        assert_eq!(app.wb.sheets[1].value(0, 2), Value::Number(1.0));
+        assert_eq!(app.wb.sheets[1].value(18, 2), Value::Number(51.0));
+    }
 }

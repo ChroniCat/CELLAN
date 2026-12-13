@@ -154,7 +154,12 @@ impl SheetApp {
             .map(|row| row.iter().map(|c| c.colspan.max(1) as usize).sum())
             .max()
             .unwrap_or(0);
-        let mut tsv = String::new();
+        let est_bytes: usize = block
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|c| c.text.len() + 1).sum::<usize>() + 1)
+            .sum();
+        let mut tsv = String::with_capacity(est_bytes);
         for (i, row) in block.rows.iter().enumerate() {
             if i > 0 {
                 tsv.push('\n');
@@ -164,7 +169,13 @@ impl SheetApp {
                 if ci > 0 {
                     tsv.push('\t');
                 }
-                tsv.push_str(&cell.text.replace('\r', ""));
+                if cell.text.as_bytes().contains(&b'\r') {
+                    for part in cell.text.split('\r') {
+                        tsv.push_str(part);
+                    }
+                } else {
+                    tsv.push_str(&cell.text);
+                }
                 ci += 1;
                 for _ in 1..cell.colspan.max(1) {
                     tsv.push('\t');
@@ -196,8 +207,10 @@ impl SheetApp {
             let rel_r = ri as u32;
             let mut rel_c = 0u32;
             for (ci, cell) in row.iter().enumerate() {
-                while occupied.contains(&(rel_r, rel_c)) {
-                    rel_c = rel_c.saturating_add(1);
+                if !occupied.is_empty() {
+                    while occupied.contains(&(rel_r, rel_c)) {
+                        rel_c = rel_c.saturating_add(1);
+                    }
                 }
                 let rs = cell.rowspan.max(1);
                 let cs = cell.colspan.max(1);
@@ -538,9 +551,17 @@ impl SheetApp {
                     let (rr, cc) = (sc.row as usize, sc.col as usize);
                     if rr >= h || cc >= w { continue; }
                     let val = match sc.kind {
-                        sheetcore::clipboard_xmlss::Kind::Number => sc.text.trim().replace(',', "").parse::<f64>()
-                            .map(sheetcore::model::Value::Number)
-                            .unwrap_or_else(|_| if sc.text.is_empty() { sheetcore::model::Value::Empty } else { sheetcore::model::Value::Text(sc.text.clone().into()) }),
+                        sheetcore::clipboard_xmlss::Kind::Number => {
+                            let t = sc.text.trim();
+                            let parsed = if t.as_bytes().contains(&b',') {
+                                t.replace(',', "").parse::<f64>()
+                            } else {
+                                t.parse::<f64>()
+                            };
+                            parsed
+                                .map(sheetcore::model::Value::Number)
+                                .unwrap_or_else(|_| if sc.text.is_empty() { sheetcore::model::Value::Empty } else { sheetcore::model::Value::Text(sc.text.clone().into()) })
+                        }
                         sheetcore::clipboard_xmlss::Kind::Bool => sheetcore::model::Value::Bool(sc.text == "1" || sc.text.eq_ignore_ascii_case("true")),
                         sheetcore::clipboard_xmlss::Kind::Error => sheetcore::formula::ErrKind::from_text(sc.text.trim())
                             .map(sheetcore::model::Value::Error)
@@ -559,40 +580,55 @@ impl SheetApp {
             }
             office_clipboard::RichClipboard::Block(blk) => {
                 let mut grid = Vec::with_capacity(blk.rows.len());
-                for row in blk.rows {
+                let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, u16> =
+                    std::collections::HashMap::new();
+                for row in &blk.rows {
                     let mut out_row = Vec::with_capacity(row.len());
                     for cell in row {
-                        let mut st = sheetcore::style::CellStyle::default();
-                        st.bold = cell.bold;
-                        st.italic = cell.italic;
-                        st.underline = cell.underline;
-                        st.double_underline = cell.double_underline;
-                        st.accounting_underline = cell.accounting_underline;
-                        st.strikethrough = cell.strike;
-                        st.fill = cell.fill;
-                        if let Some(c) = cell.color { st.color = c; }
-                        st.halign = cell.halign;
-                        st.valign = cell.valign;
-                        st.wrap = cell.wrap;
-                        if !cell.font.is_empty() { st.font = sheetcore::style::normalize_font(&cell.font); }
-                        if cell.size > 0.0 { st.size = cell.size; }
-                        if !cell.num_format.is_empty() { st.format = cell.num_format.clone(); }
-                        if cell.borders.iter().any(|b| b.is_some()) {
-                            for (si_b, di_b) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
-                                if let Some(bc) = cell.borders[si_b] {
-                                    st.border[di_b].style = 1;
-                                    st.border[di_b].color = bc;
+                        let cache_key = OfficeStyleKey::from_cell(0, cell);
+                        let sid = match style_cache.get(&cache_key).copied() {
+                            Some(id) => id,
+                            None => {
+                                let mut st = sheetcore::style::CellStyle::default();
+                                st.bold = cell.bold;
+                                st.italic = cell.italic;
+                                st.underline = cell.underline;
+                                st.double_underline = cell.double_underline;
+                                st.accounting_underline = cell.accounting_underline;
+                                st.strikethrough = cell.strike;
+                                st.fill = cell.fill;
+                                if let Some(c) = cell.color { st.color = c; }
+                                st.halign = cell.halign;
+                                st.valign = cell.valign;
+                                st.wrap = cell.wrap;
+                                if !cell.font.is_empty() { st.font = sheetcore::style::normalize_font(&cell.font); }
+                                if cell.size > 0.0 { st.size = cell.size; }
+                                if !cell.num_format.is_empty() { st.format = cell.num_format.clone(); }
+                                if cell.borders.iter().any(|b| b.is_some()) {
+                                    for (si_b, di_b) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
+                                        if let Some(bc) = cell.borders[si_b] {
+                                            st.border[di_b].style = 1;
+                                            st.border[di_b].color = bc;
+                                        }
+                                    }
+                                } else if let Some(bc) = cell.border {
+                                    for side in &mut st.border { side.style = 1; side.color = bc; }
                                 }
+                                let id = styles.intern(st);
+                                style_cache.insert(cache_key, id);
+                                id
                             }
-                        } else if let Some(bc) = cell.border {
-                            for side in &mut st.border { side.style = 1; side.color = bc; }
-                        }
-                        let sid = styles.intern(st);
+                        };
                         let raw_text = cell.raw.as_deref().unwrap_or(cell.text.trim());
                         let val = if raw_text.is_empty() {
                             sheetcore::model::Value::Empty
                         } else if cell.kind == 0 {
-                            raw_text.replace(',', "").parse::<f64>()
+                            let parsed = if raw_text.as_bytes().contains(&b',') {
+                                raw_text.replace(',', "").parse::<f64>()
+                            } else {
+                                raw_text.parse::<f64>()
+                            };
+                            parsed
                                 .map(sheetcore::model::Value::Number)
                                 .unwrap_or_else(|_| sheetcore::model::Value::Text(raw_text.into()))
                         } else if cell.kind == 2 {
@@ -608,7 +644,13 @@ impl SheetApp {
                         } else {
                             sheetcore::model::Value::Text(raw_text.into())
                         };
-                        out_row.push((sheetcore::model::Cell { value: val, formula: cell.formula.map(Into::into) }, sid));
+                        out_row.push((
+                            sheetcore::model::Cell {
+                                value: val,
+                                formula: cell.formula.as_deref().map(Into::into),
+                            },
+                            sid,
+                        ));
                     }
                     grid.push(out_row);
                 }

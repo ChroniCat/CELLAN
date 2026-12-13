@@ -183,6 +183,10 @@ pub(crate) struct BackupCenterState {
     last_captured_fp: HashMap<u64, u64>,
     /// 正在后台写入增量快照的文档集合（防止并发重复排队）。
     inflight_capture_uids: HashSet<u64>,
+    /// 各文档最近一次定时备份调度时间（用于多标签错峰轮询/最久未备份优先，避免饥饿）。
+    last_timed_attempt_at: HashMap<u64, Instant>,
+    /// 当前是否处于多标签/大表错峰波次中（波次内每帧严格只派发 1 本，直至本波全部完成）。
+    stagger_wave_active: bool,
     /// 最近一次备份成功的时间标签（`HH:MM`，用于状态栏徽章）。
     pub(crate) last_backup_hhmm: Option<String>,
     pub(crate) last_backup_error: Option<String>,
@@ -218,6 +222,8 @@ impl Default for BackupCenterState {
             last_timed_tick: Instant::now(),
             last_captured_fp: HashMap::new(),
             inflight_capture_uids: HashSet::new(),
+            last_timed_attempt_at: HashMap::new(),
+            stagger_wave_active: false,
             last_backup_hhmm: None,
             last_backup_error: None,
             docs: Vec::new(),
@@ -538,7 +544,7 @@ impl BackupCenterState {
         )
     }
 
-    /// 每帧定时增量备份调度（覆盖活动与挂起标签页，带指纹去重与交互让路防抖）。
+    /// 每帧定时增量备份调度（覆盖活动与挂起标签页，带指纹去重、交互让路防抖、在途背压与多标签错峰）。
     pub(crate) fn tick_timed_backups(
         &mut self,
         ctx: &egui::Context,
@@ -548,13 +554,20 @@ impl BackupCenterState {
         user_busy: bool,
         candidates: &[TimedBackupCandidate<'_>],
     ) {
+        const TIMED_BACKUP_STAGGER_CELLS: usize = 4_096;
+        const TIMED_BACKUP_STAGGER_GAP: Duration = Duration::from_millis(250);
         if !prefs.backup_enabled || !has_open_workbook {
             return;
         }
         if storage_root().is_none() {
             return;
         }
-        let mut eligible: Vec<(&TimedBackupCandidate<'_>, u64)> = Vec::new();
+        // Bounded in-flight backpressure: the backup worker is a single background thread,
+        // so never clone additional dirty workbooks while a capture is already in flight.
+        if !self.inflight_capture_uids.is_empty() {
+            return;
+        }
+        let mut eligible: Vec<(&TimedBackupCandidate<'_>, u64, usize)> = Vec::new();
         let mut total_cells: usize = 0;
         let mut any_io = false;
         for cand in candidates {
@@ -577,19 +590,21 @@ impl BackupCenterState {
             if self.last_captured_fp.get(&cand.doc_uid).copied() == Some(fp) {
                 continue;
             }
-            total_cells = total_cells.saturating_add(
-                cand.wb.sheets.iter().map(|s| s.len()).sum::<usize>(),
-            );
-            eligible.push((cand, fp));
+            let cells = cand.wb.sheets.iter().map(|s| s.len()).sum::<usize>();
+            total_cells = total_cells.saturating_add(cells);
+            eligible.push((cand, fp, cells));
         }
         if eligible.is_empty() {
+            self.stagger_wave_active = false;
             return;
         }
-        let mut interval =
+        let base_interval =
             Duration::from_secs(u64::from(prefs.backup_interval_secs.clamp(60, 3600)));
-        if total_cells >= 100_000 {
-            interval = interval.max(Duration::from_secs(300));
-        }
+        let interval = if total_cells >= 100_000 {
+            base_interval.max(Duration::from_secs(300))
+        } else {
+            base_interval
+        };
         let elapsed = self.last_timed_tick.elapsed();
         let remaining = interval.saturating_sub(elapsed);
         if !remaining.is_zero() {
@@ -603,9 +618,25 @@ impl BackupCenterState {
             ctx.request_repaint_after(Duration::from_millis(1500));
             return;
         }
-        self.last_timed_tick = Instant::now();
+        // Mirror `tick_autosave`: stagger multi-tab or non-trivial workbooks to at most 1
+        // workbook clone per frame (oldest-due / never-attempted first) so peak RSS and UI
+        // frame time remain bounded across 5-10 dirty tabs.
+        let total_eligible = eligible.len();
+        let max_this_tick = if !self.stagger_wave_active
+            && total_eligible <= 2
+            && total_cells < TIMED_BACKUP_STAGGER_CELLS
+        {
+            total_eligible
+        } else {
+            1
+        };
+        eligible.sort_by_key(|(cand, _, _)| self.last_timed_attempt_at.get(&cand.doc_uid).copied());
+        let now = Instant::now();
         let policy = Some(retention_policy_from_prefs(prefs));
-        for (cand, fp) in eligible {
+        let mut dispatched_count = 0usize;
+        let mut dispatched_cells = 0usize;
+        let mut failed_send = false;
+        for (cand, fp, cells) in eligible.into_iter().take(max_this_tick) {
             let (doc_key, _) = doc_key_and_id(cand.doc_uid, cand.wb.path.as_deref());
             let ext = cand
                 .wb
@@ -624,6 +655,7 @@ impl BackupCenterState {
                 note: String::new(),
             };
             self.inflight_capture_uids.insert(cand.doc_uid);
+            self.last_timed_attempt_at.insert(cand.doc_uid, now);
             let sent = self.dispatch(
                 Some(ctx),
                 BackupWorkerCmd::CaptureWorkbook {
@@ -637,8 +669,25 @@ impl BackupCenterState {
             );
             if !sent {
                 self.inflight_capture_uids.remove(&cand.doc_uid);
+                failed_send = true;
                 break;
             }
+            dispatched_count += 1;
+            dispatched_cells = dispatched_cells.saturating_add(cells);
+        }
+        if !failed_send && dispatched_count < total_eligible {
+            self.stagger_wave_active = true;
+            let remaining_cells = total_cells.saturating_sub(dispatched_cells);
+            let next_interval = if remaining_cells >= 100_000 {
+                base_interval.max(Duration::from_secs(300))
+            } else {
+                base_interval
+            };
+            let advance = next_interval.saturating_sub(TIMED_BACKUP_STAGGER_GAP);
+            self.last_timed_tick = now.checked_sub(advance).unwrap_or(self.last_timed_tick);
+        } else {
+            self.stagger_wave_active = false;
+            self.last_timed_tick = now;
         }
     }
 
@@ -696,6 +745,9 @@ impl BackupCenterState {
                                 let msg = format!("手动备份失败：{err}");
                                 self.set_feedback(msg.clone(), true);
                                 effects.push(BackupHostEffect::StatusMessage(msg));
+                            } else {
+                                self.stagger_wave_active = false;
+                                self.last_timed_tick = Instant::now();
                             }
                         }
                     }
@@ -1324,5 +1376,131 @@ pub(crate) fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
     {
         let _ = path;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stagger_tests {
+    use super::*;
+    use sheetcore::backup::vault::{Vault, doc_id_for_untitled};
+    use sheetcore::{Cell, Value, Workbook};
+
+    fn make_book(cells: u32, tag: &str) -> Workbook {
+        let mut wb = Workbook::new_blank();
+        for r in 0..cells {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: if r == 0 {
+                        Value::Text(tag.into())
+                    } else {
+                        Value::Number(f64::from(r))
+                    },
+                    formula: None,
+                },
+            );
+        }
+        wb
+    }
+
+    fn wait_idle(state: &mut BackupCenterState, ctx: &egui::Context, prefs: &UiPrefs) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while state.is_busy() {
+            state.poll_worker(Some(ctx), None, None, prefs);
+            assert!(Instant::now() < deadline, "backup worker timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn tick_timed_backups_staggers_multi_tab_and_large_workbooks_with_backpressure() {
+        let _env = crate::test_env::TestEnv::new("bc-stagger-multi-tab");
+        let ctx = egui::Context::default();
+        let mut prefs = UiPrefs::default();
+        prefs.backup_enabled = true;
+        prefs.backup_interval_secs = 60;
+
+        // 1. Multi-tab (3 dirty workbooks): must dispatch at most 1 per tick with in-flight backpressure.
+        let b1 = make_book(8, "tab-1");
+        let b2 = make_book(8, "tab-2");
+        let b3 = make_book(8, "tab-3");
+        let cands = vec![
+            TimedBackupCandidate { doc_uid: 201, title: "T1".into(), wb: &b1, opening_or_saving: false },
+            TimedBackupCandidate { doc_uid: 202, title: "T2".into(), wb: &b2, opening_or_saving: false },
+            TimedBackupCandidate { doc_uid: 203, title: "T3".into(), wb: &b3, opening_or_saving: false },
+        ];
+        let mut state = BackupCenterState::default();
+        state.rewind_timed_tick_for_test(Duration::from_secs(120));
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &cands);
+        assert_eq!(
+            state.inflight_capture_uids.len(),
+            1,
+            "multi-tab timed tick must dispatch exactly 1 workbook per frame"
+        );
+        assert_eq!(state.pending_job_count_for_test(), 1);
+
+        // Backpressure while in-flight: calling tick_timed_backups again must enqueue nothing.
+        state.rewind_timed_tick_for_test(Duration::from_secs(120));
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &cands);
+        assert_eq!(
+            state.inflight_capture_uids.len(),
+            1,
+            "in-flight timed backup must block additional dispatches until completion"
+        );
+        assert_eq!(state.pending_job_count_for_test(), 1);
+
+        // Complete wave 1, then waves 2 and 3 (each only needs >250ms stagger gap, not full 60s).
+        wait_idle(&mut state, &ctx, &prefs);
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(270));
+            state.tick_timed_backups(&ctx, &prefs, true, false, false, &cands);
+            assert_eq!(
+                state.inflight_capture_uids.len(),
+                1,
+                "each staggered follow-up tick must dispatch 1 remaining dirty tab"
+            );
+            wait_idle(&mut state, &ctx, &prefs);
+        }
+
+        // All 3 workbooks now captured; next tick must idle-skip.
+        state.rewind_timed_tick_for_test(Duration::from_secs(120));
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &cands);
+        assert!(!state.is_busy(), "all 3 tabs captured; unchanged workbooks must idle-skip");
+
+        let root = storage_root().expect("TestEnv backup root");
+        let vault = Vault::open(root).unwrap();
+        for uid in [201u64, 202, 203] {
+            let doc_id = doc_id_for_untitled(&uid.to_string());
+            assert_eq!(
+                vault.list_snapshots(&doc_id).unwrap().len(),
+                1,
+                "expected 1 timed snapshot for staggered doc_uid {uid}"
+            );
+        }
+
+        // 2. Two large workbooks (>= 4,096 total cells) must also stagger to 1 per tick.
+        let big_a = make_book(2_500, "big-a");
+        let big_b = make_book(2_500, "big-b");
+        let big_cands = vec![
+            TimedBackupCandidate { doc_uid: 301, title: "BigA".into(), wb: &big_a, opening_or_saving: false },
+            TimedBackupCandidate { doc_uid: 302, title: "BigB".into(), wb: &big_b, opening_or_saving: false },
+        ];
+        state.rewind_timed_tick_for_test(Duration::from_secs(120));
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &big_cands);
+        assert_eq!(
+            state.inflight_capture_uids.len(),
+            1,
+            "large workbooks must stagger to 1 per tick even when only 2 tabs are dirty"
+        );
+        wait_idle(&mut state, &ctx, &prefs);
+        std::thread::sleep(Duration::from_millis(270));
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &big_cands);
+        assert_eq!(state.inflight_capture_uids.len(), 1);
+        wait_idle(&mut state, &ctx, &prefs);
+        for uid in [301u64, 302] {
+            let doc_id = doc_id_for_untitled(&uid.to_string());
+            assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 1);
+        }
     }
 }
