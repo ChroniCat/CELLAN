@@ -1015,6 +1015,105 @@ pub struct AuditLog {
     pub strict_tamper_alert: bool,
     /// 最近一次压缩落盘时刚被折叠掉的详细提交（供 UI 立即导出 `.cellan-audit` 冷归档，不重复写入 `.xlsx`）
     pub last_compacted: Option<AuditColdArchive>,
+    /// 紧凑编码字节缓存（按 128-bit 结构指纹自校验，避免 `compact_if_needed` / `verify_against_workbook` / 保存落盘重复执行 JSON + Varint + Level-6 DEFLATE）
+    compact_cache: CompactBytesCache,
+}
+
+#[derive(Default)]
+struct CompactBytesCache(std::sync::Mutex<Option<(u128, Arc<[u8]>)>>);
+
+impl Clone for CompactBytesCache {
+    fn clone(&self) -> Self {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self(std::sync::Mutex::new(guard.clone()))
+    }
+}
+
+impl PartialEq for CompactBytesCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for CompactBytesCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompactBytesCache(..)")
+    }
+}
+
+struct FastFp128 {
+    h1: u64,
+    h2: u64,
+}
+
+impl FastFp128 {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            h1: 0x243f_6a88_85a3_08d3,
+            h2: 0x1319_8a2e_0370_7344,
+        }
+    }
+
+    #[inline]
+    fn mix_u64(&mut self, v: u64) {
+        const K1: u64 = 0x517c_c1b7_2722_0a95;
+        const K2: u64 = 0x9e37_79b9_7f4a_7c15;
+        self.h1 = (self.h1.rotate_left(5) ^ v).wrapping_mul(K1);
+        self.h2 = (self.h2.rotate_right(7) ^ v.wrapping_add(K2)).wrapping_mul(K2);
+    }
+
+    #[inline]
+    fn mix_bytes(&mut self, mut bytes: &[u8]) {
+        self.mix_u64(bytes.len() as u64);
+        while bytes.len() >= 8 {
+            let v = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            self.mix_u64(v);
+            bytes = &bytes[8..];
+        }
+        if !bytes.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..bytes.len()].copy_from_slice(bytes);
+            self.mix_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn mix_str(&mut self, s: &str) {
+        self.mix_bytes(s.as_bytes());
+    }
+
+    #[inline]
+    fn mix_snap(&mut self, snap: &AuditSnap) {
+        match snap {
+            AuditSnap::Empty => self.mix_u64(0),
+            AuditSnap::Num(n) => {
+                self.mix_u64(1);
+                self.mix_u64(n.to_bits());
+            }
+            AuditSnap::Text(s) => {
+                self.mix_u64(2);
+                self.mix_str(s);
+            }
+            AuditSnap::Bool(b) => {
+                self.mix_u64(3);
+                self.mix_u64(u64::from(*b));
+            }
+            AuditSnap::Err(s) => {
+                self.mix_u64(4);
+                self.mix_str(s);
+            }
+            AuditSnap::Formula(s) => {
+                self.mix_u64(5);
+                self.mix_str(s);
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> u128 {
+        ((self.h1 as u128) << 64) | (self.h2 as u128)
+    }
 }
 
 /// 序列化用内部头结构（不含 `blame`，`blame` 走独立 Delta-Varint 二进制段）
@@ -2673,6 +2772,59 @@ pub fn author_contribution_digest(
     h.finalize().into()
 }
 
+fn author_contribution_digest_refs(
+    doc_id: &str,
+    base_seq: u64,
+    cells: &[(&str, u32, u32, &AuditSnap, &AuditSnap)],
+) -> [u8; 32] {
+    let mut sorted: Vec<&(&str, u32, u32, &AuditSnap, &AuditSnap)> = cells.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    let mut h = Sha256::new();
+    h.update(b"CELLAN-AUDIT-CONTRIB-V1\n");
+    write_str(&mut h, doc_id);
+    h.update(base_seq.to_le_bytes());
+    h.update((sorted.len() as u32).to_le_bytes());
+    for (sheet, r, c, b, a) in sorted {
+        write_str(&mut h, sheet);
+        h.update(r.to_le_bytes());
+        h.update(c.to_le_bytes());
+        b.write_canonical(&mut h);
+        a.write_canonical(&mut h);
+    }
+    h.finalize().into()
+}
+
+fn author_contribution_digest_by_slot<'a, F>(
+    doc_id: &str,
+    base_seq: u64,
+    cells: &[(u16, u32, u32, AuditSnap, AuditSnap)],
+    sheet_name_of: F,
+) -> [u8; 32]
+where
+    F: Fn(u16) -> &'a str,
+{
+    let mut sorted: Vec<&(u16, u32, u32, AuditSnap, AuditSnap)> = cells.iter().collect();
+    sorted.sort_by(|a, b| {
+        sheet_name_of(a.0)
+            .cmp(sheet_name_of(b.0))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut h = Sha256::new();
+    h.update(b"CELLAN-AUDIT-CONTRIB-V1\n");
+    write_str(&mut h, doc_id);
+    h.update(base_seq.to_le_bytes());
+    h.update((sorted.len() as u32).to_le_bytes());
+    for (si, r, c, b, a) in sorted {
+        write_str(&mut h, sheet_name_of(*si));
+        h.update(r.to_le_bytes());
+        h.update(c.to_le_bytes());
+        b.write_canonical(&mut h);
+        a.write_canonical(&mut h);
+    }
+    h.finalize().into()
+}
+
 // ---------------------------------------------------------------------------
 // AuditLog 核心逻辑：启用、追加提交、滚动折叠、Blame、验签
 // ---------------------------------------------------------------------------
@@ -2716,6 +2868,7 @@ impl AuditLog {
             blame: Vec::new(),
             strict_tamper_alert,
             last_compacted: None,
+            compact_cache: CompactBytesCache::default(),
         };
         let committer_idx = log.intern_author(author);
         log.created_by_idx = committer_idx;
@@ -3084,7 +3237,8 @@ impl AuditLog {
 
         // 统计每位非提交者作者的单元格数与批量事件
         let mut per_author_counts: HashMap<u16, u32> = HashMap::new();
-        let mut per_author_cells: HashMap<u16, Vec<(String, u32, u32, AuditSnap, AuditSnap)>> = HashMap::new();
+        let mut per_author_cells: HashMap<u16, Vec<(&str, u32, u32, &AuditSnap, &AuditSnap)>> =
+            HashMap::new();
         let mut per_author_has_bulk: HashSet<u16> = HashSet::new();
 
         // 收集本次真实修改的 Blame 更新（内存上限 2 * MAX_BLAME_ENTRIES，避免百万格操作爆内存）
@@ -3096,11 +3250,11 @@ impl AuditLog {
             if au != committer_idx {
                 *per_author_counts.entry(au).or_insert(0) += 1;
                 per_author_cells.entry(au).or_default().push((
-                    sheet_name.clone(),
+                    sheet_name.as_str(),
                     *row,
                     *col,
-                    before.clone(),
-                    after.clone(),
+                    before,
+                    after,
                 ));
             }
             blame_collector.push(
@@ -3204,7 +3358,7 @@ impl AuditLog {
             let expected_digest_bytes = per_author_cells
                 .get(&au)
                 .filter(|c| !c.is_empty())
-                .map(|c| author_contribution_digest(&self.doc_id, seq.saturating_sub(1), c))
+                .map(|c| author_contribution_digest_refs(&self.doc_id, seq.saturating_sub(1), c))
                 .unwrap_or([0u8; 32]);
             let expected_digest_hex = hex_encode(&expected_digest_bytes);
             let author_pk = self
@@ -3319,7 +3473,10 @@ impl AuditLog {
         let mut canon_scratch: Vec<u8> = Vec::new();
 
         let mut per_author_counts: HashMap<u16, u32> = HashMap::new();
-        let mut per_author_cells: HashMap<u16, Vec<(String, u32, u32, AuditSnap, AuditSnap)>> =
+        let mut per_author_sheet_names: Vec<&str> = Vec::with_capacity(current.sheets.len());
+        let mut per_author_sheet_id_map: HashMap<u64, u16> = HashMap::new();
+        let mut last_author_sheet: Option<(u64, u16)> = None;
+        let mut per_author_cells: HashMap<u16, Vec<(u16, u32, u32, AuditSnap, AuditSnap)>> =
             HashMap::new();
         let mut per_author_has_bulk: HashSet<u16> = HashSet::new();
         let mut blame_collector = BoundedBlameCollector::with_capacity(1024);
@@ -3400,8 +3557,21 @@ impl AuditLog {
 
                 if au != committer_idx {
                     *per_author_counts.entry(au).or_insert(0) += 1;
+                    let local_si = if let Some((id, idx)) = last_author_sheet
+                        && id == csh.identity
+                    {
+                        idx
+                    } else {
+                        let idx = *per_author_sheet_id_map.entry(csh.identity).or_insert_with(|| {
+                            let idx = per_author_sheet_names.len() as u16;
+                            per_author_sheet_names.push(csh.name.as_str());
+                            idx
+                        });
+                        last_author_sheet = Some((csh.identity, idx));
+                        idx
+                    };
                     per_author_cells.entry(au).or_default().push((
-                        csh.name.clone(),
+                        local_si,
                         row,
                         col,
                         AuditSnap::from_cell_view(vb),
@@ -3536,7 +3706,11 @@ impl AuditLog {
             let expected_digest_bytes = per_author_cells
                 .get(&au)
                 .filter(|c| !c.is_empty())
-                .map(|c| author_contribution_digest(&self.doc_id, seq.saturating_sub(1), c))
+                .map(|c| {
+                    author_contribution_digest_by_slot(&self.doc_id, seq.saturating_sub(1), c, |idx| {
+                        per_author_sheet_names[idx as usize]
+                    })
+                })
                 .unwrap_or([0u8; 32]);
             let expected_digest_hex = hex_encode(&expected_digest_bytes);
             let author_pk = self
@@ -4382,22 +4556,142 @@ impl AuditLog {
         enc.finish().context("完成审计载荷压缩失败")
     }
 
-    fn encoded_compact_len(&self) -> Result<usize> {
-        struct CountingSink(usize);
-        impl Write for CountingSink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0 += buf.len();
-                Ok(buf.len())
+    fn compact_cache_key(&self) -> u128 {
+        let mut fp = FastFp128::new();
+        fp.mix_u64(u64::from(self.version));
+        fp.mix_str(&self.doc_id);
+        fp.mix_u64(self.created_ts_ms);
+        fp.mix_u64(u64::from(self.created_by_idx));
+        fp.mix_u64(u64::from(self.max_embedded_bytes));
+        fp.mix_u64(u64::from(self.max_detailed_commits));
+        fp.mix_u64(u64::from(self.is_strict_tamper_alert()));
+
+        fp.mix_u64(self.author_dict.len() as u64);
+        for a in &self.author_dict {
+            fp.mix_str(&a.display_name);
+            fp.mix_str(&a.os_user);
+            fp.mix_str(&a.machine);
+            fp.mix_str(&a.pubkey_hex);
+        }
+        fp.mix_u64(self.sheet_dict.len() as u64);
+        for s in &self.sheet_dict {
+            fp.mix_str(s);
+        }
+        fp.mix_u64(self.live_sheet_slots.len() as u64);
+        for (name, slot) in &self.live_sheet_slots {
+            fp.mix_str(name);
+            fp.mix_u64(u64::from(*slot));
+        }
+        fp.mix_u64(self.rollups.len() as u64);
+        for r in &self.rollups {
+            fp.mix_u64(r.from_seq);
+            fp.mix_u64(r.to_seq);
+            fp.mix_u64(r.from_ts_ms);
+            fp.mix_u64(r.to_ts_ms);
+            fp.mix_str(&r.prev_anchor_hash);
+            fp.mix_str(&r.anchor_hash);
+            fp.mix_str(&r.commit_merkle_root);
+            fp.mix_u64(r.author_counts.len() as u64);
+            for &(au, cnt) in &r.author_counts {
+                fp.mix_u64((u64::from(au) << 32) | u64::from(cnt));
             }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
+            fp.mix_u64(r.total_cell_changes);
+            fp.mix_u64(u64::from(r.compacted_by_idx));
+            fp.mix_u64(r.compacted_ts_ms);
+            fp.mix_str(&r.rollup_hash);
+            fp.mix_str(&r.sig_hex);
+        }
+        fp.mix_u64(self.commits.len() as u64);
+        for c in &self.commits {
+            fp.mix_u64(c.seq);
+            fp.mix_u64(c.ts_ms);
+            fp.mix_str(&c.prev_hash);
+            fp.mix_str(&c.state_hash);
+            match &c.external_gap_hash {
+                Some(eg) => {
+                    fp.mix_u64(1);
+                    fp.mix_str(eg);
+                }
+                None => fp.mix_u64(0),
+            }
+            fp.mix_u64(u64::from(c.committer_idx));
+            fp.mix_str(&c.action);
+            fp.mix_u64(c.cells.len() as u64);
+            for ch in &c.cells {
+                fp.mix_u64(
+                    (u64::from(ch.sheet_idx) << 48)
+                        | (u64::from(ch.author_idx) << 32)
+                        | u64::from(ch.col),
+                );
+                fp.mix_u64(u64::from(ch.row));
+                fp.mix_snap(&ch.before);
+                fp.mix_snap(&ch.after);
+            }
+            fp.mix_u64(u64::from(c.total_cell_changes));
+            fp.mix_str(&c.overflow_digest);
+            fp.mix_u64(c.bulk_ops.len() as u64);
+            for bo in &c.bulk_ops {
+                fp.mix_u64((u64::from(bo.author_idx) << 16) | u64::from(bo.sheet_idx));
+                fp.mix_str(&bo.kind);
+                fp.mix_str(&bo.summary);
+                fp.mix_str(&bo.range_digest);
+            }
+            fp.mix_u64(c.co_signers.len() as u64);
+            for co in &c.co_signers {
+                fp.mix_u64(
+                    (u64::from(co.author_idx) << 33)
+                        | (u64::from(co.attested_by_peer) << 32)
+                        | u64::from(co.change_count),
+                );
+                fp.mix_str(&co.changes_digest);
+                fp.mix_str(&co.sig_hex);
+            }
+            fp.mix_u64(u64::from(c.strict_alert));
+            fp.mix_str(&c.commit_hash);
+            fp.mix_str(&c.sig_hex);
+        }
+        fp.mix_u64(self.blame.len() as u64);
+        for b in &self.blame {
+            fp.mix_u64(
+                (u64::from(b.sheet_idx) << 48)
+                    | (u64::from(b.author_idx) << 32)
+                    | u64::from(b.col),
+            );
+            fp.mix_u64((u64::from(b.row) << 32) ^ b.seq);
+            fp.mix_u64(b.ts_ms);
+        }
+        fp.finish()
+    }
+
+    fn encode_compact_shared(&self) -> Result<Arc<[u8]>> {
+        let key = self.compact_cache_key();
+        {
+            let guard = self.compact_cache.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_key, bytes)) = guard.as_ref()
+                && *cached_key == key
+            {
+                return Ok(Arc::clone(bytes));
             }
         }
-        let sink = self.encode_compact_into(CountingSink(PAYLOAD_MAGIC.len()))?;
-        Ok(sink.0)
+        let mut out = Vec::with_capacity(PAYLOAD_MAGIC.len() + 1024);
+        out.extend_from_slice(PAYLOAD_MAGIC);
+        let out = self.encode_compact_into(out)?;
+        let shared: Arc<[u8]> = Arc::from(out);
+        let mut guard = self.compact_cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((key, Arc::clone(&shared)));
+        Ok(shared)
+    }
+
+    fn encoded_compact_len(&self) -> Result<usize> {
+        Ok(self.encode_compact_shared()?.len())
     }
 
     pub fn encode_compact_bytes(&self) -> Result<Vec<u8>> {
+        Ok(self.encode_compact_shared()?.to_vec())
+    }
+
+    #[cfg(test)]
+    fn encode_compact_bytes_uncached(&self) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(PAYLOAD_MAGIC.len() + 1024);
         out.extend_from_slice(PAYLOAD_MAGIC);
         self.encode_compact_into(out)
@@ -4442,6 +4736,7 @@ impl AuditLog {
             blame,
             strict_tamper_alert,
             last_compacted: None,
+            compact_cache: CompactBytesCache::default(),
         };
         // 对旧版未开启 serde_json/float_roundtrip 时因重开再保存写入磁盘的 ±1~2 ULP 浮点漂移，
         // 仅在能够完整还原出匹配原始 256-bit commit_hash 且通过作者 ECDSA 验签的精确位模式时自动无损修复。
@@ -4462,8 +4757,8 @@ impl AuditLog {
     }
 
     pub fn encode_base64(&self) -> Result<String> {
-        let raw = self.encode_compact_bytes()?;
-        Ok(base64::engine::general_purpose::STANDARD.encode(raw))
+        let raw = self.encode_compact_shared()?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(raw.as_ref()))
     }
 
     pub fn decode_base64(b64: &str) -> Result<Self> {
@@ -4596,13 +4891,430 @@ pub fn read_from_zip<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> WorkbookAu
     out
 }
 
-/// 将 `wb.audit` 同步写入已生成的 OOXML 包，或在 `strip_on_save` 时彻底剥离全部审计部件。
-pub fn sync_package_audit(path: &Path, wb: &Workbook) -> Result<()> {
+/// 供 `xlsx_fresh::write_direct` 单遍原生直写直接内嵌的全新审计部件集（零二次 ZIP 重写）
+pub(crate) struct FreshAuditParts {
+    pub(crate) audit_xml: Vec<u8>,
+    pub(crate) props_xml: Vec<u8>,
+    pub(crate) item_rels_xml: Vec<u8>,
+    pub(crate) custom_props_xml: Vec<u8>,
+}
+
+fn build_audit_xml_parts(log: &AuditLog) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, String)> {
+    let payload_b64 = log.encode_base64()?;
+    let guid = doc_id_to_guid(&log.doc_id);
+    let audit_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+         <cellanAudit xmlns=\"{AUDIT_XML_NS}\" version=\"{}\" docId=\"{}\" headSeq=\"{}\" headHash=\"{}\">\
+         <payload>{payload_b64}</payload></cellanAudit>",
+        log.version,
+        crate::model::xml_escape(&log.doc_id),
+        log.head_seq(),
+        crate::model::xml_escape(log.head_hash()),
+    );
+    let props_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+         <ds:datastoreItem ds:itemID=\"{guid}\" xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\">\
+         <ds:schemaRefs><ds:schemaRef ds:uri=\"{AUDIT_XML_NS}\"/></ds:schemaRefs></ds:datastoreItem>"
+    );
+    let item_rels_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps\" Target=\"cellanAuditProps.xml\"/>\
+        </Relationships>";
+    let marker = if log.is_strict_tamper_alert() {
+        format!("v1|{}|{}|strict", log.doc_id, log.head_seq())
+    } else {
+        format!("v1|{}|{}", log.doc_id, log.head_seq())
+    };
+    Ok((
+        audit_xml.into_bytes(),
+        props_xml.into_bytes(),
+        item_rels_xml.as_bytes().to_vec(),
+        marker,
+    ))
+}
+
+/// 为全新工作簿单遍直写构造内嵌审计 XML 部件与 `docProps/custom.xml` 标记。
+pub(crate) fn build_fresh_audit_parts(wb: &Workbook) -> Result<Option<FreshAuditParts>> {
+    if wb.audit.strip_on_save {
+        return Ok(None);
+    }
+    let Some(log) = wb.audit.log.as_ref() else {
+        return Ok(None);
+    };
+    let (audit_xml, props_xml, item_rels_xml, marker) = build_audit_xml_parts(log)?;
+    let custom_props_xml = match upsert_custom_prop_xml(None, AUDIT_CUSTOM_PROP_NAME, Some(&marker)) {
+        CustomPropUpdate::CreateNew(xml) | CustomPropUpdate::Write(xml) => xml.into_bytes(),
+        _ => Vec::new(),
+    };
+    Ok(Some(FreshAuditParts {
+        audit_xml,
+        props_xml,
+        item_rels_xml,
+        custom_props_xml,
+    }))
+}
+
+/// 在单遍 ZIP 写出窗口内规划全部审计部件的新增/替换/删除及关系与内容类型更新，
+/// 彻底消除保存受审计工作簿时对 10–100 MB ZIP 包的第二次全包重写。
+///
+/// 返回 `Ok(true)` 表示已完整规划（无论写入审计或剥离审计），调用方无需再跑 `sync_package_audit`。
+pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    wb: &Workbook,
+    replace_parts: &mut HashMap<String, Vec<u8>>,
+    new_parts: &mut HashMap<String, Vec<u8>>,
+    deleted: &mut HashSet<String>,
+) -> Result<bool> {
+    if wb.audit.log.is_none() && !wb.audit.strip_on_save {
+        return Ok(false);
+    }
+
+    let read_part_text = |zip: &mut zip::ZipArchive<R>,
+                          replace_parts: &HashMap<String, Vec<u8>>,
+                          new_parts: &HashMap<String, Vec<u8>>,
+                          deleted: &HashSet<String>,
+                          name: &str|
+     -> Option<String> {
+        if deleted.contains(name) {
+            return None;
+        }
+        if let Some(b) = replace_parts.get(name).or_else(|| new_parts.get(name)) {
+            return String::from_utf8(b.clone()).ok();
+        }
+        let mut entry = zip.by_name(name).ok()?;
+        let bytes = crate::fixups::read_zip_entry_limited(
+            &mut entry,
+            crate::fixups::MAX_META_PART_BYTES,
+        )
+        .ok()?;
+        String::from_utf8(bytes).ok()
+    };
+
+    let put_part = |zip: &zip::ZipArchive<R>,
+                    replace_parts: &mut HashMap<String, Vec<u8>>,
+                    new_parts: &mut HashMap<String, Vec<u8>>,
+                    deleted: &mut HashSet<String>,
+                    name: String,
+                    bytes: Vec<u8>| {
+        deleted.remove(&name);
+        if zip.index_for_name(&name).is_some() {
+            new_parts.remove(&name);
+            replace_parts.insert(name, bytes);
+        } else {
+            replace_parts.remove(&name);
+            new_parts.insert(name, bytes);
+        }
+    };
+
+    let del_part = |replace_parts: &mut HashMap<String, Vec<u8>>,
+                    new_parts: &mut HashMap<String, Vec<u8>>,
+                    deleted: &mut HashSet<String>,
+                    name: &str| {
+        replace_parts.remove(name);
+        new_parts.remove(name);
+        deleted.insert(name.to_owned());
+    };
+
+    // 1. 扫描并标记删除包里所有旧的 cellanAudit 部件（包括 Excel 改名后的 customXml/itemN.xml）
+    let candidate_names: Vec<String> = zip
+        .file_names()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("customxml/")
+                && lower.ends_with(".xml")
+                && !lower.contains("_rels/")
+                && !lower.contains("props")
+        })
+        .map(str::to_owned)
+        .collect();
+    let mut old_parts = Vec::new();
+    for name in candidate_names {
+        if let Some(xml) = read_part_text(zip, replace_parts, new_parts, deleted, &name)
+            && xml.contains(AUDIT_XML_NS)
+            && xml.contains("cellanAudit")
+        {
+            old_parts.push(name);
+        }
+    }
+
+    for part in &old_parts {
+        del_part(replace_parts, new_parts, deleted, part);
+        if let Some(rels_part) = customxml_rels_path(part) {
+            if let Some(rels_xml) =
+                read_part_text(zip, replace_parts, new_parts, deleted, &rels_part)
+            {
+                for prop_target in extract_rel_targets(&rels_xml) {
+                    let resolved = resolve_customxml_target(&prop_target);
+                    del_part(replace_parts, new_parts, deleted, &resolved);
+                    if let Some(ct_xml) = read_part_text(
+                        zip,
+                        replace_parts,
+                        new_parts,
+                        deleted,
+                        "[Content_Types].xml",
+                    ) && let Some(next_ct) =
+                        remove_content_type_override_xml(&ct_xml, &format!("/{resolved}"))
+                    {
+                        put_part(
+                            zip,
+                            replace_parts,
+                            new_parts,
+                            deleted,
+                            "[Content_Types].xml".to_owned(),
+                            next_ct.into_bytes(),
+                        );
+                    }
+                }
+            }
+            del_part(replace_parts, new_parts, deleted, &rels_part);
+        }
+        if let Some(wb_rels) = read_part_text(
+            zip,
+            replace_parts,
+            new_parts,
+            deleted,
+            "xl/_rels/workbook.xml.rels",
+        ) && let Some(next_rels) = remove_workbook_rel_by_target_xml(&wb_rels, part)
+        {
+            put_part(
+                zip,
+                replace_parts,
+                new_parts,
+                deleted,
+                "xl/_rels/workbook.xml.rels".to_owned(),
+                next_rels.into_bytes(),
+            );
+        }
+        if let Some(ct_xml) = read_part_text(
+            zip,
+            replace_parts,
+            new_parts,
+            deleted,
+            "[Content_Types].xml",
+        ) && let Some(next_ct) = remove_content_type_override_xml(&ct_xml, &format!("/{part}"))
+        {
+            put_part(
+                zip,
+                replace_parts,
+                new_parts,
+                deleted,
+                "[Content_Types].xml".to_owned(),
+                next_ct.into_bytes(),
+            );
+        }
+    }
+
+    if wb.audit.strip_on_save || wb.audit.log.is_none() {
+        let existing_custom = read_part_text(
+            zip,
+            replace_parts,
+            new_parts,
+            deleted,
+            "docProps/custom.xml",
+        );
+        match upsert_custom_prop_xml(existing_custom.as_deref(), AUDIT_CUSTOM_PROP_NAME, None) {
+            CustomPropUpdate::Unchanged => {}
+            CustomPropUpdate::Write(xml) | CustomPropUpdate::CreateNew(xml) => {
+                put_part(
+                    zip,
+                    replace_parts,
+                    new_parts,
+                    deleted,
+                    "docProps/custom.xml".to_owned(),
+                    xml.into_bytes(),
+                );
+            }
+            CustomPropUpdate::RemovePart => {
+                del_part(replace_parts, new_parts, deleted, "docProps/custom.xml");
+                if let Some(ct_xml) = read_part_text(
+                    zip,
+                    replace_parts,
+                    new_parts,
+                    deleted,
+                    "[Content_Types].xml",
+                ) && let Some(next_ct) =
+                    remove_content_type_override_xml(&ct_xml, "/docProps/custom.xml")
+                {
+                    put_part(
+                        zip,
+                        replace_parts,
+                        new_parts,
+                        deleted,
+                        "[Content_Types].xml".to_owned(),
+                        next_ct.into_bytes(),
+                    );
+                }
+                if let Some(root_rels) =
+                    read_part_text(zip, replace_parts, new_parts, deleted, "_rels/.rels")
+                    && let Some(next_rels) = remove_root_custom_props_rel_xml(&root_rels)
+                {
+                    put_part(
+                        zip,
+                        replace_parts,
+                        new_parts,
+                        deleted,
+                        "_rels/.rels".to_owned(),
+                        next_rels.into_bytes(),
+                    );
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    let log = wb.audit.log.as_ref().unwrap();
+    let (audit_xml, props_xml, item_rels_xml, marker) = build_audit_xml_parts(log)?;
+
+    // 2. 写出标准 OOXML Custom XML Part + Props + Rels
+    put_part(
+        zip,
+        replace_parts,
+        new_parts,
+        deleted,
+        AUDIT_CUSTOM_XML_PART.to_owned(),
+        audit_xml,
+    );
+    put_part(
+        zip,
+        replace_parts,
+        new_parts,
+        deleted,
+        AUDIT_CUSTOM_XML_PROPS_PART.to_owned(),
+        props_xml,
+    );
+    put_part(
+        zip,
+        replace_parts,
+        new_parts,
+        deleted,
+        AUDIT_CUSTOM_XML_RELS_PART.to_owned(),
+        item_rels_xml,
+    );
+
+    // 3. 在 xl/_rels/workbook.xml.rels 注册 customXml 关系
+    if let Some(wb_rels) = read_part_text(
+        zip,
+        replace_parts,
+        new_parts,
+        deleted,
+        "xl/_rels/workbook.xml.rels",
+    ) && let Some(next_rels) =
+        add_workbook_customxml_rel_xml(&wb_rels, "../customXml/cellanAudit.xml")
+    {
+        put_part(
+            zip,
+            replace_parts,
+            new_parts,
+            deleted,
+            "xl/_rels/workbook.xml.rels".to_owned(),
+            next_rels.into_bytes(),
+        );
+    }
+
+    // 4. 在 [Content_Types].xml 注册 Override
+    for (part_slash, ct) in [
+        ("/customXml/cellanAudit.xml", "application/xml"),
+        (
+            "/customXml/cellanAuditProps.xml",
+            "application/vnd.openxmlformats-officedocument.customXmlProperties+xml",
+        ),
+    ] {
+        if let Some(ct_xml) = read_part_text(
+            zip,
+            replace_parts,
+            new_parts,
+            deleted,
+            "[Content_Types].xml",
+        ) && let Some(next_ct) = ensure_content_type_override_xml(&ct_xml, part_slash, ct)
+        {
+            put_part(
+                zip,
+                replace_parts,
+                new_parts,
+                deleted,
+                "[Content_Types].xml".to_owned(),
+                next_ct.into_bytes(),
+            );
+        }
+    }
+
+    // 5. 在 docProps/custom.xml 写入轻量防剥离标记 `_sc_audit_meta`
+    let existing_custom = read_part_text(
+        zip,
+        replace_parts,
+        new_parts,
+        deleted,
+        "docProps/custom.xml",
+    );
+    match upsert_custom_prop_xml(
+        existing_custom.as_deref(),
+        AUDIT_CUSTOM_PROP_NAME,
+        Some(&marker),
+    ) {
+        CustomPropUpdate::CreateNew(xml) => {
+            put_part(
+                zip,
+                replace_parts,
+                new_parts,
+                deleted,
+                "docProps/custom.xml".to_owned(),
+                xml.into_bytes(),
+            );
+            if let Some(root_rels) =
+                read_part_text(zip, replace_parts, new_parts, deleted, "_rels/.rels")
+                && let Some(next_rels) = ensure_root_custom_props_rel_xml(&root_rels)
+            {
+                put_part(
+                    zip,
+                    replace_parts,
+                    new_parts,
+                    deleted,
+                    "_rels/.rels".to_owned(),
+                    next_rels.into_bytes(),
+                );
+            }
+            if let Some(ct_xml) = read_part_text(
+                zip,
+                replace_parts,
+                new_parts,
+                deleted,
+                "[Content_Types].xml",
+            ) && let Some(next_ct) = ensure_content_type_override_xml(
+                &ct_xml,
+                "/docProps/custom.xml",
+                "application/vnd.openxmlformats-officedocument.custom-properties+xml",
+            ) {
+                put_part(
+                    zip,
+                    replace_parts,
+                    new_parts,
+                    deleted,
+                    "[Content_Types].xml".to_owned(),
+                    next_ct.into_bytes(),
+                );
+            }
+        }
+        CustomPropUpdate::Write(xml) => {
+            put_part(
+                zip,
+                replace_parts,
+                new_parts,
+                deleted,
+                "docProps/custom.xml".to_owned(),
+                xml.into_bytes(),
+            );
+        }
+        CustomPropUpdate::Unchanged | CustomPropUpdate::RemovePart => {}
+    }
+
+    Ok(true)
+}
+
+/// 在调用方已打开的 `crate::patch::begin_stage_for(path)` 窗口内暂存审计部件改动（不自行落盘）。
+pub(crate) fn stage_package_audit(path: &Path, wb: &Workbook) -> Result<()> {
     if wb.audit.log.is_none() && !wb.audit.strip_on_save {
         return Ok(());
     }
-
-    crate::patch::begin_stage_for(path);
 
     // 1. 清理包里所有旧的 cellanAudit 部件（包括 Excel 改名后的 customXml/itemN.xml）
     let old_parts = find_existing_audit_customxml_parts(path);
@@ -4627,40 +5339,19 @@ pub fn sync_package_audit(path: &Path, wb: &Workbook) -> Result<()> {
     if wb.audit.strip_on_save || wb.audit.log.is_none() {
         // 干净副本导出：同时移除 docProps/custom.xml 里的 _sc_audit_meta 标记
         upsert_custom_prop(path, AUDIT_CUSTOM_PROP_NAME, None)?;
-        crate::patch::commit_stage(path).context("剥离审计记录失败")?;
         return Ok(());
     }
 
     let log = wb.audit.log.as_ref().unwrap();
-    let payload_b64 = log.encode_base64()?;
-    let guid = doc_id_to_guid(&log.doc_id);
+    let (audit_xml, props_xml, item_rels_xml, marker) = build_audit_xml_parts(log)?;
 
     // 2. 写出标准 OOXML Custom XML Part + Props + Rels
-    let audit_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
-         <cellanAudit xmlns=\"{AUDIT_XML_NS}\" version=\"{}\" docId=\"{}\" headSeq=\"{}\" headHash=\"{}\">\
-         <payload>{payload_b64}</payload></cellanAudit>",
-        log.version,
-        crate::model::xml_escape(&log.doc_id),
-        log.head_seq(),
-        crate::model::xml_escape(log.head_hash()),
-    );
-    let props_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
-         <ds:datastoreItem ds:itemID=\"{guid}\" xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\">\
-         <ds:schemaRefs><ds:schemaRef ds:uri=\"{AUDIT_XML_NS}\"/></ds:schemaRefs></ds:datastoreItem>"
-    );
-    let item_rels_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
-        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps\" Target=\"cellanAuditProps.xml\"/>\
-        </Relationships>";
-
     crate::fixups::write_parts(
         path,
         &[
-            (AUDIT_CUSTOM_XML_PART.to_string(), audit_xml.into_bytes()),
-            (AUDIT_CUSTOM_XML_PROPS_PART.to_string(), props_xml.into_bytes()),
-            (AUDIT_CUSTOM_XML_RELS_PART.to_string(), item_rels_xml.as_bytes().to_vec()),
+            (AUDIT_CUSTOM_XML_PART.to_string(), audit_xml),
+            (AUDIT_CUSTOM_XML_PROPS_PART.to_string(), props_xml),
+            (AUDIT_CUSTOM_XML_RELS_PART.to_string(), item_rels_xml),
         ],
     )?;
 
@@ -4676,14 +5367,28 @@ pub fn sync_package_audit(path: &Path, wb: &Workbook) -> Result<()> {
     )?;
 
     // 5. 在 docProps/custom.xml 写入轻量防剥离标记 `_sc_audit_meta`
-    let marker = if log.is_strict_tamper_alert() {
-        format!("v1|{}|{}|strict", log.doc_id, log.head_seq())
-    } else {
-        format!("v1|{}|{}", log.doc_id, log.head_seq())
-    };
     upsert_custom_prop(path, AUDIT_CUSTOM_PROP_NAME, Some(&marker))?;
+    Ok(())
+}
 
-    crate::patch::commit_stage(path).context("写入防篡改审计记录失败")?;
+/// 将 `wb.audit` 同步写入已生成的 OOXML 包，或在 `strip_on_save` 时彻底剥离全部审计部件。
+pub fn sync_package_audit(path: &Path, wb: &Workbook) -> Result<()> {
+    if wb.audit.log.is_none() && !wb.audit.strip_on_save {
+        return Ok(());
+    }
+    let already_staged = crate::patch::stage_active_for(path);
+    if !already_staged {
+        crate::patch::begin_stage_for(path);
+    }
+    stage_package_audit(path, wb)?;
+    if !already_staged {
+        let ctx = if wb.audit.strip_on_save || wb.audit.log.is_none() {
+            "剥离审计记录失败"
+        } else {
+            "写入防篡改审计记录失败"
+        };
+        crate::patch::commit_stage(path).context(ctx)?;
+    }
     Ok(())
 }
 
@@ -5348,17 +6053,11 @@ fn extract_rel_targets(rels_xml: &str) -> Vec<String> {
     out
 }
 
-fn remove_workbook_rel_by_target(path: &Path, part_name: &str) -> Result<()> {
-    let Some(bytes) = crate::fixups::read_part(path, "xl/_rels/workbook.xml.rels") else {
-        return Ok(());
-    };
-    let Ok(xml) = String::from_utf8(bytes) else {
-        return Ok(());
-    };
+fn remove_workbook_rel_by_target_xml(xml: &str, part_name: &str) -> Option<String> {
     let want_rel = format!("../{part_name}");
     let want_abs = format!("/{part_name}");
     let mut out = String::with_capacity(xml.len());
-    let mut rest = xml.as_str();
+    let mut rest = xml;
     let mut changed = false;
     while let Some(pos) = rest.find("<Relationship") {
         out.push_str(&rest[..pos]);
@@ -5378,21 +6077,25 @@ fn remove_workbook_rel_by_target(path: &Path, part_name: &str) -> Result<()> {
         rest = &rest[end..];
     }
     out.push_str(rest);
-    if changed {
-        crate::patch::append_entry(path, "xl/_rels/workbook.xml.rels", out.as_bytes())?;
-    }
-    Ok(())
+    changed.then_some(out)
 }
 
-fn add_workbook_customxml_rel(path: &Path, target: &str) -> Result<()> {
+fn remove_workbook_rel_by_target(path: &Path, part_name: &str) -> Result<()> {
     let Some(bytes) = crate::fixups::read_part(path, "xl/_rels/workbook.xml.rels") else {
         return Ok(());
     };
     let Ok(xml) = String::from_utf8(bytes) else {
         return Ok(());
     };
+    if let Some(updated) = remove_workbook_rel_by_target_xml(&xml, part_name) {
+        crate::patch::append_entry(path, "xl/_rels/workbook.xml.rels", updated.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn add_workbook_customxml_rel_xml(xml: &str, target: &str) -> Option<String> {
     if xml.contains(&format!("Target=\"{target}\"")) {
-        return Ok(());
+        return None;
     }
     let max_id = xml
         .match_indices("Id=\"rId")
@@ -5410,29 +6113,34 @@ fn add_workbook_customxml_rel(path: &Path, target: &str) -> Result<()> {
         "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"{target}\"/>",
         max_id + 1
     );
-    if let Some(pos) = xml.rfind("</Relationships>") {
-        let mut updated = String::with_capacity(xml.len() + rel.len());
-        updated.push_str(&xml[..pos]);
-        updated.push_str(&rel);
-        updated.push_str(&xml[pos..]);
-        crate::patch::append_entry(path, "xl/_rels/workbook.xml.rels", updated.as_bytes())?;
-    }
-    Ok(())
+    let pos = xml.rfind("</Relationships>")?;
+    let mut updated = String::with_capacity(xml.len() + rel.len());
+    updated.push_str(&xml[..pos]);
+    updated.push_str(&rel);
+    updated.push_str(&xml[pos..]);
+    Some(updated)
 }
 
-fn remove_content_type_override(path: &Path, part_name_with_slash: &str) -> Result<()> {
-    let Some(bytes) = crate::fixups::read_part(path, "[Content_Types].xml") else {
+fn add_workbook_customxml_rel(path: &Path, target: &str) -> Result<()> {
+    let Some(bytes) = crate::fixups::read_part(path, "xl/_rels/workbook.xml.rels") else {
         return Ok(());
     };
     let Ok(xml) = String::from_utf8(bytes) else {
         return Ok(());
     };
+    if let Some(updated) = add_workbook_customxml_rel_xml(&xml, target) {
+        crate::patch::append_entry(path, "xl/_rels/workbook.xml.rels", updated.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn remove_content_type_override_xml(xml: &str, part_name_with_slash: &str) -> Option<String> {
     let pat = format!("PartName=\"{part_name_with_slash}\"");
     if !xml.contains(&pat) {
-        return Ok(());
+        return None;
     }
     let mut out = String::with_capacity(xml.len());
-    let mut rest = xml.as_str();
+    let mut rest = xml;
     while let Some(pos) = rest.find("<Override") {
         out.push_str(&rest[..pos]);
         let end = rest[pos..]
@@ -5446,31 +6154,220 @@ fn remove_content_type_override(path: &Path, part_name_with_slash: &str) -> Resu
         rest = &rest[end..];
     }
     out.push_str(rest);
-    crate::patch::append_entry(path, "[Content_Types].xml", out.as_bytes())?;
-    Ok(())
+    Some(out)
 }
 
-fn ensure_content_type_override(path: &Path, part_name_with_slash: &str, content_type: &str) -> Result<()> {
+fn remove_content_type_override(path: &Path, part_name_with_slash: &str) -> Result<()> {
     let Some(bytes) = crate::fixups::read_part(path, "[Content_Types].xml") else {
         return Ok(());
     };
     let Ok(xml) = String::from_utf8(bytes) else {
         return Ok(());
     };
-    if xml.contains(&format!("PartName=\"{part_name_with_slash}\"")) {
-        return Ok(());
-    }
-    if let Some(pos) = xml.rfind("</Types>") {
-        let tag = format!(
-            "<Override PartName=\"{part_name_with_slash}\" ContentType=\"{content_type}\"/>"
-        );
-        let mut updated = String::with_capacity(xml.len() + tag.len());
-        updated.push_str(&xml[..pos]);
-        updated.push_str(&tag);
-        updated.push_str(&xml[pos..]);
+    if let Some(updated) = remove_content_type_override_xml(&xml, part_name_with_slash) {
         crate::patch::append_entry(path, "[Content_Types].xml", updated.as_bytes())?;
     }
     Ok(())
+}
+
+fn ensure_content_type_override_xml(
+    xml: &str,
+    part_name_with_slash: &str,
+    content_type: &str,
+) -> Option<String> {
+    if xml.contains(&format!("PartName=\"{part_name_with_slash}\"")) {
+        return None;
+    }
+    let pos = xml.rfind("</Types>")?;
+    let tag = format!(
+        "<Override PartName=\"{part_name_with_slash}\" ContentType=\"{content_type}\"/>"
+    );
+    let mut updated = String::with_capacity(xml.len() + tag.len());
+    updated.push_str(&xml[..pos]);
+    updated.push_str(&tag);
+    updated.push_str(&xml[pos..]);
+    Some(updated)
+}
+
+fn ensure_content_type_override(
+    path: &Path,
+    part_name_with_slash: &str,
+    content_type: &str,
+) -> Result<()> {
+    let Some(bytes) = crate::fixups::read_part(path, "[Content_Types].xml") else {
+        return Ok(());
+    };
+    let Ok(xml) = String::from_utf8(bytes) else {
+        return Ok(());
+    };
+    if let Some(updated) =
+        ensure_content_type_override_xml(&xml, part_name_with_slash, content_type)
+    {
+        crate::patch::append_entry(path, "[Content_Types].xml", updated.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn ensure_root_custom_props_rel_xml(rels: &str) -> Option<String> {
+    if rels.contains("custom-properties") {
+        return None;
+    }
+    let max_id = rels
+        .match_indices("Id=\"rId")
+        .filter_map(|(i, _)| {
+            rels[i + 7..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0);
+    let rel = format!(
+        "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" Target=\"docProps/custom.xml\"/>",
+        max_id + 1
+    );
+    let pos = rels.rfind("</Relationships>")?;
+    Some(format!("{}{}{}", &rels[..pos], rel, &rels[pos..]))
+}
+
+fn remove_root_custom_props_rel_xml(rels: &str) -> Option<String> {
+    if !rels.contains("docProps/custom.xml") {
+        return None;
+    }
+    let mut out = String::with_capacity(rels.len());
+    let mut r = rels;
+    while let Some(pos) = r.find("<Relationship") {
+        out.push_str(&r[..pos]);
+        let end = r[pos..].find("/>").map(|e| pos + e + 2).unwrap_or(r.len());
+        let tag = &r[pos..end];
+        if !tag.contains("docProps/custom.xml") {
+            out.push_str(tag);
+        }
+        r = &r[end..];
+    }
+    out.push_str(r);
+    Some(out)
+}
+
+enum CustomPropUpdate {
+    Unchanged,
+    CreateNew(String),
+    Write(String),
+    RemovePart,
+}
+
+fn upsert_custom_prop_xml(
+    existing_xml: Option<&str>,
+    prop_name: &str,
+    value: Option<&str>,
+) -> CustomPropUpdate {
+    const CP_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+    const VT_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
+
+    let Some(existing_xml) = existing_xml else {
+        let Some(val) = value else {
+            return CustomPropUpdate::Unchanged;
+        };
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+             <Properties xmlns=\"{CP_NS}\" xmlns:vt=\"{VT_NS}\">\
+             <property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"2\" name=\"{}\">\
+             <vt:lpwstr>{}</vt:lpwstr></property></Properties>",
+            crate::model::xml_escape(prop_name),
+            crate::model::xml_escape(val)
+        );
+        return CustomPropUpdate::CreateNew(xml);
+    };
+
+    // 剥掉已有的同名属性片段并计算最大 pid
+    let mut max_pid = 1u32;
+    let mut kept_xml = String::with_capacity(existing_xml.len());
+    let mut rest = existing_xml;
+    let mut removed_any = false;
+    let mut remaining_props = 0usize;
+    while let Some(pos) = rest.find("<property").or_else(|| rest.find("<cp:property")) {
+        kept_xml.push_str(&rest[..pos]);
+        let is_cp = rest[pos..].starts_with("<cp:property");
+        let close_tag = if is_cp { "</cp:property>" } else { "</property>" };
+        let end = if let Some(cpos) = rest[pos..].find(close_tag) {
+            pos + cpos + close_tag.len()
+        } else if let Some(epos) = rest[pos..].find("/>") {
+            pos + epos + 2
+        } else {
+            rest.len()
+        };
+        let frag = &rest[pos..end];
+        if let Some(pidx) = frag.find("pid=\"") {
+            if let Ok(p) = frag[pidx + 5..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+            {
+                max_pid = max_pid.max(p);
+            }
+        }
+        if frag.contains(&format!("name=\"{prop_name}\""))
+            || frag.contains(&format!("name='{prop_name}'"))
+        {
+            removed_any = true;
+        } else {
+            remaining_props += 1;
+            kept_xml.push_str(frag);
+        }
+        rest = &rest[end..];
+    }
+    kept_xml.push_str(rest);
+
+    match value {
+        None => {
+            if !removed_any {
+                return CustomPropUpdate::Unchanged;
+            }
+            if remaining_props == 0 {
+                CustomPropUpdate::RemovePart
+            } else {
+                CustomPropUpdate::Write(kept_xml)
+            }
+        }
+        Some(val) => {
+            let pid = max_pid + 1;
+            let prop_prefix = if kept_xml.contains("<cp:Properties") {
+                "cp:"
+            } else {
+                ""
+            };
+            let prop_frag = format!(
+                "<{prop_prefix}property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"{pid}\" name=\"{}\"><vt:lpwstr>{}</vt:lpwstr></{prop_prefix}property>",
+                crate::model::xml_escape(prop_name),
+                crate::model::xml_escape(val)
+            );
+            let close_pos = kept_xml
+                .rfind("</cp:Properties>")
+                .or_else(|| kept_xml.rfind("</Properties>"));
+            if let Some(pos) = close_pos {
+                // 确保根元素声明了 xmlns:vt
+                if !kept_xml[..pos].contains("xmlns:vt=") {
+                    if let Some(root_end) = kept_xml
+                        .find("Properties")
+                        .and_then(|i| kept_xml[i..].find('>').map(|j| i + j))
+                    {
+                        kept_xml.insert_str(root_end, &format!(" xmlns:vt=\"{VT_NS}\""));
+                    }
+                }
+                let pos = kept_xml
+                    .rfind("</cp:Properties>")
+                    .or_else(|| kept_xml.rfind("</Properties>"))
+                    .unwrap_or(kept_xml.len());
+                kept_xml.insert_str(pos, &prop_frag);
+                CustomPropUpdate::Write(kept_xml)
+            } else {
+                CustomPropUpdate::Unchanged
+            }
+        }
+    }
 }
 
 fn extract_custom_prop(xml: &str, want_name: &str) -> Option<String> {
@@ -5516,148 +6413,35 @@ fn extract_custom_prop(xml: &str, want_name: &str) -> Option<String> {
 
 /// 在 `docProps/custom.xml` 中写入或删除 `_sc_audit_meta`，原样保留第三方属性及 `_sc_src_*` 数据源属性。
 fn upsert_custom_prop(path: &Path, prop_name: &str, value: Option<&str>) -> Result<()> {
-    const CP_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
-    const VT_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
     const PART: &str = "docProps/custom.xml";
-
     let existing = crate::fixups::read_part(path, PART).and_then(|b| String::from_utf8(b).ok());
-    let Some(existing_xml) = existing else {
-        let Some(val) = value else {
-            return Ok(());
-        };
-        let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
-             <Properties xmlns=\"{CP_NS}\" xmlns:vt=\"{VT_NS}\">\
-             <property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"2\" name=\"{}\">\
-             <vt:lpwstr>{}</vt:lpwstr></property></Properties>",
-            crate::model::xml_escape(prop_name),
-            crate::model::xml_escape(val)
-        );
-        crate::patch::append_entry(path, PART, xml.as_bytes())?;
-        // 补齐 _rels/.rels 与 [Content_Types].xml
-        if let Some(rels) = crate::fixups::read_part(path, "_rels/.rels").and_then(|b| String::from_utf8(b).ok()) {
-            if !rels.contains("custom-properties") {
-                let max_id = rels
-                    .match_indices("Id=\"rId")
-                    .filter_map(|(i, _)| {
-                        rels[i + 7..]
-                            .chars()
-                            .take_while(|c| c.is_ascii_digit())
-                            .collect::<String>()
-                            .parse::<u32>()
-                            .ok()
-                    })
-                    .max()
-                    .unwrap_or(0);
-                let rel = format!(
-                    "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" Target=\"docProps/custom.xml\"/>",
-                    max_id + 1
-                );
-                if let Some(pos) = rels.rfind("</Relationships>") {
-                    let updated = format!("{}{}{}", &rels[..pos], rel, &rels[pos..]);
-                    crate::patch::append_entry(path, "_rels/.rels", updated.as_bytes())?;
-                }
-            }
-        }
-        ensure_content_type_override(
-            path,
-            "/docProps/custom.xml",
-            "application/vnd.openxmlformats-officedocument.custom-properties+xml",
-        )?;
-        return Ok(());
-    };
-
-    // 剥掉已有的同名属性片段并计算最大 pid
-    let mut max_pid = 1u32;
-    let mut kept_xml = String::with_capacity(existing_xml.len());
-    let mut rest = existing_xml.as_str();
-    let mut removed_any = false;
-    let mut remaining_props = 0usize;
-    while let Some(pos) = rest.find("<property").or_else(|| rest.find("<cp:property")) {
-        kept_xml.push_str(&rest[..pos]);
-        let is_cp = rest[pos..].starts_with("<cp:property");
-        let close_tag = if is_cp { "</cp:property>" } else { "</property>" };
-        let end = if let Some(cpos) = rest[pos..].find(close_tag) {
-            pos + cpos + close_tag.len()
-        } else if let Some(epos) = rest[pos..].find("/>") {
-            pos + epos + 2
-        } else {
-            rest.len()
-        };
-        let frag = &rest[pos..end];
-        if let Some(pidx) = frag.find("pid=\"") {
-            if let Ok(p) = frag[pidx + 5..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u32>()
+    match upsert_custom_prop_xml(existing.as_deref(), prop_name, value) {
+        CustomPropUpdate::Unchanged => {}
+        CustomPropUpdate::CreateNew(xml) => {
+            crate::patch::append_entry(path, PART, xml.as_bytes())?;
+            if let Some(rels) = crate::fixups::read_part(path, "_rels/.rels")
+                .and_then(|b| String::from_utf8(b).ok())
+                && let Some(updated) = ensure_root_custom_props_rel_xml(&rels)
             {
-                max_pid = max_pid.max(p);
+                crate::patch::append_entry(path, "_rels/.rels", updated.as_bytes())?;
             }
+            ensure_content_type_override(
+                path,
+                "/docProps/custom.xml",
+                "application/vnd.openxmlformats-officedocument.custom-properties+xml",
+            )?;
         }
-        if frag.contains(&format!("name=\"{prop_name}\"")) || frag.contains(&format!("name='{prop_name}'")) {
-            removed_any = true;
-        } else {
-            remaining_props += 1;
-            kept_xml.push_str(frag);
+        CustomPropUpdate::Write(xml) => {
+            crate::patch::append_entry(path, PART, xml.as_bytes())?;
         }
-        rest = &rest[end..];
-    }
-    kept_xml.push_str(rest);
-
-    match value {
-        None => {
-            if !removed_any {
-                return Ok(());
-            }
-            if remaining_props == 0 {
-                let _ = crate::patch::remove_entry(path, PART);
-                remove_content_type_override(path, "/docProps/custom.xml")?;
-                if let Some(rels) = crate::fixups::read_part(path, "_rels/.rels").and_then(|b| String::from_utf8(b).ok()) {
-                    if rels.contains("docProps/custom.xml") {
-                        let mut out = String::with_capacity(rels.len());
-                        let mut r = rels.as_str();
-                        while let Some(pos) = r.find("<Relationship") {
-                            out.push_str(&r[..pos]);
-                            let end = r[pos..].find("/>").map(|e| pos + e + 2).unwrap_or(r.len());
-                            let tag = &r[pos..end];
-                            if !tag.contains("docProps/custom.xml") {
-                                out.push_str(tag);
-                            }
-                            r = &r[end..];
-                        }
-                        out.push_str(r);
-                        crate::patch::append_entry(path, "_rels/.rels", out.as_bytes())?;
-                    }
-                }
-            } else {
-                crate::patch::append_entry(path, PART, kept_xml.as_bytes())?;
-            }
-        }
-        Some(val) => {
-            let pid = max_pid + 1;
-            let prop_prefix = if kept_xml.contains("<cp:Properties") { "cp:" } else { "" };
-            let prop_frag = format!(
-                "<{prop_prefix}property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"{pid}\" name=\"{}\"><vt:lpwstr>{}</vt:lpwstr></{prop_prefix}property>",
-                crate::model::xml_escape(prop_name),
-                crate::model::xml_escape(val)
-            );
-            let close_pos = kept_xml
-                .rfind("</cp:Properties>")
-                .or_else(|| kept_xml.rfind("</Properties>"));
-            if let Some(pos) = close_pos {
-                // 确保根元素声明了 xmlns:vt
-                if !kept_xml[..pos].contains("xmlns:vt=") {
-                    if let Some(root_end) = kept_xml.find("Properties").and_then(|i| kept_xml[i..].find('>').map(|j| i + j)) {
-                        kept_xml.insert_str(root_end, &format!(" xmlns:vt=\"{VT_NS}\""));
-                    }
-                }
-                let pos = kept_xml
-                    .rfind("</cp:Properties>")
-                    .or_else(|| kept_xml.rfind("</Properties>"))
-                    .unwrap_or(kept_xml.len());
-                kept_xml.insert_str(pos, &prop_frag);
-                crate::patch::append_entry(path, PART, kept_xml.as_bytes())?;
+        CustomPropUpdate::RemovePart => {
+            let _ = crate::patch::remove_entry(path, PART);
+            remove_content_type_override(path, "/docProps/custom.xml")?;
+            if let Some(rels) = crate::fixups::read_part(path, "_rels/.rels")
+                .and_then(|b| String::from_utf8(b).ok())
+                && let Some(updated) = remove_root_custom_props_rel_xml(&rels)
+            {
+                crate::patch::append_entry(path, "_rels/.rels", updated.as_bytes())?;
             }
         }
     }
@@ -6899,5 +7683,203 @@ mod tests {
         h.update(cnt.to_le_bytes());
         let serial_hash = hex_encode(&h.finalize());
         assert_eq!(parallel_hash, serial_hash);
+    }
+
+    #[test]
+    fn encoded_compact_len_cache_equivalence_and_pub_field_invalidation() {
+        let kp = generate_keypair().unwrap();
+        let alice = test_author("Alice", &kp);
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.5), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::Text("hello".into()), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+
+        let base = wb.clone();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(42.25), formula: None });
+        wb.sheets[0].set(0, 2, Cell { value: Value::Bool(true), formula: None });
+        let diff = compute_net_diff(&base, &wb, &alice, &HashMap::new(), &[]);
+        log.append_commit(&wb, alice, &kp, "编辑", &diff, &[], None, 1_700_000_010_000)
+            .unwrap();
+
+        let check_eq = |l: &AuditLog, label: &str| {
+            let uncached = l.encode_compact_bytes_uncached().unwrap();
+            assert_eq!(l.encoded_compact_len().unwrap(), uncached.len(), "{label}: len mismatch");
+            assert_eq!(l.encode_compact_bytes().unwrap(), uncached, "{label}: bytes mismatch");
+            let b64 = l.encode_base64().unwrap();
+            let decoded = AuditLog::decode_base64(&b64).unwrap();
+            assert_eq!(decoded, *l, "{label}: base64 roundtrip mismatch");
+        };
+
+        // Prime cache and verify repeated hits stay identical.
+        check_eq(&log, "initial");
+        check_eq(&log, "cached-hit");
+
+        // Directly mutate public fields and verify cache invalidates immediately.
+        log.doc_id.push_str("-mut");
+        check_eq(&log, "mut-doc_id");
+
+        log.strict_tamper_alert = true;
+        check_eq(&log, "mut-strict_tamper_alert");
+
+        log.max_embedded_bytes = 256 * 1024;
+        check_eq(&log, "mut-max_embedded_bytes");
+
+        log.commits[1].action = "改名操作".into();
+        check_eq(&log, "mut-commit-action");
+
+        log.commits[1].cells[0].after = AuditSnap::Num(42.5);
+        check_eq(&log, "mut-cell-snap");
+
+        if let Some(b) = log.blame.first_mut() {
+            b.ts_ms += 1;
+        }
+        check_eq(&log, "mut-blame-ts");
+    }
+
+    #[test]
+    fn single_pass_audit_save_parity_fresh_delta_rebuild_tamper_and_clean_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("single-pass-audit.xlsx");
+        let kp = generate_keypair().unwrap();
+        let alice = test_author("张三", &kp);
+
+        // 1. Fresh direct save (`write_direct`) with audit folded into single ZIP pass.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::Text("凭证A".into()), formula: None });
+        let mut log = AuditLog::enable(&wb, alice.clone(), &kp, 1_700_000_000_000).unwrap();
+        log.strict_tamper_alert = true;
+        wb.audit.log = Some(Arc::new(log));
+
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(!r1.used_cell_delta);
+        assert!(crate::fixups::read_part_file(&path, AUDIT_CUSTOM_XML_PART).is_some());
+        assert!(crate::fixups::read_part_file(&path, AUDIT_CUSTOM_XML_PROPS_PART).is_some());
+        assert!(crate::fixups::read_part_file(&path, AUDIT_CUSTOM_XML_RELS_PART).is_some());
+        let custom_props = String::from_utf8(
+            crate::fixups::read_part_file(&path, "docProps/custom.xml").unwrap(),
+        )
+        .unwrap();
+        assert!(custom_props.contains(AUDIT_CUSTOM_PROP_NAME));
+
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        let v1 = verify_workbook_audit(&loaded).expect("fresh audited workbook must verify");
+        assert_eq!(v1.severity, AuditSeverity::Verified);
+        assert_eq!(v1.head_seq, 1);
+
+        // Inject a third-party custom property into `docProps/custom.xml` AND simulate Excel
+        // renaming `customXml/cellanAudit.xml` -> `customXml/item1.xml`.
+        let extra_custom = custom_props.replacen(
+            "</Properties>",
+            "<property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"9\" name=\"ClientTag\"><vt:lpwstr>KeepMe</vt:lpwstr></property></Properties>",
+            1,
+        );
+        let audit_bytes = crate::fixups::read_part_file(&path, AUDIT_CUSTOM_XML_PART).unwrap();
+        let props_bytes = crate::fixups::read_part_file(&path, AUDIT_CUSTOM_XML_PROPS_PART).unwrap();
+        let item1_rels = b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps\" Target=\"itemProps1.xml\"/></Relationships>".to_vec();
+        crate::patch::begin_stage_for(&path);
+        let _ = crate::patch::remove_entry(&path, AUDIT_CUSTOM_XML_PART);
+        let _ = crate::patch::remove_entry(&path, AUDIT_CUSTOM_XML_PROPS_PART);
+        let _ = crate::patch::remove_entry(&path, AUDIT_CUSTOM_XML_RELS_PART);
+        crate::fixups::write_parts(
+            &path,
+            &[
+                ("docProps/custom.xml".into(), extra_custom.into_bytes()),
+                ("customXml/item1.xml".into(), audit_bytes),
+                ("customXml/itemProps1.xml".into(), props_bytes),
+                ("customXml/_rels/item1.xml.rels".into(), item1_rels),
+            ],
+        )
+        .unwrap();
+        crate::patch::commit_stage(&path).unwrap();
+
+        // 2. Single-pass delta save (`write_delta_core`) after edit + commit.
+        loaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(verify_workbook_audit(&loaded).unwrap().severity, AuditSeverity::Verified);
+        let base_snap = loaded.clone();
+        loaded.sheets[0].set(0, 0, Cell { value: Value::Number(250.0), formula: None });
+        let diff = compute_net_diff(&base_snap, &loaded, &alice, &HashMap::new(), &[]);
+        let mut log_arc = loaded.audit.log.take().unwrap();
+        Arc::make_mut(&mut log_arc)
+            .append_commit(&loaded, alice.clone(), &kp, "增量修改", &diff, &[], None, 1_700_000_020_000)
+            .unwrap();
+        loaded.audit.log = Some(log_arc);
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path, &loaded).unwrap();
+        assert!(r2.used_cell_delta, "audited edit must stay on single-pass delta save");
+        assert!(
+            crate::fixups::read_part_file(&path, "customXml/item1.xml").is_none(),
+            "Excel-renamed old customXml/item1.xml must be cleaned up during single-pass delta"
+        );
+        assert!(crate::fixups::read_part_file(&path, AUDIT_CUSTOM_XML_PART).is_some());
+        let custom_after_delta = String::from_utf8(
+            crate::fixups::read_part_file(&path, "docProps/custom.xml").unwrap(),
+        )
+        .unwrap();
+        assert!(custom_after_delta.contains("ClientTag") && custom_after_delta.contains("KeepMe"));
+
+        let mut loaded2 = crate::xlsx::load(&path).unwrap();
+        let v2 = verify_workbook_audit(&loaded2).unwrap();
+        assert_eq!(v2.severity, AuditSeverity::Verified);
+        assert_eq!(v2.head_seq, 2);
+
+        // 3. Single-pass rebuild save (`rebuild_from_base`, triggered by adding a sheet).
+        let base_snap2 = loaded2.clone();
+        let mut s2 = crate::model::Sheet::new("Sheet2");
+        s2.set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+        loaded2.sheets.push(s2);
+        let diff2 = compute_net_diff(&base_snap2, &loaded2, &alice, &HashMap::new(), &[]);
+        let mut log_arc2 = loaded2.audit.log.take().unwrap();
+        Arc::make_mut(&mut log_arc2)
+            .append_commit(&loaded2, alice.clone(), &kp, "新增工作表", &diff2, &[], None, 1_700_000_040_000)
+            .unwrap();
+        loaded2.audit.log = Some(log_arc2);
+        crate::xlsx::save_atomic_with_receipt(&path, &loaded2).unwrap();
+        let loaded3 = crate::xlsx::load(&path).unwrap();
+        let v3 = verify_workbook_audit(&loaded3).unwrap();
+        assert_eq!(v3.severity, AuditSeverity::Verified);
+        assert_eq!(v3.head_seq, 3);
+
+        // 4. Tamper detection: alter a cell in the ZIP without updating the audit log.
+        let tampered_path = dir.path().join("tampered.xlsx");
+        std::fs::copy(&path, &tampered_path).unwrap();
+        let s1_xml = String::from_utf8(
+            crate::fixups::read_part_file(&tampered_path, "xl/worksheets/sheet1.xml").unwrap(),
+        )
+        .unwrap();
+        let hacked_xml = s1_xml.replacen("<v>250</v>", "<v>999</v>", 1);
+        assert_ne!(s1_xml, hacked_xml);
+        crate::fixups::write_parts(
+            &tampered_path,
+            &[("xl/worksheets/sheet1.xml".into(), hacked_xml.into_bytes())],
+        )
+        .unwrap();
+        let tampered_wb = crate::xlsx::load(&tampered_path).unwrap();
+        let vt = verify_workbook_audit(&tampered_wb).unwrap();
+        assert_eq!(vt.severity, AuditSeverity::Tampered);
+
+        // 5. Stripped-audit detection: delete `customXml/cellanAudit.xml` leaving `_sc_audit_meta`.
+        let stripped_path = dir.path().join("stripped.xlsx");
+        std::fs::copy(&path, &stripped_path).unwrap();
+        crate::patch::begin_stage_for(&stripped_path);
+        let _ = crate::patch::remove_entry(&stripped_path, AUDIT_CUSTOM_XML_PART);
+        crate::patch::commit_stage(&stripped_path).unwrap();
+        let stripped_wb = crate::xlsx::load(&stripped_path).unwrap();
+        let vs = verify_workbook_audit(&stripped_wb).unwrap();
+        assert_eq!(vs.severity, AuditSeverity::Tampered);
+        assert!(vs.issues.iter().any(|i| i.kind == AuditIssueKind::AuditStripped));
+
+        // 6. `save_clean_copy`: strips all audit parts & `_sc_audit_meta`, preserves `ClientTag`.
+        let clean_path = dir.path().join("clean-copy.xlsx");
+        save_clean_copy(&clean_path, &loaded3).unwrap();
+        assert!(crate::fixups::read_part_file(&clean_path, AUDIT_CUSTOM_XML_PART).is_none());
+        assert!(crate::fixups::read_part_file(&clean_path, AUDIT_CUSTOM_XML_PROPS_PART).is_none());
+        let clean_custom = String::from_utf8(
+            crate::fixups::read_part_file(&clean_path, "docProps/custom.xml").unwrap(),
+        )
+        .unwrap();
+        assert!(!clean_custom.contains(AUDIT_CUSTOM_PROP_NAME));
+        assert!(clean_custom.contains("ClientTag") && clean_custom.contains("KeepMe"));
+        let clean_wb = crate::xlsx::load(&clean_path).unwrap();
+        assert!(verify_workbook_audit(&clean_wb).is_none());
     }
 }

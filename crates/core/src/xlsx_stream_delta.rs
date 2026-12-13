@@ -648,6 +648,60 @@ fn find_row_close_aware(
     Ok(None)
 }
 
+use super::super::fresh::XmlCheckState;
+
+struct FragmentCheckWriter<'a, W: ?Sized> {
+    inner: &'a mut W,
+    check: XmlCheckState,
+}
+
+impl<'a, W: Write + ?Sized> FragmentCheckWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            check: XmlCheckState::new_fragment(),
+        }
+    }
+
+    fn finish_ok(self) -> bool {
+        self.check.finish_fragment()
+    }
+}
+
+impl<W: Write + ?Sized> Write for FragmentCheckWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write_all(buf)?;
+        self.check.feed(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn check_emitted_fragment(ok: &mut Option<&mut bool>, bytes: &[u8]) {
+    if let Some(flag) = ok.as_deref_mut()
+        && *flag
+    {
+        let mut st = XmlCheckState::new_fragment();
+        st.feed(bytes);
+        *flag = st.finish_fragment();
+    }
+}
+
+fn check_emitted_doc(ok: &mut Option<&mut bool>, parts: &[&[u8]], expected_root: &str) {
+    if let Some(flag) = ok.as_deref_mut()
+        && *flag
+    {
+        let mut st = XmlCheckState::new_document();
+        for p in parts {
+            st.feed(p);
+        }
+        *flag = st.finish_document(Some(expected_root));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_sheet_data_fast<R: Read>(
     mut win: Window<R>,
@@ -661,6 +715,7 @@ fn stream_sheet_data_fast<R: Read>(
     styles: &StyleChanges,
     changed_sst: &mut bool,
     shared_state: &mut SharedFormulaState,
+    mut emitted_xml_ok: Option<&mut bool>,
 ) -> Result<FastSheetOutcome<R>> {
     let sd_close_s = format!("</{prefix}sheetData>");
     let row_open_s = format!("<{prefix}row");
@@ -740,18 +795,37 @@ fn stream_sheet_data_fast<R: Read>(
             if pos > copy_start {
                 out.write_all(&buf[copy_start..pos])?;
             }
-            if !missing_rows(
-                out,
-                prefix,
-                u32::MAX,
-                keys,
-                axis_rows,
-                layout_rows,
-                sheet,
-                base,
-                styles,
-                shared_state,
-            )? {
+            let added_ok = if let Some(flag) = emitted_xml_ok.as_deref_mut() {
+                let mut fw = FragmentCheckWriter::new(out);
+                let ok = missing_rows(
+                    &mut fw,
+                    prefix,
+                    u32::MAX,
+                    keys,
+                    axis_rows,
+                    layout_rows,
+                    sheet,
+                    base,
+                    styles,
+                    shared_state,
+                )?;
+                *flag &= fw.finish_ok();
+                ok
+            } else {
+                missing_rows(
+                    out,
+                    prefix,
+                    u32::MAX,
+                    keys,
+                    axis_rows,
+                    layout_rows,
+                    sheet,
+                    base,
+                    styles,
+                    shared_state,
+                )?
+            };
+            if !added_ok {
                 return Ok(FastSheetOutcome::Declined);
             }
             out.write_all(sd_close)?;
@@ -844,18 +918,37 @@ fn stream_sheet_data_fast<R: Read>(
                 out.write_all(&buf[copy_start..pos])?;
                 copy_start = pos;
             }
-            if !missing_rows(
-                out,
-                prefix,
-                r,
-                keys,
-                axis_rows,
-                layout_rows,
-                sheet,
-                base,
-                styles,
-                shared_state,
-            )? {
+            let added_ok = if let Some(flag) = emitted_xml_ok.as_deref_mut() {
+                let mut fw = FragmentCheckWriter::new(out);
+                let ok = missing_rows(
+                    &mut fw,
+                    prefix,
+                    r,
+                    keys,
+                    axis_rows,
+                    layout_rows,
+                    sheet,
+                    base,
+                    styles,
+                    shared_state,
+                )?;
+                *flag &= fw.finish_ok();
+                ok
+            } else {
+                missing_rows(
+                    out,
+                    prefix,
+                    r,
+                    keys,
+                    axis_rows,
+                    layout_rows,
+                    sheet,
+                    base,
+                    styles,
+                    shared_state,
+                )?
+            };
+            if !added_ok {
                 return Ok(FastSheetOutcome::Declined);
             }
         }
@@ -962,16 +1055,24 @@ fn stream_sheet_data_fast<R: Read>(
                 return Ok(FastSheetOutcome::Declined);
             };
             if prefix.is_empty() {
-                write_spans(out, xml, &edits)?;
+                if let Some(flag) = emitted_xml_ok.as_deref_mut() {
+                    let mut fw = FragmentCheckWriter::new(out);
+                    write_spans(&mut fw, xml, &edits)?;
+                    *flag &= fw.finish_ok();
+                } else {
+                    write_spans(out, xml, &edits)?;
+                }
             } else {
                 let mut row = Vec::new();
                 write_spans(&mut row, xml, &edits)?;
                 let Some(tagged) = rebind(std::str::from_utf8(&row)?, "", prefix) else {
                     return Ok(FastSheetOutcome::Declined);
                 };
+                check_emitted_fragment(&mut emitted_xml_ok, tagged.as_bytes());
                 out.write_all(tagged.as_bytes())?;
             }
         } else {
+            check_emitted_fragment(&mut emitted_xml_ok, raw);
             out.write_all(raw)?;
         }
 
@@ -1004,6 +1105,7 @@ fn finish_worksheet_tail<R: Read>(
     filter_xml: Option<&str>,
     page_edit: bool,
     shared_state: &SharedFormulaState,
+    mut emitted_xml_ok: Option<&mut bool>,
 ) -> Result<bool> {
     if !shared_state.promote_master.is_empty() || !shared_state.unshare.is_empty() {
         return Ok(false);
@@ -1072,6 +1174,11 @@ fn finish_worksheet_tail<R: Read>(
                     prefix,
                 );
             }
+            check_emitted_doc(
+                &mut emitted_xml_ok,
+                &[root_open_tag.as_bytes(), footer.as_bytes()],
+                "worksheet",
+            );
             out.write_all(footer.as_bytes())?;
             return Ok(true);
         }
@@ -1105,6 +1212,7 @@ fn finish_worksheet_tail<R: Read>(
         let Some(sd_pos) = xml.find("<sheetData/>") else {
             return Ok(false);
         };
+        check_emitted_doc(&mut emitted_xml_ok, &[xml.as_bytes()], "worksheet");
         out.write_all(&xml.as_bytes()[sd_pos + "<sheetData/>".len()..])?;
     } else {
         win.copy_rest(out)?;
@@ -1119,6 +1227,42 @@ pub(super) fn worksheet(
     base: &Store,
     changes: Changes,
     changed_sst: &mut bool,
+) -> Result<bool> {
+    worksheet_inner(input, out, sheet, base, changes, changed_sst, None)
+}
+
+/// Surgical streaming worksheet delta that skips re-lexing untouched verbatim passthrough slices
+/// while running `XmlCheckState` verification over every newly generated/modified XML fragment.
+/// `*emitted_xml_ok` is set to `false` if any newly emitted fragment fails XML well-formedness.
+pub(super) fn worksheet_verified(
+    input: impl Read,
+    out: &mut impl Write,
+    sheet: &Sheet,
+    base: &Store,
+    changes: Changes,
+    changed_sst: &mut bool,
+    emitted_xml_ok: &mut bool,
+) -> Result<bool> {
+    *emitted_xml_ok = true;
+    worksheet_inner(
+        input,
+        out,
+        sheet,
+        base,
+        changes,
+        changed_sst,
+        Some(emitted_xml_ok),
+    )
+}
+
+fn worksheet_inner(
+    input: impl Read,
+    out: &mut impl Write,
+    sheet: &Sheet,
+    base: &Store,
+    changes: Changes,
+    changed_sst: &mut bool,
+    mut emitted_xml_ok: Option<&mut bool>,
 ) -> Result<bool> {
     let Changes {
         mut keys,
@@ -1220,13 +1364,28 @@ pub(super) fn worksheet(
                         return Ok(false);
                     };
                     tag.pop();
-                    let target: &mut dyn Write = match &mut header { Some(bytes) => bytes, None => out };
-                    write!(
-                        target,
+                    let dim_str = format!(
                         "{tag} ref=\"{}\"{}",
                         crate::arr::a1_range(expanded),
                         if empty { "/>" } else { ">" }
-                    )?;
+                    );
+                    if let Some(bytes) = &mut header {
+                        bytes.extend_from_slice(dim_str.as_bytes());
+                    } else {
+                        if empty {
+                            check_emitted_fragment(&mut emitted_xml_ok, dim_str.as_bytes());
+                        } else if let Some(flag) = emitted_xml_ok.as_deref_mut()
+                            && *flag
+                        {
+                            let mut st = XmlCheckState::new_fragment();
+                            st.feed(dim_str.as_bytes());
+                            st.feed(b"</");
+                            st.feed(prefix.as_bytes());
+                            st.feed(b"dimension>");
+                            *flag = st.finish_fragment();
+                        }
+                        out.write_all(dim_str.as_bytes())?;
+                    }
                     let end = reader.buffer_position();
                     reader.get_mut().through(end)?;
                     depth += usize::from(start);
@@ -1277,28 +1436,56 @@ pub(super) fn worksheet(
                         };
                         hdr = updated[..pos].to_owned();
                     }
+                    let sentinel = format!("<{prefix}sheetData/></{root_qname}>");
+                    check_emitted_doc(
+                        &mut emitted_xml_ok,
+                        &[hdr.as_bytes(), sentinel.as_bytes()],
+                        "worksheet",
+                    );
                     out.write_all(hdr.as_bytes())?;
                 }
                 if empty {
                     let Some(tag) = expanded_tag(e, "") else {
                         return Ok(false);
                     };
-                    out.write_all(tag.as_bytes())?;
-                    if !missing_rows(
-                        out,
-                        &prefix,
-                        u32::MAX,
-                        &mut keys,
-                        &mut axis_rows,
-                        &mut layout_rows,
-                        sheet,
-                        base,
-                        &styles,
-                        &shared_state,
-                    )? {
+                    let ok = if let Some(flag) = emitted_xml_ok.as_deref_mut() {
+                        let mut fw = FragmentCheckWriter::new(out);
+                        fw.write_all(tag.as_bytes())?;
+                        let res = missing_rows(
+                            &mut fw,
+                            &prefix,
+                            u32::MAX,
+                            &mut keys,
+                            &mut axis_rows,
+                            &mut layout_rows,
+                            sheet,
+                            base,
+                            &styles,
+                            &shared_state,
+                        )?;
+                        write!(fw, "</{prefix}sheetData>")?;
+                        *flag &= fw.finish_ok();
+                        res
+                    } else {
+                        out.write_all(tag.as_bytes())?;
+                        let res = missing_rows(
+                            out,
+                            &prefix,
+                            u32::MAX,
+                            &mut keys,
+                            &mut axis_rows,
+                            &mut layout_rows,
+                            sheet,
+                            base,
+                            &styles,
+                            &shared_state,
+                        )?;
+                        write!(out, "</{prefix}sheetData>")?;
+                        res
+                    };
+                    if !ok {
                         return Ok(false);
                     }
-                    write!(out, "</{prefix}sheetData>")?;
                     let end = reader.buffer_position();
                     reader.get_mut().through(end)?;
                     break;
@@ -1332,6 +1519,7 @@ pub(super) fn worksheet(
                         &styles,
                         changed_sst,
                         &mut shared_state,
+                        emitted_xml_ok.as_deref_mut(),
                     )? {
                         FastSheetOutcome::FinishedSheetData(win) => finish_worksheet_tail(
                             win,
@@ -1345,6 +1533,7 @@ pub(super) fn worksheet(
                             filter_xml.as_deref(),
                             page_edit,
                             &shared_state,
+                            emitted_xml_ok,
                         ),
                         FastSheetOutcome::DoneEarly(win) => finish_worksheet_tail(
                             win,
@@ -1358,6 +1547,7 @@ pub(super) fn worksheet(
                             filter_xml.as_deref(),
                             page_edit,
                             &shared_state,
+                            emitted_xml_ok,
                         ),
                         FastSheetOutcome::Declined => Ok(false),
                     };
@@ -1385,6 +1575,7 @@ pub(super) fn worksheet(
         filter_xml.as_deref(),
         page_edit,
         &shared_state,
+        emitted_xml_ok,
     )
 }
 

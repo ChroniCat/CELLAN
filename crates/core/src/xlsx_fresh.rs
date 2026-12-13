@@ -60,6 +60,73 @@ pub(super) fn supported(sheet: &Sheet) -> bool {
     true
 }
 
+/// Zero-allocation streaming encoder matching `encode_xstring_xml` byte-for-byte.
+fn push_xstring_xml_bytes(buf: &mut Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    let mut needs_slow = false;
+    let mut has_non_ascii = false;
+    for &b in bytes {
+        if b < 0x20 || matches!(b, b'&' | b'<' | b'>' | b'_') {
+            needs_slow = true;
+            break;
+        }
+        if b >= 0x80 {
+            has_non_ascii = true;
+        }
+    }
+    if !needs_slow
+        && (!has_non_ascii || (!text.contains('\u{fffe}') && !text.contains('\u{ffff}')))
+    {
+        buf.extend_from_slice(bytes);
+        return;
+    }
+    let mut chunk_start = 0usize;
+    for (i, ch) in text.char_indices() {
+        let repl: Option<&[u8]> = if ch == '_'
+            && i + 7 <= bytes.len()
+            && bytes[i + 1] == b'x'
+            && bytes[i + 6] == b'_'
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+        {
+            Some(b"_x005F_")
+        } else {
+            match ch {
+                '&' => Some(b"&amp;"),
+                '<' => Some(b"&lt;"),
+                '>' => Some(b"&gt;"),
+                '\r' => Some(b"_x000D_"),
+                '\t' | '\n' => None,
+                c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
+                    if i > chunk_start {
+                        buf.extend_from_slice(&bytes[chunk_start..i]);
+                    }
+                    let mut hex = [b'_', b'x', b'0', b'0', b'0', b'0', b'_'];
+                    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                    let code = c as u32;
+                    hex[2] = HEX[((code >> 12) & 0xF) as usize];
+                    hex[3] = HEX[((code >> 8) & 0xF) as usize];
+                    hex[4] = HEX[((code >> 4) & 0xF) as usize];
+                    hex[5] = HEX[(code & 0xF) as usize];
+                    buf.extend_from_slice(&hex);
+                    chunk_start = i + ch.len_utf8();
+                    continue;
+                }
+                _ => None,
+            }
+        };
+        if let Some(esc) = repl {
+            if i > chunk_start {
+                buf.extend_from_slice(&bytes[chunk_start..i]);
+            }
+            buf.extend_from_slice(esc);
+            chunk_start = i + ch.len_utf8();
+        }
+    }
+    if chunk_start < bytes.len() {
+        buf.extend_from_slice(&bytes[chunk_start..]);
+    }
+}
+
 /// Encode a Rust string into valid OOXML `ST_Xstring` XML element text:
 /// - Literal `_xHHHH_` sequences are escaped as `_x005F_xHHHH_` so Excel/CELLAN
 ///   do not decode them into character code units.
@@ -616,6 +683,7 @@ fn build_fresh_package_xmls(
     sheet_names: &[&str],
     has_sst: bool,
     has_metadata: bool,
+    has_audit: bool,
     full_calc_on_load: bool,
     include_direct_workbook_meta: bool,
 ) -> Result<(String, String, String, String)> {
@@ -701,6 +769,18 @@ fn build_fresh_package_xmls(
         let _ = write!(
             wb_rels,
             "<Relationship Id=\"rId{next_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata\" Target=\"metadata.xml\"/>"
+        );
+        next_rid += 1;
+    }
+    if has_audit {
+        ct.push_str(
+            "<Override PartName=\"/customXml/cellanAudit.xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/customXml/cellanAuditProps.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
+<Override PartName=\"/docProps/custom.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/>",
+        );
+        let _ = write!(
+            wb_rels,
+            "<Relationship Id=\"rId{next_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/cellanAudit.xml\"/>"
         );
     }
     ct.push_str("</Types>");
@@ -805,12 +885,22 @@ fn build_fresh_package_xmls(
         }
     }
 
-    let root_rels = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+    let root_rels = if has_audit {
+        String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" Target=\"docProps/custom.xml\"/>\
+</Relationships>",
+        )
+    } else {
+        String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
 <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
 </Relationships>",
-    );
+        )
+    };
     Ok((ct, root_rels, wb_xml, wb_rels))
 }
 
@@ -829,7 +919,7 @@ pub(super) fn write_fresh_skeleton(path: &Path, wb: &Workbook) -> Result<()> {
     };
     let names: Vec<&str> = sheets.iter().map(|s| s.name.as_str()).collect();
     let (ct, root_rels, wb_xml, wb_rels) =
-        build_fresh_package_xmls(wb, &names, false, false, false, false)?;
+        build_fresh_package_xmls(wb, &names, false, false, false, false, false)?;
 
     let file = File::create(path).with_context(|| format!("创建文件失败 {}", path.display()))?;
     let mut out = ZipWriter::new(BufWriter::with_capacity(64 * 1024, file));
@@ -903,6 +993,7 @@ pub(super) struct FreshResult {
     pub(super) handled_layout_sheets: HashSet<u64>,
     pub(super) handled_filter_sheets: HashSet<u64>,
     pub(super) handled_freeze_sheets: HashSet<u64>,
+    pub(super) handled_audit: bool,
 }
 
 pub(super) struct OrigXfContext<'a> {
@@ -1030,8 +1121,138 @@ impl RawDeflateBlock {
     }
 }
 
+/// Pre-compressed RFC 1951 deflate chunks ready for zero-copy splicing into a `ZipWriter`
+/// without allocating or copying a contiguous intermediate single-entry ZIP buffer.
+pub(super) struct PrecompressedEntry {
+    pub(super) crc: u32,
+    pub(super) uncompressed_size: u64,
+    pub(super) chunks: Vec<Vec<u8>>,
+}
+
+impl PrecompressedEntry {
+    pub(super) fn write_to<W: Write + std::io::Seek>(
+        &self,
+        out: &mut ZipWriter<W>,
+        name: &str,
+    ) -> Result<()> {
+        write_precompressed_chunks_to(
+            out,
+            name,
+            self.crc,
+            self.uncompressed_size,
+            &self.chunks,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn to_single_entry_zip(&self, name: &str) -> Result<Vec<u8>> {
+        build_single_entry_zip(name, self.crc, self.uncompressed_size, &self.chunks)
+    }
+}
+
+/// Zero-copy virtual single-entry ZIP reader over `(local header, compressed chunks, central dir)`.
+/// Allows `ZipWriter::raw_copy_file` to stream compressed chunks straight from worker buffers into
+/// the output `BufWriter` without allocating a contiguous 10–100 MB intermediate ZIP buffer.
+struct ChunkedSingleZipReader<'a> {
+    header: Vec<u8>,
+    chunks: &'a [Vec<u8>],
+    directory: Vec<u8>,
+    ends: Vec<u64>,
+    pos: u64,
+}
+
+impl<'a> ChunkedSingleZipReader<'a> {
+    fn new(header: Vec<u8>, chunks: &'a [Vec<u8>], directory: Vec<u8>) -> Self {
+        let mut ends = Vec::with_capacity(chunks.len() + 2);
+        let mut acc = header.len() as u64;
+        ends.push(acc);
+        for c in chunks {
+            acc += c.len() as u64;
+            ends.push(acc);
+        }
+        acc += directory.len() as u64;
+        ends.push(acc);
+        Self {
+            header,
+            chunks,
+            directory,
+            ends,
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn total_len(&self) -> u64 {
+        *self.ends.last().unwrap_or(&0)
+    }
+}
+
+impl Read for ChunkedSingleZipReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let total = self.total_len();
+        if buf.is_empty() || self.pos >= total {
+            return Ok(0);
+        }
+        let seg = self.ends.partition_point(|&e| e <= self.pos);
+        if seg >= self.ends.len() {
+            return Ok(0);
+        }
+        let seg_start = if seg == 0 { 0 } else { self.ends[seg - 1] };
+        let slice: &[u8] = if seg == 0 {
+            &self.header
+        } else if seg <= self.chunks.len() {
+            &self.chunks[seg - 1]
+        } else {
+            &self.directory
+        };
+        let off = (self.pos - seg_start) as usize;
+        let avail = &slice[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for ChunkedSingleZipReader<'_> {
+    fn seek(&mut self, style: std::io::SeekFrom) -> std::io::Result<u64> {
+        let total = self.total_len() as i128;
+        let target: i128 = match style {
+            std::io::SeekFrom::Start(n) => i128::from(n),
+            std::io::SeekFrom::End(d) => total + i128::from(d),
+            std::io::SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.pos = target as u64;
+        Ok(self.pos)
+    }
+}
+
+/// Splice pre-compressed RFC 1951 deflate chunks directly into `out` via `raw_copy_file`
+/// without allocating a contiguous intermediate ZIP buffer.
+pub(super) fn write_precompressed_chunks_to<W: Write + std::io::Seek>(
+    out: &mut ZipWriter<W>,
+    name: &str,
+    crc32: u32,
+    uncompressed_size: u64,
+    compressed_chunks: &[Vec<u8>],
+) -> Result<()> {
+    let comp_total = compressed_chunks.iter().map(|c| c.len() as u64).sum();
+    let (header, directory) = deflate_zip_envelope(name, crc32, uncompressed_size, comp_total)?;
+    let reader = ChunkedSingleZipReader::new(header, compressed_chunks, directory);
+    let mut mini_zip = ZipArchive::new(reader)?;
+    out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+    Ok(())
+}
+
 /// Build an in-memory standard single-entry ZIP wrapping pre-compressed RFC 1951 deflate chunks
-/// so `ZipWriter::raw_copy_file` can splice them without temp files or recompression.
+/// so tests can inspect the raw ZIP envelope directly.
+#[cfg(test)]
 pub(super) fn build_single_entry_zip(
     name: &str,
     crc32: u32,
@@ -1737,9 +1958,28 @@ impl<W: Write> Write for VerifiedXmlWriter<W> {
     }
 }
 
-/// Stream a producer into parallel RFC 1951 deflate workers (overlapping production with
-/// compression and speculative parallel XML well-formedness verification across cores),
-/// and splice the resulting single-entry ZIP into `out` via `raw_copy_file`.
+struct CrcWriter<W> {
+    inner: W,
+    crc: flate2::Crc,
+    size: u64,
+}
+
+impl<W: Write> Write for CrcWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(buf)?;
+        self.crc.update(buf);
+        self.size += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Stream a producer into persistent-pool parallel RFC 1951 deflate workers (overlapping
+/// production with compression and speculative parallel XML well-formedness verification
+/// across cores), and splice the resulting chunks directly into `out` via `raw_copy_file`.
 ///
 /// Returns:
 /// - `Ok(None)` if `producer` returned `Ok(false)` (unsupported stream -> caller falls back).
@@ -1752,7 +1992,7 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
     expected_root: Option<&str>,
     producer: impl FnOnce(&mut dyn Write) -> Result<bool>,
 ) -> Result<Option<Option<(u32, u64)>>> {
-    write_parallel_deflate_entry_hinted(out, part, level, expected_root, None, None, producer)
+    write_parallel_deflate_entry_impl(out, part, level, expected_root, None, None, true, producer)
 }
 
 pub(super) fn write_parallel_deflate_entry_hinted<W: Write + std::io::Seek>(
@@ -1764,34 +2004,91 @@ pub(super) fn write_parallel_deflate_entry_hinted<W: Write + std::io::Seek>(
     max_workers: Option<usize>,
     producer: impl FnOnce(&mut dyn Write) -> Result<bool>,
 ) -> Result<Option<Option<(u32, u64)>>> {
+    write_parallel_deflate_entry_impl(
+        out,
+        part,
+        level,
+        expected_root,
+        size_hint,
+        max_workers,
+        true,
+        producer,
+    )
+}
+
+/// Same parallel RFC 1951 deflate pipeline as `write_parallel_deflate_entry_hinted`, but skips
+/// `XmlCheckState` re-lexing over untouched verbatim passthrough bytes (callers MUST validate
+/// newly emitted XML fragments independently and gate `trusted_parts` on that check).
+pub(super) fn write_parallel_deflate_entry_passthrough<W: Write + std::io::Seek>(
+    out: &mut ZipWriter<W>,
+    part: &str,
+    level: u32,
+    size_hint: Option<u64>,
+    max_workers: Option<usize>,
+    producer: impl FnOnce(&mut dyn Write) -> Result<bool>,
+) -> Result<Option<Option<(u32, u64)>>> {
+    write_parallel_deflate_entry_impl(
+        out,
+        part,
+        level,
+        None,
+        size_hint,
+        max_workers,
+        false,
+        producer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_parallel_deflate_entry_impl<W: Write + std::io::Seek>(
+    out: &mut ZipWriter<W>,
+    part: &str,
+    level: u32,
+    expected_root: Option<&str>,
+    size_hint: Option<u64>,
+    max_workers: Option<usize>,
+    verify_xml: bool,
+    producer: impl FnOnce(&mut dyn Write) -> Result<bool>,
+) -> Result<Option<Option<(u32, u64)>>> {
     use std::collections::VecDeque;
     use std::sync::{Condvar, Mutex};
 
     const MIN_CHUNK_BYTES: usize = 512 * 1024;
     const DEFAULT_CHUNK_BYTES: usize = 1024 * 1024;
     const IN_MEM_COMPRESSED_CAP: u64 = 32 * 1024 * 1024;
-    // Even one LazyPool worker would overlap the producer. During autosave
-    // reuse the streaming XML verifier on the caller instead of spawning it.
-    if super::AUTOSAVE.get() {
+
+    // During autosave or for small entries (< 1 MiB), stream straight into `out` on the caller
+    // thread without touching the persistent worker pool or staging buffers.
+    if super::AUTOSAVE.get() || size_hint.is_some_and(|sz| sz < (MIN_CHUNK_BYTES as u64) * 2) {
         out.start_file(
             part,
             SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
                 .compression_level(Some(i64::from(level))),
         )?;
-        let mut writer = VerifiedXmlWriter::new(&mut *out);
-        if !producer(&mut writer)? {
-            out.abort_file()?;
-            return Ok(None);
+        if verify_xml {
+            let mut writer = VerifiedXmlWriter::new(&mut *out);
+            if !producer(&mut writer)? {
+                out.abort_file()?;
+                return Ok(None);
+            }
+            return Ok(Some(writer.finish(expected_root)?));
+        } else {
+            let mut writer = CrcWriter {
+                inner: &mut *out,
+                crc: flate2::Crc::new(),
+                size: 0,
+            };
+            if !producer(&mut writer)? {
+                out.abort_file()?;
+                return Ok(None);
+            }
+            writer.flush()?;
+            return Ok(Some(Some((writer.crc.sum(), writer.size))));
         }
-        return Ok(Some(writer.finish(expected_root)?));
     }
-    let avail = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    let workers = avail
-        .saturating_sub(1)
-        .max(1)
+
+    let workers = super::save_parallelism(2)
         .min(max_workers.unwrap_or(8))
         .clamp(1, 8);
     let chunk_bytes = match size_hint {
@@ -1809,62 +2106,191 @@ pub(super) fn write_parallel_deflate_entry_hinted<W: Write + std::io::Seek>(
     struct Queue {
         state: Mutex<QueueState>,
         not_empty: Condvar,
-        not_full: Condvar,
         max_depth: usize,
     }
     impl Queue {
-        fn push(&self, seq: usize, data: Vec<u8>, is_last: bool) {
-            let mut g = self.state.lock().unwrap();
-            while g.items.len() >= self.max_depth && !g.aborted {
-                g = self.not_full.wait(g).unwrap();
+        /// Enqueue a chunk without ever blocking the producer thread (`tid == 0`).
+        /// If the bounded queue is full, pops and returns one queued chunk for `tid == 0`
+        /// to compress inline — guaranteeing deadlock-freedom even when zero helpers join.
+        fn push_or_steal(
+            &self,
+            seq: usize,
+            data: Vec<u8>,
+            is_last: bool,
+        ) -> Option<(usize, Vec<u8>, bool)> {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.aborted {
+                return None;
             }
-            if !g.aborted {
-                g.items.push_back((seq, data, is_last));
-                self.not_empty.notify_one();
-            }
+            let stolen = if g.items.len() >= self.max_depth {
+                g.items.pop_front()
+            } else {
+                None
+            };
+            g.items.push_back((seq, data, is_last));
+            self.not_empty.notify_one();
+            stolen
         }
         fn pop(&self) -> Option<(usize, Vec<u8>, bool)> {
-            let mut g = self.state.lock().unwrap();
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if g.aborted {
                     return None;
                 }
                 if let Some(item) = g.items.pop_front() {
-                    self.not_full.notify_one();
                     return Some(item);
                 }
                 if g.closed {
                     return None;
                 }
-                g = self.not_empty.wait(g).unwrap();
+                g = self.not_empty.wait(g).unwrap_or_else(|e| e.into_inner());
             }
         }
         fn close(&self) {
-            let mut g = self.state.lock().unwrap();
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.closed = true;
             self.not_empty.notify_all();
         }
         fn abort(&self) {
-            let mut g = self.state.lock().unwrap();
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.aborted = true;
             g.items.clear();
             self.not_empty.notify_all();
-            self.not_full.notify_all();
         }
     }
 
-    struct PipeWriter<'a> {
+    struct CompletedChunk {
+        result: Result<(Vec<u8>, u32)>,
+        raw_len: u64,
+        xml_chunk: Option<XmlCheckState>,
+    }
+
+    // Compression may finish out of order. Hold completed chunks in `pending` and drain
+    // contiguous `sequence` runs immediately inside the lock (no waiting Condvar -> zero stalls).
+    struct StagedEntry {
+        mem_chunks: Vec<Vec<u8>>,
+        file: Option<File>,
+        scratch: Option<tempfile::TempDir>,
+        pending: BTreeMap<usize, CompletedChunk>,
+        sequence: usize,
+        crc: u32,
+        bytes: u64,
+        compressed: u64,
+        xml_doc: Option<XmlCheckState>,
+        error: Option<anyhow::Error>,
+    }
+
+    let queue = Queue {
+        state: Mutex::new(QueueState {
+            items: VecDeque::new(),
+            closed: false,
+            aborted: false,
+        }),
+        not_empty: Condvar::new(),
+        max_depth: workers * 2,
+    };
+    let staged = Mutex::new(StagedEntry {
+        mem_chunks: Vec::new(),
+        file: None,
+        scratch: None,
+        pending: BTreeMap::new(),
+        sequence: 0,
+        crc: 0,
+        bytes: 0,
+        compressed: 0,
+        xml_doc: None,
+        error: None,
+    });
+    let header_bytes = 30 + part.len() as u64;
+
+    let process_chunk = |seq: usize, data: Vec<u8>, is_last: bool| {
+        let raw_len = data.len() as u64;
+        let xml_chunk = if verify_xml {
+            let mut c = if seq == 0 {
+                XmlCheckState::new_document()
+            } else {
+                XmlCheckState::new_fragment()
+            };
+            c.feed(&data);
+            Some(c)
+        } else {
+            None
+        };
+        let result = deflate_raw_chunk(&data, level, is_last);
+        drop(data);
+        let mut entry = staged.lock().unwrap_or_else(|e| e.into_inner());
+        entry.pending.insert(
+            seq,
+            CompletedChunk {
+                result,
+                raw_len,
+                xml_chunk,
+            },
+        );
+        loop {
+            let seq = entry.sequence;
+            let Some(done) = entry.pending.remove(&seq) else {
+                break;
+            };
+            if entry.error.is_none() {
+                if let Some(chunk_xml) = done.xml_chunk {
+                    if entry.sequence == 0 {
+                        entry.xml_doc = Some(chunk_xml);
+                    } else if let Some(doc) = entry.xml_doc.as_mut() {
+                        doc.merge_speculative(&chunk_xml);
+                    }
+                }
+                let written = (|| -> Result<()> {
+                    let (compressed, crc) = done.result?;
+                    let comp_len = compressed.len() as u64;
+                    if entry.file.is_none()
+                        && entry.compressed + comp_len <= IN_MEM_COMPRESSED_CAP
+                    {
+                        entry.mem_chunks.push(compressed);
+                    } else {
+                        if entry.file.is_none() {
+                            let scratch = super::private_workbook_dir()?;
+                            let mut file = tempfile::tempfile_in(scratch.path())?;
+                            std::io::Seek::seek(
+                                &mut file,
+                                std::io::SeekFrom::Start(header_bytes),
+                            )?;
+                            for prev in entry.mem_chunks.drain(..) {
+                                file.write_all(&prev)?;
+                            }
+                            entry.file = Some(file);
+                            entry.scratch = Some(scratch);
+                        }
+                        entry.file.as_mut().unwrap().write_all(&compressed)?;
+                    }
+                    entry.crc = crc32_combine(entry.crc, crc, done.raw_len);
+                    entry.bytes += done.raw_len;
+                    entry.compressed += comp_len;
+                    Ok(())
+                })();
+                entry.error = written.err();
+            }
+            entry.sequence += 1;
+        }
+    };
+
+    struct PipeWriter<'a, F> {
         queue: &'a Queue,
+        process_chunk: &'a F,
         current: Vec<u8>,
         pending: Option<Vec<u8>>,
         chunk_bytes: usize,
         seq: usize,
         dispatched: bool,
+        verify_xml: bool,
     }
-    impl PipeWriter<'_> {
+    impl<F: Fn(usize, Vec<u8>, bool)> PipeWriter<'_, F> {
         fn queue_chunk(&mut self, data: Vec<u8>, is_last: bool) {
-            self.queue.push(self.seq, data, is_last);
+            let seq = self.seq;
             self.seq += 1;
+            if let Some((s, d, last)) = self.queue.push_or_steal(seq, data, is_last) {
+                (self.process_chunk)(s, d, last);
+            }
         }
 
         fn dispatch_if_ready(&mut self) {
@@ -1872,16 +2298,20 @@ pub(super) fn write_parallel_deflate_entry_hinted<W: Write + std::io::Seek>(
                 self.dispatched = true;
                 self.queue_chunk(prev, false);
             }
-            // Prefer splitting immediately after a `>` tag boundary near the end of the chunk
-            // so speculative parallel XML validation lands cleanly in `XmlMode::Text` with
-            // zero UTF-8 tail carry.
             let len = self.current.len();
-            let search_lo = len.saturating_sub(4096);
-            let split_at = self.current[search_lo..]
-                .iter()
-                .rposition(|&b| b == b'>')
-                .map(|rel| search_lo + rel + 1)
-                .filter(|&at| at > 0 && at < len);
+            let split_at = if self.verify_xml {
+                // Prefer splitting immediately after a `>` tag boundary near the end of the chunk
+                // so speculative parallel XML validation lands cleanly in `XmlMode::Text` with
+                // zero UTF-8 tail carry.
+                let search_lo = len.saturating_sub(4096);
+                self.current[search_lo..]
+                    .iter()
+                    .rposition(|&b| b == b'>')
+                    .map(|rel| search_lo + rel + 1)
+                    .filter(|&at| at > 0 && at < len)
+            } else {
+                None
+            };
             let mut next_buf = Vec::with_capacity(self.chunk_bytes + 4096);
             if let Some(at) = split_at {
                 next_buf.extend_from_slice(&self.current[at..]);
@@ -1891,226 +2321,149 @@ pub(super) fn write_parallel_deflate_entry_hinted<W: Write + std::io::Seek>(
             self.pending = Some(finished);
         }
     }
-    let queue = Queue {
-        state: Mutex::new(QueueState {
-            items: VecDeque::new(),
-            closed: false,
-            aborted: false,
-        }),
-        not_empty: Condvar::new(),
-        not_full: Condvar::new(),
-        max_depth: workers * 2,
-    };
-    // Compression may finish out of order. Keep compressed chunks in memory up to
-    // IN_MEM_COMPRESSED_CAP (avoiding TempDir + disk tempfile round-trip on Windows),
-    // spilling seamlessly to an anonymous staging file only for giant entries.
-    struct StagedEntry {
-        mem_chunks: Vec<Vec<u8>>,
-        file: Option<File>,
-        scratch: Option<tempfile::TempDir>,
-        sequence: usize,
-        crc: u32,
-        bytes: u64,
-        compressed: u64,
-        xml_doc: Option<XmlCheckState>,
-        error: Option<anyhow::Error>,
-    }
-    let staged = (
-        Mutex::new(StagedEntry {
-            mem_chunks: Vec::new(),
-            file: None,
-            scratch: None,
-            sequence: 0,
-            crc: 0,
-            bytes: 0,
-            compressed: 0,
-            xml_doc: None,
-            error: None,
-        }),
-        Condvar::new(),
-    );
-
-    let mut single_buf: Option<Vec<u8>> = None;
-    let mut produced_ok = false;
-
-    std::thread::scope(|scope| -> Result<()> {
-        // Workers are only spawned once input actually exceeds chunk_bytes, keeping small sheets zero-overhead.
-        let initial_cap = size_hint
-            .map(|sz| (sz as usize + 64).min(chunk_bytes + 4096))
-            .unwrap_or(64 * 1024);
-        let pw = PipeWriter {
-            queue: &queue,
-            current: Vec::with_capacity(initial_cap),
-            pending: None,
-            chunk_bytes,
-            seq: 0,
-            dispatched: false,
-        };
-
-        struct LazyPool<'s, 'a> {
-            scope: &'s std::thread::Scope<'s, 'a>,
-            queue: &'a Queue,
-            staged: &'a (Mutex<StagedEntry>, Condvar),
-            header_bytes: u64,
-            workers: usize,
-            level: u32,
-            spawned: bool,
+    impl<F: Fn(usize, Vec<u8>, bool)> Write for PipeWriter<'_, F> {
+        fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
+            let total = buf.len();
+            let chunk_bytes = self.chunk_bytes;
+            while !buf.is_empty() {
+                let space = chunk_bytes.saturating_sub(self.current.len());
+                if space == 0 {
+                    self.dispatch_if_ready();
+                    continue;
+                }
+                let take = buf.len().min(space);
+                self.current.extend_from_slice(&buf[..take]);
+                buf = &buf[take..];
+                if self.current.len() >= chunk_bytes {
+                    self.dispatch_if_ready();
+                }
+            }
+            Ok(total)
         }
-        impl<'s, 'a> LazyPool<'s, 'a> {
-            fn ensure(&mut self) {
-                if self.spawned {
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Thread-confined wrapper allowing a non-`Send`/`Sync` `FnOnce` producer to execute
+    /// strictly on `tid == 0` (the calling thread) inside `formula::pool::run_parallel`.
+    struct CallerOnly<T> {
+        owner: std::thread::ThreadId,
+        inner: std::cell::UnsafeCell<Option<T>>,
+    }
+    // SAFETY: `take()` asserts `current().id() == self.owner`, so `T` is only ever accessed on
+    // its originating thread (where `run_parallel` runs `tid == 0` strictly once).
+    unsafe impl<T> Sync for CallerOnly<T> {}
+    impl<T> CallerOnly<T> {
+        fn new(val: T) -> Self {
+            Self {
+                owner: std::thread::current().id(),
+                inner: std::cell::UnsafeCell::new(Some(val)),
+            }
+        }
+        fn take(&self) -> Option<T> {
+            assert_eq!(
+                std::thread::current().id(),
+                self.owner,
+                "CallerOnly accessed off owner thread"
+            );
+            unsafe { (*self.inner.get()).take() }
+        }
+    }
+
+    struct AbortGuard<'a> {
+        queue: &'a Queue,
+        disarmed: bool,
+    }
+    impl Drop for AbortGuard<'_> {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                self.queue.abort();
+            }
+        }
+    }
+
+    let producer_cell = CallerOnly::new(producer);
+    let outcome: Mutex<Result<Option<Option<Vec<u8>>>>> = Mutex::new(Ok(None));
+    let total_threads = (workers + 1)
+        .min(crate::formula::pool::max_workers())
+        .max(1);
+
+    crate::formula::pool::run_parallel(total_threads, |tid| {
+        if tid == 0 {
+            let mut guard = AbortGuard {
+                queue: &queue,
+                disarmed: false,
+            };
+            let initial_cap = size_hint
+                .map(|sz| (sz as usize + 64).min(chunk_bytes + 4096))
+                .unwrap_or(64 * 1024);
+            let mut pw = PipeWriter {
+                queue: &queue,
+                process_chunk: &process_chunk,
+                current: Vec::with_capacity(initial_cap),
+                pending: None,
+                chunk_bytes,
+                seq: 0,
+                dispatched: false,
+                verify_xml,
+            };
+            let prod = producer_cell.take().expect("producer ran once");
+            match prod(&mut pw) {
+                Ok(true) => {
+                    if !pw.dispatched && pw.pending.is_none() {
+                        *outcome.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Ok(Some(Some(pw.current)));
+                        queue.close();
+                        guard.disarmed = true;
+                        return;
+                    } else if !pw.dispatched && pw.current.is_empty() {
+                        *outcome.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Ok(Some(pw.pending.take()));
+                        queue.close();
+                        guard.disarmed = true;
+                        return;
+                    } else {
+                        if let Some(prev) = pw.pending.take() {
+                            let is_last = pw.current.is_empty();
+                            pw.queue_chunk(prev, is_last);
+                        }
+                        if !pw.current.is_empty() {
+                            let last = std::mem::take(&mut pw.current);
+                            pw.queue_chunk(last, true);
+                        }
+                        *outcome.lock().unwrap_or_else(|e| e.into_inner()) = Ok(Some(None));
+                        queue.close();
+                        guard.disarmed = true;
+                    }
+                }
+                Ok(false) => {
+                    *outcome.lock().unwrap_or_else(|e| e.into_inner()) = Ok(None);
+                    queue.abort();
+                    guard.disarmed = true;
                     return;
                 }
-                self.spawned = true;
-                for _ in 0..self.workers {
-                    let q = self.queue;
-                    let (staged, ready) = self.staged;
-                    let header_bytes = self.header_bytes;
-                    let lvl = self.level;
-                    self.scope.spawn(move || {
-                        while let Some((seq, data, is_last)) = q.pop() {
-                            let raw_len = data.len() as u64;
-                            // Validate XML well-formedness in parallel while `data` is hot in L2,
-                            // immediately before RFC 1951 deflate + CRC32.
-                            let mut xml_chunk = if seq == 0 {
-                                XmlCheckState::new_document()
-                            } else {
-                                XmlCheckState::new_fragment()
-                            };
-                            xml_chunk.feed(&data);
-                            let result = deflate_raw_chunk(&data, lvl, is_last);
-                            drop(data);
-                            let mut entry = staged.lock().unwrap();
-                            while entry.sequence != seq {
-                                entry = ready.wait(entry).unwrap();
-                            }
-                            if entry.error.is_none() {
-                                if seq == 0 {
-                                    entry.xml_doc = Some(xml_chunk);
-                                } else if let Some(doc) = entry.xml_doc.as_mut() {
-                                    doc.merge_speculative(&xml_chunk);
-                                }
-                                let written = (|| -> Result<()> {
-                                    let (compressed, crc) = result?;
-                                    let comp_len = compressed.len() as u64;
-                                    if entry.file.is_none()
-                                        && entry.compressed + comp_len <= IN_MEM_COMPRESSED_CAP
-                                    {
-                                        entry.mem_chunks.push(compressed);
-                                    } else {
-                                        if entry.file.is_none() {
-                                            let scratch = super::private_workbook_dir()?;
-                                            let mut file = tempfile::tempfile_in(scratch.path())?;
-                                            std::io::Seek::seek(
-                                                &mut file,
-                                                std::io::SeekFrom::Start(header_bytes),
-                                            )?;
-                                            for prev in entry.mem_chunks.drain(..) {
-                                                file.write_all(&prev)?;
-                                            }
-                                            entry.file = Some(file);
-                                            entry.scratch = Some(scratch);
-                                        }
-                                        entry.file.as_mut().unwrap().write_all(&compressed)?;
-                                    }
-                                    entry.crc = crc32_combine(entry.crc, crc, raw_len);
-                                    entry.bytes += raw_len;
-                                    entry.compressed += comp_len;
-                                    Ok(())
-                                })();
-                                entry.error = written.err();
-                            }
-                            entry.sequence += 1;
-                            ready.notify_all();
-                        }
-                    });
+                Err(e) => {
+                    *outcome.lock().unwrap_or_else(|e| e.into_inner()) = Err(e);
+                    queue.abort();
+                    guard.disarmed = true;
+                    return;
                 }
             }
+            // Help drain any remaining queued chunks alongside persistent pool workers.
+            while let Some((seq, data, is_last)) = queue.pop() {
+                process_chunk(seq, data, is_last);
+            }
+        } else {
+            while let Some((seq, data, is_last)) = queue.pop() {
+                process_chunk(seq, data, is_last);
+            }
         }
+    });
 
-        struct LazyPipeWriter<'s, 'a> {
-            inner: PipeWriter<'a>,
-            pool: LazyPool<'s, 'a>,
-        }
-        impl Write for LazyPipeWriter<'_, '_> {
-            fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
-                let total = buf.len();
-                let chunk_bytes = self.inner.chunk_bytes;
-                while !buf.is_empty() {
-                    let space = chunk_bytes.saturating_sub(self.inner.current.len());
-                    if space == 0 {
-                        if self.inner.pending.is_some() {
-                            self.pool.ensure();
-                        }
-                        self.inner.dispatch_if_ready();
-                        continue;
-                    }
-                    let take = buf.len().min(space);
-                    self.inner.current.extend_from_slice(&buf[..take]);
-                    buf = &buf[take..];
-                    if self.inner.current.len() >= chunk_bytes {
-                        if self.inner.pending.is_some() {
-                            self.pool.ensure();
-                        }
-                        self.inner.dispatch_if_ready();
-                    }
-                }
-                Ok(total)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut lpw = LazyPipeWriter {
-            inner: pw,
-            pool: LazyPool {
-                scope,
-                queue: &queue,
-                staged: &staged,
-                header_bytes: 30 + part.len() as u64,
-                workers,
-                level,
-                spawned: false,
-            },
-        };
-        let res = producer(&mut lpw);
-        match res {
-            Ok(true) => {
-                produced_ok = true;
-                if !lpw.inner.dispatched && lpw.inner.pending.is_none() {
-                    single_buf = Some(lpw.inner.current);
-                    queue.close();
-                } else if !lpw.inner.dispatched && lpw.inner.current.is_empty() {
-                    single_buf = lpw.inner.pending.take();
-                    queue.close();
-                } else {
-                    lpw.pool.ensure();
-                    if let Some(prev) = lpw.inner.pending.take() {
-                        let is_last = lpw.inner.current.is_empty();
-                        lpw.inner.queue_chunk(prev, is_last);
-                    }
-                    if !lpw.inner.current.is_empty() {
-                        let last = std::mem::take(&mut lpw.inner.current);
-                        lpw.inner.queue_chunk(last, true);
-                    }
-                    queue.close();
-                }
-            }
-            Ok(false) => {
-                queue.abort();
-            }
-            Err(e) => {
-                queue.abort();
-                return Err(e);
-            }
-        }
-        Ok(())
-    })?;
-
-    if !produced_ok {
+    let Some(single_buf) = outcome.into_inner().unwrap()? else {
         return Ok(None);
-    }
+    };
 
     if let Some(data) = single_buf {
         let mut crc = flate2::Crc::new();
@@ -2123,13 +2476,18 @@ pub(super) fn write_parallel_deflate_entry_hinted<W: Write + std::io::Seek>(
                 .compression_level(Some(i64::from(level))),
         )?;
         out.write_all(&data)?;
-        let mut check = XmlCheckState::new_document();
-        check.feed(&data);
-        return Ok(Some(check.finish_document(expected_root).then_some(sig)));
+        if verify_xml {
+            let mut check = XmlCheckState::new_document();
+            check.feed(&data);
+            return Ok(Some(check.finish_document(expected_root).then_some(sig)));
+        }
+        return Ok(Some(Some(sig)));
     }
 
-    let entry = staged.0.into_inner().unwrap();
-    if let Some(error) = entry.error { return Err(error); }
+    let entry = staged.into_inner().unwrap();
+    if let Some(error) = entry.error {
+        return Err(error);
+    }
     if let Some(mut file) = entry.file {
         let (header, directory) = deflate_zip_envelope(part, entry.crc, entry.bytes, entry.compressed)?;
         file.write_all(&directory)?;
@@ -2140,9 +2498,10 @@ pub(super) fn write_parallel_deflate_entry_hinted<W: Write + std::io::Seek>(
         out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
     } else {
         anyhow::ensure!(!entry.mem_chunks.is_empty(), "压缩工作表未生成 ZIP 条目");
-        let mini = build_single_entry_zip(part, entry.crc, entry.bytes, &entry.mem_chunks)?;
-        let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
-        out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+        write_precompressed_chunks_to(out, part, entry.crc, entry.bytes, &entry.mem_chunks)?;
+    }
+    if !verify_xml {
+        return Ok(Some(Some((entry.crc, entry.bytes))));
     }
     let xml_valid = entry
         .xml_doc
@@ -2237,9 +2596,7 @@ fn write_parallel_deflate_slice<W: Write + std::io::Seek>(
         total_len += raw_len;
         comp_slices.push(comp);
     }
-    let mini = build_single_entry_zip(part, total_crc, total_len, &comp_slices)?;
-    let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
-    out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+    write_precompressed_chunks_to(out, part, total_crc, total_len, &comp_slices)?;
     let xml_ok = xml_doc
         .as_ref()
         .is_some_and(|doc| doc.finish_document(expected_root));
@@ -2406,47 +2763,27 @@ fn declare_sst(xml: &mut String, part: &str) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum SheetSstLookup<'a> {
-    Std {
-        str_map: &'a HashMap<&'a str, u32>,
-        ptr_map: &'a HashMap<(usize, usize), u32>,
-    },
-    Fx {
-        str_map: &'a FxHashMap<&'a str, u32>,
-        ptr_map: &'a FxHashMap<(usize, usize), u32>,
-    },
+pub(super) struct SheetSstLookup<'a> {
+    str_map: &'a FxHashMap<&'a str, u32>,
+    ptr_map: &'a FxHashMap<(usize, usize), u32>,
 }
 
 impl<'a> SheetSstLookup<'a> {
     #[inline]
-    pub(super) fn from_maps(
-        str_map: &'a HashMap<&'a str, u32>,
-        ptr_map: &'a HashMap<(usize, usize), u32>,
+    pub(super) fn from_fx_maps(
+        str_map: &'a FxHashMap<&'a str, u32>,
+        ptr_map: &'a FxHashMap<(usize, usize), u32>,
     ) -> Self {
-        Self::Std { str_map, ptr_map }
+        Self { str_map, ptr_map }
     }
 
     #[inline]
     pub(super) fn get_arc(&self, s: &std::sync::Arc<str>) -> Option<u32> {
         let key = (s.as_ptr() as usize, s.len());
-        match self {
-            Self::Std { str_map, ptr_map } => ptr_map
-                .get(&key)
-                .copied()
-                .or_else(|| str_map.get(s.as_ref()).copied()),
-            Self::Fx { str_map, ptr_map } => ptr_map
-                .get(&key)
-                .copied()
-                .or_else(|| str_map.get(s.as_ref()).copied()),
-        }
-    }
-
-    #[inline]
-    pub(super) fn get_str(&self, s: &str) -> Option<u32> {
-        match self {
-            Self::Std { str_map, .. } => str_map.get(s).copied(),
-            Self::Fx { str_map, .. } => str_map.get(s).copied(),
-        }
+        self.ptr_map
+            .get(&key)
+            .copied()
+            .or_else(|| self.str_map.get(s.as_ref()).copied())
     }
 }
 
@@ -2463,12 +2800,12 @@ struct FreshSst<'a> {
 impl<'a> FreshSst<'a> {
     fn map_for(&self, sheet: &Sheet) -> SheetSstLookup<'_> {
         if sheet.len() < 16_384 {
-            SheetSstLookup::Fx {
+            SheetSstLookup {
                 str_map: &self.indices,
                 ptr_map: &self.indices_ptr,
             }
         } else {
-            SheetSstLookup::Fx {
+            SheetSstLookup {
                 str_map: &self.large_indices,
                 ptr_map: &self.large_indices_ptr,
             }
@@ -3195,6 +3532,74 @@ fn format_xf_xml(
     }
 }
 
+/// Contiguous XML string interner that stores all unique elements in one pre-sized `String`
+/// buffer and indexes them by 64-bit FxHash + byte span (zero per-element `String` allocations).
+struct XmlInternPool {
+    buf: String,
+    spans: Vec<(u32, u32)>,
+    index: FxHashMap<u64, u16>,
+    overflow: Vec<(u64, u16)>,
+}
+
+impl XmlInternPool {
+    fn with_capacity(buf_cap: usize, item_cap: usize) -> Self {
+        let mut index = FxHashMap::default();
+        index.reserve(item_cap);
+        Self {
+            buf: String::with_capacity(buf_cap),
+            spans: Vec::with_capacity(item_cap),
+            index,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn hash_str(s: &str) -> u64 {
+        let mut h = FxHasher::default();
+        h.write(s.as_bytes());
+        h.finish()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn intern(&mut self, s: &str, limit_err: &str) -> Result<u16> {
+        let h = Self::hash_str(s);
+        if let Some(&id) = self.index.get(&h) {
+            let (a, b) = self.spans[usize::from(id)];
+            if &self.buf[a as usize..b as usize] == s {
+                return Ok(id);
+            }
+            for &(oh, oid) in &self.overflow {
+                if oh == h {
+                    let (oa, ob) = self.spans[usize::from(oid)];
+                    if &self.buf[oa as usize..ob as usize] == s {
+                        return Ok(oid);
+                    }
+                }
+            }
+            let id = u16::try_from(self.spans.len()).context(limit_err.to_owned())?;
+            ensure!(id < 65_490, "{limit_err}");
+            let start = self.buf.len() as u32;
+            self.buf.push_str(s);
+            let end = self.buf.len() as u32;
+            self.spans.push((start, end));
+            self.overflow.push((h, id));
+            return Ok(id);
+        }
+        let id = u16::try_from(self.spans.len()).context(limit_err.to_owned())?;
+        ensure!(id < 65_490, "{limit_err}");
+        let start = self.buf.len() as u32;
+        self.buf.push_str(s);
+        let end = self.buf.len() as u32;
+        self.spans.push((start, end));
+        self.index.insert(h, id);
+        Ok(id)
+    }
+}
+
 struct FreshStyles {
     sid_to_xf: Vec<Option<u16>>,
     xml: Vec<u8>,
@@ -3241,27 +3646,30 @@ impl FreshStyles {
             .and_then(extract_dxfs_slice)
             .unwrap_or("<dxfs count=\"0\"/>");
 
-        let mut num_fmts: Vec<(u16, String)> = Vec::new();
-        let mut num_fmt_map: HashMap<String, u16> = HashMap::new();
+        let active_count = used.iter().filter(|&&u| u).count();
+        let mut num_fmts_xml = String::new();
+        let mut num_fmt_count = 0usize;
+        let mut num_fmt_map: FxHashMap<&str, u16> = FxHashMap::default();
         let mut next_num_fmt_id: u16 = 164;
 
-        let default_font =
-            "<font><sz val=\"11\"/><color rgb=\"FF000000\"/><name val=\"Calibri\"/></font>"
-                .to_owned();
-        let mut fonts: Vec<String> = vec![default_font.clone()];
-        let mut font_map: HashMap<String, u16> = HashMap::from([(default_font, 0)]);
+        let mut fonts = XmlInternPool::with_capacity(512, active_count.min(64).max(8));
+        fonts.intern(
+            "<font><sz val=\"11\"/><color rgb=\"FF000000\"/><name val=\"Calibri\"/></font>",
+            "字体数量超限",
+        )?;
 
-        let fill_none = "<fill><patternFill patternType=\"none\"/></fill>".to_owned();
-        let fill_gray = "<fill><patternFill patternType=\"gray125\"/></fill>".to_owned();
-        let mut fills: Vec<String> = vec![fill_none.clone(), fill_gray.clone()];
-        let mut fill_map: HashMap<String, u16> = HashMap::from([(fill_none, 0), (fill_gray, 1)]);
+        let mut fills = XmlInternPool::with_capacity(active_count.min(4096) * 84 + 128, active_count.min(4096).max(8));
+        fills.intern("<fill><patternFill patternType=\"none\"/></fill>", "填充数量超限")?;
+        fills.intern("<fill><patternFill patternType=\"gray125\"/></fill>", "填充数量超限")?;
 
-        let border_none = "<border><left/><right/><top/><bottom/><diagonal/></border>".to_owned();
-        let mut borders: Vec<String> = vec![border_none.clone()];
-        let mut border_map: HashMap<String, u16> = HashMap::from([(border_none, 0)]);
+        let mut borders = XmlInternPool::with_capacity(256, active_count.min(64).max(8));
+        borders.intern(
+            "<border><left/><right/><top/><bottom/><diagonal/></border>",
+            "边框数量超限",
+        )?;
 
-        let active_count = used.iter().filter(|&&u| u).count();
-        let mut cell_xfs: Vec<String> = Vec::with_capacity(active_count);
+        let mut cell_xfs_xml = String::with_capacity(active_count * 96);
+        let mut cell_xfs_count = 0usize;
         let mut sid_to_xf: Vec<Option<u16>> = vec![None; style_count.max(1)];
         let mut xf_to_sid: HashMap<u16, u16> = HashMap::with_capacity(active_count);
 
@@ -3280,63 +3688,36 @@ impl FreshStyles {
                 0
             } else if st.format == "@" {
                 49
-            } else if let Some(&id) = num_fmt_map.get(&st.format) {
+            } else if let Some(&id) = num_fmt_map.get(st.format.as_str()) {
                 id
             } else {
                 let id = next_num_fmt_id;
                 next_num_fmt_id = next_num_fmt_id.checked_add(1).context("数字格式数量超限")?;
-                num_fmt_map.insert(st.format.clone(), id);
+                num_fmt_map.insert(st.format.as_str(), id);
                 let escaped = encode_xml_attr(&st.format);
-                num_fmts.push((
-                    id,
-                    format!("<numFmt numFmtId=\"{id}\" formatCode=\"{escaped}\"/>"),
-                ));
+                let _ = write!(
+                    num_fmts_xml,
+                    "<numFmt numFmtId=\"{id}\" formatCode=\"{escaped}\"/>"
+                );
+                num_fmt_count += 1;
                 id
             };
 
             // 2. Font
             format_font_xml(st, &theme, "", &mut scratch);
-            let font_id = if let Some(&id) = font_map.get(&scratch) {
-                id
-            } else {
-                let id = u16::try_from(fonts.len()).context("字体数量超限")?;
-                ensure!(id < 65_490, "字体数量超限");
-                let owned = scratch.clone();
-                font_map.insert(owned.clone(), id);
-                fonts.push(owned);
-                id
-            };
+            let font_id = fonts.intern(&scratch, "字体数量超限")?;
 
             // 3. Fill
             let eff_pat = wb.styles.effective_pattern_of(sid);
-            let fill_id = if format_fill_xml(st, &theme, eff_pat.as_deref(), "", &mut scratch)
-            {
-                if let Some(&id) = fill_map.get(&scratch) {
-                    id
-                } else {
-                    let id = u16::try_from(fills.len()).context("填充数量超限")?;
-                    ensure!(id < 65_490, "填充数量超限");
-                    let owned = scratch.clone();
-                    fill_map.insert(owned.clone(), id);
-                    fills.push(owned);
-                    id
-                }
+            let fill_id = if format_fill_xml(st, &theme, eff_pat.as_deref(), "", &mut scratch) {
+                fills.intern(&scratch, "填充数量超限")?
             } else {
                 0
             };
 
             // 4. Border
             let border_id = if format_border_xml(st, wb.styles.diag_of(sid), "", &mut scratch) {
-                if let Some(&id) = border_map.get(&scratch) {
-                    id
-                } else {
-                    let id = u16::try_from(borders.len()).context("边框数量超限")?;
-                    ensure!(id < 65_490, "边框数量超限");
-                    let owned = scratch.clone();
-                    border_map.insert(owned.clone(), id);
-                    borders.push(owned);
-                    id
-                }
+                borders.intern(&scratch, "边框数量超限")?
             } else {
                 0
             };
@@ -3353,49 +3734,40 @@ impl FreshStyles {
                 &mut scratch,
             );
 
-            let xf = u16::try_from(cell_xfs.len()).context("单元格样式数量超限")?;
+            let xf = u16::try_from(cell_xfs_count).context("单元格样式数量超限")?;
             ensure!(xf < 65_490, "单元格样式数量超限");
-            cell_xfs.push(scratch.clone());
+            cell_xfs_xml.push_str(&scratch);
+            cell_xfs_count += 1;
             sid_to_xf[sid_idx] = Some(xf);
             xf_to_sid.insert(xf, sid);
         }
 
         let est = 512
-            + num_fmts.len() * 48
-            + fonts.len() * 88
-            + fills.len() * 88
-            + borders.len() * 96
-            + cell_xfs.len() * 96
+            + num_fmts_xml.len()
+            + fonts.buf.len()
+            + fills.buf.len()
+            + borders.buf.len()
+            + cell_xfs_xml.len()
             + dxfs_xml.len();
         let mut xml = String::with_capacity(est);
         xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
-        if !num_fmts.is_empty() {
-            let _ = write!(xml, "<numFmts count=\"{}\">", num_fmts.len());
-            for (_, tag) in &num_fmts {
-                xml.push_str(tag);
-            }
+        if num_fmt_count > 0 {
+            let _ = write!(xml, "<numFmts count=\"{num_fmt_count}\">");
+            xml.push_str(&num_fmts_xml);
             xml.push_str("</numFmts>");
         }
         let _ = write!(xml, "<fonts count=\"{}\">", fonts.len());
-        for f in &fonts {
-            xml.push_str(f);
-        }
+        xml.push_str(&fonts.buf);
         xml.push_str("</fonts>");
         let _ = write!(xml, "<fills count=\"{}\">", fills.len());
-        for f in &fills {
-            xml.push_str(f);
-        }
+        xml.push_str(&fills.buf);
         xml.push_str("</fills>");
         let _ = write!(xml, "<borders count=\"{}\">", borders.len());
-        for b in &borders {
-            xml.push_str(b);
-        }
+        xml.push_str(&borders.buf);
         xml.push_str("</borders>");
         xml.push_str("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
-        let _ = write!(xml, "<cellXfs count=\"{}\">", cell_xfs.len());
-        for x in &cell_xfs {
-            xml.push_str(x);
-        }
+        let _ = write!(xml, "<cellXfs count=\"{cell_xfs_count}\">");
+        xml.push_str(&cell_xfs_xml);
         xml.push_str("</cellXfs>");
         xml.push_str("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
         xml.push_str(dxfs_xml);
@@ -3418,6 +3790,7 @@ impl FreshStyles {
 struct StyleSection {
     tag_name: String,
     existing: usize,
+    existing_ranges: Vec<Range<usize>>,
     count_range: Option<Range<usize>>,
     open_end_gt: usize,
     close_start: usize,
@@ -3425,18 +3798,61 @@ struct StyleSection {
     present: bool,
     insert_if_missing: usize,
     added: Vec<String>,
-    lookup: HashMap<String, u16>,
+    lookup: Option<FxHashMap<String, u16>>,
 }
 
 impl StyleSection {
-    fn intern(&mut self, item: String, limit_err: &str) -> Result<u16> {
-        if let Some(&id) = self.lookup.get(&item) {
+    fn intern(&mut self, original: &str, item: &str, limit_err: &str) -> Result<u16> {
+        if let Some(lookup) = self.lookup.as_mut() {
+            if let Some(&id) = lookup.get(item) {
+                return Ok(id);
+            }
+            let id = u16::try_from(self.existing + self.added.len()).context(limit_err.to_owned())?;
+            ensure!(id < 65_490, "{limit_err}");
+            let owned = item.to_owned();
+            lookup.insert(owned.clone(), id);
+            self.added.push(owned);
+            return Ok(id);
+        }
+        if self.added.len() < 3 {
+            for (j, prev) in self.added.iter().enumerate() {
+                if prev == item {
+                    return u16::try_from(self.existing + j).context(limit_err.to_owned());
+                }
+            }
+            let item_len = item.len();
+            for (i, r) in self.existing_ranges.iter().enumerate() {
+                if r.len() == item_len && &original[r.clone()] == item {
+                    return u16::try_from(i).context(limit_err.to_owned());
+                }
+            }
+            let id = u16::try_from(self.existing + self.added.len()).context(limit_err.to_owned())?;
+            ensure!(id < 65_490, "{limit_err}");
+            self.added.push(item.to_owned());
+            return Ok(id);
+        }
+        let mut map = FxHashMap::default();
+        map.reserve(self.existing_ranges.len() + self.added.len() + 8);
+        for (i, r) in self.existing_ranges.iter().enumerate() {
+            if let Ok(idx) = u16::try_from(i) {
+                map.entry(original[r.clone()].to_owned()).or_insert(idx);
+            }
+        }
+        for (j, prev) in self.added.iter().enumerate() {
+            if let Ok(idx) = u16::try_from(self.existing + j) {
+                map.entry(prev.clone()).or_insert(idx);
+            }
+        }
+        if let Some(&id) = map.get(item) {
+            self.lookup = Some(map);
             return Ok(id);
         }
         let id = u16::try_from(self.existing + self.added.len()).context(limit_err.to_owned())?;
         ensure!(id < 65_490, "{limit_err}");
-        self.lookup.insert(item.clone(), id);
-        self.added.push(item);
+        let owned = item.to_owned();
+        map.insert(owned.clone(), id);
+        self.lookup = Some(map);
+        self.added.push(owned);
         Ok(id)
     }
 
@@ -3533,6 +3949,7 @@ impl StyleAppender {
                 return Ok(StyleSection {
                     tag_name,
                     existing: 0,
+                    existing_ranges: Vec::new(),
                     count_range: None,
                     open_end_gt: insert_pos,
                     close_start: insert_pos,
@@ -3540,7 +3957,7 @@ impl StyleAppender {
                     present: false,
                     insert_if_missing: insert_pos,
                     added: Vec::new(),
-                    lookup: HashMap::new(),
+                    lookup: None,
                 });
             };
             let range = node.range();
@@ -3562,16 +3979,12 @@ impl StyleAppender {
                 (gt, close_tag_start)
             };
             let mut existing = 0usize;
-            let mut lookup = HashMap::new();
+            let mut existing_ranges = Vec::new();
             for ch in node
                 .children()
                 .filter(|n| n.is_element() && n.tag_name().name() == child_local)
             {
-                if let Ok(idx) = u16::try_from(existing) {
-                    lookup
-                        .entry(original[ch.range()].to_owned())
-                        .or_insert(idx);
-                }
+                existing_ranges.push(ch.range());
                 existing += 1;
             }
             let actual_tag_name = raw
@@ -3584,6 +3997,7 @@ impl StyleAppender {
             Ok(StyleSection {
                 tag_name: actual_tag_name,
                 existing,
+                existing_ranges,
                 count_range,
                 open_end_gt,
                 close_start,
@@ -3591,7 +4005,7 @@ impl StyleAppender {
                 present: true,
                 insert_if_missing: range.start,
                 added: Vec::new(),
-                lookup,
+                lookup: None,
             })
         };
 
@@ -3720,7 +4134,9 @@ impl StyleAppender {
 
         // 2. Font
         format_font_xml(st, &theme, &self.prefix, &mut self.scratch);
-        let font_id = self.fonts.intern(self.scratch.clone(), "字体数量超限")?;
+        let font_id = self
+            .fonts
+            .intern(&self.original, &self.scratch, "字体数量超限")?;
 
         // 3. Fill
         let eff_pat = wb.styles.effective_pattern_of(sid);
@@ -3731,7 +4147,8 @@ impl StyleAppender {
             &self.prefix,
             &mut self.scratch,
         ) {
-            self.fills.intern(self.scratch.clone(), "填充数量超限")?
+            self.fills
+                .intern(&self.original, &self.scratch, "填充数量超限")?
         } else {
             0
         };
@@ -3743,7 +4160,8 @@ impl StyleAppender {
             &self.prefix,
             &mut self.scratch,
         ) {
-            self.borders.intern(self.scratch.clone(), "边框数量超限")?
+            self.borders
+                .intern(&self.original, &self.scratch, "边框数量超限")?
         } else {
             0
         };
@@ -3761,7 +4179,7 @@ impl StyleAppender {
         );
         let xf = self
             .cell_xfs
-            .intern(self.scratch.clone(), "单元格样式数量超限")?;
+            .intern(&self.original, &self.scratch, "单元格样式数量超限")?;
         self.sid_cache.insert(sid, xf);
         Ok(xf)
     }
@@ -4101,16 +4519,22 @@ fn write_value_buf(
                     return Ok(());
                 }
                 Value::Text(s) => {
-                    if s.unpaired_units().is_none() && let Some(sst_idx) = sst.and_then(|m| m.get_arc(s)) {
+                    if s.unpaired_units().is_none() {
                         buf.extend_from_slice(b"<c r=\"");
                         push_a1(buf, key.row, key.col);
                         if let Some(xf) = xf {
                             buf.extend_from_slice(b"\" s=\"");
                             push_u16(buf, xf);
                         }
-                        buf.extend_from_slice(b"\" t=\"s\"><v>");
-                        push_u32(buf, sst_idx);
-                        buf.extend_from_slice(b"</v></c>");
+                        if let Some(sst_idx) = sst.and_then(|m| m.get_arc(s)) {
+                            buf.extend_from_slice(b"\" t=\"s\"><v>");
+                            push_u32(buf, sst_idx);
+                            buf.extend_from_slice(b"</v></c>");
+                        } else {
+                            buf.extend_from_slice(b"\" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+                            push_xstring_xml_bytes(buf, s.as_ref());
+                            buf.extend_from_slice(b"</t></is></c>");
+                        }
                         return Ok(());
                     }
                 }
@@ -4177,7 +4601,11 @@ fn write_value_buf(
                     buf.extend_from_slice(b"\" t=\"str\">");
                     push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, formula_names);
                     buf.extend_from_slice(b"<v>");
-                    buf.extend_from_slice(encode_cell_text_xml(s).as_bytes());
+                    if s.unpaired_units().is_none() {
+                        push_xstring_xml_bytes(buf, s.as_ref());
+                    } else {
+                        buf.extend_from_slice(encode_cell_text_xml(s).as_bytes());
+                    }
                     buf.extend_from_slice(b"</v></c>");
                 }
             }
@@ -4254,7 +4682,7 @@ fn write_value_buf(
                 if s.unpaired_units().is_some() {
                     buf.extend_from_slice(start.as_bytes());
                     write!(buf, " t=\"str\"><{prefix}v>{}</{prefix}v></{prefix}c>", encode_cell_text_xml(s))?;
-                } else if let Some(sst_idx) = sst.and_then(|m| m.get_arc(s).or_else(|| m.get_str(text))) {
+                } else if let Some(sst_idx) = sst.and_then(|m| m.get_arc(s)) {
                     buf.extend_from_slice(start.as_bytes());
                     write!(buf, " t=\"s\"><{prefix}v>{sst_idx}</{prefix}v></{prefix}c>")?;
                 } else {
@@ -5382,9 +5810,9 @@ impl Write for DeflatedSheetBand {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
-/// Build a single-entry ZIP in memory for a large worksheet (including styled, row-height,
-/// hidden-row, and outline-level sheets!) by parallelizing BOTH XML serialization and raw
-/// RFC 1951 deflate across CPU cores. Returns `Ok(None)` if the sheet is small or has template rows.
+/// Build pre-compressed RFC 1951 deflate chunks in memory for a large worksheet (including styled,
+/// row-height, hidden-row, and outline-level sheets!) by parallelizing BOTH XML serialization and
+/// raw deflate across CPU cores. Returns `Ok(None)` if the sheet is small or has template rows.
 pub(super) fn write_sheet_parallel_zip(
     part: &str,
     shell: &str,
@@ -5392,8 +5820,8 @@ pub(super) fn write_sheet_parallel_zip(
     sst: Option<SheetSstLookup<'_>>,
     direct_xf: &[Option<u16>],
     formula_names: &crate::FormulaNames,
-) -> Result<Option<(Vec<u8>, Option<(u32, u64)>)>> {
-    write_sheet_parallel_zip_bands(part, shell, sheet, sst, direct_xf, formula_names, 8)
+) -> Result<Option<(PrecompressedEntry, Option<(u32, u64)>)>> {
+    write_sheet_parallel_zip_bands(part, shell, sheet, sst, direct_xf, formula_names, 16)
 }
 
 pub(super) fn write_sheet_parallel_zip_bands(
@@ -5404,7 +5832,7 @@ pub(super) fn write_sheet_parallel_zip_bands(
     direct_xf: &[Option<u16>],
     formula_names: &crate::FormulaNames,
     max_bands: usize,
-) -> Result<Option<(Vec<u8>, Option<(u32, u64)>)>> {
+) -> Result<Option<(PrecompressedEntry, Option<(u32, u64)>)>> {
     write_sheet_parallel_zip_bands_with_orig_xf(
         part,
         shell,
@@ -5421,7 +5849,7 @@ pub(super) fn write_sheet_parallel_zip_bands(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
-    part: &str,
+    _part: &str,
     shell: &str,
     sheet: &Sheet,
     sst: Option<SheetSstLookup<'_>>,
@@ -5431,7 +5859,7 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
     max_bands: usize,
     cm_index: Option<u32>,
     update_col_styles: bool,
-) -> Result<Option<(Vec<u8>, Option<(u32, u64)>)>> {
+) -> Result<Option<(PrecompressedEntry, Option<(u32, u64)>)>> {
     let est_work = sheet_estimated_work(sheet);
     if est_work < 32_768 {
         return Ok(None);
@@ -5572,8 +6000,14 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
         band.append(sd_close_ref)?;
         band.append(footer.as_bytes())?;
         let (comp, crc, raw_len, frag_ok) = band.finish(true)?;
-        let mini = build_single_entry_zip(part, crc, raw_len, &[comp])?;
-        return Ok(Some((mini, (shell_ok && frag_ok).then_some((crc, raw_len)))));
+        return Ok(Some((
+            PrecompressedEntry {
+                crc,
+                uncompressed_size: raw_len,
+                chunks: vec![comp],
+            },
+            (shell_ok && frag_ok).then_some((crc, raw_len)),
+        )));
     }
 
     let first_page_row = (top / crate::store::PAGE_ROWS) * crate::store::PAGE_ROWS;
@@ -5617,8 +6051,14 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
         band.append(sd_close_ref)?;
         band.append(footer.as_bytes())?;
         let (comp, crc, raw_len, frag_ok) = band.finish(true)?;
-        let mini = build_single_entry_zip(part, crc, raw_len, &[comp])?;
-        return Ok(Some((mini, (shell_ok && frag_ok).then_some((crc, raw_len)))));
+        return Ok(Some((
+            PrecompressedEntry {
+                crc,
+                uncompressed_size: raw_len,
+                chunks: vec![comp],
+            },
+            (shell_ok && frag_ok).then_some((crc, raw_len)),
+        )));
     }
 
     let num_bands = bands.len();
@@ -5675,8 +6115,14 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
         total_len += raw_len;
         comp_slices.push(comp);
     }
-    let mini = build_single_entry_zip(part, total_crc, total_len, &comp_slices)?;
-    Ok(Some((mini, all_ok.then_some((total_crc, total_len)))))
+    Ok(Some((
+        PrecompressedEntry {
+            crc: total_crc,
+            uncompressed_size: total_len,
+            chunks: comp_slices,
+        },
+        all_ok.then_some((total_crc, total_len)),
+    )))
 }
 
 /// Write a brand-new plain (unstyled, feature-free) worksheet directly for `xlsx_delta`.
@@ -5778,11 +6224,13 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
     let fresh_styles = FreshStyles::build(None, wb, &ordered_sheets)?;
     let direct_xf = fresh_styles.sid_to_xf.as_slice();
     let fresh_sst = FreshSst::build(None, &ordered_sheets)?;
+    let fresh_audit = crate::audit::build_fresh_audit_parts(wb)?;
     let (ct, root_rels, wb_xml, wb_rels) = build_fresh_package_xmls(
         wb,
         &sheet_names,
         fresh_sst.is_some(),
         dynamic,
+        fresh_audit.is_some(),
         full_calc,
         true,
     )?;
@@ -5809,7 +6257,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         shells.push(direct_sheet_shell_xml(sheet, idx == 0, formula_names_ref)?);
     }
 
-    let mut parallel_minis: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut parallel_precomp: HashMap<String, PrecompressedEntry> = HashMap::new();
     let mut parallel_parts: HashMap<String, tempfile::TempPath> = HashMap::new();
     let mut large_jobs: Vec<(String, &str, &Sheet, usize)> = Vec::new();
     let mut small_jobs: Vec<(String, &str, &Sheet)> = Vec::new();
@@ -5830,7 +6278,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         let next_job = std::sync::atomic::AtomicUsize::new(0);
         let sst_ref = fresh_sst.as_ref();
         let results: std::sync::Mutex<
-            Vec<Result<(usize, Option<(Vec<u8>, Option<(u32, u64)>)>)>>,
+            Vec<Result<(usize, Option<(PrecompressedEntry, Option<(u32, u64)>)>)>>,
         > = std::sync::Mutex::new(Vec::with_capacity(large_jobs.len()));
         crate::formula::pool::run_parallel(workers, |_| loop {
             let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5853,24 +6301,24 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         for item in results.into_inner().unwrap() {
             let (idx, opt) = item?;
             let (part, shell, sheet, _) = &large_jobs[idx];
-            if let Some((mini, sig)) = opt {
+            if let Some((entry, sig)) = opt {
                 if let Some(s) = sig {
                     trusted_parts.insert(part.clone(), s);
                 }
-                parallel_minis.insert(part.clone(), mini);
+                parallel_precomp.insert(part.clone(), entry);
             } else {
                 small_jobs.push((part.clone(), *shell, *sheet));
             }
         }
     } else if let Some((part, shell, sheet, _)) = large_jobs.pop() {
         let sheet_sst = fresh_sst.as_ref().map(|s| s.map_for(sheet));
-        if let Some((mini, sig)) =
+        if let Some((entry, sig)) =
             write_sheet_parallel_zip(&part, shell, sheet, sheet_sst, direct_xf, formula_names_ref)?
         {
             if let Some(s) = sig {
                 trusted_parts.insert(part.clone(), s);
             }
-            parallel_minis.insert(part, mini);
+            parallel_precomp.insert(part, entry);
         } else {
             small_jobs.push((part, shell, sheet));
         }
@@ -5951,9 +6399,8 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         out.write_all(super::dynamic::METADATA.as_bytes())?;
     }
     for ((part, sheet), shell) in ordered_sheets.iter().copied().zip(shells.iter()) {
-        if let Some(mini) = parallel_minis.remove(part) {
-            let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
-            out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+        if let Some(entry) = parallel_precomp.remove(part) {
+            entry.write_to(&mut out, part)?;
         } else if let Some(tp) = parallel_parts.remove(part) {
             let mut part_zip = ZipArchive::new(File::open(&tp)?)?;
             out.raw_copy_file(part_zip.by_index_raw(0)?)?;
@@ -5967,6 +6414,18 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
             }
         }
     }
+    if let Some(audit) = &fresh_audit {
+        out.start_file("customXml/cellanAudit.xml", meta_opts)?;
+        out.write_all(&audit.audit_xml)?;
+        out.start_file("customXml/cellanAuditProps.xml", meta_opts)?;
+        out.write_all(&audit.props_xml)?;
+        out.start_file("customXml/_rels/cellanAudit.xml.rels", meta_opts)?;
+        out.write_all(&audit.item_rels_xml)?;
+        if !audit.custom_props_xml.is_empty() {
+            out.start_file("docProps/custom.xml", meta_opts)?;
+            out.write_all(&audit.custom_props_xml)?;
+        }
+    }
     out.finish()?.flush()?;
     Ok(FreshResult {
         styles: Some(fresh_styles.saved),
@@ -5974,6 +6433,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         handled_layout_sheets: HashSet::new(),
         handled_filter_sheets: HashSet::new(),
         handled_freeze_sheets: HashSet::new(),
+        handled_audit: true,
     })
 }
 
@@ -6033,6 +6493,7 @@ pub(super) fn write(
     // parallelism for remaining sheets!
     let formula_names = crate::collect_formula_names(wb);
     let formula_names_ref = &formula_names;
+    let mut parallel_precomp: HashMap<String, PrecompressedEntry> = HashMap::new();
     let mut parallel_minis: HashMap<String, Vec<u8>> = HashMap::new();
     let mut parallel_parts: HashMap<String, tempfile::TempPath> = HashMap::new();
     let mut small_jobs: Vec<(String, String, &Sheet)> = Vec::new();
@@ -6056,7 +6517,7 @@ pub(super) fn write(
                 let inner_bands = (avail / large_jobs.len()).max(2);
                 let next_job = std::sync::atomic::AtomicUsize::new(0);
                 let results: std::sync::Mutex<
-                    Vec<Result<(usize, Option<(Vec<u8>, Option<(u32, u64)>)>)>>,
+                    Vec<Result<(usize, Option<(PrecompressedEntry, Option<(u32, u64)>)>)>>,
                 > = std::sync::Mutex::new(Vec::with_capacity(large_jobs.len()));
                 crate::formula::pool::run_parallel(workers, |_| loop {
                     let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6075,23 +6536,24 @@ pub(super) fn write(
                     .map(|opt| (idx, opt));
                     results.lock().unwrap().push(one);
                 });
-                let mut outcomes = vec![None; large_jobs.len()];
+                let mut outcomes: Vec<Option<(PrecompressedEntry, Option<(u32, u64)>)>> =
+                    (0..large_jobs.len()).map(|_| None).collect();
                 for item in results.into_inner().unwrap() {
                     let (idx, opt) = item?;
                     outcomes[idx] = opt;
                 }
                 for ((part, shell, sheet, _), opt) in large_jobs.into_iter().zip(outcomes) {
-                    if let Some((mini, sig)) = opt {
+                    if let Some((entry, sig)) = opt {
                         if let Some(s) = sig {
                             trusted_parts.insert(part.clone(), s);
                         }
-                        parallel_minis.insert(part, mini);
+                        parallel_precomp.insert(part, entry);
                     } else {
                         small_jobs.push((part, shell, sheet));
                     }
                 }
             } else if let Some((part, shell, sheet, _)) = large_jobs.pop() {
-                if let Some((mini, sig)) = write_sheet_parallel_zip(
+                if let Some((entry, sig)) = write_sheet_parallel_zip(
                     &part,
                     &shell,
                     sheet,
@@ -6102,7 +6564,7 @@ pub(super) fn write(
                     if let Some(s) = sig {
                         trusted_parts.insert(part.clone(), s);
                     }
-                    parallel_minis.insert(part, mini);
+                    parallel_precomp.insert(part, entry);
                 } else {
                     small_jobs.push((part, shell, sheet));
                 }
@@ -6200,7 +6662,9 @@ pub(super) fn write(
     for i in 0..zip.len() {
         let part = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
         if let Some(sheet) = sheets.remove(part.as_str()) {
-            if let Some(mini) = parallel_minis.remove(&part) {
+            if let Some(entry) = parallel_precomp.remove(&part) {
+                entry.write_to(&mut out, &part)?;
+            } else if let Some(mini) = parallel_minis.remove(&part) {
                 let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
                 out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
             } else if let Some(tp) = parallel_parts.remove(&part) {
@@ -6210,11 +6674,10 @@ pub(super) fn write(
                 let shell = super::read_zip_text(&mut zip, &part)?;
                 let sheet_sst = sst_ref.map(|s| s.map_for(sheet));
                 if let Some(dxf) = direct_xf
-                    && let Some((mini, sig)) =
+                    && let Some((entry, sig)) =
                         write_sheet_parallel_zip(&part, &shell, sheet, sheet_sst, dxf, formula_names_ref)?
                 {
-                    let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
-                    out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+                    entry.write_to(&mut out, &part)?;
                     if let Some(s) = sig {
                         trusted_parts.insert(part, s);
                     }
@@ -6310,6 +6773,7 @@ pub(super) fn write(
         handled_layout_sheets: HashSet::new(),
         handled_filter_sheets: HashSet::new(),
         handled_freeze_sheets: HashSet::new(),
+        handled_audit: false,
     })
 }
 
@@ -6532,7 +6996,7 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
     })
 }
 
-fn xml_contains_group_function(xml: &str) -> bool {
+pub(super) fn xml_contains_group_function(xml: &str) -> bool {
     // Scan only identifiers immediately preceding a call, including mixed case.
     xml.match_indices('(').any(|(i, _)| {
         let prefix = xml[..i].trim_end().as_bytes();
@@ -6617,7 +7081,7 @@ fn try_parallel_rebuild_from_clean_shell(
     formula_names: &crate::FormulaNames,
     style_appender: &mut Option<StyleAppender>,
     base_styles_xml: &mut Option<String>,
-) -> Result<Option<(Vec<u8>, Option<(u32, u64)>, bool, bool, bool)>> {
+) -> Result<Option<(PrecompressedEntry, Option<(u32, u64)>, bool, bool, bool)>> {
     if sheet.source_part.as_deref() != Some(part)
         || sheet.source_needs_dom_repair
         || !sheet.arrays.is_empty()
@@ -6868,7 +7332,7 @@ fn try_parallel_rebuild_from_clean_shell(
         None
     };
 
-    let Some((mini, sig)) = write_sheet_parallel_zip_bands_with_orig_xf(
+    let Some((entry, sig)) = write_sheet_parallel_zip_bands_with_orig_xf(
         part,
         &shell,
         sheet,
@@ -6876,7 +7340,7 @@ fn try_parallel_rebuild_from_clean_shell(
         &direct_xf,
         orig_xf_ctx.as_ref(),
         formula_names,
-        12,
+        16,
         cm_index,
         false,
     )?
@@ -6884,7 +7348,7 @@ fn try_parallel_rebuild_from_clean_shell(
         return Ok(None);
     };
 
-    Ok(Some((mini, sig, handled_layout, handled_filter, handled_freeze)))
+    Ok(Some((entry, sig, handled_layout, handled_filter, handled_freeze)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7345,6 +7809,15 @@ pub(super) fn rebuild_from_base(
         }
     }
 
+    let mut audit_new_parts: HashMap<String, Vec<u8>> = HashMap::new();
+    let handled_audit = crate::audit::plan_zip_audit_patch(
+        &mut zip,
+        wb,
+        &mut extra_parts,
+        &mut audit_new_parts,
+        &mut deleted_parts,
+    )?;
+
     // Lazily read xl/styles.xml only if a rebuilt sheet needs to intern a new style.
     let styles_existed = zip.index_for_name(STYLES_PART).is_some();
     let mut base_styles_xml = if styles_existed && !rebuild_ordered.is_empty() {
@@ -7365,6 +7838,7 @@ pub(super) fn rebuild_from_base(
     enum RebuiltZip {
         File(tempfile::TempPath),
         Mem(Vec<u8>),
+        Precomp(PrecompressedEntry),
     }
     let formula_names = crate::collect_formula_names(wb);
     let mut rebuilt_zips: HashMap<String, RebuiltZip> =
@@ -7375,7 +7849,7 @@ pub(super) fn rebuild_from_base(
     let mut handled_freeze_sheets: HashSet<u64> = HashSet::new();
     let mut fallback_jobs: Vec<(String, &Sheet)> = Vec::new();
     for (part, sheet) in rebuild_ordered {
-        if let Some((mini, sig, h_layout, h_filter, h_freeze)) = try_parallel_rebuild_from_clean_shell(
+        if let Some((entry, sig, h_layout, h_filter, h_freeze)) = try_parallel_rebuild_from_clean_shell(
             &part,
             wb,
             sheet,
@@ -7397,7 +7871,7 @@ pub(super) fn rebuild_from_base(
             if h_freeze {
                 handled_freeze_sheets.insert(sheet.identity);
             }
-            rebuilt_zips.insert(part, RebuiltZip::Mem(mini));
+            rebuilt_zips.insert(part, RebuiltZip::Precomp(entry));
             continue;
         }
         fallback_jobs.push((part, sheet));
@@ -7595,6 +8069,9 @@ pub(super) fn rebuild_from_base(
                     let mut part_zip = ZipArchive::new(std::io::Cursor::new(bytes))?;
                     out.raw_copy_file(part_zip.by_index_raw(0)?)?;
                 }
+                RebuiltZip::Precomp(entry) => {
+                    entry.write_to(&mut out, &part)?;
+                }
             }
             continue;
         }
@@ -7681,6 +8158,16 @@ pub(super) fn rebuild_from_base(
         out.start_file(super::dynamic::PART, opts)?;
         out.write_all(super::dynamic::METADATA.as_bytes())?;
     }
+    if !audit_new_parts.is_empty() {
+        let mut keys: Vec<String> = audit_new_parts.keys().cloned().collect();
+        keys.sort_unstable();
+        for name in keys {
+            if let Some(bytes) = audit_new_parts.remove(&name) {
+                out.start_file(&name, opts)?;
+                out.write_all(&bytes)?;
+            }
+        }
+    }
     out.finish()?.flush()?;
     drop(zip);
     temp.persist(target)?;
@@ -7691,6 +8178,7 @@ pub(super) fn rebuild_from_base(
         handled_layout_sheets,
         handled_filter_sheets,
         handled_freeze_sheets,
+        handled_audit,
     })
 }
 
@@ -8172,8 +8660,9 @@ mod tests {
             });
         }
         let shell = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
-        let (zip, signature) = write_sheet_parallel_zip("sheet.xml", shell, sheet, None, &[], &crate::FormulaNames::default())
+        let (entry, signature) = write_sheet_parallel_zip("sheet.xml", shell, sheet, None, &[], &crate::FormulaNames::default())
             .unwrap().expect("parallel bands");
+        let zip = entry.to_single_entry_zip("sheet.xml").unwrap();
         let mut xml = Vec::new();
         let mut archive = ZipArchive::new(Cursor::new(zip)).unwrap();
         archive.by_index(0).unwrap().read_to_end(&mut xml).unwrap();
@@ -8553,5 +9042,152 @@ mod tests {
             &[b"<worksheet><a/>", b"</worksheet>", b"   "],
             Some("worksheet"),
         ));
+    }
+
+    #[test]
+    fn inline_str_zero_alloc_roundtrip_matches_encode_xstring_xml() {
+        let samples = [
+            "plain ascii 123",
+            "  leading and trailing spaces  ",
+            "中文与Emoji🚀表头",
+            "A & B < C > D \"E\" 'F'",
+            "literal _x0041_ and _x000D_ and _x1a2B_ vs _x123_ and _xGGGG_",
+            "line1\nline2\tcol\r\nend",
+            "ctrl\x00\x07\x0B\x1F and nonchars \u{FFFE}\u{FFFF}",
+            "",
+        ];
+        for s in samples {
+            let mut fast = Vec::new();
+            push_xstring_xml_bytes(&mut fast, s);
+            let ref_xml = encode_xstring_xml(s);
+            assert_eq!(
+                std::str::from_utf8(&fast).unwrap(),
+                ref_xml.as_ref(),
+                "zero-alloc encoder mismatch for {s:?}"
+            );
+        }
+
+        // Roundtrip an actual large workbook (>16,384 cells so unique strings use inlineStr!)
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inline-str-roundtrip.xlsx");
+        let mut wb = Workbook::new_blank();
+        let bold = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..wb.styles.get(0).clone()
+        });
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..17_000u32 {
+                sh.set(r, 0, Cell { value: Value::Number(f64::from(r)), formula: None });
+            }
+            for (idx, &s) in samples.iter().enumerate() {
+                if s.is_empty() {
+                    continue;
+                }
+                let r = idx as u32;
+                sh.set(r, 1, Cell { value: Value::Text(s.into()), formula: None });
+                if idx % 2 == 0 {
+                    sh.set_style(r, 1, bold);
+                }
+            }
+            // Cached formula text value also exercises zero-alloc `push_xstring_xml_bytes`
+            sh.set(
+                10,
+                1,
+                Cell {
+                    value: Value::Text("formula & <tag> _x0041_".into()),
+                    formula: Some("=\"formula & <tag> _x0041_\"".into()),
+                },
+            );
+        }
+        crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        let xml = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            xml.contains("t=\"inlineStr\""),
+            "unique strings on >16k-cell sheet must be emitted as inlineStr"
+        );
+        let loaded = crate::xlsx::load(&path).unwrap();
+        for (idx, &s) in samples.iter().enumerate() {
+            if s.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                loaded.sheets[0].value(idx as u32, 1),
+                Value::Text(s.into()),
+                "inlineStr roundtrip mismatch at row {idx}"
+            );
+        }
+        assert_eq!(
+            loaded.sheets[0].value(10, 1),
+            Value::Text("formula & <tag> _x0041_".into())
+        );
+    }
+
+    #[test]
+    fn chunked_single_zip_reader_and_passthrough_deflate_match_contiguous_zip() {
+        use std::io::{Cursor, Read};
+        let chunk_a = b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row>".repeat(12_000);
+        let chunk_b = b"<row r=\"2\"><c r=\"A2\"><v>2</v></c></row>".repeat(12_000);
+        let chunk_c = b"</sheetData></worksheet>".to_vec();
+        let raw_slices: [&[u8]; 3] = [&chunk_a, &chunk_b, &chunk_c];
+
+        let mut total_crc = 0u32;
+        let mut total_len = 0u64;
+        let mut comp_chunks = Vec::new();
+        // Include an intentional empty chunk to exercise partition_point over zero-length spans.
+        comp_chunks.push(Vec::new());
+        for (i, slice) in raw_slices.iter().enumerate() {
+            let (comp, crc) = deflate_raw_chunk(slice, 2, i + 1 == raw_slices.len()).unwrap();
+            total_crc = if total_len == 0 {
+                crc
+            } else {
+                crc32_combine(total_crc, crc, slice.len() as u64)
+            };
+            total_len += slice.len() as u64;
+            comp_chunks.push(comp);
+        }
+
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+        write_precompressed_chunks_to(
+            &mut out,
+            "xl/worksheets/sheet1.xml",
+            total_crc,
+            total_len,
+            &comp_chunks,
+        )
+        .unwrap();
+        let mut za = ZipArchive::new(out.finish().unwrap()).unwrap();
+        let mut got = Vec::new();
+        za.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_end(&mut got).unwrap();
+        let mut expected = Vec::with_capacity(total_len as usize);
+        for s in raw_slices {
+            expected.extend_from_slice(s);
+        }
+        assert_eq!(got, expected);
+
+        // Verify persistent-pool passthrough parallel deflate on a >1.5 MiB payload.
+        let mut out2 = ZipWriter::new(Cursor::new(Vec::new()));
+        let sig = write_parallel_deflate_entry_passthrough(
+            &mut out2,
+            "xl/worksheets/sheet1.xml",
+            2,
+            Some(expected.len() as u64),
+            Some(4),
+            |w| {
+                w.write_all(&expected)?;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .flatten()
+        .unwrap();
+        assert_eq!(sig, (total_crc, total_len));
+        let mut za2 = ZipArchive::new(out2.finish().unwrap()).unwrap();
+        let mut got2 = Vec::new();
+        za2.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_end(&mut got2).unwrap();
+        assert_eq!(got2, expected);
     }
 }

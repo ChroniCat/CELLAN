@@ -586,6 +586,7 @@ pub(super) struct DeltaSummary {
     pub handled_freeze: bool,
     pub handled_filter: bool,
     pub handled_page: bool,
+    pub handled_audit: bool,
     pub handled_note_sheets: HashSet<u64>,
     pub trusted_parts: HashMap<String, (u32, u64)>,
 }
@@ -2111,25 +2112,185 @@ fn use_parallel_rewrite(changes: &Changes, sheet: &Sheet) -> bool {
     }
 }
 
-/// Rewrite dense changes in parallel,
+fn extract_ws_prefix(xml: &str) -> Option<(&str, String)> {
+    let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
+    let after_decl = if let Some(rest) = trimmed.strip_prefix("<?xml") {
+        let end_decl = rest.find("?>")?;
+        rest[end_decl + 2..].trim_start()
+    } else {
+        trimmed
+    };
+    let rest = after_decl.strip_prefix('<')?;
+    let name_end = rest
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')?;
+    let root_qname = &rest[..name_end];
+    if !rest
+        .as_bytes()
+        .get(name_end)
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    {
+        return None;
+    }
+    match root_qname.split_once(':') {
+        Some((p, "worksheet")) if !p.is_empty() => Some((root_qname, format!("{p}:"))),
+        None if root_qname == "worksheet" => Some((root_qname, String::new())),
+        _ => None,
+    }
+}
+
+fn is_non_canonical_numeric_v(v: &[u8]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let body = v.strip_prefix(b"-").unwrap_or(v);
+    if body.is_empty() {
+        return true;
+    }
+    if body[0] == b'+' {
+        return true;
+    }
+    if body.len() >= 2 && body[0] == b'0' && body[1].is_ascii_digit() {
+        return true;
+    }
+    if body.contains(&b'.')
+        && !body.contains(&b'e')
+        && !body.contains(&b'E')
+        && matches!(body.last().copied(), Some(b'0' | b'.'))
+    {
+        return true;
+    }
+    false
+}
+
+/// For large canonical clean-shell sheets (`>= 4 MiB` uncompressed), regenerating
+/// `<sheetData>` from the complete in-memory store across parallel bands eliminates
+/// single-threaded full-file inflate + stream patching while preserving the exact
+/// `<worksheet>` header/footer (`clean_shell`), SST `t="s"` indices, and original XFs.
+/// Non-canonical row XML (single-quoted attributes, explicit `t="n"`, comments/CDATA,
+/// trailing-zero numeric literals like `3.00`/`02.0`, missing `<?xml` or `<dimension`)
+/// stays on the verbatim surgical stream-patch path.
+fn can_parallel_rewrite_sparse_clean_sheet<R: std::io::Read + std::io::Seek>(
+    zip: &mut ZipArchive<R>,
+    part: &str,
+    raw_uncomp: u64,
+    sheet: &Sheet,
+    sst_exists: bool,
+) -> Result<bool> {
+    if raw_uncomp < 4 * 1024 * 1024 || sheet.len() < 32_768 {
+        return Ok(false);
+    }
+    let Some(source) = sheet.source_cells.as_ref() else {
+        return Ok(false);
+    };
+    let Some(cached_shell) = source.clean_shell.as_deref() else {
+        return Ok(false);
+    };
+    if sst_exists && source.sst_arcs.is_none() {
+        return Ok(false);
+    }
+    let trimmed = cached_shell.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with("<?xml") {
+        return Ok(false);
+    }
+    let Some((_, prefix)) = extract_ws_prefix(cached_shell) else {
+        return Ok(false);
+    };
+    let dim_needle = format!("<{prefix}dimension ");
+    if !cached_shell.contains(&dim_needle) {
+        return Ok(false);
+    }
+    let sd_empty = format!("<{prefix}sheetData/>");
+    let Some(sd_shell_pos) = cached_shell.find(&sd_empty) else {
+        return Ok(false);
+    };
+    // Peek only the header + first ~4 KiB of `<sheetData>` (~0.02 ms) without inflating
+    // the full 45+ MiB worksheet stream.
+    let peek_len = sd_shell_pos.saturating_add(4096).min(64 * 1024);
+    let mut head = Vec::with_capacity(peek_len);
+    {
+        let entry = zip.by_name(part)?;
+        entry.take(peek_len as u64).read_to_end(&mut head)?;
+    }
+    if super::sheets::utf16_encoding(&head).is_some() {
+        return Ok(false);
+    }
+    let sd_open = format!("<{prefix}sheetData>");
+    let Some(sd_pos) = head
+        .windows(sd_open.len())
+        .position(|w| w == sd_open.as_bytes())
+    else {
+        return Ok(false);
+    };
+    let sample = &head[sd_pos + sd_open.len()..];
+    if sample.is_empty() {
+        return Ok(false);
+    }
+    if contains_subslice_fast(sample, b"='")
+        || contains_subslice_fast(sample, b"t=\"n\"")
+        || contains_subslice_fast(sample, b"<!--")
+        || contains_subslice_fast(sample, b"<![")
+    {
+        return Ok(false);
+    }
+    let v_open = format!("<{prefix}v>");
+    let v_close = format!("</{prefix}v>");
+    let c_open = format!("<{prefix}c ");
+    let mut pos = 0usize;
+    while let Some(rel) = sample[pos..]
+        .windows(c_open.len())
+        .position(|w| w == c_open.as_bytes())
+    {
+        let cs = pos + rel;
+        let Some(gt_rel) = sample[cs..].iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let open_tag = &sample[cs..cs + gt_rel + 1];
+        let next_pos = cs + gt_rel + 1;
+        if open_tag.ends_with(b"/>") {
+            pos = next_pos;
+            continue;
+        }
+        if !contains_subslice_fast(open_tag, b" t=\"")
+            && sample[next_pos..].starts_with(v_open.as_bytes())
+        {
+            let vs = next_pos + v_open.len();
+            if let Some(ve_rel) = sample[vs..]
+                .windows(v_close.len())
+                .position(|w| w == v_close.as_bytes())
+            {
+                let v = &sample[vs..vs + ve_rel];
+                if is_non_canonical_numeric_v(v) {
+                    return Ok(false);
+                }
+                pos = vs + ve_rel + v_close.len();
+                continue;
+            }
+        }
+        pos = next_pos;
+    }
+    Ok(true)
+}
+
+/// Rewrite dense changes (or large canonical clean-shell sheets) in parallel,
 /// preserving base `<worksheet>` header/footer verbatim while generating & deflating `<sheetData>`
-/// across CPU cores via `fresh::write_sheet_parallel_zip`.
+/// across CPU cores via `fresh::write_sheet_parallel_zip_bands_with_orig_xf`.
 #[allow(clippy::too_many_arguments)]
 fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     zip: &mut ZipArchive<R>,
     part: &str,
+    raw_uncomp: u64,
     wb: &Workbook,
     sheet: &Sheet,
     changes: &Changes,
     sst_exists: bool,
     formula_names: &crate::FormulaNames,
     max_bands: usize,
-) -> Result<Option<(Vec<u8>, Option<(u32, u64)>, bool)>> {
+) -> Result<Option<(super::fresh::PrecompressedEntry, Option<(u32, u64)>, bool)>> {
     if wb.load_incomplete
         || sheet.source_needs_dom_repair
         || sheet.merges_dirty
         || sheet.rich_dirty
-        || !use_parallel_rewrite(changes, sheet)
         || !changes.styles.rows.is_empty()
         || !changes.styles.cols.is_empty()
         || !changes.styles.dynamic.is_empty()
@@ -2144,6 +2305,22 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         || !sheet.spill_shapes.is_empty()
         || !sheet.spilled.is_empty()
         || !sheet.rich.is_empty()
+    {
+        return Ok(None);
+    }
+    let dense = use_parallel_rewrite(changes, sheet);
+    let sparse_clean = if dense {
+        false
+    } else {
+        can_parallel_rewrite_sparse_clean_sheet(zip, part, raw_uncomp, sheet, sst_exists)?
+    };
+    if !dense && !sparse_clean {
+        return Ok(None);
+    }
+    if sheet.has_formulas()
+        && sheet
+            .formula_cells()
+            .any(|(_, c)| c.formula.as_deref().is_some_and(super::fresh::xml_contains_group_function))
     {
         return Ok(None);
     }
@@ -2171,6 +2348,18 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
             return Ok(None);
         }
         let n_styles = wb.styles.len().max(1);
+        let unchanged_prefix = map.original.unchanged_prefix_len(&wb.styles);
+        let all_old_unchanged = unchanged_prefix >= map.original.len();
+        let is_sid_unchanged = |sid: u16| -> bool {
+            let idx = usize::from(sid);
+            if idx < unchanged_prefix {
+                true
+            } else if all_old_unchanged || idx >= map.original.len() {
+                false
+            } else {
+                map.unchanged_slow(sid, &wb.styles)
+            }
+        };
         direct_xf.resize(n_styles, None);
         direct_xf[0] = Some(0);
         let mut any_ambiguous = false;
@@ -2183,7 +2372,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
                 any_ambiguous = true;
                 continue;
             };
-            if map.xf(sid, &wb.styles) != Some(xf) {
+            if !is_sid_unchanged(sid) {
                 if sid == 0 {
                     zero_ambiguous = true;
                 }
@@ -2227,8 +2416,10 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
                 canonical_xf_vec.resize(n_styles, None);
                 style_unchanged_vec.resize(n_styles, false);
                 for sid in 0..n_styles as u16 {
-                    style_unchanged_vec[usize::from(sid)] = map.unchanged(sid, &wb.styles);
-                    canonical_xf_vec[usize::from(sid)] = map.canonical_xf(sid, &wb.styles);
+                    let unch = is_sid_unchanged(sid);
+                    style_unchanged_vec[usize::from(sid)] = unch;
+                    canonical_xf_vec[usize::from(sid)] =
+                        unch.then(|| map.canonical_xfs.get(&sid).copied()).flatten();
                 }
                 let mut missing = false;
                 for (key, &sid) in sheet.styles.iter() {
@@ -2280,8 +2471,9 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     // zero-decompression `clean_shell` path and the decompressed fallback path keep
     // unchanged text cells as compact `<c t="s"><v>idx</v></c>` instead of bloating
     // into `<is><t>...</t></is>`.
-    let mut str_map: HashMap<&str, u32> = HashMap::new();
-    let mut ptr_map: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut str_map: super::fresh::FxHashMap<&str, u32> = super::fresh::FxHashMap::default();
+    let mut ptr_map: super::fresh::FxHashMap<(usize, usize), u32> =
+        super::fresh::FxHashMap::default();
     let sst_arcs = sheet
         .source_cells
         .as_ref()
@@ -2294,37 +2486,10 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
             ptr_map.insert((arc.as_ptr() as usize, arc.len()), id);
             str_map.entry(arc.as_ref()).or_insert(id);
         }
-        Some(super::fresh::SheetSstLookup::from_maps(&str_map, &ptr_map))
+        Some(super::fresh::SheetSstLookup::from_fx_maps(&str_map, &ptr_map))
     } else {
         None
     };
-
-    fn extract_ws_prefix(xml: &str) -> Option<(&str, String)> {
-        let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
-        let after_decl = if let Some(rest) = trimmed.strip_prefix("<?xml") {
-            let end_decl = rest.find("?>")?;
-            rest[end_decl + 2..].trim_start()
-        } else {
-            trimmed
-        };
-        let rest = after_decl.strip_prefix('<')?;
-        let name_end = rest
-            .bytes()
-            .position(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')?;
-        let root_qname = &rest[..name_end];
-        if !rest
-            .as_bytes()
-            .get(name_end)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
-        {
-            return None;
-        }
-        match root_qname.split_once(':') {
-            Some((p, "worksheet")) if !p.is_empty() => Some((root_qname, format!("{p}:"))),
-            None if root_qname == "worksheet" => Some((root_qname, String::new())),
-            _ => None,
-        }
-    }
 
     // Zero-decompression fast path when `load_diag` captured a verified clean `<worksheet>` shell!
     if let Some(source) = sheet.source_cells.as_ref()
@@ -2352,7 +2517,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
                 } else {
                     true
                 };
-            let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands_with_orig_xf(
+            let Some((entry, sig)) = super::fresh::write_sheet_parallel_zip_bands_with_orig_xf(
                 part,
                 &shell,
                 sheet,
@@ -2367,8 +2532,13 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
             else {
                 return Ok(None);
             };
-            return Ok(Some((mini, sig, used_sst_before)));
+            return Ok(Some((entry, sig, used_sst_before)));
         }
+    }
+
+    if sparse_clean {
+        // Sparse edits must never fall through to full-file base XML decompression.
+        return Ok(None);
     }
 
     let base_xml = super::read_zip_text(zip, part)?;
@@ -2454,7 +2624,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     shell.push_str(&sd_empty);
     shell.push_str(footer);
 
-    let Some((mini, sig)) = super::fresh::write_sheet_parallel_zip_bands_with_orig_xf(
+    let Some((entry, sig)) = super::fresh::write_sheet_parallel_zip_bands_with_orig_xf(
         part,
         &shell,
         sheet,
@@ -2469,7 +2639,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     else {
         return Ok(None);
     };
-    Ok(Some((mini, sig, used_sst_before)))
+    Ok(Some((entry, sig, used_sst_before)))
 }
 
 pub(super) fn write_with_style_receipt(
@@ -2713,47 +2883,96 @@ where
         let prefix = old.original.unchanged_prefix_len(&wb.styles);
         let old_len = old.original.len();
         let all_old_unchanged = prefix >= old_len;
-        let mut unchanged_cache: Vec<u8> = if all_old_unchanged {
-            Vec::new()
-        } else {
-            vec![0; old_len]
-        };
-        let mut is_unchanged = |id: u16| -> bool {
-            let idx = usize::from(id);
-            if idx < prefix {
-                return true;
-            }
-            if all_old_unchanged || idx >= old_len {
-                return false;
-            }
-            let slot = &mut unchanged_cache[idx];
-            if *slot == 0 {
-                *slot = if old.unchanged_slow(id, &wb.styles) { 2 } else { 1 };
-            }
-            *slot == 2
-        };
         let mut mapped = old.xfs.clone();
         let mut derived_from = old.derived_from.clone();
-        mapped.retain(|&id, value| value.is_none() || is_unchanged(id));
-        for (base, id, xf) in additions {
-            derived_from.entry(id).and_modify(|origin| {
-                if *origin != Some(base) { *origin = None; }
-            }).or_insert(Some(base));
-            mapped.entry(id).and_modify(|entry| {
-                if *entry != Some(xf) { *entry = None; }
-            }).or_insert(Some(xf));
-        }
-        let origin_only = old
-            .origin_only
-            .iter()
-            .filter(|(id, _)| is_unchanged(**id))
-            .map(|(&id, &origin)| (id, origin))
-            .collect();
         let mut canonical_xfs = old.canonical_xfs.clone();
-        canonical_xfs.retain(|&id, _| is_unchanged(id));
-        for (&id, &opt) in &mapped {
-            if let Some(xf) = opt {
-                canonical_xfs.entry(id).or_insert(xf);
+        let origin_only;
+        if all_old_unchanged && old.canonical_xfs.len() >= old.xfs.len() {
+            // Fast path: all prior styles are unchanged; skip O(N) retain/re-hash scans
+            // across thousands of untouched styles and update only the appended additions.
+            let mut added_ids: Vec<u16> = Vec::with_capacity(additions.len());
+            for (base, id, xf) in additions {
+                derived_from
+                    .entry(id)
+                    .and_modify(|origin| {
+                        if *origin != Some(base) {
+                            *origin = None;
+                        }
+                    })
+                    .or_insert(Some(base));
+                mapped
+                    .entry(id)
+                    .and_modify(|entry| {
+                        if *entry != Some(xf) {
+                            *entry = None;
+                        }
+                    })
+                    .or_insert(Some(xf));
+                added_ids.push(id);
+            }
+            for id in added_ids {
+                if let Some(Some(xf)) = mapped.get(&id).copied() {
+                    canonical_xfs.entry(id).or_insert(xf);
+                }
+            }
+            origin_only = old.origin_only.clone();
+        } else {
+            let mut unchanged_cache: Vec<u8> = if all_old_unchanged {
+                Vec::new()
+            } else {
+                vec![0; old_len]
+            };
+            let mut is_unchanged = |id: u16| -> bool {
+                let idx = usize::from(id);
+                if idx < prefix {
+                    return true;
+                }
+                if all_old_unchanged || idx >= old_len {
+                    return false;
+                }
+                let slot = &mut unchanged_cache[idx];
+                if *slot == 0 {
+                    *slot = if old.unchanged_slow(id, &wb.styles) { 2 } else { 1 };
+                }
+                *slot == 2
+            };
+            if !all_old_unchanged {
+                mapped.retain(|&id, value| value.is_none() || is_unchanged(id));
+            }
+            for (base, id, xf) in additions {
+                derived_from
+                    .entry(id)
+                    .and_modify(|origin| {
+                        if *origin != Some(base) {
+                            *origin = None;
+                        }
+                    })
+                    .or_insert(Some(base));
+                mapped
+                    .entry(id)
+                    .and_modify(|entry| {
+                        if *entry != Some(xf) {
+                            *entry = None;
+                        }
+                    })
+                    .or_insert(Some(xf));
+            }
+            origin_only = if all_old_unchanged {
+                old.origin_only.clone()
+            } else {
+                old.origin_only
+                    .iter()
+                    .filter(|(id, _)| is_unchanged(**id))
+                    .map(|(&id, &origin)| (id, origin))
+                    .collect()
+            };
+            if !all_old_unchanged {
+                canonical_xfs.retain(|&id, _| is_unchanged(id));
+            }
+            for (&id, &opt) in &mapped {
+                if let Some(xf) = opt {
+                    canonical_xfs.entry(id).or_insert(xf);
+                }
             }
         }
         updated_map = Some(Arc::new(StyleMap { xfs: mapped, canonical_xfs, derived_from, origin_only, original: wb.styles.clone() }));
@@ -2845,6 +3064,14 @@ where
             parts.insert(meta_part.to_owned(), xml.into_bytes());
         }
     }
+    let mut audit_new_parts: HashMap<String, Vec<u8>> = HashMap::new();
+    let handled_audit = crate::audit::plan_zip_audit_patch(
+        &mut zip,
+        wb,
+        &mut parts,
+        &mut audit_new_parts,
+        &mut deleted,
+    )?;
     if parts
         .keys()
         .any(|name| sheets.contains_key(name) || new_plain_sheets.contains_key(name) || deleted.contains(name))
@@ -2852,9 +3079,10 @@ where
         return Ok(DeltaSummary::default());
     }
 
-    // Parallelize multiple dirty worksheets across CPU cores into single-entry temp ZIPs,
+    // Parallelize multiple dirty worksheets across CPU cores into precompressed chunks / temp ZIPs,
     // then splice via O(1) `raw_copy_file`.
     enum ParallelDeltaPart {
+        Precomp(super::fresh::PrecompressedEntry),
         Mini(Vec<u8>),
         Temp(tempfile::TempPath),
     }
@@ -2895,10 +3123,12 @@ where
                     Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>,
                 > {
                     let mut z = open_zip_ref()?;
-                    if let Some((mini, sig, used_sst_before)) =
+                    let raw_uncomp = z.by_index_raw(idx)?.size();
+                    if let Some((entry, sig, used_sst_before)) =
                         try_parallel_high_dirty_sheet(
                             &mut z,
                             &part,
+                            raw_uncomp,
                             wb,
                             sheet,
                             &changes,
@@ -2909,7 +3139,7 @@ where
                     {
                         return Ok(Some((
                             part,
-                            ParallelDeltaPart::Mini(mini),
+                            ParallelDeltaPart::Precomp(entry),
                             used_sst_before,
                             sig,
                         )));
@@ -2920,34 +3150,61 @@ where
                     let deflate_opts = SimpleFileOptions::default()
                         .compression_method(zip::CompressionMethod::Deflated)
                         .compression_level(Some(2));
-                    let raw_uncomp = z.by_index_raw(idx)?.size();
                     if raw_uncomp >= 1024 * 1024 && raw_uncomp <= 64 * 1024 * 1024 {
                         let mut zw = ZipWriter::new(std::io::Cursor::new(Vec::with_capacity(
                             (raw_uncomp as usize / 6).max(64 * 1024),
                         )));
                         let mut local_sst = false;
                         let entry = z.by_index(idx)?;
-                        let Some(sig) = super::fresh::write_parallel_deflate_entry_hinted(
-                            &mut zw,
-                            &part,
-                            2,
-                            Some("worksheet"),
-                            Some(raw_uncomp),
-                            Some(inner_bands.max(2)),
-                            |mut w| {
-                                stream_supported(stream::xml_input(entry, &part, |input| {
-                                    stream::worksheet(
-                                        input,
-                                        &mut w,
-                                        sheet,
-                                        store,
-                                        changes,
-                                        &mut local_sst,
-                                    )
-                                }))
-                            },
-                        )? else {
-                            return Ok(None);
+                        let sig = if !wb.load_incomplete {
+                            let mut emitted_ok = true;
+                            let Some(s) = super::fresh::write_parallel_deflate_entry_passthrough(
+                                &mut zw,
+                                &part,
+                                2,
+                                Some(raw_uncomp),
+                                Some(inner_bands.max(2)),
+                                |mut w| {
+                                    stream_supported(stream::xml_input(entry, &part, |input| {
+                                        stream::worksheet_verified(
+                                            input,
+                                            &mut w,
+                                            sheet,
+                                            store,
+                                            changes,
+                                            &mut local_sst,
+                                            &mut emitted_ok,
+                                        )
+                                    }))
+                                },
+                            )? else {
+                                return Ok(None);
+                            };
+                            s.filter(|_| emitted_ok)
+                        } else {
+                            let Some(s) = super::fresh::write_parallel_deflate_entry_hinted(
+                                &mut zw,
+                                &part,
+                                2,
+                                Some("worksheet"),
+                                Some(raw_uncomp),
+                                Some(inner_bands.max(2)),
+                                |mut w| {
+                                    stream_supported(stream::xml_input(entry, &part, |input| {
+                                        stream::worksheet(
+                                            input,
+                                            &mut w,
+                                            sheet,
+                                            store,
+                                            changes,
+                                            &mut local_sst,
+                                        )
+                                    }))
+                                },
+                            )? else {
+                                return Ok(None);
+                            };
+                            s
                         };
                         let mini = zw.finish()?.into_inner();
                         Ok(Some((part, ParallelDeltaPart::Mini(mini), local_sst, sig)))
@@ -2983,27 +3240,55 @@ where
                         let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
                         let mut local_sst = false;
                         let entry = z.by_index(idx)?;
-                        let Some(sig) = super::fresh::write_parallel_deflate_entry_hinted(
-                            &mut zw,
-                            &part,
-                            2,
-                            Some("worksheet"),
-                            Some(raw_uncomp),
-                            Some(inner_bands.max(2)),
-                            |mut w| {
-                                stream_supported(stream::xml_input(entry, &part, |input| {
-                                    stream::worksheet(
-                                        input,
-                                        &mut w,
-                                        sheet,
-                                        store,
-                                        changes,
-                                        &mut local_sst,
-                                    )
-                                }))
-                            },
-                        )? else {
-                            return Ok(None);
+                        let sig = if !wb.load_incomplete {
+                            let mut emitted_ok = true;
+                            let Some(s) = super::fresh::write_parallel_deflate_entry_passthrough(
+                                &mut zw,
+                                &part,
+                                2,
+                                Some(raw_uncomp),
+                                Some(inner_bands.max(2)),
+                                |mut w| {
+                                    stream_supported(stream::xml_input(entry, &part, |input| {
+                                        stream::worksheet_verified(
+                                            input,
+                                            &mut w,
+                                            sheet,
+                                            store,
+                                            changes,
+                                            &mut local_sst,
+                                            &mut emitted_ok,
+                                        )
+                                    }))
+                                },
+                            )? else {
+                                return Ok(None);
+                            };
+                            s.filter(|_| emitted_ok)
+                        } else {
+                            let Some(s) = super::fresh::write_parallel_deflate_entry_hinted(
+                                &mut zw,
+                                &part,
+                                2,
+                                Some("worksheet"),
+                                Some(raw_uncomp),
+                                Some(inner_bands.max(2)),
+                                |mut w| {
+                                    stream_supported(stream::xml_input(entry, &part, |input| {
+                                        stream::worksheet(
+                                            input,
+                                            &mut w,
+                                            sheet,
+                                            store,
+                                            changes,
+                                            &mut local_sst,
+                                        )
+                                    }))
+                                },
+                            )? else {
+                                return Ok(None);
+                            };
+                            s
                         };
                         zw.finish()?.flush()?;
                         Ok(Some((part, ParallelDeltaPart::Temp(tp), local_sst, sig)))
@@ -3046,6 +3331,9 @@ where
             out.write_all(&data)?;
         } else if let Some(pp) = parallel_sheets.remove(&part) {
             match pp {
+                ParallelDeltaPart::Precomp(entry) => {
+                    entry.write_to(&mut out, &part)?;
+                }
                 ParallelDeltaPart::Mini(mini) => {
                     let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
                     out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
@@ -3056,47 +3344,75 @@ where
                 }
             }
         } else if let Some((sheet, store, mut changes)) = sheets.remove(&part) {
-            if let Some((mini, sig, used_sst_before)) = try_parallel_high_dirty_sheet(
+            let raw_size = zip.by_index_raw(index)?.size();
+            if let Some((entry, sig, used_sst_before)) = try_parallel_high_dirty_sheet(
                 &mut zip,
                 &part,
+                raw_size,
                 wb,
                 sheet,
                 &changes,
                 sst_exists,
                 &formula_names,
-                8,
+                16,
             )? {
                 changed_sst |= used_sst_before;
-                let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
-                out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+                entry.write_to(&mut out, &part)?;
                 if let Some(s) = sig {
                     trusted_parts.insert(part, s);
                 }
             } else {
                 changes.ensure_keys_populated(sheet, store);
-                let raw_size = zip.by_index_raw(index)?.size();
                 let entry = zip.by_index(index)?;
-                let Some(sig_opt) = super::fresh::write_parallel_deflate_entry_hinted(
-                    &mut out,
-                    &part,
-                    2,
-                    Some("worksheet"),
-                    Some(raw_size),
-                    None,
-                    |mut w| {
-                        stream_supported(stream::xml_input(entry, &part, |input| {
-                            stream::worksheet(
-                                input,
-                                &mut w,
-                                sheet,
-                                store,
-                                changes,
-                                &mut changed_sst,
-                            )
-                        }))
-                    },
-                )? else {
-                    return Ok(DeltaSummary::default());
+                let sig_opt = if !wb.load_incomplete {
+                    let mut emitted_ok = true;
+                    let Some(s) = super::fresh::write_parallel_deflate_entry_passthrough(
+                        &mut out,
+                        &part,
+                        2,
+                        Some(raw_size),
+                        None,
+                        |mut w| {
+                            stream_supported(stream::xml_input(entry, &part, |input| {
+                                stream::worksheet_verified(
+                                    input,
+                                    &mut w,
+                                    sheet,
+                                    store,
+                                    changes,
+                                    &mut changed_sst,
+                                    &mut emitted_ok,
+                                )
+                            }))
+                        },
+                    )? else {
+                        return Ok(DeltaSummary::default());
+                    };
+                    s.filter(|_| emitted_ok)
+                } else {
+                    let Some(s) = super::fresh::write_parallel_deflate_entry_hinted(
+                        &mut out,
+                        &part,
+                        2,
+                        Some("worksheet"),
+                        Some(raw_size),
+                        None,
+                        |mut w| {
+                            stream_supported(stream::xml_input(entry, &part, |input| {
+                                stream::worksheet(
+                                    input,
+                                    &mut w,
+                                    sheet,
+                                    store,
+                                    changes,
+                                    &mut changed_sst,
+                                )
+                            }))
+                        },
+                    )? else {
+                        return Ok(DeltaSummary::default());
+                    };
+                    s
                 };
                 if let Some(s) = sig_opt {
                     trusted_parts.insert(part, s);
@@ -3132,6 +3448,21 @@ where
         )?;
         out.write_all(super::dynamic::METADATA.as_bytes())?;
     }
+    if !audit_new_parts.is_empty() {
+        let mut keys: Vec<String> = audit_new_parts.keys().cloned().collect();
+        keys.sort_unstable();
+        for name in keys {
+            if let Some(bytes) = audit_new_parts.remove(&name) {
+                out.start_file(
+                    &name,
+                    SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .compression_level(Some(2)),
+                )?;
+                out.write_all(&bytes)?;
+            }
+        }
+    }
     if let Some(i) = zip.index_for_name("xl/sharedStrings.xml") {
         let need_strip_counts = if changed_sst {
             match sst_root_has_count_attrs(zip.by_index(i)?)? {
@@ -3147,21 +3478,41 @@ where
             let raw_size = zip.by_index_raw(i)?.size();
             if raw_size >= 1024 * 1024 {
                 let entry = zip.by_index(i)?;
-                let Some(sig_opt) = super::fresh::write_parallel_deflate_entry_hinted(
-                    &mut out,
-                    "xl/sharedStrings.xml",
-                    2,
-                    Some("sst"),
-                    Some(raw_size),
-                    None,
-                    |mut w| {
-                        stream_supported(stream::xml_input(entry, "xl/sharedStrings.xml", |input| {
-                            stream::shared_strings(input, &mut w)
-                        }))
-                    },
-                )?
-                else {
-                    return Ok(DeltaSummary::default());
+                let sig_opt = if !wb.load_incomplete {
+                    let Some(s) = super::fresh::write_parallel_deflate_entry_passthrough(
+                        &mut out,
+                        "xl/sharedStrings.xml",
+                        2,
+                        Some(raw_size),
+                        None,
+                        |mut w| {
+                            stream_supported(stream::xml_input(entry, "xl/sharedStrings.xml", |input| {
+                                stream::shared_strings(input, &mut w)
+                            }))
+                        },
+                    )?
+                    else {
+                        return Ok(DeltaSummary::default());
+                    };
+                    s
+                } else {
+                    let Some(s) = super::fresh::write_parallel_deflate_entry_hinted(
+                        &mut out,
+                        "xl/sharedStrings.xml",
+                        2,
+                        Some("sst"),
+                        Some(raw_size),
+                        None,
+                        |mut w| {
+                            stream_supported(stream::xml_input(entry, "xl/sharedStrings.xml", |input| {
+                                stream::shared_strings(input, &mut w)
+                            }))
+                        },
+                    )?
+                    else {
+                        return Ok(DeltaSummary::default());
+                    };
+                    s
                 };
                 if let Some(s) = sig_opt {
                     trusted_parts.insert("xl/sharedStrings.xml".to_owned(), s);
@@ -3209,6 +3560,7 @@ where
         handled_freeze: any_freeze,
         handled_filter: any_filter && !any_color_filter_dirty,
         handled_page: any_page,
+        handled_audit,
         handled_note_sheets,
         trusted_parts,
     })
@@ -4617,9 +4969,11 @@ mod tests {
         let source = loaded.sheets[0].source_cells.as_ref().unwrap();
         let changes = coordinates(&loaded.sheets[0], source, &loaded.styles, None, |_, _, _| None)
             .unwrap();
+        let raw_uncomp = zip.by_name(&s1_part).unwrap().size();
         let parallel = try_parallel_high_dirty_sheet(
             &mut zip,
             &s1_part,
+            raw_uncomp,
             &loaded,
             &loaded.sheets[0],
             &changes,
@@ -4632,5 +4986,182 @@ mod tests {
             parallel.is_none(),
             "ambiguous sid=0 must decline parallel high-dirty rewrite so raw XFs are preserved"
         );
+    }
+
+    #[test]
+    fn large_canonical_clean_shell_sparse_delta_routes_to_parallel_and_preserves_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-clean-sparse.xlsx");
+        let num = |n| Cell { value: Value::Number(n), formula: None };
+        let txt = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        let rows = 85_000u32;
+
+        let mut wb = Workbook::new_blank();
+        let bold_sid = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..wb.styles.get(0).clone()
+        });
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..rows {
+                sh.set(r, 0, txt(if r % 2 == 0 { "DeptA" } else { "DeptB" }));
+                sh.set(r, 1, num(f64::from(r)));
+                sh.set(r, 2, num(f64::from(r * 2)));
+                if r < 500 {
+                    sh.set(
+                        r,
+                        3,
+                        Cell {
+                            value: Value::Number(f64::from(r * 3)),
+                            formula: Some(format!("=B{}+C{}", r + 1, r + 1).into()),
+                        },
+                    );
+                }
+            }
+            sh.set_style(0, 0, bold_sid);
+            sh.merges.push((0, 4, 0, 5));
+            sh.freeze = Some((1, 0));
+        }
+        save_atomic_with_receipt(&path, &wb).unwrap();
+
+        // Inject an unknown OOXML extension into the worksheet footer to verify zero loss.
+        let read_sheet_xml = |p: &Path| -> String {
+            let mut z = ZipArchive::new(File::open(p).unwrap()).unwrap();
+            let mut s = String::new();
+            z.by_name("xl/worksheets/sheet1.xml")
+                .unwrap()
+                .read_to_string(&mut s)
+                .unwrap();
+            s
+        };
+        let ext_marker = r#"<extLst><ext uri="{12345678-1234-1234-1234-1234567890AB}"><keepMe val="ok"/></ext></extLst>"#;
+        let orig_xml = read_sheet_xml(&path);
+        assert!(
+            orig_xml.len() >= 4 * 1024 * 1024,
+            "test sheet must exceed 4 MiB threshold, got {} bytes",
+            orig_xml.len()
+        );
+        let patched_xml = orig_xml.replacen("</worksheet>", &format!("{ext_marker}</worksheet>"), 1);
+        crate::fixups::write_parts(
+            &path,
+            &[("xl/worksheets/sheet1.xml".to_owned(), patched_xml.into_bytes())],
+        )
+        .unwrap();
+
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert!(
+            loaded.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some(),
+            "canonical large sheet with footer extLst must still capture clean_shell"
+        );
+
+        // Single-cell sparse edit (`dirty == 1`).
+        loaded.sheets[0].set(42_000, 1, num(987_654.25));
+        {
+            let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            let s1_part = "xl/worksheets/sheet1.xml";
+            let raw_uncomp = zip.by_name(s1_part).unwrap().size();
+            let source = loaded.sheets[0].source_cells.as_ref().unwrap();
+            let changes = coordinates(&loaded.sheets[0], source, &loaded.styles, None, |_, _, _| None)
+                .unwrap();
+            assert!(!use_parallel_rewrite(&changes, &loaded.sheets[0]));
+            assert!(
+                can_parallel_rewrite_sparse_clean_sheet(&mut zip, s1_part, raw_uncomp, &loaded.sheets[0], true)
+                    .unwrap(),
+                "canonical >=4 MiB clean-shell sheet should route to parallel band rewrite"
+            );
+            let parallel = try_parallel_high_dirty_sheet(
+                &mut zip,
+                s1_part,
+                raw_uncomp,
+                &loaded,
+                &loaded.sheets[0],
+                &changes,
+                true,
+                &crate::FormulaNames::default(),
+                8,
+            )
+            .unwrap();
+            assert!(parallel.is_some(), "parallel rewrite must succeed for large canonical clean-shell");
+        }
+
+        let receipt = save_atomic_with_receipt(&path, &loaded).unwrap();
+        assert!(receipt.used_cell_delta);
+        let saved_xml = read_sheet_xml(&path);
+        assert!(saved_xml.contains(ext_marker), "unknown footer extLst must be preserved verbatim");
+        assert!(saved_xml.contains("t=\"s\""), "SST references must remain compact t=\"s\"");
+        assert!(saved_xml.contains("<mergeCells"), "merges must be preserved");
+
+        let (reopened, diag2) = load_diag(&path).unwrap();
+        assert!(diag2.is_complete());
+        assert_eq!(reopened.sheets[0].value(42_000, 1), Value::Number(987_654.25));
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Text("DeptA".into()));
+        assert_eq!(reopened.sheets[0].value(100, 3), Value::Number(300.0));
+        assert_eq!(reopened.sheets[0].formula_of(100, 3), Some("=B101+C101"));
+        assert_eq!(reopened.sheets[0].merges, vec![(0, 4, 0, 5)]);
+        assert_eq!(reopened.sheets[0].freeze, Some((1, 0)));
+    }
+
+    #[test]
+    fn non_canonical_large_clean_shell_declines_parallel_and_passthrough_preserves_raw_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("non-canonical-large.xlsx");
+        let wb = Workbook::new_blank();
+        save(&path, &wb).unwrap();
+
+        // Construct a >4 MiB worksheet with XML declaration, `<dimension>`, AND non-canonical
+        // numeric literal (`3.00`) + explicit `t="n"` so `clean_shell` is captured on load,
+        // while `can_parallel_rewrite_sparse_clean_sheet` MUST decline and route to surgical
+        // stream-patch passthrough!
+        let rows = 85_000u32;
+        let mut raw = String::with_capacity(5 * 1024 * 1024);
+        raw.push_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<dimension ref=\"A1:A85000\"/><sheetData>",
+        );
+        for r in 1..=rows {
+            use std::fmt::Write as _;
+            let _ = write!(raw, "<row r=\"{r}\"><c r=\"A{r}\" t=\"n\"><v>3.00</v></c></row>");
+        }
+        raw.push_str("</sheetData><extLst><ext uri=\"urn:keep\"/></extLst></worksheet>");
+        assert!(raw.len() >= 4 * 1024 * 1024);
+        crate::fixups::write_parts(&path, &[("xl/worksheets/sheet1.xml".to_owned(), raw.into_bytes())])
+            .unwrap();
+
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        loaded.sheets[0].set(0, 0, Cell { value: Value::Number(77.0), formula: None });
+        {
+            let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            let raw_uncomp = zip.by_name("xl/worksheets/sheet1.xml").unwrap().size();
+            assert!(
+                !can_parallel_rewrite_sparse_clean_sheet(
+                    &mut zip,
+                    "xl/worksheets/sheet1.xml",
+                    raw_uncomp,
+                    &loaded.sheets[0],
+                    false,
+                )
+                .unwrap(),
+                "non-canonical t=\"n\" / 3.00 rows must stay on verbatim surgical stream-patch"
+            );
+        }
+        let receipt = save_atomic_with_receipt(&path, &loaded).unwrap();
+        assert!(receipt.used_cell_delta);
+        let mut saved = String::new();
+        ZipArchive::new(File::open(&path).unwrap())
+            .unwrap()
+            .by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut saved)
+            .unwrap();
+        assert!(saved.contains("<c r=\"A1\"><v>77</v></c>"));
+        assert!(
+            saved.contains("<row r=\"50000\"><c r=\"A50000\" t=\"n\"><v>3.00</v></c></row>"),
+            "untouched non-canonical row XML must survive verbatim via passthrough stream-patch"
+        );
+        assert!(saved.contains("<extLst><ext uri=\"urn:keep\"/></extLst>"));
+        let _ = wb.sheets.len();
     }
 }

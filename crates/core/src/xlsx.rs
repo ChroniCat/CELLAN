@@ -6264,7 +6264,9 @@ fn save_plain_at(
         let fresh_res = fresh::write_direct(path, wb)?;
         crate::excel_multiselect::sync(path, wb)?;
         crate::cell_images::write_workbook(path, wb)?;
-        crate::audit::sync_package_audit(path, wb)?;
+        if !fresh_res.handled_audit {
+            crate::audit::sync_package_audit(path, wb)?;
+        }
         if prof {
             eprintln!(
                 "  [save] 单遍原生流式直写 {:.3}s rss {:.0}MB",
@@ -6313,7 +6315,9 @@ fn save_plain_at(
     let any_delta_aux = wb
         .sheets
         .iter()
-        .any(|s| s.layout_dirty || s.freeze_dirty || s.filter_dirty || s.page_dirty);
+        .any(|s| s.layout_dirty || s.freeze_dirty || s.filter_dirty || s.page_dirty)
+        || wb.audit.log.is_some()
+        || wb.audit.strip_on_save;
     let mut saved_styles = None;
     let delta_summary = if reusable_package && (!unchanged_cells || any_delta_aux) {
         delta::write_with_style_receipt(&restore_base, path, wb, &mut saved_styles)?
@@ -6321,6 +6325,7 @@ fn save_plain_at(
         delta::DeltaSummary::default()
     };
     let patched = delta_summary.patched;
+    let mut handled_audit = patched && delta_summary.handled_audit;
     let can_bypass = reusable_package && (unchanged_cells || patched);
     // 外链关系的原文（URL/TargetMode）：纯 Bypass 且没有任何会改写 .rels 的脏标记时无需整包扫描与回写
     let any_rels_dirty = wb.sheets.iter().any(|s| {
@@ -6380,6 +6385,7 @@ fn save_plain_at(
         handled_layout_sheets = rebuild_res.handled_layout_sheets;
         handled_filter_sheets = rebuild_res.handled_filter_sheets;
         handled_freeze_sheets = rebuild_res.handled_freeze_sheets;
+        handled_audit = rebuild_res.handled_audit;
         if prof {
             eprintln!(
                 "  [save] 原生流式重打包 {:.3}s rss {:.0}MB",
@@ -6470,6 +6476,11 @@ fn save_plain_at(
                 has_restore_base.then_some(restore_base.as_path()),
             )
         );
+        // `write_sources_from` rebuilds `docProps/custom.xml` from `restore_base`,
+        // so re-stage `_sc_audit_meta` inside this same stage window to avoid losing it.
+        if handled_audit && (wb.audit.log.is_some() || wb.audit.strip_on_save) {
+            crate::audit::stage_package_audit(path, wb)?;
+        }
     }
 
     if wb
@@ -6509,7 +6520,11 @@ fn save_plain_at(
     // - 新建基准包（fresh_base）尚无旧图表部件；
     // - 共享盘访客从 T0 基准包另存副本或接管保存时，宿主随后落盘并经 `OoxmlChartSaveReceipt`
     //   回填的 `ch.part` 并不在 T0 基准包里，必须按新图表插入而非对不存在的部件执行 `replace_chart`。
-    let base_zip_parts: std::collections::HashSet<String> = if fresh_base {
+    let has_any_charts = wb
+        .sheets
+        .iter()
+        .any(|s| !s.charts.is_empty() || !s.deleted_charts.is_empty());
+    let base_zip_parts: std::collections::HashSet<String> = if fresh_base || !has_any_charts {
         std::collections::HashSet::new()
     } else {
         std::fs::File::open(path)
@@ -6889,6 +6904,12 @@ fn save_plain_at(
     if !table_filters.is_empty() {
         must_save!("table-filters", write_table_filters(path, &table_filters));
     }
+    // 将未由单遍直写/增量/重打包处理的审计部件合并进本次收尾 stage 窗口
+    // （对骨架新建簿而言此时包仅 ~2 KB，随后的 `fresh::write` 会原样携带，彻底避免二次全包重写）。
+    if !handled_audit && (wb.audit.log.is_some() || wb.audit.strip_on_save) {
+        crate::audit::stage_package_audit(path, wb)?;
+        handled_audit = true;
+    }
     must_save!("prune-content-types-final", crate::fixups::prune_content_types(path));
     if target_is_xlsx
         && crate::patch::stage_entries(path)
@@ -7032,7 +7053,9 @@ fn save_plain_at(
     }
     crate::excel_multiselect::sync(path, wb)?;
     crate::cell_images::write_workbook(path, wb)?;
-    crate::audit::sync_package_audit(path, wb)?;
+    if !handled_audit {
+        crate::audit::sync_package_audit(path, wb)?;
+    }
     Ok(CellWrite {
         styles: saved_styles,
         used_delta: patched,
