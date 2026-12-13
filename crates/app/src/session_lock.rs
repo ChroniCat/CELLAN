@@ -2553,6 +2553,8 @@ type DirShareResult = (u64, PathBuf, bool, std::io::Result<()>);
 static LOCK_READ_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static LOCK_READ_CACHE_POPULATED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static DIR_SHARE_RESULTS_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static LOCK_IO_PENDING_WRITES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -2658,6 +2660,7 @@ fn execute_lock_io_op(op: LockIoOp) {
                     let _ = guard.remove(0);
                 }
                 guard.push((now, (doc_uid, file, enabled, res)));
+                DIR_SHARE_RESULTS_PENDING.store(true, std::sync::atomic::Ordering::Release);
             }
             if let Some(ctx) = wake {
                 ctx.request_repaint();
@@ -2894,13 +2897,21 @@ pub(crate) fn enqueue_set_dir_marked_shared(
     });
 }
 
+pub(crate) fn has_pending_dir_share_results() -> bool {
+    DIR_SHARE_RESULTS_PENDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub(crate) fn take_dir_share_results_matching(
     matches_doc: impl Fn(u64) -> bool,
 ) -> Vec<DirShareResult> {
+    if !has_pending_dir_share_results() {
+        return Vec::new();
+    }
     let Ok(mut guard) = dir_share_results().lock() else {
         return Vec::new();
     };
     if guard.is_empty() {
+        DIR_SHARE_RESULTS_PENDING.store(false, std::sync::atomic::Ordering::Release);
         return Vec::new();
     }
     let now = std::time::Instant::now();
@@ -2913,6 +2924,7 @@ pub(crate) fn take_dir_share_results_matching(
             remaining.push((at, item));
         }
     }
+    DIR_SHARE_RESULTS_PENDING.store(!remaining.is_empty(), std::sync::atomic::Ordering::Release);
     *guard = remaining;
     out
 }

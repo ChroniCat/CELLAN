@@ -1946,6 +1946,10 @@ struct HostWatermark {
     /// additions/removals, saves, or clean->dirty transition). Plain cell value edits on
     /// an already-dirty workbook advance `seq` without invalidating cached `CellShiftOverlay`.
     overlay_rev: u64,
+    /// Shared lock-free tag bumped whenever `overlay_rev`, `save_gen`, or `reset()` advances
+    /// so `CellShiftHost::sync_app_overlay_state` can short-circuit in O(1) when the overlay
+    /// cache is empty or already invalidated by a `Net` broadcast.
+    overlay_tag: Arc<AtomicU64>,
     /// Tracks whether the host workbook was clean (`!wb.dirty`) at the last seed/save;
     /// the first subsequent cell edit transitions `host_clean` (`Some(true)` -> `Some(false)`)
     /// and therefore bumps `overlay_rev` once.
@@ -1979,6 +1983,7 @@ impl Default for HostWatermark {
         Self {
             seq: 1,
             overlay_rev: 1,
+            overlay_tag: Arc::new(AtomicU64::new(1)),
             clean_since_seed_or_save: false,
             save_gen: 0,
             readback_gen: 0,
@@ -2000,8 +2005,14 @@ impl Default for HostWatermark {
 
 impl HostWatermark {
     fn reset(&mut self) {
+        let overlay_tag = self.overlay_tag.clone();
+        let next_tag = overlay_tag.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if next_tag == 0 {
+            overlay_tag.store(1, Ordering::Release);
+        }
         *self = Self {
             overlay_rev: self.overlay_rev.saturating_add(1).max(1),
+            overlay_tag,
             readback_gen: self.readback_gen.wrapping_add(1),
             ..Self::default()
         };
@@ -2073,14 +2084,22 @@ impl HostWatermark {
         shared
     }
 
+    fn current_overlay_tag(&self) -> u64 {
+        self.overlay_tag.load(Ordering::Acquire).max(1)
+    }
+
     fn bump_overlay_rev(&mut self) -> u64 {
         self.overlay_rev = self.overlay_rev.saturating_add(1);
+        let next_tag = self.overlay_tag.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if next_tag == 0 {
+            self.overlay_tag.store(1, Ordering::Release);
+        }
         self.overlay_rev
     }
 
     fn bump(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
-        self.overlay_rev = self.overlay_rev.saturating_add(1);
+        self.bump_overlay_rev();
         self.clean_since_seed_or_save = false;
         self.seq
     }
@@ -6053,14 +6072,20 @@ impl Net {
                     }
                 }
             }
-            seeded_wm_key = Some((w.overlay_rev, w.save_gen));
+            seeded_wm_key = Some((w.overlay_rev, w.save_gen, w.current_overlay_tag()));
         }
         if let Some(host) = &self.shift_host {
-            let (overlay_rev, save_gen) = seeded_wm_key.unwrap_or_else(|| {
+            let (overlay_rev, save_gen, overlay_tag) = seeded_wm_key.unwrap_or_else(|| {
                 let w = lock_unpoison(&host.wm);
-                (w.overlay_rev, w.save_gen)
+                (w.overlay_rev, w.save_gen, w.current_overlay_tag())
             });
-            host.store_seeded_overlay(overlay_rev, save_gen, CellShiftOverlay::capture(workbook));
+            host.store_seeded_overlay_with_wb(
+                overlay_rev,
+                save_gen,
+                overlay_tag,
+                CellShiftOverlay::capture(workbook),
+                workbook,
+            );
         }
         host_cursor.site = self.site;
         host_cursor.color = (self.site % 7) as u8;
@@ -8874,6 +8899,11 @@ fn host_initialized(
     let host_acked_ts_for_self = host_acked_ts.clone();
     let evt_tx_self = evt_tx.clone();
     let t0 = std::time::Instant::now();
+    let wm_overlay_tag = host_watermark
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .overlay_tag
+        .clone();
     let shift_host = Arc::new(CellShiftHost {
         order: room_order.clone(), roster: roster.clone(), events: evt_tx.clone(), cmd: cmd_tx.clone(),
         wm: host_watermark.clone(), clock: host_max_clock.clone(), structs: structs.clone(), locks: locks.clone(),
@@ -8885,8 +8915,11 @@ fn host_initialized(
         acked_ts: host_acked_ts.clone(),
         transactions: Default::default(),
         overlay_cache: Default::default(),
+        wm_overlay_tag,
+        cached_overlay_tag: AtomicU64::new(0),
         has_app: Default::default(),
         app_tracks_overlay: Default::default(),
+        app_overlay_uncacheable: Default::default(),
         app_overlay_rev: AtomicU64::new(0),
         app_overlay_fp: Default::default(),
         #[cfg(test)]

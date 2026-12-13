@@ -380,16 +380,25 @@ fn hash_debug<T: std::fmt::Debug, H: std::hash::Hasher>(h: &mut H, value: &T) {
     let _ = write!(HashFmtWriter(h), "{value:?}");
 }
 
-/// Compute a lightweight, zero-cell-scan fingerprint of every field captured by
-/// `CellShiftOverlay::capture(wb)` so local host metadata/style/chart/CF/merge/pivot/
-/// spill/dirty edits immediately invalidate the cached overlay while plain cell value
-/// edits on an already-dirty workbook leave the fingerprint completely unchanged.
-pub(super) fn workbook_overlay_fingerprint(
+const MAX_FP_COLLECTION_ENTRIES: usize = 4096;
+
+/// Compute a lightweight, zero-cell-scan, zero-allocation hash of every field captured by
+/// `CellShiftOverlay::capture(wb)` (excluding `sh.styles.version()`, which is compared in place
+/// via `AppOverlayFingerprint::matches`).
+///
+/// Returns `None` if any variable-sized metadata collection exceeds `MAX_FP_COLLECTION_ENTRIES`
+/// (4096) or a literal-only chart series exceeds 4096 points — signaling an uncacheable workbook
+/// that safely falls back to single-flight capture so mutations can never be missed.
+pub(super) fn workbook_overlay_hash(
     wb: &sheetcore::Workbook,
     manual_calc: bool,
-) -> AppOverlayFingerprint {
+) -> Option<u64> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+
+    if wb.names.len() > MAX_FP_COLLECTION_ENTRIES {
+        return None;
+    }
 
     let mut h = DefaultHasher::new();
     // Workbook-level scalars & flags captured by `CellShiftOverlay::capture`
@@ -458,10 +467,25 @@ pub(super) fn workbook_overlay_fingerprint(
     }
 
     // Per-sheet overlay-relevant metadata (never scans `sh.cells` or `sh.styles` cells)
+    let mut any_lazy_picture = false;
     wb.sheets.len().hash(&mut h);
-    let mut style_versions = Vec::with_capacity(wb.sheets.len());
     for sh in &wb.sheets {
-        style_versions.push(sh.styles.version().clone());
+        if sh.row_styles.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.col_styles.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.notes.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.threads.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.rich.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.hyperlinks.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.ignored_errors.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.row_levels.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.col_levels.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.arrays.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.spilled.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.dynamic_formula_declarations().len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.spill_shapes.len() > MAX_FP_COLLECTION_ENTRIES
+        {
+            return None;
+        }
         sh.identity.hash(&mut h);
         sh.name.hash(&mut h);
         sh.source_part.hash(&mut h);
@@ -478,7 +502,7 @@ pub(super) fn workbook_overlay_fingerprint(
         sh.styles.len().hash(&mut h);
         sh.row_styles.len().hash(&mut h);
         sh.col_styles.len().hash(&mut h);
-        if !sh.row_styles.is_empty() && sh.row_styles.len() <= 4096 {
+        if !sh.row_styles.is_empty() {
             let (mut x, mut s) = (0u64, 0u64);
             for (&k, &v) in sh.row_styles.iter() {
                 let mut eh = DefaultHasher::new();
@@ -489,7 +513,7 @@ pub(super) fn workbook_overlay_fingerprint(
             }
             (x, s).hash(&mut h);
         }
-        if !sh.col_styles.is_empty() && sh.col_styles.len() <= 4096 {
+        if !sh.col_styles.is_empty() {
             let (mut x, mut s) = (0u64, 0u64);
             for (&k, &v) in sh.col_styles.iter() {
                 let mut eh = DefaultHasher::new();
@@ -544,90 +568,70 @@ pub(super) fn workbook_overlay_fingerprint(
         sh.outline_summary_right.hash(&mut h);
         sh.outline_symbols.hash(&mut h);
 
-        // Sparse order-independent metadata maps (bounded to avoid huge scans)
+        // Sparse order-independent metadata maps (already bounded <= 4096 above)
         sh.notes.len().hash(&mut h);
         if !sh.notes.is_empty() {
-            if sh.notes.len() <= 4096 {
-                let (mut x, mut s) = (0u64, 0u64);
-                for (k, v) in sh.notes.iter() {
-                    let mut eh = DefaultHasher::new();
-                    k.hash(&mut eh);
-                    hash_debug(&mut eh, v);
-                    let val = eh.finish();
-                    x ^= val;
-                    s = s.wrapping_add(val);
-                }
-                (x, s).hash(&mut h);
-            } else {
-                (&*sh.notes as *const _ as usize).hash(&mut h);
+            let (mut x, mut s) = (0u64, 0u64);
+            for (k, v) in sh.notes.iter() {
+                let mut eh = DefaultHasher::new();
+                k.hash(&mut eh);
+                hash_debug(&mut eh, v);
+                let val = eh.finish();
+                x ^= val;
+                s = s.wrapping_add(val);
             }
+            (x, s).hash(&mut h);
         }
         sh.threads.len().hash(&mut h);
         if !sh.threads.is_empty() {
-            if sh.threads.len() <= 4096 {
-                let (mut x, mut s) = (0u64, 0u64);
-                for (k, v) in sh.threads.iter() {
-                    let mut eh = DefaultHasher::new();
-                    k.hash(&mut eh);
-                    hash_debug(&mut eh, v);
-                    let val = eh.finish();
-                    x ^= val;
-                    s = s.wrapping_add(val);
-                }
-                (x, s).hash(&mut h);
-            } else {
-                (&sh.threads as *const _ as usize).hash(&mut h);
+            let (mut x, mut s) = (0u64, 0u64);
+            for (k, v) in sh.threads.iter() {
+                let mut eh = DefaultHasher::new();
+                k.hash(&mut eh);
+                hash_debug(&mut eh, v);
+                let val = eh.finish();
+                x ^= val;
+                s = s.wrapping_add(val);
             }
+            (x, s).hash(&mut h);
         }
         sh.rich.len().hash(&mut h);
         if !sh.rich.is_empty() {
-            if sh.rich.len() <= 4096 {
-                let (mut x, mut s) = (0u64, 0u64);
-                for (k, v) in sh.rich.iter() {
-                    let mut eh = DefaultHasher::new();
-                    k.hash(&mut eh);
-                    hash_debug(&mut eh, v);
-                    let val = eh.finish();
-                    x ^= val;
-                    s = s.wrapping_add(val);
-                }
-                (x, s).hash(&mut h);
-            } else {
-                (&*sh.rich as *const _ as usize).hash(&mut h);
+            let (mut x, mut s) = (0u64, 0u64);
+            for (k, v) in sh.rich.iter() {
+                let mut eh = DefaultHasher::new();
+                k.hash(&mut eh);
+                hash_debug(&mut eh, v);
+                let val = eh.finish();
+                x ^= val;
+                s = s.wrapping_add(val);
             }
+            (x, s).hash(&mut h);
         }
         sh.hyperlinks.len().hash(&mut h);
         if !sh.hyperlinks.is_empty() {
-            if sh.hyperlinks.len() <= 4096 {
-                let (mut x, mut s) = (0u64, 0u64);
-                for (k, v) in sh.hyperlinks.iter() {
-                    let mut eh = DefaultHasher::new();
-                    k.hash(&mut eh);
-                    hash_debug(&mut eh, v);
-                    let val = eh.finish();
-                    x ^= val;
-                    s = s.wrapping_add(val);
-                }
-                (x, s).hash(&mut h);
-            } else {
-                (&*sh.hyperlinks as *const _ as usize).hash(&mut h);
+            let (mut x, mut s) = (0u64, 0u64);
+            for (k, v) in sh.hyperlinks.iter() {
+                let mut eh = DefaultHasher::new();
+                k.hash(&mut eh);
+                hash_debug(&mut eh, v);
+                let val = eh.finish();
+                x ^= val;
+                s = s.wrapping_add(val);
             }
+            (x, s).hash(&mut h);
         }
         sh.ignored_errors.len().hash(&mut h);
         if !sh.ignored_errors.is_empty() {
-            if sh.ignored_errors.len() <= 4096 {
-                let (mut x, mut s) = (0u64, 0u64);
-                for &k in sh.ignored_errors.iter() {
-                    let mut eh = DefaultHasher::new();
-                    k.hash(&mut eh);
-                    let val = eh.finish();
-                    x ^= val;
-                    s = s.wrapping_add(val);
-                }
-                (x, s).hash(&mut h);
-            } else {
-                (&*sh.ignored_errors as *const _ as usize).hash(&mut h);
+            let (mut x, mut s) = (0u64, 0u64);
+            for &k in sh.ignored_errors.iter() {
+                let mut eh = DefaultHasher::new();
+                k.hash(&mut eh);
+                let val = eh.finish();
+                x ^= val;
+                s = s.wrapping_add(val);
             }
+            (x, s).hash(&mut h);
         }
         sh.row_levels.len().hash(&mut h);
         if !sh.row_levels.is_empty() {
@@ -654,28 +658,47 @@ pub(super) fn workbook_overlay_fingerprint(
             (x, s).hash(&mut h);
         }
 
-        // Dynamic arrays & spills (O(anchors), never scans full spilled cell set)
+        // Dynamic arrays, spilled coordinates, dynamic formula declarations & spill shapes (bounded <= 4096)
         sh.arrays.len().hash(&mut h);
         if !sh.arrays.is_empty() {
             sh.arrays.hash(&mut h);
         }
         sh.spilled.len().hash(&mut h);
-        sh.dynamic_formula_declarations().len().hash(&mut h);
+        if !sh.spilled.is_empty() {
+            let (mut x, mut s) = (0u64, 0u64);
+            for &coord in sh.spilled.iter() {
+                let mut eh = DefaultHasher::new();
+                coord.hash(&mut eh);
+                let val = eh.finish();
+                x ^= val;
+                s = s.wrapping_add(val);
+            }
+            (x, s).hash(&mut h);
+        }
+        let dyn_decls = sh.dynamic_formula_declarations();
+        dyn_decls.len().hash(&mut h);
+        if !dyn_decls.is_empty() {
+            let (mut x, mut s) = (0u64, 0u64);
+            for &coord in dyn_decls.iter() {
+                let mut eh = DefaultHasher::new();
+                coord.hash(&mut eh);
+                let val = eh.finish();
+                x ^= val;
+                s = s.wrapping_add(val);
+            }
+            (x, s).hash(&mut h);
+        }
         sh.spill_shapes.len().hash(&mut h);
         if !sh.spill_shapes.is_empty() {
-            if sh.spill_shapes.len() <= 4096 {
-                let (mut x, mut s) = (0u64, 0u64);
-                for (&k, &v) in sh.spill_shapes.iter() {
-                    let mut eh = DefaultHasher::new();
-                    (k, v).hash(&mut eh);
-                    let val = eh.finish();
-                    x ^= val;
-                    s = s.wrapping_add(val);
-                }
-                (x, s).hash(&mut h);
-            } else {
-                (&*sh.spill_shapes as *const _ as usize).hash(&mut h);
+            let (mut x, mut s) = (0u64, 0u64);
+            for (&k, &v) in sh.spill_shapes.iter() {
+                let mut eh = DefaultHasher::new();
+                (k, v).hash(&mut eh);
+                let val = eh.finish();
+                x ^= val;
+                s = s.wrapping_add(val);
             }
+            (x, s).hash(&mut h);
         }
 
         // CF, DV, Tables, Filter, Sparklines, Scenarios, Protection, Page
@@ -721,10 +744,35 @@ pub(super) fn workbook_overlay_fingerprint(
             hash_debug(&mut h, &sh.page);
         }
 
-        // Canvas objects: charts, textboxes, pictures (never hashes picture byte buffers!)
+        // Canvas objects: charts via O(1)/bounded `content_hash()` + PortableChart refs/anchor
+        // (never calls `Debug::fmt` on chart series value arrays), textboxes, pictures.
         sh.charts.len().hash(&mut h);
-        if !sh.charts.is_empty() {
-            hash_debug(&mut h, &*sh.charts);
+        for ch in &sh.charts {
+            ch.content_hash().hash(&mut h);
+            ch.anchor.hash(&mut h);
+            ch.picture_depth.hash(&mut h);
+            ch.part.hash(&mut h);
+            ch.drawing.hash(&mut h);
+            ch.source_range.hash(&mut h);
+            ch.pivot_source.hash(&mut h);
+            for s in &ch.series {
+                if (s.val_ref.is_empty() && s.vals.len() > MAX_FP_COLLECTION_ENTRIES)
+                    || (s.cat_ref.is_empty()
+                        && (s.cats.len() > MAX_FP_COLLECTION_ENTRIES
+                            || s.xv.len() > MAX_FP_COLLECTION_ENTRIES))
+                    || (s.size_ref.is_empty() && s.sizes.len() > MAX_FP_COLLECTION_ENTRIES)
+                {
+                    return None;
+                }
+                s.name_ref.hash(&mut h);
+                s.cat_ref.hash(&mut h);
+                s.val_ref.hash(&mut h);
+                s.size_ref.hash(&mut h);
+                s.raw_dpts.hash(&mut h);
+                s.raw_dlbls.hash(&mut h);
+                s.raw_dlbls_ext.hash(&mut h);
+                s.raw_ser_ext.hash(&mut h);
+            }
         }
         sh.deleted_charts.len().hash(&mut h);
         if !sh.deleted_charts.is_empty() {
@@ -745,6 +793,9 @@ pub(super) fn workbook_overlay_fingerprint(
             for v in pic.crop {
                 v.to_bits().hash(&mut h);
             }
+            if pic.data.is_none() {
+                any_lazy_picture = true;
+            }
             pic.data
                 .as_ref()
                 .map(|b| (Arc::as_ptr(b) as usize, b.len()))
@@ -752,10 +803,29 @@ pub(super) fn workbook_overlay_fingerprint(
         }
     }
 
-    AppOverlayFingerprint {
-        hash: h.finish(),
-        style_versions,
+    // `CellShiftOverlay::capture` reads lazy `pic.data == None` bytes from `wb.path`.
+    any_lazy_picture.hash(&mut h);
+    if any_lazy_picture {
+        wb.path.hash(&mut h);
     }
+
+    Some(h.finish())
+}
+
+pub(super) fn workbook_overlay_fingerprint(
+    wb: &sheetcore::Workbook,
+    manual_calc: bool,
+) -> Option<AppOverlayFingerprint> {
+    let hash = workbook_overlay_hash(wb, manual_calc)?;
+    let style_versions = wb
+        .sheets
+        .iter()
+        .map(|sh| sh.styles.version().clone())
+        .collect();
+    Some(AppOverlayFingerprint {
+        hash,
+        style_versions,
+    })
 }
 
 pub(super) struct CellShiftHost {
@@ -783,8 +853,11 @@ pub(super) struct CellShiftHost {
     pub(super) acked_ts: Arc<Mutex<HashMap<u32, u64>>>,
     pub(super) transactions: Mutex<ShiftJournal>,
     pub(super) overlay_cache: Mutex<OverlayCacheState>,
+    pub(super) wm_overlay_tag: Arc<AtomicU64>,
+    pub(super) cached_overlay_tag: AtomicU64,
     pub(super) has_app: AtomicBool,
     pub(super) app_tracks_overlay: AtomicBool,
+    pub(super) app_overlay_uncacheable: AtomicBool,
     pub(super) app_overlay_rev: AtomicU64,
     pub(super) app_overlay_fp: Mutex<Option<AppOverlayFingerprint>>,
     #[cfg(test)]
@@ -903,6 +976,7 @@ impl CellShiftHost {
     }
 
     pub(super) fn clear_for_drop(&self) {
+        self.cached_overlay_tag.store(0, Ordering::Release);
         {
             let mut cache = lock_unpoison(&self.overlay_cache);
             cache.cached = None;
@@ -914,12 +988,33 @@ impl CellShiftHost {
         lock_unpoison(&self.transactions).clear_for_drop();
     }
 
-    pub(super) fn store_seeded_overlay(
+    fn has_live_cached_overlay_fast(&self) -> bool {
+        let cached_tag = self.cached_overlay_tag.load(Ordering::Acquire);
+        cached_tag != 0 && cached_tag == self.wm_overlay_tag.load(Ordering::Acquire)
+    }
+
+    pub(super) fn store_seeded_overlay_with_wb(
         &self,
         overlay_rev: u64,
         save_gen: u64,
+        overlay_tag: u64,
         overlay: CellShiftOverlay,
+        workbook: &sheetcore::Workbook,
     ) {
+        let fp = workbook_overlay_fingerprint(workbook, workbook.calc_manual);
+        let uncacheable = fp.is_none();
+        self.app_overlay_uncacheable
+            .store(uncacheable, Ordering::Release);
+        *lock_unpoison(&self.app_overlay_fp) = fp;
+        if uncacheable {
+            self.cached_overlay_tag.store(0, Ordering::Release);
+            let mut cache = lock_unpoison(&self.overlay_cache);
+            cache.cached = None;
+            if let Some(flight) = cache.in_flight.take() {
+                flight.resolve(Err("房间持续更新，请稍后重试".into()));
+            }
+            return;
+        }
         let coord_ack_seq = lock_unpoison(&self.transactions).coord_ack_seq;
         let app_overlay_rev = self.app_overlay_rev.load(Ordering::Acquire);
         let key = OverlayCacheKey {
@@ -931,19 +1026,59 @@ impl CellShiftHost {
         let prepared = Arc::new(PreparedOverlayIntro::from_overlay(key, overlay));
         let mut cache = lock_unpoison(&self.overlay_cache);
         cache.cached = Some(prepared);
+        self.cached_overlay_tag.store(overlay_tag, Ordering::Release);
         if let Some(flight) = cache.in_flight.take() {
             flight.resolve(Err("房间持续更新，请稍后重试".into()));
         }
     }
 
-    fn current_overlay_key(&self, coord_ack_seq: u64) -> OverlayCacheKey {
-        let g = lock_unpoison(&self.wm);
-        OverlayCacheKey {
-            overlay_rev: g.overlay_rev,
-            save_gen: g.save_gen,
-            app_overlay_rev: self.app_overlay_rev.load(Ordering::Acquire),
-            coord_ack_seq,
+    pub(super) fn store_seeded_overlay(
+        &self,
+        overlay_rev: u64,
+        save_gen: u64,
+        overlay_tag: u64,
+        overlay: CellShiftOverlay,
+    ) {
+        // Re-baseline `app_overlay_fp` on the next `sync_app_overlay_state` so seeding after
+        // a host-applied pivot/recompute commit never self-invalidates the fresh cache.
+        *lock_unpoison(&self.app_overlay_fp) = None;
+        if self.app_overlay_uncacheable.load(Ordering::Acquire) {
+            self.cached_overlay_tag.store(0, Ordering::Release);
+            let mut cache = lock_unpoison(&self.overlay_cache);
+            cache.cached = None;
+            if let Some(flight) = cache.in_flight.take() {
+                flight.resolve(Err("房间持续更新，请稍后重试".into()));
+            }
+            return;
         }
+        let coord_ack_seq = lock_unpoison(&self.transactions).coord_ack_seq;
+        let app_overlay_rev = self.app_overlay_rev.load(Ordering::Acquire);
+        let key = OverlayCacheKey {
+            overlay_rev,
+            save_gen,
+            app_overlay_rev,
+            coord_ack_seq,
+        };
+        let prepared = Arc::new(PreparedOverlayIntro::from_overlay(key, overlay));
+        let mut cache = lock_unpoison(&self.overlay_cache);
+        cache.cached = Some(prepared);
+        self.cached_overlay_tag.store(overlay_tag, Ordering::Release);
+        if let Some(flight) = cache.in_flight.take() {
+            flight.resolve(Err("房间持续更新，请稍后重试".into()));
+        }
+    }
+
+    fn current_overlay_key_and_tag(&self, coord_ack_seq: u64) -> (OverlayCacheKey, u64) {
+        let g = lock_unpoison(&self.wm);
+        (
+            OverlayCacheKey {
+                overlay_rev: g.overlay_rev,
+                save_gen: g.save_gen,
+                app_overlay_rev: self.app_overlay_rev.load(Ordering::Acquire),
+                coord_ack_seq,
+            },
+            g.current_overlay_tag(),
+        )
     }
 
     pub(super) fn sync_app_overlay_state(
@@ -952,12 +1087,51 @@ impl CellShiftHost {
         manual_calc: bool,
         is_capture_point: bool,
     ) {
-        let fp = workbook_overlay_fingerprint(wb, manual_calc);
+        // O(1) lock-free short-circuit: if `app_tracks_overlay` is already armed and the overlay
+        // cache is empty or already invalidated by a `Net` broadcast, skip workbook hashing.
+        if !is_capture_point
+            && self.app_tracks_overlay.load(Ordering::Acquire)
+            && !self.has_live_cached_overlay_fast()
+        {
+            return;
+        }
+        let Some(hash) = workbook_overlay_hash(wb, manual_calc) else {
+            self.app_tracks_overlay.store(true, Ordering::Release);
+            self.app_overlay_uncacheable.store(true, Ordering::Release);
+            self.cached_overlay_tag.store(0, Ordering::Release);
+            *lock_unpoison(&self.app_overlay_fp) = None;
+            {
+                let mut cache = lock_unpoison(&self.overlay_cache);
+                cache.cached = None;
+            }
+            if !is_capture_point {
+                self.app_overlay_rev.fetch_add(1, Ordering::AcqRel);
+            }
+            return;
+        };
+        self.app_overlay_uncacheable.store(false, Ordering::Release);
         let mut prev_guard = lock_unpoison(&self.app_overlay_fp);
         let first_sync = prev_guard.is_none();
-        let changed = prev_guard.as_ref().is_some_and(|prev| *prev != fp);
+        let unchanged = prev_guard.as_ref().is_some_and(|prev| {
+            prev.hash == hash
+                && prev.style_versions.len() == wb.sheets.len()
+                && prev
+                    .style_versions
+                    .iter()
+                    .zip(&wb.sheets)
+                    .all(|(pv, sh)| *pv == *sh.styles.version())
+        });
+        let changed = !first_sync && !unchanged;
         if first_sync || changed {
-            *prev_guard = Some(fp);
+            let style_versions = wb
+                .sheets
+                .iter()
+                .map(|sh| sh.styles.version().clone())
+                .collect();
+            *prev_guard = Some(AppOverlayFingerprint {
+                hash,
+                style_versions,
+            });
         }
         drop(prev_guard);
         self.app_tracks_overlay.store(true, Ordering::Release);
@@ -978,6 +1152,11 @@ impl CellShiftHost {
                     .is_none_or(|c| c.key.overlay_rev != wm_ov || c.key.save_gen != save_gen)
             };
             if !suppress_bump {
+                self.cached_overlay_tag.store(0, Ordering::Release);
+                {
+                    let mut cache = lock_unpoison(&self.overlay_cache);
+                    cache.cached = None;
+                }
                 self.app_overlay_rev.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -2787,7 +2966,7 @@ impl CellShiftHost {
             }
         }
         if let Some(ov) = fresh_overlay {
-            self.store_seeded_overlay(wm.overlay_rev, wm.save_gen, ov);
+            self.store_seeded_overlay(wm.overlay_rev, wm.save_gen, wm.current_overlay_tag(), ov);
         }
         drop(wm);
         self.broadcast_pivot_sync_to_peers(site, id, first_ts, seq, &patch);
@@ -2950,9 +3129,10 @@ impl CellShiftHost {
             }
         }
         wm.bump_overlay_rev();
-        let (overlay_rev, save_gen) = (wm.overlay_rev, wm.save_gen);
+        let (overlay_rev, save_gen, overlay_tag) =
+            (wm.overlay_rev, wm.save_gen, wm.current_overlay_tag());
         if let Some(ov) = fresh_overlay {
-            self.store_seeded_overlay(overlay_rev, save_gen, ov);
+            self.store_seeded_overlay(overlay_rev, save_gen, overlay_tag, ov);
         }
     }
 
@@ -3055,9 +3235,10 @@ impl CellShiftHost {
                 return Err("该房间已使用局部插删，请升级客户端后加入".into());
             }
             let supports_current_overlay = caps.supports_current_overlay();
-            let key = self.current_overlay_key(coord_ack_seq);
+            let (key, overlay_tag) = self.current_overlay_key_and_tag(coord_ack_seq);
             let has_app = self.has_app.load(Ordering::Acquire);
             let app_tracks = self.app_tracks_overlay.load(Ordering::Acquire);
+            let uncacheable = self.app_overlay_uncacheable.load(Ordering::Acquire);
 
             let check_prepared = |prepared: &PreparedOverlayIntro| -> Result<(), String> {
                 if !caps.table_image_sync && prepared.has_cell_images {
@@ -3089,7 +3270,7 @@ impl CellShiftHost {
                     }
                     return Ok((order, intro));
                 }
-            } else if app_tracks {
+            } else if app_tracks && !uncacheable {
                 let cached = lock_unpoison(&self.overlay_cache).cached.clone();
                 if let Some(prepared) = cached.filter(|c| c.key == key) {
                     check_prepared(&prepared)?;
@@ -3139,7 +3320,7 @@ impl CellShiftHost {
                         Err(e) => return Err(e),
                     };
                     let cur_coord_ack_seq = lock_unpoison(&self.transactions).coord_ack_seq;
-                    if self.current_overlay_key(cur_coord_ack_seq) == key {
+                    if self.current_overlay_key_and_tag(cur_coord_ack_seq).0 == key {
                         check_prepared(&prepared)?;
                         if !caps.cell_shifts {
                             return Ok((order, ShiftIntro::default()));
@@ -3210,14 +3391,19 @@ impl CellShiftHost {
                     let prepared = Arc::new(PreparedOverlayIntro::from_overlay(key, overlay));
                     order = lock_unpoison(&self.order);
                     let cur_coord_ack_seq = lock_unpoison(&self.transactions).coord_ack_seq;
-                    let cur_key = self.current_overlay_key(cur_coord_ack_seq);
+                    let (cur_key, cur_tag) = self.current_overlay_key_and_tag(cur_coord_ack_seq);
                     {
                         let mut c = lock_unpoison(&self.overlay_cache);
                         if c.in_flight.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
                             c.in_flight = None;
                         }
-                        if cur_key == key && self.app_tracks_overlay.load(Ordering::Acquire) {
+                        if cur_key == key
+                            && cur_tag == overlay_tag
+                            && self.app_tracks_overlay.load(Ordering::Acquire)
+                            && !self.app_overlay_uncacheable.load(Ordering::Acquire)
+                        {
                             c.cached = Some(prepared.clone());
+                            self.cached_overlay_tag.store(cur_tag, Ordering::Release);
                         }
                     }
                     flight.resolve(Ok(prepared.clone()));
@@ -3628,5 +3814,138 @@ mod shift_journal_tests {
         assert_eq!(departed, MAX_DEPARTED_SHIFT_LATEST);
         assert!(!journal.latest.contains_key(&100), "oldest departed receipt must be evicted first");
         assert!(journal.latest.contains_key(&(100 + MAX_DEPARTED_SHIFT_LATEST as u32 + 9)));
+    }
+
+    #[test]
+    fn workbook_overlay_fingerprint_soundness_and_seed_rebaseline() {
+        // 1. Same-count spilled coordinate changes must change the hash.
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].spilled.insert(sheetcore::CellRef::new(1, 1));
+        let h1 = workbook_overlay_hash(&wb, false).expect("small workbook cacheable");
+        wb.sheets[0].spilled.remove(&sheetcore::CellRef::new(1, 1));
+        wb.sheets[0].spilled.insert(sheetcore::CellRef::new(1, 2));
+        let h2 = workbook_overlay_hash(&wb, false).expect("small workbook cacheable");
+        assert_ne!(h1, h2, "same-count spilled coordinate change must alter fingerprint");
+
+        // 2. Lazy picture (`data: None`) binds `wb.path` into the fingerprint.
+        wb.path = Some(std::path::PathBuf::from("a.xlsx"));
+        wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            rect: (0, 0, 2, 2),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: None,
+            ext: "png".into(),
+            name: "Pic1".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        let hp1 = workbook_overlay_hash(&wb, false).unwrap();
+        wb.path = Some(std::path::PathBuf::from("b.xlsx"));
+        let hp2 = workbook_overlay_hash(&wb, false).unwrap();
+        assert_ne!(hp1, hp2, "wb.path change with lazy picture must alter fingerprint");
+
+        // 3. Large (> 4096) metadata maps must bail out to `None` (uncacheable, never stale).
+        let mut big_notes = sheetcore::Workbook::new_blank();
+        for r in 0..4097u32 {
+            big_notes.sheets[0].notes.insert(
+                sheetcore::CellRef::new(r, 0),
+                sheetcore::notes::Note {
+                    r,
+                    c: 0,
+                    text: format!("n{r}"),
+                    author: String::new(),
+                },
+            );
+        }
+        assert!(
+            workbook_overlay_hash(&big_notes, false).is_none(),
+            "notes.len() > 4096 must bail out to uncacheable"
+        );
+
+        let mut big_row_styles = sheetcore::Workbook::new_blank();
+        for r in 0..4097u32 {
+            big_row_styles.sheets[0].row_styles.insert(r, 1);
+        }
+        assert!(
+            workbook_overlay_hash(&big_row_styles, false).is_none(),
+            "row_styles.len() > 4096 must bail out to uncacheable"
+        );
+
+        let mut big_lit_chart = sheetcore::Workbook::new_blank();
+        let mut ch = sheetcore::charts::Chart::default();
+        let mut ser = sheetcore::charts::Series::default();
+        ser.vals = vec![1.0; 4097];
+        ch.series.push(ser);
+        big_lit_chart.sheets[0].charts.push(ch);
+        assert!(
+            workbook_overlay_hash(&big_lit_chart, false).is_none(),
+            "literal-only chart series > 4096 points must bail out to uncacheable"
+        );
+        // Cell-backed chart series > 4096 points uses content_hash() + refs and stays cacheable.
+        big_lit_chart.sheets[0].charts[0].series[0].val_ref = "Sheet1!$A$1:$A$4097".into();
+        let hc1 = workbook_overlay_hash(&big_lit_chart, false)
+            .expect("cell-backed chart must stay cacheable");
+        big_lit_chart.sheets[0].charts[0].title = "Updated Title".into();
+        let hc2 = workbook_overlay_hash(&big_lit_chart, false).unwrap();
+        assert_ne!(hc1, hc2, "chart title change must alter fingerprint");
+
+        // 4. `store_seeded_overlay` followed by `sync_app_overlay_state` must re-baseline
+        //    cleanly without self-invalidating the freshly seeded cache.
+        let (host_net, _port) = crate::net::host_for_test(1, "Host", "rebaseline", "pw");
+        let host = host_net.shift_host.as_ref().unwrap();
+        let mut wb_seed = sheetcore::Workbook::new_blank();
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb_seed);
+        host_net.seed_snapshot(
+            &peer,
+            &wb_seed,
+            sheetcore::sync::Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        host.sync_app_overlay_state(&wb_seed, false, false);
+        assert!(host.has_live_cached_overlay_fast());
+        let rev_before = host.app_overlay_rev.load(Ordering::Acquire);
+
+        // Simulate host-applied pivot/recompute commit updating wb + calling `store_seeded_overlay`.
+        wb_seed.sheets[0].merges.push((3, 0, 3, 2));
+        let (ov_rev, save_gen, ov_tag) = {
+            let mut wm = lock_unpoison(&host.wm);
+            wm.bump_overlay_rev();
+            (wm.overlay_rev, wm.save_gen, wm.current_overlay_tag())
+        };
+        host.store_seeded_overlay(
+            ov_rev,
+            save_gen,
+            ov_tag,
+            CellShiftOverlay::capture(&wb_seed),
+        );
+        assert!(host.has_live_cached_overlay_fast());
+
+        // Next frame's `sync_app_overlay_state` must NOT bump `app_overlay_rev` or drop the cache.
+        host.sync_app_overlay_state(&wb_seed, false, false);
+        assert_eq!(
+            host.app_overlay_rev.load(Ordering::Acquire),
+            rev_before,
+            "re-baseline after store_seeded_overlay must not self-invalidate cache"
+        );
+        assert!(host.has_live_cached_overlay_fast());
+
+        // Subsequent local-only edit AFTER re-baseline MUST invalidate immediately.
+        wb_seed.sheets[0].charts.push(sheetcore::charts::Chart {
+            title: "PostSeed".into(),
+            ..Default::default()
+        });
+        host.sync_app_overlay_state(&wb_seed, false, false);
+        assert_eq!(host.app_overlay_rev.load(Ordering::Acquire), rev_before + 1);
+        assert!(!host.has_live_cached_overlay_fast());
+        host_net.shutdown();
     }
 }

@@ -616,7 +616,6 @@ impl SheetApp {
     }
 
     fn poll_net_frame_until(&mut self, ctx: &egui::Context, deadline: std::time::Instant) {
-        self.sync_host_overlay_fingerprints();
         let mut parked = 0;
         for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab
@@ -784,13 +783,16 @@ impl SheetApp {
 
     pub(crate) fn poll_net(&mut self) {
         use net::NetEvent;
-        if let Some(net) = self.net.as_ref()
+        let dispatch = self.doc.collab.pending_dispatch.take();
+        let budget = dispatch.as_ref();
+        // Standalone headless `poll_net()` callers do not go through `eframe::App::update`;
+        // sync the active host fingerprint once here (real UI frames sync once at frame end).
+        if budget.is_none()
+            && let Some(net) = self.net.as_ref()
             && net.hosting
         {
             net.sync_app_overlay_state(&self.wb, self.doc.calc.manual_calc);
         }
-        let dispatch = self.doc.collab.pending_dispatch.take();
-        let budget = dispatch.as_ref();
         let mut raw_events = std::mem::take(&mut self.doc.collab.pending_bg_net_events);
         // UI and parked-tab callers pass a complete, pre-fetched batch. Direct
         // callers (notably the background paste coordinate guard) need a full

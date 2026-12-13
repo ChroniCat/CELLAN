@@ -1433,6 +1433,9 @@ impl SheetApp {
     }
 
     pub(crate) fn poll_pending_dir_share_results(&mut self) {
+        if !session_lock::has_pending_dir_share_results() {
+            return;
+        }
         let active_uid = self.doc_uid;
         let parked_uids: Vec<u64> = self
             .workspace
