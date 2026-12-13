@@ -7266,6 +7266,13 @@ impl Store {
             })
     }
 
+    #[inline]
+    fn invalidate_nonzero_formula_count(&mut self) {
+        if self.formula_count.get() != Some(&0) {
+            self.formula_count.take();
+        }
+    }
+
     pub fn formula_count(&self) -> usize {
         if self.len == 0 {
             return 0;
@@ -7277,7 +7284,16 @@ impl Store {
         if let Some(&n) = self.formula_count.get() {
             return n > 0;
         }
-        self.formula_cells().next().is_some()
+        if self.len == 0 {
+            let _ = self.formula_count.set(0);
+            return false;
+        }
+        if self.formula_cells().next().is_some() {
+            true
+        } else {
+            let _ = self.formula_count.set(0);
+            false
+        }
     }
 
     /// 写入单元格；cell 为空白时等价于删除
@@ -8133,7 +8149,7 @@ impl Store {
         }
         let mut occupied = Vec::<(u32, u32, [u64; 4])>::new();
         self.bounds.take();
-        self.formula_count.take();
+        self.invalidate_nonzero_formula_count();
         self.bump_input_and_version();
 
         let first_pi = if rows { at / PAGE_ROWS } else { 0 };
@@ -8543,7 +8559,7 @@ impl Store {
             return;
         }
         self.bounds.take();
-        self.formula_count.take();
+        self.invalidate_nonzero_formula_count();
         self.bump_input_and_version();
 
         if !rows {
@@ -8988,6 +9004,7 @@ impl Store {
             return 0;
         }
         let mut removed = 0usize;
+        let mut cleared_mixed = false;
         for pi in hit_pages {
             let base = pi * PAGE_ROWS;
             let lo = r1.saturating_sub(base) as usize;
@@ -9001,6 +9018,9 @@ impl Store {
             for col in cols {
                 if full_page {
                     if let Some(slab) = page.cols.remove(col) {
+                        if matches!(slab.as_ref(), ColSlab::Mixed(m) if m.has_formulas()) {
+                            cleared_mixed = true;
+                        }
                         let mask = slab.row_mask();
                         let count = mask.iter().map(|w| w.count_ones() as usize).sum::<usize>();
                         if count > 0 {
@@ -9014,10 +9034,13 @@ impl Store {
                     if lo >= end || !slot.has_any_in(lo, end) {
                         continue;
                     }
+                    let had_formulas =
+                        matches!(slot.as_ref(), ColSlab::Mixed(m) if m.has_formulas());
                     let slab = Arc::make_mut(slot);
                     let (rem, mask) = slab.clear_range(lo, hi);
                     if rem > 0 {
                         removed += rem;
+                        cleared_mixed |= had_formulas;
                         cleared.or_page_mask(pi, col, mask);
                     }
                     if slab.is_empty() {
@@ -9036,10 +9059,12 @@ impl Store {
         if removed > 0 {
             self.len -= removed;
             self.bump_input_and_version();
-            self.formula_count.take();
             if self.len == 0 {
                 self.clear();
             } else {
+                if cleared_mixed {
+                    self.invalidate_nonzero_formula_count();
+                }
                 self.bounds.take();
             }
         }
@@ -9072,7 +9097,7 @@ impl Store {
         }
 
         self.bounds.take();
-        self.formula_count.take();
+        self.invalidate_nonzero_formula_count();
         self.bump_input_and_version();
 
         let map_row = |r: u32| -> Option<u32> {
@@ -9382,6 +9407,7 @@ impl Store {
             }
         }
 
+        let mut any_incoming_formula = false;
         for idx in 0..n_pages {
             let pi = p_lo + idx as u32;
             let mut max_active_col: Option<u32> = None;
@@ -9419,7 +9445,10 @@ impl Store {
                             row_mask[2] |= slab.row_mask[2];
                             row_mask[3] |= slab.row_mask[3];
                             nonempty[c / 64] |= 1u64 << (c % 64);
-                            may_have_formula |= col_res.has_formula;
+                            let slab_has_formula = col_res.has_formula
+                                || matches!(slab.cells.as_ref(), ColSlab::Mixed(m) if m.has_formulas());
+                            may_have_formula |= slab_has_formula;
+                            any_incoming_formula |= slab_has_formula;
                             may_have_qualified_formula |= col_res.has_qual_formula;
                             slots[c] = Some(slab.cells);
                         }
@@ -9434,7 +9463,10 @@ impl Store {
                             row_mask[1] |= slab.row_mask[1];
                             row_mask[2] |= slab.row_mask[2];
                             row_mask[3] |= slab.row_mask[3];
-                            may_have_formula |= col_res.has_formula;
+                            let slab_has_formula = col_res.has_formula
+                                || matches!(slab.cells.as_ref(), ColSlab::Mixed(m) if m.has_formulas());
+                            may_have_formula |= slab_has_formula;
+                            any_incoming_formula |= slab_has_formula;
                             may_have_qualified_formula |= col_res.has_qual_formula;
                             pc.set(col_res.col, slab.cells);
                         }
@@ -9457,8 +9489,11 @@ impl Store {
                     let col = col_res.col;
                     match col_res.slabs[idx].take() {
                         Some(slab) => {
+                            let slab_has_formula = col_res.has_formula
+                                || matches!(slab.cells.as_ref(), ColSlab::Mixed(m) if m.has_formulas());
                             page.cols.set(col, slab.cells);
-                            page.may_have_formula |= col_res.has_formula;
+                            page.may_have_formula |= slab_has_formula;
+                            any_incoming_formula |= slab_has_formula;
                             page.may_have_qualified_formula |= col_res.has_qual_formula;
                         }
                         None => {
@@ -9475,7 +9510,13 @@ impl Store {
 
         self.len = (self.len as isize + net_delta).max(0) as usize;
         self.bounds.take();
-        self.formula_count.take();
+        if self.len == 0 {
+            self.formula_count = OnceLock::from(0usize);
+        } else if any_incoming_formula {
+            self.formula_count.take();
+        } else {
+            self.invalidate_nonzero_formula_count();
+        }
         self.bump_input_and_version();
     }
 
@@ -11618,5 +11659,145 @@ mod wave5_storage_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn has_formulas_caches_zero_after_sort_clear_and_structural_ops() {
+        use crate::data_tools::CompactSort;
+        use crate::model::{CellJournal, Sheet};
+
+        let mut sh = Sheet::new("NoFormulas");
+        let rows = 6_000u32;
+        for r in 0..rows {
+            sh.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((rows - r) as f64),
+                    formula: None,
+                },
+            );
+            sh.set(
+                r,
+                1,
+                Cell {
+                    value: Value::Text(format!("K{:04}", r % 500).into()),
+                    formula: None,
+                },
+            );
+        }
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+
+        // 1) CompactSort::apply_to_sheet (both NumericSort and general gather_rows ->
+        //    install_gathered_columns) preserves cached 0 on formula-free sheets.
+        let plan = CompactSort::plan_with_min_area(&sh, 0, (0, 0, rows - 1, 1), 0, true, false, 100)
+            .unwrap()
+            .unwrap();
+        assert!(plan.apply_to_sheet(&mut sh) > 0);
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+        assert!(!sh.cells.has_formulas());
+        assert_eq!(sh.value(0, 0), Value::Number(1.0));
+
+        // Sort by text column (general gather_rows path) also preserves cached 0.
+        let plan_text =
+            CompactSort::plan_with_min_area(&sh, 0, (0, 0, rows - 1, 1), 1, true, false, 100)
+                .unwrap()
+                .unwrap();
+        assert!(plan_text.apply_to_sheet(&mut sh) > 0);
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+        assert!(!sh.cells.has_formulas());
+
+        // Subsequent Sheet::set writes stay O(1) with formula_count cached as 0.
+        for r in 0..500u32 {
+            sh.set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number(r as f64),
+                    formula: None,
+                },
+            );
+        }
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+
+        // 2) Partial clear_rect, remap_axis, permute_band, shift_col_band_rows all preserve Some(0).
+        let mut cleared = CellJournal::default();
+        assert!(sh.cells.clear_rect(0, 2, 499, 2, &mut cleared) == 500);
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+
+        sh.cells
+            .remap_axis(true, 100, |r| if r >= 100 { Some(r + 2) } else { Some(r) }, &mut cleared);
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+
+        sh.cells.permute_band(true, 10, 30, |r| 39 - r, &mut cleared);
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+
+        sh.cells
+            .shift_col_band_rows(0, 0, 50, 3, true, &mut cleared);
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+
+        // 3) get_mut invalidates formula_count; first has_formulas() caches 0 back on formula-free sheet.
+        if let Some(cell) = sh.cells.get_mut(0, 0) {
+            cell.value = Value::Number(42.0);
+        }
+        assert_eq!(sh.cells.formula_count.get(), None);
+        assert!(!sh.cells.has_formulas());
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+
+        // 4) Adding formulas, clearing an unrelated numeric column keeps exact count; clearing formulas
+        //    invalidates and then has_formulas() caches 0 back.
+        sh.set(
+            5,
+            3,
+            Cell {
+                value: Value::Number(1.0),
+                formula: Some("=1+0".into()),
+            },
+        );
+        sh.set(
+            6,
+            3,
+            Cell {
+                value: Value::Number(2.0),
+                formula: Some("=1+1".into()),
+            },
+        );
+        assert_eq!(sh.cells.formula_count.get(), Some(&2));
+        assert!(sh.cells.has_formulas());
+
+        // Clearing pure-numeric column 0 must not invalidate formula_count.
+        assert!(sh.cells.clear_rect(0, 0, 10, 0, &mut cleared) > 0);
+        assert_eq!(sh.cells.formula_count.get(), Some(&2));
+
+        // Clearing formula column 3 removes all formulas; next has_formulas() re-caches 0.
+        assert_eq!(sh.cells.clear_rect(0, 3, 20, 3, &mut cleared), 2);
+        assert_eq!(sh.cells.formula_count.get(), None);
+        assert!(!sh.cells.has_formulas());
+        assert_eq!(sh.cells.formula_count.get(), Some(&0));
+
+        // 5) Installing a formula-bearing GatheredColumn onto a formula-free store must NOT keep Some(0).
+        let mut f_cells = vec![Cell::default(); 2];
+        f_cells[0] = Cell {
+            value: Value::Number(9.0),
+            formula: Some("=4+5".into()),
+        };
+        let slab = ColSlab::Mixed(MixedSlab::from_vec(f_cells));
+        let row_mask = slab.row_mask();
+        let gathered = vec![GatheredColumn {
+            col: 4,
+            slabs: vec![Some(GatheredSlab {
+                cells: Arc::new(slab),
+                row_mask,
+            })],
+            len_delta: 1,
+            has_formula: true,
+            has_qual_formula: false,
+            vacated_masks: Vec::new(),
+            occupied_masks: Vec::new(),
+        }];
+        sh.cells.install_gathered_columns(0, 0, gathered, &mut cleared);
+        assert_eq!(sh.cells.formula_count.get(), None);
+        assert!(sh.cells.has_formulas());
+        assert_eq!(sh.cells.formula_count(), 1);
     }
 }

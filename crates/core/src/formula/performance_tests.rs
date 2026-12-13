@@ -2269,3 +2269,111 @@ fn getpivotdata_indexed_lookup_matches_dates_general_and_multi_level_axes() {
         .sum();
     assert_eq!(v_detail, FValue::Number(want_detail));
 }
+
+#[test]
+fn post_sort_and_clear_formula_free_sheet_stays_cached_zero() {
+    use crate::data_tools::CompactSort;
+
+    let mut wb = Workbook::new_blank();
+    let rows = 8_000u32;
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..rows {
+            sh.set(r, 0, Cell { value: Value::Number((rows - r) as f64), formula: None });
+            sh.set(r, 1, Cell { value: Value::Text(format!("R{}", r % 100).into()), formula: None });
+        }
+    }
+    let plan = CompactSort::plan_with_min_area(
+        wb.sheet(0),
+        0,
+        (0, 0, rows - 1, 1),
+        0,
+        true,
+        false,
+        100,
+    )
+    .unwrap()
+    .unwrap();
+    plan.apply_to_sheet(wb.sheet_mut(0));
+    assert_eq!(wb.sheet(0).formula_count(), 0);
+    assert_eq!(wb.sheet(0).value(0, 0), Value::Number(1.0));
+
+    // Partial clear followed by 1,000 non-formula writes must keep formula_count == 0.
+    {
+        let sh = wb.sheet_mut(0);
+        let mut cleared = std::mem::take(&mut sh.cleared);
+        sh.cells.clear_rect(0, 1, 2_000, 1, &mut cleared);
+        sh.cleared = cleared;
+    }
+    for r in 0..1_000u32 {
+        wb.sheet_mut(0).set(r, 2, Cell { value: Value::Number(r as f64), formula: None });
+    }
+    assert_eq!(wb.sheet(0).formula_count(), 0);
+    assert_eq!(wb.sheet(0).value(999, 2), Value::Number(999.0));
+}
+
+#[test]
+fn parallel_plan_single_lookup_mixed_vlookup_sumifs_and_chains_match_serial() {
+    let mut wb = Workbook::new_blank();
+    let mut report = crate::Sheet::new("Report");
+    {
+        let src = wb.sheet_mut(0);
+        for r in 0..400u32 {
+            src.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            src.set(r, 1, Cell { value: Value::Text(format!("G{}", r % 16).into()), formula: None });
+            src.set(r, 2, Cell { value: Value::Number((r % 13 + 1) as f64), formula: None });
+        }
+    }
+    for r in 0..1_200u32 {
+        let f = match r % 3 {
+            0 => format!(
+                "=IF(Sheet1!A{}>0, VLOOKUP({},Sheet1!$A$1:$C$400,3,FALSE), 0)",
+                (r % 400) + 1,
+                r % 400
+            ),
+            1 => format!(
+                "=SUMIFS(Sheet1!$C$1:$C$400,Sheet1!$B$1:$B$400,\"G{}\")",
+                r % 16
+            ),
+            _ => {
+                if r < 3 {
+                    format!("=Sheet1!C{}*2+1", (r % 400) + 1)
+                } else {
+                    format!("=IF(A{}>0,A{}+Sheet1!C{},0)", r - 2, r - 2, (r % 400) + 1)
+                }
+            }
+        };
+        report.set(r, 0, Cell { value: Value::Empty, formula: Some(f.into()) });
+    }
+    wb.sheets.push(report);
+
+    let mut serial_wb = wb.clone();
+    super::recalc_all_force(&mut wb);
+    let deps = deps::Deps::build_after_recalc(&wb);
+    assert!(!deps.requires_full_recalc());
+
+    let ctx = functions::EvalCtx::from_workbook(&serial_wb);
+    let mut calc = Calc::new_worker(&serial_wb, ctx, None, None);
+    for r in [0u32, 1, 2, 3, 5, 17, 399, 400, 401, 402, 799, 1197, 1198, 1199] {
+        let expected = match calc.cell_value(1, r, 0) {
+            FValue::Empty => Value::Number(0.0),
+            other => from_fvalue(&other),
+        };
+        assert_eq!(wb.sheet(1).value(r, 0), expected, "mismatch at Report!A{}", r + 1);
+    }
+    drop(calc);
+    // Verify incremental dirty recalc on edited source row matches full recalc.
+    wb.sheet_mut(0).set(10, 2, Cell { value: Value::Number(777.0), formula: None });
+    serial_wb.sheet_mut(0).set(10, 2, Cell { value: Value::Number(777.0), formula: None });
+    let dirty_n = super::recalc_dirty(&mut wb, &deps, &[(0, 10, 2)]);
+    assert!(dirty_n > 0);
+    super::recalc_all_force(&mut serial_wb);
+    for r in 0..1_200u32 {
+        assert_eq!(
+            wb.sheet(1).value(r, 0),
+            serial_wb.sheet(1).value(r, 0),
+            "dirty recalc mismatch at Report!A{}",
+            r + 1
+        );
+    }
+}
