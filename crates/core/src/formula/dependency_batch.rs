@@ -214,71 +214,234 @@ impl<'a> ParallelValues<'a> {
     }
 }
 
+const DENSE_INDEX_COLS: usize = 256;
+
+struct ColRows {
+    rows: Vec<(u32, usize)>,
+    /// When `Some(r0)`, `rows` is strictly contiguous over `r0..r0 + rows.len()`, enabling
+    /// O(1) direct indexing for both point and range dependency lookups.
+    dense_start: Option<u32>,
+}
+
+impl ColRows {
+    fn finalize(rows: Vec<(u32, usize)>) -> Self {
+        let dense_start = if let (Some(&(first_r, _)), Some(&(last_r, _))) =
+            (rows.first(), rows.last())
+            && u64::from(last_r) - u64::from(first_r) + 1 == rows.len() as u64
+        {
+            Some(first_r)
+        } else {
+            None
+        };
+        Self { rows, dense_start }
+    }
+
+    #[inline]
+    fn get(&self, row: u32) -> Option<usize> {
+        if let Some(r0) = self.dense_start {
+            let off = row.checked_sub(r0)? as usize;
+            return self.rows.get(off).map(|&(_, slot)| slot);
+        }
+        let first = self.rows.first()?.0;
+        let last = self.rows.last()?.0;
+        if row < first || row > last {
+            return None;
+        }
+        let pos = self.rows.binary_search_by_key(&row, |&(r, _)| r).ok()?;
+        Some(self.rows[pos].1)
+    }
+
+    #[inline]
+    fn range_slice(&self, top: u32, bottom: u32) -> &[(u32, usize)] {
+        if let Some(r0) = self.dense_start {
+            let len = self.rows.len();
+            let end_row = r0 + (len as u32) - 1;
+            if bottom < r0 || top > end_row {
+                return &[];
+            }
+            let start = top.saturating_sub(r0) as usize;
+            let end = ((bottom - r0) as usize).saturating_add(1).min(len);
+            return &self.rows[start..end];
+        }
+        if self.rows.is_empty()
+            || bottom < self.rows[0].0
+            || top > self.rows[self.rows.len() - 1].0
+        {
+            return &[];
+        }
+        let start = self.rows.partition_point(|(row, _)| *row < top);
+        let end = start + self.rows[start..].partition_point(|(row, _)| *row <= bottom);
+        &self.rows[start..end]
+    }
+}
+
+struct SheetColIndex {
+    cols: Vec<(u32, ColRows)>,
+    dense_pos: Box<[u32; DENSE_INDEX_COLS]>,
+}
+
+impl SheetColIndex {
+    #[inline]
+    fn get_col(&self, col: u32) -> Option<&ColRows> {
+        if (col as usize) < DENSE_INDEX_COLS {
+            let idx = self.dense_pos[col as usize];
+            if idx != u32::MAX {
+                return Some(&self.cols[idx as usize].1);
+            }
+            return None;
+        }
+        let pos = self.cols.binary_search_by_key(&col, |&(c, _)| c).ok()?;
+        Some(&self.cols[pos].1)
+    }
+
+    #[inline]
+    fn range_cols(&self, left: u32, right: u32) -> &[(u32, ColRows)] {
+        if self.cols.is_empty()
+            || right < self.cols[0].0
+            || left > self.cols[self.cols.len() - 1].0
+        {
+            return &[];
+        }
+        let start = self.cols.partition_point(|&(c, _)| c < left);
+        let end = start + self.cols[start..].partition_point(|&(c, _)| c <= right);
+        &self.cols[start..end]
+    }
+}
+
 struct ReadOnlyFormulaIndex<'a> {
     keys: &'a [CellKey],
     values: &'a [Option<FValue>],
-    sheet_has_unresolved: Vec<bool>,
-    /// For each sheet with unresolved formulas: col -> sorted Vec<(row, slot)>
-    by_sheet: Vec<Option<BTreeMap<u32, Vec<(u32, usize)>>>>,
+    /// Present (`Some`) iff sheet `si` has at least one unresolved formula.
+    by_sheet: Vec<Option<SheetColIndex>>,
 }
 
 impl<'a> ReadOnlyFormulaIndex<'a> {
     fn new(wb: &Workbook, keys: &'a [CellKey], values: &'a [Option<FValue>]) -> Self {
-        let num_sheets = wb.sheets.len();
-        let mut sheet_has_unresolved = vec![false; num_sheets];
-        for (slot, &(si, _, _)) in keys.iter().enumerate() {
-            if values[slot].is_none() && si < num_sheets {
-                sheet_has_unresolved[si] = true;
-            }
+        struct SheetColBuilder {
+            dense: Vec<Vec<(u32, usize)>>,
+            sparse: BTreeMap<u32, Vec<(u32, usize)>>,
         }
-        let mut by_sheet: Vec<Option<BTreeMap<u32, Vec<(u32, usize)>>>> = vec![None; num_sheets];
+        let num_sheets = wb.sheets.len();
+        let mut builders: Vec<Option<SheetColBuilder>> = (0..num_sheets).map(|_| None).collect();
         for (slot, &(si, row, col)) in keys.iter().enumerate() {
             if values[slot].is_none() && si < num_sheets {
-                by_sheet[si]
-                    .get_or_insert_with(BTreeMap::new)
-                    .entry(col)
-                    .or_default()
-                    .push((row, slot));
+                let b = builders[si].get_or_insert_with(|| SheetColBuilder {
+                    dense: Vec::new(),
+                    sparse: BTreeMap::new(),
+                });
+                if (col as usize) < DENSE_INDEX_COLS {
+                    let c = col as usize;
+                    if b.dense.len() <= c {
+                        b.dense.resize_with(c + 1, Vec::new);
+                    }
+                    b.dense[c].push((row, slot));
+                } else {
+                    b.sparse.entry(col).or_default().push((row, slot));
+                }
             }
         }
         // `keys` is sorted by `(si, row, col)`, so each column's Vec<(row, slot)> is already
-        // strictly sorted by `row`!
+        // strictly sorted by `row`, and `dense` (0..256) + `sparse` (>= 256) are sorted by `col`.
+        let by_sheet = builders
+            .into_iter()
+            .map(|opt| {
+                let b = opt?;
+                let mut dense_pos = Box::new([u32::MAX; DENSE_INDEX_COLS]);
+                let mut cols = Vec::with_capacity(b.dense.len() + b.sparse.len());
+                for (c, rows) in b.dense.into_iter().enumerate() {
+                    if !rows.is_empty() {
+                        dense_pos[c] = cols.len() as u32;
+                        cols.push((c as u32, ColRows::finalize(rows)));
+                    }
+                }
+                for (c, rows) in b.sparse {
+                    if !rows.is_empty() {
+                        cols.push((c, ColRows::finalize(rows)));
+                    }
+                }
+                Some(SheetColIndex { cols, dense_pos })
+            })
+            .collect();
         Self {
             keys,
             values,
-            sheet_has_unresolved,
             by_sheet,
         }
     }
 
     #[inline]
-    fn point_near(&self, slot_hint: usize, key: CellKey, out: &mut Vec<usize>) {
-        if slot_hint > 0 && self.keys[slot_hint - 1] == key {
+    fn point_slot(&self, key: CellKey) -> Option<usize> {
+        let (si, row, col) = key;
+        let sheet = self.by_sheet.get(si)?.as_ref()?;
+        sheet.get_col(col)?.get(row)
+    }
+
+    #[inline]
+    fn point_near(
+        &self,
+        slot_hint: usize,
+        key: CellKey,
+        delta_hints: &mut [isize; 2],
+        out: &mut Vec<usize>,
+    ) {
+        if self.by_sheet.get(key.0).is_none_or(Option::is_none) {
+            return;
+        }
+        let d0 = delta_hints[0];
+        if d0 != 0 {
+            let cand = slot_hint.wrapping_add_signed(d0);
+            if cand < self.keys.len() && self.keys[cand] == key {
+                if self.values[cand].is_none() {
+                    out.push(cand);
+                }
+                return;
+            }
+        }
+        let d1 = delta_hints[1];
+        if d1 != 0 {
+            let cand = slot_hint.wrapping_add_signed(d1);
+            if cand < self.keys.len() && self.keys[cand] == key {
+                delta_hints.swap(0, 1);
+                if self.values[cand].is_none() {
+                    out.push(cand);
+                }
+                return;
+            }
+        }
+        if slot_hint > 0 && d0 != -1 && d1 != -1 && self.keys[slot_hint - 1] == key {
             if self.values[slot_hint - 1].is_none() {
                 out.push(slot_hint - 1);
             }
+            delta_hints[1] = delta_hints[0];
+            delta_hints[0] = -1;
             return;
         }
-        if slot_hint + 1 < self.keys.len() && self.keys[slot_hint + 1] == key {
+        if slot_hint + 1 < self.keys.len()
+            && d0 != 1
+            && d1 != 1
+            && self.keys[slot_hint + 1] == key
+        {
             if self.values[slot_hint + 1].is_none() {
                 out.push(slot_hint + 1);
             }
+            delta_hints[1] = delta_hints[0];
+            delta_hints[0] = 1;
             return;
         }
-        self.point(key, out);
+        if let Some(found) = self.point_slot(key) {
+            out.push(found);
+            let d = found as isize - slot_hint as isize;
+            if d != 0 && d != delta_hints[0] {
+                delta_hints[1] = delta_hints[0];
+                delta_hints[0] = d;
+            }
+        }
     }
 
     #[inline]
     fn point(&self, key: CellKey, out: &mut Vec<usize>) {
-        let (si, row, col) = key;
-        if si >= self.sheet_has_unresolved.len() || !self.sheet_has_unresolved[si] {
-            return;
-        }
-        if let Some(cols) = &self.by_sheet[si]
-            && let Some(rows) = cols.get(&col)
-            && let Ok(pos) = rows.binary_search_by_key(&row, |&(r, _)| r)
-        {
-            out.push(rows[pos].1);
+        if let Some(slot) = self.point_slot(key) {
+            out.push(slot);
         }
     }
 
@@ -290,9 +453,9 @@ impl<'a> ReadOnlyFormulaIndex<'a> {
         direct_out: &mut Vec<usize>,
         virt_out: &mut Vec<VKey>,
     ) -> bool {
-        if r.sheet >= self.sheet_has_unresolved.len() || !self.sheet_has_unresolved[r.sheet] {
+        let Some(sheet) = self.by_sheet.get(r.sheet).and_then(Option::as_ref) else {
             return true;
-        }
+        };
         if r.r1 == r.r2 && r.c1 == r.c2 {
             if let (Ok(row), Ok(col)) = (u32::try_from(r.r1), u32::try_from(r.c1)) {
                 self.point((r.sheet, row, col), direct_out);
@@ -329,18 +492,10 @@ impl<'a> ReadOnlyFormulaIndex<'a> {
             return true;
         }
 
-        let Some(cols) = self.by_sheet[r.sheet].as_ref() else {
-            return true;
-        };
-
         let mut buf: Vec<usize> = Vec::new();
-        for (_, rows) in cols.range(left..=right) {
-            let start = rows.partition_point(|(row, _)| *row < top);
-            let end = rows.partition_point(|(row, _)| *row <= bottom);
-            for &(_, slot) in &rows[start..end] {
-                if self.values[slot].is_none() {
-                    buf.push(slot);
-                }
+        for (_, col_rows) in sheet.range_cols(left, right) {
+            for &(_, slot) in col_rows.range_slice(top, bottom) {
+                buf.push(slot);
             }
         }
 
@@ -473,6 +628,7 @@ fn collect_slot_prerequisites(
     lambda_names: &FxHashSet<String>,
     local_vcache: &mut FxHashMap<VKey, LocalRangeResult>,
     shared_vcache: &SharedVCache,
+    delta_hints: &mut [isize; 2],
     direct_slots: &mut Vec<usize>,
     virt_keys: &mut Vec<VKey>,
 ) -> bool {
@@ -481,29 +637,99 @@ fn collect_slot_prerequisites(
         return false;
     };
 
-    // Fast path for projected scalar formulas (same-sheet OR cross-sheet arithmetic)
+    // Single-lookup fast path combining projected scalar refs, named-lambda check, and
+    // `TemplateRefSummary::Simple` (e.g. VLOOKUP/SUMIFS) without scanning `formula_arc` twice.
     let may_use_table_ref = has_tables && formula_arc.as_bytes().contains(&b'[');
     if !may_use_table_ref {
-        let mut fast_done = false;
-        let mut has_lambda = false;
-        let _ = compiled::with_eval_arc(formula_arc, row, col, |node, dr, dc, kind| {
+        enum FastPlan {
+            Done,
+            Reject,
+            Fallback,
+        }
+        let fast = compiled::with_plan_arc(formula_arc, row, col, |summary, node, dr, dc, kind| {
             if kind != compiled::ScalarKind::None {
+                let mut seen: [CellKey; 4] = [(0, 0, 0); 4];
+                let mut seen_len = 0usize;
                 compiled::visit_projected_refs(node, dr, dc, &mut |sheet_opt, r, c| {
                     let target_si = resolve_sheet_idx(wb, sheet_index, sheet_opt, si);
-                    index.point_near(slot_hint, (target_si, r, c), direct_slots);
+                    let target = (target_si, r, c);
+                    if seen[..seen_len].contains(&target) {
+                        return;
+                    }
+                    if seen_len < seen.len() {
+                        seen[seen_len] = target;
+                        seen_len += 1;
+                    }
+                    index.point_near(slot_hint, target, delta_hints, direct_slots);
                 });
-                fast_done = true;
-            } else if !lambda_names.is_empty() && uses_named_lambda(node, lambda_names) {
-                has_lambda = true;
+                return FastPlan::Done;
+            }
+            if !lambda_names.is_empty() && uses_named_lambda(node, lambda_names) {
+                return FastPlan::Reject;
+            }
+            match summary {
+                compiled::TemplateRefSummary::Simple { flags, spans } => {
+                    if (flags & compiled::TEMPLATE_FLAG_NONDET_VOLATILE) != 0 {
+                        return FastPlan::Reject;
+                    }
+                    let mut seen_pts: [CellKey; 4] = [(0, 0, 0); 4];
+                    let mut seen_pts_len = 0usize;
+                    for span in spans.iter() {
+                        let (r1, c1, r2, c2) = span.resolve(dr, dc);
+                        let target_si =
+                            resolve_sheet_idx(wb, sheet_index, span.sheet.as_deref(), si);
+                        if target_si == si
+                            && r1 <= i64::from(row)
+                            && i64::from(row) <= r2
+                            && c1 <= i64::from(col)
+                            && i64::from(col) <= c2
+                        {
+                            return FastPlan::Reject;
+                        }
+                        if r1 == r2 && c1 == c2 {
+                            if let (Ok(r), Ok(c)) = (u32::try_from(r1), u32::try_from(c1)) {
+                                let target = (target_si, r, c);
+                                if !seen_pts[..seen_pts_len].contains(&target) {
+                                    if seen_pts_len < seen_pts.len() {
+                                        seen_pts[seen_pts_len] = target;
+                                        seen_pts_len += 1;
+                                    }
+                                    index.point_near(slot_hint, target, delta_hints, direct_slots);
+                                }
+                            }
+                            continue;
+                        }
+                        let area = Rect {
+                            sheet: target_si,
+                            r1,
+                            c1,
+                            r2,
+                            c2,
+                        };
+                        if !index.collect(area, local_vcache, shared_vcache, direct_slots, virt_keys)
+                        {
+                            return FastPlan::Reject;
+                        }
+                    }
+                    FastPlan::Done
+                }
+                compiled::TemplateRefSummary::Complex => FastPlan::Fallback,
             }
         });
-        if fast_done {
-            direct_slots.sort_unstable();
-            direct_slots.dedup();
-            return true;
-        }
-        if has_lambda {
-            return false;
+        match fast {
+            Ok(FastPlan::Done) | Err(_) => {
+                if direct_slots.len() > 1 {
+                    direct_slots.sort_unstable();
+                    direct_slots.dedup();
+                }
+                if virt_keys.len() > 1 {
+                    virt_keys.sort_unstable();
+                    virt_keys.dedup();
+                }
+                return true;
+            }
+            Ok(FastPlan::Reject) => return false,
+            Ok(FastPlan::Fallback) => {}
         }
     } else if !lambda_names.is_empty()
         && compiled::with_shifted_arc(formula_arc, row, col, |node, _, _| {
@@ -542,10 +768,14 @@ fn collect_slot_prerequisites(
     if !inputs_ok || !areas_ok {
         return false;
     }
-    direct_slots.sort_unstable();
-    direct_slots.dedup();
-    virt_keys.sort_unstable();
-    virt_keys.dedup();
+    if direct_slots.len() > 1 {
+        direct_slots.sort_unstable();
+        direct_slots.dedup();
+    }
+    if virt_keys.len() > 1 {
+        virt_keys.sort_unstable();
+        virt_keys.dedup();
+    }
     true
 }
 
@@ -616,6 +846,7 @@ impl Plan {
             let mut virt_keys = Vec::new();
             let mut d_scratch = Vec::new();
             let mut v_scratch = Vec::new();
+            let mut delta_hints = [0isize; 2];
             for (slot, &key) in keys.iter().enumerate() {
                 if slot % 256 == 0 && cancelled(cancel) {
                     return None;
@@ -638,6 +869,7 @@ impl Plan {
                     &lambda_names,
                     &mut local_vcache,
                     &shared_vcache,
+                    &mut delta_hints,
                     &mut d_scratch,
                     &mut v_scratch,
                 ) {
@@ -670,6 +902,7 @@ impl Plan {
                 let mut local_vcache: FxHashMap<VKey, LocalRangeResult> = FxHashMap::default();
                 let mut d_scratch = Vec::new();
                 let mut v_scratch = Vec::new();
+                let mut delta_hints = [0isize; 2];
                 loop {
                     if aborted.load(Ordering::Relaxed) || cancelled(cancel) {
                         aborted.store(true, Ordering::Relaxed);
@@ -711,6 +944,7 @@ impl Plan {
                             &lambda_names,
                             &mut local_vcache,
                             shared_vcache_ref,
+                            &mut delta_hints,
                             &mut d_scratch,
                             &mut v_scratch,
                         ) {
@@ -1745,5 +1979,72 @@ mod tests {
         // Empty sheet slice still returns None cleanly
         let mut empty_cur = pv.col_cursor(2, 0, 0);
         assert_eq!(empty_cur.get(0), None);
+    }
+
+    #[test]
+    fn vertical_chains_fibonacci_and_high_sparse_columns_match_serial() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            // 1) Multi-column upward vertical chains with duplicate point refs (`A{r}` referenced twice)
+            for c in 0..6u32 {
+                let col = crate::col_label(c);
+                sh.set(0, c, Cell { value: Value::Number((c + 1) as f64), formula: None });
+                for r in 1..220u32 {
+                    set_formula(
+                        sh,
+                        r,
+                        c,
+                        &format!("=IF({col}{r}>0,{col}{r}+1,0)"),
+                        FValue::Empty,
+                    );
+                }
+            }
+            // 2) Fibonacci chain (2 distinct vertical deltas: -stride and -2*stride) in col G (6)
+            sh.set(0, 6, Cell { value: Value::Number(1.0), formula: None });
+            sh.set(1, 6, Cell { value: Value::Number(1.0), formula: None });
+            for r in 2..45u32 {
+                set_formula(sh, r, 6, &format!("=G{}+G{}", r - 1, r), FValue::Empty);
+            }
+            // 3) Forward/downward vertical chain in col H (7): H1 = H2 + 1 ... H199 = H200 + 1
+            sh.set(199, 7, Cell { value: Value::Number(5.0), formula: None });
+            for r in 0..199u32 {
+                set_formula(sh, r, 7, &format!("=IF(H{}>0,H{}+1,0)", r + 2, r + 2), FValue::Empty);
+            }
+            // 4) Sparse gapped rows in high column >= 256 (col 300 = KO) referencing vertical + range
+            let high_col = 300u32;
+            let hc = crate::col_label(high_col);
+            sh.set(0, high_col, Cell { value: Value::Number(10.0), formula: None });
+            for i in 1..60u32 {
+                let r = i * 3;
+                let prev_r = (i - 1) * 3;
+                set_formula(
+                    sh,
+                    r,
+                    high_col,
+                    &format!("=IF({hc}{}>0,{hc}{}+A{},0)", prev_r + 1, prev_r + 1, r + 1),
+                    FValue::Empty,
+                );
+            }
+        }
+        let mut keys: Vec<_> = wb
+            .sheet(0)
+            .formula_cells()
+            .map(|(k, _)| (0, k.row, k.col))
+            .collect();
+        keys.sort_unstable();
+        let ctx = EvalCtx::from_workbook(&wb);
+        let batch =
+            evaluate_with_workers(&wb, &keys, None, None, None, ctx, None, None, 4).unwrap();
+        assert!(batch.pending.is_empty(), "all vertical/high-col formulas should complete");
+
+        let mut serial = Calc::new_worker(&wb, ctx, None, None);
+        for (i, &(s, r, c)) in keys.iter().enumerate() {
+            assert_eq!(
+                batch.values[i].3,
+                serial.cell_value(s, r, c),
+                "mismatch at ({s},{r},{c})"
+            );
+        }
     }
 }
