@@ -1773,8 +1773,9 @@ struct SharedCacheShard {
     /// Pass-local cache of resolved `SharedCondColumn`s (including transient dirty/full-recalc overlays
     /// AND negative `None` for structurally ineligible columns) so concurrent workers build each column ONCE.
     shared_cond_cols: FxHashMap<RangeKey, Option<std::sync::Arc<lookup_cache::SharedCondColumn>>>,
-    /// Pass-local cache of sorted finite numbers per `RangeKey` for `RANK`/`LARGE`/`SMALL`/`PERCENTILE`/`QUARTILE`.
-    sorted_nums: FxHashMap<RangeKey, std::sync::Arc<Vec<f64>>>,
+    /// Pass-local cache of sorted finite numbers per `RangeKey` (including negative `None` for
+    /// error/non-finite ranges) for `RANK`/`LARGE`/`SMALL`/`PERCENTILE.*`/`QUARTILE.*`/`PERCENTRANK.*`/`MEDIAN`/`FREQUENCY`/`AGGREGATE`.
+    sorted_nums: FxHashMap<RangeKey, Option<std::sync::Arc<Vec<f64>>>>,
     criteria: FxHashMap<CriteriaKey, FValue>,
     ext_lookups: FxHashMap<(usize, usize, i64, i64, i64, i64, bool), lookup_cache::Index>,
     ext_ranges: FxHashMap<(usize, usize, u32, u32, u32, u32), std::sync::Arc<Vec<FValue>>>,
@@ -1791,6 +1792,7 @@ pub(crate) struct SharedCalcCaches {
     ordered_cond_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
     lookup_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
     range_build_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
+    sorted_nums_mu: [std::sync::Mutex<()>; SHARED_SHARDS],
     /// Lazily built once per recalculation pass and shared across all worker threads.
     sheet_index: std::sync::OnceLock<Option<std::sync::Arc<SheetNameIndex>>>,
     name_index: std::sync::OnceLock<Option<std::sync::Arc<NameIndex>>>,
@@ -1807,6 +1809,7 @@ impl Default for SharedCalcCaches {
             ordered_cond_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
             lookup_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
             range_build_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            sorted_nums_mu: std::array::from_fn(|_| std::sync::Mutex::new(())),
             sheet_index: std::sync::OnceLock::new(),
             name_index: std::sync::OnceLock::new(),
             static_name_ranges: std::sync::OnceLock::new(),
@@ -1866,11 +1869,11 @@ impl SharedCalcCaches {
         }
     }
 
-    fn get_sorted_nums(&self, rk: RangeKey) -> Option<std::sync::Arc<Vec<f64>>> {
+    fn get_sorted_nums(&self, rk: RangeKey) -> Option<Option<std::sync::Arc<Vec<f64>>>> {
         self.shard_of(&rk).read().ok()?.sorted_nums.get(&rk).cloned()
     }
 
-    fn put_sorted_nums(&self, rk: RangeKey, nums: std::sync::Arc<Vec<f64>>) {
+    fn put_sorted_nums(&self, rk: RangeKey, nums: Option<std::sync::Arc<Vec<f64>>>) {
         if let Ok(mut g) = self.shard_of(&rk).write() {
             if g.sorted_nums.len() >= 64 && !g.sorted_nums.contains_key(&rk) {
                 g.sorted_nums.clear();
@@ -2628,7 +2631,8 @@ pub struct Calc<'a> {
     ordered_criteria: conditional_index::OrderedCriteria,
     match_indexes: conditional_index::MatchIndexes,
     cond_col_cache: FxHashMap<RangeKey, Option<std::sync::Arc<lookup_cache::SharedCondColumn>>>,
-    sorted_nums_cache: FxHashMap<RangeKey, std::sync::Arc<Vec<f64>>>,
+    sorted_nums_cache: FxHashMap<RangeKey, Option<std::sync::Arc<Vec<f64>>>>,
+    sorted_nums_depth: u32,
     sum_prefixes: FxHashMap<PrefixKey, SumPrefixes>,
     sum_ends: FxHashMap<PrefixKey, i64>,
     prefix_values: usize,
@@ -2890,6 +2894,7 @@ impl<'a> Calc<'a> {
             match_indexes: Default::default(),
             cond_col_cache: FxHashMap::default(),
             sorted_nums_cache: FxHashMap::default(),
+            sorted_nums_depth: 0,
             sum_prefixes: FxHashMap::default(),
             sum_ends: FxHashMap::default(),
             prefix_values: 0,
@@ -6767,7 +6772,7 @@ impl<'a> Calc<'a> {
                 let multi_floor = self.collect_full_axis_bounds(nodes, si);
                 let out = if let Some(v) = self.try_sparse_sumproduct(nodes, si) {
                     v
-                } else if (2..=4).contains(&nodes.len())
+                } else if nodes.len() >= 2
                     && {
                         if let Some((fr, fc)) = multi_floor {
                             self.crop_floor = Some(match prev_floor {
@@ -6778,6 +6783,12 @@ impl<'a> Calc<'a> {
                         true
                     }
                     && let Some(v) = self.try_stream_sumproduct(nodes, si)
+                {
+                    v
+                } else if {
+                    self.crop_floor = prev_floor;
+                    true
+                } && let Some(v) = self.try_chunked_sumproduct(nodes, si)
                 {
                     v
                 } else {
@@ -7387,7 +7398,7 @@ impl<'a> Calc<'a> {
             }
         }
         if bound.is_none()
-            && matches!(
+            && (matches!(
                 id,
                 FuncId::Rank
                     | FuncId::RankEq
@@ -7397,12 +7408,28 @@ impl<'a> Calc<'a> {
                     | FuncId::PercentileInc
                     | FuncId::Quartile
                     | FuncId::QuartileInc
-            )
-            || (bound.is_none() && name.as_str() == "RANK.AVG")
+                    | FuncId::Median
+                    | FuncId::Aggregate
+            ) || matches!(
+                name.as_str(),
+                "RANK.AVG"
+                    | "PERCENTILE.EXC"
+                    | "QUARTILE.EXC"
+                    | "PERCENTRANK"
+                    | "PERCENTRANK.INC"
+                    | "PERCENTRANK.EXC"
+                    | "FREQUENCY"
+            ))
         {
             if let Some(fast) = self.try_eval_sorted_stat(id, name.as_str(), nodes, si) {
                 return fast;
             }
+        }
+        if bound.is_none()
+            && matches!(id, FuncId::Subtotal | FuncId::Aggregate)
+            && let Some(fast) = self.try_stream_subtotal_or_aggregate(id, nodes, si)
+        {
+            return fast;
         }
         if bound.is_none()
             && nodes.len() == 3
@@ -10157,6 +10184,11 @@ impl<'a> Calc<'a> {
         let p_start = base_r1 / crate::store::PAGE_ROWS;
         let p_end = base_r2 / crate::store::PAGE_ROWS;
         let mut total = 0.0f64;
+        let mut page_slabs: Vec<Option<&crate::store::ColSlab>> = Vec::with_capacity(cols_spec.len());
+        let mut num_slabs: Vec<&crate::store::NumberSlab> = Vec::with_capacity(cols_spec.len());
+
+        // Helper closure-style scan for any error in `[s_off..e_off)` of a single slab when another
+        // column on this page is missing (all zeros), tracking earliest `(ro, arg_idx, err)`.
         for pi in p_start..=p_end {
             if ((pi - p_start) & 31) == 31 && self.check_abort() {
                 return None;
@@ -10165,111 +10197,218 @@ impl<'a> Calc<'a> {
             let s_off = base_r1.saturating_sub(page_base) as usize;
             let e_off = ((base_r2 - page_base) as usize + 1).min(crate::store::PAGE_ROWS as usize);
             let span = e_off - s_off;
-            if cols_spec.len() == 2 {
-                let (s0, _, _, c0) = cols_spec[0];
-                let (s1, _, _, c1) = cols_spec[1];
-                let sl0 = self.wb.sheets[s0].cf_pages((page_base + s_off as u32, c0, page_base + e_off as u32 - 1, c0));
-                let sl1 = self.wb.sheets[s1].cf_pages((page_base + s_off as u32, c1, page_base + e_off as u32 - 1, c1));
-                let (Some(p0), Some(p1)) = (sl0.first(), sl1.first()) else {
-                    // 即使另一列该页未分配（全 0），仍须检查非空页中的错误值并传播（`CA-5`）
-                    for &(present_si, present_col, page_opt) in
-                        &[(s0, c0, sl0.first()), (s1, c1, sl1.first())]
-                    {
-                        if let Some(p) = page_opt {
-                            match p.cells.as_ref() {
-                                crate::store::ColSlab::Numbers(_) => {}
-                                crate::store::ColSlab::Values(vs) => {
-                                    if let Err(e) = vs.try_for_each_occupied_in(p.start, p.end, |_, v| {
-                                        if let crate::Value::Error(e) = v {
-                                            return Err(*e);
+
+            page_slabs.clear();
+            let mut any_none = false;
+            let mut all_numbers = true;
+            for &(si2, _, _, col) in &cols_spec {
+                let slab = self.wb.sheets[si2]
+                    .cells()
+                    .page(pi)
+                    .and_then(|p| p.cols.get(col))
+                    .map(std::sync::Arc::as_ref);
+                if slab.is_none() {
+                    any_none = true;
+                    all_numbers = false;
+                } else if !matches!(slab, Some(crate::store::ColSlab::Numbers(_))) {
+                    all_numbers = false;
+                }
+                page_slabs.push(slab);
+            }
+
+            if any_none {
+                // Even if one column has no page here (all 0), propagate the earliest error in row-major,
+                // left-to-right argument order (`CA-5`).
+                let mut earliest_err: Option<(usize, usize, ErrKind)> = None;
+                for (arg_idx, (&(present_si, _, _, present_col), &slab_opt)) in
+                    cols_spec.iter().zip(&page_slabs).enumerate()
+                {
+                    let Some(slab) = slab_opt else {
+                        continue;
+                    };
+                    match slab {
+                        crate::store::ColSlab::Numbers(_) => {}
+                        crate::store::ColSlab::Values(vs) => {
+                            if vs.dict_text().is_none() {
+                                let _ = vs.try_for_each_occupied_in(s_off, e_off, |ro, v| {
+                                    if let crate::Value::Error(e) = v {
+                                        if earliest_err.is_none_or(|(er, ea, _)| (ro, arg_idx) < (er, ea)) {
+                                            earliest_err = Some((ro, arg_idx, *e));
                                         }
-                                        Ok(())
-                                    }) {
-                                        return Some(FValue::Error(e));
+                                        return Err(());
                                     }
-                                }
-                                crate::store::ColSlab::Mixed(cs) => {
-                                    if let Err(e) = cs.try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                                        if cell.formula.is_some() {
-                                            let abs_r = page_base + ro as u32;
-                                            let k = (present_si, abs_r, present_col);
-                                            let fv = if let Some(m) = self.get_memo(k) {
-                                                m.scalar()
-                                            } else if let Some(pv) = self.parallel_values
-                                                && let Some(val) = pv.get(k)
-                                            {
-                                                val.scalar()
-                                            } else {
-                                                to_fvalue(&cell.value)
-                                            };
-                                            if let FValue::Error(e) = fv {
-                                                return Err(e);
-                                            }
-                                        } else if let crate::Value::Error(e) = &cell.value {
-                                            return Err(*e);
-                                        }
-                                        Ok(())
-                                    }) {
-                                        return Some(FValue::Error(e));
+                                    Ok(())
+                                });
+                            }
+                        }
+                        crate::store::ColSlab::Mixed(cs) => {
+                            let _ = cs.try_for_each_occupied_in(s_off, e_off, |ro, cell| {
+                                let err_opt = if cell.formula.is_some() {
+                                    let abs_r = page_base + ro as u32;
+                                    let k = (present_si, abs_r, present_col);
+                                    let fv = if let Some(m) = self.get_memo(k) {
+                                        m.scalar()
+                                    } else if let Some(pv) = self.parallel_values
+                                        && let Some(val) = pv.get(k)
+                                    {
+                                        val.scalar()
+                                    } else {
+                                        to_fvalue(&cell.value)
+                                    };
+                                    if let FValue::Error(e) = fv {
+                                        Some(e)
+                                    } else {
+                                        None
                                     }
+                                } else if let crate::Value::Error(e) = &cell.value {
+                                    Some(*e)
+                                } else {
+                                    None
+                                };
+                                if let Some(e) = err_opt {
+                                    if earliest_err.is_none_or(|(er, ea, _)| (ro, arg_idx) < (er, ea)) {
+                                        earliest_err = Some((ro, arg_idx, e));
+                                    }
+                                    return Err(());
                                 }
+                                Ok(())
+                            });
+                        }
+                    }
+                }
+                if let Some((_, _, e)) = earliest_err {
+                    return Some(FValue::Error(e));
+                }
+                continue;
+            }
+
+            if all_numbers {
+                num_slabs.clear();
+                let mut all_dense = true;
+                for slab in &page_slabs {
+                    let Some(crate::store::ColSlab::Numbers(ns)) = slab else {
+                        unreachable!();
+                    };
+                    if all_dense && !crate::store::NumberSlab::all_present_in(&ns.present, s_off, span) {
+                        all_dense = false;
+                    }
+                    num_slabs.push(ns);
+                }
+                if all_dense {
+                    match num_slabs.as_slice() {
+                        [n0, n1] => {
+                            total += dot_f64_8way(&n0.values[s_off..e_off], &n1.values[s_off..e_off]);
+                        }
+                        [n0, n1, n2] => {
+                            let (a, b, c) = (
+                                &n0.values[s_off..e_off],
+                                &n1.values[s_off..e_off],
+                                &n2.values[s_off..e_off],
+                            );
+                            let mut s = 0.0f64;
+                            for i in 0..span {
+                                s += a[i] * b[i] * c[i];
+                            }
+                            total += s;
+                        }
+                        many => {
+                            for ro in s_off..e_off {
+                                let mut prod = many[0].values[ro];
+                                for ns in &many[1..] {
+                                    prod *= ns.values[ro];
+                                }
+                                total += prod;
                             }
                         }
                     }
                     continue;
-                };
-                if let (
-                    crate::store::ColSlab::Numbers(n0),
-                    crate::store::ColSlab::Numbers(n1),
-                ) = (p0.cells.as_ref(), p1.cells.as_ref())
-                    && p0.start == s_off
-                    && p0.end == e_off
-                    && p1.start == s_off
-                    && p1.end == e_off
-                    && crate::store::NumberSlab::all_present_in(&n0.present, s_off, span)
-                    && crate::store::NumberSlab::all_present_in(&n1.present, s_off, span)
-                {
-                    total += dot_f64_8way(&n0.values[s_off..e_off], &n1.values[s_off..e_off]);
-                    continue;
                 }
+                // Sparse Numbers fast path: intersect `present` bitmasks across all columns!
+                let start_w = s_off >> 6;
+                let end_w = (e_off - 1) >> 6;
+                for w in start_w..=end_w {
+                    let mut mask = !0u64;
+                    if w == start_w {
+                        mask &= !0u64 << (s_off & 63);
+                    }
+                    if w == end_w && ((e_off - 1) & 63) < 63 {
+                        mask &= (1u64 << (((e_off - 1) & 63) + 1)) - 1;
+                    }
+                    for ns in &num_slabs {
+                        mask &= ns.present[w];
+                    }
+                    while mask != 0 {
+                        let tz = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let ro = (w << 6) + tz;
+                        let mut prod = num_slabs[0].values[ro];
+                        for ns in &num_slabs[1..] {
+                            prod *= ns.values[ro];
+                        }
+                        total += prod;
+                    }
+                }
+                continue;
             }
+
+            // Mixed/Values slabs: read directly from already-fetched `page_slabs` without `get_view`.
             for ro in s_off..e_off {
                 let abs_r = page_base + ro as u32;
+                let bit_w = ro >> 6;
+                let bit_m = 1u64 << (ro & 63);
                 let mut prod = 1.0f64;
-                for &(si2, _, _, col) in &cols_spec {
-                    let v_num = match self.wb.sheets[si2].get_view(abs_r, col) {
-                        None => 0.0,
-                        Some(crate::store::CellView::Number(n)) => n,
-                        Some(crate::store::CellView::Value(v)) => match v {
-                            crate::Value::Error(e) => return Some(FValue::Error(*e)),
-                            crate::Value::Number(n) => *n,
-                            _ => 0.0,
-                        },
-                        Some(crate::store::CellView::Cell(cell)) => {
-                            if cell.formula.is_some() {
-                                let k = (si2, abs_r, col);
-                                let fv = if let Some(m) = self.get_memo(k) {
-                                    m.scalar()
-                                } else if let Some(pv) = self.parallel_values
-                                    && let Some(val) = pv.get(k)
-                                {
-                                    val.scalar()
-                                } else {
-                                    to_fvalue(&cell.value)
-                                };
-                                match fv {
-                                    FValue::Error(e) => return Some(FValue::Error(e)),
-                                    FValue::Number(n) => n,
-                                    _ => 0.0,
-                                }
+                for (&(si2, _, _, col), &slab_opt) in cols_spec.iter().zip(&page_slabs) {
+                    let Some(slab) = slab_opt else {
+                        prod = 0.0;
+                        continue;
+                    };
+                    let v_num = match slab {
+                        crate::store::ColSlab::Numbers(ns) => {
+                            if (ns.present[bit_w] & bit_m) != 0 {
+                                ns.values[ro]
                             } else {
-                                match &cell.value {
-                                    crate::Value::Error(e) => return Some(FValue::Error(*e)),
-                                    crate::Value::Number(n) => *n,
+                                0.0
+                            }
+                        }
+                        crate::store::ColSlab::Values(vs) => {
+                            if vs.dict_text().is_some() || (vs.present[bit_w] & bit_m) == 0 {
+                                0.0
+                            } else {
+                                match vs.get_val(ro) {
+                                    Some(crate::Value::Error(e)) => return Some(FValue::Error(*e)),
+                                    Some(crate::Value::Number(n)) => *n,
                                     _ => 0.0,
                                 }
                             }
                         }
+                        crate::store::ColSlab::Mixed(cs) => match cs.get_cell(ro) {
+                            None => 0.0,
+                            Some(cell) => {
+                                if cell.formula.is_some() {
+                                    let k = (si2, abs_r, col);
+                                    let fv = if let Some(m) = self.get_memo(k) {
+                                        m.scalar()
+                                    } else if let Some(pv) = self.parallel_values
+                                        && let Some(val) = pv.get(k)
+                                    {
+                                        val.scalar()
+                                    } else {
+                                        to_fvalue(&cell.value)
+                                    };
+                                    match fv {
+                                        FValue::Error(e) => return Some(FValue::Error(e)),
+                                        FValue::Number(n) => n,
+                                        _ => 0.0,
+                                    }
+                                } else {
+                                    match &cell.value {
+                                        crate::Value::Error(e) => return Some(FValue::Error(*e)),
+                                        crate::Value::Number(n) => *n,
+                                        _ => 0.0,
+                                    }
+                                }
+                            }
+                        },
                     };
                     prod *= v_num;
                 }
@@ -10278,6 +10417,641 @@ impl<'a> Calc<'a> {
         }
         self.range_reads += len * cols_spec.len();
         Some(FValue::number(total))
+    }
+
+    fn visible_row_intervals(
+        sheet: &crate::model::Sheet,
+        r1: u32,
+        r2: u32,
+        skip_filtered: bool,
+        skip_manual: bool,
+    ) -> Vec<(u32, u32)> {
+        let use_f = skip_filtered && sheet.hidden_rows.intersects_range(r1, r2);
+        let use_u = skip_manual && sheet.hidden_rows_user.intersects_range(r1, r2);
+        match (use_f, use_u) {
+            (false, false) => vec![(r1, r2)],
+            (true, false) => sheet.hidden_rows.complement_in(r1, r2),
+            (false, true) => sheet.hidden_rows_user.complement_in(r1, r2),
+            (true, true) => {
+                let fa = sheet.hidden_rows.complement_in(r1, r2);
+                let fb = sheet.hidden_rows_user.complement_in(r1, r2);
+                let mut out = Vec::with_capacity(fa.len().min(fb.len()));
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < fa.len() && j < fb.len() {
+                    let lo = fa[i].0.max(fb[j].0);
+                    let hi = fa[i].1.min(fb[j].1);
+                    if lo <= hi {
+                        out.push((lo, hi));
+                    }
+                    if fa[i].1 < fb[j].1 {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Zero-materialization `ColSlab` streaming for `SUBTOTAL` (codes 1..=6, 9, 101..=106, 109)
+    /// and `AGGREGATE` (codes 1..=6, 9) using `HiddenIndices::complement_in` visible row intervals
+    /// and O(1) `agg_summary()` page summaries on clean non-formula slabs.
+    fn try_stream_subtotal_or_aggregate(
+        &mut self,
+        id: FuncId,
+        nodes: &[Node],
+        si: usize,
+    ) -> Option<FValue> {
+        if self.requested.is_some() {
+            return None;
+        }
+        let is_aggregate = id == FuncId::Aggregate;
+        let ref_start = if is_aggregate { 2 } else { 1 };
+        if nodes.len() <= ref_start {
+            return None;
+        }
+        // Only handle static references/ranges/unions before evaluating code/option args so we never
+        // evaluate volatile/side-effecting expressions twice on fallback.
+        let mut ref_parts: Vec<&Node> = Vec::with_capacity(nodes.len() - ref_start);
+        for n in &nodes[ref_start..] {
+            if matches!(n, Node::Union(_)) {
+                collect_union_areas(n, &mut ref_parts);
+            } else {
+                ref_parts.push(n);
+            }
+        }
+        if ref_parts.is_empty()
+            || ref_parts.iter().any(|p| {
+                !matches!(
+                    p,
+                    Node::Range(..) | Node::Ref(_) | Node::Name(_) | Node::ScopedName { .. }
+                ) || is_3d_ref_node(p)
+            })
+        {
+            return None;
+        }
+        // Pre-resolve every reference rectangle cleanly before evaluating numeric control args.
+        let mut rects: Vec<(usize, u32, u32, u32, u32)> = Vec::with_capacity(ref_parts.len());
+        let mut watch_rects: Vec<(usize, i64, i64, i64, i64)> = Vec::new();
+        let mut total_cells = 0usize;
+        for &part in &ref_parts {
+            let rr = self.resolve_range_node(part, si)?;
+            if rr.is_3d() || rr.is_ext() || rr.r1() < 0 || rr.c1() < 0 || rr.r2() < rr.r1() || rr.c2() < rr.c1() {
+                return None;
+            }
+            let src_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+            let (r1, c1, r2, c2) = (rr.r1() as u32, rr.c1() as u32, rr.r2() as u32, rr.c2() as u32);
+            if !matches!(part, Node::Ref(_) | Node::Range(_, _)) {
+                watch_rects.push((src_si, rr.r1(), rr.c1(), rr.r2(), rr.c2()));
+            }
+            total_cells = total_cells.saturating_add(
+                ((r2 - r1) as usize + 1).saturating_mul((c2 - c1) as usize + 1),
+            );
+            rects.push((src_si, r1, c1, r2, c2));
+        }
+        if total_cells < 64 {
+            return None;
+        }
+        if let Some(watch) = self.deps_watch {
+            for (src_si, wr1, wc1, wr2, wc2) in watch_rects {
+                watch.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), src_si, wr1, wc1, wr2, wc2);
+            }
+        }
+
+        // Evaluate function code (and option for AGGREGATE).
+        let fn_val = self.eval_node(&nodes[0], si);
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if matches!(fn_val, FValue::Array(_) | FValue::Error(_)) {
+            return None;
+        }
+        let fn_num = match fn_val.to_number() {
+            Ok(x) if x.is_finite() => x.trunc() as i64,
+            _ => return None,
+        };
+        let (base, skip_filtered, skip_manual, skip_nested, ignore_errors) = if is_aggregate {
+            if !(1..=13).contains(&fn_num) {
+                return None;
+            }
+            let opt_val = self.eval_node(&nodes[1], si);
+            if self.requested.is_some() {
+                return Some(FValue::Error(ErrKind::Ref));
+            }
+            if matches!(opt_val, FValue::Array(_) | FValue::Error(_)) {
+                return None;
+            }
+            let option = match opt_val.to_number() {
+                Ok(x) if x.is_finite() => x.trunc() as i64,
+                _ => return None,
+            };
+            if !(0..=7).contains(&option) {
+                return None;
+            }
+            let skip_hidden = matches!(option, 1 | 3 | 5 | 7);
+            let skip_nested = option < 4;
+            let ignore_errors = matches!(option, 2 | 3 | 6 | 7);
+            (fn_num, skip_hidden, skip_hidden, skip_nested, ignore_errors)
+        } else {
+            if !((1..=11).contains(&fn_num) || (101..=111).contains(&fn_num)) {
+                return None;
+            }
+            (fn_num % 100, true, fn_num >= 100, true, false)
+        };
+
+        let mapped_id = match base {
+            1 => FuncId::Average,
+            2 => FuncId::Count,
+            3 => FuncId::CountA,
+            4 => FuncId::Max,
+            5 => FuncId::Min,
+            6 => FuncId::Product,
+            9 => FuncId::Sum,
+            _ => return None,
+        };
+
+        let mut sum = StreamingSum::default();
+        let mut prod = 1.0f64;
+        let mut num_count = 0usize;
+        let mut non_empty = 0usize;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut reads = 0usize;
+        let is_product = mapped_id == FuncId::Product;
+        let need_sum = matches!(mapped_id, FuncId::Sum | FuncId::Average);
+        let skip_err_in_agg = ignore_errors || matches!(mapped_id, FuncId::Count | FuncId::CountA);
+        let count_errors_in_counta = mapped_id == FuncId::CountA && !ignore_errors;
+
+        for (src_si, r1, c1, r2, c2) in rects {
+            let Some((_, _, ur2, uc2)) = self.wb.sheets[src_si].used_bounds() else {
+                continue;
+            };
+            if r1 > ur2 || c1 > uc2 {
+                continue;
+            }
+            let scan_r2 = r2.min(ur2);
+            let scan_c2 = c2.min(uc2);
+            let intervals =
+                Self::visible_row_intervals(&self.wb.sheets[src_si], r1, scan_r2, skip_filtered, skip_manual);
+            if intervals.is_empty() {
+                continue;
+            }
+            let check_nested = skip_nested && self.wb.sheets[src_si].cells().has_formulas();
+
+            // Fast delegation to `stream_rect_into_agg` when no nested-subtotal filter, no error
+            // ignoring, and not PRODUCT (gets full O(1) `agg_summary` + dirty-row pre-eval).
+            if !check_nested && !ignore_errors && !is_product {
+                for (va, vb) in intervals {
+                    let mut arg_err = None;
+                    if !self.stream_rect_into_agg(
+                        mapped_id,
+                        src_si,
+                        va,
+                        c1,
+                        vb,
+                        scan_c2,
+                        &mut sum,
+                        &mut num_count,
+                        &mut non_empty,
+                        &mut min_v,
+                        &mut max_v,
+                        &mut arg_err,
+                        &mut reads,
+                    ) {
+                        if self.requested.is_some() {
+                            return Some(FValue::Error(ErrKind::Ref));
+                        }
+                        return None;
+                    }
+                    if let Some((_, e)) = arg_err {
+                        self.range_reads += reads;
+                        return Some(FValue::Error(e));
+                    }
+                }
+                continue;
+            }
+
+            // Multi-column SUM/AVERAGE/PRODUCT must preserve row-major order.
+            if c1 != scan_c2 && (need_sum || is_product) {
+                for (va, vb) in intervals {
+                    let mut row_items: Vec<(u32, u32, FValue)> = Vec::new();
+                    {
+                        let sheet = &self.wb.sheets[src_si];
+                        for (i, (pos, view)) in sheet.iter_rect_views((va, c1, vb, scan_c2)).enumerate() {
+                            if (i & 8191) == 8191 && self.check_abort() {
+                                return None;
+                            }
+                            let val = match view {
+                                crate::store::CellView::Number(n) => FValue::Number(n),
+                                crate::store::CellView::Value(v) => to_fvalue(v),
+                                crate::store::CellView::Cell(cell) => {
+                                    if let Some(src) = cell.formula.as_deref() {
+                                        if check_nested
+                                            && contains_summary(self.wb, src_si, src, pos.row, pos.col)
+                                        {
+                                            continue;
+                                        }
+                                        let k = (src_si, pos.row, pos.col);
+                                        if let Some(m) = self.get_memo(k) {
+                                            m.scalar()
+                                        } else if let Some(pv) = self.parallel_values
+                                            && let Some(v) = pv.get(k)
+                                        {
+                                            v.scalar()
+                                        } else if let Some(br) = self.batch_results
+                                            && let Some(v) = br.get(k)
+                                        {
+                                            v.scalar()
+                                        } else if self.outside_scope(k)
+                                            && !callable_cache_candidate(&cell.value)
+                                        {
+                                            to_fvalue(&cell.value)
+                                        } else {
+                                            return None;
+                                        }
+                                    } else {
+                                        to_fvalue(&cell.value)
+                                    }
+                                }
+                            };
+                            row_items.push((pos.row, pos.col, val));
+                        }
+                    }
+                    for (_, _, val) in row_items {
+                        match val {
+                            FValue::Number(n) => {
+                                num_count += 1;
+                                non_empty += 1;
+                                if need_sum {
+                                    sum.push(n);
+                                } else {
+                                    prod *= n;
+                                }
+                            }
+                            FValue::Error(e) => {
+                                if !ignore_errors {
+                                    self.range_reads += reads;
+                                    return Some(FValue::Error(e));
+                                }
+                            }
+                            FValue::Empty => {}
+                            _ => {
+                                non_empty += 1;
+                            }
+                        }
+                    }
+                    reads += ((vb - va) as usize + 1) * ((scan_c2 - c1) as usize + 1);
+                }
+                continue;
+            }
+
+            // Single-column (or order-independent COUNT/COUNTA/MIN/MAX) columnar `ColSlab` streaming.
+            let has_scope =
+                self.use_cached_cells || self.fast_scope.is_some() || self.scope.is_some();
+            let mut arg_earliest_err: Option<((u32, u32), ErrKind)> = None;
+
+            for col in c1..=scan_c2 {
+                let mut owned_dirty_rows: Vec<u32> = Vec::new();
+                let dirty_rows: &[u32] = if self.use_cached_cells {
+                    &[]
+                } else if let Some(fs) = self.fast_scope {
+                    fs.dirty_rows_in_col(src_si, col, r1, scan_r2)
+                } else if let Some(scope) = self.scope {
+                    owned_dirty_rows.extend(
+                        scope
+                            .iter()
+                            .filter(|&&(s, r, c)| s == src_si && c == col && r >= r1 && r <= scan_r2)
+                            .map(|&(_, r, _)| r),
+                    );
+                    owned_dirty_rows.sort_unstable();
+                    &owned_dirty_rows
+                } else {
+                    &[]
+                };
+                if has_scope && !dirty_rows.is_empty() {
+                    for &abs_row in dirty_rows {
+                        let k = (src_si, abs_row, col);
+                        let Some(src) = self.wb.sheets[src_si].formula_arc_of(abs_row, col) else {
+                            continue;
+                        };
+                        if check_nested && contains_summary(self.wb, src_si, &src, abs_row, col) {
+                            continue;
+                        }
+                        if self.has_memo(k)
+                            || self.parallel_values.is_some_and(|pv| pv.get(k).is_some())
+                            || self.batch_results.is_some_and(|br| br.get(k).is_some())
+                        {
+                            continue;
+                        }
+                        if self.has_visiting(k) {
+                            return None;
+                        }
+                        let _ = self.cell_value(src_si, abs_row, col);
+                        if self.requested.is_some() {
+                            return Some(FValue::Error(ErrKind::Ref));
+                        }
+                        if self.aborted || !self.has_memo(k) {
+                            return None;
+                        }
+                    }
+                }
+
+                let mut agg_cursor = self.parallel_values.map(|pv| pv.col_cursor(src_si, col, r1));
+                let mut dirty_idx = 0usize;
+                let mut pages_visited = 0usize;
+
+                for &(va, vb) in &intervals {
+                    let p_lo = va / crate::store::PAGE_ROWS;
+                    let p_hi = vb / crate::store::PAGE_ROWS;
+                    for pi in p_lo..=p_hi {
+                        if (pages_visited & 31) == 31 && self.check_abort() {
+                            return None;
+                        }
+                        pages_visited += 1;
+                        let Some(page) = self.wb.sheets[src_si].cells().page(pi) else {
+                            continue;
+                        };
+                        let Some(slab_arc) = page.cols.get(col) else {
+                            continue;
+                        };
+                        let slab = slab_arc.as_ref();
+                        let page_base = pi * crate::store::PAGE_ROWS;
+                        let s_off = va.saturating_sub(page_base) as usize;
+                        let e_off =
+                            ((vb - page_base) as usize + 1).min(slab.len());
+                        if s_off >= e_off {
+                            continue;
+                        }
+                        let span = e_off - s_off;
+                        let full_slab = s_off == 0 && e_off == slab.len();
+                        let is_mixed_with_formulas = matches!(
+                            slab,
+                            crate::store::ColSlab::Mixed(cs) if cs.has_formula_in(s_off, e_off)
+                        );
+                        let lo_abs = page_base + s_off as u32;
+                        let hi_abs = page_base + e_off as u32;
+                        while dirty_idx < dirty_rows.len() && dirty_rows[dirty_idx] < lo_abs {
+                            dirty_idx += 1;
+                        }
+                        let page_has_dirty =
+                            dirty_idx < dirty_rows.len() && dirty_rows[dirty_idx] < hi_abs;
+                        let slab_uses_cached_only =
+                            !is_mixed_with_formulas || (has_scope && !page_has_dirty);
+
+                        // O(1) `agg_summary()` fast path on full clean non-formula slabs (Numbers/Values,
+                        // or formula-free Mixed), even when `check_nested == true`!
+                        if full_slab
+                            && !is_product
+                            && !is_mixed_with_formulas
+                            && let Some(agg) = slab.agg_summary()
+                            && !agg.has_callable_cache
+                            && (!ignore_errors || agg.first_err.is_none())
+                        {
+                            let can_fold = if !need_sum {
+                                true
+                            } else if !skip_err_in_agg && agg.first_err.is_some() {
+                                true
+                            } else {
+                                sum.push_slab(agg)
+                            };
+                            if can_fold {
+                                if !skip_err_in_agg
+                                    && let Some((err_ro, e)) = agg.first_err
+                                {
+                                    let pos = (page_base + u32::from(err_ro), col);
+                                    if arg_earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                        arg_earliest_err = Some((pos, e));
+                                    }
+                                }
+                                non_empty += usize::from(agg.non_empty);
+                                num_count += usize::from(agg.num_count);
+                                if agg.min_v < min_v {
+                                    min_v = agg.min_v;
+                                }
+                                if agg.max_v > max_v {
+                                    max_v = agg.max_v;
+                                }
+                                continue;
+                            }
+                        }
+
+                        match slab {
+                            crate::store::ColSlab::Numbers(ns) => {
+                                if mapped_id == FuncId::CountA {
+                                    non_empty += crate::store::NumberSlab::present_count_in(
+                                        &ns.present,
+                                        s_off,
+                                        span,
+                                    );
+                                } else if mapped_id == FuncId::Count {
+                                    num_count += crate::store::NumberSlab::present_count_in(
+                                        &ns.present,
+                                        s_off,
+                                        span,
+                                    );
+                                } else if crate::store::NumberSlab::all_present_in(
+                                    &ns.present,
+                                    s_off,
+                                    span,
+                                ) {
+                                    non_empty += span;
+                                    num_count += span;
+                                    let slice = &ns.values[s_off..e_off];
+                                    match mapped_id {
+                                        FuncId::Sum | FuncId::Average => {
+                                            if sum.exact_ok {
+                                                for &n in slice {
+                                                    sum.push(n);
+                                                }
+                                            } else {
+                                                sum.extend(slice);
+                                            }
+                                        }
+                                        FuncId::Max => {
+                                            max_v = max_v.max(max_f64_4way(slice));
+                                        }
+                                        FuncId::Min => {
+                                            min_v = min_v.min(min_f64_4way(slice));
+                                        }
+                                        FuncId::Product => {
+                                            for &n in slice {
+                                                prod *= n;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                } else {
+                                    let start_w = s_off >> 6;
+                                    let end_w = (e_off - 1) >> 6;
+                                    for w in start_w..=end_w {
+                                        let mut bits = ns.present[w];
+                                        if w == start_w {
+                                            bits &= !0u64 << (s_off & 63);
+                                        }
+                                        if w == end_w && ((e_off - 1) & 63) < 63 {
+                                            bits &= (1u64 << (((e_off - 1) & 63) + 1)) - 1;
+                                        }
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            let n = ns.values[(w << 6) + tz];
+                                            non_empty += 1;
+                                            num_count += 1;
+                                            if need_sum {
+                                                sum.push(n);
+                                            } else if is_product {
+                                                prod *= n;
+                                            } else {
+                                                min_v = min_v.min(n);
+                                                max_v = max_v.max(n);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            crate::store::ColSlab::Values(vs) => {
+                                if vs.dict_text().is_some() {
+                                    if mapped_id == FuncId::CountA {
+                                        non_empty += crate::store::NumberSlab::present_count_in(
+                                            &vs.present,
+                                            s_off,
+                                            span,
+                                        );
+                                    }
+                                } else {
+                                    vs.for_each_occupied_in(s_off, e_off, |ro, val| match val {
+                                        crate::Value::Empty => {}
+                                        crate::Value::Number(n) => {
+                                            non_empty += 1;
+                                            num_count += 1;
+                                            if need_sum {
+                                                sum.push(*n);
+                                            } else if is_product {
+                                                prod *= *n;
+                                            } else {
+                                                min_v = min_v.min(*n);
+                                                max_v = max_v.max(*n);
+                                            }
+                                        }
+                                        crate::Value::Error(e) => {
+                                            if count_errors_in_counta {
+                                                non_empty += 1;
+                                            } else if !skip_err_in_agg {
+                                                let pos = (page_base + ro as u32, col);
+                                                if arg_earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                    arg_earliest_err = Some((pos, *e));
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            non_empty += 1;
+                                        }
+                                    });
+                                }
+                            }
+                            crate::store::ColSlab::Mixed(cs) => {
+                                if cs
+                                    .try_for_each_occupied_in(s_off, e_off, |ro, cell| {
+                                        let abs_row = page_base + ro as u32;
+                                        let fv = if let Some(src) = cell.formula.as_deref() {
+                                            if check_nested
+                                                && contains_summary(self.wb, src_si, src, abs_row, col)
+                                            {
+                                                return Ok(());
+                                            }
+                                            if slab_uses_cached_only {
+                                                if callable_cache_candidate(&cell.value) {
+                                                    return Err(());
+                                                }
+                                                to_fvalue(&cell.value)
+                                            } else {
+                                                let k = (src_si, abs_row, col);
+                                                if let Some(m) = self.get_memo(k) {
+                                                    m.scalar()
+                                                } else if let Some(val) = agg_cursor
+                                                    .as_mut()
+                                                    .and_then(|cur| cur.get(abs_row))
+                                                {
+                                                    val.scalar()
+                                                } else if let Some(br) = self.batch_results
+                                                    && let Some(val) = br.get(k)
+                                                {
+                                                    val.scalar()
+                                                } else if self.outside_scope(k)
+                                                    && !callable_cache_candidate(&cell.value)
+                                                {
+                                                    to_fvalue(&cell.value)
+                                                } else {
+                                                    return Err(());
+                                                }
+                                            }
+                                        } else {
+                                            to_fvalue(&cell.value)
+                                        };
+                                        match fv {
+                                            FValue::Empty => {}
+                                            FValue::Number(n) => {
+                                                non_empty += 1;
+                                                num_count += 1;
+                                                if need_sum {
+                                                    sum.push(n);
+                                                } else if is_product {
+                                                    prod *= n;
+                                                } else {
+                                                    min_v = min_v.min(n);
+                                                    max_v = max_v.max(n);
+                                                }
+                                            }
+                                            FValue::Error(e) => {
+                                                if count_errors_in_counta {
+                                                    non_empty += 1;
+                                                } else if !skip_err_in_agg {
+                                                    let pos = (abs_row, col);
+                                                    if arg_earliest_err
+                                                        .is_none_or(|(prev, _)| pos < prev)
+                                                    {
+                                                        arg_earliest_err = Some((pos, e));
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                non_empty += 1;
+                                            }
+                                        }
+                                        Ok(())
+                                    })
+                                    .is_err()
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    reads += (vb - va) as usize + 1;
+                }
+            }
+
+            if let Some((_, e)) = arg_earliest_err {
+                self.range_reads += reads;
+                return Some(FValue::Error(e));
+            }
+        }
+
+        self.range_reads += reads;
+        if is_product {
+            Some(FValue::number(if num_count == 0 { 0.0 } else { prod }))
+        } else {
+            Some(Self::finish_streamed_agg(
+                mapped_id,
+                sum,
+                num_count,
+                non_empty,
+                min_v,
+                max_v,
+                None,
+            ))
+        }
     }
 
     /// Fast O(log K) expanding-prefix evaluator for cumulative `COUNTIF($A$2:A2, A2)`,
@@ -11054,11 +11828,11 @@ impl<'a> Calc<'a> {
         }
     }
 
-    /// P1-6: Cached sorted strict-finite numbers vector per `RangeKey` (shared across workers)
-    /// turning 50k `RANK`/`LARGE`/`SMALL`/`PERCENTILE`/`QUARTILE` calls from O(F*N log N) into O(N log N + F log N).
+    /// P1-2: Cached sorted strict-finite numbers vector per `RangeKey` with sharded single-flight
+    /// synchronization so concurrent workers cold-hitting the same 200k range build & sort it ONCE.
     fn get_or_build_sorted_nums(&mut self, rk: RangeKey) -> Option<std::sync::Arc<Vec<f64>>> {
         if let Some(v) = self.sorted_nums_cache.get(&rk) {
-            return Some(v.clone());
+            return v.clone();
         }
         if let Some(s) = self.shared
             && let Some(v) = s.get_sorted_nums(rk)
@@ -11066,70 +11840,181 @@ impl<'a> Calc<'a> {
             if self.sorted_nums_cache.len() < 64 {
                 self.sorted_nums_cache.insert(rk, v.clone());
             }
-            return Some(v);
+            return v;
         }
         let (_, r1, c1, r2, c2) = rk;
         let area = ((r2 - r1 + 1) as usize).saturating_mul((c2 - c1 + 1) as usize);
         if area < 64 || area > MAX_ARRAY_CELLS {
             return None;
         }
-        let mut nums = if c1 == c2
-            && area >= 256
-            && let Some(sc) = self.shared_cond_col_internal(rk)
-        {
-            if sc.has_error || sc.has_non_finite {
-                return None;
-            }
-            let mut v = Vec::with_capacity(sc.len);
-            if !sc.has_coerced_non_strict
-                && let Some(sorted) = sc.sorted_nums()
-            {
-                for &(_, row_off) in sorted.iter() {
-                    if let Some(n) = sc.strict_number_opt_at(row_off as usize) {
-                        v.push(n);
-                    }
-                }
-            } else {
-                for ro in 0..sc.len {
-                    if let Some(n) = sc.strict_number_opt_at(ro) {
-                        v.push(n);
-                    }
-                }
-            }
-            v.sort_unstable_by(f64::total_cmp);
-            v
+
+        // Sharded single-flight lock (only acquired at depth 0 so recursive formula eval inside
+        // `materialize_range` can never self-deadlock or invert shard lock order).
+        let _sf = if self.sorted_nums_depth == 0 {
+            self.shared.map(|s| {
+                s.sorted_nums_mu[SharedCalcCaches::shard_idx(&rk)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            })
         } else {
-            let data = self.materialize_range(rk, area).ok()?;
-            if self.requested.is_some() || self.aborted {
-                return None;
-            }
-            let mut v = Vec::with_capacity(data.len().min(65_536));
-            for cell in data.iter() {
-                match cell {
-                    FValue::Number(n) => {
-                        if !n.is_finite() {
-                            return None;
-                        }
-                        v.push(*n);
-                    }
-                    FValue::Error(_) => return None,
-                    _ => {}
-                }
-            }
-            v.sort_unstable_by(f64::total_cmp);
-            v
+            None
         };
-        nums.shrink_to_fit();
-        let arc = std::sync::Arc::new(nums);
+        if _sf.is_some()
+            && let Some(s) = self.shared
+            && let Some(v) = s.get_sorted_nums(rk)
+        {
+            if self.sorted_nums_cache.len() < 64 {
+                self.sorted_nums_cache.insert(rk, v.clone());
+            }
+            return v;
+        }
+
+        self.sorted_nums_depth += 1;
+        let built: Option<std::sync::Arc<Vec<f64>>> = (|| {
+            let mut nums = if c1 == c2
+                && area >= 256
+                && let Some(sc) = self.shared_cond_col_internal(rk)
+            {
+                if sc.has_error || sc.has_non_finite {
+                    return None;
+                }
+                let mut v = Vec::with_capacity(sc.len);
+                // Sequential page scan over `SharedCondColumn::pages` (avoids building/sorting
+                // `sc.sorted_nums()` and avoids 200k random-access page dereferences!).
+                for page in &sc.pages {
+                    let rows = page.rows_in_page as usize;
+                    if !page.has_non_num {
+                        v.extend_from_slice(&page.coerced_nums[..rows]);
+                    } else if page.num_count > 0 {
+                        let end_w = (rows - 1) >> 6;
+                        for w in 0..=end_w {
+                            let mut bits = page.strict_num_ok[w];
+                            if w == end_w && ((rows - 1) & 63) < 63 {
+                                bits &= (1u64 << (((rows - 1) & 63) + 1)) - 1;
+                            }
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                v.push(page.coerced_nums[(w << 6) + tz]);
+                            }
+                        }
+                    }
+                }
+                v.sort_unstable_by(f64::total_cmp);
+                v
+            } else {
+                let data = self.materialize_range(rk, area).ok()?;
+                if self.requested.is_some() || self.aborted {
+                    return None;
+                }
+                let mut v = Vec::with_capacity(data.len().min(65_536));
+                for cell in data.iter() {
+                    match cell {
+                        FValue::Number(n) => {
+                            if !n.is_finite() {
+                                return None;
+                            }
+                            v.push(*n);
+                        }
+                        FValue::Error(_) => return None,
+                        _ => {}
+                    }
+                }
+                v.sort_unstable_by(f64::total_cmp);
+                v
+            };
+            nums.shrink_to_fit();
+            Some(std::sync::Arc::new(nums))
+        })();
+        self.sorted_nums_depth -= 1;
+
         if self.requested.is_none() && !self.aborted {
             if let Some(s) = self.shared {
-                s.put_sorted_nums(rk, arc.clone());
+                s.put_sorted_nums(rk, built.clone());
             }
             if self.sorted_nums_cache.len() < 64 {
-                self.sorted_nums_cache.insert(rk, arc.clone());
+                self.sorted_nums_cache.insert(rk, built.clone());
             }
         }
-        Some(arc)
+        built
+    }
+
+    #[inline]
+    fn eval_sorted_k_stat(sorted: &[f64], op_code: u8, k_val: &FValue) -> FValue {
+        let n = sorted.len();
+        let k_f = match k_val.to_number() {
+            Ok(v) => v,
+            Err(e) => return FValue::Error(e),
+        };
+        match op_code {
+            // 14 = LARGE, 15 = SMALL
+            14 | 15 => {
+                if !k_f.is_finite() {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let k = k_f.trunc() as i64;
+                if k < 1 || k as usize > n {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let idx = if op_code == 14 { n - k as usize } else { k as usize - 1 };
+                FValue::number(sorted[idx])
+            }
+            // 16 = PERCENTILE / PERCENTILE.INC
+            16 => {
+                if n == 0 || !(0.0..=1.0).contains(&k_f) {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let pos = k_f * (n - 1) as f64;
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                FValue::number(sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64))
+            }
+            // 17 = QUARTILE / QUARTILE.INC
+            17 => {
+                if !k_f.is_finite() {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let q = k_f.trunc() as i64;
+                if !(0..=4).contains(&q) || n == 0 {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let pos = (q as f64 / 4.0) * (n - 1) as f64;
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                FValue::number(sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64))
+            }
+            // 18 = PERCENTILE.EXC
+            18 => {
+                if n == 0 || !(k_f > 0.0 && k_f < 1.0) {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let pos = k_f * (n + 1) as f64 - 1.0;
+                if pos < 0.0 || pos > (n - 1) as f64 {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                FValue::number(sorted[lo] + (sorted[hi.min(n - 1)] - sorted[lo]) * (pos - lo as f64))
+            }
+            // 19 = QUARTILE.EXC
+            19 => {
+                if !k_f.is_finite() {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let q = k_f.trunc() as i64;
+                if !(1..=3).contains(&q) || n == 0 {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let pos = (q as f64 / 4.0) * (n + 1) as f64 - 1.0;
+                if pos < 0.0 || pos > (n - 1) as f64 {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                FValue::number(sorted[lo] + (sorted[hi.min(n - 1)] - sorted[lo]) * (pos - lo as f64))
+            }
+            _ => FValue::Error(ErrKind::Value),
+        }
     }
 
     fn try_eval_sorted_stat(
@@ -11139,6 +12024,351 @@ impl<'a> Calc<'a> {
         nodes: &[Node],
         si: usize,
     ) -> Option<FValue> {
+        // 1. Single-range MEDIAN(range) -> O(1) on cached sorted_nums.
+        if id == FuncId::Median {
+            if nodes.len() != 1 {
+                return None;
+            }
+            let rr = self.resolve_range_node(&nodes[0], si)?;
+            if rr.is_3d() || rr.is_ext() {
+                return None;
+            }
+            let target_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+            let gk = self.grid_key_coords(target_si, rr.r1(), rr.c1(), rr.r2(), rr.c2())?;
+            let area = ((gk.3 - gk.1 + 1) as usize).saturating_mul((gk.4 - gk.2 + 1) as usize);
+            if area < 64 {
+                return None;
+            }
+            let Some(sorted) = self.get_or_build_sorted_nums(gk) else {
+                return if self.requested.is_some() {
+                    Some(FValue::Error(ErrKind::Ref))
+                } else {
+                    None
+                };
+            };
+            let n = sorted.len();
+            if n == 0 {
+                return Some(FValue::Error(ErrKind::Num));
+            }
+            let mid = n / 2;
+            let med = if n % 2 == 1 {
+                sorted[mid]
+            } else {
+                (sorted[mid - 1] + sorted[mid]) / 2.0
+            };
+            return Some(FValue::number(med));
+        }
+
+        // 2. FREQUENCY(data_range, bins_array) -> O(B log N) via `partition_point` on cached sorted_nums.
+        if name == "FREQUENCY" {
+            if nodes.len() != 2 {
+                return None;
+            }
+            let rr = self.resolve_range_node(&nodes[0], si)?;
+            if rr.is_3d() || rr.is_ext() {
+                return None;
+            }
+            let target_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+            let gk = self.grid_key_coords(target_si, rr.r1(), rr.c1(), rr.r2(), rr.c2())?;
+            let area = ((gk.3 - gk.1 + 1) as usize).saturating_mul((gk.4 - gk.2 + 1) as usize);
+            if area < 64 {
+                return None;
+            }
+            let Some(sorted) = self.get_or_build_sorted_nums(gk) else {
+                return if self.requested.is_some() {
+                    Some(FValue::Error(ErrKind::Ref))
+                } else {
+                    None
+                };
+            };
+            let bins_arg = self.operand_block(&nodes[1], si);
+            if self.requested.is_some() {
+                return Some(FValue::Error(ErrKind::Ref));
+            }
+            let bins_slice = bins_arg.slice();
+            let mut bins = Vec::with_capacity(bins_slice.len());
+            for v in bins_slice {
+                match v {
+                    FValue::Error(e) => return Some(FValue::Error(*e)),
+                    FValue::Number(n) => {
+                        if n.is_nan() {
+                            return None;
+                        }
+                        bins.push(*n);
+                    }
+                    _ => bins.push(0.0),
+                }
+            }
+            let mut order: Vec<usize> = (0..bins.len()).collect();
+            order.sort_by(|&i, &j| bins[i].total_cmp(&bins[j]));
+            let mut counts = vec![0f64; bins.len() + 1];
+            let mut prev_hi = 0usize;
+            for &idx in &order {
+                let b = bins[idx];
+                let hi = sorted.partition_point(|&x| x <= b);
+                counts[idx] = (hi - prev_hi) as f64;
+                prev_hi = hi;
+            }
+            counts[bins.len()] = (sorted.len() - prev_hi) as f64;
+            let vals: Vec<FValue> = counts.into_iter().map(FValue::number).collect();
+            return Some(FValue::Array(std::sync::Arc::new(value::Array::new(
+                vals.len(),
+                1,
+                vals,
+            ))));
+        }
+
+        // 3. AGGREGATE(12 | 14..=19, options, range, [k]) when no hidden rows / nested subtotals interfere.
+        if id == FuncId::Aggregate {
+            if !(3..=4).contains(&nodes.len()) {
+                return None;
+            }
+            if !matches!(
+                &nodes[2],
+                Node::Range(..) | Node::Ref(_) | Node::Name(_) | Node::ScopedName { .. }
+            ) || is_3d_ref_node(&nodes[2])
+            {
+                return None;
+            }
+            let rr = self.resolve_range_node(&nodes[2], si)?;
+            if rr.is_3d() || rr.is_ext() || rr.r1() < 0 || rr.c1() < 0 || rr.r2() < rr.r1() || rr.c2() < rr.c1() {
+                return None;
+            }
+            let target_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+            let gk = self.grid_key_coords(target_si, rr.r1(), rr.c1(), rr.r2(), rr.c2())?;
+            let area = ((gk.3 - gk.1 + 1) as usize).saturating_mul((gk.4 - gk.2 + 1) as usize);
+            if area < 64 {
+                return None;
+            }
+            let fn_val = self.eval_node(&nodes[0], si);
+            if self.requested.is_some() {
+                return Some(FValue::Error(ErrKind::Ref));
+            }
+            if matches!(fn_val, FValue::Array(_) | FValue::Error(_)) {
+                return None;
+            }
+            let fn_num = match fn_val.to_number() {
+                Ok(x) if x.is_finite() => x.trunc() as i64,
+                _ => return None,
+            };
+            let is_median = fn_num == 12 && nodes.len() == 3;
+            let is_k_stat = (14..=19).contains(&fn_num) && nodes.len() == 4;
+            if !is_median && !is_k_stat {
+                return None;
+            }
+            let opt_val = self.eval_node(&nodes[1], si);
+            if self.requested.is_some() {
+                return Some(FValue::Error(ErrKind::Ref));
+            }
+            if matches!(opt_val, FValue::Array(_) | FValue::Error(_)) {
+                return None;
+            }
+            let option = match opt_val.to_number() {
+                Ok(x) if x.is_finite() => x.trunc() as i64,
+                _ => return None,
+            };
+            if !(0..=7).contains(&option) {
+                return None;
+            }
+            let skip_hidden = matches!(option, 1 | 3 | 5 | 7);
+            let skip_nested = option < 4;
+            let (r1_u, c1_u, r2_u, c2_u) = (gk.1 as u32, gk.2 as u32, gk.3 as u32, gk.4 as u32);
+            let sheet = &self.wb.sheets[target_si];
+            if skip_hidden
+                && (sheet.hidden_rows.intersects_range(r1_u, r2_u)
+                    || sheet.hidden_rows_user.intersects_range(r1_u, r2_u))
+            {
+                return None;
+            }
+            if skip_nested && sheet.cells().has_formulas() {
+                let has_formula_in_rect = (c1_u..=c2_u).any(|col| {
+                    let p_lo = r1_u / crate::store::PAGE_ROWS;
+                    let p_hi = r2_u / crate::store::PAGE_ROWS;
+                    (p_lo..=p_hi).any(|pi| {
+                        sheet
+                            .cells()
+                            .page(pi)
+                            .and_then(|p| p.cols.get(col))
+                            .is_some_and(|slab| match slab.as_ref() {
+                                crate::store::ColSlab::Mixed(cs) => {
+                                    let base = pi * crate::store::PAGE_ROWS;
+                                    let s_off = r1_u.saturating_sub(base) as usize;
+                                    let e_off = ((r2_u - base) as usize + 1).min(cs.len());
+                                    s_off < e_off && cs.has_formula_in(s_off, e_off)
+                                }
+                                _ => false,
+                            })
+                    })
+                });
+                if has_formula_in_rect {
+                    return None;
+                }
+            }
+            if !matches!(&nodes[2], Node::Ref(_) | Node::Range(_, _))
+                && let Some(watch) = self.deps_watch
+            {
+                watch.record_dynamic_watch(
+                    (self.cur_sheet, self.cur.0, self.cur.1),
+                    target_si,
+                    rr.r1(),
+                    rr.c1(),
+                    rr.r2(),
+                    rr.c2(),
+                );
+            }
+            let Some(sorted) = self.get_or_build_sorted_nums(gk) else {
+                return if self.requested.is_some() {
+                    Some(FValue::Error(ErrKind::Ref))
+                } else {
+                    None
+                };
+            };
+            if is_median {
+                let n = sorted.len();
+                if n == 0 {
+                    return Some(FValue::Error(ErrKind::Num));
+                }
+                let mid = n / 2;
+                let med = if n % 2 == 1 {
+                    sorted[mid]
+                } else {
+                    (sorted[mid - 1] + sorted[mid]) / 2.0
+                };
+                return Some(FValue::number(med));
+            }
+            // Match `function_args_named` line 14225 for AGGREGATE's 4th argument `k`.
+            let k_node = &nodes[3];
+            let k_val = if matches!(k_node, Node::Ref(_) | Node::Range(_, _)) {
+                let kv = self.implicit_value(k_node, si, None);
+                if self.requested.is_some() {
+                    return Some(FValue::Error(ErrKind::Ref));
+                }
+                if kv.is_error() {
+                    FValue::Error(ErrKind::Value)
+                } else {
+                    kv
+                }
+            } else {
+                let kv = self.eval_node(k_node, si);
+                if self.requested.is_some() {
+                    return Some(FValue::Error(ErrKind::Ref));
+                }
+                kv
+            };
+            let op_code = fn_num as u8;
+            return Some(match k_val {
+                FValue::Array(arr) => {
+                    if arr.rows * arr.cols <= 1 {
+                        Self::eval_sorted_k_stat(&sorted, op_code, &arr.get(0, 0))
+                    } else {
+                        let out = arr
+                            .data
+                            .iter()
+                            .map(|kv| Self::eval_sorted_k_stat(&sorted, op_code, kv))
+                            .collect();
+                        FValue::Array(std::sync::Arc::new(value::Array::new(
+                            arr.rows, arr.cols, out,
+                        )))
+                    }
+                }
+                scalar => Self::eval_sorted_k_stat(&sorted, op_code, &scalar),
+            });
+        }
+
+        // 4. PERCENTRANK / PERCENTRANK.INC / PERCENTRANK.EXC -> O(log N) via `partition_point`.
+        let is_pctrank_inc = matches!(name, "PERCENTRANK" | "PERCENTRANK.INC");
+        let is_pctrank_exc = name == "PERCENTRANK.EXC";
+        if is_pctrank_inc || is_pctrank_exc {
+            if !(2..=3).contains(&nodes.len()) {
+                return None;
+            }
+            let rr = self.resolve_range_node(&nodes[0], si)?;
+            if rr.is_3d() || rr.is_ext() {
+                return None;
+            }
+            let target_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+            let gk = self.grid_key_coords(target_si, rr.r1(), rr.c1(), rr.r2(), rr.c2())?;
+            let area = ((gk.3 - gk.1 + 1) as usize).saturating_mul((gk.4 - gk.2 + 1) as usize);
+            if area < 64 {
+                return None;
+            }
+            let x_val = self.eval_node(&nodes[1], si);
+            if self.requested.is_some() {
+                return Some(FValue::Error(ErrKind::Ref));
+            }
+            if matches!(x_val, FValue::Array(_)) {
+                return None;
+            }
+            let sig_val = if let Some(sig_node) = nodes.get(2) {
+                if matches!(sig_node, Node::Empty) {
+                    None
+                } else {
+                    let sv = self.eval_node(sig_node, si);
+                    if self.requested.is_some() {
+                        return Some(FValue::Error(ErrKind::Ref));
+                    }
+                    if matches!(sv, FValue::Array(_)) {
+                        return None;
+                    }
+                    Some(sv)
+                }
+            } else {
+                None
+            };
+            let Some(sorted) = self.get_or_build_sorted_nums(gk) else {
+                return if self.requested.is_some() {
+                    Some(FValue::Error(ErrKind::Ref))
+                } else {
+                    None
+                };
+            };
+            let x = match x_val.to_number() {
+                Ok(n) => n,
+                Err(e) => return Some(FValue::Error(e)),
+            };
+            let sig = match sig_val {
+                None | Some(FValue::Empty) => 3i64,
+                Some(s) => match s.to_number() {
+                    Ok(n) => n.trunc() as i64,
+                    Err(e) => return Some(FValue::Error(e)),
+                },
+            };
+            if sig < 1 {
+                return Some(FValue::Error(ErrKind::Num));
+            }
+            if sorted.is_empty() || x < sorted[0] || x > *sorted.last().unwrap() {
+                return Some(FValue::Error(ErrKind::Na));
+            }
+            let lo = sorted.partition_point(|&y| y < x);
+            let frac = if is_pctrank_inc {
+                if sorted.len() == 1 {
+                    1.0
+                } else if sorted.get(lo).is_some_and(|&y| y == x) {
+                    lo as f64 / (sorted.len() - 1) as f64
+                } else {
+                    let k = lo - 1;
+                    let lo_v = sorted[k];
+                    let hi_v = sorted[k + 1];
+                    (k as f64 + (x - lo_v) / (hi_v - lo_v)) / (sorted.len() - 1) as f64
+                }
+            } else {
+                let n = sorted.len() as f64;
+                if sorted.get(lo).is_some_and(|&y| y == x) {
+                    (lo as f64 + 1.0) / (n + 1.0)
+                } else {
+                    let k = lo - 1;
+                    let lo_v = sorted[k];
+                    let hi_v = sorted[k + 1];
+                    (k as f64 + 1.0 + (x - lo_v) / (hi_v - lo_v)) / (n + 1.0)
+                }
+            };
+            let scale = 10f64.powi(sig.min(15) as i32);
+            return Some(FValue::number(
+                functions::round_sig15(frac * scale).trunc() / scale,
+            ));
+        }
+
+        // 5. RANK / RANK.EQ / RANK.AVG / LARGE / SMALL / PERCENTILE(.INC/.EXC) / QUARTILE(.INC/.EXC)
         let is_rank_avg = name == "RANK.AVG";
         let is_rank = matches!(id, FuncId::Rank | FuncId::RankEq) || is_rank_avg;
         let range_arg_idx = if is_rank { 1 } else { 0 };
@@ -11223,7 +12453,16 @@ impl<'a> Calc<'a> {
             return Some(FValue::Error(ErrKind::Na));
         }
 
-        // LARGE / SMALL / PERCENTILE(.INC) / QUARTILE(.INC)
+        // LARGE / SMALL / PERCENTILE(.INC/.EXC) / QUARTILE(.INC/.EXC)
+        let op_code = match (id, name) {
+            (FuncId::Large, _) => 14u8,
+            (FuncId::Small, _) => 15u8,
+            (FuncId::Percentile | FuncId::PercentileInc, _) => 16u8,
+            (FuncId::Quartile | FuncId::QuartileInc, _) => 17u8,
+            (_, "PERCENTILE.EXC") => 18u8,
+            (_, "QUARTILE.EXC") => 19u8,
+            _ => return None,
+        };
         let k_val = self.eval_node(&nodes[1], si);
         if self.requested.is_some() {
             return Some(FValue::Error(ErrKind::Ref));
@@ -11238,54 +12477,7 @@ impl<'a> Calc<'a> {
                 None
             };
         };
-        let n = sorted.len();
-        let k_f = match k_val.to_number() {
-            Ok(v) => v,
-            Err(e) => return Some(FValue::Error(e)),
-        };
-        match id {
-            FuncId::Large | FuncId::Small => {
-                if !k_f.is_finite() {
-                    return Some(FValue::Error(ErrKind::Num));
-                }
-                let k = k_f.trunc() as i64;
-                if k < 1 || k as usize > n {
-                    return Some(FValue::Error(ErrKind::Num));
-                }
-                let idx = if id == FuncId::Large {
-                    n - k as usize
-                } else {
-                    k as usize - 1
-                };
-                Some(FValue::number(sorted[idx]))
-            }
-            FuncId::Percentile | FuncId::PercentileInc => {
-                if n == 0 || !(0.0..=1.0).contains(&k_f) {
-                    return Some(FValue::Error(ErrKind::Num));
-                }
-                let pos = k_f * (n - 1) as f64;
-                let lo = pos.floor() as usize;
-                let hi = pos.ceil() as usize;
-                let val = sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64);
-                Some(FValue::number(val))
-            }
-            FuncId::Quartile | FuncId::QuartileInc => {
-                if !k_f.is_finite() {
-                    return Some(FValue::Error(ErrKind::Num));
-                }
-                let q = k_f.trunc() as i64;
-                if !(0..=4).contains(&q) || n == 0 {
-                    return Some(FValue::Error(ErrKind::Num));
-                }
-                let p = q as f64 / 4.0;
-                let pos = p * (n - 1) as f64;
-                let lo = pos.floor() as usize;
-                let hi = pos.ceil() as usize;
-                let val = sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64);
-                Some(FValue::number(val))
-            }
-            _ => None,
-        }
+        Some(Self::eval_sorted_k_stat(&sorted, op_code, &k_val))
     }
 
     /// Zero-materialization single-column page streaming for `COUNTIF` (and `SUMIF` text pre-index).
@@ -14138,25 +15330,181 @@ impl<'a> Calc<'a> {
         if !matches!(part, Node::Ref(_) | Node::Range(_, _)) && let Some(watch) = self.deps_watch {
             watch.record_dynamic_watch((self.cur_sheet, self.cur.0, self.cur.1), source, r1, c1, r2, c2);
         }
-        let arg = self.range_values_coords(source, r1, c1, r2, c2)?;
+        let (r1_u, c1_u, r2_u, c2_u) = (r1 as u32, c1 as u32, r2 as u32, c2 as u32);
         let sheet = &self.wb.sheets[source];
+        let has_hidden = (skip_filtered && sheet.hidden_rows.intersects_range(r1_u, r2_u))
+            || (skip_manual && sheet.hidden_rows_user.intersects_range(r1_u, r2_u));
+        let check_nested = skip_nested && sheet.cells().has_formulas();
+        if !has_hidden && !check_nested {
+            return self.range_values_coords(source, r1, c1, r2, c2);
+        }
+        if has_hidden {
+            let Some((_, _, ur2, uc2)) = sheet.used_bounds() else {
+                return Ok(Arg::Range { rows: 0, cols: 1, values: Vec::new().into() });
+            };
+            if r1_u > ur2 || c1_u > uc2 {
+                return Ok(Arg::Range { rows: 0, cols: 1, values: Vec::new().into() });
+            }
+            let scan_r2 = r2_u.min(ur2);
+            let scan_c2 = c2_u.min(uc2);
+            let intervals =
+                Self::visible_row_intervals(sheet, r1_u, scan_r2, skip_filtered, skip_manual);
+            if intervals.is_empty() {
+                return Ok(Arg::Range { rows: 0, cols: 1, values: Vec::new().into() });
+            }
+            let est_rows: usize = intervals.iter().map(|&(a, b)| (b - a) as usize + 1).sum();
+            let cols = (scan_c2 - c1_u) as usize + 1;
+            let mut out = Vec::with_capacity(est_rows.saturating_mul(cols).min(65_536));
+            for (va, vb) in intervals {
+                if c1_u == scan_c2 {
+                    let p_lo = va / crate::store::PAGE_ROWS;
+                    let p_hi = vb / crate::store::PAGE_ROWS;
+                    for pi in p_lo..=p_hi {
+                        let Some(page) = self.wb.sheets[source].cells().page(pi) else {
+                            continue;
+                        };
+                        let Some(slab) = page.cols.get(c1_u) else {
+                            continue;
+                        };
+                        let page_base = pi * crate::store::PAGE_ROWS;
+                        let s_off = va.saturating_sub(page_base) as usize;
+                        let e_off = ((vb - page_base) as usize + 1).min(slab.len());
+                        if s_off >= e_off {
+                            continue;
+                        }
+                        match slab.as_ref() {
+                            crate::store::ColSlab::Numbers(ns) => {
+                                let start_w = s_off >> 6;
+                                let end_w = (e_off - 1) >> 6;
+                                for w in start_w..=end_w {
+                                    let mut bits = ns.present[w];
+                                    if w == start_w {
+                                        bits &= !0u64 << (s_off & 63);
+                                    }
+                                    if w == end_w && ((e_off - 1) & 63) < 63 {
+                                        bits &= (1u64 << (((e_off - 1) & 63) + 1)) - 1;
+                                    }
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        out.push(FValue::Number(ns.values[(w << 6) + tz]));
+                                    }
+                                }
+                            }
+                            crate::store::ColSlab::Values(vs) => {
+                                vs.for_each_occupied_in(s_off, e_off, |_, v| {
+                                    out.push(to_fvalue(v));
+                                });
+                            }
+                            crate::store::ColSlab::Mixed(cs) => {
+                                let has_f = cs.has_formula_in(s_off, e_off);
+                                let mut pending_rows: Vec<(u32, bool)> = Vec::new();
+                                cs.for_each_occupied_in(s_off, e_off, |ro, cell| {
+                                    let abs_row = page_base + ro as u32;
+                                    if let Some(src) = cell.formula.as_deref() {
+                                        if check_nested
+                                            && contains_summary(self.wb, source, src, abs_row, c1_u)
+                                        {
+                                            return;
+                                        }
+                                        pending_rows.push((abs_row, true));
+                                    } else {
+                                        pending_rows.push((abs_row, false));
+                                    }
+                                });
+                                if !has_f {
+                                    for (abs_row, _) in pending_rows {
+                                        let v = self.wb.sheets[source].value_ref(abs_row, c1_u);
+                                        out.push(to_fvalue(v.as_ref()));
+                                    }
+                                } else {
+                                    for (abs_row, is_f) in pending_rows {
+                                        if is_f {
+                                            let v = self.cell_value(source, abs_row, c1_u).scalar();
+                                            if self.requested.is_some() {
+                                                return Err(ErrKind::Ref);
+                                            }
+                                            out.push(v);
+                                        } else {
+                                            let v = self.wb.sheets[source].value_ref(abs_row, c1_u);
+                                            out.push(to_fvalue(v.as_ref()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut coords: Vec<(u32, u32, bool)> = Vec::new();
+                    for (pos, view) in self.wb.sheets[source].iter_rect_views((va, c1_u, vb, scan_c2)) {
+                        if let crate::store::CellView::Cell(cell) = view
+                            && let Some(src) = cell.formula.as_deref()
+                        {
+                            if check_nested
+                                && contains_summary(self.wb, source, src, pos.row, pos.col)
+                            {
+                                continue;
+                            }
+                            coords.push((pos.row, pos.col, true));
+                        } else {
+                            coords.push((pos.row, pos.col, false));
+                        }
+                    }
+                    for (row, col, is_f) in coords {
+                        if is_f {
+                            let v = self.cell_value(source, row, col).scalar();
+                            if self.requested.is_some() {
+                                return Err(ErrKind::Ref);
+                            }
+                            out.push(v);
+                        } else {
+                            let v = self.wb.sheets[source].value_ref(row, col);
+                            out.push(to_fvalue(v.as_ref()));
+                        }
+                    }
+                }
+            }
+            self.range_reads += est_rows.saturating_mul(cols);
+            return Ok(Arg::Range { rows: out.len(), cols: 1, values: out.into() });
+        }
+
+        // No hidden rows in range, but `check_nested == true` (sheet has formulas).
+        let arg = self.range_values_coords(source, r1, c1, r2, c2)?;
         let Arg::Range { ref values, rows, cols } = arg else { return Ok(arg) };
-        if !skip_nested && (!skip_filtered || sheet.hidden_rows.is_empty())
-            && (!skip_manual || sheet.hidden_rows_user.is_empty())
-        {
+        let sheet = &self.wb.sheets[source];
+        // Fast pre-check: if no Mixed slab in this rect has formulas at all, skip per-cell scan!
+        let has_any_formula_in_rect = (c1_u..=c1_u + (cols as u32).saturating_sub(1)).any(|col| {
+            let p_lo = r1_u / crate::store::PAGE_ROWS;
+            let p_hi = (r1_u + (rows as u32).saturating_sub(1)) / crate::store::PAGE_ROWS;
+            (p_lo..=p_hi).any(|pi| {
+                sheet
+                    .cells()
+                    .page(pi)
+                    .and_then(|p| p.cols.get(col))
+                    .is_some_and(|slab| match slab.as_ref() {
+                        crate::store::ColSlab::Mixed(cs) => {
+                            let base = pi * crate::store::PAGE_ROWS;
+                            let s_off = r1_u.saturating_sub(base) as usize;
+                            let e_off = ((r1_u + rows as u32).saturating_sub(base) as usize).min(cs.len());
+                            s_off < e_off && cs.has_formula_in(s_off, e_off)
+                        }
+                        _ => false,
+                    })
+            })
+        });
+        if !has_any_formula_in_rect {
             return Ok(arg);
         }
-        let (r1, c1) = (r1 as u32, c1 as u32);
         let mut out: Option<Vec<FValue>> = None;
         for i in 0..rows {
-            let row = r1 + i as u32;
-            let hidden = (skip_filtered && sheet.hidden_rows.contains(&row))
-                || (skip_manual && sheet.hidden_rows_user.contains(&row));
+            let row = r1_u + i as u32;
             for j in 0..cols {
-                let col = c1 + j as u32;
+                let col = c1_u + j as u32;
                 let index = i * cols + j;
-                if hidden || (skip_nested && sheet.formula_of(row, col)
-                    .is_some_and(|src| contains_summary(self.wb, source, src, row, col))) {
+                if sheet
+                    .formula_of(row, col)
+                    .is_some_and(|src| contains_summary(self.wb, source, src, row, col))
+                {
                     out.get_or_insert_with(|| values[..index].to_vec());
                 } else if let Some(out) = &mut out {
                     out.push(values[index].clone());
@@ -16508,6 +17856,65 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
     })
 }
 
+/// Zero-allocation bit-identical comparison between a computed `FValue` (under `store_formula_fvalue`
+/// semantics) and an already-stored `Value`, preserving `Arc<Page>` CoW sharing, `agg_cache`,
+/// and `Store::version` when recalc produces an unchanged result.
+#[inline]
+fn fvalue_bit_identical_to_stored(fv: &FValue, existing: &crate::model::Value) -> bool {
+    use crate::model::Value as V;
+    match (fv, existing) {
+        (FValue::Empty, V::Number(b)) => 0.0f64.to_bits() == b.to_bits(),
+        (FValue::Number(a), V::Number(b)) => a.to_bits() == b.to_bits(),
+        (FValue::Text(a), V::Text(b)) => a.same_stored_value(b),
+        (FValue::Bool(a), V::Bool(b)) => a == b,
+        (FValue::Error(a), V::Error(b)) => a == b,
+        (FValue::Lambda(_), V::Error(ErrKind::Calc)) => true,
+        (FValue::Array(a), _) => fvalue_bit_identical_to_stored(&a.get(0, 0), existing),
+        _ => false,
+    }
+}
+
+#[inline]
+fn value_bit_identical(a: &crate::model::Value, b: &crate::model::Value) -> bool {
+    use crate::model::Value as V;
+    match (a, b) {
+        (V::Number(x), V::Number(y)) => x.to_bits() == y.to_bits(),
+        (V::Text(x), V::Text(y)) => x.same_stored_value(y),
+        (V::Bool(x), V::Bool(y)) => x == y,
+        (V::Error(x), V::Error(y)) => x == y,
+        (V::Empty, V::Empty) => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn set_formula_cache_if_changed(sheet: &mut crate::model::Sheet, r: u32, c: u32, fv: &FValue) {
+    if let Some(view) = sheet.get_view(r, c)
+        && view.has_formula()
+        && !fvalue_bit_identical_to_stored(fv, view.value().as_ref())
+    {
+        sheet.set_formula_cache(r, c, store_formula_fvalue(fv));
+    }
+}
+
+#[inline]
+fn set_spill_tail_if_changed(
+    sheet: &mut crate::model::Sheet,
+    key: CellRef,
+    fv: &FValue,
+) {
+    let unchanged = sheet.spilled.contains(&key)
+        && !sheet.cleared.contains(&key)
+        && sheet.get_view(key.row, key.col).is_some_and(|cv| {
+            !cv.has_formula() && fvalue_bit_identical_to_stored(fv, cv.value().as_ref())
+        });
+    if !unchanged {
+        let val = store_formula_fvalue(fv);
+        sheet.set(key.row, key.col, Cell { value: val, formula: None });
+        sheet.spilled.insert(key);
+    }
+}
+
 /// 把求值结果写回工作表（处理旧式 CSE 固定数组区域、动态数组溢出、`Empty -> 0` 落盘与 `#SPILL!`）
 /// 调用方在写入数组前清空旧溢出区域，已被本批次写入的格子也属于冲突。
 pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
@@ -16551,27 +17958,32 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
             let target_cols = (ac2 - ac1 + 1) as usize;
             if target_rows > 1 || target_cols > 1 || matches!(v, FValue::Array(_)) {
                 if target_rows > 1 || target_cols > 1 {
-                    wb.sheets[si]
-                        .spill_shapes
-                        .insert(anchor, (target_rows as u32, target_cols as u32));
+                    let shape = (target_rows as u32, target_cols as u32);
+                    if wb.sheets[si].spill_shapes.get(&anchor) != Some(&shape) {
+                        wb.sheets[si].spill_shapes.insert(anchor, shape);
+                    }
                 } else if !wb.sheets[si].spill_shapes.is_empty() {
                     wb.sheets[si].spill_shapes.remove(&anchor);
                 }
                 for i in 0..target_rows {
                     for j in 0..target_cols {
                         let key = CellRef::new(ar1 + i as u32, ac1 + j as u32);
-                        let val = match &v {
+                        match &v {
                             FValue::Array(a) => {
                                 let elem = broadcast_get(&a.data, a.rows, a.cols, i, j);
-                                store_formula_fvalue(&elem)
+                                if i == 0 && j == 0 {
+                                    set_formula_cache_if_changed(&mut wb.sheets[si], key.row, key.col, &elem);
+                                } else {
+                                    set_spill_tail_if_changed(&mut wb.sheets[si], key, &elem);
+                                }
                             }
-                            other => store_formula_fvalue(other),
-                        };
-                        if i == 0 && j == 0 {
-                            wb.sheets[si].set_formula_cache(key.row, key.col, val);
-                        } else {
-                            wb.sheets[si].set(key.row, key.col, Cell { value: val, formula: None });
-                            wb.sheets[si].spilled.insert(key);
+                            other => {
+                                if i == 0 && j == 0 {
+                                    set_formula_cache_if_changed(&mut wb.sheets[si], key.row, key.col, other);
+                                } else {
+                                    set_spill_tail_if_changed(&mut wb.sheets[si], key, other);
+                                }
+                            }
                         }
                     }
                 }
@@ -16584,22 +17996,24 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                 if array_blocked(wb, si, r, c, &a, false) {
                     // Track the blocked anchor even when no tail cells exist.
                     // A later edit may clear the obstruction anywhere in its footprint.
-                    wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
-                    wb.sheets[si].set_formula_cache(r, c, from_fvalue(&FValue::Error(ErrKind::Spill)));
+                    if wb.sheets[si].spill_shapes.get(&anchor) != Some(&(0, 0)) {
+                        wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
+                    }
+                    set_formula_cache_if_changed(&mut wb.sheets[si], r, c, &FValue::Error(ErrKind::Spill));
                     continue;
                 }
-                wb.sheets[si]
-                    .spill_shapes
-                    .insert(anchor, (a.rows as u32, a.cols as u32));
+                let shape = (a.rows as u32, a.cols as u32);
+                if wb.sheets[si].spill_shapes.get(&anchor) != Some(&shape) {
+                    wb.sheets[si].spill_shapes.insert(anchor, shape);
+                }
                 for i in 0..a.rows {
                     for j in 0..a.cols {
                         let key = CellRef::new(r + i as u32, c + j as u32);
-                        let val = store_formula_fvalue(&a.get(i, j));
+                        let elem = a.get(i, j);
                         if i == 0 && j == 0 {
-                            wb.sheets[si].set_formula_cache(key.row, key.col, val);
+                            set_formula_cache_if_changed(&mut wb.sheets[si], key.row, key.col, &elem);
                         } else {
-                            wb.sheets[si].set(key.row, key.col, Cell { value: val, formula: None });
-                            wb.sheets[si].spilled.insert(key);
+                            set_spill_tail_if_changed(&mut wb.sheets[si], key, &elem);
                         }
                     }
                 }
@@ -16611,11 +18025,13 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                         SpillProbe::NotSpillAnchor
                     )
                 {
-                    wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
+                    if wb.sheets[si].spill_shapes.get(&anchor) != Some(&(0, 0)) {
+                        wb.sheets[si].spill_shapes.insert(anchor, (0, 0));
+                    }
                 } else if !wb.sheets[si].spill_shapes.is_empty() {
                     wb.sheets[si].spill_shapes.remove(&anchor);
                 }
-                wb.sheets[si].set_formula_cache(r, c, store_formula_fvalue(&other));
+                set_formula_cache_if_changed(&mut wb.sheets[si], r, c, &other);
             }
         }
     }
@@ -16760,7 +18176,9 @@ fn write_dirty_results(wb: &mut Workbook, mut results: Vec<(usize, u32, u32, FVa
                 stable &= (0..a.rows).all(|y| (0..a.cols).all(|x| {
                     let key = CellRef::new(*r + y as u32, *c + x as u32);
                     (y == 0 && x == 0 || sh.spilled.contains(&key))
-                        && sh.value(key.row, key.col) == from_fvalue(&a.get(y, x))
+                        && sh.get_view(key.row, key.col).is_some_and(|cv| {
+                            fvalue_bit_identical_to_stored(&a.get(y, x), cv.value().as_ref())
+                        })
                 }));
                 false
             }
@@ -19062,7 +20480,10 @@ fn eval_data_table_pass(
                 (None, None) => continue,
             }
             for (r, c, value) in computed {
-                if wb.sheets[si].value(r, c) != value {
+                let unchanged = wb.sheets[si]
+                    .get_view(r, c)
+                    .is_some_and(|cv| value_bit_identical(cv.value().as_ref(), &value));
+                if !unchanged {
                     wb.sheets[si].set_formula_cache(r, c, value);
                     changed.push((si, r, c));
                 }
@@ -19821,5 +21242,335 @@ mod calc_sheet_tests {
         assert_eq!(wb2.sheets[0].value(505, 1), crate::Value::Number(50.0));
         recalc_dirty(&mut wb2, &deps2, &[(1, 5, 1)]);
         assert_eq!(wb2.sheets[0].value(505, 1), crate::Value::Number(777.0));
+    }
+
+    #[test]
+    fn wave3_subtotal_and_aggregate_hidden_rows_and_nested_exclusion_parity() {
+        let mut wb = Workbook::new_blank();
+        let rows = 600u32;
+        let mut manual_hidden = std::collections::HashSet::new();
+        let mut filter_hidden = std::collections::HashSet::new();
+        for r in 20..40u32 {
+            filter_hidden.insert(r);
+        }
+        for r in 250..270u32 {
+            manual_hidden.insert(r);
+        }
+        for r in 500..520u32 {
+            filter_hidden.insert(r);
+        }
+
+        let mut vis_all_nums = Vec::new();
+        let mut vis_no_manual_nums = Vec::new();
+        let mut vis_all_counta_incl_err = 0usize;
+        let mut vis_no_manual_counta_no_err = 0usize;
+        let mut vis_no_manual_non_err_nums = Vec::new();
+
+        {
+            let sh = wb.sheet_mut(0);
+            for &r in &filter_hidden {
+                sh.hidden_rows.insert(r);
+            }
+            for &r in &manual_hidden {
+                sh.hidden_rows_user.insert(r);
+            }
+            for r in 0..rows {
+                // Row 100: nested SUBTOTAL; Row 300: nested AGGREGATE; Row 10: error; Row 11: text; Row 12: bool
+                if r == 100 {
+                    sh.set(r, 0, f("=SUBTOTAL(9,A1:A10)"));
+                    continue;
+                }
+                if r == 300 {
+                    sh.set(r, 0, f("=AGGREGATE(9,5,A200:A220)"));
+                    continue;
+                }
+                if r == 10 {
+                    sh.set(r, 0, Cell { value: crate::Value::Error(ErrKind::Div0), formula: None });
+                    vis_all_counta_incl_err += 1;
+                    continue;
+                }
+                if r == 11 {
+                    sh.set(r, 0, Cell { value: crate::Value::Text("note".into()), formula: None });
+                    vis_all_counta_incl_err += 1;
+                    vis_no_manual_counta_no_err += 1;
+                    continue;
+                }
+                if r == 12 {
+                    sh.set(r, 0, Cell { value: crate::Value::Bool(true), formula: None });
+                    vis_all_counta_incl_err += 1;
+                    vis_no_manual_counta_no_err += 1;
+                    continue;
+                }
+                if r == 13 {
+                    // Blank row
+                    continue;
+                }
+                let v = ((r % 31) as f64) + 1.5;
+                sh.set(r, 0, Cell { value: crate::Value::Number(v), formula: None });
+                if !filter_hidden.contains(&r) {
+                    vis_all_nums.push(v);
+                    vis_all_counta_incl_err += 1;
+                    if !manual_hidden.contains(&r) {
+                        vis_no_manual_nums.push(v);
+                        vis_no_manual_non_err_nums.push(v);
+                        vis_no_manual_counta_no_err += 1;
+                    }
+                }
+            }
+            // Col 2: pure numeric column without any formulas (fast-skip formula_of check)
+            for r in 0..rows {
+                sh.set(r, 2, Cell { value: crate::Value::Number((r + 1) as f64), formula: None });
+            }
+
+            // SUBTOTAL(9, ...) includes manual hidden (excludes filtered & nested), errors propagate -> #DIV/0!
+            sh.set(0, 4, f("=SUBTOTAL(9,A1:A600)"));
+            // SUBTOTAL(9, A15:A600) has no error: excludes filtered rows & nested SUBTOTAL/AGGREGATE
+            sh.set(1, 4, f("=SUBTOTAL(9,A15:A600)"));
+            // SUBTOTAL(109, A15:A600) excludes filtered + manual hidden + nested
+            sh.set(2, 4, f("=SUBTOTAL(109,A15:A600)"));
+            // SUBTOTAL(3, A1:A600) COUNTA counts errors, excludes filtered & nested
+            sh.set(3, 4, f("=SUBTOTAL(3,A1:A600)"));
+            // AGGREGATE(9, 3, A1:A600): option 3 ignores hidden (filter+manual), nested SUBTOTAL/AGGREGATE, AND errors!
+            sh.set(4, 4, f("=AGGREGATE(9,3,A1:A600)"));
+            // AGGREGATE(3, 3, A1:A600): COUNTA ignoring hidden + nested + errors -> must NOT count #DIV/0! at row 10!
+            sh.set(5, 4, f("=AGGREGATE(3,3,A1:A600)"));
+            // AGGREGATE(1, 3, A1:A600): AVERAGE ignoring hidden + nested + errors
+            sh.set(6, 4, f("=AGGREGATE(1,3,A1:A600)"));
+            // Pure-numeric no-formula column C: SUBTOTAL(109, C1:C600)
+            sh.set(7, 4, f("=SUBTOTAL(109,C1:C600)"));
+            // AGGREGATE(9, 7, A1:A600): option 7 ignores hidden + errors ONLY (INCLUDES nested SUBTOTAL/AGGREGATE!)
+            sh.set(8, 4, f("=AGGREGATE(9,7,A1:A600)"));
+            // AGGREGATE(14, 3, A1:A600, {1,2,3}): LARGE with array k ignoring hidden + nested + errors
+            sh.set(10, 4, f("=AGGREGATE(14,3,A1:A600,{1,2,3})"));
+        }
+
+        recalc_all_force(&mut wb);
+        let sh = wb.sheet(0);
+        let as_num = |r: u32, c: u32| match sh.value(r, c) {
+            crate::Value::Number(n) => n,
+            other => panic!("({r},{c}) expected Number, got {other:?}"),
+        };
+
+        assert_eq!(sh.value(0, 4), crate::Value::Error(ErrKind::Div0));
+
+        // Filter out rows 0..14 from vis_all_nums / vis_no_manual_nums for A15:A600 comparison
+        let mut exp_a15_sum = 0.0;
+        let mut exp_a15_sum109 = 0.0;
+        for r in 14..rows {
+            if r == 100 || r == 300 {
+                continue;
+            }
+            let v = ((r % 31) as f64) + 1.5;
+            if !filter_hidden.contains(&r) {
+                exp_a15_sum += v;
+                if !manual_hidden.contains(&r) {
+                    exp_a15_sum109 += v;
+                }
+            }
+        }
+        assert!((as_num(1, 4) - exp_a15_sum).abs() < 1e-6);
+        assert!((as_num(2, 4) - exp_a15_sum109).abs() < 1e-6);
+        assert_eq!(as_num(3, 4), vis_all_counta_incl_err as f64);
+
+        let exp_agg9: f64 = vis_no_manual_non_err_nums.iter().sum();
+        assert!((as_num(4, 4) - exp_agg9).abs() < 1e-6);
+        assert_eq!(as_num(5, 4), vis_no_manual_counta_no_err as f64);
+        assert!(
+            (as_num(6, 4) - exp_agg9 / vis_no_manual_non_err_nums.len() as f64).abs() < 1e-9
+        );
+
+        let exp_c109: f64 = (0..rows)
+            .filter(|r| !filter_hidden.contains(r) && !manual_hidden.contains(r))
+            .map(|r| (r + 1) as f64)
+            .sum();
+        assert!((as_num(7, 4) - exp_c109).abs() < 1e-6);
+        // Option 7 includes nested SUBTOTAL (row 100) and nested AGGREGATE (row 300)
+        let nested_100 = as_num(100, 0);
+        let nested_300 = as_num(300, 0);
+        assert!((as_num(8, 4) - (exp_agg9 + nested_100 + nested_300)).abs() < 1e-6);
+
+        let mut sorted_desc = vis_no_manual_non_err_nums.clone();
+        sorted_desc.sort_by(|a, b| b.total_cmp(a));
+        assert!((as_num(10, 4) - sorted_desc[0]).abs() < 1e-9);
+        assert!((as_num(10, 5) - sorted_desc[1]).abs() < 1e-9);
+        assert!((as_num(10, 6) - sorted_desc[2]).abs() < 1e-9);
+        let _ = (&vis_all_nums, &vis_no_manual_nums);
+    }
+
+    #[test]
+    fn wave3_sorted_stats_single_flight_and_percentrank_frequency_parity() {
+        let mut wb = Workbook::new_blank();
+        let rows = 1_200u32;
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..rows {
+                // Non-monotonic fractional distribution with duplicates
+                let v = (((r * 37 + 13) % 250) as f64) * 0.5 + 1.0;
+                sh.set(r, 0, Cell { value: crate::Value::Number(v), formula: None });
+            }
+            // Bins for FREQUENCY in B1:B5
+            for (i, b) in [10.0, 25.0, 50.0, 50.0, 100.0].iter().enumerate() {
+                sh.set(i as u32, 1, Cell { value: crate::Value::Number(*b), formula: None });
+            }
+            // Compare cached single-range formulas (col D) vs uncached expression wrappers (`+0` forces array eval -> col E)
+            let pairs = [
+                ("=PERCENTILE.EXC(A1:A1200,0.25)", "=PERCENTILE.EXC(A1:A1200+0,0.25)"),
+                ("=PERCENTILE.EXC(A1:A1200,0.75)", "=PERCENTILE.EXC(A1:A1200+0,0.75)"),
+                ("=QUARTILE.EXC(A1:A1200,1)", "=QUARTILE.EXC(A1:A1200+0,1)"),
+                ("=QUARTILE.EXC(A1:A1200,3)", "=QUARTILE.EXC(A1:A1200+0,3)"),
+                ("=PERCENTRANK(A1:A1200,50.5)", "=PERCENTRANK(A1:A1200+0,50.5)"),
+                ("=PERCENTRANK.INC(A1:A1200,50.25,5)", "=PERCENTRANK.INC(A1:A1200+0,50.25,5)"),
+                ("=PERCENTRANK.EXC(A1:A1200,50.25,4)", "=PERCENTRANK.EXC(A1:A1200+0,50.25,4)"),
+                ("=PERCENTRANK.INC(A1:A1200,9999)", "=PERCENTRANK.INC(A1:A1200+0,9999)"),
+                ("=MEDIAN(A1:A1200)", "=MEDIAN(A1:A1200+0)"),
+                ("=AGGREGATE(12,4,A1:A1200)", "=MEDIAN(A1:A1200+0)"),
+                ("=AGGREGATE(14,4,A1:A1200,5)", "=AGGREGATE(14,4,A1:A1200+0,5)"),
+                ("=AGGREGATE(15,4,A1:A1200,5)", "=AGGREGATE(15,4,A1:A1200+0,5)"),
+                ("=AGGREGATE(16,4,A1:A1200,0.4)", "=AGGREGATE(16,4,A1:A1200+0,0.4)"),
+                ("=AGGREGATE(17,4,A1:A1200,2)", "=AGGREGATE(17,4,A1:A1200+0,2)"),
+                ("=AGGREGATE(18,4,A1:A1200,0.4)", "=AGGREGATE(18,4,A1:A1200+0,0.4)"),
+                ("=AGGREGATE(19,4,A1:A1200,3)", "=AGGREGATE(19,4,A1:A1200+0,3)"),
+            ];
+            for (i, (fast_f, ref_f)) in pairs.iter().enumerate() {
+                sh.set(i as u32, 3, f(fast_f));
+                sh.set(i as u32, 4, f(ref_f));
+            }
+            sh.set(20, 3, f("=FREQUENCY(A1:A1200,B1:B5)"));
+            sh.set(20, 4, f("=FREQUENCY(A1:A1200+0,B1:B5)"));
+        }
+
+        recalc_all_force(&mut wb);
+        let sh = wb.sheet(0);
+        for i in 0..16u32 {
+            assert_eq!(
+                sh.value(i, 3),
+                sh.value(i, 4),
+                "sorted-stat parity mismatch at row {i}"
+            );
+        }
+        for i in 20..26u32 {
+            assert_eq!(
+                sh.value(i, 3),
+                sh.value(i, 4),
+                "FREQUENCY parity mismatch at row {i}"
+            );
+        }
+
+        // Concurrent multi-threaded single-flight test: 8 threads hit the exact same cold range simultaneously
+        let shared = SharedCalcCaches::default();
+        let barrier = std::sync::Barrier::new(8);
+        let rk: RangeKey = (0usize, 0i64, 0i64, (rows - 1) as i64, 0i64);
+        let ptrs: Vec<usize> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                handles.push(s.spawn(|| {
+                    let ctx = functions::EvalCtx::from_workbook(&wb);
+                    let mut calc = Calc::new_worker(&wb, ctx, None, Some(&shared));
+                    barrier.wait();
+                    let arc = calc
+                        .get_or_build_sorted_nums(rk)
+                        .expect("sorted nums must build");
+                    assert_eq!(arc.len(), rows as usize);
+                    std::sync::Arc::as_ptr(&arc) as usize
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            ptrs.windows(2).all(|w| w[0] == w[1]),
+            "all concurrent workers must share the single-flight Arc<Vec<f64>>, got {ptrs:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_recalc_writeback_preserves_cow_pages_and_version_when_unchanged() {
+        // Part A: Scalar formulas across 3 pages (numbers, -0.0, error, text, bool):
+        // re-running full recalc must preserve 100% of Arc<Page> pointers and Store::version.
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..600u32 {
+                sh.set(r, 0, Cell { value: crate::Value::Number((r + 1) as f64), formula: None });
+                sh.set(r, 1, f(&format!("=A{}*2", r + 1)));
+            }
+            sh.set(0, 2, f("=0*-1")); // -0.0 normalization parity
+            sh.set(1, 2, f("=1/0")); // error parity
+            sh.set(2, 2, f("=\"ok\"")); // text parity
+            sh.set(3, 2, f("=TRUE")); // bool parity
+            sh.set(300, 2, f("=MAX(A1,10)")); // on page 1, depends on A1
+        }
+        recalc_all_force(&mut wb);
+
+        let snap = wb.sheet(0).clone();
+        let ver_before = wb.sheet(0).cell_version().clone();
+        let page_ptrs_before: Vec<(u32, usize)> = wb
+            .sheet(0)
+            .cells()
+            .iter_pages()
+            .map(|(pi, p)| (pi, std::sync::Arc::as_ptr(p) as usize))
+            .collect();
+        assert!(page_ptrs_before.len() >= 3);
+
+        recalc_all_force(&mut wb);
+        assert_eq!(
+            wb.sheet(0).cell_version(),
+            &ver_before,
+            "unchanged recalc writeback must not bump Store::version"
+        );
+        let page_ptrs_after: Vec<(u32, usize)> = wb
+            .sheet(0)
+            .cells()
+            .iter_pages()
+            .map(|(pi, p)| (pi, std::sync::Arc::as_ptr(p) as usize))
+            .collect();
+        assert_eq!(
+            page_ptrs_before, page_ptrs_after,
+            "unchanged recalc writeback must preserve Arc<Page> CoW sharing"
+        );
+        for (pi, p_snap) in snap.cells().iter_pages() {
+            let p_now = wb.sheet(0).cells().page(pi).unwrap();
+            assert!(std::sync::Arc::ptr_eq(p_snap, p_now));
+        }
+
+        // Part B: recalc_dirty when input A1 changes (1 -> 2) so MAX(A1,10) on page 1 is STILL 10:
+        // page 1 Arc<Page> sharing must remain intact (only page 0 mutates for A1 & B1).
+        let deps = deps::Deps::build(&wb);
+        wb.sheet_mut(0).set(0, 0, Cell { value: crate::Value::Number(2.0), formula: None });
+        let snap_after_edit = wb.sheet(0).clone();
+        recalc_dirty(&mut wb, &deps, &[(0, 0, 0)]);
+        assert_eq!(wb.sheet(0).value(0, 1), crate::Value::Number(4.0));
+        assert_eq!(wb.sheet(0).value(300, 2), crate::Value::Number(10.0));
+        assert!(
+            std::sync::Arc::ptr_eq(
+                snap_after_edit.cells().page(1).unwrap(),
+                wb.sheet(0).cells().page(1).unwrap()
+            ),
+            "unchanged dependent formula on page 1 must preserve Arc<Page> CoW sharing on dirty recalc"
+        );
+
+        // Part C: CSE array write_back + set_spill_tail_if_changed preserve Arc<Page> & Store::version
+        // when the materialized array values are bit-identical.
+        wb.sheet_mut(0).set(0, 4, f("=SEQUENCE(10)"));
+        wb.sheet_mut(0).arrays.push((CellRef::new(0, 4), (0, 4, 9, 4)));
+        recalc_all_force(&mut wb);
+        let snap_spill = wb.sheet(0).clone();
+        let ver_spill = wb.sheet(0).cell_version().clone();
+        let seq_arr = FValue::Array(std::sync::Arc::new(value::Array::new(
+            10,
+            1,
+            (1..=10).map(|i| FValue::Number(i as f64)).collect(),
+        )));
+        write_back(&mut wb, vec![(0, 0, 4, seq_arr)]);
+        assert_eq!(wb.sheet(0).cell_version(), &ver_spill);
+        assert!(std::sync::Arc::ptr_eq(
+            snap_spill.cells().page(0).unwrap(),
+            wb.sheet(0).cells().page(0).unwrap()
+        ));
+
+        // Part D: genuine output change mutates cleanly and advances version
+        wb.sheet_mut(0).set(5, 0, Cell { value: crate::Value::Number(100.0), formula: None });
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(5, 1), crate::Value::Number(200.0));
+        assert_ne!(wb.sheet(0).cell_version(), &ver_before);
     }
 }

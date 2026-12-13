@@ -2480,22 +2480,284 @@ impl RichAcc {
 }
 
 // =========================================================================
-// 2. 计算字段四则表达式解析器（按 Excel 语义基于分组求和后的各源列求值）
+// 2. 计算字段轻量 AST 编译器与求值器（按 Excel 语义基于分组求和后的各源列拓扑求值）
 // =========================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum CalcBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CalcFunc {
+    If,
+    IfError,
+    Abs,
+    Round,
+    RoundUp,
+    RoundDown,
+    Int,
+    Trunc,
+    Sign,
+    Sqrt,
+    Power,
+    Max,
+    Min,
+    Sum,
+    Average,
+    And,
+    Or,
+    Not,
+    Mod,
+}
+
+impl CalcFunc {
+    fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("IF") {
+            Some(Self::If)
+        } else if name.eq_ignore_ascii_case("IFERROR") {
+            Some(Self::IfError)
+        } else if name.eq_ignore_ascii_case("ABS") {
+            Some(Self::Abs)
+        } else if name.eq_ignore_ascii_case("ROUND") {
+            Some(Self::Round)
+        } else if name.eq_ignore_ascii_case("ROUNDUP") {
+            Some(Self::RoundUp)
+        } else if name.eq_ignore_ascii_case("ROUNDDOWN") {
+            Some(Self::RoundDown)
+        } else if name.eq_ignore_ascii_case("INT") {
+            Some(Self::Int)
+        } else if name.eq_ignore_ascii_case("TRUNC") {
+            Some(Self::Trunc)
+        } else if name.eq_ignore_ascii_case("SIGN") {
+            Some(Self::Sign)
+        } else if name.eq_ignore_ascii_case("SQRT") {
+            Some(Self::Sqrt)
+        } else if name.eq_ignore_ascii_case("POWER") {
+            Some(Self::Power)
+        } else if name.eq_ignore_ascii_case("MAX") {
+            Some(Self::Max)
+        } else if name.eq_ignore_ascii_case("MIN") {
+            Some(Self::Min)
+        } else if name.eq_ignore_ascii_case("SUM") {
+            Some(Self::Sum)
+        } else if name.eq_ignore_ascii_case("AVERAGE") {
+            Some(Self::Average)
+        } else if name.eq_ignore_ascii_case("AND") {
+            Some(Self::And)
+        } else if name.eq_ignore_ascii_case("OR") {
+            Some(Self::Or)
+        } else if name.eq_ignore_ascii_case("NOT") {
+            Some(Self::Not)
+        } else if name.eq_ignore_ascii_case("MOD") {
+            Some(Self::Mod)
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 enum CalcExpr {
     Num(f64),
-    Field(usize), // index into source header columns (0..=c2-c1)
+    Bool(bool),
+    Text(Arc<str>),
+    Field(usize),    // index into source header columns (remapped to compact slot during refresh)
+    PrevCalc(usize), // index into previously defined calculated fields
     Neg(Box<CalcExpr>),
-    Bin(char, Box<CalcExpr>, Box<CalcExpr>),
+    Percent(Box<CalcExpr>),
+    Bin(CalcBinOp, Box<CalcExpr>, Box<CalcExpr>),
+    Call(CalcFunc, Vec<CalcExpr>),
+}
+
+impl CalcExpr {
+    fn collect_refs(&self, src_refs: &mut Vec<usize>, prev_refs: &mut Vec<usize>) {
+        match self {
+            CalcExpr::Num(_) | CalcExpr::Bool(_) | CalcExpr::Text(_) => {}
+            CalcExpr::Field(i) => {
+                if !src_refs.contains(i) {
+                    src_refs.push(*i);
+                }
+            }
+            CalcExpr::PrevCalc(i) => {
+                if !prev_refs.contains(i) {
+                    prev_refs.push(*i);
+                }
+            }
+            CalcExpr::Neg(e) | CalcExpr::Percent(e) => e.collect_refs(src_refs, prev_refs),
+            CalcExpr::Bin(_, a, b) => {
+                a.collect_refs(src_refs, prev_refs);
+                b.collect_refs(src_refs, prev_refs);
+            }
+            CalcExpr::Call(_, args) => {
+                for a in args {
+                    a.collect_refs(src_refs, prev_refs);
+                }
+            }
+        }
+    }
+
+    fn remap_src_slots(&mut self, src_to_slot: &[Option<usize>]) {
+        match self {
+            CalcExpr::Field(i) => {
+                if let Some(slot) = src_to_slot.get(*i).copied().flatten() {
+                    *i = slot;
+                }
+            }
+            CalcExpr::Neg(e) | CalcExpr::Percent(e) => e.remap_src_slots(src_to_slot),
+            CalcExpr::Bin(_, a, b) => {
+                a.remap_src_slots(src_to_slot);
+                b.remap_src_slots(src_to_slot);
+            }
+            CalcExpr::Call(_, args) => {
+                for a in args {
+                    a.remap_src_slots(src_to_slot);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 enum CompiledCalcField {
     Fast(CalcExpr),
-    /// 含函数（IF / IFERROR / ROUND / ABS / MAX / MIN 等）或嵌套计算字段的通用公式
-    Formula(String),
+    /// Fallback for exotic Excel functions (e.g. PMT/TEXT/LOOKUP), still tracking exact referenced fields.
+    Formula {
+        raw: String,
+        ref_src: Vec<usize>,
+        ref_prev: Vec<usize>,
+    },
+}
+
+impl CompiledCalcField {
+    fn collect_refs(&self, src_refs: &mut Vec<usize>, prev_refs: &mut Vec<usize>) {
+        match self {
+            CompiledCalcField::Fast(ast) => ast.collect_refs(src_refs, prev_refs),
+            CompiledCalcField::Formula {
+                ref_src, ref_prev, ..
+            } => {
+                for &i in ref_src {
+                    if !src_refs.contains(&i) {
+                        src_refs.push(i);
+                    }
+                }
+                for &i in ref_prev {
+                    if !prev_refs.contains(&i) {
+                        prev_refs.push(i);
+                    }
+                }
+            }
+        }
+    }
+
+    fn remap_src_slots(&mut self, src_to_slot: &[Option<usize>]) {
+        match self {
+            CompiledCalcField::Fast(ast) => ast.remap_src_slots(src_to_slot),
+            CompiledCalcField::Formula { .. } => {}
+        }
+    }
+}
+
+/// Detect which source fields and previous calc fields are referenced by a raw formula string.
+fn scan_formula_field_refs(
+    raw: &str,
+    col_names: &[String],
+    prev_calc_names: &[String],
+) -> (Vec<usize>, Vec<usize>) {
+    let s = raw.trim().trim_start_matches('=').trim();
+    let mut ordered: Vec<(&str, bool, usize)> = Vec::with_capacity(col_names.len() + prev_calc_names.len());
+    for (i, n) in col_names.iter().enumerate() {
+        if !n.is_empty() {
+            ordered.push((n.as_str(), false, i));
+        }
+    }
+    for (i, n) in prev_calc_names.iter().enumerate() {
+        if !n.is_empty() {
+            ordered.push((n.as_str(), true, i));
+        }
+    }
+    ordered.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let mut src_refs = Vec::new();
+    let mut prev_refs = Vec::new();
+    let mut i = 0usize;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        let rest = &s[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '"' {
+            i += 1;
+            while i < bytes.len() {
+                let c = s[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if c == '"' {
+                    if i < bytes.len() && s.as_bytes()[i] == b'"' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '[' {
+            let close = if ch == '\'' { '\'' } else { ']' };
+            if let Some(end_off) = rest[1..].find(close) {
+                let inner = rest[1..1 + end_off].trim();
+                if let Some(&(_, is_prev, idx)) = ordered.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(inner)) {
+                    let target = if is_prev { &mut prev_refs } else { &mut src_refs };
+                    if !target.contains(&idx) {
+                        target.push(idx);
+                    }
+                    i += 1 + end_off + close.len_utf8();
+                    continue;
+                }
+            }
+        }
+        let at_start_boundary = i == 0
+            || s[..i]
+                .chars()
+                .next_back()
+                .is_none_or(is_ident_boundary);
+        if at_start_boundary {
+            let mut matched = false;
+            for &(fname, is_prev, idx) in &ordered {
+                if rest.len() >= fname.len()
+                    && rest.is_char_boundary(fname.len())
+                    && rest[..fname.len()].eq_ignore_ascii_case(fname)
+                {
+                    let after = &rest[fname.len()..];
+                    let next_non_ws = after.trim_start().chars().next();
+                    let next_ch = after.chars().next();
+                    if next_ch.is_none_or(is_ident_boundary) && next_non_ws != Some('(') {
+                        let target = if is_prev { &mut prev_refs } else { &mut src_refs };
+                        if !target.contains(&idx) {
+                            target.push(idx);
+                        }
+                        i += fname.len();
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        i += ch.len_utf8();
+    }
+    (src_refs, prev_refs)
 }
 
 fn calc_formula_workbook() -> &'static crate::model::Workbook {
@@ -2608,7 +2870,7 @@ fn compile_calc_field(
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(fast) = parse_calc_formula(trimmed, col_names) {
+    if let Some(fast) = parse_calc_formula(trimmed, col_names, prev_calc_names) {
         return Some(CompiledCalcField::Fast(fast));
     }
     // 尝试按完整 Excel 公式校验（用哑值 1.0 替换所有源字段 + 前序计算字段后看能否被公式编译器编译）
@@ -2628,7 +2890,12 @@ fn compile_calc_field(
     }
     // 只要能正常编译求值（含 Div0 等运行时错误均允许），视为合法公式
     if crate::formula::compile_at(&substituted, 0, 0).is_ok() {
-        Some(CompiledCalcField::Formula(trimmed.to_string()))
+        let (ref_src, ref_prev) = scan_formula_field_refs(trimmed, col_names, prev_calc_names);
+        Some(CompiledCalcField::Formula {
+            raw: trimmed.to_string(),
+            ref_src,
+            ref_prev,
+        })
     } else {
         None
     }
@@ -2649,22 +2916,35 @@ pub fn is_valid_calc_formula_with_calcs(
 fn eval_compiled_calc_field(
     compiled: &CompiledCalcField,
     col_names: &[String],
+    src_to_slot: &[Option<usize>],
     sums: &[f64],
-    prev_calc_vals: &[(String, f64)],
+    calc_names: &[String],
+    prev_vals: &[f64],
 ) -> Value {
     match compiled {
-        CompiledCalcField::Fast(expr) => match eval_calc_expr(expr, sums) {
-            Some(n) if n.is_finite() => Value::Number(n),
-            _ => Value::Error(crate::formula::ErrKind::Div0),
-        },
-        CompiledCalcField::Formula(raw) => {
-            let mut env: Vec<(String, f64)> = col_names
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.clone(), sums.get(i).copied().unwrap_or(0.0)))
-                .collect();
-            for (n, v) in prev_calc_vals {
-                env.push((n.clone(), *v));
+        CompiledCalcField::Fast(expr) => eval_calc_expr(expr, sums, prev_vals).into_value(),
+        CompiledCalcField::Formula {
+            raw,
+            ref_src,
+            ref_prev,
+        } => {
+            let mut env: Vec<(String, f64)> =
+                Vec::with_capacity(ref_src.len() + ref_prev.len());
+            for &ci in ref_src {
+                if let Some(name) = col_names.get(ci) {
+                    let v = src_to_slot
+                        .get(ci)
+                        .copied()
+                        .flatten()
+                        .and_then(|s| sums.get(s).copied())
+                        .unwrap_or(0.0);
+                    env.push((name.clone(), v));
+                }
+            }
+            for &pi in ref_prev {
+                if let Some(name) = calc_names.get(pi) {
+                    env.push((name.clone(), prev_vals.get(pi).copied().unwrap_or(0.0)));
+                }
             }
             let substituted = substitute_calc_field_tokens(raw, &env);
             match crate::formula::eval_formula(calc_formula_workbook(), 0, &substituted) {
@@ -2828,14 +3108,31 @@ fn parse_year_week_label(s: &str) -> Option<(i32, u32)> {
     Some((y, w))
 }
 
-fn parse_calc_formula(expr: &str, col_names: &[String]) -> Option<CalcExpr> {
+fn parse_calc_formula(
+    expr: &str,
+    col_names: &[String],
+    prev_calc_names: &[String],
+) -> Option<CalcExpr> {
     let s = expr.trim().trim_start_matches('=');
+    let mut fields: Vec<(&str, bool, usize)> =
+        Vec::with_capacity(col_names.len() + prev_calc_names.len());
+    for (i, n) in col_names.iter().enumerate() {
+        if !n.is_empty() {
+            fields.push((n.as_str(), false, i));
+        }
+    }
+    for (i, n) in prev_calc_names.iter().enumerate() {
+        if !n.is_empty() {
+            fields.push((n.as_str(), true, i));
+        }
+    }
+    fields.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     let mut p = CalcParser {
         src: s,
         pos: 0,
-        col_names,
+        fields,
     };
-    let node = p.parse_add()?;
+    let node = p.parse_cmp()?;
     p.skip_ws();
     if p.pos == p.src.len() {
         Some(node)
@@ -2847,7 +3144,8 @@ fn parse_calc_formula(expr: &str, col_names: &[String]) -> Option<CalcExpr> {
 struct CalcParser<'a> {
     src: &'a str,
     pos: usize,
-    col_names: &'a [String],
+    /// `(field_name, is_prev_calc, idx)` sorted descending by name length.
+    fields: Vec<(&'a str, bool, usize)>,
 }
 
 impl<'a> CalcParser<'a> {
@@ -2865,32 +3163,76 @@ impl<'a> CalcParser<'a> {
         }
     }
 
+    fn parse_cmp(&mut self) -> Option<CalcExpr> {
+        let mut left = self.parse_add()?;
+        loop {
+            self.skip_ws();
+            let rest = self.rest();
+            let (op, len) = if rest.starts_with("<=") {
+                (CalcBinOp::Le, 2)
+            } else if rest.starts_with(">=") {
+                (CalcBinOp::Ge, 2)
+            } else if rest.starts_with("<>") {
+                (CalcBinOp::Ne, 2)
+            } else if rest.starts_with('=') {
+                (CalcBinOp::Eq, 1)
+            } else if rest.starts_with('<') {
+                (CalcBinOp::Lt, 1)
+            } else if rest.starts_with('>') {
+                (CalcBinOp::Gt, 1)
+            } else {
+                break;
+            };
+            self.pos += len;
+            let right = self.parse_add()?;
+            left = CalcExpr::Bin(op, Box::new(left), Box::new(right));
+        }
+        Some(left)
+    }
+
     fn parse_add(&mut self) -> Option<CalcExpr> {
         let mut left = self.parse_mul()?;
         loop {
             self.skip_ws();
-            let ch = match self.rest().chars().next() {
-                Some(c @ ('+' | '-')) => c,
+            let op = match self.rest().chars().next() {
+                Some('+') => CalcBinOp::Add,
+                Some('-') => CalcBinOp::Sub,
                 _ => break,
             };
             self.pos += 1;
             let right = self.parse_mul()?;
-            left = CalcExpr::Bin(ch, Box::new(left), Box::new(right));
+            left = CalcExpr::Bin(op, Box::new(left), Box::new(right));
         }
         Some(left)
     }
 
     fn parse_mul(&mut self) -> Option<CalcExpr> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_pow()?;
         loop {
             self.skip_ws();
-            let ch = match self.rest().chars().next() {
-                Some(c @ ('*' | '/')) => c,
+            let op = match self.rest().chars().next() {
+                Some('*') => CalcBinOp::Mul,
+                Some('/') => CalcBinOp::Div,
                 _ => break,
             };
             self.pos += 1;
+            let right = self.parse_pow()?;
+            left = CalcExpr::Bin(op, Box::new(left), Box::new(right));
+        }
+        Some(left)
+    }
+
+    fn parse_pow(&mut self) -> Option<CalcExpr> {
+        // In Excel, unary `-` binds tighter than `^` (`-2^2 = 4`, `2^-3 = 0.125`) and `^` is left-associative.
+        let mut left = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            if !self.rest().starts_with('^') {
+                break;
+            }
+            self.pos += 1;
             let right = self.parse_unary()?;
-            left = CalcExpr::Bin(ch, Box::new(left), Box::new(right));
+            left = CalcExpr::Bin(CalcBinOp::Pow, Box::new(left), Box::new(right));
         }
         Some(left)
     }
@@ -2905,7 +3247,21 @@ impl<'a> CalcParser<'a> {
             self.pos += 1;
             return self.parse_unary();
         }
-        self.parse_atom()
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Option<CalcExpr> {
+        let mut expr = self.parse_atom()?;
+        loop {
+            self.skip_ws();
+            if self.rest().starts_with('%') {
+                self.pos += 1;
+                expr = CalcExpr::Percent(Box::new(expr));
+            } else {
+                break;
+            }
+        }
+        Some(expr)
     }
 
     fn parse_atom(&mut self) -> Option<CalcExpr> {
@@ -2913,7 +3269,7 @@ impl<'a> CalcParser<'a> {
         let rest = self.rest();
         if rest.starts_with('(') {
             self.pos += 1;
-            let inner = self.parse_add()?;
+            let inner = self.parse_cmp()?;
             self.skip_ws();
             if !self.rest().starts_with(')') {
                 return None;
@@ -2921,7 +3277,26 @@ impl<'a> CalcParser<'a> {
             self.pos += 1;
             return Some(inner);
         }
-        // 引号包裹的字段名 `'销售额'` 或 `[销售额]`
+        // String literal `"..."` (with `""` escape)
+        if rest.starts_with('"') {
+            self.pos += 1;
+            let mut buf = String::new();
+            while let Some(ch) = self.rest().chars().next() {
+                self.pos += ch.len_utf8();
+                if ch == '"' {
+                    if self.rest().starts_with('"') {
+                        self.pos += 1;
+                        buf.push('"');
+                    } else {
+                        return Some(CalcExpr::Text(buf.into()));
+                    }
+                } else {
+                    buf.push(ch);
+                }
+            }
+            return None;
+        }
+        // Quoted field name `'销售额'` or `[销售额]`
         if let Some(close) = rest.chars().next().and_then(|c| match c {
             '\'' => Some('\''),
             '[' => Some(']'),
@@ -2933,18 +3308,17 @@ impl<'a> CalcParser<'a> {
                 if ch == close {
                     let name = self.src[start..self.pos].trim();
                     self.pos += ch.len_utf8();
-                    let idx = self.find_col(name)?;
-                    return Some(CalcExpr::Field(idx));
+                    return self.find_field_node(name);
                 }
                 self.pos += ch.len_utf8();
             }
             return None;
         }
-        // 数字字面量
+        // Numeric literal (including decimals and scientific notation like `1.5e-3`)
         if rest
             .chars()
             .next()
-            .is_some_and(|c| c.is_ascii_digit() || c == '.')
+            .is_some_and(|c| c.is_ascii_digit() || (c == '.' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)))
         {
             let start = self.pos;
             let mut dot = false;
@@ -2958,54 +3332,481 @@ impl<'a> CalcParser<'a> {
                     break;
                 }
             }
+            if matches!(self.rest().as_bytes().first(), Some(b'e' | b'E')) {
+                let saved = self.pos;
+                self.pos += 1;
+                if matches!(self.rest().as_bytes().first(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                let exp_start = self.pos;
+                while self.rest().as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+                if self.pos == exp_start {
+                    self.pos = saved;
+                }
+            }
             let num = self.src[start..self.pos].parse::<f64>().ok()?;
             return Some(CalcExpr::Num(num));
         }
-        // 裸字段名（到运算符或括号为止）
+        // Longest known field name match (not immediately followed by `(`)
+        for &(fname, is_prev, idx) in &self.fields {
+            if rest.len() >= fname.len()
+                && rest.is_char_boundary(fname.len())
+                && rest[..fname.len()].eq_ignore_ascii_case(fname)
+            {
+                let after = &rest[fname.len()..];
+                let next_ch = after.chars().next();
+                let next_non_ws = after.trim_start().chars().next();
+                if next_ch.is_none_or(is_ident_boundary) && next_non_ws != Some('(') {
+                    self.pos += fname.len();
+                    return Some(if is_prev {
+                        CalcExpr::PrevCalc(idx)
+                    } else {
+                        CalcExpr::Field(idx)
+                    });
+                }
+            }
+        }
+        // Builtin function call `NAME(arg1, arg2, ...)` or boolean literal `TRUE`/`FALSE`
         let start = self.pos;
         while let Some(ch) = self.rest().chars().next() {
-            if matches!(ch, '+' | '-' | '*' | '/' | '(' | ')') {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+                self.pos += ch.len_utf8();
+            } else {
                 break;
             }
-            self.pos += ch.len_utf8();
         }
-        let name = self.src[start..self.pos].trim();
-        if name.is_empty() {
+        let ident = &self.src[start..self.pos];
+        if ident.is_empty() {
             return None;
         }
-        let idx = self.find_col(name)?;
-        Some(CalcExpr::Field(idx))
+        self.skip_ws();
+        if self.rest().starts_with('(') {
+            let func = CalcFunc::from_name(ident)?;
+            self.pos += 1;
+            let mut args = Vec::new();
+            self.skip_ws();
+            if !self.rest().starts_with(')') {
+                loop {
+                    args.push(self.parse_cmp()?);
+                    self.skip_ws();
+                    if self.rest().starts_with(',') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !self.rest().starts_with(')') {
+                return None;
+            }
+            self.pos += 1;
+            return Some(CalcExpr::Call(func, args));
+        }
+        if ident.eq_ignore_ascii_case("TRUE") {
+            return Some(CalcExpr::Bool(true));
+        }
+        if ident.eq_ignore_ascii_case("FALSE") {
+            return Some(CalcExpr::Bool(false));
+        }
+        None
     }
 
-    fn find_col(&self, name: &str) -> Option<usize> {
-        self.col_names
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(name))
+    fn find_field_node(&self, name: &str) -> Option<CalcExpr> {
+        for &(fname, is_prev, idx) in &self.fields {
+            if fname.eq_ignore_ascii_case(name) {
+                return Some(if is_prev {
+                    CalcExpr::PrevCalc(idx)
+                } else {
+                    CalcExpr::Field(idx)
+                });
+            }
+        }
+        None
     }
 }
 
-fn eval_calc_expr(expr: &CalcExpr, sums: &[f64]) -> Option<f64> {
-    match expr {
-        CalcExpr::Num(n) => Some(*n),
-        CalcExpr::Field(idx) => Some(*sums.get(*idx).unwrap_or(&0.0)),
-        CalcExpr::Neg(e) => eval_calc_expr(e, sums).map(|v| -v),
-        CalcExpr::Bin(op, a, b) => {
-            let x = eval_calc_expr(a, sums)?;
-            let y = eval_calc_expr(b, sums)?;
-            match op {
-                '+' => Some(x + y),
-                '-' => Some(x - y),
-                '*' => Some(x * y),
-                '/' => {
-                    if y.abs() <= f64::EPSILON {
-                        None
-                    } else {
-                        Some(x / y)
-                    }
-                }
-                _ => None,
+#[derive(Clone, Debug)]
+enum CalcVal {
+    Num(f64),
+    Bool(bool),
+    Text(Arc<str>),
+    Err(crate::formula::ErrKind),
+}
+
+impl CalcVal {
+    #[inline]
+    fn num(n: f64) -> Self {
+        if n.is_finite() {
+            Self::Num(if n == 0.0 { 0.0 } else { n })
+        } else {
+            Self::Err(crate::formula::ErrKind::Num)
+        }
+    }
+
+    #[inline]
+    fn to_num(&self) -> Result<f64, crate::formula::ErrKind> {
+        match self {
+            Self::Num(x) => Ok(*x),
+            Self::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+            Self::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or(crate::formula::ErrKind::Value),
+            Self::Err(e) => Err(*e),
+        }
+    }
+
+    #[inline]
+    fn to_bool(&self) -> Result<bool, crate::formula::ErrKind> {
+        match self {
+            Self::Bool(b) => Ok(*b),
+            Self::Num(x) => Ok(*x != 0.0),
+            Self::Err(e) => Err(*e),
+            Self::Text(_) => Err(crate::formula::ErrKind::Value),
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            Self::Num(n) if n.is_finite() => Value::Number(if n == 0.0 { 0.0 } else { n }),
+            Self::Num(_) => Value::Error(crate::formula::ErrKind::Num),
+            Self::Bool(b) => Value::Number(if b { 1.0 } else { 0.0 }),
+            Self::Text(t) => Value::Text(t.into()),
+            Self::Err(e) => Value::Error(e),
+        }
+    }
+}
+
+fn calc_round_decimal(n: f64, digits: f64, mode: i8) -> Result<f64, crate::formula::ErrKind> {
+    if !n.is_finite() || !digits.is_finite() {
+        return Err(crate::formula::ErrKind::Num);
+    }
+    let d = digits.trunc().clamp(-308.0, 308.0) as i32;
+    let factor = 10f64.powi(d);
+    if !factor.is_finite() || factor == 0.0 {
+        return Ok(0.0);
+    }
+    let scaled = n * factor;
+    if !scaled.is_finite() {
+        return Ok(n);
+    }
+    let rounded = match mode {
+        0 => scaled.round(),
+        1 => {
+            if scaled >= 0.0 {
+                scaled.ceil()
+            } else {
+                scaled.floor()
             }
         }
+        _ => scaled.trunc(),
+    };
+    Ok(rounded / factor)
+}
+
+fn eval_calc_expr(expr: &CalcExpr, sums: &[f64], prev_vals: &[f64]) -> CalcVal {
+    use crate::formula::ErrKind;
+    match expr {
+        CalcExpr::Num(n) => CalcVal::num(*n),
+        CalcExpr::Bool(b) => CalcVal::Bool(*b),
+        CalcExpr::Text(t) => CalcVal::Text(t.clone()),
+        CalcExpr::Field(idx) => CalcVal::num(sums.get(*idx).copied().unwrap_or(0.0)),
+        CalcExpr::PrevCalc(idx) => CalcVal::num(prev_vals.get(*idx).copied().unwrap_or(0.0)),
+        CalcExpr::Neg(e) => match eval_calc_expr(e, sums, prev_vals).to_num() {
+            Ok(v) => CalcVal::num(-v),
+            Err(err) => CalcVal::Err(err),
+        },
+        CalcExpr::Percent(e) => match eval_calc_expr(e, sums, prev_vals).to_num() {
+            Ok(v) => CalcVal::num(v / 100.0),
+            Err(err) => CalcVal::Err(err),
+        },
+        CalcExpr::Bin(op, a, b) => {
+            let lv = eval_calc_expr(a, sums, prev_vals);
+            if let CalcVal::Err(e) = lv {
+                return CalcVal::Err(e);
+            }
+            let rv = eval_calc_expr(b, sums, prev_vals);
+            if let CalcVal::Err(e) = rv {
+                return CalcVal::Err(e);
+            }
+            match op {
+                CalcBinOp::Eq
+                | CalcBinOp::Ne
+                | CalcBinOp::Lt
+                | CalcBinOp::Le
+                | CalcBinOp::Gt
+                | CalcBinOp::Ge => {
+                    let ord = match (&lv, &rv) {
+                        (CalcVal::Num(x), CalcVal::Num(y)) => {
+                            let scale = x.abs().max(y.abs());
+                            let both_int = x.fract() == 0.0 && y.fract() == 0.0;
+                            if !both_int && scale > 0.0 && (x - y).abs() <= scale * (2.0 * f64::EPSILON) {
+                                std::cmp::Ordering::Equal
+                            } else {
+                                x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+                            }
+                        }
+                        (CalcVal::Bool(x), CalcVal::Bool(y)) => x.cmp(y),
+                        (CalcVal::Text(x), CalcVal::Text(y)) => {
+                            if x.eq_ignore_ascii_case(y) {
+                                std::cmp::Ordering::Equal
+                            } else {
+                                crate::collate::sort_key(x).cmp(&crate::collate::sort_key(y))
+                            }
+                        }
+                        _ => {
+                            let rank = |v: &CalcVal| match v {
+                                CalcVal::Num(_) => 1u8,
+                                CalcVal::Text(_) => 2,
+                                CalcVal::Bool(_) => 3,
+                                CalcVal::Err(_) => 4,
+                            };
+                            rank(&lv).cmp(&rank(&rv))
+                        }
+                    };
+                    let ok = match op {
+                        CalcBinOp::Eq => ord.is_eq(),
+                        CalcBinOp::Ne => ord.is_ne(),
+                        CalcBinOp::Lt => ord.is_lt(),
+                        CalcBinOp::Le => !ord.is_gt(),
+                        CalcBinOp::Gt => ord.is_gt(),
+                        CalcBinOp::Ge => !ord.is_lt(),
+                        _ => unreachable!(),
+                    };
+                    CalcVal::Bool(ok)
+                }
+                _ => {
+                    let x = match lv.to_num() {
+                        Ok(n) => n,
+                        Err(e) => return CalcVal::Err(e),
+                    };
+                    let y = match rv.to_num() {
+                        Ok(n) => n,
+                        Err(e) => return CalcVal::Err(e),
+                    };
+                    match op {
+                        CalcBinOp::Add => CalcVal::num(x + y),
+                        CalcBinOp::Sub => CalcVal::num(x - y),
+                        CalcBinOp::Mul => CalcVal::num(x * y),
+                        CalcBinOp::Div => {
+                            if y == 0.0 {
+                                CalcVal::Err(ErrKind::Div0)
+                            } else {
+                                CalcVal::num(x / y)
+                            }
+                        }
+                        CalcBinOp::Pow => {
+                            if x == 0.0 {
+                                if y == 0.0 {
+                                    CalcVal::Err(ErrKind::Num)
+                                } else if y < 0.0 {
+                                    CalcVal::Err(ErrKind::Div0)
+                                } else {
+                                    CalcVal::Num(0.0)
+                                }
+                            } else {
+                                CalcVal::num(x.powf(y))
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        CalcExpr::Call(func, args) => match func {
+            CalcFunc::If => {
+                if !(2..=3).contains(&args.len()) {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                let cond = match eval_calc_expr(&args[0], sums, prev_vals).to_bool() {
+                    Ok(b) => b,
+                    Err(e) => return CalcVal::Err(e),
+                };
+                if cond {
+                    eval_calc_expr(&args[1], sums, prev_vals)
+                } else if let Some(else_e) = args.get(2) {
+                    eval_calc_expr(else_e, sums, prev_vals)
+                } else {
+                    CalcVal::Bool(false)
+                }
+            }
+            CalcFunc::IfError => {
+                if args.len() != 2 {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                let first = eval_calc_expr(&args[0], sums, prev_vals);
+                if matches!(first, CalcVal::Err(_)) {
+                    eval_calc_expr(&args[1], sums, prev_vals)
+                } else {
+                    first
+                }
+            }
+            CalcFunc::Abs => {
+                if args.len() != 1 {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                match eval_calc_expr(&args[0], sums, prev_vals).to_num() {
+                    Ok(x) => CalcVal::num(x.abs()),
+                    Err(e) => CalcVal::Err(e),
+                }
+            }
+            CalcFunc::Sign => {
+                if args.len() != 1 {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                match eval_calc_expr(&args[0], sums, prev_vals).to_num() {
+                    Ok(x) => CalcVal::num(if x == 0.0 { 0.0 } else { x.signum() }),
+                    Err(e) => CalcVal::Err(e),
+                }
+            }
+            CalcFunc::Int => {
+                if args.len() != 1 {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                match eval_calc_expr(&args[0], sums, prev_vals).to_num() {
+                    Ok(x) => CalcVal::num(x.floor()),
+                    Err(e) => CalcVal::Err(e),
+                }
+            }
+            CalcFunc::Sqrt => {
+                if args.len() != 1 {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                match eval_calc_expr(&args[0], sums, prev_vals).to_num() {
+                    Ok(x) if x >= 0.0 => CalcVal::num(x.sqrt()),
+                    Ok(_) => CalcVal::Err(ErrKind::Num),
+                    Err(e) => CalcVal::Err(e),
+                }
+            }
+            CalcFunc::Round | CalcFunc::RoundUp | CalcFunc::RoundDown | CalcFunc::Trunc => {
+                let allow_one = matches!(func, CalcFunc::Trunc);
+                if args.len() != 2 && !(allow_one && args.len() == 1) {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                let x = match eval_calc_expr(&args[0], sums, prev_vals).to_num() {
+                    Ok(v) => v,
+                    Err(e) => return CalcVal::Err(e),
+                };
+                let d = match args.get(1) {
+                    Some(a) => match eval_calc_expr(a, sums, prev_vals).to_num() {
+                        Ok(v) => v,
+                        Err(e) => return CalcVal::Err(e),
+                    },
+                    None => 0.0,
+                };
+                let mode = match func {
+                    CalcFunc::Round => 0,
+                    CalcFunc::RoundUp => 1,
+                    _ => -1,
+                };
+                match calc_round_decimal(x, d, mode) {
+                    Ok(v) => CalcVal::num(v),
+                    Err(e) => CalcVal::Err(e),
+                }
+            }
+            CalcFunc::Power => {
+                if args.len() != 2 {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                let x = match eval_calc_expr(&args[0], sums, prev_vals).to_num() {
+                    Ok(v) => v,
+                    Err(e) => return CalcVal::Err(e),
+                };
+                let y = match eval_calc_expr(&args[1], sums, prev_vals).to_num() {
+                    Ok(v) => v,
+                    Err(e) => return CalcVal::Err(e),
+                };
+                if x == 0.0 && y == 0.0 {
+                    CalcVal::Err(ErrKind::Num)
+                } else if x == 0.0 && y < 0.0 {
+                    CalcVal::Err(ErrKind::Div0)
+                } else {
+                    CalcVal::num(x.powf(y))
+                }
+            }
+            CalcFunc::Mod => {
+                if args.len() != 2 {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                let x = match eval_calc_expr(&args[0], sums, prev_vals).to_num() {
+                    Ok(v) => v,
+                    Err(e) => return CalcVal::Err(e),
+                };
+                let y = match eval_calc_expr(&args[1], sums, prev_vals).to_num() {
+                    Ok(v) => v,
+                    Err(e) => return CalcVal::Err(e),
+                };
+                if y == 0.0 {
+                    CalcVal::Err(ErrKind::Div0)
+                } else {
+                    CalcVal::num(x - y * (x / y).floor())
+                }
+            }
+            CalcFunc::Max | CalcFunc::Min | CalcFunc::Sum | CalcFunc::Average => {
+                if args.is_empty() {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                let mut acc = match func {
+                    CalcFunc::Max => f64::NEG_INFINITY,
+                    CalcFunc::Min => f64::INFINITY,
+                    _ => 0.0,
+                };
+                let mut cnt = 0usize;
+                for a in args {
+                    let x = match eval_calc_expr(a, sums, prev_vals).to_num() {
+                        Ok(v) => v,
+                        Err(e) => return CalcVal::Err(e),
+                    };
+                    cnt += 1;
+                    match func {
+                        CalcFunc::Max => acc = acc.max(x),
+                        CalcFunc::Min => acc = acc.min(x),
+                        _ => acc += x,
+                    }
+                }
+                if matches!(func, CalcFunc::Average) {
+                    if cnt == 0 {
+                        CalcVal::Err(ErrKind::Div0)
+                    } else {
+                        CalcVal::num(acc / cnt as f64)
+                    }
+                } else {
+                    CalcVal::num(if cnt == 0 { 0.0 } else { acc })
+                }
+            }
+            CalcFunc::And | CalcFunc::Or => {
+                if args.is_empty() {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                let is_and = matches!(func, CalcFunc::And);
+                let mut res = is_and;
+                for a in args {
+                    let b = match eval_calc_expr(a, sums, prev_vals).to_bool() {
+                        Ok(v) => v,
+                        Err(e) => return CalcVal::Err(e),
+                    };
+                    if is_and {
+                        res &= b;
+                    } else {
+                        res |= b;
+                    }
+                }
+                CalcVal::Bool(res)
+            }
+            CalcFunc::Not => {
+                if args.len() != 1 {
+                    return CalcVal::Err(ErrKind::Value);
+                }
+                match eval_calc_expr(&args[0], sums, prev_vals).to_bool() {
+                    Ok(b) => CalcVal::Bool(!b),
+                    Err(e) => CalcVal::Err(e),
+                }
+            }
+        },
     }
 }
 
@@ -4839,9 +5640,11 @@ struct AxisFieldEncoder<'a> {
     col: u32,
     group: &'a GroupBy,
     hidden: &'a FxHashSet<&'a str>,
+    track_hidden: bool,
     ext: Option<&'a AxisFieldExt>,
     fmt_is_date_col: bool,
     keys: Vec<String>,
+    hidden_flags: Vec<bool>,
     key_to_id: FxHashMap<String, u32>,
     empty_id: u32,
     bool_ids: [u32; 2],
@@ -4860,6 +5663,7 @@ impl<'a> AxisFieldEncoder<'a> {
         col: u32,
         group: &'a GroupBy,
         hidden: &'a FxHashSet<&'a str>,
+        track_hidden: bool,
         ext: Option<&'a AxisFieldExt>,
         fmt_is_date_col: bool,
     ) -> Self {
@@ -4867,9 +5671,11 @@ impl<'a> AxisFieldEncoder<'a> {
             col,
             group,
             hidden,
+            track_hidden,
             ext,
             fmt_is_date_col,
             keys: Vec::new(),
+            hidden_flags: Vec::new(),
             key_to_id: Default::default(),
             empty_id: Self::UNSEEN,
             bool_ids: [Self::UNSEEN; 2],
@@ -4885,14 +5691,18 @@ impl<'a> AxisFieldEncoder<'a> {
         if let Some(&id) = self.key_to_id.get(&k) {
             return id;
         }
-        if !self.hidden.is_empty() && member_is_selected(&k, self.hidden) {
+        if !matches_axis_label(self.ext, &k, self.fmt_is_date_col, self.group) {
             return Self::REJECTED;
         }
-        if !matches_axis_label(self.ext, &k, self.fmt_is_date_col, self.group) {
+        let is_hid = !self.hidden.is_empty() && member_is_selected(&k, self.hidden);
+        if is_hid && !self.track_hidden {
             return Self::REJECTED;
         }
         let id = self.keys.len() as u32;
         self.keys.push(k.clone());
+        if self.track_hidden {
+            self.hidden_flags.push(is_hid);
+        }
         self.key_to_id.insert(k, id);
         id
     }
@@ -5228,21 +6038,6 @@ impl RowStore {
     }
 
     #[inline]
-    fn get_or_insert(&mut self, path: Vec<String>, ord: usize) -> usize {
-        if let Some(&id) = self.index.get(&path) {
-            if ord < self.first_ord[id] {
-                self.first_ord[id] = ord;
-            }
-            return id;
-        }
-        let id = self.rows.len();
-        self.index.insert(path.clone(), id);
-        self.rows.push((path, RowCols::Empty));
-        self.first_ord.push(ord);
-        id
-    }
-
-    #[inline]
     fn push_unique(&mut self, path: Vec<String>, cols: RowCols, ord: usize, build_index: bool) {
         let id = self.rows.len();
         if build_index {
@@ -5255,7 +6050,9 @@ impl RowStore {
 
 struct PivotChunkAgg {
     row_keys: Vec<Vec<String>>,
+    row_hidden: Vec<Vec<bool>>,
     col_keys: Vec<Vec<String>>,
+    col_hidden: Vec<Vec<bool>>,
     row_paths: Vec<(AxisPathId, usize)>,
     row_first_single: Vec<usize>,
     row_first_empty: usize,
@@ -5393,20 +6190,58 @@ pub(crate) fn compute_table_inner(
         cell_label(field.col, &field.group, raw)
     };
 
-    // 解析计算字段（支持四则快速路径、完整 Excel 公式与引用前序计算字段）
+    // 解析计算字段（编译一次轻量 AST 并收集被引用源列与拓扑依赖，消除 O(C²×cells) 字符串替换与无关列求和）
     let mut parsed_calc_fields: Vec<(String, CompiledCalcField)> = Vec::new();
     let mut prev_calc_names: Vec<String> = Vec::new();
+    let mut calc_direct_prev_deps: Vec<Vec<usize>> = Vec::new();
+    let mut calc_ref_src_indices: Vec<usize> = Vec::new();
     for (name, formula) in &opts.calc_fields {
         if let Some(compiled) = compile_calc_field(formula, &src_headers, &prev_calc_names) {
+            let mut prev_deps = Vec::new();
+            compiled.collect_refs(&mut calc_ref_src_indices, &mut prev_deps);
+            calc_direct_prev_deps.push(prev_deps);
             parsed_calc_fields.push((name.clone(), compiled));
             prev_calc_names.push(name.clone());
         }
     }
+    calc_ref_src_indices.sort_unstable();
+    calc_ref_src_indices.dedup();
+    let mut src_to_calc_slot: Vec<Option<usize>> = vec![None; n_src_cols];
+    for (slot, &orig_ci) in calc_ref_src_indices.iter().enumerate() {
+        if orig_ci < n_src_cols {
+            src_to_calc_slot[orig_ci] = Some(slot);
+        }
+    }
+    for (_, compiled) in &mut parsed_calc_fields {
+        compiled.remap_src_slots(&src_to_calc_slot);
+    }
+    let calc_ref_cols: Vec<u32> = calc_ref_src_indices
+        .iter()
+        .map(|&orig_ci| c1 + orig_ci as u32)
+        .collect();
+    // Precompute transitive topological dependency order for each calculated field.
+    let calc_topo_deps: Vec<Vec<usize>> = (0..parsed_calc_fields.len())
+        .map(|target| {
+            let mut needed = vec![false; target];
+            let mut stack = calc_direct_prev_deps[target].clone();
+            while let Some(d) = stack.pop() {
+                if d < target && !needed[d] {
+                    needed[d] = true;
+                    stack.extend_from_slice(&calc_direct_prev_deps[d]);
+                }
+            }
+            needed
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, need)| need.then_some(i))
+                .collect()
+        })
+        .collect();
 
     // 所有实际要输出的「值槽」：常规 ValueField + 计算字段
     let base_val_count = spec.values.len();
     let total_val_count = base_val_count + parsed_calc_fields.len();
-    let has_calc_fields = !parsed_calc_fields.is_empty();
+    let has_calc_sums = !calc_ref_cols.is_empty();
 
     // 页筛选标题区（所有配置了 FilterField 的都显示，即使 keep 为空也显示 "(全部)" 以便点击下拉筛选！）
     let page_filters: Vec<(String, String)> = spec
@@ -5498,8 +6333,8 @@ pub(crate) fn compute_table_inner(
             .iter()
             .map(|vf| RichAcc::for_aggs(vf.agg, &extra_subtotal_aggs))
             .collect();
-        let sums = if has_calc_fields {
-            vec![0.0f64; n_src_cols]
+        let sums = if has_calc_sums {
+            vec![0.0f64; calc_ref_cols.len()]
         } else {
             Vec::new()
         };
@@ -5522,122 +6357,7 @@ pub(crate) fn compute_table_inner(
 
     let merge_bucket = merge_pivot_bucket;
 
-    if track_hidden_for_subtotals {
-        if first_row <= r2 {
-            // 仅当启用「分类汇总包含隐藏项」且存在轴隐藏项时，同步累计 `unfiltered_data` 供小计聚合
-            let area = source_row_count as u64 * u64::from(c2.saturating_sub(c1).saturating_add(1));
-            let sparse_rows = (area >= 65_536 && area > (source_sheet.len() as u64).saturating_mul(8)).then(|| {
-                let mut populated = vec![false; source_row_count];
-                for (pos, cell) in source_sheet.iter_rect_views((first_row, c1, r2, c2)) {
-                    if !matches!(cell.value().as_ref(), Value::Empty) {
-                        populated[(pos.row - first_row) as usize] = true;
-                    }
-                }
-                populated
-            });
-            for r in first_row..=r2 {
-                let any_in_row = sparse_rows.as_ref().map_or_else(
-                    || (c1..=c2).any(|c| !matches!(source_sheet.value_ref(r, c).as_ref(), Value::Empty)),
-                    |populated| populated[(r - first_row) as usize],
-                );
-                if !any_in_row {
-                    continue;
-                }
-                let mut pass = true;
-                for (fc, allowed) in &compiled_page_filters {
-                    if !member_is_selected(&cached_source_key(source_sheet, date_styles.as_ref(), r, *fc, &GroupBy::None), allowed) {
-                        pass = false;
-                        break;
-                    }
-                }
-                if !pass {
-                    continue;
-                }
-                if date_predicates.iter().any(|(col, filter)| {
-                    date_styles.as_ref().is_some_and(|s| !s.contains(source_sheet.style_of(r, *col)))
-                        || !filter.matches(source_sheet.value_ref(r, *col).as_ref(), date_system)
-                }) {
-                    continue;
-                }
-                let mut hidden_by_manual = false;
-                let mut rpath = Vec::with_capacity(spec.rows.len());
-                for (i, rf) in spec.rows.iter().enumerate() {
-                    let k = cached_source_key(source_sheet, date_styles.as_ref(), r, rf.col, &rf.group);
-                    if !matches_axis_label(
-                        opts.row_ext.get(i), &k, date_cols.contains(&rf.col), &rf.group,
-                    ) {
-                        pass = false;
-                        break;
-                    }
-                    if member_is_selected(&k, &row_hidden[i]) {
-                        hidden_by_manual = true;
-                    }
-                    rpath.push(k);
-                }
-                if !pass {
-                    continue;
-                }
-                let mut cpath = Vec::with_capacity(spec.cols.len());
-                for (i, cf) in spec.cols.iter().enumerate() {
-                    let k = cached_source_key(source_sheet, date_styles.as_ref(), r, cf.col, &cf.group);
-                    if !matches_axis_label(
-                        opts.col_ext.get(i), &k, date_cols.contains(&cf.col), &cf.group,
-                    ) {
-                        pass = false;
-                        break;
-                    }
-                    if member_is_selected(&k, &col_hidden[i]) {
-                        hidden_by_manual = true;
-                    }
-                    cpath.push(k);
-                }
-                if !pass {
-                    continue;
-                }
-                let uid = unfiltered_data.get_or_insert(rpath.clone(), usize::MAX);
-                let ub = unfiltered_data.rows[uid]
-                    .1
-                    .get_or_insert_with(cpath.clone(), make_bucket);
-                ub.2 += 1;
-                for (vi, vf) in spec.values.iter().enumerate() {
-                    let v = source_sheet.value_ref(r, vf.col);
-                    ub.0[vi].push(Some(v.as_ref()));
-                }
-                if has_calc_fields {
-                    for ci in 0..n_src_cols {
-                        let v = source_sheet.value_ref(r, c1 + ci as u32);
-                        if let Value::Number(n) = v.as_ref() && n.is_finite() {
-                            ub.1[ci] += *n;
-                        }
-                    }
-                }
-                if hidden_by_manual {
-                    continue;
-                }
-                matched_row_count += 1;
-                let ord = matched_row_count;
-                if !col_first.contains_key(&cpath) {
-                    col_first.insert(cpath.clone(), ord);
-                }
-
-                let rid = data.get_or_insert(rpath, ord);
-                let bucket = data.rows[rid].1.get_or_insert_with(cpath, make_bucket);
-                bucket.2 += 1;
-                for (vi, vf) in spec.values.iter().enumerate() {
-                    let v = source_sheet.value_ref(r, vf.col);
-                    bucket.0[vi].push(Some(v.as_ref()));
-                }
-                if has_calc_fields {
-                    for ci in 0..n_src_cols {
-                        let v = source_sheet.value_ref(r, c1 + ci as u32);
-                        if let Value::Number(n) = v.as_ref() && n.is_finite() {
-                            bucket.1[ci] += *n;
-                        }
-                    }
-                }
-            }
-        }
-    } else {
+    {
         let scan_r2 = source_sheet
             .used_bounds()
             .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
@@ -5700,6 +6420,7 @@ pub(crate) fn compute_table_inner(
                                 rf.col,
                                 &rf.group,
                                 &row_hidden[i],
+                                track_hidden_for_subtotals,
                                 opts.row_ext.get(i),
                                 row_fmt_date_col[i],
                             )
@@ -5714,6 +6435,7 @@ pub(crate) fn compute_table_inner(
                                 cf.col,
                                 &cf.group,
                                 &col_hidden[i],
+                                track_hidden_for_subtotals,
                                 opts.col_ext.get(i),
                                 col_fmt_date_col[i],
                             )
@@ -5740,7 +6462,7 @@ pub(crate) fn compute_table_inner(
                     let mut col_empty_ids: Vec<u32> = Vec::with_capacity(col_encs.len());
                     let mut val_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(base_val_count);
                     let mut calc_slabs: Vec<Option<&ColSlab>> =
-                        Vec::with_capacity(if has_calc_fields { n_src_cols } else { 0 });
+                        Vec::with_capacity(calc_ref_cols.len());
 
                     let mut rids_buf: Vec<u32> = vec![0u32; row_encs.len()];
                     let mut cids_buf: Vec<u32> = vec![0u32; col_encs.len()];
@@ -5940,10 +6662,10 @@ pub(crate) fn compute_table_inner(
                         for vf in &spec.values {
                             val_slabs.push(page.cols.get(vf.col).map(Arc::as_ref));
                         }
-                        if has_calc_fields {
+                        if has_calc_sums {
                             calc_slabs.clear();
-                            for ci in 0..n_src_cols {
-                                calc_slabs.push(page.cols.get(c1 + ci as u32).map(Arc::as_ref));
+                            for &col in &calc_ref_cols {
+                                calc_slabs.push(page.cols.get(col).map(Arc::as_ref));
                             }
                         }
 
@@ -6087,6 +6809,7 @@ pub(crate) fn compute_table_inner(
                                 }
 
                                 // 3c. Row axis fields -> dense IDs
+                                let mut hidden_by_manual = false;
                                 for i in 0..row_encs.len() {
                                     let id = match row_slabs[i] {
                                         None => row_empty_ids[i],
@@ -6171,6 +6894,11 @@ pub(crate) fn compute_table_inner(
                                     };
                                     if id == AxisFieldEncoder::REJECTED {
                                         continue 'row_loop;
+                                    }
+                                    if track_hidden_for_subtotals
+                                        && row_encs[i].hidden_flags[id as usize]
+                                    {
+                                        hidden_by_manual = true;
                                     }
                                     rids_buf[i] = id;
                                 }
@@ -6261,12 +6989,23 @@ pub(crate) fn compute_table_inner(
                                     if id == AxisFieldEncoder::REJECTED {
                                         continue 'row_loop;
                                     }
+                                    if track_hidden_for_subtotals
+                                        && col_encs[i].hidden_flags[id as usize]
+                                    {
+                                        hidden_by_manual = true;
+                                    }
                                     cids_buf[i] = id;
                                 }
 
                                 // 3e. Row matched! Resolve compact row_idx & col_idx and accumulate bucket.
-                                chunk_matched += 1;
-                                let row_ord = abs_row as usize;
+                                if !hidden_by_manual {
+                                    chunk_matched += 1;
+                                }
+                                let row_ord = if hidden_by_manual {
+                                    usize::MAX
+                                } else {
+                                    abs_row as usize
+                                };
 
                                 let r_idx: u32 = match row_encs.len() {
                                     0 => {
@@ -6289,6 +7028,9 @@ pub(crate) fn compute_table_inner(
                                     _ => {
                                         let pid = AxisPathId::from_slice(&rids_buf);
                                         if let Some(&idx) = row_path_to_idx.get(&pid) {
+                                            if row_ord < row_paths[idx as usize].1 {
+                                                row_paths[idx as usize].1 = row_ord;
+                                            }
                                             idx
                                         } else {
                                             let idx = row_paths.len() as u32;
@@ -6320,6 +7062,9 @@ pub(crate) fn compute_table_inner(
                                     _ => {
                                         let pid = AxisPathId::from_slice(&cids_buf);
                                         if let Some(&idx) = col_path_to_idx.get(&pid) {
+                                            if row_ord < col_paths[idx as usize].1 {
+                                                col_paths[idx as usize].1 = row_ord;
+                                            }
                                             idx
                                         } else {
                                             let idx = col_paths.len() as u32;
@@ -6372,8 +7117,8 @@ pub(crate) fn compute_table_inner(
                                     }
                                 }
 
-                                if has_calc_fields {
-                                    for ci in 0..n_src_cols {
+                                if has_calc_sums {
+                                    for ci in 0..calc_slabs.len() {
                                         let Some(slab) = calc_slabs[ci] else {
                                             continue;
                                         };
@@ -6411,9 +7156,23 @@ pub(crate) fn compute_table_inner(
                         }
                     }
 
+                    let mut row_keys_out = Vec::with_capacity(row_encs.len());
+                    let mut row_hidden_out = Vec::with_capacity(row_encs.len());
+                    for e in row_encs {
+                        row_keys_out.push(e.keys);
+                        row_hidden_out.push(e.hidden_flags);
+                    }
+                    let mut col_keys_out = Vec::with_capacity(col_encs.len());
+                    let mut col_hidden_out = Vec::with_capacity(col_encs.len());
+                    for e in col_encs {
+                        col_keys_out.push(e.keys);
+                        col_hidden_out.push(e.hidden_flags);
+                    }
                     PivotChunkAgg {
-                        row_keys: row_encs.into_iter().map(|e| e.keys).collect(),
-                        col_keys: col_encs.into_iter().map(|e| e.keys).collect(),
+                        row_keys: row_keys_out,
+                        row_hidden: row_hidden_out,
+                        col_keys: col_keys_out,
+                        col_hidden: col_hidden_out,
                         row_paths,
                         row_first_single,
                         row_first_empty,
@@ -6434,7 +7193,7 @@ pub(crate) fn compute_table_inner(
                 1
             };
 
-            let chunks: Vec<PivotChunkAgg> = if n_workers <= 1 {
+            let mut chunks: Vec<PivotChunkAgg> = if n_workers <= 1 {
                 vec![run_pages(&occupied_pages)]
             } else {
                 let mut results: Vec<Option<PivotChunkAgg>> =
@@ -6464,151 +7223,535 @@ pub(crate) fn compute_table_inner(
                 results.into_iter().map(Option::unwrap).collect()
             };
 
-            // Merge chunks in strictly ascending page order so `error` and `row_first`/`col_first`
-            // are 100% deterministic and match row-by-row source order.
+            // Merge parallel chunks in strictly ascending page order using compact integer tuple IDs,
+            // decoding each unique global row/col display path into `Vec<String>` ONCE at the end.
             let single_col_mode = spec.cols.is_empty();
-            let non_empty_chunks = chunks
+            let n_r = spec.rows.len();
+            let n_c = spec.cols.len();
+            let non_empty_indices: Vec<usize> = chunks
                 .iter()
-                .filter(|c| {
-                    if single_col_mode {
-                        !c.single_col_buckets.is_empty()
+                .enumerate()
+                .filter_map(|(ci, c)| {
+                    let empty = if single_col_mode {
+                        c.single_col_buckets.is_empty()
                     } else {
-                        !c.buckets.is_empty()
-                    }
+                        c.buckets.is_empty()
+                    };
+                    (!empty).then_some(ci)
                 })
-                .count();
-            let need_row_index = non_empty_chunks > 1
-                || (spec.rows.len() == 1
-                    && opts.row_ext.first().is_some_and(|e| e.show_all_items));
-            let mut is_first_non_empty = true;
+                .collect();
+            for c in &chunks {
+                matched_row_count += c.matched_row_count;
+            }
+            let need_row_index =
+                n_r == 1 && opts.row_ext.first().is_some_and(|e| e.show_all_items);
 
-            for chunk in chunks {
-                matched_row_count += chunk.matched_row_count;
-                let chunk_empty = if single_col_mode {
-                    chunk.single_col_buckets.is_empty()
+            if !non_empty_indices.is_empty() {
+                // 1. Unify per-level key dictionaries across chunks (moving first non-empty chunk's keys).
+                let first_ci = non_empty_indices[0];
+                let mut global_row_keys: Vec<Vec<String>> =
+                    std::mem::take(&mut chunks[first_ci].row_keys);
+                let mut global_row_hidden: Vec<Vec<bool>> =
+                    std::mem::take(&mut chunks[first_ci].row_hidden);
+                let mut global_col_keys: Vec<Vec<String>> =
+                    std::mem::take(&mut chunks[first_ci].col_keys);
+                let mut global_col_hidden: Vec<Vec<bool>> =
+                    std::mem::take(&mut chunks[first_ci].col_hidden);
+
+                let mut global_row_key_maps: Vec<FxHashMap<String, u32>> = if non_empty_indices.len() > 1 {
+                    global_row_keys
+                        .iter()
+                        .map(|keys| {
+                            let mut m: FxHashMap<String, u32> =
+                                FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+                            for (id, k) in keys.iter().enumerate() {
+                                m.insert(k.clone(), id as u32);
+                            }
+                            m
+                        })
+                        .collect()
                 } else {
-                    chunk.buckets.is_empty()
+                    Vec::new()
                 };
-                if chunk_empty {
-                    continue;
-                }
-                let n_chunk_rows = match spec.rows.len() {
-                    0 => 1,
-                    1 => chunk.row_keys[0].len(),
-                    _ => chunk.row_paths.len(),
+                let mut global_col_key_maps: Vec<FxHashMap<String, u32>> = if non_empty_indices.len() > 1 {
+                    global_col_keys
+                        .iter()
+                        .map(|keys| {
+                            let mut m: FxHashMap<String, u32> =
+                                FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+                            for (id, k) in keys.iter().enumerate() {
+                                m.insert(k.clone(), id as u32);
+                            }
+                            m
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
                 };
-                let decode_rows = |r_idx: usize| -> (Vec<String>, usize) {
-                    match spec.rows.len() {
-                        0 => (Vec::new(), chunk.row_first_empty),
-                        1 => (
-                            vec![chunk.row_keys[0][r_idx].clone()],
-                            chunk.row_first_single[r_idx],
-                        ),
-                        _ => {
-                            let (pid, first_r) = &chunk.row_paths[r_idx];
-                            let path = pid
-                                .as_slice()
-                                .iter()
-                                .enumerate()
-                                .map(|(d, &id)| chunk.row_keys[d][id as usize].clone())
-                                .collect();
-                            (path, *first_r)
+
+                // 2. Integer-ID global row/col tables and merged buckets.
+                let mut global_row_paths: Vec<AxisPathId> = Vec::new();
+                let mut global_row_path_map: FxHashMap<AxisPathId, u32> = Default::default();
+                let mut global_row_first: Vec<usize> = Vec::new();
+                let mut global_row_is_hidden: Vec<bool> = Vec::new();
+
+                let mut global_col_paths: Vec<AxisPathId> = Vec::new();
+                let mut global_col_path_map: FxHashMap<AxisPathId, u32> = Default::default();
+                let mut global_col_first: Vec<usize> = Vec::new();
+                let mut global_col_is_hidden: Vec<bool> = Vec::new();
+
+                let mut global_single_col: Vec<CellBucket> = Vec::new();
+                let mut global_buckets: FxHashMap<u64, CellBucket> = Default::default();
+
+                // Seed directly from chunk `first_ci` (zero key remapping!).
+                {
+                    let c0 = &mut chunks[first_ci];
+                    match n_r {
+                        0 => {
+                            global_row_first.push(c0.row_first_empty);
+                            global_row_is_hidden.push(false);
                         }
+                        1 => {
+                            let n0 = global_row_keys[0].len();
+                            global_row_first = std::mem::take(&mut c0.row_first_single);
+                            global_row_first.resize(n0, usize::MAX);
+                            global_row_is_hidden = if track_hidden_for_subtotals {
+                                global_row_hidden[0].clone()
+                            } else {
+                                vec![false; n0]
+                            };
+                        }
+                        _ => {
+                            let n0 = c0.row_paths.len();
+                            global_row_paths.reserve(n0);
+                            global_row_first.reserve(n0);
+                            global_row_is_hidden.reserve(n0);
+                            if non_empty_indices.len() > 1 {
+                                global_row_path_map.reserve(n0);
+                            }
+                            for (idx, (pid, ord)) in std::mem::take(&mut c0.row_paths).into_iter().enumerate() {
+                                let is_hid = track_hidden_for_subtotals
+                                    && pid
+                                        .as_slice()
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(d, &id)| global_row_hidden[d][id as usize]);
+                                if non_empty_indices.len() > 1 {
+                                    global_row_path_map.insert(pid.clone(), idx as u32);
+                                }
+                                global_row_paths.push(pid);
+                                global_row_first.push(ord);
+                                global_row_is_hidden.push(is_hid);
+                            }
+                        }
+                    }
+                    match n_c {
+                        0 => {
+                            global_col_first.push(c0.col_first_empty);
+                            global_col_is_hidden.push(false);
+                        }
+                        1 => {
+                            let n0 = global_col_keys[0].len();
+                            global_col_first = std::mem::take(&mut c0.col_first_single);
+                            global_col_first.resize(n0, usize::MAX);
+                            global_col_is_hidden = if track_hidden_for_subtotals {
+                                global_col_hidden[0].clone()
+                            } else {
+                                vec![false; n0]
+                            };
+                        }
+                        _ => {
+                            let n0 = c0.col_paths.len();
+                            global_col_paths.reserve(n0);
+                            global_col_first.reserve(n0);
+                            global_col_is_hidden.reserve(n0);
+                            if non_empty_indices.len() > 1 {
+                                global_col_path_map.reserve(n0);
+                            }
+                            for (idx, (pid, ord)) in std::mem::take(&mut c0.col_paths).into_iter().enumerate() {
+                                let is_hid = track_hidden_for_subtotals
+                                    && pid
+                                        .as_slice()
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(d, &id)| global_col_hidden[d][id as usize]);
+                                if non_empty_indices.len() > 1 {
+                                    global_col_path_map.insert(pid.clone(), idx as u32);
+                                }
+                                global_col_paths.push(pid);
+                                global_col_first.push(ord);
+                                global_col_is_hidden.push(is_hid);
+                            }
+                        }
+                    }
+                    if single_col_mode {
+                        global_single_col = std::mem::take(&mut c0.single_col_buckets);
+                    } else {
+                        global_buckets = std::mem::take(&mut c0.buckets);
+                    }
+                }
+
+                // Merge remaining chunks purely by integer IDs!
+                let mut remap_buf: Vec<u32> = Vec::with_capacity(n_r.max(n_c));
+                for &ci in &non_empty_indices[1..] {
+                    let chunk = &mut chunks[ci];
+                    // Remap per-level row keys -> global u32 IDs
+                    let row_key_remap: Vec<Vec<u32>> = (0..n_r)
+                        .map(|d| {
+                            let local_keys = std::mem::take(&mut chunk.row_keys[d]);
+                            let local_hid = std::mem::take(&mut chunk.row_hidden[d]);
+                            let g_keys = &mut global_row_keys[d];
+                            let g_hid = &mut global_row_hidden[d];
+                            let g_map = &mut global_row_key_maps[d];
+                            local_keys
+                                .into_iter()
+                                .enumerate()
+                                .map(|(li, k)| {
+                                    if let Some(&gid) = g_map.get(&k) {
+                                        gid
+                                    } else {
+                                        let gid = g_keys.len() as u32;
+                                        g_keys.push(k.clone());
+                                        if track_hidden_for_subtotals {
+                                            g_hid.push(local_hid[li]);
+                                        }
+                                        g_map.insert(k, gid);
+                                        gid
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    // Remap per-level col keys -> global u32 IDs
+                    let col_key_remap: Vec<Vec<u32>> = (0..n_c)
+                        .map(|d| {
+                            let local_keys = std::mem::take(&mut chunk.col_keys[d]);
+                            let local_hid = std::mem::take(&mut chunk.col_hidden[d]);
+                            let g_keys = &mut global_col_keys[d];
+                            let g_hid = &mut global_col_hidden[d];
+                            let g_map = &mut global_col_key_maps[d];
+                            local_keys
+                                .into_iter()
+                                .enumerate()
+                                .map(|(li, k)| {
+                                    if let Some(&gid) = g_map.get(&k) {
+                                        gid
+                                    } else {
+                                        let gid = g_keys.len() as u32;
+                                        g_keys.push(k.clone());
+                                        if track_hidden_for_subtotals {
+                                            g_hid.push(local_hid[li]);
+                                        }
+                                        g_map.insert(k, gid);
+                                        gid
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect();
+
+                    // Build local_r_idx -> global_r_idx
+                    let local_r_to_global: Vec<u32> = match n_r {
+                        0 => {
+                            global_row_first[0] = global_row_first[0].min(chunk.row_first_empty);
+                            vec![0]
+                        }
+                        1 => {
+                            let new_len = global_row_keys[0].len();
+                            if global_row_first.len() < new_len {
+                                global_row_first.resize(new_len, usize::MAX);
+                                if track_hidden_for_subtotals {
+                                    global_row_is_hidden.resize(new_len, false);
+                                    for i in 0..new_len {
+                                        global_row_is_hidden[i] = global_row_hidden[0][i];
+                                    }
+                                } else {
+                                    global_row_is_hidden.resize(new_len, false);
+                                }
+                            }
+                            for (li, &gid) in row_key_remap[0].iter().enumerate() {
+                                let ord = chunk.row_first_single.get(li).copied().unwrap_or(usize::MAX);
+                                if ord < global_row_first[gid as usize] {
+                                    global_row_first[gid as usize] = ord;
+                                }
+                            }
+                            row_key_remap[0].clone()
+                        }
+                        _ => {
+                            let lpaths = std::mem::take(&mut chunk.row_paths);
+                            let mut map_out = Vec::with_capacity(lpaths.len());
+                            for (pid, ord) in lpaths {
+                                remap_buf.clear();
+                                for (d, &lid) in pid.as_slice().iter().enumerate() {
+                                    remap_buf.push(row_key_remap[d][lid as usize]);
+                                }
+                                let gpid = AxisPathId::from_slice(&remap_buf);
+                                let gid = if let Some(&existing) = global_row_path_map.get(&gpid) {
+                                    if ord < global_row_first[existing as usize] {
+                                        global_row_first[existing as usize] = ord;
+                                    }
+                                    existing
+                                } else {
+                                    let idx = global_row_paths.len() as u32;
+                                    let is_hid = track_hidden_for_subtotals
+                                        && remap_buf
+                                            .iter()
+                                            .enumerate()
+                                            .any(|(d, &id)| global_row_hidden[d][id as usize]);
+                                    global_row_path_map.insert(gpid.clone(), idx);
+                                    global_row_paths.push(gpid);
+                                    global_row_first.push(ord);
+                                    global_row_is_hidden.push(is_hid);
+                                    idx
+                                };
+                                map_out.push(gid);
+                            }
+                            map_out
+                        }
+                    };
+
+                    if single_col_mode {
+                        global_col_first[0] = global_col_first[0].min(chunk.col_first_empty);
+                        let new_r_len = global_row_first.len();
+                        if global_single_col.len() < new_r_len {
+                            global_single_col.resize_with(new_r_len, make_bucket);
+                        }
+                        for (r_idx, bucket) in
+                            std::mem::take(&mut chunk.single_col_buckets).into_iter().enumerate()
+                        {
+                            if bucket.2 == 0 {
+                                continue;
+                            }
+                            let gr = local_r_to_global[r_idx] as usize;
+                            if global_single_col[gr].2 == 0 {
+                                global_single_col[gr] = bucket;
+                            } else {
+                                merge_bucket(&mut global_single_col[gr], &bucket);
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Build local_c_idx -> global_c_idx
+                    let local_c_to_global: Vec<u32> = match n_c {
+                        0 => {
+                            global_col_first[0] = global_col_first[0].min(chunk.col_first_empty);
+                            vec![0]
+                        }
+                        1 => {
+                            let new_len = global_col_keys[0].len();
+                            if global_col_first.len() < new_len {
+                                global_col_first.resize(new_len, usize::MAX);
+                                if track_hidden_for_subtotals {
+                                    global_col_is_hidden.resize(new_len, false);
+                                    for i in 0..new_len {
+                                        global_col_is_hidden[i] = global_col_hidden[0][i];
+                                    }
+                                } else {
+                                    global_col_is_hidden.resize(new_len, false);
+                                }
+                            }
+                            for (li, &gid) in col_key_remap[0].iter().enumerate() {
+                                let ord = chunk.col_first_single.get(li).copied().unwrap_or(usize::MAX);
+                                if ord < global_col_first[gid as usize] {
+                                    global_col_first[gid as usize] = ord;
+                                }
+                            }
+                            col_key_remap[0].clone()
+                        }
+                        _ => {
+                            let lpaths = std::mem::take(&mut chunk.col_paths);
+                            let mut map_out = Vec::with_capacity(lpaths.len());
+                            for (pid, ord) in lpaths {
+                                remap_buf.clear();
+                                for (d, &lid) in pid.as_slice().iter().enumerate() {
+                                    remap_buf.push(col_key_remap[d][lid as usize]);
+                                }
+                                let gpid = AxisPathId::from_slice(&remap_buf);
+                                let gid = if let Some(&existing) = global_col_path_map.get(&gpid) {
+                                    if ord < global_col_first[existing as usize] {
+                                        global_col_first[existing as usize] = ord;
+                                    }
+                                    existing
+                                } else {
+                                    let idx = global_col_paths.len() as u32;
+                                    let is_hid = track_hidden_for_subtotals
+                                        && remap_buf
+                                            .iter()
+                                            .enumerate()
+                                            .any(|(d, &id)| global_col_hidden[d][id as usize]);
+                                    global_col_path_map.insert(gpid.clone(), idx);
+                                    global_col_paths.push(gpid);
+                                    global_col_first.push(ord);
+                                    global_col_is_hidden.push(is_hid);
+                                    idx
+                                };
+                                map_out.push(gid);
+                            }
+                            map_out
+                        }
+                    };
+
+                    let mut chunk_entries: Vec<(u64, CellBucket)> =
+                        std::mem::take(&mut chunk.buckets).into_iter().collect();
+                    chunk_entries.sort_unstable_by_key(|(bkey, _)| *bkey);
+                    for (bkey, bucket) in chunk_entries {
+                        let gr = local_r_to_global[(bkey >> 32) as usize];
+                        let gc = local_c_to_global[(bkey as u32) as usize];
+                        let gbkey = ((gr as u64) << 32) | (gc as u64);
+                        if let Some(existing) = global_buckets.get_mut(&gbkey) {
+                            merge_bucket(existing, &bucket);
+                        } else {
+                            global_buckets.insert(gbkey, bucket);
+                        }
+                    }
+                }
+
+                // 3. Decode each unique global row path and col path into `Vec<String>` ONCE!
+                let decode_global_row = |gr: usize| -> Vec<String> {
+                    match n_r {
+                        0 => Vec::new(),
+                        1 => vec![global_row_keys[0][gr].clone()],
+                        _ => global_row_paths[gr]
+                            .as_slice()
+                            .iter()
+                            .enumerate()
+                            .map(|(d, &id)| global_row_keys[d][id as usize].clone())
+                            .collect(),
+                    }
+                };
+                let decode_global_col = |gc: usize| -> Vec<String> {
+                    match n_c {
+                        0 => Vec::new(),
+                        1 => vec![global_col_keys[0][gc].clone()],
+                        _ => global_col_paths[gc]
+                            .as_slice()
+                            .iter()
+                            .enumerate()
+                            .map(|(d, &id)| global_col_keys[d][id as usize].clone())
+                            .collect(),
                     }
                 };
 
                 if single_col_mode {
-                    col_first
-                        .entry(Vec::new())
-                        .and_modify(|m| *m = (*m).min(chunk.col_first_empty))
-                        .or_insert(chunk.col_first_empty);
-                    if is_first_non_empty {
-                        data.reserve(chunk.single_col_buckets.len());
-                        for (r_idx, bucket) in chunk.single_col_buckets.into_iter().enumerate() {
-                            if bucket.2 == 0 {
-                                continue;
+                    if !track_hidden_for_subtotals || global_col_first[0] < usize::MAX {
+                        col_first.insert(Vec::new(), global_col_first[0]);
+                    }
+                    data.reserve(global_single_col.len());
+                    if track_hidden_for_subtotals {
+                        unfiltered_data.reserve(global_single_col.len());
+                    }
+                    for (gr, bucket) in global_single_col.into_iter().enumerate() {
+                        if bucket.2 == 0 {
+                            continue;
+                        }
+                        let rpath = decode_global_row(gr);
+                        let is_hid = global_row_is_hidden[gr];
+                        if track_hidden_for_subtotals {
+                            if is_hid {
+                                unfiltered_data.push_unique(
+                                    rpath,
+                                    RowCols::Single(Vec::new(), bucket),
+                                    usize::MAX,
+                                    false,
+                                );
+                            } else {
+                                unfiltered_data.push_unique(
+                                    rpath.clone(),
+                                    RowCols::Single(Vec::new(), bucket.clone()),
+                                    usize::MAX,
+                                    false,
+                                );
+                                data.push_unique(
+                                    rpath,
+                                    RowCols::Single(Vec::new(), bucket),
+                                    global_row_first[gr],
+                                    need_row_index,
+                                );
                             }
-                            let (rpath, ord) = decode_rows(r_idx);
+                        } else {
                             data.push_unique(
                                 rpath,
                                 RowCols::Single(Vec::new(), bucket),
-                                ord,
+                                global_row_first[gr],
                                 need_row_index,
                             );
                         }
-                        is_first_non_empty = false;
+                    }
+                } else {
+                    let n_gr = global_row_first.len();
+                    let n_gc = global_col_first.len();
+                    let decoded_cols: Vec<Vec<String>> =
+                        (0..n_gc).map(decode_global_col).collect();
+                    for gc in 0..n_gc {
+                        if !global_col_is_hidden[gc] && global_col_first[gc] < usize::MAX {
+                            col_first.insert(decoded_cols[gc].clone(), global_col_first[gc]);
+                        }
+                    }
+                    let mut entries: Vec<(u64, CellBucket)> =
+                        global_buckets.into_iter().collect();
+                    entries.sort_unstable_by_key(|(bkey, _)| *bkey);
+                    let mut data_rid_of: Vec<Option<usize>> = vec![None; n_gr];
+                    let mut unfilt_rid_of: Vec<Option<usize>> = if track_hidden_for_subtotals {
+                        vec![None; n_gr]
                     } else {
-                        for (r_idx, bucket) in chunk.single_col_buckets.into_iter().enumerate() {
-                            if bucket.2 == 0 {
+                        Vec::new()
+                    };
+                    data.reserve(n_gr);
+                    if track_hidden_for_subtotals {
+                        unfiltered_data.reserve(n_gr);
+                    }
+                    for (bkey, bucket) in entries {
+                        let gr = (bkey >> 32) as usize;
+                        let gc = (bkey as u32) as usize;
+                        let is_hid = global_row_is_hidden[gr] || global_col_is_hidden[gc];
+                        if track_hidden_for_subtotals {
+                            let uid = match unfilt_rid_of[gr] {
+                                Some(id) => id,
+                                None => {
+                                    let id = unfiltered_data.rows.len();
+                                    unfiltered_data.push_unique(
+                                        decode_global_row(gr),
+                                        RowCols::Empty,
+                                        usize::MAX,
+                                        false,
+                                    );
+                                    unfilt_rid_of[gr] = Some(id);
+                                    id
+                                }
+                            };
+                            if is_hid {
+                                unfiltered_data.rows[uid]
+                                    .1
+                                    .insert_or_merge(decoded_cols[gc].clone(), bucket);
                                 continue;
                             }
-                            let (rpath, ord) = decode_rows(r_idx);
-                            let rid = data.get_or_insert(rpath, ord);
-                            data.rows[rid].1.insert_or_merge(Vec::new(), bucket);
+                            unfiltered_data.rows[uid]
+                                .1
+                                .insert_or_merge(decoded_cols[gc].clone(), bucket.clone());
                         }
+                        let rid = match data_rid_of[gr] {
+                            Some(id) => id,
+                            None => {
+                                let id = data.rows.len();
+                                data.push_unique(
+                                    decode_global_row(gr),
+                                    RowCols::Empty,
+                                    global_row_first[gr],
+                                    need_row_index,
+                                );
+                                data_rid_of[gr] = Some(id);
+                                id
+                            }
+                        };
+                        data.rows[rid]
+                            .1
+                            .insert_or_merge(decoded_cols[gc].clone(), bucket);
                     }
-                    continue;
-                }
-
-                let n_chunk_cols = match spec.cols.len() {
-                    0 => 1,
-                    1 => chunk.col_keys[0].len(),
-                    _ => chunk.col_paths.len(),
-                };
-                let decode_cols = |c_idx: usize| -> (Vec<String>, usize) {
-                    match spec.cols.len() {
-                        0 => (Vec::new(), chunk.col_first_empty),
-                        1 => (
-                            vec![chunk.col_keys[0][c_idx].clone()],
-                            chunk.col_first_single[c_idx],
-                        ),
-                        _ => {
-                            let (pid, first_r) = &chunk.col_paths[c_idx];
-                            let path = pid
-                                .as_slice()
-                                .iter()
-                                .enumerate()
-                                .map(|(d, &id)| chunk.col_keys[d][id as usize].clone())
-                                .collect();
-                            (path, *first_r)
-                        }
-                    }
-                };
-
-                let mut decoded_r: Vec<Option<usize>> = vec![None; n_chunk_rows];
-                let mut decoded_c: Vec<Option<Vec<String>>> = vec![None; n_chunk_cols];
-                let mut chunk_entries: Vec<(u64, CellBucket)> =
-                    chunk.buckets.into_iter().collect();
-                chunk_entries.sort_unstable_by_key(|(bkey, _)| *bkey);
-                if is_first_non_empty {
-                    data.reserve(n_chunk_rows);
-                    is_first_non_empty = false;
-                }
-                for (bkey, bucket) in chunk_entries {
-                    let r_idx = (bkey >> 32) as usize;
-                    let c_idx = (bkey as u32) as usize;
-                    let rid = match decoded_r[r_idx] {
-                        Some(id) => id,
-                        None => {
-                            let (p, ord) = decode_rows(r_idx);
-                            let id = data.get_or_insert(p, ord);
-                            decoded_r[r_idx] = Some(id);
-                            id
-                        }
-                    };
-                    let cpath = decoded_c[c_idx].get_or_insert_with(|| {
-                        let (p, ord) = decode_cols(c_idx);
-                        col_first
-                            .entry(p.clone())
-                            .and_modify(|m| *m = (*m).min(ord))
-                            .or_insert(ord);
-                        p
-                    });
-                    data.rows[rid].1.insert_or_merge(cpath.clone(), bucket);
                 }
             }
         }
-    }
+        }
     }
 
     let finish_slot_agg = |bucket: &CellBucket, vi: usize, agg_override: Option<Agg>| -> Value {
@@ -6616,22 +7759,41 @@ pub(crate) fn compute_table_inner(
             bucket.0[vi].finish(agg_override.unwrap_or(spec.values[vi].agg))
         } else {
             let target_ci = vi - base_val_count;
-            let mut prev_vals: Vec<(String, f64)> = Vec::with_capacity(target_ci);
-            for idx in 0..=target_ci {
-                let (cname, compiled) = &parsed_calc_fields[idx];
-                let val = eval_compiled_calc_field(compiled, &src_headers, &bucket.1, &prev_vals);
-                if idx == target_ci {
-                    return val;
-                }
+            let deps = &calc_topo_deps[target_ci];
+            if deps.is_empty() {
+                return eval_compiled_calc_field(
+                    &parsed_calc_fields[target_ci].1,
+                    &src_headers,
+                    &src_to_calc_slot,
+                    &bucket.1,
+                    &prev_calc_names,
+                    &[],
+                );
+            }
+            let mut prev_vals = vec![0.0f64; target_ci];
+            for &dep_ci in deps {
+                let val = eval_compiled_calc_field(
+                    &parsed_calc_fields[dep_ci].1,
+                    &src_headers,
+                    &src_to_calc_slot,
+                    &bucket.1,
+                    &prev_calc_names,
+                    &prev_vals,
+                );
                 if let Value::Number(n) = val
                     && n.is_finite()
                 {
-                    prev_vals.push((cname.clone(), n));
-                } else {
-                    prev_vals.push((cname.clone(), 0.0));
+                    prev_vals[dep_ci] = n;
                 }
             }
-            Value::Error(crate::formula::ErrKind::Value)
+            eval_compiled_calc_field(
+                &parsed_calc_fields[target_ci].1,
+                &src_headers,
+                &src_to_calc_slot,
+                &bucket.1,
+                &prev_calc_names,
+                &prev_vals,
+            )
         }
     };
     let finish_slot = |bucket: &CellBucket, vi: usize| -> Value {
@@ -11092,5 +12254,214 @@ mod tests {
         assert!(!model.last_meta.ptr_eq(&cloned.last_meta));
         assert_eq!(model.last_meta.anchor, (0, 0));
         assert_eq!(cloned.last_meta.anchor, (9, 9));
+    }
+
+    #[test]
+    fn wave3_calc_field_ast_topo_and_fallback_parity() {
+        let mut sh = Sheet::new("CalcSrc");
+        let headers = ["Region", "Revenue", "Cost", "Unit Price", "Qty", "UnusedNote"];
+        for (c, h) in headers.iter().enumerate() {
+            sh.set(0, c as u32, Cell { value: Value::Text((*h).into()), formula: None });
+        }
+        // Populate 600 rows across 3 regions including a zero-revenue region ("Zero") to test IF/IFERROR
+        let mut rev_a = 0.0;
+        let mut cost_a = 0.0;
+        let mut up_a = 0.0;
+        let mut qty_a = 0.0;
+        for r in 1..=600u32 {
+            let (reg, rev, cost, up, qty) = match r % 3 {
+                0 => ("North", (r as f64) * 10.0, (r as f64) * 6.0, 2.5, 4.0),
+                1 => ("South", (r as f64) * 5.0, (r as f64) * 2.0, 1.5, 2.0),
+                _ => ("Zero", 0.0, 10.0, 0.0, 1.0),
+            };
+            sh.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(rev), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number(cost), formula: None });
+            sh.set(r, 3, Cell { value: Value::Number(up), formula: None });
+            sh.set(r, 4, Cell { value: Value::Number(qty), formula: None });
+            sh.set(r, 5, Cell { value: Value::Text("ignored".into()), formula: None });
+            if reg == "North" {
+                rev_a += rev;
+                cost_a += cost;
+                up_a += up;
+                qty_a += qty;
+            }
+        }
+        let spec = PivotSpec2 {
+            source: (0, 0, 600, 5),
+            rows: vec![AxisField::plain(0)],
+            cols: vec![],
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: Some("SumRev".into()),
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new("CalcAst".into(), "CalcSrc".into(), None, 0, (0, 0), spec);
+        model.options.calc_fields = vec![
+            ("Margin".into(), "=Revenue - Cost".into()),
+            ("MarginPct".into(), "=IF(Revenue=0, 0, ROUND(Margin / Revenue, 4))".into()),
+            ("QuotedProd".into(), "='Unit Price' * Qty".into()),
+            ("SafeDiv".into(), "=IFERROR(Margin / (Revenue - Revenue), -99)".into()),
+            // Downstream field referencing a div-by-zero error field: Excel treats error prev calc as 0.0
+            ("BadDiv".into(), "=Revenue / 0".into()),
+            ("AfterBad".into(), "=BadDiv + 7".into()),
+        ];
+        let comp = compute_table(&sh, &model);
+        let find_row = |label: &str| -> &[Value] {
+            comp.grid
+                .rows
+                .iter()
+                .find(|r| r.first() == Some(&Value::Text(label.into())))
+                .unwrap_or_else(|| panic!("row {label:?} not found in {:?}", comp.grid.rows))
+        };
+        let as_num = |v: &Value| match v {
+            Value::Number(n) => *n,
+            other => panic!("expected Number, got {other:?}"),
+        };
+
+        let north = find_row("North");
+        let margin_a = rev_a - cost_a;
+        assert!((as_num(&north[1]) - rev_a).abs() < 1e-6);
+        assert!((as_num(&north[2]) - margin_a).abs() < 1e-6);
+        assert!((as_num(&north[3]) - ((margin_a / rev_a) * 10000.0).round() / 10000.0).abs() < 1e-9);
+        assert!((as_num(&north[4]) - (up_a * qty_a)).abs() < 1e-6);
+        assert!((as_num(&north[5]) - (-99.0)).abs() < 1e-9);
+        assert!(matches!(north[6], Value::Error(crate::formula::ErrKind::Div0)));
+        assert!((as_num(&north[7]) - 7.0).abs() < 1e-9);
+
+        let zero = find_row("Zero");
+        assert!((as_num(&zero[1]) - 0.0).abs() < 1e-9);
+        assert!((as_num(&zero[2]) - (-2000.0)).abs() < 1e-6);
+        assert!((as_num(&zero[3]) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wave3_subtotal_hidden_items_parallel_path_parity() {
+        // >= 10,000 rows (>= 40 pages) triggers multi-worker parallel chunk aggregation (`n_pages >= 32`)
+        let rows = 10_000u32;
+        let mut sh = Sheet::new("BigHidden");
+        sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Product".into()), formula: None });
+        sh.set(0, 2, Cell { value: Value::Text("Quarter".into()), formula: None });
+        sh.set(0, 3, Cell { value: Value::Text("Sales".into()), formula: None });
+
+        let regs = ["East", "West"];
+        let prods = ["Phone", "Tablet", "Laptop"];
+        let qtrs = ["Q1", "Q2", "Q3"];
+
+        let mut total_all = 0.0;
+        let mut total_east_all = 0.0;
+        let mut total_east_visible_prods = 0.0;
+        let mut total_east_q1_all = 0.0;
+        let mut total_east_phone_q1 = 0.0;
+
+        for r in 1..=rows {
+            let reg = regs[(r as usize) % regs.len()];
+            let prod = prods[(r as usize) % prods.len()];
+            let qtr = qtrs[(r as usize / 2) % qtrs.len()];
+            let val = ((r % 17) as f64) + 1.0;
+            sh.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Text(prod.into()), formula: None });
+            sh.set(r, 2, Cell { value: Value::Text(qtr.into()), formula: None });
+            sh.set(r, 3, Cell { value: Value::Number(val), formula: None });
+
+            total_all += val;
+            if reg == "East" {
+                total_east_all += val;
+                if prod != "Laptop" {
+                    total_east_visible_prods += val;
+                }
+                if qtr == "Q1" {
+                    total_east_q1_all += val;
+                    if prod == "Phone" {
+                        total_east_phone_q1 += val;
+                    }
+                }
+            }
+        }
+
+        let spec = PivotSpec2 {
+            source: (0, 0, rows, 3),
+            rows: vec![AxisField::plain(0), AxisField::plain(1)],
+            cols: vec![AxisField::plain(2)],
+            values: vec![ValueField {
+                col: 3,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: vec![],
+            layout: PivotLayout {
+                tabular: true,
+                subtotals: true,
+                grand_totals: true,
+                ..PivotLayout::default()
+            },
+        };
+        let mut model = PivotTableModel::new("ParHidden".into(), "BigHidden".into(), None, 0, (0, 0), spec);
+        model.ensure_ext_synced();
+        // Hide "Laptop" on row level 1 and "Q3" on col level 0
+        model.options.row_ext[1].hidden_items = vec!["Laptop".into()];
+        model.options.col_ext[0].hidden_items = vec!["Q3".into()];
+        model.options.subtotal_hidden_items = true;
+
+        let comp = compute_table(&sh, &model);
+        let as_num = |v: &Value| match v {
+            Value::Number(n) => *n,
+            other => panic!("expected Number, got {other:?}"),
+        };
+        // Visible headers: [Region, Product, Q1, Q2, 总计] -> 5 columns (Q3 hidden!)
+        let hdr = comp.grid.headers.last().unwrap();
+        assert!(hdr.iter().any(|h| h == "Q1") && hdr.iter().any(|h| h == "Q2"));
+        assert!(!hdr.iter().any(|h| h == "Q3"), "Q3 must be hidden from visible columns");
+        let q1_col = hdr.iter().position(|h| h == "Q1").unwrap();
+        let grand_col = hdr.len() - 1;
+
+        // Laptop must not appear in visible detail rows
+        assert!(
+            !comp.grid.rows.iter().any(|r| r.get(1) == Some(&Value::Text("Laptop".into()))),
+            "hidden item Laptop must not appear in detail rows"
+        );
+        // Visible detail row: East + Phone -> Q1 must equal exact East+Phone+Q1 sum
+        let east_phone = comp
+            .grid
+            .rows
+            .iter()
+            .find(|r| {
+                r.first() == Some(&Value::Text("East".into()))
+                    && r.get(1) == Some(&Value::Text("Phone".into()))
+            })
+            .expect("East/Phone detail row");
+        assert!((as_num(&east_phone[q1_col]) - total_east_phone_q1).abs() < 1e-6);
+
+        // East subtotal row must INCLUDE hidden Laptop AND hidden Q3 in grand column!
+        let east_sub = comp
+            .grid
+            .rows
+            .iter()
+            .find(|r| matches!(r.first(), Some(Value::Text(t)) if t.starts_with("East") && t.contains("汇总")))
+            .expect("East subtotal row");
+        assert!(
+            (as_num(&east_sub[q1_col]) - total_east_q1_all).abs() < 1e-6,
+            "East subtotal Q1 must include hidden Laptop"
+        );
+        assert!(
+            (as_num(&east_sub[grand_col]) - total_east_all).abs() < 1e-6,
+            "East subtotal grand col must include hidden Laptop and Q3"
+        );
+        assert!(total_east_all > total_east_visible_prods);
+
+        // Grand total row must equal full unfiltered sum across all regions, products, and quarters
+        let grand_row = comp.grid.rows.last().expect("grand total row");
+        assert!(
+            (as_num(&grand_row[grand_col]) - total_all).abs() < 1e-6,
+            "Grand total must include all hidden items when subtotal_hidden_items=true"
+        );
     }
 }

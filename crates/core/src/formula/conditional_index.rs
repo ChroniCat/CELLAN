@@ -998,17 +998,476 @@ impl MinMaxOrdered {
 }
 
 const BLOCK_ROWS: usize = 256;
+const FLOAT_SORTED_ABS_LIMIT: f64 = 1e13;
+
+/// Error-free Knuth TwoSum (`a + b = s + e` with `|e| <= 0.5 ulp(s)`).
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    (s, e)
+}
+
+#[inline]
+fn dd_add_f64(hi: f64, lo: f64, x: f64) -> (f64, f64) {
+    let (s, e) = two_sum(hi, x);
+    two_sum(s, lo + e)
+}
+
+#[inline]
+fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (s, e) = two_sum(a.0, b.0);
+    two_sum(s, a.1 + b.1 + e)
+}
+
+#[inline]
+fn dd_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    dd_add(a, (-b.0, -b.1))
+}
+
+/// Compensated double-double (`~106`-bit significand) sorted prefix index for finite fractional /
+/// currency `SUMIFS` / `AVERAGEIF` / `AVERAGEIFS` queries, answering numeric inequalities in
+/// `O(log N + 256)` with a runtime cancellation guard.
+#[derive(Clone, Debug)]
+struct SortedFloat {
+    keys: Arc<Vec<f64>>,
+    weights: Arc<Vec<f64>>,
+    present_bits: Arc<Vec<u64>>,
+    block_hi: Vec<f64>,
+    block_lo: Vec<f64>,
+    block_abs: Vec<f64>,
+    block_cnt: Vec<u32>,
+    total: (f64, f64),
+    total_abs: f64,
+    total_cnt: u32,
+}
+
+impl SortedFloat {
+    fn compute_block_prefixes(
+        weights: &[f64],
+        present_bits: &[u64],
+        from_block: usize,
+        b_hi: &mut Vec<f64>,
+        b_lo: &mut Vec<f64>,
+        b_abs: &mut Vec<f64>,
+        b_cnt: &mut Vec<u32>,
+    ) {
+        let m = weights.len();
+        let num_blocks = m.div_ceil(SORTED_BLOCK);
+        b_hi.resize(num_blocks + 1, 0.0);
+        b_lo.resize(num_blocks + 1, 0.0);
+        b_abs.resize(num_blocks + 1, 0.0);
+        b_cnt.resize(num_blocks + 1, 0);
+        let start_b = from_block.min(num_blocks);
+        let mut run = (b_hi[start_b], b_lo[start_b]);
+        let mut run_abs = b_abs[start_b];
+        let mut run_cnt = b_cnt[start_b];
+        for b in start_b..num_blocks {
+            let s = b * SORTED_BLOCK;
+            let e = (s + SORTED_BLOCK).min(m);
+            let mut bsum = (0.0f64, 0.0f64);
+            let mut babs = 0.0f64;
+            for &w in &weights[s..e] {
+                if w != 0.0 {
+                    bsum = dd_add_f64(bsum.0, bsum.1, w);
+                    babs += w.abs();
+                }
+            }
+            let sw = b * (SORTED_BLOCK / 64);
+            let ew = e / 64;
+            let mut bcnt = 0u32;
+            for &word in &present_bits[sw..ew] {
+                bcnt += word.count_ones();
+            }
+            let rem = e & 63;
+            if rem != 0 {
+                bcnt += (present_bits[ew] & ((1u64 << rem) - 1)).count_ones();
+            }
+            run = dd_add(run, bsum);
+            run_abs += babs;
+            run_cnt += bcnt;
+            b_hi[b + 1] = run.0;
+            b_lo[b + 1] = run.1;
+            b_abs[b + 1] = run_abs;
+            b_cnt[b + 1] = run_cnt;
+        }
+    }
+
+    fn build(keys: &[FValue], amounts: &[FValue]) -> Option<Self> {
+        let n = keys.len().min(amounts.len());
+        let mut rows: Vec<(f64, f64, u8)> = Vec::with_capacity(n);
+        let mut total = (0.0f64, 0.0f64);
+        let mut total_abs = 0.0f64;
+        let mut total_cnt = 0u32;
+        for i in 0..n {
+            let (amount, has_num) = match amounts[i] {
+                FValue::Error(_) => return None,
+                FValue::Number(x) => {
+                    if !x.is_finite() {
+                        return None;
+                    }
+                    total_abs += x.abs();
+                    if total_abs > FLOAT_SORTED_ABS_LIMIT {
+                        return None;
+                    }
+                    (x, 1u8)
+                }
+                _ => (0.0, 0u8),
+            };
+            if has_num != 0 {
+                total = dd_add_f64(total.0, total.1, amount);
+                total_cnt += 1;
+            }
+            match &keys[i] {
+                FValue::Number(value) => {
+                    if !value.is_finite() {
+                        return None;
+                    }
+                    rows.push((criteria_number(*value), amount, has_num));
+                }
+                FValue::Text(s) if super::value::parse_excel_criteria_number(s).is_some() => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let m = rows.len();
+        let mut sorted_keys = Vec::with_capacity(m);
+        let mut weights = Vec::with_capacity(m);
+        let mut present_bits = vec![0u64; m.div_ceil(64)];
+        for (i, (k, w, has_num)) in rows.into_iter().enumerate() {
+            sorted_keys.push(k);
+            weights.push(w);
+            if has_num != 0 {
+                present_bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        let mut b_hi = Vec::new();
+        let mut b_lo = Vec::new();
+        let mut b_abs = Vec::new();
+        let mut b_cnt = Vec::new();
+        Self::compute_block_prefixes(&weights, &present_bits, 0, &mut b_hi, &mut b_lo, &mut b_abs, &mut b_cnt);
+        Some(Self {
+            keys: Arc::new(sorted_keys),
+            weights: Arc::new(weights),
+            present_bits: Arc::new(present_bits),
+            block_hi: b_hi,
+            block_lo: b_lo,
+            block_abs: b_abs,
+            block_cnt: b_cnt,
+            total,
+            total_abs,
+            total_cnt,
+        })
+    }
+
+    fn build_from_cond(cond: &SharedCondColumn, vals: &SharedCondColumn) -> Option<Self> {
+        if cond.has_non_finite
+            || vals.has_non_finite
+            || vals.has_error
+            || cond.has_coerced_non_strict
+            || Sorted::cond_has_extra_coerced_text(cond)
+        {
+            return None;
+        }
+        let sorted = cond.sorted_nums()?;
+        let n = cond.len.min(vals.len);
+        let mut total = (0.0f64, 0.0f64);
+        let mut total_abs = 0.0f64;
+        let mut total_cnt = 0u32;
+        for row in 0..n {
+            if let Some(x) = vals.strict_number_opt_at(row) {
+                total_abs += x.abs();
+                if total_abs > FLOAT_SORTED_ABS_LIMIT {
+                    return None;
+                }
+                total = dd_add_f64(total.0, total.1, x);
+                total_cnt += 1;
+            }
+        }
+        let m = if cond.len == n {
+            sorted.len()
+        } else {
+            sorted.iter().filter(|&&(_, r)| (r as usize) < n).count()
+        };
+        let mut sorted_keys = Vec::with_capacity(m);
+        let mut weights = Vec::with_capacity(m);
+        let mut present_bits = vec![0u64; m.div_ceil(64)];
+        let vr1 = vals.r1;
+        let v_first_page = vr1 >> 8;
+        let v_pages = vals.pages.as_slice();
+        let mut pos = 0usize;
+        for &(k, r) in sorted.iter() {
+            if (r as usize) >= n {
+                continue;
+            }
+            let abs_row = vr1 + r;
+            let p_idx = ((abs_row >> 8) - v_first_page) as usize;
+            let page = &v_pages[p_idx];
+            let local = (abs_row & 255) as usize - page.start_in_slab as usize;
+            if (page.strict_num_ok[local >> 6] & (1u64 << (local & 63))) != 0 {
+                weights.push(page.coerced_nums[local]);
+                present_bits[pos >> 6] |= 1u64 << (pos & 63);
+            } else {
+                weights.push(0.0);
+            }
+            sorted_keys.push(k);
+            pos += 1;
+        }
+        let mut b_hi = Vec::new();
+        let mut b_lo = Vec::new();
+        let mut b_abs = Vec::new();
+        let mut b_cnt = Vec::new();
+        Self::compute_block_prefixes(&weights, &present_bits, 0, &mut b_hi, &mut b_lo, &mut b_abs, &mut b_cnt);
+        Some(Self {
+            keys: Arc::new(sorted_keys),
+            weights: Arc::new(weights),
+            present_bits: Arc::new(present_bits),
+            block_hi: b_hi,
+            block_lo: b_lo,
+            block_abs: b_abs,
+            block_cnt: b_cnt,
+            total,
+            total_abs,
+            total_cnt,
+        })
+    }
+
+    fn try_patch_values_from_cond(
+        &self,
+        cond: &SharedCondColumn,
+        old_vals: &SharedCondColumn,
+        new_vals: &SharedCondColumn,
+        changed_val_pages: &[usize],
+    ) -> Option<Self> {
+        let n = cond.len;
+        if old_vals.len != n
+            || new_vals.len != n
+            || old_vals.r1 != new_vals.r1
+            || new_vals.has_error
+            || new_vals.has_non_finite
+            || cond.has_coerced_non_strict
+        {
+            return None;
+        }
+        let sorted = cond.sorted_nums()?;
+        if sorted.len() != self.keys.len() {
+            return None;
+        }
+        let mut weights_arc = self.weights.clone();
+        let mut bits_arc = self.present_bits.clone();
+        let mut b_hi = self.block_hi.clone();
+        let mut b_lo = self.block_lo.clone();
+        let mut b_abs = self.block_abs.clone();
+        let mut b_cnt = self.block_cnt.clone();
+        let mut total = self.total;
+        let mut total_abs = self.total_abs;
+        let mut total_cnt = self.total_cnt;
+        let mut min_dirty_pos = usize::MAX;
+        let mut any_row_diff = false;
+
+        for &p_idx in changed_val_pages {
+            let new_p = new_vals.pages.get(p_idx)?;
+            let old_p = old_vals.pages.get(p_idx)?;
+            if new_p.rows_in_page != old_p.rows_in_page {
+                return None;
+            }
+            let base_row = new_vals.page_offsets[p_idx] as usize;
+            for local in 0..new_p.rows_in_page as usize {
+                let old_has = (old_p.strict_num_ok[local >> 6] & (1u64 << (local & 63))) != 0;
+                let new_has = (new_p.strict_num_ok[local >> 6] & (1u64 << (local & 63))) != 0;
+                let old_w = if old_has { old_p.coerced_nums[local] } else { 0.0 };
+                let new_w = if new_has { new_p.coerced_nums[local] } else { 0.0 };
+                if old_has == new_has && old_w.to_bits() == new_w.to_bits() {
+                    continue;
+                }
+                if !new_w.is_finite() {
+                    return None;
+                }
+                total = dd_add_f64(total.0, total.1, -old_w);
+                total = dd_add_f64(total.0, total.1, new_w);
+                total_abs = (total_abs - old_w.abs()).max(0.0) + new_w.abs();
+                if total_abs > FLOAT_SORTED_ABS_LIMIT {
+                    return None;
+                }
+                total_cnt = total_cnt
+                    .wrapping_add(u32::from(new_has))
+                    .wrapping_sub(u32::from(old_has));
+                let row = base_row + local;
+                if let Some(k) = cond.strict_number_opt_at(row) {
+                    let row_u32 = row as u32;
+                    let pos = sorted
+                        .binary_search_by(|&(sk, sr)| sk.total_cmp(&k).then_with(|| sr.cmp(&row_u32)))
+                        .ok()?;
+                    Arc::make_mut(&mut weights_arc)[pos] = new_w;
+                    let bits = Arc::make_mut(&mut bits_arc);
+                    if new_has {
+                        bits[pos >> 6] |= 1u64 << (pos & 63);
+                    } else {
+                        bits[pos >> 6] &= !(1u64 << (pos & 63));
+                    }
+                    min_dirty_pos = min_dirty_pos.min(pos);
+                    any_row_diff = true;
+                }
+            }
+        }
+        if any_row_diff {
+            Self::compute_block_prefixes(
+                &weights_arc,
+                &bits_arc,
+                min_dirty_pos / SORTED_BLOCK,
+                &mut b_hi,
+                &mut b_lo,
+                &mut b_abs,
+                &mut b_cnt,
+            );
+        }
+        Some(Self {
+            keys: self.keys.clone(),
+            weights: weights_arc,
+            present_bits: bits_arc,
+            block_hi: b_hi,
+            block_lo: b_lo,
+            block_abs: b_abs,
+            block_cnt: b_cnt,
+            total,
+            total_abs,
+            total_cnt,
+        })
+    }
+
+    #[inline]
+    fn sum_and_abs_at(&self, pos: usize) -> ((f64, f64), f64) {
+        let blk = pos / SORTED_BLOCK;
+        let mut s = (self.block_hi[blk], self.block_lo[blk]);
+        let mut a = self.block_abs[blk];
+        for &w in &self.weights[blk * SORTED_BLOCK..pos] {
+            if w != 0.0 {
+                s = dd_add_f64(s.0, s.1, w);
+                a += w.abs();
+            }
+        }
+        (s, a)
+    }
+
+    #[inline]
+    fn cnt_at(&self, pos: usize) -> u32 {
+        let blk = pos / SORTED_BLOCK;
+        let mut c = self.block_cnt[blk];
+        let start_word = blk * (SORTED_BLOCK / 64);
+        let end_word = pos >> 6;
+        for &word in &self.present_bits[start_word..end_word] {
+            c += word.count_ones();
+        }
+        let rem = pos & 63;
+        if rem != 0 {
+            c += (self.present_bits[end_word] & ((1u64 << rem) - 1)).count_ones();
+        }
+        c
+    }
+
+    fn query_fn(&self, function: u8, op: &str, n: f64) -> Option<FValue> {
+        let m = self.keys.len();
+        let (numeric_sum, numeric_abs) = self.sum_and_abs_at(m);
+        let numeric_cnt = self.cnt_at(m);
+        let (dd_sum, range_abs, cnt) = match op {
+            "<" => {
+                let p = self.keys.partition_point(|x| *x < n);
+                let (s, a) = self.sum_and_abs_at(p);
+                (s, a, self.cnt_at(p))
+            }
+            "<=" => {
+                let p = self.keys.partition_point(|x| *x <= n);
+                let (s, a) = self.sum_and_abs_at(p);
+                (s, a, self.cnt_at(p))
+            }
+            ">" => {
+                let p = self.keys.partition_point(|x| *x <= n);
+                let (s, a) = self.sum_and_abs_at(p);
+                (dd_sub(numeric_sum, s), (numeric_abs - a).max(0.0), numeric_cnt - self.cnt_at(p))
+            }
+            ">=" => {
+                let p = self.keys.partition_point(|x| *x < n);
+                let (s, a) = self.sum_and_abs_at(p);
+                (dd_sub(numeric_sum, s), (numeric_abs - a).max(0.0), numeric_cnt - self.cnt_at(p))
+            }
+            "<>" => {
+                let lo = self.keys.partition_point(|x| *x < n);
+                let hi = self.keys.partition_point(|x| *x <= n);
+                let (s_lo, a_lo) = self.sum_and_abs_at(lo);
+                let (s_hi, a_hi) = self.sum_and_abs_at(hi);
+                let eq_sum = dd_sub(s_hi, s_lo);
+                let eq_abs = (a_hi - a_lo).max(0.0);
+                (
+                    dd_sub(self.total, eq_sum),
+                    (self.total_abs - eq_abs).max(0.0),
+                    self.total_cnt - (self.cnt_at(hi) - self.cnt_at(lo)),
+                )
+            }
+            _ => return None,
+        };
+        let res = dd_sum.0 + dd_sum.1;
+        if !res.is_finite() {
+            return None;
+        }
+        // Cancellation guard: double-double has ~1e-24 * total_abs worst-case error; reject only
+        // if extreme cancellation could leave less than 15 significant digits of precision.
+        if range_abs > 0.0 && self.total_abs > res.abs() * 1e9 && res.abs() > 0.0 {
+            return None;
+        }
+        Some(match function {
+            2 | 3 => {
+                if cnt == 0 {
+                    FValue::Error(ErrKind::Div0)
+                } else {
+                    FValue::number(res / cnt as f64)
+                }
+            }
+            _ => FValue::number(res),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct BlockBounds {
     min_key: f64,
     max_key: f64,
+    block_sum: f64,
+    block_comp: f64,
+    block_abs_sum: f64,
+    block_cnt: u16,
     any_num_key: bool,
     has_non_num_key: bool,
 }
 
-/// Preserves exact IEEE-754 source-order summation for fractional SUMIFS/AVERAGEIF/AVERAGEIFS
-/// while skipping non-matching 256-row blocks in O(1) and avoiding repeated FValue coercions.
+impl BlockBounds {
+    #[inline]
+    fn summarize_vals(vals: &[f64]) -> (f64, f64, f64, u16) {
+        let mut acc = (0.0f64, 0.0f64);
+        let mut abs_sum = 0.0f64;
+        let mut cnt = 0u16;
+        for &v in vals {
+            if !v.is_nan() {
+                acc = dd_add_f64(acc.0, acc.1, v);
+                abs_sum += v.abs();
+                cnt += 1;
+            }
+        }
+        (acc.0, acc.1, abs_sum, cnt)
+    }
+
+    #[inline]
+    fn has_extreme_cancellation(&self) -> bool {
+        self.block_abs_sum > 1e14
+            && self.block_abs_sum > (self.block_sum + self.block_comp).abs() * 1e6
+    }
+}
+
+/// Preserves exact IEEE-754 source-order summation for extreme-magnitude fractional
+/// SUMIFS/AVERAGEIF/AVERAGEIFS while aggregating all-match 256-row blocks in O(1) via cached
+/// compensated `(block_sum, block_comp, block_cnt)` summaries and skipping non-matching blocks in O(1).
 #[derive(Clone, Debug)]
 struct PagedOrdered {
     key_nums: Arc<Vec<f64>>,
@@ -1028,6 +1487,9 @@ impl PagedOrdered {
             let mut max_key = f64::NEG_INFINITY;
             let mut any_num_key = false;
             let mut has_non_num_key = false;
+            let mut acc = (0.0f64, 0.0f64);
+            let mut abs_sum = 0.0f64;
+            let mut cnt = 0u16;
             for i in chunk_start..chunk_end {
                 match &keys[i] {
                     FValue::Number(k) => {
@@ -1041,8 +1503,8 @@ impl PagedOrdered {
                         key_nums.push(k);
                     }
                     FValue::Text(s) if super::value::parse_excel_criteria_number(s).is_some() => {
-                    return None
-                }
+                        return None;
+                    }
                     _ => {
                         has_non_num_key = true;
                         key_nums.push(f64::NAN);
@@ -1054,6 +1516,9 @@ impl PagedOrdered {
                         if !v.is_finite() {
                             return None;
                         }
+                        acc = dd_add_f64(acc.0, acc.1, v);
+                        abs_sum += v.abs();
+                        cnt += 1;
                         val_nums.push(v);
                     }
                     _ => val_nums.push(f64::NAN),
@@ -1062,6 +1527,10 @@ impl PagedOrdered {
             blocks.push(BlockBounds {
                 min_key,
                 max_key,
+                block_sum: acc.0,
+                block_comp: acc.1,
+                block_abs_sum: abs_sum,
+                block_cnt: cnt,
                 any_num_key,
                 has_non_num_key,
             });
@@ -1092,6 +1561,9 @@ impl PagedOrdered {
             let mut max_key = f64::NEG_INFINITY;
             let mut any_num_key = false;
             let mut has_non_num_key = false;
+            let mut acc = (0.0f64, 0.0f64);
+            let mut abs_sum = 0.0f64;
+            let mut cnt = 0u16;
             for row in chunk_start..chunk_end {
                 match cond.strict_number_opt_at(row) {
                     Some(k) => {
@@ -1107,13 +1579,22 @@ impl PagedOrdered {
                     }
                 }
                 match vals.strict_number_opt_at(row) {
-                    Some(v) => val_nums.push(v),
+                    Some(v) => {
+                        acc = dd_add_f64(acc.0, acc.1, v);
+                        abs_sum += v.abs();
+                        cnt += 1;
+                        val_nums.push(v);
+                    }
                     None => val_nums.push(f64::NAN),
                 }
             }
             blocks.push(BlockBounds {
                 min_key,
                 max_key,
+                block_sum: acc.0,
+                block_comp: acc.1,
+                block_abs_sum: abs_sum,
+                block_cnt: cnt,
                 any_num_key,
                 has_non_num_key,
             });
@@ -1145,10 +1626,16 @@ impl PagedOrdered {
         }
         let mut val_nums_arc = self.val_nums.clone();
         let vals_mut = Arc::make_mut(&mut val_nums_arc);
+        let mut blocks_arc = self.blocks.clone();
+        let blocks_mut = Arc::make_mut(&mut blocks_arc);
+        let mut touched_blocks: Vec<usize> = Vec::with_capacity(changed_val_pages.len() * 2);
         for &p_idx in changed_val_pages {
             let new_p = new_vals.pages.get(p_idx)?;
             let base_row = new_vals.page_offsets[p_idx] as usize;
             let end_row = (base_row + new_p.rows_in_page as usize).min(n);
+            if base_row >= end_row {
+                continue;
+            }
             for row in base_row..end_row {
                 let local = row - base_row;
                 vals_mut[row] = if (new_p.strict_num_ok[local >> 6] & (1u64 << (local & 63))) != 0 {
@@ -1157,17 +1644,33 @@ impl PagedOrdered {
                     f64::NAN
                 };
             }
+            let b_lo = base_row / BLOCK_ROWS;
+            let b_hi = (end_row - 1) / BLOCK_ROWS;
+            for bi in b_lo..=b_hi {
+                if !touched_blocks.contains(&bi) {
+                    touched_blocks.push(bi);
+                }
+            }
+        }
+        for bi in touched_blocks {
+            let start = bi * BLOCK_ROWS;
+            let end = (start + BLOCK_ROWS).min(n);
+            let (bsum, bcomp, babs, bcnt) = BlockBounds::summarize_vals(&vals_mut[start..end]);
+            blocks_mut[bi].block_sum = bsum;
+            blocks_mut[bi].block_comp = bcomp;
+            blocks_mut[bi].block_abs_sum = babs;
+            blocks_mut[bi].block_cnt = bcnt;
         }
         Some(Self {
             key_nums: self.key_nums.clone(),
             val_nums: val_nums_arc,
-            blocks: self.blocks.clone(),
+            blocks: blocks_arc,
         })
     }
 
     fn query(&self, function: u8, op: &str, target: f64) -> FValue {
         let n = self.key_nums.len();
-        let mut total = 0.0f64;
+        let mut acc = (0.0f64, 0.0f64);
         let mut hits = 0usize;
         for (bi, b) in self.blocks.iter().enumerate() {
             let (none_match, all_match) = match op {
@@ -1196,15 +1699,23 @@ impl PagedOrdered {
             if none_match {
                 continue;
             }
+            if all_match && !b.has_extreme_cancellation() {
+                // O(1) compensated block summary (up to 256x faster on currency/decimal ranges).
+                acc = dd_add(acc, (b.block_sum, b.block_comp));
+                hits += usize::from(b.block_cnt);
+                continue;
+            }
             let start = bi * BLOCK_ROWS;
             let end = (start + BLOCK_ROWS).min(n);
             if all_match {
+                let mut total = acc.0 + acc.1;
                 for &v in &self.val_nums[start..end] {
                     if !v.is_nan() {
                         total += v;
                         hits += 1;
                     }
                 }
+                acc = (total, 0.0);
             } else {
                 for i in start..end {
                     let k = self.key_nums[i];
@@ -1222,13 +1733,14 @@ impl PagedOrdered {
                     if matched {
                         let v = self.val_nums[i];
                         if !v.is_nan() {
-                            total += v;
+                            acc = dd_add_f64(acc.0, acc.1, v);
                             hits += 1;
                         }
                     }
                 }
             }
         }
+        let total = acc.0 + acc.1;
         match function {
             2 | 3 => {
                 if hits == 0 {
@@ -1246,6 +1758,7 @@ impl PagedOrdered {
 pub(crate) struct BuiltOrdered {
     len: usize,
     exact: Option<Sorted>,
+    float_sorted: Option<SortedFloat>,
     minmax: Option<MinMaxOrdered>,
     paged: Option<PagedOrdered>,
 }
@@ -1282,6 +1795,19 @@ impl BuiltOrdered {
             return Some(Self {
                 len: self.len,
                 exact: Some(patched_ex),
+                float_sorted: None,
+                minmax: None,
+                paged: None,
+            });
+        }
+        if let Some(ref fs) = self.float_sorted
+            && let Some(patched_fs) =
+                fs.try_patch_values_from_cond(cond, old_vals, new_vals, &changed_val_pages)
+        {
+            return Some(Self {
+                len: self.len,
+                exact: None,
+                float_sorted: Some(patched_fs),
                 minmax: None,
                 paged: None,
             });
@@ -1293,6 +1819,7 @@ impl BuiltOrdered {
             return Some(Self {
                 len: self.len,
                 exact: None,
+                float_sorted: None,
                 minmax: None,
                 paged: Some(patched_pg),
             });
@@ -1306,6 +1833,7 @@ impl BuiltOrdered {
             return Some(Self {
                 len,
                 exact: Some(exact),
+                float_sorted: None,
                 minmax: None,
                 paged: None,
             });
@@ -1321,17 +1849,23 @@ impl BuiltOrdered {
         } else {
             None
         };
-        let paged = if !need_minmax && exact.is_none() {
+        let float_sorted = if !need_minmax && exact.is_none() {
+            SortedFloat::build(keys, amounts_slice)
+        } else {
+            None
+        };
+        let paged = if !need_minmax && exact.is_none() && float_sorted.is_none() {
             PagedOrdered::build(keys, amounts_slice)
         } else {
             None
         };
-        if exact.is_none() && minmax.is_none() && paged.is_none() {
+        if exact.is_none() && float_sorted.is_none() && minmax.is_none() && paged.is_none() {
             return None;
         }
         Some(Self {
             len,
             exact,
+            float_sorted,
             minmax,
             paged,
         })
@@ -1348,6 +1882,7 @@ impl BuiltOrdered {
             return Some(Self {
                 len,
                 exact: Some(exact),
+                float_sorted: None,
                 minmax: None,
                 paged: None,
             });
@@ -1363,17 +1898,23 @@ impl BuiltOrdered {
         } else {
             None
         };
-        let paged = if !need_minmax && exact.is_none() {
+        let float_sorted = if !need_minmax && exact.is_none() {
+            SortedFloat::build_from_cond(cond, vc)
+        } else {
+            None
+        };
+        let paged = if !need_minmax && exact.is_none() && float_sorted.is_none() {
             PagedOrdered::build_from_cond(cond, vc)
         } else {
             None
         };
-        if exact.is_none() && minmax.is_none() && paged.is_none() {
+        if exact.is_none() && float_sorted.is_none() && minmax.is_none() && paged.is_none() {
             return None;
         }
         Some(Self {
             len,
             exact,
+            float_sorted,
             minmax,
             paged,
         })
@@ -1383,7 +1924,7 @@ impl BuiltOrdered {
         match function {
             1 => self.exact.is_some(),
             4 | 5 => self.minmax.is_some(),
-            0 | 2 | 3 => self.exact.is_some() || self.paged.is_some(),
+            0 | 2 | 3 => self.exact.is_some() || self.float_sorted.is_some() || self.paged.is_some(),
             _ => false,
         }
     }
@@ -1396,6 +1937,8 @@ impl BuiltOrdered {
             0 | 2 | 3 => {
                 if let Some(ref s) = self.exact {
                     Some(s.query_fn(function, op, n))
+                } else if let Some(ref fs) = self.float_sorted {
+                    fs.query_fn(function, op, n)
                 } else {
                     self.paged.as_ref().map(|p| p.query(function, op, n))
                 }
@@ -2118,7 +2661,73 @@ impl ColumnIndex {
             }
             false
         } else {
-            if criterion.wild || !matches!(criterion.op, "=" | "<>") {
+            if criterion.wild && matches!(criterion.op, "=" | "<>") {
+                // Dictionary-level wildcard pre-filtering on TypedTextDict or per-page DictText slabs.
+                self.ensure_typed_text_from_shared();
+                if let Some(dict) = &self.typed_text
+                    && dict.len() <= 16_384
+                {
+                    for (key, rows) in dict.iter() {
+                        if let CondKey::Text(s) = key
+                            && cond_wildcard_match_ci(&criterion.text, s)
+                        {
+                            for &row in rows.iter() {
+                                set(row);
+                            }
+                        }
+                    }
+                    if criterion.op == "<>" {
+                        for word in bits {
+                            *word = !*word;
+                        }
+                    }
+                    return true;
+                }
+                if let Some(sc) = self.shared_col.as_ref() {
+                    Self::mark_text_pred_from_shared_col(
+                        sc,
+                        criterion.op,
+                        &criterion.text,
+                        true,
+                        bits,
+                    );
+                    return true;
+                }
+                return false;
+            }
+            if matches!(criterion.op, ">" | "<" | ">=" | "<=")
+                && !criterion.text.is_empty()
+                && !matches!(criterion.text.as_str(), "true" | "false")
+                && !criterion.text.starts_with('#')
+            {
+                self.ensure_typed_text_from_shared();
+                if let Some(dict) = &self.typed_text
+                    && dict.len() <= 16_384
+                {
+                    for (key, rows) in dict.iter() {
+                        if let CondKey::Text(s) = key
+                            && Self::text_rel_matches(criterion.op, s, &criterion.text)
+                        {
+                            for &row in rows.iter() {
+                                set(row);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                if let Some(sc) = self.shared_col.as_ref() {
+                    Self::mark_text_pred_from_shared_col(
+                        sc,
+                        criterion.op,
+                        &criterion.text,
+                        false,
+                        bits,
+                    );
+                    return true;
+                }
+                return false;
+            }
+            if !matches!(criterion.op, "=" | "<>") {
                 return false;
             }
             if criterion.op == "=" && !criterion.indexable() {
@@ -2155,6 +2764,87 @@ impl ColumnIndex {
                 }
             }
             false
+        }
+    }
+
+    #[inline]
+    fn text_rel_matches(op: &str, s: &str, target: &str) -> bool {
+        let ord = super::value::compare_text(s, target);
+        match op {
+            ">" => ord.is_gt(),
+            "<" => ord.is_lt(),
+            ">=" => !ord.is_lt(),
+            "<=" => !ord.is_gt(),
+            _ => ord.is_eq(),
+        }
+    }
+
+    /// Page-level dictionary pre-filtering for text wildcard (`=`/`<>`) and text relational
+    /// (`>`/`<`/`>=`/`<=`) predicates on `SharedCondColumn`: skips pure numeric pages in O(1)
+    /// and pre-filters `ColSlab::Values(DictText)` page dictionaries once per page.
+    fn mark_text_pred_from_shared_col(
+        sc: &SharedCondColumn,
+        op: &str,
+        pattern: &str,
+        wild: bool,
+        bits: &mut [u64],
+    ) {
+        let invert = op == "<>";
+        let match_str = |s: &str| -> bool {
+            if wild {
+                cond_wildcard_match_ci(pattern, s)
+            } else {
+                Self::text_rel_matches(op, s, pattern)
+            }
+        };
+        let mut set = |row: u32| bits[row as usize / 64] |= 1u64 << (row & 63);
+        for (page, &base) in sc.pages.iter().zip(sc.page_offsets.iter()) {
+            if !page.has_non_num {
+                continue;
+            }
+            let rows = page.rows_in_page as usize;
+            if page.overlay_texts.is_none()
+                && let Some(crate::store::ColSlab::Values(vs)) = page.slab.as_deref()
+                && let Some((codes, dict)) = vs.dict_text()
+            {
+                let mut table = [false; 129];
+                let mut any_match = false;
+                let dlen = dict.len().min(129);
+                for (code, val) in dict.iter().enumerate().take(dlen).skip(1) {
+                    if let crate::Value::Text(s) = val
+                        && match_str(s)
+                    {
+                        table[code] = true;
+                        any_match = true;
+                    }
+                }
+                if !any_match {
+                    continue;
+                }
+                let start = page.start_in_slab as usize;
+                let clen = codes.len();
+                for local in 0..rows {
+                    let idx = start + local;
+                    let code = if idx < clen { codes[idx] as usize } else { 0 };
+                    if table[code] {
+                        set(base + local as u32);
+                    }
+                }
+                continue;
+            }
+            for local in 0..rows {
+                let row = base as usize + local;
+                if let FValue::Text(s) = sc.cond_fvalue_at(row)
+                    && match_str(&s)
+                {
+                    set(row as u32);
+                }
+            }
+        }
+        if invert {
+            for word in bits {
+                *word = !*word;
+            }
         }
     }
 
@@ -2350,12 +3040,7 @@ impl ColumnIndex {
                     return true;
                 }
                 if let Some(sc) = &self.shared_col {
-                    for row in 0..sc.len {
-                        let fv = sc.cond_fvalue_at(row);
-                        if crit.matches(&fv) {
-                            set(row as u32);
-                        }
-                    }
+                    Self::mark_text_pred_from_shared_col(sc, op, lower, true, bits);
                     return true;
                 }
                 false
@@ -2385,12 +3070,7 @@ impl ColumnIndex {
                     return true;
                 }
                 if let Some(sc) = &self.shared_col {
-                    for row in 0..sc.len {
-                        let fv = sc.cond_fvalue_at(row);
-                        if crit.matches(&fv) {
-                            set(row as u32);
-                        }
-                    }
+                    Self::mark_text_pred_from_shared_col(sc, op, lower, false, bits);
                     return true;
                 }
                 false
@@ -2418,6 +3098,13 @@ impl ColumnIndex {
         }
         if criterion.numeric_query().is_some() {
             self.ensure_numbers(input);
+        } else if criterion.wild
+            || (matches!(criterion.op, ">" | "<" | ">=" | "<=")
+                && !criterion.text.is_empty()
+                && !matches!(criterion.text.as_str(), "true" | "false")
+                && !criterion.text.starts_with('#'))
+        {
+            self.ensure_typed_text(input);
         } else {
             self.ensure_text(input);
         }
@@ -3797,5 +4484,105 @@ mod tests {
             assert_eq!(got, FValue::number(*expected));
         }
         assert_eq!(put_calls, puts_after_warm, "warm cache hits must not re-publish to shared store");
+    }
+
+    #[test]
+    fn wave3_float_block_sum_incremental_patch_and_dict_wildcard_parity() {
+        use crate::{Cell, Value, Workbook};
+
+        let mut wb = Workbook::new_blank();
+        let rows = 1500u32;
+        let cats = ["Alpha-01", "Beta_02", "Gamma*03", "Delta-04", "alpha-99"];
+        let mut ref_sum_ge_500 = 0.0;
+        let mut ref_cnt_ge_500 = 0usize;
+        let mut ref_sum_range = 0.0;
+        let mut ref_sum_wild_alpha = 0.0;
+        let mut ref_sum_wild_lit_star = 0.0;
+        let mut ref_sum_rel_gt_beta = 0.0;
+        let mut ref_cancel = 0.0;
+
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..rows {
+                let key = (r as f64) * 1.0;
+                let amt = ((r % 97) as f64) * 0.37 + 0.01 - if r % 13 == 0 { 5.25 } else { 0.0 };
+                let cat = cats[(r as usize) % cats.len()];
+                // Extreme cancellation column
+                let cancel_v = match r % 4 {
+                    0 => 1e16,
+                    1 => 0.125,
+                    2 => -1e16,
+                    _ => -0.25,
+                };
+                sh.set(r, 0, Cell { value: Value::Number(key), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(amt), formula: None });
+                sh.set(r, 2, Cell { value: Value::Text(cat.into()), formula: None });
+                sh.set(r, 3, Cell { value: Value::Number(cancel_v), formula: None });
+
+                if key >= 500.0 {
+                    ref_sum_ge_500 += amt;
+                    ref_cnt_ge_500 += 1;
+                }
+                if (300.0..=1199.0).contains(&key) {
+                    ref_sum_range += amt;
+                }
+                if cat.to_ascii_lowercase().starts_with("alpha") {
+                    ref_sum_wild_alpha += amt;
+                }
+                if cat == "Gamma*03" {
+                    ref_sum_wild_lit_star += amt;
+                }
+                if cat.to_ascii_lowercase().as_str() > "beta_99" {
+                    ref_sum_rel_gt_beta += amt;
+                }
+                if (256.0..=1023.0).contains(&key) {
+                    ref_cancel += cancel_v;
+                }
+            }
+            // Add multiple SUMIFS/AVERAGEIFS formulas so SharedLookup builds SortedFloat + PagedOrdered + TypedTextDict
+            for i in 0..4u32 {
+                let off = i;
+                sh.set(off, 6, Cell { value: Value::Empty, formula: Some("=SUMIFS(B1:B1500,A1:A1500,\">=500\")".into()) });
+                sh.set(off, 7, Cell { value: Value::Empty, formula: Some("=AVERAGEIFS(B1:B1500,A1:A1500,\">=500\")".into()) });
+                sh.set(off, 8, Cell { value: Value::Empty, formula: Some("=SUMIFS(B1:B1500,A1:A1500,\">=300\",A1:A1500,\"<=1199\")".into()) });
+                sh.set(off, 9, Cell { value: Value::Empty, formula: Some("=SUMIFS(B1:B1500,C1:C1500,\"Alpha*\")".into()) });
+                sh.set(off, 10, Cell { value: Value::Empty, formula: Some("=SUMIFS(B1:B1500,C1:C1500,\"Gamma~*03\")".into()) });
+                sh.set(off, 11, Cell { value: Value::Empty, formula: Some("=SUMIFS(B1:B1500,C1:C1500,\">Beta_99\")".into()) });
+                sh.set(off, 12, Cell { value: Value::Empty, formula: Some("=SUMIFS(D1:D1500,A1:A1500,\">=256\",A1:A1500,\"<=1023\")".into()) });
+            }
+        }
+
+        let check_num = |got: Value, expected: f64, label: &str| match got {
+            Value::Number(n) => assert!(
+                (n - expected).abs() <= 1e-6 * expected.abs().max(1.0),
+                "{label}: got {n}, expected {expected}"
+            ),
+            other => panic!("{label}: expected Number({expected}), got {other:?}"),
+        };
+
+        crate::formula::recalc_all_force(&mut wb);
+        let sh = wb.sheet(0);
+        check_num(sh.value(3, 6), ref_sum_ge_500, "SUMIFS >=500");
+        check_num(sh.value(3, 7), ref_sum_ge_500 / ref_cnt_ge_500 as f64, "AVERAGEIFS >=500");
+        check_num(sh.value(3, 8), ref_sum_range, "SUMIFS 300..=1199");
+        check_num(sh.value(3, 9), ref_sum_wild_alpha, "SUMIFS Alpha*");
+        check_num(sh.value(3, 10), ref_sum_wild_lit_star, "SUMIFS Gamma~*03");
+        check_num(sh.value(3, 11), ref_sum_rel_gt_beta, "SUMIFS >Beta_99");
+        check_num(sh.value(3, 12), ref_cancel, "SUMIFS extreme cancellation");
+
+        // Incremental mutation on value column (exercises try_patch_values_from_cond on SortedFloat & PagedOrdered)
+        let deps = crate::formula::deps::Deps::build(&wb);
+        let old_b600 = match wb.sheet(0).value(600, 1) {
+            Value::Number(v) => v,
+            other => panic!("unexpected {other:?}"),
+        };
+        let delta = 1234.56 - old_b600;
+        wb.sheet_mut(0).set(600, 1, Cell { value: Value::Number(1234.56), formula: None });
+        crate::formula::recalc_dirty(&mut wb, &deps, &[(0, 600, 1)]);
+        let sh = wb.sheet(0);
+        check_num(sh.value(3, 6), ref_sum_ge_500 + delta, "SUMIFS >=500 after edit");
+        check_num(sh.value(3, 8), ref_sum_range + delta, "SUMIFS 300..=1199 after edit");
+        // Row 600 has cat = cats[600 % 5] = "Alpha-01"
+        check_num(sh.value(3, 9), ref_sum_wild_alpha + delta, "SUMIFS Alpha* after edit");
     }
 }

@@ -546,6 +546,1000 @@ impl Calc<'_> {
             }
         }
     }
+}
+
+const CHUNK_MAX: usize = crate::store::PAGE_ROWS as usize;
+
+#[inline]
+fn chunk_valid_mask(n: usize) -> [u64; 4] {
+    debug_assert!(n <= CHUNK_MAX);
+    let mut m = [0u64; 4];
+    for w in 0..4 {
+        let bit_lo = w * 64;
+        if bit_lo >= n {
+            break;
+        }
+        let rem = n - bit_lo;
+        m[w] = if rem >= 64 { !0u64 } else { (1u64 << rem) - 1 };
+    }
+    m
+}
+
+#[inline]
+fn mask_and(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
+}
+
+#[inline]
+fn mask_is_zero(m: [u64; 4]) -> bool {
+    (m[0] | m[1] | m[2] | m[3]) == 0
+}
+
+#[inline]
+fn mask_count(m: [u64; 4]) -> u32 {
+    m[0].count_ones() + m[1].count_ones() + m[2].count_ones() + m[3].count_ones()
+}
+
+#[inline]
+fn shift_present_mask(present: &[u64; 4], s_off: usize, n: usize) -> [u64; 4] {
+    if s_off == 0 {
+        return mask_and(*present, chunk_valid_mask(n));
+    }
+    let word_shift = s_off >> 6;
+    let bit_shift = s_off & 63;
+    let mut out = [0u64; 4];
+    for w in 0..4 {
+        let src = w + word_shift;
+        if src >= 4 {
+            break;
+        }
+        let lo = present[src] >> bit_shift;
+        let hi = if bit_shift != 0 && src + 1 < 4 {
+            present[src + 1] << (64 - bit_shift)
+        } else {
+            0
+        };
+        out[w] = lo | hi;
+    }
+    mask_and(out, chunk_valid_mask(n))
+}
+
+#[inline]
+fn cmp_f64_excel(x: f64, y: f64) -> std::cmp::Ordering {
+    let scale = x.abs().max(y.abs());
+    let both_exact_int = x.fract() == 0.0 && y.fract() == 0.0;
+    if !both_exact_int && scale > 0.0 && (x - y).abs() <= scale * (2.0 * f64::EPSILON) {
+        std::cmp::Ordering::Equal
+    } else {
+        x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
+#[inline]
+fn cmp_ord_matches(op: BinOp, ord: std::cmp::Ordering) -> bool {
+    use std::cmp::Ordering::*;
+    match op {
+        BinOp::Eq => ord == Equal,
+        BinOp::Ne => ord != Equal,
+        BinOp::Lt => ord == Less,
+        BinOp::Le => ord != Greater,
+        BinOp::Gt => ord == Greater,
+        _ => ord != Less,
+    }
+}
+
+fn sparse_expr_depth(expr: &SparseVecExpr) -> usize {
+    match expr {
+        SparseVecExpr::ColRange { .. }
+        | SparseVecExpr::RowSeq { .. }
+        | SparseVecExpr::Scalar(_) => 1,
+        SparseVecExpr::Unary { inner, .. } => 1 + sparse_expr_depth(inner),
+        SparseVecExpr::Binary { left, right, .. } => {
+            1 + sparse_expr_depth(left).max(sparse_expr_depth(right))
+        }
+    }
+}
+
+enum ChunkVal {
+    AllEmpty,
+    Scalar(FValue),
+    /// Boolean vector (bit = true/false); ignored as 0 at top-level SUMPRODUCT, coerced to 1/0 in arithmetic.
+    BoolMask([u64; 4]),
+    /// Numeric 1.0 where bit=1, 0.0 where bit=0 (guaranteed finite, error-free).
+    ZeroOneMask([u64; 4]),
+    /// Numeric -1.0 where bit=1, 0.0 where bit=0 (guaranteed finite, error-free).
+    NegZeroOneMask([u64; 4]),
+    /// Every element `0..n` is a finite `FValue::Number`.
+    AllNums([f64; CHUNK_MAX]),
+    /// Elements with `present` bit=1 are finite `FValue::Number(vals[i])`; bit=0 are `FValue::Empty` (`vals[i] == 0.0`).
+    SparseNums {
+        vals: [f64; CHUNK_MAX],
+        present: [u64; 4],
+    },
+    /// General fallback for mixed/text/error/cross-page chunks (len == n <= 256).
+    Mixed(Vec<FValue>),
+}
+
+impl ChunkVal {
+    #[inline]
+    fn get_fvalue(&self, i: usize) -> FValue {
+        match self {
+            ChunkVal::AllEmpty => FValue::Empty,
+            ChunkVal::Scalar(s) => s.clone(),
+            ChunkVal::BoolMask(m) => FValue::Bool((m[i >> 6] & (1u64 << (i & 63))) != 0),
+            ChunkVal::ZeroOneMask(m) => {
+                FValue::Number(if (m[i >> 6] & (1u64 << (i & 63))) != 0 { 1.0 } else { 0.0 })
+            }
+            ChunkVal::NegZeroOneMask(m) => {
+                FValue::Number(if (m[i >> 6] & (1u64 << (i & 63))) != 0 { -1.0 } else { 0.0 })
+            }
+            ChunkVal::AllNums(vals) => FValue::Number(vals[i]),
+            ChunkVal::SparseNums { vals, present } => {
+                if (present[i >> 6] & (1u64 << (i & 63))) != 0 {
+                    FValue::Number(vals[i])
+                } else {
+                    FValue::Empty
+                }
+            }
+            ChunkVal::Mixed(v) => v[i].clone(),
+        }
+    }
+
+    #[inline]
+    fn is_guaranteed_numeric_coercible(&self) -> bool {
+        match self {
+            ChunkVal::AllEmpty
+            | ChunkVal::BoolMask(_)
+            | ChunkVal::ZeroOneMask(_)
+            | ChunkVal::NegZeroOneMask(_)
+            | ChunkVal::AllNums(_)
+            | ChunkVal::SparseNums { .. } => true,
+            ChunkVal::Scalar(v) => {
+                matches!(v, FValue::Empty | FValue::Bool(_))
+                    || matches!(v, FValue::Number(x) if x.is_finite())
+            }
+            ChunkVal::Mixed(_) => false,
+        }
+    }
+
+    /// Top-level SUMPRODUCT element value (`Error -> Err`, `Number(n) -> Ok(n)`, others -> `Ok(0.0)`).
+    #[inline]
+    fn sumproduct_cell_num(&self, i: usize) -> Result<f64, ErrKind> {
+        match self {
+            ChunkVal::AllEmpty | ChunkVal::BoolMask(_) => Ok(0.0),
+            ChunkVal::Scalar(v) => match v {
+                FValue::Error(e) => Err(*e),
+                FValue::Number(x) => Ok(*x),
+                _ => Ok(0.0),
+            },
+            ChunkVal::ZeroOneMask(m) => {
+                Ok(if (m[i >> 6] & (1u64 << (i & 63))) != 0 { 1.0 } else { 0.0 })
+            }
+            ChunkVal::NegZeroOneMask(m) => {
+                Ok(if (m[i >> 6] & (1u64 << (i & 63))) != 0 { -1.0 } else { 0.0 })
+            }
+            ChunkVal::AllNums(vals) | ChunkVal::SparseNums { vals, .. } => Ok(vals[i]),
+            ChunkVal::Mixed(v) => match &v[i] {
+                FValue::Error(e) => Err(*e),
+                FValue::Number(x) => Ok(*x),
+                _ => Ok(0.0),
+            },
+        }
+    }
+}
+
+fn eval_chunk_unary(kind: SparseUnary, val: ChunkVal, n: usize) -> ChunkVal {
+    match val {
+        ChunkVal::AllEmpty => ChunkVal::Scalar(eval_sparse_unary(kind, &FValue::Empty)),
+        ChunkVal::Scalar(v) => ChunkVal::Scalar(eval_sparse_unary(kind, &v)),
+        ChunkVal::BoolMask(m) | ChunkVal::ZeroOneMask(m) => match kind {
+            SparseUnary::Pos => ChunkVal::ZeroOneMask(m),
+            SparseUnary::Neg => ChunkVal::NegZeroOneMask(m),
+            SparseUnary::Percent => {
+                let mut vals = [0.0f64; CHUNK_MAX];
+                for w in 0..4 {
+                    let mut bits = m[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        vals[w * 64 + tz] = 0.01;
+                    }
+                }
+                ChunkVal::AllNums(vals)
+            }
+        },
+        ChunkVal::NegZeroOneMask(m) => match kind {
+            SparseUnary::Pos => ChunkVal::NegZeroOneMask(m),
+            SparseUnary::Neg => ChunkVal::ZeroOneMask(m),
+            SparseUnary::Percent => {
+                let mut vals = [0.0f64; CHUNK_MAX];
+                for w in 0..4 {
+                    let mut bits = m[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        vals[w * 64 + tz] = -0.01;
+                    }
+                }
+                ChunkVal::AllNums(vals)
+            }
+        },
+        ChunkVal::AllNums(mut vals) | ChunkVal::SparseNums { mut vals, .. } => match kind {
+            SparseUnary::Pos => ChunkVal::AllNums(vals),
+            SparseUnary::Neg => {
+                for x in &mut vals[..n] {
+                    *x = if *x == 0.0 { 0.0 } else { -*x };
+                }
+                ChunkVal::AllNums(vals)
+            }
+            SparseUnary::Percent => {
+                for x in &mut vals[..n] {
+                    let y = *x / 100.0;
+                    *x = if y == 0.0 { 0.0 } else { y };
+                }
+                ChunkVal::AllNums(vals)
+            }
+        },
+        ChunkVal::Mixed(mut vec) => {
+            for v in &mut vec {
+                *v = eval_sparse_unary(kind, v);
+            }
+            ChunkVal::Mixed(vec)
+        }
+    }
+}
+
+fn eval_chunk_mul(lhs: ChunkVal, rhs: ChunkVal, n: usize) -> ChunkVal {
+    match (lhs, rhs) {
+        (
+            ChunkVal::BoolMask(a) | ChunkVal::ZeroOneMask(a),
+            ChunkVal::BoolMask(b) | ChunkVal::ZeroOneMask(b),
+        ) => ChunkVal::ZeroOneMask(mask_and(a, b)),
+        (
+            ChunkVal::NegZeroOneMask(a),
+            ChunkVal::BoolMask(b) | ChunkVal::ZeroOneMask(b),
+        )
+        | (
+            ChunkVal::BoolMask(b) | ChunkVal::ZeroOneMask(b),
+            ChunkVal::NegZeroOneMask(a),
+        ) => ChunkVal::NegZeroOneMask(mask_and(a, b)),
+        (ChunkVal::NegZeroOneMask(a), ChunkVal::NegZeroOneMask(b)) => {
+            ChunkVal::ZeroOneMask(mask_and(a, b))
+        }
+        (
+            ChunkVal::BoolMask(m) | ChunkVal::ZeroOneMask(m),
+            ChunkVal::AllNums(mut vals) | ChunkVal::SparseNums { mut vals, .. },
+        )
+        | (
+            ChunkVal::AllNums(mut vals) | ChunkVal::SparseNums { mut vals, .. },
+            ChunkVal::BoolMask(m) | ChunkVal::ZeroOneMask(m),
+        ) => {
+            if mask_is_zero(m) {
+                return ChunkVal::Scalar(FValue::Number(0.0));
+            }
+            let valid = chunk_valid_mask(n);
+            if m == valid {
+                return ChunkVal::AllNums(vals);
+            }
+            for w in 0..4 {
+                let mut zero_bits = (!m[w]) & valid[w];
+                while zero_bits != 0 {
+                    let tz = zero_bits.trailing_zeros() as usize;
+                    zero_bits &= zero_bits - 1;
+                    vals[w * 64 + tz] = 0.0;
+                }
+            }
+            ChunkVal::AllNums(vals)
+        }
+        (
+            ChunkVal::NegZeroOneMask(m),
+            ChunkVal::AllNums(vals) | ChunkVal::SparseNums { vals, .. },
+        )
+        | (
+            ChunkVal::AllNums(vals) | ChunkVal::SparseNums { vals, .. },
+            ChunkVal::NegZeroOneMask(m),
+        ) => {
+            if mask_is_zero(m) {
+                return ChunkVal::Scalar(FValue::Number(0.0));
+            }
+            let mut out = [0.0f64; CHUNK_MAX];
+            for w in 0..4 {
+                let mut bits = m[w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let idx = w * 64 + tz;
+                    let v = -vals[idx];
+                    out[idx] = if v == 0.0 { 0.0 } else { v };
+                }
+            }
+            ChunkVal::AllNums(out)
+        }
+        (
+            ChunkVal::AllNums(a) | ChunkVal::SparseNums { vals: a, .. },
+            ChunkVal::AllNums(b) | ChunkVal::SparseNums { vals: b, .. },
+        ) => {
+            let mut out = [0.0f64; CHUNK_MAX];
+            let mut all_finite = true;
+            for i in 0..n {
+                let p = a[i] * b[i];
+                if !p.is_finite() {
+                    all_finite = false;
+                    break;
+                }
+                out[i] = if p == 0.0 { 0.0 } else { p };
+            }
+            if all_finite {
+                ChunkVal::AllNums(out)
+            } else {
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    v.push(FValue::number(a[i] * b[i]));
+                }
+                ChunkVal::Mixed(v)
+            }
+        }
+        (ChunkVal::AllEmpty, other) if other.is_guaranteed_numeric_coercible() => {
+            ChunkVal::Scalar(FValue::Number(0.0))
+        }
+        (other, ChunkVal::AllEmpty) if other.is_guaranteed_numeric_coercible() => {
+            ChunkVal::Scalar(FValue::Number(0.0))
+        }
+        (ChunkVal::Scalar(s), other) if matches!(s, FValue::Empty | FValue::Bool(false)) && other.is_guaranteed_numeric_coercible() => {
+            ChunkVal::Scalar(FValue::Number(0.0))
+        }
+        (other, ChunkVal::Scalar(s)) if matches!(s, FValue::Empty | FValue::Bool(false)) && other.is_guaranteed_numeric_coercible() => {
+            ChunkVal::Scalar(FValue::Number(0.0))
+        }
+        (ChunkVal::Scalar(FValue::Number(x)), other) if x == 0.0 && other.is_guaranteed_numeric_coercible() => {
+            ChunkVal::Scalar(FValue::Number(0.0))
+        }
+        (other, ChunkVal::Scalar(FValue::Number(x))) if x == 0.0 && other.is_guaranteed_numeric_coercible() => {
+            ChunkVal::Scalar(FValue::Number(0.0))
+        }
+        (ChunkVal::Scalar(FValue::Number(x)), ChunkVal::BoolMask(m) | ChunkVal::ZeroOneMask(m))
+        | (ChunkVal::BoolMask(m) | ChunkVal::ZeroOneMask(m), ChunkVal::Scalar(FValue::Number(x)))
+            if x.is_finite() =>
+        {
+            if x == 1.0 {
+                ChunkVal::ZeroOneMask(m)
+            } else if x == -1.0 {
+                ChunkVal::NegZeroOneMask(m)
+            } else {
+                let mut vals = [0.0f64; CHUNK_MAX];
+                for w in 0..4 {
+                    let mut bits = m[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        vals[w * 64 + tz] = x;
+                    }
+                }
+                ChunkVal::AllNums(vals)
+            }
+        }
+        (ChunkVal::Scalar(FValue::Bool(true)), ChunkVal::BoolMask(m) | ChunkVal::ZeroOneMask(m))
+        | (ChunkVal::BoolMask(m) | ChunkVal::ZeroOneMask(m), ChunkVal::Scalar(FValue::Bool(true))) => {
+            ChunkVal::ZeroOneMask(m)
+        }
+        (ChunkVal::Scalar(lv), ChunkVal::Scalar(rv)) => {
+            ChunkVal::Scalar(bin_scalar(BinOp::Mul, &lv, &rv))
+        }
+        (l, r) => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(bin_scalar(BinOp::Mul, &l.get_fvalue(i), &r.get_fvalue(i)));
+            }
+            ChunkVal::Mixed(out)
+        }
+    }
+}
+
+fn eval_chunk_binary(op: BinOp, lhs: ChunkVal, rhs: ChunkVal, n: usize) -> ChunkVal {
+    if op == BinOp::Mul {
+        return eval_chunk_mul(lhs, rhs, n);
+    }
+    if let (ChunkVal::Scalar(lv), ChunkVal::Scalar(rv)) = (&lhs, &rhs) {
+        return ChunkVal::Scalar(bin_scalar(op, lv, rv));
+    }
+    if matches!(op, BinOp::Add | BinOp::Sub)
+        && let (
+            ChunkVal::AllNums(a) | ChunkVal::SparseNums { vals: a, .. },
+            ChunkVal::AllNums(b) | ChunkVal::SparseNums { vals: b, .. },
+        ) = (&lhs, &rhs)
+    {
+        let mut out = [0.0f64; CHUNK_MAX];
+        let mut all_finite = true;
+        for i in 0..n {
+            let v = if op == BinOp::Add { a[i] + b[i] } else { a[i] - b[i] };
+            if !v.is_finite() {
+                all_finite = false;
+                break;
+            }
+            out[i] = if v == 0.0 { 0.0 } else { v };
+        }
+        if all_finite {
+            return ChunkVal::AllNums(out);
+        }
+    }
+    if op == BinOp::Add
+        && let (
+            ChunkVal::BoolMask(a) | ChunkVal::ZeroOneMask(a),
+            ChunkVal::BoolMask(b) | ChunkVal::ZeroOneMask(b),
+        ) = (&lhs, &rhs)
+    {
+        // `(cond1) + (cond2)` (common OR pattern in SUMPRODUCT): if disjoint -> ZeroOneMask, else AllNums (0/1/2).
+        let overlap = mask_and(*a, *b);
+        if mask_is_zero(overlap) {
+            return ChunkVal::ZeroOneMask([a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]);
+        }
+        let mut out = [0.0f64; CHUNK_MAX];
+        for w in 0..4 {
+            let mut bits = a[w] | b[w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let bit = 1u64 << tz;
+                let v = f64::from(u8::from((a[w] & bit) != 0) + u8::from((b[w] & bit) != 0));
+                out[w * 64 + tz] = v;
+            }
+        }
+        return ChunkVal::AllNums(out);
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(bin_scalar(op, &lhs.get_fvalue(i), &rhs.get_fvalue(i)));
+    }
+    ChunkVal::Mixed(out)
+}
+
+impl Calc<'_> {
+    fn eval_col_cmp_scalar_chunk(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        col: u32,
+        op: BinOp,
+        scalar: &FValue,
+        scalar_on_left: bool,
+        base_off: usize,
+        n: usize,
+    ) -> Option<ChunkVal> {
+        if matches!(scalar, FValue::Array(_) | FValue::Lambda(_)) {
+            return None;
+        }
+        if matches!(scalar, FValue::Error(_)) && scalar_on_left {
+            return Some(ChunkVal::Scalar(scalar.clone()));
+        }
+        let abs_start = r1 + base_off as u32;
+        let abs_end = abs_start + n as u32 - 1;
+        let p0 = abs_start / crate::store::PAGE_ROWS;
+        let p1 = abs_end / crate::store::PAGE_ROWS;
+        if p0 != p1 {
+            return None;
+        }
+        let s_off = (abs_start & (crate::store::PAGE_ROWS - 1)) as usize;
+        let e_off = s_off + n;
+        let slab = self
+            .wb
+            .sheets
+            .get(sheet_idx)?
+            .cells()
+            .page(p0)
+            .and_then(|p| p.cols.get(col))
+            .map(std::sync::Arc::as_ref);
+
+        let cmp_op = if scalar_on_left { flip_cmp_op(op) } else { op };
+        match slab {
+            None => {
+                if matches!(scalar, FValue::Error(_)) {
+                    return Some(ChunkVal::Scalar(scalar.clone()));
+                }
+                let res = bin_scalar(cmp_op, &FValue::Empty, scalar);
+                Some(ChunkVal::Scalar(res))
+            }
+            Some(crate::store::ColSlab::Numbers(ns)) => {
+                if matches!(scalar, FValue::Error(_)) {
+                    return Some(ChunkVal::Scalar(scalar.clone()));
+                }
+                let valid = chunk_valid_mask(n);
+                match scalar {
+                    FValue::Number(_) | FValue::Empty => {
+                        let is_empty_rhs = matches!(scalar, FValue::Empty);
+                        let rhs_num = match scalar {
+                            FValue::Number(x) => *x,
+                            _ => 0.0,
+                        };
+                        if !rhs_num.is_finite() {
+                            return None;
+                        }
+                        let empty_match = cmp_ord_matches(
+                            cmp_op,
+                            if is_empty_rhs {
+                                std::cmp::Ordering::Equal
+                            } else {
+                                0.0_f64.partial_cmp(&rhs_num).unwrap_or(std::cmp::Ordering::Equal)
+                            },
+                        );
+                        let mut bits = [0u64; 4];
+                        if crate::store::NumberSlab::all_present_in(&ns.present, s_off, n) {
+                            let slice = &ns.values[s_off..e_off];
+                            for (i, &v) in slice.iter().enumerate() {
+                                if !v.is_finite() {
+                                    return None;
+                                }
+                                let ord = if is_empty_rhs {
+                                    v.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+                                } else {
+                                    cmp_f64_excel(v, rhs_num)
+                                };
+                                if cmp_ord_matches(cmp_op, ord) {
+                                    bits[i >> 6] |= 1u64 << (i & 63);
+                                }
+                            }
+                        } else {
+                            let present = shift_present_mask(&ns.present, s_off, n);
+                            for i in 0..n {
+                                let matched = if (present[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                    let v = ns.values[s_off + i];
+                                    if !v.is_finite() {
+                                        return None;
+                                    }
+                                    let ord = if is_empty_rhs {
+                                        v.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+                                    } else {
+                                        cmp_f64_excel(v, rhs_num)
+                                    };
+                                    cmp_ord_matches(cmp_op, ord)
+                                } else {
+                                    empty_match
+                                };
+                                if matched {
+                                    bits[i >> 6] |= 1u64 << (i & 63);
+                                }
+                            }
+                        }
+                        Some(ChunkVal::BoolMask(bits))
+                    }
+                    FValue::Text(_) | FValue::Bool(_) => {
+                        let num_match =
+                            matches!(bin_scalar(cmp_op, &FValue::Number(0.0), scalar), FValue::Bool(true));
+                        let empty_match =
+                            matches!(bin_scalar(cmp_op, &FValue::Empty, scalar), FValue::Bool(true));
+                        if num_match == empty_match {
+                            return Some(ChunkVal::Scalar(FValue::Bool(num_match)));
+                        }
+                        let present = shift_present_mask(&ns.present, s_off, n);
+                        let bits = if num_match {
+                            present
+                        } else {
+                            [
+                                (!present[0]) & valid[0],
+                                (!present[1]) & valid[1],
+                                (!present[2]) & valid[2],
+                                (!present[3]) & valid[3],
+                            ]
+                        };
+                        Some(ChunkVal::BoolMask(bits))
+                    }
+                    _ => None,
+                }
+            }
+            Some(crate::store::ColSlab::Values(vs)) => {
+                let (codes, dict) = vs.dict_text()?;
+                if matches!(scalar, FValue::Error(_)) {
+                    return Some(ChunkVal::Scalar(scalar.clone()));
+                }
+                let mut table = [false; 129];
+                let dlen = dict.len().min(129);
+                for (code, val) in dict.iter().enumerate().take(dlen) {
+                    let fv = to_fvalue(val);
+                    table[code] = matches!(bin_scalar(cmp_op, &fv, scalar), FValue::Bool(true));
+                }
+                let mut bits = [0u64; 4];
+                let clen = codes.len();
+                for i in 0..n {
+                    let ro = s_off + i;
+                    let code = if ro < clen { codes[ro] as usize } else { 0 };
+                    if table[code] {
+                        bits[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+                Some(ChunkVal::BoolMask(bits))
+            }
+            Some(crate::store::ColSlab::Mixed(_)) => None,
+        }
+    }
+
+    fn eval_col_range_chunk(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        col: u32,
+        base_off: usize,
+        n: usize,
+    ) -> ChunkVal {
+        let abs_start = r1 + base_off as u32;
+        let abs_end = abs_start + n as u32 - 1;
+        let p0 = abs_start / crate::store::PAGE_ROWS;
+        let p1 = abs_end / crate::store::PAGE_ROWS;
+        if p0 == p1
+            && let Some(sheet) = self.wb.sheets.get(sheet_idx)
+        {
+            let s_off = (abs_start & (crate::store::PAGE_ROWS - 1)) as usize;
+            let e_off = s_off + n;
+            match sheet.cells().page(p0).and_then(|p| p.cols.get(col)).map(std::sync::Arc::as_ref) {
+                None => return ChunkVal::AllEmpty,
+                Some(crate::store::ColSlab::Numbers(ns)) => {
+                    let mut vals = [0.0f64; CHUNK_MAX];
+                    if crate::store::NumberSlab::all_present_in(&ns.present, s_off, n) {
+                        let slice = &ns.values[s_off..e_off];
+                        if slice.iter().all(|v| v.is_finite()) {
+                            vals[..n].copy_from_slice(slice);
+                            return ChunkVal::AllNums(vals);
+                        }
+                    } else {
+                        let present = shift_present_mask(&ns.present, s_off, n);
+                        if mask_is_zero(present) {
+                            return ChunkVal::AllEmpty;
+                        }
+                        let mut all_finite = true;
+                        for w in 0..4 {
+                            let mut bits = present[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let i = w * 64 + tz;
+                                let v = ns.values[s_off + i];
+                                if !v.is_finite() {
+                                    all_finite = false;
+                                    break;
+                                }
+                                vals[i] = v;
+                            }
+                            if !all_finite {
+                                break;
+                            }
+                        }
+                        if all_finite {
+                            return ChunkVal::SparseNums { vals, present };
+                        }
+                    }
+                }
+                Some(crate::store::ColSlab::Values(vs)) => {
+                    let mut out = vec![FValue::Empty; n];
+                    if let Some((codes, dict)) = vs.dict_text() {
+                        let clen = codes.len();
+                        for (i, dst) in out.iter_mut().enumerate() {
+                            let ro = s_off + i;
+                            let code = if ro < clen { codes[ro] as usize } else { 0 };
+                            if code != 0 {
+                                *dst = to_fvalue(&dict[code]);
+                            }
+                        }
+                    } else {
+                        vs.for_each_occupied_in(s_off, e_off, |ro, v| {
+                            out[ro - s_off] = to_fvalue(v);
+                        });
+                    }
+                    return ChunkVal::Mixed(out);
+                }
+                Some(crate::store::ColSlab::Mixed(cs)) if !cs.has_formula_in(s_off, e_off) => {
+                    let mut out = vec![FValue::Empty; n];
+                    cs.for_each_occupied_in(s_off, e_off, |ro, cell| {
+                        out[ro - s_off] = to_fvalue(&cell.value);
+                    });
+                    return ChunkVal::Mixed(out);
+                }
+                Some(crate::store::ColSlab::Mixed(_)) => {}
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = self.cell_value(sheet_idx, abs_start + i as u32, col).scalar();
+            if self.requested.is_some() {
+                return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+            }
+            out.push(v);
+        }
+        ChunkVal::Mixed(out)
+    }
+
+    fn eval_sparse_chunk(&mut self, expr: &SparseVecExpr, base_off: usize, n: usize) -> ChunkVal {
+        match expr {
+            SparseVecExpr::ColRange { sheet, r1, col } => {
+                self.eval_col_range_chunk(*sheet, *r1, *col, base_off, n)
+            }
+            SparseVecExpr::RowSeq { r1 } => {
+                let mut vals = [0.0f64; CHUNK_MAX];
+                let start = *r1 as usize + base_off + 1;
+                for (i, dst) in vals[..n].iter_mut().enumerate() {
+                    *dst = (start + i) as f64;
+                }
+                ChunkVal::AllNums(vals)
+            }
+            SparseVecExpr::Scalar(v) => ChunkVal::Scalar(v.clone()),
+            SparseVecExpr::Unary { kind, inner } => {
+                let v = self.eval_sparse_chunk(inner, base_off, n);
+                if self.requested.is_some() {
+                    return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+                }
+                eval_chunk_unary(*kind, v, n)
+            }
+            SparseVecExpr::Binary { op, left, right } => {
+                if matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                ) {
+                    match (left.as_ref(), right.as_ref()) {
+                        (
+                            SparseVecExpr::ColRange { sheet, r1, col },
+                            SparseVecExpr::Scalar(s),
+                        ) => {
+                            if let Some(cv) = self.eval_col_cmp_scalar_chunk(
+                                *sheet, *r1, *col, *op, s, false, base_off, n,
+                            ) {
+                                return cv;
+                            }
+                        }
+                        (
+                            SparseVecExpr::Scalar(s),
+                            SparseVecExpr::ColRange { sheet, r1, col },
+                        ) => {
+                            if let Some(cv) = self.eval_col_cmp_scalar_chunk(
+                                *sheet, *r1, *col, *op, s, true, base_off, n,
+                            ) {
+                                return cv;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let lv = self.eval_sparse_chunk(left, base_off, n);
+                if self.requested.is_some() {
+                    return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+                }
+                let rv = self.eval_sparse_chunk(right, base_off, n);
+                if self.requested.is_some() {
+                    return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+                }
+                eval_chunk_binary(*op, lv, rv, n)
+            }
+        }
+    }
+
+    /// 256-row page-chunked streaming evaluator for conditional / expression `SUMPRODUCT`
+    /// (e.g. `=SUMPRODUCT((A2:A200000=E2)*(B2:B200000>100)*C2:C200000)` and `>=3` args)
+    /// avoiding full-column `Vec<FValue>` materialization regardless of fill density.
+    pub(super) fn try_chunked_sumproduct(&mut self, nodes: &[Node], si: usize) -> Option<FValue> {
+        if nodes.is_empty() || self.requested.is_some() {
+            return None;
+        }
+        let (len, cols) = self.node_uncropped_dims(&nodes[0], si)?;
+        if cols != 1 || len <= 256 {
+            return None;
+        }
+        for node in nodes {
+            if self.node_uncropped_dims(node, si) != Some((len, 1)) {
+                return None;
+            }
+            let (has_vec, has_row_seq) = self.sparse_vec_shape(node, si, len, false)?;
+            if !has_vec || has_row_seq {
+                return None;
+            }
+        }
+        let mut exprs = Vec::with_capacity(nodes.len());
+        let mut leaves = Vec::new();
+        for node in nodes {
+            let expr = self.build_sparse_vec_expr(node, si, len, false)?;
+            if sparse_expr_depth(&expr) > 32 {
+                return None;
+            }
+            collect_col_leaves(&expr, &mut leaves);
+            exprs.push(expr);
+        }
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if leaves.is_empty() {
+            return None;
+        }
+        // Compute active prefix length so whole-column refs (`A:A`) skip trailing empty rows in O(1).
+        let mut active_len = 0usize;
+        for &(sheet_idx, r1, col) in &leaves {
+            let max_r = self.col_max_row(sheet_idx, col);
+            if max_r >= r1 {
+                let leaf_active = ((max_r - r1) as usize + 1).min(len);
+                active_len = active_len.max(leaf_active);
+            }
+        }
+        let mut default_err: Option<ErrKind> = None;
+        let mut default_prod = 1.0f64;
+        for expr in &exprs {
+            match eval_sparse_empty(expr) {
+                FValue::Error(e) => {
+                    default_err = Some(e);
+                    break;
+                }
+                FValue::Number(x) => default_prod *= x,
+                _ => default_prod = 0.0,
+            }
+        }
+
+        // Align chunks to page boundaries of `leaves[0]` so every leaf with the same `r1 % 256`
+        // hits a single `Page` per chunk.
+        let lead_r1 = leaves[0].1;
+        let mut off = 0usize;
+        let mut chunk_idx = 0usize;
+        let mut total = 0.0f64;
+        let mut chunks: Vec<ChunkVal> = Vec::with_capacity(exprs.len());
+
+        while off < active_len {
+            if (chunk_idx & 31) == 31 && self.check_abort() {
+                return None;
+            }
+            chunk_idx += 1;
+            let page_rem = CHUNK_MAX - ((lead_r1 as usize + off) & (CHUNK_MAX - 1));
+            let n = page_rem.min(active_len - off);
+            chunks.clear();
+            for expr in &exprs {
+                let cv = self.eval_sparse_chunk(expr, off, n);
+                if self.requested.is_some() {
+                    return Some(FValue::Error(ErrKind::Ref));
+                }
+                chunks.push(cv);
+            }
+
+            let has_mixed_or_err = chunks.iter().any(|c| {
+                matches!(c, ChunkVal::Mixed(_) | ChunkVal::Scalar(FValue::Error(_)))
+            });
+
+            if has_mixed_or_err {
+                for i in 0..n {
+                    let mut prod = 1.0f64;
+                    for c in &chunks {
+                        match c.sumproduct_cell_num(i) {
+                            Ok(v) => prod *= v,
+                            Err(e) => return Some(FValue::Error(e)),
+                        }
+                    }
+                    total += prod;
+                }
+            } else {
+                let mut any_zero_chunk = false;
+                let mut mask = chunk_valid_mask(n);
+                let mut scale = 1.0f64;
+                let mut num_arrays: Vec<&[f64; CHUNK_MAX]> = Vec::new();
+                for c in &chunks {
+                    match c {
+                        ChunkVal::AllEmpty | ChunkVal::BoolMask(_) => {
+                            any_zero_chunk = true;
+                            break;
+                        }
+                        ChunkVal::Scalar(v) => match v {
+                            FValue::Number(x) => {
+                                scale *= *x;
+                                if scale == 0.0 {
+                                    any_zero_chunk = true;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                any_zero_chunk = true;
+                                break;
+                            }
+                        },
+                        ChunkVal::ZeroOneMask(m) => {
+                            mask = mask_and(mask, *m);
+                            if mask_is_zero(mask) {
+                                any_zero_chunk = true;
+                                break;
+                            }
+                        }
+                        ChunkVal::NegZeroOneMask(m) => {
+                            mask = mask_and(mask, *m);
+                            scale = -scale;
+                            if mask_is_zero(mask) {
+                                any_zero_chunk = true;
+                                break;
+                            }
+                        }
+                        ChunkVal::AllNums(vals) => {
+                            num_arrays.push(vals);
+                        }
+                        ChunkVal::SparseNums { vals, present } => {
+                            mask = mask_and(mask, *present);
+                            if mask_is_zero(mask) {
+                                any_zero_chunk = true;
+                                break;
+                            }
+                            num_arrays.push(vals);
+                        }
+                        ChunkVal::Mixed(_) => unreachable!(),
+                    }
+                }
+                if !any_zero_chunk {
+                    match num_arrays.as_slice() {
+                        [] => {
+                            total += f64::from(mask_count(mask)) * scale;
+                        }
+                        [a] => {
+                            if scale == 1.0 {
+                                for w in 0..4 {
+                                    let mut bits = mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        total += a[w * 64 + tz];
+                                    }
+                                }
+                            } else {
+                                for w in 0..4 {
+                                    let mut bits = mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        total += a[w * 64 + tz] * scale;
+                                    }
+                                }
+                            }
+                        }
+                        [a, b] => {
+                            if scale == 1.0 {
+                                for w in 0..4 {
+                                    let mut bits = mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let idx = w * 64 + tz;
+                                        total += a[idx] * b[idx];
+                                    }
+                                }
+                            } else {
+                                for w in 0..4 {
+                                    let mut bits = mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let idx = w * 64 + tz;
+                                        total += a[idx] * b[idx] * scale;
+                                    }
+                                }
+                            }
+                        }
+                        many => {
+                            for w in 0..4 {
+                                let mut bits = mask[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let idx = w * 64 + tz;
+                                    let mut prod = scale;
+                                    for arr in many {
+                                        prod *= arr[idx];
+                                    }
+                                    total += prod;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            off += n;
+        }
+
+        let empty_tail = len - active_len;
+        if empty_tail > 0 {
+            if let Some(de) = default_err {
+                return Some(FValue::Error(de));
+            }
+            if default_prod != 0.0 {
+                total += default_prod * (empty_tail as f64);
+            }
+        }
+        self.range_reads += active_len.saturating_mul(leaves.len());
+        Some(FValue::number(total))
+    }
 
     pub(super) fn try_sparse_sumproduct(&mut self, nodes: &[Node], si: usize) -> Option<FValue> {
         if nodes.is_empty() || self.requested.is_some() {
@@ -876,5 +1870,123 @@ impl Calc<'_> {
         self.crop_exact_rows = old_cap;
         self.crop_floor = old_floor;
         Some((args, dims))
+    }
+}
+
+#[cfg(test)]
+mod wave3_sumproduct_tests {
+    use super::super::*;
+    use crate::{Cell, Value, Workbook};
+
+    fn fcell(s: &str) -> Cell {
+        Cell {
+            value: Value::Empty,
+            formula: Some(s.into()),
+        }
+    }
+
+    fn num_eq(got: &Value, expected: f64) {
+        match got {
+            Value::Number(n) => assert!(
+                (n - expected).abs() <= 1e-7 * expected.abs().max(1.0),
+                "expected {expected}, got {n}"
+            ),
+            other => panic!("expected Number({expected}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sumproduct_chunked_and_streaming_parity_multi_range_errors_blanks_booleans() {
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        // Header row 0
+        sh.set(0, 0, Cell { value: Value::Text("Dept".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Qty".into()), formula: None });
+        sh.set(0, 2, Cell { value: Value::Text("Price".into()), formula: None });
+        sh.set(0, 3, Cell { value: Value::Text("Factor".into()), formula: None });
+        // Criteria cells in E2:E3
+        sh.set(1, 4, Cell { value: Value::Text("Sales".into()), formula: None });
+        sh.set(2, 4, Cell { value: Value::Text("Ops".into()), formula: None });
+
+        let depts = ["Sales", "Ops", "HR", "Fin"];
+        let mut ref_cond = 0.0;
+        let mut ref_or = 0.0;
+        let mut ref_three_cond = 0.0;
+        let mut ref_three_num = 0.0;
+
+        for r in 1..=620u32 {
+            let dept = depts[(r as usize) % depts.len()];
+            let qty = ((r % 30) as f64) * 10.0; // 0..290
+            let price = ((r % 17) as f64) * 1.25 + 0.5;
+            let factor = if r % 11 == 0 { 0.0 } else { ((r % 5) as f64) + 1.0 };
+
+            // Keep some intentional blanks / booleans / texts on rows 510..=520 to exercise Mixed slabs
+            if r == 515 {
+                sh.set(r, 0, Cell { value: Value::Text("Sales".into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Bool(true), formula: None }); // top-level 0 in SUMPRODUCT, >100 is true in Excel!
+                sh.set(r, 2, Cell { value: Value::Number(10.0), formula: None });
+                sh.set(r, 3, Cell { value: Value::Number(2.0), formula: None });
+                // In Excel, Bool > Number is TRUE, and in `*` Bool/true -> 1, while in top-level SUMPRODUCT Bool -> 0
+                ref_cond += 10.0; // ("Sales"="Sales") * (TRUE>100) * 10 = 1 * 1 * 10
+                ref_or += 10.0;
+                ref_three_cond += 10.0 * 2.0; // --(TRUE>=50) = 1 -> 1 * 10 * 2
+                // ref_three_num: top-level Bool in B515 is ignored (0.0)
+                continue;
+            }
+            if r == 516 {
+                // Blank row: dept="", qty=blank, price=blank
+                continue;
+            }
+            sh.set(r, 0, Cell { value: Value::Text(dept.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(qty), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number(price), formula: None });
+            if r % 11 != 0 {
+                sh.set(r, 3, Cell { value: Value::Number(factor), formula: None });
+            }
+
+            if dept == "Sales" && qty > 100.0 {
+                ref_cond += price;
+            }
+            if dept == "Sales" || dept == "Ops" {
+                ref_or += price;
+            }
+            if qty >= 50.0 {
+                ref_three_cond += price * factor;
+            }
+            ref_three_num += qty * price * factor;
+        }
+
+        // Formulas covering chunked conditional SUMPRODUCT, OR `+`, unary `--`, 3-range streaming, and whole-column
+        sh.set(0, 6, fcell("=SUMPRODUCT((A2:A621=E2)*(B2:B621>100)*C2:C621)"));
+        sh.set(1, 6, fcell("=SUMPRODUCT((A2:A621=E2)+(A2:A621=E3),C2:C621)"));
+        sh.set(2, 6, fcell("=SUMPRODUCT(--(B2:B621>=50),C2:C621,D2:D621)"));
+        sh.set(3, 6, fcell("=SUMPRODUCT(B2:B621,C2:C621,D2:D621)"));
+        // Whole column with `, C:C` ignores header text "Price" at top level; `* C:C` propagates #VALUE!
+        sh.set(4, 6, fcell("=SUMPRODUCT((A:A=E2)*(B:B>100),C:C)"));
+        sh.set(8, 6, fcell("=SUMPRODUCT((A:A=E2)*(B:B>100)*C:C)"));
+        // Error propagation parity:
+        // 1) Text inside `*` produces #VALUE! even when mask is FALSE
+        sh.set(1, 8, Cell { value: Value::Number(1.0), formula: None });
+        sh.set(2, 8, Cell { value: Value::Number(2.0), formula: None });
+        sh.set(1, 9, Cell { value: Value::Text("oops".into()), formula: None });
+        sh.set(2, 9, Cell { value: Value::Number(5.0), formula: None });
+        sh.set(5, 6, fcell("=SUMPRODUCT((I2:I3=999)*J2:J3)"));
+        // 2) Top-level text is treated as 0 (not error!), while top-level Error propagates even when paired with blank/0
+        sh.set(6, 6, fcell("=SUMPRODUCT(I2:I3,J2:J3)"));
+        sh.set(300, 10, Cell { value: Value::Error(ErrKind::Div0), formula: None });
+        // Column 11 has no page at page 1 (all empty), yet error in col 10 must still propagate!
+        sh.set(7, 6, fcell("=SUMPRODUCT(K1:K400,L1:L400,M1:M400)"));
+
+        recalc_all_force(&mut wb);
+        let sh = wb.sheet(0);
+        num_eq(&sh.value(0, 6), ref_cond);
+        num_eq(&sh.value(1, 6), ref_or);
+        num_eq(&sh.value(2, 6), ref_three_cond);
+        num_eq(&sh.value(3, 6), ref_three_num);
+        num_eq(&sh.value(4, 6), ref_cond);
+        assert_eq!(sh.value(8, 6), Value::Error(ErrKind::Value));
+        assert_eq!(sh.value(5, 6), Value::Error(ErrKind::Value));
+        num_eq(&sh.value(6, 6), 10.0); // row 1: 1*0=0 (text ignored), row 2: 2*5=10
+        assert_eq!(sh.value(7, 6), Value::Error(ErrKind::Div0));
     }
 }

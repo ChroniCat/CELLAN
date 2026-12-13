@@ -862,30 +862,52 @@ impl SliceSummary {
     }
 }
 
-fn dup_slice_counts(slice: &PageSlice) -> std::sync::Arc<Vec<(String, usize)>> {
+#[inline]
+fn canonical_num_bits(n: f64) -> Option<u64> {
+    if !n.is_finite() {
+        None
+    } else if n == 0.0 {
+        Some(0u64)
+    } else {
+        Some(n.to_bits())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct DupSliceCounts {
+    nums: Vec<(u64, usize)>,
+    texts: Vec<(std::sync::Arc<str>, usize)>,
+}
+
+fn dup_slice_counts(slice: &PageSlice) -> std::sync::Arc<DupSliceCounts> {
     let end = slice.end.min(slice.cells.len());
     if slice.start >= end {
-        return std::sync::Arc::new(Vec::new());
+        return std::sync::Arc::new(DupSliceCounts::default());
     }
     let hi = end - 1;
     let start_w = slice.start / 64;
     let end_w = hi / 64;
-    let mut map: crate::sort_filter::FxHashMap<String, usize> = Default::default();
+    let mut num_map: crate::sort_filter::FxHashMap<u64, usize> = Default::default();
+    let mut text_map: crate::sort_filter::FxHashMap<std::sync::Arc<str>, usize> = Default::default();
     let mut record = |v: &Value| {
+        if let Value::Number(n) = v
+            && let Some(bits) = canonical_num_bits(*n)
+        {
+            *num_map.entry(bits).or_insert(0) += 1;
+            return;
+        }
         v.with_display_str(|s| {
             if !s.is_empty() {
-                if let Some(cnt) = map.get_mut(s) {
+                if let Some(cnt) = text_map.get_mut(s) {
                     *cnt += 1;
                 } else {
-                    map.insert(s.to_string(), 1);
+                    text_map.insert(std::sync::Arc::from(s), 1);
                 }
             }
         });
     };
     match slice.cells.as_ref() {
         crate::store::ColSlab::Numbers(ns) => {
-            let mut num_counts: crate::sort_filter::FxHashMap<u64, (f64, usize)> =
-                Default::default();
             for w in start_w..=end_w {
                 let mut bits = ns.present[w];
                 if w == start_w {
@@ -898,15 +920,14 @@ fn dup_slice_counts(slice: &PageSlice) -> std::sync::Arc<Vec<(String, usize)>> {
                     let tz = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let n = ns.values[w * 64 + tz];
-                    let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
-                    num_counts
-                        .entry(nb)
-                        .and_modify(|e| e.1 += 1)
-                        .or_insert((n, 1));
+                    if let Some(nb) = canonical_num_bits(n) {
+                        *num_map.entry(nb).or_insert(0) += 1;
+                    } else if let Some(cnt) = text_map.get_mut("#NUM!") {
+                        *cnt += 1;
+                    } else {
+                        text_map.insert(std::sync::Arc::from("#NUM!"), 1);
+                    }
                 }
-            }
-            for (_, (n, cnt)) in num_counts {
-                *map.entry(crate::model::format_number(n)).or_insert(0) += cnt;
             }
         }
         crate::store::ColSlab::Values(vs) => {
@@ -920,7 +941,11 @@ fn dup_slice_counts(slice: &PageSlice) -> std::sync::Arc<Vec<(String, usize)>> {
                         && let Value::Text(s) = &dict[code]
                         && !s.is_empty()
                     {
-                        *map.entry(s.to_string()).or_insert(0) += cnt as usize;
+                        if let Some(cur) = text_map.get_mut(s.as_ref()) {
+                            *cur += cnt as usize;
+                        } else {
+                            text_map.insert(std::sync::Arc::from(s.as_ref()), cnt as usize);
+                        }
                     }
                 }
             } else {
@@ -962,7 +987,10 @@ fn dup_slice_counts(slice: &PageSlice) -> std::sync::Arc<Vec<(String, usize)>> {
             }
         }
     }
-    std::sync::Arc::new(map.into_iter().collect())
+    std::sync::Arc::new(DupSliceCounts {
+        nums: num_map.into_iter().collect(),
+        texts: text_map.into_iter().collect(),
+    })
 }
 
 #[inline]
@@ -1010,7 +1038,7 @@ pub struct CfStats {
     cached_cell_version: Option<crate::store::CellVersion>,
     inputs: Option<Vec<BlockInputs>>,
     slice_cache: HashMap<SliceCacheKey, SliceSummary>,
-    dup_slice_cache: HashMap<SliceCacheKey, std::sync::Arc<Vec<(String, usize)>>>,
+    dup_slice_cache: HashMap<SliceCacheKey, std::sync::Arc<DupSliceCounts>>,
     /// block 序号 → (min, max)
     pub ranges: HashMap<usize, (f64, f64)>,
     /// 平均/计数用于 avg、top 规则
@@ -1022,11 +1050,84 @@ pub struct CfStats {
     pub percentiles: HashMap<(usize, u64), f64>,
     /// 前/后 N 项规则通过 `select_nth_unstable_by` 预计算的精确阈值 `(block_idx, rule_idx) -> threshold`
     pub top_thresholds: HashMap<(usize, usize), f64>,
-    /// 重复值/唯一值规则预聚合频次表（block 序号 → 显示文本 → 频次），避免逐格整列扫描
+    /// 重复值/唯一值规则预聚合频次表（block 序号 → 非数值显示文本 → 频次），避免逐格整列扫描
     pub dup_counts: HashMap<usize, HashMap<String, usize>>,
+    /// 重复值/唯一值规则预聚合规范化数值频次表（block 序号 → canonical `f64` bits → 频次），避免逐数堆格式化
+    pub(crate) dup_num_counts: HashMap<usize, crate::sort_filter::FxHashMap<u64, usize>>,
+    /// 块级预求值的 `CfvoKind::Formula` 阈值 `(block_idx, rule_idx, slot) -> (formula, resolved)`，
+    /// 仅在 `(sheet.identity, sheet.cell_version())` 匹配 `formula_cfvos_version` 时生效。
+    formula_cfvos_version: Option<(u64, crate::store::CellVersion)>,
+    pub(crate) formula_cfvos: HashMap<(usize, usize, u16), (Box<str>, Option<f64>)>,
 }
 
 impl CfStats {
+    /// 查询某个条件格式块内规范化数值的频次（`-0.0` 与 `+0.0` 归一）。
+    pub fn dup_num_count(&self, block: usize, n: f64) -> usize {
+        canonical_num_bits(n)
+            .and_then(|bits| self.dup_num_counts.get(&block)?.get(&bits).copied())
+            .unwrap_or(0)
+    }
+
+    /// 块级预求值所有非易失、位置无关的 `CfvoKind::Formula` 阈值（每个规则块仅求值 1 次），
+    /// 避免在渲染每个可见单元格时重复执行 `eval_val(f, 0, 0)`。
+    pub fn precompute_formula_cfvos<FV>(&mut self, cf: &CfSheet, sheet: &Sheet, mut eval_val: FV)
+    where
+        FV: FnMut(&str, u32, u32) -> Option<Value>,
+    {
+        self.formula_cfvos.clear();
+        let mut any = false;
+        let mut eval_slot = |bi: usize, ri: usize, slot: u16, cfvo: &Cfvo| {
+            if cfvo.kind != CfvoKind::Formula {
+                return;
+            }
+            let f = cfvo.formula.trim().strip_prefix('=').unwrap_or(cfvo.formula.trim()).trim();
+            if f.is_empty() || f.parse::<f64>().is_ok() || parse_a1(f).is_some() {
+                return;
+            }
+            if !cfvo_formula_is_block_cacheable(f) {
+                return;
+            }
+            let Some(val) = eval_val(f, 0, 0) else {
+                return;
+            };
+            let resolved = match val {
+                Value::Number(n) if n.is_finite() => Some(n),
+                _ => None,
+            };
+            self.formula_cfvos.insert((bi, ri, slot), (f.into(), resolved));
+            any = true;
+        };
+        for (bi, block) in cf.blocks.iter().enumerate() {
+            for (ri, rule) in block.rules.iter().enumerate() {
+                match &rule.kind {
+                    CfKind::Scale { points } => {
+                        for (slot, (c, _)) in points.iter().enumerate() {
+                            eval_slot(bi, ri, slot as u16, c);
+                        }
+                    }
+                    CfKind::IconSet { thresholds, .. } => {
+                        for (slot, c) in thresholds.iter().enumerate().skip(1) {
+                            eval_slot(bi, ri, slot as u16, c);
+                        }
+                    }
+                    CfKind::Bar { min, max, .. } => {
+                        eval_slot(bi, ri, 0, min);
+                        eval_slot(bi, ri, 1, max);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.formula_cfvos_version =
+            any.then(|| (sheet.identity, sheet.cell_version().clone()));
+    }
+
+    /// 清除块级预求值的 `CfvoKind::Formula` 缓存。
+    pub fn clear_formula_cfvos(&mut self) {
+        self.formula_cfvos.clear();
+        self.formula_cfvos_version = None;
+    }
+
     /// 比较两个条件格式统计快照的可见统计输出是否完全一致（忽略内部增量切片缓存）。
     pub fn visual_eq(&self, other: &Self) -> bool {
         self.ranges == other.ranges
@@ -1036,6 +1137,8 @@ impl CfStats {
             && self.percentiles == other.percentiles
             && self.top_thresholds == other.top_thresholds
             && self.dup_counts == other.dup_counts
+            && self.dup_num_counts == other.dup_num_counts
+            && self.formula_cfvos == other.formula_cfvos
     }
 }
 
@@ -1259,7 +1362,45 @@ pub fn compute_stats(cf: &CfSheet, sheet: &Sheet, into: &mut CfStats) {
     into.inputs = None;
     into.slice_cache.clear();
     into.dup_slice_cache.clear();
+    into.clear_formula_cfvos();
     compute_stats_with_slices(cf, sheet, None, None, into);
+}
+
+/// 刷新统计并同步按块预求值 `CfvoKind::Formula`（每个规则块仅求值 1 次）。
+pub fn refresh_stats_with_eval<FV>(sheet: &Sheet, into: &mut CfStats, eval_val: FV) -> bool
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
+    let stats_changed = refresh_stats(sheet, into);
+    let has_formula_cfvo = sheet
+        .cf
+        .blocks
+        .iter()
+        .any(|b| b.rules.iter().any(|r| rule_has_formula_cfvo(&r.kind)));
+    if !has_formula_cfvo {
+        let had = !into.formula_cfvos.is_empty();
+        into.clear_formula_cfvos();
+        return stats_changed || had;
+    }
+    let version_matches = into
+        .formula_cfvos_version
+        .as_ref()
+        .is_some_and(|(id, ver)| *id == sheet.identity && ver == sheet.cell_version());
+    if stats_changed || !version_matches {
+        let prev = into.formula_cfvos.clone();
+        into.precompute_formula_cfvos(&sheet.cf, sheet, eval_val);
+        return stats_changed || prev != into.formula_cfvos;
+    }
+    false
+}
+
+/// 全量计算统计并按块预求值 `CfvoKind::Formula`。
+pub fn compute_stats_with_eval<FV>(cf: &CfSheet, sheet: &Sheet, into: &mut CfStats, eval_val: FV)
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
+    compute_stats(cf, sheet, into);
+    into.precompute_formula_cfvos(cf, sheet, eval_val);
 }
 
 fn clear_block_stats(into: &mut CfStats, bi: usize) {
@@ -1270,6 +1411,8 @@ fn clear_block_stats(into: &mut CfStats, bi: usize) {
     into.percentiles.retain(|&(b, _), _| b != bi);
     into.top_thresholds.retain(|&(b, _), _| b != bi);
     into.dup_counts.remove(&bi);
+    into.dup_num_counts.remove(&bi);
+    into.formula_cfvos.retain(|&(b, _, _), _| b != bi);
 }
 
 fn compute_stats_with_slices(
@@ -1289,6 +1432,8 @@ fn compute_stats_with_slices(
         into.percentiles.clear();
         into.top_thresholds.clear();
         into.dup_counts.clear();
+        into.dup_num_counts.clear();
+        into.clear_formula_cfvos();
     }
     if cf.blocks.is_empty() {
         into.slice_cache.clear();
@@ -1297,7 +1442,7 @@ fn compute_stats_with_slices(
     }
     let bounds = sheet.used_bounds();
     let mut next_slice_cache: HashMap<SliceCacheKey, SliceSummary> = HashMap::new();
-    let mut next_dup_slice_cache: HashMap<SliceCacheKey, std::sync::Arc<Vec<(String, usize)>>> =
+    let mut next_dup_slice_cache: HashMap<SliceCacheKey, std::sync::Arc<DupSliceCounts>> =
         HashMap::new();
 
     for (i, block) in cf.blocks.iter().enumerate() {
@@ -1330,6 +1475,7 @@ fn compute_stats_with_slices(
             into.top_thresholds.retain(|&(b, _), _| b != i);
             if !block.rules.iter().any(|r| matches!(r.kind, CfKind::Dup { .. })) {
                 into.dup_counts.remove(&i);
+                into.dup_num_counts.remove(&i);
             }
         }
 
@@ -1347,6 +1493,7 @@ fn compute_stats_with_slices(
             }
             if needs_dup {
                 into.dup_counts.insert(i, HashMap::new());
+                into.dup_num_counts.insert(i, Default::default());
             }
             continue;
         };
@@ -1367,6 +1514,7 @@ fn compute_stats_with_slices(
             }
             if needs_dup {
                 into.dup_counts.insert(i, HashMap::new());
+                into.dup_num_counts.insert(i, Default::default());
             }
             continue;
         }
@@ -1398,6 +1546,7 @@ fn compute_stats_with_slices(
                     &prev_bi.ranges.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
                 )
                 && into.dup_counts.contains_key(&i)
+                && into.dup_num_counts.contains_key(&i)
             {
                 let mut old_keys: crate::sort_filter::FxHashMap<SliceCacheKey, usize> =
                     Default::default();
@@ -1432,13 +1581,24 @@ fn compute_stats_with_slices(
                     && removed_keys.len() + added.len() <= cur_slices_iter.len() / 2 + 2
                 {
                     let dups = into.dup_counts.get_mut(&i).unwrap();
+                    let dup_nums = into.dup_num_counts.get_mut(&i).unwrap();
                     for (old_k, mult) in removed_keys {
                         if let Some(entries) = into.dup_slice_cache.get(&old_k) {
-                            for (text, cnt) in entries.iter() {
+                            for &(bits, cnt) in &entries.nums {
                                 let sub = cnt * mult;
-                                if let Some(cur_cnt) = dups.get_mut(text) {
+                                if let Some(cur_cnt) = dup_nums.get_mut(&bits) {
                                     if *cur_cnt <= sub {
-                                        dups.remove(text);
+                                        dup_nums.remove(&bits);
+                                    } else {
+                                        *cur_cnt -= sub;
+                                    }
+                                }
+                            }
+                            for (text, cnt) in &entries.texts {
+                                let sub = cnt * mult;
+                                if let Some(cur_cnt) = dups.get_mut(text.as_ref()) {
+                                    if *cur_cnt <= sub {
+                                        dups.remove(text.as_ref());
                                     } else {
                                         *cur_cnt -= sub;
                                     }
@@ -1453,8 +1613,15 @@ fn compute_stats_with_slices(
                             .get(&key)
                             .cloned()
                             .unwrap_or_else(|| dup_slice_counts(s));
-                        for (text, cnt) in entries.iter() {
-                            *dups.entry(text.clone()).or_insert(0) += *cnt;
+                        for &(bits, cnt) in &entries.nums {
+                            *dup_nums.entry(bits).or_insert(0) += cnt;
+                        }
+                        for (text, cnt) in &entries.texts {
+                            if let Some(cur_cnt) = dups.get_mut(text.as_ref()) {
+                                *cur_cnt += *cnt;
+                            } else {
+                                dups.insert(text.to_string(), *cnt);
+                            }
                         }
                         next_dup_slice_cache.insert(key, entries);
                     }
@@ -1464,6 +1631,7 @@ fn compute_stats_with_slices(
 
             if !updated_in_place {
                 let mut dups: HashMap<String, usize> = HashMap::new();
+                let mut dup_nums: crate::sort_filter::FxHashMap<u64, usize> = Default::default();
                 for s in cur_slices_iter {
                     let key = slice_cache_key(s);
                     let entries = into
@@ -1471,12 +1639,20 @@ fn compute_stats_with_slices(
                         .get(&key)
                         .cloned()
                         .unwrap_or_else(|| dup_slice_counts(s));
-                    for (text, cnt) in entries.iter() {
-                        *dups.entry(text.clone()).or_insert(0) += *cnt;
+                    for &(bits, cnt) in &entries.nums {
+                        *dup_nums.entry(bits).or_insert(0) += cnt;
+                    }
+                    for (text, cnt) in &entries.texts {
+                        if let Some(cur_cnt) = dups.get_mut(text.as_ref()) {
+                            *cur_cnt += *cnt;
+                        } else {
+                            dups.insert(text.to_string(), *cnt);
+                        }
                     }
                     next_dup_slice_cache.insert(key, entries);
                 }
                 into.dup_counts.insert(i, dups);
+                into.dup_num_counts.insert(i, dup_nums);
             }
         }
 
@@ -1512,6 +1688,7 @@ fn compute_stats_with_slices(
             }
         } else if needs_num || (needs_dup && !handled_dup_via_slices) {
             let mut dups: HashMap<String, usize> = HashMap::new();
+            let mut dup_nums: crate::sort_filter::FxHashMap<u64, usize> = Default::default();
             let collect_vals = needs_sort || needs_top;
             let want_dup = needs_dup && !handled_dup_via_slices;
             let mut visit = |cell: crate::store::CellView<'_>| {
@@ -1528,15 +1705,22 @@ fn compute_stats_with_slices(
                     }
                 }
                 if want_dup {
-                    cell.value().with_display_str(|s| {
-                        if !s.is_empty() {
-                            if let Some(c) = dups.get_mut(s) {
-                                *c += 1;
-                            } else {
-                                dups.insert(s.to_string(), 1);
+                    let val = cell.value();
+                    if let Value::Number(v) = val.as_ref()
+                        && let Some(bits) = canonical_num_bits(*v)
+                    {
+                        *dup_nums.entry(bits).or_insert(0) += 1;
+                    } else {
+                        val.with_display_str(|s| {
+                            if !s.is_empty() {
+                                if let Some(c) = dups.get_mut(s) {
+                                    *c += 1;
+                                } else {
+                                    dups.insert(s.to_string(), 1);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
             };
             if ranges_pairwise_disjoint(&clamped) {
@@ -1559,6 +1743,7 @@ fn compute_stats_with_slices(
             }
             if want_dup {
                 into.dup_counts.insert(i, dups);
+                into.dup_num_counts.insert(i, dup_nums);
             }
         }
 
@@ -1671,10 +1856,85 @@ where
     None
 }
 
+fn rule_has_formula_cfvo(kind: &CfKind) -> bool {
+    match kind {
+        CfKind::Scale { points } => points.iter().any(|(c, _)| c.kind == CfvoKind::Formula),
+        CfKind::IconSet { thresholds, .. } => {
+            thresholds.iter().any(|c| c.kind == CfvoKind::Formula)
+        }
+        CfKind::Bar { min, max, .. } => {
+            min.kind == CfvoKind::Formula || max.kind == CfvoKind::Formula
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when a `CfvoKind::Formula` expression does not call volatile or
+/// cell-position-dependent functions (`RAND`/`NOW`/`TODAY`/`INDIRECT`/`OFFSET`/`ROW`/`COLUMN`/`CELL`/`INFO`),
+/// so it can be pre-evaluated once per rule block instead of per visible cell.
+fn cfvo_formula_is_block_cacheable(f: &str) -> bool {
+    let bytes = f.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_str = !in_str;
+            i += 1;
+            continue;
+        }
+        if in_str {
+            i += 1;
+            continue;
+        }
+        if b == b'$' || b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            if b == b'$' {
+                i += 1;
+            }
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'.'
+                    || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let ident = &f[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                let name = ident.trim_start_matches('$');
+                if name.eq_ignore_ascii_case("RAND")
+                    || name.eq_ignore_ascii_case("RANDBETWEEN")
+                    || name.eq_ignore_ascii_case("RANDARRAY")
+                    || name.eq_ignore_ascii_case("NOW")
+                    || name.eq_ignore_ascii_case("TODAY")
+                    || name.eq_ignore_ascii_case("INDIRECT")
+                    || name.eq_ignore_ascii_case("OFFSET")
+                    || name.eq_ignore_ascii_case("INFO")
+                    || name.eq_ignore_ascii_case("CELL")
+                    || name.eq_ignore_ascii_case("ROW")
+                    || name.eq_ignore_ascii_case("COLUMN")
+                {
+                    return false;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_cfvo_with_eval<FV>(
     cfvo: &Cfvo,
     bi: usize,
+    ri: usize,
+    slot: u16,
     min: f64,
     max: f64,
     sorted: &[f64],
@@ -1705,6 +1965,14 @@ where
                         return *n;
                     }
                 }
+            }
+            if let Some((sid, ver)) = stats.formula_cfvos_version.as_ref()
+                && *sid == sheet.identity
+                && ver == sheet.cell_version()
+                && let Some((cached_f, cached_val)) = stats.formula_cfvos.get(&(bi, ri, slot))
+                && cached_f.as_ref() == f
+            {
+                return cached_val.unwrap_or_else(|| cfvo.resolve(min, max, sorted));
             }
             if let Some(Value::Number(n)) = eval_val(f, 0, 0)
                 && n.is_finite()
@@ -1987,9 +2255,10 @@ impl RuleIndex {
         endpoints.sort_unstable();
         endpoints.dedup();
         let mut segments = Vec::new();
-        let use_segments = endpoints.len() <= 512;
+        let mut use_segments = endpoints.len() <= 2048;
         if use_segments && endpoints.len() >= 2 {
             let mut active_blocks: Vec<usize> = Vec::new();
+            let mut total_entries = 0usize;
             for win in endpoints.windows(2) {
                 let lo = win[0] as u32;
                 let hi = (win[1] - 1) as u32;
@@ -2014,6 +2283,12 @@ impl RuleIndex {
                     }
                 }
                 if !order.is_empty() {
+                    total_entries += order.len();
+                    if total_entries > 65_536 {
+                        segments.clear();
+                        use_segments = false;
+                        break;
+                    }
                     order.sort_unstable_by_key(|&(p, bi, ri, _, _)| (p, bi, ri));
                     segments.push((lo, hi, std::sync::Arc::from(order)));
                 }
@@ -2261,13 +2536,57 @@ impl<'a> RowRules<'a> {
                     }
                 }
                 CfKind::Dup { unique, dxf } => {
-                    let matched = raw.with_display_str(|key| {
-                        if key.is_empty() {
-                            return false;
+                    let has_stats = stats.dup_num_counts.contains_key(&bi)
+                        || stats.dup_counts.contains_key(&bi);
+                    let matched = if has_stats {
+                        match raw {
+                            Value::Empty => false,
+                            Value::Number(v) if canonical_num_bits(*v).is_some() => {
+                                let bits = canonical_num_bits(*v).unwrap();
+                                let mut n = stats
+                                    .dup_num_counts
+                                    .get(&bi)
+                                    .and_then(|m| m.get(&bits))
+                                    .copied()
+                                    .unwrap_or(0);
+                                if let Some(text_dups) = stats.dup_counts.get(&bi)
+                                    && !text_dups.is_empty()
+                                {
+                                    raw.with_display_str(|s| {
+                                        if let Some(&c) = text_dups.get(s) {
+                                            n += c;
+                                        }
+                                    });
+                                }
+                                if *unique { n == 1 } else { n > 1 }
+                            }
+                            _ => raw.with_display_str(|key| {
+                                if key.is_empty() {
+                                    return false;
+                                }
+                                let mut n = stats
+                                    .dup_counts
+                                    .get(&bi)
+                                    .and_then(|m| m.get(key))
+                                    .copied()
+                                    .unwrap_or(0);
+                                if matches!(raw, Value::Text(_))
+                                    && let Some(num_dups) = stats.dup_num_counts.get(&bi)
+                                    && !num_dups.is_empty()
+                                    && let Ok(nv) = key.trim().parse::<f64>()
+                                    && let Some(bits) = canonical_num_bits(nv)
+                                    && crate::model::with_formatted_number(nv, |fmt| fmt == key)
+                                {
+                                    n += num_dups.get(&bits).copied().unwrap_or(0);
+                                }
+                                if *unique { n == 1 } else { n > 1 }
+                            }),
                         }
-                        let n = if let Some(dups) = stats.dup_counts.get(&bi) {
-                            dups.get(key).copied().unwrap_or(0)
-                        } else {
+                    } else {
+                        raw.with_display_str(|key| {
+                            if key.is_empty() {
+                                return false;
+                            }
                             let mut cnt = 0usize;
                             for (ri_idx, &rect) in block.ranges.iter().enumerate() {
                                 for (cref, cell) in sheet.iter_rect_views(rect) {
@@ -2285,10 +2604,9 @@ impl<'a> RowRules<'a> {
                                     }
                                 }
                             }
-                            cnt
-                        };
-                        if *unique { n == 1 } else { n > 1 }
-                    });
+                            if *unique { cnt == 1 } else { cnt > 1 }
+                        })
+                    };
                     if matched {
                         apply_dxf(cf, *dxf, &mut out);
                         hit = true;
@@ -2339,8 +2657,21 @@ impl<'a> RowRules<'a> {
                         let sorted = stats.sorted.get(&bi).map_or(&[][..], Vec::as_slice);
                         if points.len() <= 8 {
                             let mut stack_abs = [(0.0f64, [0u8; 3]); 8];
-                            for (dst, (t, col)) in stack_abs.iter_mut().zip(points.iter()) {
-                                let resolved = resolve_cfvo_with_eval(t, bi, *min, *max, sorted, stats, sheet, &mut eval_val);
+                            for (slot, (dst, (t, col))) in
+                                stack_abs.iter_mut().zip(points.iter()).enumerate()
+                            {
+                                let resolved = resolve_cfvo_with_eval(
+                                    t,
+                                    bi,
+                                    ri,
+                                    slot as u16,
+                                    *min,
+                                    *max,
+                                    sorted,
+                                    stats,
+                                    sheet,
+                                    &mut eval_val,
+                                );
                                 *dst = (resolved, *col);
                             }
                             if let Some(rgb) = scale_color(&stack_abs[..points.len()], *v)
@@ -2351,8 +2682,20 @@ impl<'a> RowRules<'a> {
                         } else {
                             let abs: Vec<(f64, [u8; 3])> = points
                                 .iter()
-                                .map(|(t, col)| {
-                                    let resolved = resolve_cfvo_with_eval(t, bi, *min, *max, sorted, stats, sheet, &mut eval_val);
+                                .enumerate()
+                                .map(|(slot, (t, col))| {
+                                    let resolved = resolve_cfvo_with_eval(
+                                        t,
+                                        bi,
+                                        ri,
+                                        slot as u16,
+                                        *min,
+                                        *max,
+                                        sorted,
+                                        stats,
+                                        sheet,
+                                        &mut eval_val,
+                                    );
                                     (resolved, *col)
                                 })
                                 .collect();
@@ -2371,7 +2714,18 @@ impl<'a> RowRules<'a> {
                             let sorted = stats.sorted.get(&bi).map_or(&[][..], Vec::as_slice);
                             let mut idx = 0u8;
                             for (i, th) in thresholds.iter().enumerate().skip(1) {
-                                let t = resolve_cfvo_with_eval(th, bi, min, max, sorted, stats, sheet, &mut eval_val);
+                                let t = resolve_cfvo_with_eval(
+                                    th,
+                                    bi,
+                                    ri,
+                                    i as u16,
+                                    min,
+                                    max,
+                                    sorted,
+                                    stats,
+                                    sheet,
+                                    &mut eval_val,
+                                );
                                 if *v >= t {
                                     idx = i as u8;
                                 } else {
@@ -2392,8 +2746,30 @@ impl<'a> RowRules<'a> {
                 CfKind::Bar { color, neg_color, min: lo, max: hi, show_value } => {
                     if let (Value::Number(v), Some((min, max))) = (&raw, stats.ranges.get(&bi)) {
                         let sorted = stats.sorted.get(&bi).map_or(&[][..], Vec::as_slice);
-                        let a = resolve_cfvo_with_eval(lo, bi, *min, *max, sorted, stats, sheet, &mut eval_val);
-                        let b = resolve_cfvo_with_eval(hi, bi, *min, *max, sorted, stats, sheet, &mut eval_val);
+                        let a = resolve_cfvo_with_eval(
+                            lo,
+                            bi,
+                            ri,
+                            0,
+                            *min,
+                            *max,
+                            sorted,
+                            stats,
+                            sheet,
+                            &mut eval_val,
+                        );
+                        let b = resolve_cfvo_with_eval(
+                            hi,
+                            bi,
+                            ri,
+                            1,
+                            *min,
+                            *max,
+                            sorted,
+                            stats,
+                            sheet,
+                            &mut eval_val,
+                        );
                         let neg_col = neg_color.unwrap_or([220, 53, 69]);
                         if a < 0.0 && b > 0.0 {
                             // 跨零双向数据条：零轴位于 |a| / (b - a)，正值向右、负值向左
@@ -4024,6 +4400,153 @@ mod wave5_cf_incremental_tests {
             let f = format!("A1+$B$1+{}", i);
             assert_eq!(shift_formula(&f, 3, 2), format!("C4+$B$1+{}", i));
         }
+    }
+
+    #[test]
+    fn dup_canonical_numeric_keys_and_block_formula_cfvo_precompute() {
+        // 1. Canonical u64 numeric Dup/Unique keys (-0.0 == +0.0, mixed Number + Text "42" vs "042",
+        //    and incremental PageSlice edit update without heap String formatting on numeric pages).
+        let mut sh = Sheet::new("DupAndCfvo");
+        for r in 0..600u32 {
+            let v = match r {
+                0 => -0.0,
+                1 => 0.0,
+                2 => 42.0,
+                3 => 123.45,
+                4 => 123.45,
+                _ => (r as f64) * 10.25,
+            };
+            sh.set(r, 0, Cell { value: Value::Number(v), formula: None });
+        }
+        // Mixed column B: Number(42.0), Text("42"), Text("042"), Number(99.5)
+        sh.set(0, 1, Cell { value: Value::Number(42.0), formula: None });
+        sh.set(1, 1, Cell { value: Value::Text("42".into()), formula: None });
+        sh.set(2, 1, Cell { value: Value::Text("042".into()), formula: None });
+        sh.set(3, 1, Cell { value: Value::Number(99.5), formula: None });
+
+        sh.cf.dxfs.push(Dxf { fill: Some([255, 200, 200]), ..Default::default() });
+        sh.cf.dxfs.push(Dxf { fill: Some([200, 255, 200]), ..Default::default() });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 599, 0)],
+            rules: vec![
+                CfRule { kind: CfKind::Dup { unique: false, dxf: 0 }, stop: false, priority: 1 },
+                CfRule { kind: CfKind::Dup { unique: true, dxf: 1 }, stop: false, priority: 2 },
+            ],
+            pivot: false,
+        });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 1, 3, 1)],
+            rules: vec![CfRule {
+                kind: CfKind::Dup { unique: false, dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+
+        let mut st = CfStats::default();
+        assert!(refresh_stats(&sh, &mut st));
+        assert!(st.dup_counts[&0].is_empty(), "pure numeric column must not allocate text dup keys");
+        assert_eq!(st.dup_num_count(0, 0.0), 2);
+        assert_eq!(st.dup_num_count(0, -0.0), 2);
+        assert_eq!(st.dup_num_count(0, 123.45), 2);
+        assert_eq!(st.dup_num_count(0, 42.0), 1);
+        // -0.0 and +0.0 are duplicates; 42.0 is unique; 123.45 is duplicate
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 0, 0, |_, _, _| false).fill, Some([255, 200, 200]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 1, 0, |_, _, _| false).fill, Some([255, 200, 200]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 2, 0, |_, _, _| false).fill, Some([200, 255, 200]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 3, 0, |_, _, _| false).fill, Some([255, 200, 200]));
+        // Mixed column B: Number(42.0) and Text("42") match each other; Text("042") and Number(99.5) stay unique
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 0, 1, |_, _, _| false).fill, Some([255, 200, 200]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 1, 1, |_, _, _| false).fill, Some([255, 200, 200]));
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 2, 1, |_, _, _| false).fill, None);
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 3, 1, |_, _, _| false).fill, None);
+
+        // Incremental edit on page 1 turns 42.0 into a duplicate in column A
+        sh.set(300, 0, Cell { value: Value::Number(42.0), formula: None });
+        assert!(refresh_stats(&sh, &mut st));
+        assert_eq!(st.dup_num_count(0, 42.0), 2);
+        assert_eq!(overlay_at(&sh.cf, &st, &sh, 2, 0, |_, _, _| false).fill, Some([255, 200, 200]));
+
+        // 2. Block-level CfvoKind::Formula pre-evaluation evaluates once per rule block across 100 cells
+        let mut sh2 = Sheet::new("FormulaCfvoBlock");
+        for r in 0..20u32 {
+            for c in 0..5u32 {
+                sh2.set(r, c, Cell { value: Value::Number((r * 5 + c) as f64), formula: None });
+            }
+        }
+        sh2.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 19, 4)],
+            rules: vec![
+                CfRule {
+                    kind: CfKind::Scale {
+                        points: vec![
+                            (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MIN($A$1:$E$20)".into() }, [0, 0, 0]),
+                            (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MAX($A$1:$E$20)".into() }, [200, 200, 200]),
+                        ],
+                    },
+                    stop: false,
+                    priority: 1,
+                },
+                CfRule {
+                    kind: CfKind::Bar {
+                        color: [100, 150, 200],
+                        neg_color: None,
+                        show_value: true,
+                        min: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MIN($A$1:$E$20)".into() },
+                        max: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MAX($A$1:$E$20)*2".into() },
+                    },
+                    stop: false,
+                    priority: 2,
+                },
+            ],
+            pivot: false,
+        });
+        let mut st2 = CfStats::default();
+        let mut pre_evals = 0usize;
+        assert!(refresh_stats_with_eval(&sh2, &mut st2, |f, _, _| {
+            pre_evals += 1;
+            match f {
+                "MIN($A$1:$E$20)" => Some(Value::Number(0.0)),
+                "MAX($A$1:$E$20)" => Some(Value::Number(100.0)),
+                "MAX($A$1:$E$20)*2" => Some(Value::Number(200.0)),
+                _ => None,
+            }
+        }));
+        assert_eq!(pre_evals, 4, "4 formula CFVO slots should be evaluated exactly once up front");
+
+        let idx2 = RuleIndex::new(&sh2.cf);
+        let mut render_evals = 0usize;
+        for r in 0..20u32 {
+            let rr = idx2.row(&sh2.cf, r);
+            for c in 0..5u32 {
+                let ov = rr.overlay_at_with_eval(&st2, &sh2, c, |_f, _, _| {
+                    render_evals += 1;
+                    Some(Value::Number(999.0))
+                });
+                let v = (r * 5 + c) as f64;
+                let expected_rgb = ((v / 100.0).clamp(0.0, 1.0) * 200.0).round() as u8;
+                assert_eq!(ov.fill, Some([expected_rgb, expected_rgb, expected_rgb]));
+                let expected_bar = (v / 200.0).clamp(0.0, 1.0) as f32;
+                assert!((ov.bar.unwrap().0 - expected_bar).abs() < 1e-5);
+            }
+        }
+        assert_eq!(render_evals, 0, "all 100 visible cells must hit precomputed formula CFVOs");
+
+        // Editing any cell invalidates formula_cfvos_version so stale thresholds are never served
+        sh2.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        let rr0 = idx2.row(&sh2.cf, 0);
+        let mut live_evals = 0usize;
+        let _ = rr0.overlay_at_with_eval(&st2, &sh2, 0, |f, _, _| {
+            live_evals += 1;
+            match f {
+                "MIN($A$1:$E$20)" => Some(Value::Number(10.0)),
+                "MAX($A$1:$E$20)" => Some(Value::Number(100.0)),
+                "MAX($A$1:$E$20)*2" => Some(Value::Number(200.0)),
+                _ => None,
+            }
+        });
+        assert_eq!(live_evals, 4, "after sheet mutation, stale formula_cfvos must be bypassed");
     }
 
     #[test]

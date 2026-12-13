@@ -435,7 +435,164 @@ impl Calc<'_> {
     }
 }
 
-type Key = Vec<String>;
+/// Compact integer-ID tuple for GROUPBY/PIVOTBY axis paths (inline up to 4 levels,
+/// zero heap allocation in the common 1..=4 field case).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum GroupPath {
+    Inline([u32; 4], u8),
+    Heap(Box<[u32]>),
+}
+
+impl GroupPath {
+    #[inline]
+    fn empty() -> Self {
+        Self::Inline([0; 4], 0)
+    }
+
+    #[inline]
+    fn from_slice(ids: &[u32]) -> Self {
+        if ids.len() <= 4 {
+            let mut arr = [0u32; 4];
+            arr[..ids.len()].copy_from_slice(ids);
+            Self::Inline(arr, ids.len() as u8)
+        } else {
+            Self::Heap(ids.into())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(arr, len) => &arr[..*len as usize],
+            Self::Heap(b) => b.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn prefix(&self, n: usize) -> Self {
+        Self::from_slice(&self.as_slice()[..n])
+    }
+}
+
+struct LevelInterner<'a> {
+    empty_id: Option<u32>,
+    bool_ids: [Option<u32>; 2],
+    err_ids: Vec<(ErrKind, u32)>,
+    num_map: FxHashMap<u64, u32>,
+    text_map: FxHashMap<std::sync::Arc<str>, u32>,
+    ptr_map: FxHashMap<(usize, usize), u32>,
+    next_id: u32,
+    scratch: String,
+    _borrow: std::marker::PhantomData<&'a str>,
+}
+
+impl Default for LevelInterner<'_> {
+    fn default() -> Self {
+        Self {
+            empty_id: None,
+            bool_ids: [None; 2],
+            err_ids: Vec::new(),
+            num_map: FxHashMap::default(),
+            text_map: FxHashMap::default(),
+            ptr_map: FxHashMap::default(),
+            next_id: 0,
+            scratch: String::new(),
+            _borrow: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<'a> LevelInterner<'a> {
+    #[inline]
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    #[inline]
+    fn intern(&mut self, v: &'a FValue) -> Result<u32, ErrKind> {
+        match v {
+            FValue::Empty => Ok(match self.empty_id {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_id();
+                    self.empty_id = Some(id);
+                    id
+                }
+            }),
+            FValue::Number(n) => {
+                let bits = if *n == 0.0 { 0u64 } else { n.to_bits() };
+                if let Some(&id) = self.num_map.get(&bits) {
+                    return Ok(id);
+                }
+                let id = self.alloc_id();
+                self.num_map.insert(bits, id);
+                Ok(id)
+            }
+            FValue::Bool(b) => {
+                let idx = usize::from(*b);
+                Ok(match self.bool_ids[idx] {
+                    Some(id) => id,
+                    None => {
+                        let id = self.alloc_id();
+                        self.bool_ids[idx] = Some(id);
+                        id
+                    }
+                })
+            }
+            FValue::Error(e) => {
+                if let Some(&(_, id)) = self.err_ids.iter().find(|(ek, _)| ek == e) {
+                    return Ok(id);
+                }
+                let id = self.alloc_id();
+                self.err_ids.push((*e, id));
+                Ok(id)
+            }
+            FValue::Text(t) => {
+                let s: &'a str = t.as_ref();
+                let ptr_key = (s.as_ptr() as usize, s.len());
+                if let Some(&id) = self.ptr_map.get(&ptr_key) {
+                    return Ok(id);
+                }
+                self.scratch.clear();
+                if s.is_ascii() {
+                    self.scratch
+                        .extend(s.as_bytes().iter().map(|b| b.to_ascii_uppercase() as char));
+                } else {
+                    for ch in s.chars() {
+                        for uc in ch.to_uppercase() {
+                            self.scratch.push(uc);
+                        }
+                    }
+                }
+                let id = if let Some(&id) = self.text_map.get(self.scratch.as_str()) {
+                    id
+                } else {
+                    let id = self.alloc_id();
+                    let key: std::sync::Arc<str> = std::sync::Arc::from(self.scratch.as_str());
+                    self.text_map.insert(key, id);
+                    id
+                };
+                if self.ptr_map.len() < 32_768 {
+                    self.ptr_map.insert(ptr_key, id);
+                }
+                Ok(id)
+            }
+            _ => Err(ErrKind::Value),
+        }
+    }
+}
+
+#[inline]
+fn bucket_pair_key(r_pid: u32, c_pid: u32) -> u64 {
+    ((r_pid as u64) << 32) | (c_pid as u64)
+}
 
 /// Strict total weak order for GROUPBY/PIVOTBY sorting (Excel sort order:
 /// Number < Text (case-insensitive) < Bool < Error < Empty), avoiding both
@@ -497,51 +654,98 @@ fn sort_cmp_fvalue_dir(a: &FValue, b: &FValue, desc: bool) -> std::cmp::Ordering
     }
 }
 
-struct Axis {
+struct Axis<'a> {
     levels: usize,
-    labels: std::collections::HashMap<Key, Vec<FValue>>,
+    interners: Vec<LevelInterner<'a>>,
+    path_to_id: FxHashMap<GroupPath, u32>,
+    paths: Vec<GroupPath>,
+    labels: Vec<Vec<FValue>>,
+    /// Immediate parent path ID (`parent[0] = 0`, `parent[pid]` is path of `len - 1`).
+    parent: Vec<u32>,
+    leaf_ids: Vec<u32>,
 }
-impl Axis {
+
+impl<'a> Axis<'a> {
     fn new(levels: usize) -> Self {
+        let mut path_to_id = FxHashMap::default();
+        path_to_id.insert(GroupPath::empty(), 0);
+        let mut leaf_ids = Vec::new();
+        if levels == 0 {
+            leaf_ids.push(0);
+        }
         Self {
             levels,
-            labels: Default::default(),
+            interners: (0..levels).map(|_| LevelInterner::default()).collect(),
+            path_to_id,
+            paths: vec![GroupPath::empty()],
+            labels: vec![Vec::new()],
+            parent: vec![0],
+            leaf_ids,
         }
     }
-    fn insert(&mut self, vals: &[FValue]) -> Result<Key, ErrKind> {
-        let mut key = Vec::with_capacity(vals.len());
-        for v in vals {
-            key.push(match v {
-                FValue::Empty => "e".into(),
-                FValue::Text(t) => format!("t{}", t.to_uppercase()),
-                FValue::Number(n) => format!("n{}", if *n == 0. { 0 } else { n.to_bits() }),
-                FValue::Bool(b) => format!("b{b}"),
-                FValue::Error(e) => format!("x{}", e.text()),
-                _ => return Err(ErrKind::Value),
-            });
+
+    /// Intern `vals` into compact integer `PathId`s for every prefix length in `need_levels`
+    /// (`out_pids[n]` holds the `PathId` for prefix `0..n`; `out_pids[0]` is always `0`).
+    /// Skips prefix allocation/lookup entirely for disabled subtotal/total levels.
+    fn insert_into(
+        &mut self,
+        vals: &'a [FValue],
+        need_levels: &[bool],
+        ids_buf: &mut Vec<u32>,
+        out_pids: &mut Vec<u32>,
+    ) -> Result<(), ErrKind> {
+        ids_buf.clear();
+        for (lvl, v) in vals.iter().enumerate() {
+            ids_buf.push(self.interners[lvl].intern(v)?);
         }
-        for n in 0..=key.len() {
-            self.labels
-                .entry(key[..n].to_vec())
-                .or_insert_with(|| vals[..n].to_vec());
+        out_pids.clear();
+        out_pids.resize(self.levels + 1, 0);
+        // Track parent chain only when needed (every needed level > 0 may have parent).
+        for n in 1..=self.levels {
+            if !need_levels[n] {
+                continue;
+            }
+            let gp = GroupPath::from_slice(&ids_buf[..n]);
+            let pid = if let Some(&id) = self.path_to_id.get(&gp) {
+                id
+            } else {
+                let parent_pid = if n == 1 {
+                    0
+                } else if need_levels[n - 1] {
+                    out_pids[n - 1]
+                } else {
+                    self.path_to_id.get(&GroupPath::from_slice(&ids_buf[..n - 1])).copied().unwrap_or(0)
+                };
+                let id = self.paths.len() as u32;
+                self.path_to_id.insert(gp.clone(), id);
+                self.paths.push(gp);
+                self.labels.push(vals[..n].to_vec());
+                self.parent.push(parent_pid);
+                if n == self.levels {
+                    self.leaf_ids.push(id);
+                }
+                id
+            };
+            out_pids[n] = pid;
         }
-        Ok(key)
+        Ok(())
     }
+
+    #[inline]
+    fn parent_pid(&self, pid: u32) -> u32 {
+        self.parent[pid as usize]
+    }
+
     fn ordered(
         &self,
         depth: i32,
         sort: &[i32],
         table: bool,
-        metric: &std::collections::HashMap<(Key, usize), FValue>,
-    ) -> Vec<Key> {
-        let mut leaves: Vec<_> = self
-            .labels
-            .keys()
-            .filter(|k| k.len() == self.levels)
-            .cloned()
-            .collect();
-        let cmp = |a: &Key, b: &Key, index: usize| {
-            sort_cmp_fvalue(&self.labels[a][index], &self.labels[b][index])
+        metric: &FxHashMap<(u32, usize), FValue>,
+    ) -> Vec<u32> {
+        let mut leaves: Vec<u32> = self.leaf_ids.clone();
+        let cmp = |a: u32, b: u32, index: usize| {
+            sort_cmp_fvalue(&self.labels[a as usize][index], &self.labels[b as usize][index])
         };
         let fields: Vec<_> = if table || self.levels <= 1 {
             sort.to_vec()
@@ -564,8 +768,6 @@ impl Axis {
             v.splice(insert_pos..insert_pos, value_sorts);
             v
         };
-        // P2-3: pre-extract sort metric references once per leaf so the O(G log G) comparator
-        // never clones `Key` or probes `metric` HashMap on every comparison.
         let value_field_slots: Vec<usize> = fields
             .iter()
             .filter_map(|&f| {
@@ -574,31 +776,50 @@ impl Axis {
                 idx.checked_sub(self.levels)
             })
             .collect();
-        if !table && self.levels > 1 && sort.len() == 1 && let [metric_index] = value_field_slots.as_slice() {
-            // Compare at the first different group on the path. The aggregate
-            // for each parent is already available, including hidden subtotals.
-            let mut indexed: Vec<_> = leaves.into_iter().map(|key| {
-                let path: Vec<_> = (1..=self.levels)
-                    .map(|len| &metric[&(key[..len].to_vec(), *metric_index)])
-                    .collect();
-                (key, path)
-            }).collect();
-            indexed.sort_by(|(a, av), (b, bv)| {
-                let Some(level) = a.iter().zip(b).position(|(a, b)| a != b) else {
+        if !table
+            && self.levels > 1
+            && sort.len() == 1
+            && let [metric_index] = value_field_slots.as_slice()
+        {
+            let mut indexed: Vec<(u32, Vec<&FValue>)> = leaves
+                .into_iter()
+                .map(|pid| {
+                    let gp = &self.paths[pid as usize];
+                    let path: Vec<&FValue> = (1..=self.levels)
+                        .map(|len| {
+                            let pref_pid = if len == self.levels {
+                                pid
+                            } else {
+                                self.path_to_id[&gp.prefix(len)]
+                            };
+                            &metric[&(pref_pid, *metric_index)]
+                        })
+                        .collect();
+                    (pid, path)
+                })
+                .collect();
+            indexed.sort_by(|&(a, ref av), &(b, ref bv)| {
+                let pa = self.paths[a as usize].as_slice();
+                let pb = self.paths[b as usize].as_slice();
+                let Some(level) = pa.iter().zip(pb).position(|(x, y)| x != y) else {
                     return std::cmp::Ordering::Equal;
                 };
                 sort_cmp_fvalue_dir(av[level], bv[level], sort[0] < 0)
                     .then_with(|| cmp(a, b, level))
             });
-            leaves = indexed.into_iter().map(|(key, _)| key).collect();
+            leaves = indexed.into_iter().map(|(pid, _)| pid).collect();
         } else if value_field_slots.is_empty() {
-            leaves.sort_by(|a, b| {
+            leaves.sort_by(|&a, &b| {
                 for &field in &fields {
                     let Some(idx) = (field.unsigned_abs() as usize).checked_sub(1) else {
                         continue;
                     };
                     let desc = field < 0;
-                    let order = sort_cmp_fvalue_dir(&self.labels[a][idx], &self.labels[b][idx], desc);
+                    let order = sort_cmp_fvalue_dir(
+                        &self.labels[a as usize][idx],
+                        &self.labels[b as usize][idx],
+                        desc,
+                    );
                     if !order.is_eq() {
                         return order;
                     }
@@ -609,17 +830,17 @@ impl Axis {
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
         } else {
-            let mut indexed: Vec<(Key, Vec<Option<&FValue>>)> = leaves
+            let mut indexed: Vec<(u32, Vec<Option<&FValue>>)> = leaves
                 .into_iter()
-                .map(|k| {
+                .map(|pid| {
                     let vals = value_field_slots
                         .iter()
-                        .map(|&m_idx| metric.get(&(k.clone(), m_idx)))
+                        .map(|&m_idx| metric.get(&(pid, m_idx)))
                         .collect();
-                    (k, vals)
+                    (pid, vals)
                 })
                 .collect();
-            indexed.sort_by(|(a, va_list), (b, vb_list)| {
+            indexed.sort_by(|&(a, ref va_list), &(b, ref vb_list)| {
                 let mut vpos = 0usize;
                 for &field in &fields {
                     let Some(idx) = (field.unsigned_abs() as usize).checked_sub(1) else {
@@ -627,7 +848,11 @@ impl Axis {
                     };
                     let desc = field < 0;
                     let order = if idx < self.levels {
-                        sort_cmp_fvalue_dir(&self.labels[a][idx], &self.labels[b][idx], desc)
+                        sort_cmp_fvalue_dir(
+                            &self.labels[a as usize][idx],
+                            &self.labels[b as usize][idx],
+                            desc,
+                        )
                     } else {
                         let p = vpos;
                         vpos += 1;
@@ -647,7 +872,7 @@ impl Axis {
                     .find(|o| !o.is_eq())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            leaves = indexed.into_iter().map(|(k, _)| k).collect();
+            leaves = indexed.into_iter().map(|(pid, _)| pid).collect();
         }
         if depth == 0 || self.levels == 0 {
             return leaves;
@@ -655,38 +880,100 @@ impl Axis {
         let mut out = Vec::new();
         let count = depth.unsigned_abs() as usize;
         if depth < 0 {
-            out.push(vec![]);
+            out.push(0);
         }
-        for (i, key) in leaves.iter().enumerate() {
+        for (i, &pid) in leaves.iter().enumerate() {
+            let key = self.paths[pid as usize].as_slice();
             let subtotal = 1..count.min(self.levels);
             if depth < 0 {
                 for n in subtotal.clone() {
-                    if i == 0 || leaves[i - 1][..n] != key[..n] {
-                        out.push(key[..n].to_vec());
+                    if i == 0 || self.paths[leaves[i - 1] as usize].as_slice()[..n] != key[..n] {
+                        out.push(self.path_to_id[&GroupPath::from_slice(&key[..n])]);
                     }
                 }
             }
-            out.push(key.clone());
+            out.push(pid);
             if depth > 0 {
                 for n in subtotal.rev() {
-                    if leaves.get(i + 1).is_none_or(|next| next[..n] != key[..n]) {
-                        out.push(key[..n].to_vec());
+                    if leaves
+                        .get(i + 1)
+                        .is_none_or(|&next| self.paths[next as usize].as_slice()[..n] != key[..n])
+                    {
+                        out.push(self.path_to_id[&GroupPath::from_slice(&key[..n])]);
                     }
                 }
             }
         }
         if depth > 0 {
-            out.push(vec![]);
+            out.push(0);
         }
         out
     }
-    fn label(&self, k: &Key) -> Vec<FValue> {
-        let mut result = self.labels[k].clone();
-        if k.is_empty() && self.levels > 0 {
+
+    fn label(&self, pid: u32) -> Vec<FValue> {
+        let mut result = self.labels[pid as usize].clone();
+        if pid == 0 && self.levels > 0 {
             result.push(FValue::text("总计"));
         }
         result.resize(self.levels, FValue::text(""));
         result
+    }
+}
+
+#[derive(Default)]
+struct GroupedTotalCache {
+    /// Cached `PERCENTOF` denominator sum per `(total_bucket_key, val_col)`.
+    percentof_totals: FxHashMap<(u64, usize), Result<f64, ErrKind>>,
+    /// Cached materialized `FValue::Array(Arc<Array>)` per `(total_bucket_key, val_col)` for 2-arg LAMBDA.
+    lambda_totals: FxHashMap<(u64, usize), FValue>,
+}
+
+impl GroupedTotalCache {
+    fn percentof_total(
+        &mut self,
+        total_key: u64,
+        total_rows: &[usize],
+        values: &[FValue],
+        width: usize,
+        col: usize,
+    ) -> Result<f64, ErrKind> {
+        *self
+            .percentof_totals
+            .entry((total_key, col))
+            .or_insert_with(|| {
+                let mut total = 0.0f64;
+                for &r in total_rows {
+                    match &values[r * width + col] {
+                        FValue::Error(_) => return Err(ErrKind::Num),
+                        FValue::Number(n) => total += *n,
+                        _ => {}
+                    }
+                }
+                Ok(total)
+            })
+    }
+
+    fn lambda_total(
+        &mut self,
+        total_key: u64,
+        total_rows: &[usize],
+        values: &[FValue],
+        width: usize,
+        col: usize,
+    ) -> FValue {
+        self.lambda_totals
+            .entry((total_key, col))
+            .or_insert_with(|| {
+                FValue::Array(std::sync::Arc::new(value::Array::new(
+                    total_rows.len(),
+                    1,
+                    total_rows
+                        .iter()
+                        .map(|&r| values[r * width + col].clone())
+                        .collect(),
+                )))
+            })
+            .clone()
     }
 }
 
@@ -796,17 +1083,20 @@ impl Calc<'_> {
         Ok((reducers, labels, vertical))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn grouped_reduce(
         &mut self,
         reducer: &Callback,
         rows: &[usize],
+        total_key: u64,
         total: &[usize],
+        total_cache: &mut GroupedTotalCache,
         values: &[FValue],
         width: usize,
         col: usize,
         si: usize,
     ) -> Result<FValue, ErrKind> {
-        let arg = |idx: &[usize]| {
+        let materialize_arg = |idx: &[usize]| {
             FValue::Array(std::sync::Arc::new(value::Array::new(
                 idx.len(),
                 1,
@@ -818,16 +1108,133 @@ impl Calc<'_> {
         let raw = match reducer {
             Callback::Label(_) => return Err(ErrKind::Value),
             Callback::Builtin(f) => {
-                let mut args = vec![Arg::Val(arg(rows))];
                 if f.as_str() == "PERCENTOF" {
-                    args.push(Arg::Val(arg(total)));
+                    let mut sub = 0.0f64;
+                    for &r in rows {
+                        match &values[r * width + col] {
+                            FValue::Error(_) => return Ok(FValue::Error(ErrKind::Num)),
+                            FValue::Number(n) => sub += *n,
+                            _ => {}
+                        }
+                    }
+                    let all = match total_cache.percentof_total(total_key, total, values, width, col) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(FValue::Error(e)),
+                    };
+                    if all == 0.0 {
+                        return Ok(FValue::Error(ErrKind::Div0));
+                    }
+                    return Ok(FValue::number(sub / all));
                 }
-                functions::call_id_in(self.ctx, f.id(), f.as_str(), &args)
+                match f.id() {
+                    FuncId::Sum => {
+                        let mut sum = ExcelSum::default();
+                        for &r in rows {
+                            match &values[r * width + col] {
+                                FValue::Number(n) => sum.push(*n),
+                                FValue::Error(e) => return Ok(FValue::Error(*e)),
+                                _ => {}
+                            }
+                        }
+                        return Ok(FValue::number(sum.finish()));
+                    }
+                    FuncId::Average => {
+                        let mut sum = ExcelSum::default();
+                        let mut cnt = 0usize;
+                        for &r in rows {
+                            match &values[r * width + col] {
+                                FValue::Number(n) => {
+                                    sum.push(*n);
+                                    cnt += 1;
+                                }
+                                FValue::Error(e) => return Ok(FValue::Error(*e)),
+                                _ => {}
+                            }
+                        }
+                        return Ok(if cnt == 0 {
+                            FValue::Error(ErrKind::Div0)
+                        } else {
+                            FValue::number(sum.finish() / cnt as f64)
+                        });
+                    }
+                    FuncId::Count => {
+                        let mut cnt = 0usize;
+                        for &r in rows {
+                            if matches!(&values[r * width + col], FValue::Number(_)) {
+                                cnt += 1;
+                            }
+                        }
+                        return Ok(FValue::number(cnt as f64));
+                    }
+                    FuncId::CountA => {
+                        let mut cnt = 0usize;
+                        for &r in rows {
+                            if !matches!(&values[r * width + col], FValue::Empty) {
+                                cnt += 1;
+                            }
+                        }
+                        return Ok(FValue::number(cnt as f64));
+                    }
+                    FuncId::Max => {
+                        let mut best = f64::NEG_INFINITY;
+                        let mut any = false;
+                        for &r in rows {
+                            match &values[r * width + col] {
+                                FValue::Number(n) => {
+                                    any = true;
+                                    if *n > best {
+                                        best = *n;
+                                    }
+                                }
+                                FValue::Error(e) => return Ok(FValue::Error(*e)),
+                                _ => {}
+                            }
+                        }
+                        return Ok(FValue::number(if any { best } else { 0.0 }));
+                    }
+                    FuncId::Min => {
+                        let mut best = f64::INFINITY;
+                        let mut any = false;
+                        for &r in rows {
+                            match &values[r * width + col] {
+                                FValue::Number(n) => {
+                                    any = true;
+                                    if *n < best {
+                                        best = *n;
+                                    }
+                                }
+                                FValue::Error(e) => return Ok(FValue::Error(*e)),
+                                _ => {}
+                            }
+                        }
+                        return Ok(FValue::number(if any { best } else { 0.0 }));
+                    }
+                    FuncId::Product => {
+                        let mut prod = 1.0f64;
+                        let mut any = false;
+                        for &r in rows {
+                            match &values[r * width + col] {
+                                FValue::Number(n) => {
+                                    any = true;
+                                    prod *= *n;
+                                }
+                                FValue::Error(e) => return Ok(FValue::Error(*e)),
+                                _ => {}
+                            }
+                        }
+                        return Ok(FValue::number(if any { prod } else { 0.0 }));
+                    }
+                    _ => {
+                        let args = [Arg::Val(materialize_arg(rows))];
+                        functions::call_id_in(self.ctx, f.id(), f.as_str(), &args)
+                    }
+                }
             }
             Callback::Lambda(l) => {
-                let mut args = vec![arg(rows)];
+                let mut args = Vec::with_capacity(2);
+                args.push(materialize_arg(rows));
                 if l.params.len() == 2 {
-                    args.push(arg(total));
+                    args.push(total_cache.lambda_total(total_key, total, values, width, col));
                 }
                 if l.params.len() != args.len() {
                     return Ok(FValue::Error(ErrKind::Value));
@@ -1082,41 +1489,178 @@ impl Calc<'_> {
         if !(0..=4).contains(&relative) {
             return Err(ErrKind::Value);
         }
+        let reducer_needs_total = |r: &Callback| match r {
+            Callback::Builtin(f) => f.as_str() == "PERCENTOF",
+            Callback::Lambda(l) => l.params.len() == 2,
+            Callback::Label(_) => false,
+        };
+        let any_needs_total = reducers.iter().any(reducer_needs_total);
+
+        // Compute the minimal set of `(row_prefix_len, col_prefix_len)` buckets needed so
+        // disabling subtotals/totals skips all redundant prefix hashing and row-list pushes.
+        let mut out_row_lvl = vec![false; nr + 1];
+        out_row_lvl[nr] = true;
+        if rd != 0 && nr > 0 {
+            out_row_lvl[0] = true;
+            for n in 1..(rd.unsigned_abs() as usize).min(nr) {
+                out_row_lvl[n] = true;
+            }
+        }
+        let mut out_col_lvl = vec![false; nc + 1];
+        out_col_lvl[nc] = true;
+        if cd != 0 && nc > 0 {
+            out_col_lvl[0] = true;
+            for n in 1..(cd.unsigned_abs() as usize).min(nc) {
+                out_col_lvl[n] = true;
+            }
+        }
+
+        let bucket_cols = nc + 1;
+        let mut need_bucket = vec![false; (nr + 1) * bucket_cols];
+        for ri in 0..=nr {
+            if !out_row_lvl[ri] {
+                continue;
+            }
+            for ci in 0..=nc {
+                if !out_col_lvl[ci] {
+                    continue;
+                }
+                need_bucket[ri * bucket_cols + ci] = true;
+                if any_needs_total {
+                    let (tri, tci) = match relative {
+                        0 => (0, ci),
+                        1 => (ri, 0),
+                        2 => (0, 0),
+                        3 => (ri, ci.saturating_sub(1)),
+                        _ => (ri.saturating_sub(1), ci),
+                    };
+                    need_bucket[tri * bucket_cols + tci] = true;
+                }
+            }
+        }
+        let row_val_sort = rs.iter().any(|n| n.unsigned_abs() as usize > nr);
+        if row_val_sort {
+            need_bucket[nr * bucket_cols] = true;
+            if !table && nr > 1 && rs.len() == 1 {
+                for ri in 1..nr {
+                    need_bucket[ri * bucket_cols] = true;
+                }
+            }
+            if any_needs_total {
+                need_bucket[0] = true;
+            }
+        }
+        let col_val_sort = cs.iter().any(|n| n.unsigned_abs() as usize > nc);
+        if col_val_sort {
+            need_bucket[nc] = true;
+            if nc > 1 && cs.len() == 1 {
+                for ci in 1..nc {
+                    need_bucket[ci] = true;
+                }
+            }
+            if any_needs_total {
+                need_bucket[0] = true;
+            }
+        }
+
+        let mut need_row_level = vec![false; nr + 1];
+        let mut need_col_level = vec![false; nc + 1];
+        for ri in 0..=nr {
+            for ci in 0..=nc {
+                if need_bucket[ri * bucket_cols + ci] {
+                    need_row_level[ri] = true;
+                    need_col_level[ci] = true;
+                }
+            }
+        }
+        need_row_level[nr] = true;
+        need_col_level[nc] = true;
+        // Ensure parent levels exist if relative == 4 (row parent) or relative == 3 (col parent).
+        if any_needs_total && relative == 4 {
+            for ri in 1..=nr {
+                if out_row_lvl[ri] {
+                    need_row_level[ri - 1] = true;
+                }
+            }
+        }
+        if any_needs_total && relative == 3 {
+            for ci in 1..=nc {
+                if out_col_lvl[ci] {
+                    need_col_level[ci - 1] = true;
+                }
+            }
+        }
+        let mut active_pairs: Vec<(usize, usize)> = Vec::new();
+        for ri in 0..=nr {
+            for ci in 0..=nc {
+                if need_bucket[ri * bucket_cols + ci] {
+                    active_pairs.push((ri, ci));
+                }
+            }
+        }
+
+        let rows_slice = rows.slice();
+        let cols_slice = cols.as_ref().map(Arg::slice);
         let mut row_axis = Axis::new(nr);
         let mut col_axis = Axis::new(nc);
-        let mut buckets: std::collections::HashMap<(Key, Key), Vec<usize>> = Default::default();
+        let mut buckets: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
         let mut used_rows = 0usize;
         let mut memberships = 0usize;
+        let mut r_ids_buf = Vec::with_capacity(nr);
+        let mut c_ids_buf = Vec::with_capacity(nc);
+        let mut r_pids_buf = Vec::with_capacity(nr + 1);
+        let mut c_pids_buf = Vec::with_capacity(nc + 1);
+
         for r in usize::from(input_header)..height {
             if let Some(mask) = &mask
                 && !mask.slice()[r].to_bool()?
             {
                 continue;
             }
-            let rk = row_axis.insert(&rows.slice()[r * nr..(r + 1) * nr])?;
-            let ck = col_axis.insert(
-                cols.as_ref()
-                    .map_or(&[], |v| &v.slice()[r * nc..(r + 1) * nc]),
+            row_axis.insert_into(
+                &rows_slice[r * nr..(r + 1) * nr],
+                &need_row_level,
+                &mut r_ids_buf,
+                &mut r_pids_buf,
+            )?;
+            col_axis.insert_into(
+                cols_slice.map_or(&[], |s| &s[r * nc..(r + 1) * nc]),
+                &need_col_level,
+                &mut c_ids_buf,
+                &mut c_pids_buf,
             )?;
             memberships = memberships.saturating_add((nr + 1).saturating_mul(nc + 1));
             if memberships > 16_000_000 {
                 return Err(ErrKind::Num);
             }
-            for ri in 0..=nr {
-                for ci in 0..=nc {
-                    buckets
-                        .entry((rk[..ri].to_vec(), ck[..ci].to_vec()))
-                        .or_default()
-                        .push(r);
-                }
+            for &(ri, ci) in &active_pairs {
+                let bkey = bucket_pair_key(r_pids_buf[ri], c_pids_buf[ci]);
+                buckets.entry(bkey).or_default().push(r);
             }
             used_rows += 1;
         }
         if used_rows == 0 {
             return Err(ErrKind::Calc);
         }
-        let mut rm = std::collections::HashMap::new();
-        let mut cm = std::collections::HashMap::new();
+
+        let mut total_cache = GroupedTotalCache::default();
+        let grand_total_rows: &[usize] = buckets.get(&0u64).map_or(&[][..], Vec::as_slice);
+        let values_slice = values.slice();
+
+        // Precompute `PERCENTOF` grand total once up front when `relative == 2` (all GROUPBY calls).
+        if any_needs_total && relative == 2 {
+            for i in 0..measures {
+                let (val_col, reducer) = measure(i);
+                if let Callback::Builtin(f) = reducer
+                    && f.as_str() == "PERCENTOF"
+                {
+                    let _ = total_cache.percentof_total(0, grand_total_rows, values_slice, nv, val_col);
+                }
+            }
+        }
+
+        let mut rm: FxHashMap<(u32, usize), FValue> = FxHashMap::default();
+        let mut cm: FxHashMap<(u32, usize), FValue> = FxHashMap::default();
         for (sort, axis, metric, is_row) in [
             (&rs, &row_axis, &mut rm, true),
             (&cs, &col_axis, &mut cm, false),
@@ -1126,19 +1670,28 @@ impl Calc<'_> {
                 .filter_map(|n| (n.unsigned_abs() as usize).checked_sub(axis.levels + 1))
             {
                 let (val_col, reducer) = measure(idx);
-                for k in axis.labels.keys().filter(|k| !k.is_empty() && (k.len() == axis.levels || sort.len() == 1)) {
+                for pid in 1..axis.paths.len() as u32 {
+                    let plen = axis.paths[pid as usize].len();
+                    if plen != axis.levels && sort.len() != 1 {
+                        continue;
+                    }
                     let pair = if is_row {
-                        (k.clone(), vec![])
+                        bucket_pair_key(pid, 0)
                     } else {
-                        (vec![], k.clone())
+                        bucket_pair_key(0, pid)
+                    };
+                    let Some(row_list) = buckets.get(&pair) else {
+                        continue;
                     };
                     metric.insert(
-                        (k.clone(), idx),
+                        (pid, idx),
                         self.grouped_reduce(
                             reducer,
-                            &buckets[&pair],
-                            &buckets[&(vec![], vec![])],
-                            values.slice(),
+                            row_list,
+                            0,
+                            grand_total_rows,
+                            &mut total_cache,
+                            values_slice,
                             nv,
                             val_col,
                             si,
@@ -1178,7 +1731,7 @@ impl Calc<'_> {
             }
             for level in 0..nc {
                 let mut line = vec![FValue::text(""); row_fields];
-                for ck in &ckeys {
+                for &ck in &ckeys {
                     line.extend(std::iter::repeat_n(col_axis.label(ck)[level].clone(), measures_across));
                 }
                 output.push(line);
@@ -1198,25 +1751,46 @@ impl Calc<'_> {
             output.push(line);
         }
         for rk in rkeys {
+            let r_parent = row_axis.parent_pid(rk);
             for down in 0..measures_down {
-                let mut line = row_axis.label(&rk);
+                let mut line = row_axis.label(rk);
                 if vertical { line.push(captions[down % captions.len()].clone()); }
-                for ck in &ckeys {
-                    let pair = (rk.clone(), ck.clone());
+                for &ck in &ckeys {
+                    let pair = bucket_pair_key(rk, ck);
                     let index = buckets.get(&pair).map_or(&[][..], Vec::as_slice);
-                    let total = match relative {
-                        0 => (vec![], ck.clone()),
-                        1 => (rk.clone(), vec![]),
-                        2 => (vec![], vec![]),
-                        3 => (rk.clone(), ck[..ck.len().saturating_sub(1)].to_vec()),
-                        _ => (rk[..rk.len().saturating_sub(1)].to_vec(), ck.clone()),
+                    if index.is_empty() {
+                        line.extend(std::iter::repeat_n(FValue::text(""), measures_across));
+                        continue;
+                    }
+                    let total_key = if any_needs_total {
+                        match relative {
+                            0 => bucket_pair_key(0, ck),
+                            1 => bucket_pair_key(rk, 0),
+                            2 => 0,
+                            3 => bucket_pair_key(rk, col_axis.parent_pid(ck)),
+                            _ => bucket_pair_key(r_parent, ck),
+                        }
+                    } else {
+                        0
                     };
-                    let total = buckets.get(&total).map_or(&[][..], Vec::as_slice);
+                    let total = if any_needs_total {
+                        buckets.get(&total_key).map_or(&[][..], Vec::as_slice)
+                    } else {
+                        &[][..]
+                    };
                     for across in 0..measures_across {
                         let (c, reducer) = measure(down + across);
-                        line.push(if index.is_empty() { FValue::text("") } else {
-                            self.grouped_reduce(reducer, index, total, values.slice(), nv, c, si)?
-                        });
+                        line.push(self.grouped_reduce(
+                            reducer,
+                            index,
+                            total_key,
+                            total,
+                            &mut total_cache,
+                            values_slice,
+                            nv,
+                            c,
+                            si,
+                        )?);
                     }
                 }
                 output.push(line);
@@ -1225,5 +1799,116 @@ impl Calc<'_> {
         Ok(FValue::Array(std::sync::Arc::new(value::Array::from_rows(
             output,
         ))))
+    }
+}
+
+#[cfg(test)]
+mod wave3_grouped_tests {
+    use super::super::*;
+    use crate::{Cell, Value, Workbook};
+
+    fn fcell(s: &str) -> Cell {
+        Cell {
+            value: Value::Empty,
+            formula: Some(s.into()),
+        }
+    }
+
+    fn as_num(v: &Value) -> f64 {
+        match v {
+            Value::Number(n) => *n,
+            other => panic!("expected Number, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn groupby_pivotby_percentof_lambda_and_disabled_totals_parity() {
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Cat".into()), formula: None });
+        sh.set(0, 2, Cell { value: Value::Text("Amount".into()), formula: None });
+        sh.set(0, 3, Cell { value: Value::Text("Qtr".into()), formula: None });
+
+        let regions = ["North", "north", "South", "East"];
+        let cats = ["A", "B"];
+        let qtrs = ["Q1", "Q2"];
+        let mut grand_total = 0.0;
+        let mut north_total = 0.0;
+        let mut south_total = 0.0;
+        let mut east_total = 0.0;
+        let mut north_q1 = 0.0;
+        let mut q1_total = 0.0;
+
+        for r in 1..=200u32 {
+            let reg = regions[(r as usize) % regions.len()];
+            let cat = cats[(r as usize) % cats.len()];
+            let qtr = qtrs[(r as usize / 2) % qtrs.len()];
+            let amt = ((r % 19) as f64 + 1.0) * 1.5;
+            sh.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Text(cat.into()), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number(amt), formula: None });
+            sh.set(r, 3, Cell { value: Value::Text(qtr.into()), formula: None });
+            grand_total += amt;
+            if reg.eq_ignore_ascii_case("North") {
+                north_total += amt;
+                if qtr == "Q1" {
+                    north_q1 += amt;
+                }
+            } else if reg == "South" {
+                south_total += amt;
+            } else {
+                east_total += amt;
+            }
+            if qtr == "Q1" {
+                q1_total += amt;
+            }
+        }
+
+        // 1. GROUPBY with PERCENTOF (with grand total)
+        sh.set(0, 6, fcell("=GROUPBY(A2:A201,C2:C201,PERCENTOF,0,1)"));
+        // 2. GROUPBY with 2-arg LAMBDA (cached total Arc<Array> must match PERCENTOF bit-for-bit!)
+        sh.set(0, 9, fcell("=GROUPBY(A2:A201,C2:C201,LAMBDA(x,t,SUM(x)/SUM(t)),0,1)"));
+        // 3. GROUPBY with disabled totals (rd=0) and SUM streaming
+        sh.set(0, 12, fcell("=GROUPBY(A2:A201,C2:C201,SUM,0,0)"));
+        // 4. PIVOTBY with PERCENTOF relative=0 (column total) and relative=2 (grand total)
+        sh.set(10, 6, fcell("=PIVOTBY(A2:A201,D2:D201,C2:C201,PERCENTOF,0,1,,1,,,0)"));
+        sh.set(20, 6, fcell("=PIVOTBY(A2:A201,D2:D201,C2:C201,PERCENTOF,0,1,,1,,,2)"));
+
+        recalc_all_force(&mut wb);
+        let sh = wb.sheet(0);
+
+        // Groups sorted ascending: East, north/North (first seen on r=1 is "north" since 1%4==1!), South, 总计
+        assert_eq!(sh.value(0, 6), Value::Text("East".into()));
+        assert_eq!(sh.value(1, 6), Value::Text("north".into())); // first-seen casing preserved
+        assert_eq!(sh.value(2, 6), Value::Text("South".into()));
+        assert_eq!(sh.value(3, 6), Value::Text("总计".into()));
+
+        // Verify PERCENTOF matches manual ratio AND matches 2-arg LAMBDA exactly
+        let expected_ratios = [
+            east_total / grand_total,
+            north_total / grand_total,
+            south_total / grand_total,
+            1.0,
+        ];
+        for (i, &exp) in expected_ratios.iter().enumerate() {
+            let p = as_num(&sh.value(i as u32, 7));
+            let l = as_num(&sh.value(i as u32, 10));
+            assert!((p - exp).abs() < 1e-12, "row {i} percentof {p} != {exp}");
+            assert!((p - l).abs() < 1e-12, "row {i} lambda {l} != percentof {p}");
+        }
+
+        // Disabled totals (rd=0): 3 rows only, row 3 must remain Empty
+        assert!((as_num(&sh.value(0, 13)) - east_total).abs() < 1e-9);
+        assert!((as_num(&sh.value(1, 13)) - north_total).abs() < 1e-9);
+        assert!((as_num(&sh.value(2, 13)) - south_total).abs() < 1e-9);
+        assert_eq!(sh.value(3, 12), Value::Empty);
+
+        // PIVOTBY relative=0 (col total): row 12 is "north", col 7 is "Q1"
+        assert_eq!(sh.value(10, 7), Value::Text("Q1".into()));
+        assert_eq!(sh.value(12, 6), Value::Text("north".into()));
+        assert!((as_num(&sh.value(12, 7)) - north_q1 / q1_total).abs() < 1e-12);
+        // PIVOTBY relative=2 (grand total)
+        assert!((as_num(&sh.value(22, 7)) - north_q1 / grand_total).abs() < 1e-12);
     }
 }
