@@ -53,7 +53,7 @@ pub(crate) struct AuditSaveContext {
     pub committer: sheetcore::audit::AuditAuthor,
     pub keypair: sheetcore::audit::AuditKeyPair,
     pub action: String,
-    pub cell_attributions: std::collections::HashMap<(u64, u32, u32), sheetcore::audit::AuditAuthor>,
+    pub cell_attributions: std::sync::Arc<crate::audit_ui::DirtyCellAuthors>,
     pub merge_attributions: std::collections::HashMap<(u64, (u32, u32, u32, u32)), sheetcore::audit::AuditAuthor>,
     pub bulk_ops: Vec<(String, sheetcore::audit::AuditAuthor, String, String)>,
     pub structural_ops: Vec<(String, sheetcore::audit::AuditAuthor, sheetcore::structural::Structural)>,
@@ -1679,6 +1679,9 @@ impl DocumentTasks {
                             next_log.set_strict_tamper_alert();
                         }
                         let commit_ts = now_ms.max(next_log.head().map(|c| c.ts_ms).unwrap_or(0));
+                        let cell_attributions = ctx
+                            .cell_attributions
+                            .materialize_non_committer_map(&ctx.committer);
                         match next_log.append_commit_from_diff_with_state_hash(
                             base,
                             &snapshot,
@@ -1686,7 +1689,7 @@ impl DocumentTasks {
                             ctx.committer,
                             &ctx.keypair,
                             &ctx.action,
-                            &ctx.cell_attributions,
+                            &cell_attributions,
                             &ctx.merge_attributions,
                             &bulk_ops,
                             &ctx.structural_ops,

@@ -572,6 +572,8 @@ impl SheetApp {
             let _ = std::fs::write(path, &self.probes.dump_accum);
             self.probes.dump_once = false;
             self.probes.dump_accum.clear();
+        } else {
+            self.probes.dump_accum.clear();
         }
     }
 
@@ -3249,10 +3251,12 @@ impl SheetApp {
                     egui::StrokeKind::Inside,
                 );
                 painter.galley(rect.min + egui::vec2(8.0, 6.0), galley, fg);
-                dump.push(format!(
-                    "dv-error ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) text={:?}",
-                    r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, err
-                ));
+                if dumping {
+                    dump.push(format!(
+                        "dv-error ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) text={:?}",
+                        r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, err
+                    ));
+                }
             }
         }
 
@@ -3294,10 +3298,12 @@ impl SheetApp {
                             egui::StrokeKind::Inside,
                         );
                         painter.galley(rect.min + egui::vec2(6.0, 5.0), galley, color);
-                        dump.push(format!(
-                            "dv-prompt ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) text={:?}",
-                            r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, tip
-                        ));
+                        if dumping {
+                            dump.push(format!(
+                                "dv-prompt ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) text={:?}",
+                                r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, tip
+                            ));
+                        }
                     }
                 }
             }
@@ -3305,10 +3311,9 @@ impl SheetApp {
 
         self.draw_image_drop_hover_overlay(ctx, &view, grid_content_rect, &painter);
 
-        if !dump.is_empty() {
+        if dumping && !dump.is_empty() {
             self.probes.dump_accum.push_str(&dump.join("\n"));
-            self.probes.dump_accum.push_str("
-");
+            self.probes.dump_accum.push('\n');
         }
     }
 
@@ -3711,5 +3716,141 @@ mod tests {
             );
         }
         theme::apply_app_theme(&ctx, theme::AppTheme::Light);
+    }
+
+    #[test]
+    fn dv_prompt_and_error_do_not_leak_dump_accum_when_not_dumping() {
+        let env = crate::test_env::TestEnv::new("dv-prompt-no-dump-leak");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(42.0),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: sheetcore::dv::DvKind::Whole,
+            op: sheetcore::dv::DvOp::Between,
+            f1: "1".into(),
+            f2: "100".into(),
+            allow_blank: true,
+            show_dropdown: true,
+            multi_select: false,
+            error_style: sheetcore::dv::DvStyle::Stop,
+            show_error: true,
+            show_prompt: true,
+            error_title: "输入无效".into(),
+            error_msg: "请输入 1 到 100 的整数".into(),
+            prompt_title: "输入提示".into(),
+            prompt_msg: "仅允许 1-100".into(),
+        });
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        // 生产启动默认 `dump_once = true`，未设置 SC_DUMP 时每帧都不得往 dump_accum 写入
+        app.probes.dump_once = true;
+        app.probes.dump_accum.clear();
+
+        let collect_texts = |out: &egui::FullOutput| -> String {
+            fn walk(shape: &egui::epaint::Shape, buf: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => buf.push(t.galley.text().to_string()),
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, buf);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut buf = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut buf);
+            }
+            buf.join("\n")
+        };
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+
+        // 1. 选中带 showInputMessage 的单元格连续渲染多帧：提示正常绘制且 dump_accum 保持为空
+        for frame in 0..5 {
+            let out = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+            let texts = collect_texts(&out);
+            assert!(
+                texts.contains("输入提示") && texts.contains("仅允许 1-100"),
+                "第 {frame} 帧必须实际绘制 DV 输入提示框，实际文本：{texts}"
+            );
+            assert!(
+                app.probes.dump_accum.is_empty(),
+                "未启用 SC_DUMP 时第 {frame} 帧渲染 DV 输入提示不得向 dump_accum 泄漏：{:?}",
+                app.probes.dump_accum
+            );
+            app.flush_dump();
+            assert!(app.probes.dump_accum.is_empty());
+        }
+
+        // 2. 编辑态展示 dv_error 连续渲染多帧：错误框正常绘制且 dump_accum 保持为空
+        let mut ed = crate::EditState::new("999".into());
+        ed.dv_error = Some("数值超出 1-100 范围".into());
+        app.editing = Some(ed);
+        for frame in 0..5 {
+            let out = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+            let texts = collect_texts(&out);
+            assert!(
+                texts.contains("数值超出 1-100 范围"),
+                "第 {frame} 帧必须实际绘制 DV 错误提示框，实际文本：{texts}"
+            );
+            assert!(
+                app.probes.dump_accum.is_empty(),
+                "未启用 SC_DUMP 时第 {frame} 帧渲染 DV 错误框不得向 dump_accum 泄漏：{:?}",
+                app.probes.dump_accum
+            );
+            app.flush_dump();
+            assert!(app.probes.dump_accum.is_empty());
+        }
+
+        // 3. 显式开启 SC_DUMP 时仍正常输出 dv-error 与 dv-prompt 诊断行
+        let dump_err = env.root().join("dv_err_dump.txt");
+        env.sc("SC_DUMP", dump_err.to_string_lossy().as_ref());
+        app.probes.dump_once = true;
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid(ui, ctx));
+        });
+        let err_content = std::fs::read_to_string(&dump_err).expect("开启 SC_DUMP 时应写出 dv-error dump");
+        assert!(err_content.contains("dv-error (0,0)"), "dump 应包含 dv-error：{err_content}");
+        assert!(app.probes.dump_accum.is_empty(), "flush_dump 后应清空 dump_accum");
+
+        app.editing = None;
+        let dump_prompt = env.root().join("dv_prompt_dump.txt");
+        env.sc("SC_DUMP", dump_prompt.to_string_lossy().as_ref());
+        app.probes.dump_once = true;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid(ui, ctx));
+        });
+        let prompt_content =
+            std::fs::read_to_string(&dump_prompt).expect("开启 SC_DUMP 时应写出 dv-prompt dump");
+        assert!(
+            prompt_content.contains("dv-prompt (0,0)"),
+            "dump 应包含 dv-prompt：{prompt_content}"
+        );
+        assert!(app.probes.dump_accum.is_empty(), "flush_dump 后应清空 dump_accum");
     }
 }

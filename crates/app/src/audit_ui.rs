@@ -30,6 +30,248 @@ pub(crate) struct PendingBulkOp {
     pub summary: String,
 }
 
+#[inline]
+fn normalize_dirty_author<'a>(au: &'a AuditAuthor, committer: &'a AuditAuthor) -> &'a AuditAuthor {
+    if au.pubkey_hex.is_empty() && au.display_name == committer.display_name {
+        committer
+    } else {
+        au
+    }
+}
+
+/// 紧凑的未落盘单元格作者归属表：
+/// - `authors` 以 `Arc<Vec<AuditAuthor>>` 驻留去重作者字典，避免批量编辑按格复制 4 个堆 `String`；
+/// - `author_counts` 记录每个槽位当前引用的脏格数，使 `has_other_authors` 与访客联署筛选始终为 O(作者数)；
+/// - `cells` 仅存 `(sheet_identity, row, col) -> u16` 紧凑索引，保存派发时通过 `Arc::clone` 零拷贝传给后台线程。
+#[derive(Clone, Default, Debug)]
+pub(crate) struct DirtyCellAuthors {
+    authors: Arc<Vec<AuditAuthor>>,
+    author_counts: Vec<usize>,
+    cells: HashMap<(u64, u32, u32), u16>,
+}
+
+impl DirtyCellAuthors {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn author_palette_len(&self) -> usize {
+        self.authors.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn get(&self, coord: &(u64, u32, u32)) -> Option<&AuditAuthor> {
+        let &idx = self.cells.get(coord)?;
+        self.authors.get(idx as usize)
+    }
+
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.cells.reserve(additional);
+    }
+
+    pub(crate) fn intern_author(&mut self, author: &AuditAuthor) -> u16 {
+        if let Some(pos) = self.authors.iter().position(|a| a == author) {
+            return pos as u16;
+        }
+        if self.authors.len() <= u16::MAX as usize {
+            let idx = self.authors.len() as u16;
+            Arc::make_mut(&mut self.authors).push(author.clone());
+            self.author_counts.push(0);
+            idx
+        } else {
+            // 极端兜底（超过 65,536 个不同作者）以维持 u16 索引与计数数组长度一致
+            u16::MAX
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_idx(&mut self, coord: (u64, u32, u32), idx: u16) {
+        debug_assert!((idx as usize) < self.author_counts.len());
+        if let Some(old_idx) = self.cells.insert(coord, idx) {
+            if old_idx != idx {
+                if let Some(c) = self.author_counts.get_mut(old_idx as usize) {
+                    *c = c.saturating_sub(1);
+                }
+                if let Some(c) = self.author_counts.get_mut(idx as usize) {
+                    *c += 1;
+                }
+            }
+        } else if let Some(c) = self.author_counts.get_mut(idx as usize) {
+            *c += 1;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, coord: (u64, u32, u32), author: &AuditAuthor) {
+        let idx = self.intern_author(author);
+        self.insert_idx(coord, idx);
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&(u64, u32, u32)) -> bool) {
+        let counts = &mut self.author_counts;
+        self.cells.retain(|coord, idx| {
+            if keep(coord) {
+                true
+            } else {
+                if let Some(c) = counts.get_mut(*idx as usize) {
+                    *c = c.saturating_sub(1);
+                }
+                false
+            }
+        });
+        if self.cells.is_empty() {
+            self.authors = Arc::new(Vec::new());
+            self.author_counts.clear();
+        }
+    }
+
+    pub(crate) fn has_other_authors(&self, committer: &AuditAuthor) -> bool {
+        self.authors
+            .iter()
+            .zip(self.author_counts.iter())
+            .any(|(au, &count)| {
+                if count == 0 {
+                    return false;
+                }
+                let norm = normalize_dirty_author(au, committer);
+                !norm.pubkey_hex.eq_ignore_ascii_case(&committer.pubkey_hex)
+            })
+    }
+
+    /// 将与 `committer` 不同的条目展开为 `sheetcore::audit` 所需的 `HashMap`（在后台保存线程调用）。
+    /// `sheetcore::audit::append_commit_from_diff_with_state_hash` 对未出现在映射中的单元格默认归属
+    /// `committer` 并走指针相等 O(1) 快路径，因此单人编辑（即使 200k 格）直接返回空 `HashMap`，零堆分配。
+    pub(crate) fn materialize_non_committer_map(
+        &self,
+        committer: &AuditAuthor,
+    ) -> HashMap<(u64, u32, u32), AuditAuthor> {
+        if self.cells.is_empty() {
+            return HashMap::new();
+        }
+        let mut non_committer_slots: Vec<Option<&AuditAuthor>> =
+            Vec::with_capacity(self.authors.len());
+        let mut needed = 0usize;
+        for (au, &count) in self.authors.iter().zip(self.author_counts.iter()) {
+            if count > 0 {
+                let norm = normalize_dirty_author(au, committer);
+                if norm != committer {
+                    non_committer_slots.push(Some(norm));
+                    needed += count;
+                    continue;
+                }
+            }
+            non_committer_slots.push(None);
+        }
+        if needed == 0 {
+            return HashMap::new();
+        }
+        let mut out = HashMap::with_capacity(needed);
+        for (&coord, &idx) in &self.cells {
+            if let Some(Some(au)) = non_committer_slots.get(idx as usize) {
+                out.insert(coord, (*au).clone());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn any_affected_by_structural(
+        &self,
+        sheet_id: u64,
+        op: &sheetcore::structural::Structural,
+    ) -> bool {
+        self.cells.keys().any(|&(sid, r, c)| {
+            sid == sheet_id && sheetcore::sync::shift_structural_coord(r, c, op) != Some((r, c))
+        })
+    }
+
+    pub(crate) fn shifted_structural(
+        &self,
+        sheet_id: u64,
+        op: &sheetcore::structural::Structural,
+    ) -> Self {
+        let mut cells = HashMap::with_capacity(self.cells.len());
+        let mut author_counts = vec![0usize; self.authors.len()];
+        for (&(sid, r, c), &idx) in &self.cells {
+            if sid == sheet_id {
+                if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(r, c, op) {
+                    cells.insert((sid, nr, nc), idx);
+                    if let Some(cnt) = author_counts.get_mut(idx as usize) {
+                        *cnt += 1;
+                    }
+                }
+            } else {
+                cells.insert((sid, r, c), idx);
+                if let Some(cnt) = author_counts.get_mut(idx as usize) {
+                    *cnt += 1;
+                }
+            }
+        }
+        if cells.is_empty() {
+            Self::default()
+        } else {
+            Self {
+                authors: Arc::clone(&self.authors),
+                author_counts,
+                cells,
+            }
+        }
+    }
+
+    pub(crate) fn shift_structural_in_place(
+        &mut self,
+        sheet_id: u64,
+        op: &sheetcore::structural::Structural,
+    ) {
+        let old_cells = std::mem::take(&mut self.cells);
+        let mut cells = HashMap::with_capacity(old_cells.len());
+        self.author_counts.fill(0);
+        for ((sid, r, c), idx) in old_cells {
+            if sid == sheet_id {
+                if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(r, c, op) {
+                    cells.insert((sid, nr, nc), idx);
+                    if let Some(cnt) = self.author_counts.get_mut(idx as usize) {
+                        *cnt += 1;
+                    }
+                }
+            } else {
+                cells.insert((sid, r, c), idx);
+                if let Some(cnt) = self.author_counts.get_mut(idx as usize) {
+                    *cnt += 1;
+                }
+            }
+        }
+        if cells.is_empty() {
+            self.authors = Arc::new(Vec::new());
+            self.author_counts.clear();
+        } else {
+            self.cells = cells;
+        }
+    }
+
+    pub(crate) fn shifted_structural_arc(
+        this: &Arc<Self>,
+        sheet_id: u64,
+        op: &sheetcore::structural::Structural,
+    ) -> Arc<Self> {
+        if this.is_empty() || !this.any_affected_by_structural(sheet_id, op) {
+            Arc::clone(this)
+        } else {
+            Arc::new(this.shifted_structural(sheet_id, op))
+        }
+    }
+}
+
 /// 未落盘的插删行列结构操作（不直接改写内存 `wb.audit.log.blame`，仅在落盘签名时提交；支持 Ctrl+Z/Ctrl+Y 精确回滚）
 #[derive(Clone)]
 pub(crate) struct PendingStructuralOp {
@@ -39,8 +281,7 @@ pub(crate) struct PendingStructuralOp {
     pub sheet_name: String,
     pub author: AuditAuthor,
     pub op: sheetcore::structural::Structural,
-    pub prev_dirty_cell_authors: Option<Arc<HashMap<(u64, u32, u32), AuditAuthor>>>,
-    pub post_dirty_cell_authors: Option<Arc<HashMap<(u64, u32, u32), AuditAuthor>>>,
+    pub prev_dirty_cell_authors: Option<Arc<DirtyCellAuthors>>,
 }
 
 /// 统一审计面板缓存键（用于零分配判断是否需重建 `all_rows` 与 `user_counts`）
@@ -169,9 +410,9 @@ pub(crate) struct DocAuditState {
     pub verification: Option<AuditVerification>,
     /// 打开或恢复时若检测到绕过审计的外部修改/基线缺口，暂存当时观察到的正文哈希，下次合规保存永久写入链中
     pub pending_external_gap: Option<String>,
-    /// 本轮未保存期间每个单元格的真实修改者归属：(sheet_identity, row, col) -> AuditAuthor
-    /// 使用 `Arc` 共享使结构操作快照、撤销/重做与 `DocAuditState::clone` 均为 O(1) 零深拷贝。
-    pub dirty_cell_authors: Arc<HashMap<(u64, u32, u32), AuditAuthor>>,
+    /// 本轮未保存期间每个单元格的真实修改者归属：(sheet_identity, row, col) -> 驻留 AuditAuthor
+    /// 使用 `Arc<DirtyCellAuthors>` 共享作者字典与紧凑 `u16` 索引表，消除批量编辑 `String` 膨胀与保存派发深拷贝。
+    pub dirty_cell_authors: Arc<DirtyCellAuthors>,
     /// 本轮未保存期间每个合并区域的真实操作者归属：(sheet_identity, rect) -> (seq, AuditAuthor)
     pub dirty_merge_authors: HashMap<(u64, (u32, u32, u32, u32)), (u64, AuditAuthor)>,
     /// 本轮未保存期间的结构/样式/保护等摘要事件（带单调 seq 与可选 undo_id）
@@ -327,10 +568,19 @@ impl DocAuditState {
 fn collect_guest_attest_cells(
     wb: &Workbook,
     baseline: &Workbook,
-    dirty_cell_authors: &HashMap<(u64, u32, u32), AuditAuthor>,
+    dirty_cell_authors: &DirtyCellAuthors,
     my_pk: &str,
 ) -> Vec<(String, u32, u32, AuditSnap, AuditSnap)> {
     if dirty_cell_authors.is_empty() {
+        return Vec::new();
+    }
+    let matching_slots: Vec<bool> = dirty_cell_authors
+        .authors
+        .iter()
+        .zip(dirty_cell_authors.author_counts.iter())
+        .map(|(au, &count)| count > 0 && au.pubkey_hex.eq_ignore_ascii_case(my_pk))
+        .collect();
+    if !matching_slots.iter().any(|&m| m) {
         return Vec::new();
     }
     let cur_sheets: HashMap<u64, usize> = wb
@@ -346,8 +596,8 @@ fn collect_guest_attest_cells(
         .map(|(i, s)| (s.identity, i))
         .collect();
     let mut my_cells = Vec::new();
-    for (&(sid, r, c), au) in dirty_cell_authors {
-        if !au.pubkey_hex.eq_ignore_ascii_case(my_pk) {
+    for (&(sid, r, c), &idx) in &dirty_cell_authors.cells {
+        if !matching_slots.get(idx as usize).copied().unwrap_or(false) {
             continue;
         }
         let Some(&ci) = cur_sheets.get(&sid) else {
@@ -1198,7 +1448,7 @@ impl SheetApp {
         replace_audit_baseline(&mut audit_state.baseline, Some(verified_baseline));
         if !had_concurrent_edits {
             if !audit_state.dirty_cell_authors.is_empty() {
-                audit_state.dirty_cell_authors = Arc::new(HashMap::new());
+                audit_state.dirty_cell_authors = Arc::new(DirtyCellAuthors::default());
             }
             audit_state.dirty_merge_authors.clear();
             audit_state.dirty_bulk_ops.clear();
@@ -1214,7 +1464,7 @@ impl SheetApp {
             // Retain all local/remote edits made while async verification was in flight so they
             // are NEVER silently absorbed into the verified baseline.
             if let Some(base) = audit_state.baseline.as_deref() {
-                Arc::make_mut(&mut audit_state.dirty_cell_authors).retain(|&(sid, r, c), _| {
+                Arc::make_mut(&mut audit_state.dirty_cell_authors).retain(|&(sid, r, c)| {
                     let Some(csh) = wb.sheets.iter().find(|s| s.identity == sid) else {
                         return false;
                     };
@@ -1442,7 +1692,7 @@ impl SheetApp {
         self.doc.audit.audit_state.pending_upgrade_strict = false;
         self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
         if !self.doc.audit.audit_state.dirty_cell_authors.is_empty() {
-            self.doc.audit.audit_state.dirty_cell_authors = Arc::new(HashMap::new());
+            self.doc.audit.audit_state.dirty_cell_authors = Arc::new(DirtyCellAuthors::default());
         }
         self.doc.audit.audit_state.dirty_merge_authors.clear();
         self.doc.audit.audit_state.dirty_bulk_ops.clear();
@@ -1524,7 +1774,8 @@ impl SheetApp {
                 self.wb.dirty = true;
                 self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
                 if !self.doc.audit.audit_state.dirty_cell_authors.is_empty() {
-                    self.doc.audit.audit_state.dirty_cell_authors = Arc::new(HashMap::new());
+                    self.doc.audit.audit_state.dirty_cell_authors =
+                        Arc::new(DirtyCellAuthors::default());
                 }
                 self.doc.audit.audit_state.dirty_merge_authors.clear();
                 self.doc.audit.audit_state.dirty_bulk_ops.clear();
@@ -1569,12 +1820,21 @@ impl SheetApp {
             return;
         };
         let mut only_style = true;
-        for d in deltas {
-            if d.before.value != d.after.value || d.before.formula != d.after.formula {
-                only_style = false;
-                if let Some(sh) = self.wb.sheets.get(d.sheet) {
-                    Arc::make_mut(&mut self.doc.audit.audit_state.dirty_cell_authors)
-                        .insert((sh.identity, d.row, d.col), author.clone());
+        if let Some(first_pos) = deltas
+            .iter()
+            .position(|d| d.before.value != d.after.value || d.before.formula != d.after.formula)
+        {
+            only_style = false;
+            let map = Arc::make_mut(&mut self.doc.audit.audit_state.dirty_cell_authors);
+            if map.is_empty() {
+                map.reserve(deltas.len().saturating_sub(first_pos));
+            }
+            let idx = map.intern_author(&author);
+            for d in &deltas[first_pos..] {
+                if d.before.value != d.after.value || d.before.formula != d.after.formula {
+                    if let Some(sh) = self.wb.sheets.get(d.sheet) {
+                        map.insert_idx((sh.identity, d.row, d.col), idx);
+                    }
                 }
             }
         }
@@ -1715,13 +1975,25 @@ impl SheetApp {
         if !self.doc.audit.audit_state.tracking_active(&self.wb) || ops.is_empty() {
             return;
         }
+        let mut last_site_idx: Option<(u32, u16)> = None;
         for op in ops {
             let Some(sh) = self.wb.sheets.get(op.sheet) else {
                 continue;
             };
-            let author = self.audit_author_for_site(op.site);
+            let sheet_id = sh.identity;
+            let idx = if let Some((site, cached_idx)) = last_site_idx
+                && site == op.site
+            {
+                cached_idx
+            } else {
+                let author = self.audit_author_for_site(op.site);
+                let i = Arc::make_mut(&mut self.doc.audit.audit_state.dirty_cell_authors)
+                    .intern_author(&author);
+                last_site_idx = Some((op.site, i));
+                i
+            };
             Arc::make_mut(&mut self.doc.audit.audit_state.dirty_cell_authors)
-                .insert((sh.identity, op.row, op.col), author);
+                .insert_idx((sheet_id, op.row, op.col), idx);
         }
     }
 
@@ -1750,40 +2022,31 @@ impl SheetApp {
                 ..Default::default()
             }),
         };
-        let prev_authors = undo_id.map(|_| Arc::clone(&self.doc.audit.audit_state.dirty_cell_authors));
-        // 平移未落盘单元格归属坐标（使用 Arc 共享避免大批量编辑后两次整表深拷贝）
-        let old = std::mem::replace(
-            &mut self.doc.audit.audit_state.dirty_cell_authors,
-            Arc::new(HashMap::new()),
-        );
-        let mut shifted = HashMap::with_capacity(old.len());
-        match Arc::try_unwrap(old) {
-            Ok(owned) => {
-                for ((sid, r, c), au) in owned {
-                    if sid == sheet_id {
-                        if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(r, c, op) {
-                            shifted.insert((sid, nr, nc), au);
-                        }
-                    } else {
-                        shifted.insert((sid, r, c), au);
-                    }
+        // 平移未落盘单元格归属坐标：
+        // - 若无任何脏格受该结构操作影响，直接共享原 Arc（零分配、零拷贝）；
+        // - 远端无 undo_id 且无并发保存持有时，`Arc::try_unwrap` 就地重排紧凑 u16 索引表；
+        // - 本地有 undo_id 时仅留存 `prev_dirty_cell_authors`（共享 `authors` 字典、零 String 克隆），
+        //   且当前活动 `dirty_cell_authors` 保持强引用计数为 1，后续单元格编辑无需再触发 CoW 整表克隆。
+        let old = std::mem::take(&mut self.doc.audit.audit_state.dirty_cell_authors);
+        let prev_authors = if old.is_empty() || !old.any_affected_by_structural(sheet_id, op) {
+            let prev = undo_id.map(|_| Arc::clone(&old));
+            self.doc.audit.audit_state.dirty_cell_authors = old;
+            prev
+        } else if undo_id.is_some() {
+            let shifted = Arc::new(old.shifted_structural(sheet_id, op));
+            self.doc.audit.audit_state.dirty_cell_authors = shifted;
+            Some(old)
+        } else {
+            let shifted = match Arc::try_unwrap(old) {
+                Ok(mut owned) => {
+                    owned.shift_structural_in_place(sheet_id, op);
+                    Arc::new(owned)
                 }
-            }
-            Err(shared) => {
-                for (&(sid, r, c), au) in shared.iter() {
-                    if sid == sheet_id {
-                        if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(r, c, op) {
-                            shifted.insert((sid, nr, nc), au.clone());
-                        }
-                    } else {
-                        shifted.insert((sid, r, c), au.clone());
-                    }
-                }
-            }
-        }
-        let shifted = Arc::new(shifted);
-        let post_authors = undo_id.map(|_| Arc::clone(&shifted));
-        self.doc.audit.audit_state.dirty_cell_authors = shifted;
+                Err(shared) => Arc::new(shared.shifted_structural(sheet_id, op)),
+            };
+            self.doc.audit.audit_state.dirty_cell_authors = shifted;
+            None
+        };
         let seq = self.doc.audit.audit_state.alloc_seq();
         if undo_id.is_some() {
             self.doc.audit.audit_state.redo_structural_ops.clear();
@@ -1796,7 +2059,6 @@ impl SheetApp {
             author,
             op: op.clone(),
             prev_dirty_cell_authors: prev_authors,
-            post_dirty_cell_authors: post_authors,
         });
     }
 
@@ -1842,8 +2104,9 @@ impl SheetApp {
             .is_some_and(|e| e.undo_id == Some(redone_id))
         {
             if let Some(mut entry) = self.doc.audit.audit_state.redo_structural_ops.pop() {
-                if let Some(post) = entry.post_dirty_cell_authors.as_ref() {
-                    self.doc.audit.audit_state.dirty_cell_authors = Arc::clone(post);
+                if let Some(prev) = entry.prev_dirty_cell_authors.as_ref() {
+                    self.doc.audit.audit_state.dirty_cell_authors =
+                        DirtyCellAuthors::shifted_structural_arc(prev, entry.sheet_id, &entry.op);
                 }
                 entry.seq = self.doc.audit.audit_state.alloc_seq();
                 self.doc.audit.audit_state.pending_structural_ops.push(entry);
@@ -1941,17 +2204,9 @@ impl SheetApp {
         };
         let committer = audit_store::current_author(my_name, &kp);
         let normalize_author = |au: &AuditAuthor| -> AuditAuthor {
-            if au.pubkey_hex.is_empty() && au.display_name == committer.display_name {
-                committer.clone()
-            } else {
-                au.clone()
-            }
+            normalize_dirty_author(au, &committer).clone()
         };
-        let cell_attributions: HashMap<(u64, u32, u32), AuditAuthor> = audit_state
-            .dirty_cell_authors
-            .iter()
-            .map(|(&k, au)| (k, normalize_author(au)))
-            .collect();
+        let cell_attributions = Arc::clone(&audit_state.dirty_cell_authors);
         let bulk_ops: Vec<(String, AuditAuthor, String, String)> = audit_state
             .dirty_bulk_ops
             .iter()
@@ -1982,9 +2237,7 @@ impl SheetApp {
             .iter()
             .map(|(&k, (_, au))| (k, normalize_author(au)))
             .collect();
-        let has_other_authors = cell_attributions
-            .values()
-            .any(|a| !a.pubkey_hex.eq_ignore_ascii_case(&committer.pubkey_hex))
+        let has_other_authors = cell_attributions.has_other_authors(&committer)
             || bulk_ops
                 .iter()
                 .any(|(_, a, _, _)| !a.pubkey_hex.eq_ignore_ascii_case(&committer.pubkey_hex))
@@ -2154,11 +2407,11 @@ impl SheetApp {
 
         if !wb.dirty {
             if !audit_state.dirty_cell_authors.is_empty() {
-                audit_state.dirty_cell_authors = Arc::new(HashMap::new());
+                audit_state.dirty_cell_authors = Arc::new(DirtyCellAuthors::default());
             }
         } else if let Some(base) = audit_state.baseline.as_deref() {
             // 保存飞行期间若有并发新改动，只保留相对新基线仍不同的格子归属
-            Arc::make_mut(&mut audit_state.dirty_cell_authors).retain(|&(sid, r, c), _| {
+            Arc::make_mut(&mut audit_state.dirty_cell_authors).retain(|&(sid, r, c)| {
                 let Some(csh) = wb.sheets.iter().find(|s| s.identity == sid) else {
                     return false;
                 };
@@ -4583,7 +4836,7 @@ mod tests {
         host_audit_state.peer_identities.insert(2, verified_guest.clone());
         Arc::make_mut(&mut host_audit_state.dirty_cell_authors).insert(
             (host_wb.sheets[0].identity, 0, 1),
-            verified_guest.clone(),
+            &verified_guest,
         );
         host_audit_state.record_peer_attestation(
             2,
@@ -5150,7 +5403,7 @@ mod tests {
         let g_sig = guest_kp.sign_digest(&g_dig).unwrap();
         Arc::make_mut(&mut app.doc.audit.audit_state.dirty_cell_authors).insert(
             (app.wb.sheets[0].identity, 0, 1),
-            guest_author.clone(),
+            &guest_author,
         );
         app.doc.audit.audit_state.record_peer_attestation(
             2,
@@ -5803,5 +6056,288 @@ mod tests {
         assert!(!text_opt_in.contains("整簿数字签名"), "待保存界面不得残留「整簿数字签名」：{text_opt_in}");
         assert!(!text_opt_in.contains("ECDSA"), "待保存界面不得暴露 ECDSA 术语：{text_opt_in}");
         assert!(!text_opt_in.contains("编辑与审计记录"), "应统一使用编辑审计记录术语：{text_opt_in}");
+    }
+
+    #[test]
+    fn audit_dirty_cell_authors_interning_counts_retain_and_materialize() {
+        let host = AuditAuthor {
+            display_name: "宿主张三".into(),
+            os_user: "zhangsan".into(),
+            machine: "FIN-PC-01".into(),
+            pubkey_hex: "aa".repeat(64),
+        };
+        let host_lightweight = AuditAuthor {
+            display_name: "宿主张三".into(),
+            os_user: String::new(),
+            machine: String::new(),
+            pubkey_hex: String::new(),
+        };
+        let host_renamed = AuditAuthor {
+            display_name: "张三改名".into(),
+            os_user: "zhangsan".into(),
+            machine: "FIN-PC-01".into(),
+            pubkey_hex: "aa".repeat(64),
+        };
+        let guest = AuditAuthor {
+            display_name: "访客李四".into(),
+            os_user: "lisi".into(),
+            machine: "FIN-PC-02".into(),
+            pubkey_hex: "bb".repeat(64),
+        };
+
+        let mut dirty = DirtyCellAuthors::default();
+        let host_idx = dirty.intern_author(&host);
+        for r in 0..5_000u32 {
+            dirty.insert_idx((1, r, 0), host_idx);
+        }
+        // 轻量未加载密钥的本地作者与宿主规范化后一致
+        dirty.insert((1, 5_000, 0), &host_lightweight);
+        assert_eq!(dirty.len(), 5_001);
+        assert_eq!(dirty.author_palette_len(), 2, "5001 格仅驻留 2 个去重作者槽位");
+        assert!(!dirty.has_other_authors(&host));
+        assert!(
+            dirty.materialize_non_committer_map(&host).is_empty(),
+            "单人编辑（含轻量归一化作者）应返回空 HashMap 走 committer 默认快路径"
+        );
+
+        // 协作者写入两格，随后宿主覆盖其中一格
+        dirty.insert((1, 10, 1), &guest);
+        dirty.insert((1, 11, 1), &guest);
+        assert_eq!(dirty.author_palette_len(), 3);
+        assert!(dirty.has_other_authors(&host));
+        let non_comm = dirty.materialize_non_committer_map(&host);
+        assert_eq!(non_comm.len(), 2);
+        assert_eq!(non_comm.get(&(1, 10, 1)), Some(&guest));
+        assert_eq!(non_comm.get(&(1, 11, 1)), Some(&guest));
+
+        dirty.insert((1, 10, 1), &host);
+        let non_comm2 = dirty.materialize_non_committer_map(&host);
+        assert_eq!(non_comm2.len(), 1);
+        assert_eq!(non_comm2.get(&(1, 11, 1)), Some(&guest));
+
+        // 宿主覆盖最后一格协作者编辑后，has_other_authors 立刻回到 false
+        dirty.insert((1, 11, 1), &host);
+        assert!(!dirty.has_other_authors(&host));
+        assert!(dirty.materialize_non_committer_map(&host).is_empty());
+
+        // 同公钥但不同显示名时，materialize 必须保留精确 AuditAuthor
+        dirty.insert((1, 12, 1), &host_renamed);
+        assert!(!dirty.has_other_authors(&host), "同公钥不算其他协作者");
+        let non_comm3 = dirty.materialize_non_committer_map(&host);
+        assert_eq!(non_comm3.len(), 1);
+        assert_eq!(non_comm3.get(&(1, 12, 1)), Some(&host_renamed));
+
+        // retain 精准维护计数并在清空后回收字典
+        dirty.insert((1, 13, 1), &guest);
+        assert!(dirty.has_other_authors(&host));
+        dirty.retain(|&(_, r, c)| !(r == 13 && c == 1));
+        assert!(!dirty.has_other_authors(&host));
+        dirty.retain(|_| false);
+        assert!(dirty.is_empty());
+        assert_eq!(dirty.author_palette_len(), 0);
+    }
+
+    #[test]
+    fn audit_dirty_cell_authors_structural_undo_redo_and_zero_clone_save() {
+        let env = crate::test_env::TestEnv::new("audit-compact-dirty-authors-save");
+        let file = env.root().join("compact_audit.xlsx");
+
+        let mut init_wb = Workbook::new_blank();
+        init_wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        sheetcore::xlsx::save_atomic(&file, &init_wb).unwrap();
+
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.app.my_name = "宿主张三".into();
+        app.open_path(file.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.tasks.open_rx.is_some() && Instant::now() < deadline {
+            app.poll_open();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.enable_audit_for_current_workbook();
+        app.save(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.has_pending_save() && Instant::now() < deadline {
+            app.poll_save();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let sid = app.wb.sheets[0].identity;
+        let guest = AuditAuthor {
+            display_name: "访客李四".into(),
+            os_user: "lisi".into(),
+            machine: "GUEST-PC".into(),
+            pubkey_hex: "bb".repeat(64),
+        };
+        app.doc.audit.audit_state.peer_identities.insert(2, guest.clone());
+
+        // 1. 宿主编辑 A1=100、A2=200，访客编辑 B1=300、B2=400
+        let local_deltas = vec![
+            sheetcore::undo::CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                before: Cell { value: Value::Number(10.0), formula: None },
+                after: Cell { value: Value::Number(100.0), formula: None },
+                before_style: 0,
+                after_style: 0,
+            },
+            sheetcore::undo::CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: 1,
+                col: 0,
+                before: Cell::default(),
+                after: Cell { value: Value::Number(200.0), formula: None },
+                before_style: 0,
+                after_style: 0,
+            },
+        ];
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        app.wb.sheets[0].set(1, 0, Cell { value: Value::Number(200.0), formula: None });
+        app.audit_note_local_deltas("编辑", &local_deltas);
+
+        let remote_ops = vec![
+            sheetcore::sync::Op {
+                sheet: 0,
+                row: 0,
+                col: 1,
+                site: 2,
+                ts: 1,
+                value: sheetcore::sync::ValueWire::Number(300.0),
+                formula: None,
+            },
+            sheetcore::sync::Op {
+                sheet: 0,
+                row: 1,
+                col: 1,
+                site: 2,
+                ts: 2,
+                value: sheetcore::sync::ValueWire::Number(400.0),
+                formula: None,
+            },
+        ];
+        app.wb.sheets[0].set(0, 1, Cell { value: Value::Number(300.0), formula: None });
+        app.wb.sheets[0].set(1, 1, Cell { value: Value::Number(400.0), formula: None });
+        app.audit_note_remote_ops(&remote_ops);
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.len(), 4);
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.author_palette_len(), 2);
+
+        // 2. 不影响任何脏格的结构操作（在第 50 行插入 1 行）直接共享原 Arc，零拷贝
+        let before_noop_ptr = Arc::as_ptr(&app.doc.audit.audit_state.dirty_cell_authors);
+        app.audit_note_structural(
+            None,
+            0,
+            &sheetcore::structural::Structural::InsertRows { at: 50, n: 1 },
+            Some(9001),
+        );
+        assert_eq!(
+            Arc::as_ptr(&app.doc.audit.audit_state.dirty_cell_authors),
+            before_noop_ptr,
+            "未命中任何脏格的结构操作应直接共享原 Arc"
+        );
+        app.audit_on_undo(9001);
+        assert!(app.doc.audit.audit_state.pending_structural_ops.is_empty());
+        // 清理 redo 栈释放对旧 Arc 的额外引用
+        app.doc.audit.audit_state.redo_structural_ops.clear();
+
+        // 3. 在第 0 行前插入 1 行（有 undo_id）：共享作者字典（零 String 克隆），且活动 map 强引用计数保持为 1
+        let authors_ptr_before = Arc::as_ptr(&app.doc.audit.audit_state.dirty_cell_authors.authors);
+        app.wb.sheets[0].apply_structural(&sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        app.audit_note_structural(
+            None,
+            0,
+            &sheetcore::structural::Structural::InsertRows { at: 0, n: 1 },
+            Some(9002),
+        );
+        assert_eq!(
+            Arc::as_ptr(&app.doc.audit.audit_state.dirty_cell_authors.authors),
+            authors_ptr_before,
+            "结构平移必须共享作者字典，不得克隆任何 AuditAuthor 字符串"
+        );
+        assert_eq!(
+            Arc::strong_count(&app.doc.audit.audit_state.dirty_cell_authors),
+            1,
+            "结构平移后当前活动 dirty_cell_authors 强引用计数应为 1，避免下一次编辑触发 CoW 整表克隆"
+        );
+        assert_eq!(
+            app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 1, 1)),
+            Some(&guest)
+        );
+        assert_eq!(
+            app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 2, 1)),
+            Some(&guest)
+        );
+
+        // 4. 删除第 1 行（会删除移到第 1 行的 A2/B2），再 Ctrl+Z 撤销恢复访客归属，再 Ctrl+Y 重做
+        app.audit_note_structural(
+            None,
+            0,
+            &sheetcore::structural::Structural::DeleteRows { at: 1, n: 1 },
+            Some(9003),
+        );
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.len(), 2);
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 1, 1)), Some(&guest));
+
+        app.audit_on_undo(9003);
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.len(), 4);
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 1, 1)), Some(&guest));
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 2, 1)), Some(&guest));
+
+        app.audit_on_redo(9003);
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.len(), 2);
+        app.audit_on_undo(9003);
+        app.doc.audit.audit_state.redo_structural_ops.clear();
+
+        // 5. prepare_audit_save_ctx_for 必须 O(1) 共享 Arc（零 UI 线程 HashMap 克隆），且后台保存精确归属双作者
+        app.wb.dirty = true;
+        SheetApp::prepare_audit_save_ctx_for(
+            &app.wb,
+            &app.doc.audit.audit_state,
+            &mut app.tasks,
+            None,
+            &app.app.my_name,
+            &mut app.app.audit_keypair,
+            app.doc.audit.rev.len(),
+        );
+        let ctx_arc = app
+            .tasks
+            .next_audit_ctx
+            .as_ref()
+            .expect("应生成 AuditSaveContext");
+        assert!(
+            Arc::ptr_eq(&ctx_arc.cell_attributions, &app.doc.audit.audit_state.dirty_cell_authors),
+            "AuditSaveContext 必须通过 Arc::clone 零拷贝共享 dirty_cell_authors"
+        );
+
+        app.save(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.has_pending_save() && Instant::now() < deadline {
+            app.poll_save();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let reopened = sheetcore::xlsx::load(&file).unwrap();
+        let log = reopened.audit.log.as_ref().expect("重开后应保留审计日志");
+        assert_eq!(log.head_seq(), 2);
+        let b2_blame = log.lookup_blame("Sheet1", 1, 1).expect("B2 必须有访客归属");
+        assert_eq!(
+            b2_blame.author.pubkey_hex,
+            guest.pubkey_hex,
+            "插行并保存后 B2 必须精确归属访客李四"
+        );
+        let b3_blame = log.lookup_blame("Sheet1", 2, 1).expect("B3 必须有访客归属");
+        assert_eq!(
+            b3_blame.author.pubkey_hex,
+            guest.pubkey_hex,
+            "插行并保存后 B3 必须精确归属访客李四"
+        );
+        let a2_blame = log.lookup_blame("Sheet1", 1, 0).expect("A2 必须有宿主归属");
+        assert_eq!(
+            a2_blame.author.display_name,
+            "宿主张三",
+            "插行并保存后 A2 必须精确归属宿主张三"
+        );
     }
 }
