@@ -1754,54 +1754,176 @@ impl CmpOp {
     }
 }
 
-/// Excel 风格通配符匹配（大小写不敏感；`*` 任意串、`?` 单字符、`~` 转义）。
-pub fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    #[derive(Clone, Copy)]
-    enum Tok {
-        Star,
-        Any,
-        Lit(char),
-    }
-    let mut toks: Vec<Tok> = Vec::new();
-    let pat_lower = pattern.to_lowercase();
-    let mut it = pat_lower.chars();
-    while let Some(ch) = it.next() {
-        match ch {
-            '~' => {
-                if let Some(next) = it.next() {
-                    toks.push(Tok::Lit(next));
-                } else {
-                    toks.push(Tok::Lit('~'));
+#[derive(Clone, Copy)]
+enum WildTok {
+    Star,
+    Any,
+    Lit(char),
+}
+
+#[derive(Clone, Copy)]
+enum AsciiWildTok {
+    Star,
+    Any,
+    Lit(u8),
+}
+
+/// Precompiled case-insensitive Excel wildcard matcher (`*`, `?`, `~` escape).
+/// Matches ASCII strings in O(n) with zero heap allocations and Unicode strings
+/// using a 64-char stack buffer (zero heap allocations for normal cell lengths).
+struct CompiledWildcard {
+    toks: Vec<WildTok>,
+    ascii_toks: Option<Vec<AsciiWildTok>>,
+    min_chars: usize,
+    anchor: String,
+    anchor_exact_bytes: bool,
+    anchor_ascii_ci: bool,
+}
+
+impl CompiledWildcard {
+    fn compile(pattern: &str, prefix_star: bool, suffix_star: bool) -> Self {
+        let pat_lower = pattern.to_lowercase();
+        let mut toks: Vec<WildTok> = Vec::with_capacity(pat_lower.len() + 2);
+        if prefix_star {
+            toks.push(WildTok::Star);
+        }
+        let mut it = pat_lower.chars();
+        while let Some(ch) = it.next() {
+            match ch {
+                '~' => {
+                    if let Some(next) = it.next() {
+                        toks.push(WildTok::Lit(next));
+                    } else {
+                        toks.push(WildTok::Lit('~'));
+                    }
+                }
+                '*' => {
+                    if !matches!(toks.last(), Some(WildTok::Star)) {
+                        toks.push(WildTok::Star);
+                    }
+                }
+                '?' => toks.push(WildTok::Any),
+                other => toks.push(WildTok::Lit(other)),
+            }
+        }
+        if suffix_star && !matches!(toks.last(), Some(WildTok::Star)) {
+            toks.push(WildTok::Star);
+        }
+
+        let mut min_chars = 0usize;
+        let mut all_ascii = true;
+        let mut best_start = 0usize;
+        let mut best_len = 0usize;
+        let mut cur_start = 0usize;
+        let mut cur_len = 0usize;
+        for (i, &t) in toks.iter().enumerate() {
+            match t {
+                WildTok::Star => {
+                    cur_len = 0;
+                }
+                WildTok::Any => {
+                    min_chars += 1;
+                    cur_len = 0;
+                }
+                WildTok::Lit(c) => {
+                    min_chars += 1;
+                    if !c.is_ascii() {
+                        all_ascii = false;
+                    }
+                    if cur_len == 0 {
+                        cur_start = i;
+                    }
+                    cur_len += 1;
+                    if cur_len > best_len {
+                        best_start = cur_start;
+                        best_len = cur_len;
+                    }
                 }
             }
-            '*' => {
-                if !matches!(toks.last(), Some(Tok::Star)) {
-                    toks.push(Tok::Star);
+        }
+
+        let ascii_toks = all_ascii.then(|| {
+            toks.iter()
+                .map(|&t| match t {
+                    WildTok::Star => AsciiWildTok::Star,
+                    WildTok::Any => AsciiWildTok::Any,
+                    WildTok::Lit(c) => AsciiWildTok::Lit(c as u8),
+                })
+                .collect()
+        });
+
+        let mut anchor = String::new();
+        if best_len > 0 {
+            for &t in &toks[best_start..best_start + best_len] {
+                if let WildTok::Lit(c) = t {
+                    anchor.push(c);
                 }
             }
-            '?' => toks.push(Tok::Any),
-            other => toks.push(Tok::Lit(other)),
+        }
+        let anchor_exact_bytes = !anchor.is_empty()
+            && anchor.chars().all(|ch| {
+                ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+                    || (ch.is_ascii() && !ch.is_ascii_alphabetic())
+            });
+        let anchor_ascii_ci = !anchor_exact_bytes && !anchor.is_empty() && anchor.is_ascii();
+
+        Self {
+            toks,
+            ascii_toks,
+            min_chars,
+            anchor,
+            anchor_exact_bytes,
+            anchor_ascii_ci,
         }
     }
+
+    #[inline]
+    fn matches(&self, text: &str) -> bool {
+        if text.len() < self.min_chars {
+            return false;
+        }
+        if !self.anchor.is_empty() {
+            if self.anchor_exact_bytes {
+                if !text.contains(&self.anchor) {
+                    return false;
+                }
+            } else if self.anchor_ascii_ci && text.is_ascii() {
+                if !ascii_contains_ci(text.as_bytes(), self.anchor.as_bytes()) {
+                    return false;
+                }
+            }
+        }
+        if text.is_ascii()
+            && let Some(ref atoks) = self.ascii_toks
+        {
+            return match_ascii_wildcard_ci(text.as_bytes(), atoks);
+        }
+        match_unicode_wildcard_ci(text, &self.toks)
+    }
+}
+
+#[inline]
+fn match_ascii_wildcard_ci(hay: &[u8], toks: &[AsciiWildTok]) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
-    while ti < t.len() {
-        if pi < toks.len() {
+    let hlen = hay.len();
+    let plen = toks.len();
+    while ti < hlen {
+        if pi < plen {
             match toks[pi] {
-                Tok::Star => {
+                AsciiWildTok::Star => {
                     star_pi = Some(pi);
                     star_ti = ti;
                     pi += 1;
                     continue;
                 }
-                Tok::Any => {
+                AsciiWildTok::Any => {
                     ti += 1;
                     pi += 1;
                     continue;
                 }
-                Tok::Lit(c) if c == t[ti] => {
+                AsciiWildTok::Lit(c) if hay[ti].to_ascii_lowercase() == c => {
                     ti += 1;
                     pi += 1;
                     continue;
@@ -1817,10 +1939,184 @@ pub fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
             return false;
         }
     }
-    while pi < toks.len() && matches!(toks[pi], Tok::Star) {
+    while pi < plen && matches!(toks[pi], AsciiWildTok::Star) {
+        pi += 1;
+    }
+    pi == plen
+}
+
+#[inline]
+fn match_char_wildcard(t: &[char], toks: &[WildTok]) -> bool {
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < toks.len() {
+            match toks[pi] {
+                WildTok::Star => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                WildTok::Any => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                WildTok::Lit(c) if c == t[ti] => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < toks.len() && matches!(toks[pi], WildTok::Star) {
         pi += 1;
     }
     pi == toks.len()
+}
+
+fn match_unicode_wildcard_ci(text: &str, toks: &[WildTok]) -> bool {
+    let mut stack_buf = ['\0'; 64];
+    let heap_buf: Vec<char>;
+    let t: &[char] = if !text.contains('Σ') {
+        let mut n = 0usize;
+        let mut overflow = false;
+        'fill: for ch in text.chars() {
+            for lc in ch.to_lowercase() {
+                if n < 64 {
+                    stack_buf[n] = lc;
+                    n += 1;
+                } else {
+                    overflow = true;
+                    break 'fill;
+                }
+            }
+        }
+        if !overflow {
+            &stack_buf[..n]
+        } else {
+            heap_buf = text.to_lowercase().chars().collect();
+            &heap_buf
+        }
+    } else {
+        heap_buf = text.to_lowercase().chars().collect();
+        &heap_buf
+    };
+    match_char_wildcard(t, toks)
+}
+
+/// Excel 风格通配符匹配（大小写不敏感；`*` 任意串、`?` 单字符、`~` 转义；零分配快路径）。
+pub fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
+    if text.is_ascii() && pattern.is_ascii() {
+        let pb = pattern.as_bytes();
+        let mut stack = [AsciiWildTok::Star; 64];
+        let mut n = 0usize;
+        let mut i = 0usize;
+        let mut overflow = false;
+        while i < pb.len() {
+            let tok = match pb[i] {
+                b'~' => {
+                    i += 1;
+                    let lit = if i < pb.len() { pb[i].to_ascii_lowercase() } else { b'~' };
+                    AsciiWildTok::Lit(lit)
+                }
+                b'*' => {
+                    if n > 0 && matches!(stack[n - 1], AsciiWildTok::Star) {
+                        i += 1;
+                        continue;
+                    }
+                    AsciiWildTok::Star
+                }
+                b'?' => AsciiWildTok::Any,
+                other => AsciiWildTok::Lit(other.to_ascii_lowercase()),
+            };
+            i += 1;
+            if n < stack.len() {
+                stack[n] = tok;
+                n += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        if !overflow {
+            return match_ascii_wildcard_ci(text.as_bytes(), &stack[..n]);
+        }
+    } else if !pattern.contains('Σ') {
+        let mut stack = [WildTok::Star; 64];
+        let mut n = 0usize;
+        let mut overflow = false;
+        let mut it = pattern.chars();
+        'parse: while let Some(ch) = it.next() {
+            match ch {
+                '~' => {
+                    if let Some(next) = it.next() {
+                        for lc in next.to_lowercase() {
+                            if n < stack.len() {
+                                stack[n] = WildTok::Lit(lc);
+                                n += 1;
+                            } else {
+                                overflow = true;
+                                break 'parse;
+                            }
+                        }
+                    } else if n < stack.len() {
+                        stack[n] = WildTok::Lit('~');
+                        n += 1;
+                    } else {
+                        overflow = true;
+                        break 'parse;
+                    }
+                }
+                '*' => {
+                    if n == 0 || !matches!(stack[n - 1], WildTok::Star) {
+                        if n < stack.len() {
+                            stack[n] = WildTok::Star;
+                            n += 1;
+                        } else {
+                            overflow = true;
+                            break 'parse;
+                        }
+                    }
+                }
+                '?' => {
+                    if n < stack.len() {
+                        stack[n] = WildTok::Any;
+                        n += 1;
+                    } else {
+                        overflow = true;
+                        break 'parse;
+                    }
+                }
+                other => {
+                    for lc in other.to_lowercase() {
+                        if n < stack.len() {
+                            stack[n] = WildTok::Lit(lc);
+                            n += 1;
+                        } else {
+                            overflow = true;
+                            break 'parse;
+                        }
+                    }
+                }
+            }
+        }
+        if !overflow {
+            return match_unicode_wildcard_ci(text, &stack[..n]);
+        }
+    }
+    CompiledWildcard::compile(pattern, false, false).matches(text)
 }
 
 #[inline]
@@ -2038,43 +2334,82 @@ impl DynamicFilter {
     pub fn is_date(self) -> bool {
         !matches!(self, Self::AboveAverage | Self::BelowAverage)
     }
-    pub fn matches_date(self, serial: f64, today_serial: i64, sys: crate::model::DateSystem) -> bool {
-        let Some((y, m, _)) = crate::formula::functions::serial_to_date_in(sys, serial) else {
-            return false;
+    /// Precompute the inclusive Excel day-serial interval `[lo, hi]` for dynamic date filters
+    /// once per filter evaluation so per-row checks need only two integer comparisons.
+    pub(crate) fn date_serial_range(
+        self,
+        today_serial: i64,
+        sys: crate::model::DateSystem,
+    ) -> Option<(i64, i64)> {
+        let (ty, tm, _) =
+            crate::formula::functions::serial_to_date_in(sys, today_serial as f64)?;
+        let max_serial =
+            crate::formula::functions::date_to_serial_in(sys, 9999, 12, 31)? as i64;
+        let month_bounds = |y: i32, m: u32| -> Option<(i64, i64)> {
+            let lo = if !sys.is_1904() && y == 1900 && m == 1 {
+                0
+            } else {
+                crate::formula::functions::date_to_serial_in(sys, y, m, 1)? as i64
+            };
+            let hi = if y == 9999 && m == 12 {
+                max_serial
+            } else {
+                let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+                crate::formula::functions::date_to_serial_in(sys, ny, nm, 1)? as i64 - 1
+            };
+            Some((lo, hi))
         };
-        let Some((ty, tm, _)) = crate::formula::functions::serial_to_date_in(sys, today_serial as f64) else {
-            return false;
+        let year_bounds = |y: i32| -> Option<(i64, i64)> {
+            let lo = if !sys.is_1904() && y == 1900 {
+                0
+            } else {
+                crate::formula::functions::date_to_serial_in(sys, y, 1, 1)? as i64
+            };
+            let hi = crate::formula::functions::date_to_serial_in(sys, y, 12, 31)? as i64;
+            Some((lo, hi))
         };
-        let d = serial.floor() as i64;
-        match self {
-            Self::Today => d == today_serial,
-            Self::Yesterday => d == today_serial - 1,
-            Self::Tomorrow => d == today_serial + 1,
+        let (lo, hi) = match self {
+            Self::Today => (today_serial, today_serial),
+            Self::Yesterday => (today_serial - 1, today_serial - 1),
+            Self::Tomorrow => (today_serial + 1, today_serial + 1),
             Self::ThisWeek | Self::LastWeek | Self::NextWeek => {
                 let dow = (today_serial - 1).rem_euclid(7);
                 let ws = today_serial - dow;
-                let (lo, hi) = match self {
+                match self {
                     Self::ThisWeek => (ws, ws + 6),
                     Self::LastWeek => (ws - 7, ws - 1),
                     Self::NextWeek => (ws + 7, ws + 13),
                     _ => unreachable!(),
-                };
-                d >= lo && d <= hi
+                }
             }
-            Self::ThisMonth => y == ty && m == tm,
+            Self::ThisMonth => month_bounds(ty, tm)?,
             Self::LastMonth => {
                 let (wy, wm) = if tm == 1 { (ty - 1, 12) } else { (ty, tm - 1) };
-                y == wy && m == wm
+                month_bounds(wy, wm)?
             }
             Self::NextMonth => {
                 let (wy, wm) = if tm == 12 { (ty + 1, 1) } else { (ty, tm + 1) };
-                y == wy && m == wm
+                month_bounds(wy, wm)?
             }
-            Self::ThisYear => y == ty,
-            Self::LastYear => y == ty - 1,
-            Self::NextYear => y == ty + 1,
-            Self::AboveAverage | Self::BelowAverage => false,
+            Self::ThisYear => year_bounds(ty)?,
+            Self::LastYear => year_bounds(ty - 1)?,
+            Self::NextYear => year_bounds(ty + 1)?,
+            Self::AboveAverage | Self::BelowAverage => return None,
+        };
+        let lo = lo.max(0);
+        let hi = hi.min(max_serial);
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    pub fn matches_date(self, serial: f64, today_serial: i64, sys: crate::model::DateSystem) -> bool {
+        if !serial.is_finite() || serial < 0.0 {
+            return false;
         }
+        let Some((lo, hi)) = self.date_serial_range(today_serial, sys) else {
+            return false;
+        };
+        let d = serial.floor() as i64;
+        d >= lo && d <= hi
     }
 }
 
@@ -2238,7 +2573,7 @@ struct CompiledCriterion {
     lower2: String,
     ascii_only: bool,
     has_wild: bool,
-    raw_val: String,
+    wildcard: Option<CompiledWildcard>,
     second: Option<(bool, Box<CompiledCriterion>)>,
 }
 
@@ -2261,6 +2596,19 @@ impl CompiledCriterion {
         let lower2 = c.val2.as_deref().unwrap_or("").to_lowercase();
         let ascii_only = lower1.is_ascii() && lower2.is_ascii();
         let has_wild = pattern_has_wildcard(&c.val);
+        let wildcard = if has_wild {
+            match c.op {
+                CmpOp::Eq | CmpOp::Ne => Some(CompiledWildcard::compile(&c.val, false, false)),
+                CmpOp::Contains | CmpOp::NotContains => {
+                    Some(CompiledWildcard::compile(&c.val, true, true))
+                }
+                CmpOp::Begins => Some(CompiledWildcard::compile(&c.val, false, true)),
+                CmpOp::Ends => Some(CompiledWildcard::compile(&c.val, true, false)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let second = c.second.as_ref().map(|(is_and, op2, v2)| {
             (*is_and, Box::new(CompiledCriterion::new(&Criterion::new(*op2, v2.clone()))))
         });
@@ -2272,7 +2620,7 @@ impl CompiledCriterion {
             lower2,
             ascii_only,
             has_wild,
-            raw_val: c.val.clone(),
+            wildcard,
             second,
         }
     }
@@ -2296,13 +2644,11 @@ impl CompiledCriterion {
 
     fn matches_str_single(&self, text: &str) -> bool {
         if self.has_wild {
-            return match self.op {
-                CmpOp::Eq => wildcard_match_ci(text, &self.raw_val),
-                CmpOp::Ne => !wildcard_match_ci(text, &self.raw_val),
-                CmpOp::Contains => wildcard_match_ci(text, &format!("*{}*", self.raw_val)),
-                CmpOp::NotContains => !wildcard_match_ci(text, &format!("*{}*", self.raw_val)),
-                CmpOp::Begins => wildcard_match_ci(text, &format!("{}*", self.raw_val)),
-                CmpOp::Ends => wildcard_match_ci(text, &format!("*{}", self.raw_val)),
+            return match (&self.wildcard, self.op) {
+                (Some(w), CmpOp::Eq | CmpOp::Contains | CmpOp::Begins | CmpOp::Ends) => {
+                    w.matches(text)
+                }
+                (Some(w), CmpOp::Ne | CmpOp::NotContains) => !w.matches(text),
                 _ => false,
             };
         }
@@ -2340,6 +2686,30 @@ impl CompiledCriterion {
                 return self.matches_num(a, b);
             }
         }
+        if self.ascii_only && text.is_ascii() {
+            let tb = text.as_bytes();
+            let vb = self.lower1.as_bytes();
+            return match self.op {
+                CmpOp::Eq => tb.eq_ignore_ascii_case(vb),
+                CmpOp::Ne => !tb.eq_ignore_ascii_case(vb),
+                _ => {
+                    let t = text.to_ascii_lowercase();
+                    let v = &self.lower1;
+                    match self.op {
+                        CmpOp::Gt => &t > v,
+                        CmpOp::Ge => &t >= v,
+                        CmpOp::Lt => &t < v,
+                        CmpOp::Le => &t <= v,
+                        CmpOp::Between => {
+                            let hi = &self.lower2;
+                            let (lo, hi) = if v <= hi { (v, hi) } else { (hi, v) };
+                            &t >= lo && &t <= hi
+                        }
+                        _ => true,
+                    }
+                }
+            };
+        }
         let t = text.to_lowercase();
         let v = &self.lower1;
         match self.op {
@@ -2368,20 +2738,33 @@ impl CompiledCriterion {
     }
 
     #[inline]
+    fn matches_f64_single(&self, n: f64) -> bool {
+        if !self.op.is_text() && !self.has_wild && n.is_finite()
+            && let Some(b) = self.num1
+        {
+            return self.matches_num(n, b);
+        }
+        crate::model::with_formatted_number(n, |s| self.matches_str_single(s))
+    }
+
+    #[inline]
+    fn matches_f64(&self, n: f64) -> bool {
+        let a = self.matches_f64_single(n);
+        if let Some((is_and, b)) = &self.second {
+            if *is_and { a && b.matches_f64(n) } else { a || b.matches_f64(n) }
+        } else {
+            a
+        }
+    }
+
+    #[inline]
     fn matches_value_single(&self, v: &Value) -> bool {
         match v {
-            Value::Number(n) if !self.op.is_text() && !self.has_wild => {
-                if let Some(b) = self.num1 {
-                    self.matches_num(*n, b)
-                } else {
-                    v.with_display_str(|s| self.matches_str_single(s))
-                }
-            }
+            Value::Number(n) => self.matches_f64_single(*n),
             Value::Text(t) => self.matches_str_single(t),
             Value::Empty => self.matches_str_single(""),
             Value::Bool(b) => self.matches_str_single(if *b { "TRUE" } else { "FALSE" }),
             Value::Error(e) => self.matches_str_single(e.text()),
-            Value::Number(_) => v.with_display_str(|s| self.matches_str_single(s)),
         }
     }
 
@@ -2404,9 +2787,16 @@ pub struct AllowsMatcher<'a> {
     /// (e.g. `"ABC"`, `"TRUE"`, `"#N/A"`). When `None`, every entry in `exact`
     /// is already lowercase so lowercased lookups can probe `exact` directly.
     lower: Option<HashSet<String>>,
+    /// Canonical `f64` bit patterns for numeric strings in `exact` whose canonical
+    /// `format_number(n)` spelling matches the entry, eliminating per-row float formatting.
+    nums: FxHashSet<u64>,
+    /// Top-52-bit coarse buckets (`bits >> 12`, ±1 neighbor) for non-integer floats so
+    /// 99.9999% of non-matching floats reject in O(1) while preserving 15-digit rounding parity.
+    num_coarse: FxHashSet<u64>,
     allows_empty: bool,
     allows_true: bool,
     allows_false: bool,
+    allows_num_err: bool,
 }
 
 #[inline]
@@ -2430,12 +2820,33 @@ impl<'a> AllowsMatcher<'a> {
         let lookup_lower = lower.as_ref().unwrap_or(exact);
         let allows_true = lookup_lower.contains("true");
         let allows_false = lookup_lower.contains("false");
+        let allows_num_err = lookup_lower.contains("#num!");
+        let mut nums = FxHashSet::default();
+        let mut num_coarse = FxHashSet::default();
+        for s in exact {
+            if let Some(n) = parse_fast_f64(s)
+                && n.is_finite()
+                && crate::model::with_formatted_number(n, |fmt| fmt.eq_ignore_ascii_case(s))
+            {
+                let bits = if n == 0.0 { 0u64 } else { n.to_bits() };
+                nums.insert(bits);
+                if n != 0.0 {
+                    let bucket = bits >> 12;
+                    num_coarse.insert(bucket.saturating_sub(1));
+                    num_coarse.insert(bucket);
+                    num_coarse.insert(bucket.saturating_add(1));
+                }
+            }
+        }
         Self {
             exact,
             lower,
+            nums,
+            num_coarse,
             allows_empty,
             allows_true,
             allows_false,
+            allows_num_err,
         }
     }
 
@@ -2452,6 +2863,27 @@ impl<'a> AllowsMatcher<'a> {
     #[inline]
     pub fn allows_false(&self) -> bool {
         self.allows_false
+    }
+
+    #[inline]
+    pub fn matches_f64(&self, n: f64) -> bool {
+        if !n.is_finite() {
+            return self.allows_num_err;
+        }
+        if self.nums.is_empty() {
+            return false;
+        }
+        let bits = if n == 0.0 { 0u64 } else { n.to_bits() };
+        if self.nums.contains(&bits) {
+            return true;
+        }
+        if n.fract() == 0.0 && n.abs() < 1e15 {
+            return false;
+        }
+        if !self.num_coarse.contains(&(bits >> 12)) {
+            return false;
+        }
+        crate::model::with_formatted_number(n, |s| self.matches_str(s))
     }
 
     #[inline]
@@ -2493,7 +2925,7 @@ impl<'a> AllowsMatcher<'a> {
                 }
             }
             Value::Error(e) => self.matches_str(e.text()),
-            Value::Number(n) => crate::model::with_formatted_number(*n, |s| self.matches_str(s)),
+            Value::Number(n) => self.matches_f64(*n),
         }
     }
 }
@@ -2598,6 +3030,57 @@ fn effective_filter_last_row(sheet: &Sheet, r1: u32, r2: u32) -> u32 {
     }
 }
 
+#[inline]
+fn page_span_mask(lo: usize, hi: usize) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    let sw = lo / 64;
+    let ew = hi / 64;
+    for w in sw..=ew {
+        let mut bits = !0u64;
+        if w == sw {
+            bits &= !0u64 << (lo % 64);
+        }
+        if w == ew && (hi % 64) < 63 {
+            bits &= (1u64 << ((hi % 64) + 1)) - 1;
+        }
+        mask[w] = bits;
+    }
+    mask
+}
+
+#[inline]
+fn push_interval(intervals: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
+    if let Some(last) = intervals.last_mut()
+        && lo <= last.1.saturating_add(1)
+    {
+        if hi > last.1 {
+            last.1 = hi;
+        }
+    } else {
+        intervals.push((lo, hi));
+    }
+}
+
+#[inline]
+fn push_mask_intervals(base: u32, mask: [u64; 4], intervals: &mut Vec<(u32, u32)>) {
+    for (w, mut bits) in mask.into_iter().enumerate() {
+        let w_base = base + (w as u32) * 64;
+        while bits != 0 {
+            let start = bits.trailing_zeros();
+            let shifted = bits >> start;
+            let run_len = shifted.trailing_ones();
+            let lo = w_base + start;
+            let hi = lo + run_len - 1;
+            push_interval(intervals, lo, hi);
+            let end = start + run_len;
+            if end >= 64 {
+                break;
+            }
+            bits &= !0u64 << end;
+        }
+    }
+}
+
 impl Filter {
     pub fn new(r1: u32, c1: u32, r2: u32, c2: u32) -> Self {
         Self {
@@ -2613,7 +3096,9 @@ impl Filter {
     }
 
     /// Compute hidden rows directly as coalesced intervals (`HiddenIndices`),
-    /// matching native `&Value` without per-cell `display() -> parse::<f64>()` formatting.
+    /// using page-level columnar slab evaluation (`DictText` dictionary-level evaluation,
+    /// direct `ColSlab::Numbers` `f64` matching via `AllowsMatcher::matches_f64` /
+    /// `CompiledCriterion::matches_f64`, and 256-row bitmask short-circuiting).
     /// Automatically resolves data merges (`mr1 > r1`) to their anchor
     /// with zero overhead when `sheet.merges.is_empty()`.
     fn hidden_row_intervals_skip(&self, sheet: &Sheet, skip_allows_cols: Option<&HashSet<u32>>) -> crate::layout::HiddenIndices {
@@ -2653,19 +3138,32 @@ impl Filter {
                 if matches!(v, Value::Empty) {
                     return self.empty_ok;
                 }
-                if let Some(allows) = &self.allows {
-                    if !allows.matches_value(v) {
-                        return false;
-                    }
+                if let Some(allows) = &self.allows
+                    && !allows.matches_value(v)
+                {
+                    return false;
                 }
                 if let Some(crit) = &self.crit {
                     return crit.matches_value(v);
                 }
                 true
             }
+
+            #[inline]
+            fn passes_f64(&self, n: f64) -> bool {
+                if let Some(allows) = &self.allows
+                    && !allows.matches_f64(n)
+                {
+                    return false;
+                }
+                if let Some(crit) = &self.crit {
+                    return crit.matches_f64(n);
+                }
+                true
+            }
         }
 
-        let rules: Vec<ColRule<'_>> = col_ids
+        let mut rules: Vec<ColRule<'_>> = col_ids
             .iter()
             .map(|&col| {
                 let allows = if skip_allows_cols.is_some_and(|s| s.contains(&col)) {
@@ -2695,51 +3193,153 @@ impl Filter {
                     rule.passes(sheet.value_ref(er, ec).as_ref())
                 });
                 if !keep {
-                    if let Some(last) = intervals.last_mut()
-                        && r == last.1.saturating_add(1)
-                    {
-                        last.1 = r;
-                    } else {
-                        intervals.push((r, r));
-                    }
+                    push_interval(&mut intervals, r, r);
                 }
             }
             return crate::layout::HiddenIndices::from_intervals(intervals);
         }
 
-        if let Some(req_idx) = rules.iter().position(|r| !r.empty_ok) {
-            let req = &rules[req_idx];
-            let mut intervals: Vec<(u32, u32)> = Vec::new();
-            let mut next = first;
-            for (key, cell) in sheet.cells().stored_cells_in((first, req.col, r2, req.col)) {
-                let val_cow = cell.value();
-                if req.passes(val_cow.as_ref())
-                    && rules
-                        .iter()
-                        .enumerate()
-                        .all(|(i, r)| i == req_idx || r.passes(sheet.value_ref(key.row, r.col).as_ref()))
-                {
-                    if next < key.row {
-                        intervals.push((next, key.row - 1));
+        // Put `!empty_ok` rules first so empty/sparse pages short-circuit immediately.
+        rules.sort_by_key(|r| r.empty_ok);
+
+        let p_lo = first / crate::store::PAGE_ROWS;
+        let p_hi = r2 / crate::store::PAGE_ROWS;
+        let n_pages = (p_hi - p_lo + 1) as usize;
+        let col_slabs: Vec<Vec<Option<&crate::store::ColSlab>>> = rules
+            .iter()
+            .map(|rule| sheet.cells().col_page_slices(rule.col, p_lo, p_hi))
+            .collect();
+
+        let mut intervals: Vec<(u32, u32)> = Vec::new();
+        for page_idx in 0..n_pages {
+            let pi = p_lo + page_idx as u32;
+            let base = pi * crate::store::PAGE_ROWS;
+            let lo = first.saturating_sub(base) as usize;
+            let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1) as usize;
+            let span_mask = page_span_mask(lo, hi);
+            let mut keep_mask = span_mask;
+
+            for (ri, rule) in rules.iter().enumerate() {
+                match col_slabs[ri][page_idx] {
+                    None => {
+                        if !rule.empty_ok {
+                            keep_mask = [0; 4];
+                            break;
+                        }
                     }
-                    next = key.row.saturating_add(1);
+                    Some(crate::store::ColSlab::Numbers(ns)) => {
+                        if !rule.empty_ok {
+                            for w in 0..4 {
+                                keep_mask[w] &= ns.present[w];
+                            }
+                        }
+                        for w in 0..4 {
+                            let mut bits = keep_mask[w] & ns.present[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                if !rule.passes_f64(ns.values[w * 64 + tz]) {
+                                    keep_mask[w] &= !(1u64 << tz);
+                                }
+                            }
+                        }
+                    }
+                    Some(crate::store::ColSlab::Values(vs)) => {
+                        if let Some((codes, dict)) = vs.dict_text() {
+                            let mut dict_pass = [false; 129];
+                            dict_pass[0] = rule.empty_ok;
+                            let mut any_pass = rule.empty_ok;
+                            let mut all_pass = rule.empty_ok;
+                            for (code, val) in dict.iter().enumerate().skip(1) {
+                                let ok = rule.passes(val);
+                                dict_pass[code] = ok;
+                                any_pass |= ok;
+                                all_pass &= ok;
+                            }
+                            if !any_pass {
+                                keep_mask = [0; 4];
+                                break;
+                            }
+                            if all_pass {
+                                continue;
+                            }
+                            let clen = codes.len();
+                            for w in 0..4 {
+                                let mut bits = keep_mask[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let r_off = w * 64 + tz;
+                                    let code = if r_off < clen { codes[r_off] as usize } else { 0 };
+                                    if !dict_pass[code] {
+                                        keep_mask[w] &= !(1u64 << tz);
+                                    }
+                                }
+                            }
+                        } else {
+                            if !rule.empty_ok {
+                                for w in 0..4 {
+                                    keep_mask[w] &= vs.present[w];
+                                }
+                            }
+                            for w in 0..4 {
+                                let mut bits = keep_mask[w] & vs.present[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    if vs
+                                        .get_val(w * 64 + tz)
+                                        .is_none_or(|v| !rule.passes(v))
+                                    {
+                                        keep_mask[w] &= !(1u64 << tz);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(crate::store::ColSlab::Mixed(cs)) => {
+                        let pm = cs.row_mask();
+                        if !rule.empty_ok {
+                            for w in 0..4 {
+                                keep_mask[w] &= pm[w];
+                            }
+                        }
+                        for w in 0..4 {
+                            let mut bits = keep_mask[w] & pm[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                if cs
+                                    .get_cell(w * 64 + tz)
+                                    .is_none_or(|c| !rule.passes(&c.value))
+                                {
+                                    keep_mask[w] &= !(1u64 << tz);
+                                }
+                            }
+                        }
+                    }
+                }
+                if keep_mask == [0; 4] {
+                    break;
                 }
             }
-            if next <= r2 {
-                intervals.push((next, r2));
+
+            let hide_mask = [
+                span_mask[0] & !keep_mask[0],
+                span_mask[1] & !keep_mask[1],
+                span_mask[2] & !keep_mask[2],
+                span_mask[3] & !keep_mask[3],
+            ];
+            if hide_mask == [0; 4] {
+                continue;
             }
-            crate::layout::HiddenIndices::from_intervals(intervals)
-        } else {
-            let mut rows = Vec::new();
-            for rule in &rules {
-                for (key, cell) in sheet.cells().stored_cells_in((first, rule.col, r2, rule.col)) {
-                    if !rule.passes(cell.value().as_ref()) {
-                        rows.push(key.row);
-                    }
-                }
+            if hide_mask == span_mask {
+                push_interval(&mut intervals, base + lo as u32, base + hi as u32);
+            } else {
+                push_mask_intervals(base, hide_mask, &mut intervals);
             }
-            rows.into_iter().collect()
         }
+        crate::layout::HiddenIndices::from_intervals(intervals)
     }
 
     pub fn hidden_row_intervals(&self, sheet: &Sheet) -> crate::layout::HiddenIndices {
@@ -2783,6 +3383,7 @@ impl Filter {
         if r1 >= r2 {
             return crate::layout::HiddenIndices::default();
         }
+        let first = r1 + 1;
         let or_cols: HashSet<u32> = self
             .date_groups
             .iter()
@@ -2815,25 +3416,16 @@ impl Filter {
                 }
             }
         }
-        let resolve_cell = |r: u32, col: u32| -> (u32, u32) {
-            if col_merges.is_empty() {
-                (r, col)
-            } else {
-                col_merges
-                    .get(&col)
-                    .map_or((r, col), |cm| cm.resolve(r, col))
-            }
-        };
 
         // 预计算 Top-N 阈值与 Above/Below Average 均值（仅扫描非空格 + O(N) select_nth_unstable_by）
-        let mut top_thresh: HashMap<u32, Option<(bool, f64)>> = HashMap::new();
+        let mut top_rules: Vec<(u32, Option<(bool, f64)>)> = Vec::new();
         for (&col, tf) in &self.top_filters {
             if col < c1 || col > c2 {
                 continue;
             }
             let mut vals: Vec<f64> = Vec::new();
             if let Some(cm) = col_merges.get(&col) {
-                for r in (r1 + 1)..=r2 {
+                for r in first..=r2 {
                     let (er, ec) = cm.resolve(r, col);
                     if let Value::Number(n) = sheet.value_ref(er, ec).as_ref()
                         && n.is_finite()
@@ -2842,7 +3434,7 @@ impl Filter {
                     }
                 }
             } else {
-                for (_, cell) in sheet.iter_rect_views((r1 + 1, col, r2, col)) {
+                for (_, cell) in sheet.iter_rect_views((first, col, r2, col)) {
                     let v = cell.value();
                     if let Value::Number(n) = v.as_ref()
                         && n.is_finite()
@@ -2851,7 +3443,7 @@ impl Filter {
                     }
                 }
             }
-            if !vals.is_empty() {
+            let thresh = if !vals.is_empty() {
                 let k = if tf.percent {
                     ((vals.len() as f64) * (tf.count.max(1) as f64) / 100.0).ceil().max(1.0) as usize
                 } else {
@@ -2860,49 +3452,131 @@ impl Filter {
                 .min(vals.len());
                 let idx = if tf.top { vals.len() - k } else { k - 1 };
                 let (_, &mut thr, _) = vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
-                top_thresh.insert(col, Some((tf.top, thr)));
+                Some((tf.top, thr))
             } else {
-                top_thresh.insert(col, None);
-            }
+                None
+            };
+            top_rules.push((col, thresh));
         }
-        let mut avg_map: HashMap<u32, f64> = HashMap::new();
-        let today = {
+
+        let need_today = self
+            .dynamic_filters
+            .iter()
+            .any(|(&col, df)| col >= c1 && col <= c2 && df.is_date());
+        let today = if need_today {
             let t1900 = crate::cf::today_excel_serial();
             if sys == crate::model::DateSystem::D1904 {
                 t1900 - 1462
             } else {
                 t1900
             }
+        } else {
+            0
         };
+
+        enum CompiledDynamic {
+            AboveAvg(Option<f64>),
+            BelowAvg(Option<f64>),
+            DateRange(Option<(i64, i64)>),
+        }
+        impl CompiledDynamic {
+            #[inline]
+            fn matches_f64(&self, n: f64) -> bool {
+                if !n.is_finite() {
+                    return false;
+                }
+                match *self {
+                    Self::AboveAvg(Some(a)) => n > a,
+                    Self::BelowAvg(Some(a)) => n < a,
+                    Self::DateRange(Some((lo, hi))) => {
+                        n >= 0.0 && {
+                            let d = n.floor() as i64;
+                            d >= lo && d <= hi
+                        }
+                    }
+                    _ => false,
+                }
+            }
+        }
+        let mut dyn_rules: Vec<(u32, CompiledDynamic)> = Vec::new();
         for (&col, df) in &self.dynamic_filters {
-            if col < c1 || col > c2 || df.is_date() {
+            if col < c1 || col > c2 {
                 continue;
             }
-            let mut sum = 0.0;
-            let mut cnt = 0usize;
-            if let Some(cm) = col_merges.get(&col) {
-                for r in (r1 + 1)..=r2 {
-                    let (er, ec) = cm.resolve(r, col);
-                    if let Value::Number(n) = sheet.value_ref(er, ec).as_ref()
-                        && n.is_finite()
-                    {
-                        sum += *n;
-                        cnt += 1;
+            let compiled = match *df {
+                DynamicFilter::AboveAverage | DynamicFilter::BelowAverage => {
+                    let mut sum = 0.0;
+                    let mut cnt = 0usize;
+                    if let Some(cm) = col_merges.get(&col) {
+                        for r in first..=r2 {
+                            let (er, ec) = cm.resolve(r, col);
+                            if let Value::Number(n) = sheet.value_ref(er, ec).as_ref()
+                                && n.is_finite()
+                            {
+                                sum += *n;
+                                cnt += 1;
+                            }
+                        }
+                    } else {
+                        for (_, cell) in sheet.iter_rect_views((first, col, r2, col)) {
+                            let v = cell.value();
+                            if let Value::Number(n) = v.as_ref()
+                                && n.is_finite()
+                            {
+                                sum += *n;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let avg = (cnt > 0).then_some(sum / cnt as f64);
+                    if matches!(df, DynamicFilter::AboveAverage) {
+                        CompiledDynamic::AboveAvg(avg)
+                    } else {
+                        CompiledDynamic::BelowAvg(avg)
                     }
                 }
-            } else {
-                for (_, cell) in sheet.iter_rect_views((r1 + 1, col, r2, col)) {
-                    let v = cell.value();
-                    if let Value::Number(n) = v.as_ref()
-                        && n.is_finite()
-                    {
-                        sum += *n;
-                        cnt += 1;
-                    }
-                }
+                other => CompiledDynamic::DateRange(other.date_serial_range(today, sys)),
+            };
+            dyn_rules.push((col, compiled));
+        }
+
+        // Precompute style-ID pass tables once for all single/multi color filters.
+        let style_count = styles.len().max(1);
+        let match_color_filter = |sid: u16, cf: ColorFilter| -> bool {
+            let st = styles.get(sid);
+            match cf {
+                ColorFilter::Fill(target) => st.fill == target,
+                ColorFilter::Font(target) => st.color == target,
             }
-            if cnt > 0 {
-                avg_map.insert(col, sum / cnt as f64);
+        };
+        let mut color_rules: Vec<(u32, Vec<bool>, bool)> = Vec::new();
+        for (&col, &cf) in &self.color_filters {
+            if col < c1 || col > c2 {
+                continue;
+            }
+            let mut lut = Vec::with_capacity(style_count);
+            for sid in 0..style_count {
+                lut.push(match_color_filter(sid as u16, cf));
+            }
+            let default_ok = lut[0];
+            color_rules.push((col, lut, default_ok));
+        }
+        if has_multi_colors {
+            for (&col, cfs) in &self.multi_color_filters {
+                if col < c1 || col > c2 || cfs.is_empty() {
+                    continue;
+                }
+                let mut lut = Vec::with_capacity(style_count);
+                for sid in 0..style_count {
+                    let st = styles.get(sid as u16);
+                    let ok = cfs.iter().any(|cf| match *cf {
+                        ColorFilter::Fill(target) => st.fill == target,
+                        ColorFilter::Font(target) => st.color == target,
+                    });
+                    lut.push(ok);
+                }
+                let default_ok = lut[0];
+                color_rules.push((col, lut, default_ok));
             }
         }
 
@@ -2910,129 +3584,429 @@ impl Filter {
             .iter()
             .filter_map(|&col| self.allows.get(&col).map(|a| (col, AllowsMatcher::new(a))))
             .collect();
-        let date_matchers: Vec<_> = self.date_groups.iter()
+        let date_matchers: Vec<_> = self
+            .date_groups
+            .iter()
             .filter(|&(col, groups)| (c1..=c2).contains(col) && !groups.is_empty())
             .map(|(&col, groups)| (col, DateGroupMatcher::new(groups)))
             .collect();
-        let mut is_date_style_cache: Vec<Option<bool>> = if !has_date_groups {
+        let mut is_date_style_cache: Vec<Option<bool>> = if date_matchers.is_empty() {
             Vec::new()
         } else {
-            vec![None; styles.len().max(1)]
+            vec![None; style_count]
         };
+
         let mut extra_intervals: Vec<(u32, u32)> = Vec::new();
-        for r in (r1 + 1)..=r2 {
-            if hidden.contains(&r) {
-                continue;
-            }
-            let mut keep = true;
-            for (col, groups) in &date_matchers {
-                let col = *col;
-                let (er, ec) = resolve_cell(r, col);
-                let val_cow = sheet.value_ref(er, ec);
-                let val = val_cow.as_ref();
-                let sid = sheet.style_of(er, ec);
-                let is_date_fmt = {
-                    let idx = usize::from(sid);
-                    if idx >= is_date_style_cache.len() {
-                        is_date_style_cache.resize(idx + 1, None);
-                    }
-                    *is_date_style_cache[idx]
-                        .get_or_insert_with(|| crate::style::is_date_format(&styles.get(sid).format))
-                };
-                let date_matched = match val {
-                    Value::Number(n) if is_date_fmt => {
-                        crate::formula::functions::serial_to_date_in(sys, *n)
-                            .is_some_and(|(y, m, d)| groups.matches(y, m, d))
-                    }
-                    _ => false,
-                };
-                let allow_matched = or_allows
-                    .get(&col)
-                    .is_some_and(|a| a.matches_value(val));
-                if !(date_matched || allow_matched) {
-                    keep = false;
-                    break;
-                }
-            }
-            if keep {
-                for (&col, cf) in &self.color_filters {
-                    if col < c1 || col > c2 {
-                        continue;
-                    }
-                    let (er, ec) = resolve_cell(r, col);
-                    let st = styles.get(sheet.style_of(er, ec));
-                    let matched = match *cf {
-                        ColorFilter::Fill(target) => st.fill == target,
-                        ColorFilter::Font(target) => st.color == target,
-                    };
-                    if !matched {
-                        keep = false;
-                        break;
-                    }
-                }
-            }
-            if keep && has_multi_colors {
-                for (&col, cfs) in &self.multi_color_filters {
-                    if col < c1 || col > c2 || cfs.is_empty() {
-                        continue;
-                    }
-                    let (er, ec) = resolve_cell(r, col);
-                    let st = styles.get(sheet.style_of(er, ec));
-                    let matched = cfs.iter().any(|cf| match *cf {
-                        ColorFilter::Fill(target) => st.fill == target,
-                        ColorFilter::Font(target) => st.color == target,
-                    });
-                    if !matched {
-                        keep = false;
-                        break;
-                    }
-                }
-            }
-            if keep {
-                for (&col, thresh) in &top_thresh {
-                    let (er, ec) = resolve_cell(r, col);
-                    let matched = match (*thresh, sheet.value_ref(er, ec).as_ref()) {
-                        (Some((is_top, thr)), Value::Number(v)) if v.is_finite() => {
-                            if is_top { *v >= thr } else { *v <= thr }
+
+        if col_merges.is_empty() {
+            let p_lo = first / crate::store::PAGE_ROWS;
+            let p_hi = r2 / crate::store::PAGE_ROWS;
+            let n_pages = (p_hi - p_lo + 1) as usize;
+            let has_row_styles = !sheet.row_styles.is_empty();
+            let color_col_fbs: Vec<u16> = color_rules
+                .iter()
+                .map(|(col, _, _)| sheet.col_styles.get(col).copied().unwrap_or(0))
+                .collect();
+            let top_slabs: Vec<Vec<Option<&crate::store::ColSlab>>> = top_rules
+                .iter()
+                .map(|&(col, _)| sheet.cells().col_page_slices(col, p_lo, p_hi))
+                .collect();
+            let dyn_slabs: Vec<Vec<Option<&crate::store::ColSlab>>> = dyn_rules
+                .iter()
+                .map(|(col, _)| sheet.cells().col_page_slices(*col, p_lo, p_hi))
+                .collect();
+            let date_slabs: Vec<Vec<Option<&crate::store::ColSlab>>> = date_matchers
+                .iter()
+                .map(|&(col, _)| sheet.cells().col_page_slices(col, p_lo, p_hi))
+                .collect();
+            let date_col_fbs: Vec<u16> = date_matchers
+                .iter()
+                .map(|&(col, _)| sheet.col_styles.get(&col).copied().unwrap_or(0))
+                .collect();
+            let mut date_day_cache: Vec<Option<(i64, bool)>> = vec![None; date_matchers.len()];
+
+            for page_idx in 0..n_pages {
+                let pi = p_lo + page_idx as u32;
+                let base = pi * crate::store::PAGE_ROWS;
+                let lo = first.saturating_sub(base) as usize;
+                let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1) as usize;
+                let page_r_lo = base + lo as u32;
+                let page_r_hi = base + hi as u32;
+
+                let init_keep = if !hidden.is_empty() && hidden.intersects_range(page_r_lo, page_r_hi) {
+                    let mut m = [0u64; 4];
+                    for (va, vb) in hidden.complement_in(page_r_lo, page_r_hi) {
+                        let sm = page_span_mask((va - base) as usize, (vb - base) as usize);
+                        for w in 0..4 {
+                            m[w] |= sm[w];
                         }
-                        _ => false,
-                    };
-                    if !matched {
-                        keep = false;
-                        break;
                     }
+                    m
+                } else {
+                    page_span_mask(lo, hi)
+                };
+                if init_keep == [0; 4] {
+                    continue;
                 }
-            }
-            if keep {
-                for (&col, df) in &self.dynamic_filters {
-                    if col < c1 || col > c2 {
+                let mut keep_mask = init_keep;
+
+                // 1) Color filters: StyleColumn::Uniform whole-page O(1) pass/reject!
+                for (ci, (col, lut, default_ok)) in color_rules.iter().enumerate() {
+                    let sc = sheet.styles.page_col(pi, *col);
+                    let col_fb = color_col_fbs[ci];
+                    let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
+                        Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
+                        None if !has_row_styles => Some(col_fb),
+                        _ => None,
+                    };
+                    if let Some(sid) = uniform_sid {
+                        let ok = lut.get(usize::from(sid)).copied().unwrap_or(*default_ok);
+                        if !ok {
+                            keep_mask = [0; 4];
+                            break;
+                        }
                         continue;
                     }
-                    let (er, ec) = resolve_cell(r, col);
-                    let matched = match sheet.value_ref(er, ec).as_ref() {
-                        Value::Number(v) if v.is_finite() => match df {
-                            DynamicFilter::AboveAverage => avg_map.get(&col).is_some_and(|&a| *v > a),
-                            DynamicFilter::BelowAverage => avg_map.get(&col).is_some_and(|&a| *v < a),
-                            _ => df.matches_date(*v, today, sys),
-                        },
-                        _ => false,
-                    };
-                    if !matched {
-                        keep = false;
+                    for w in 0..4 {
+                        let mut bits = keep_mask[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let r_off = (w * 64 + tz) as u32;
+                            let sid = sc
+                                .and_then(|c| c.get(r_off).copied())
+                                .or_else(|| {
+                                    has_row_styles
+                                        .then(|| sheet.row_styles.get(&(base + r_off)).copied())
+                                        .flatten()
+                                })
+                                .unwrap_or(col_fb);
+                            if !lut.get(usize::from(sid)).copied().unwrap_or(*default_ok) {
+                                keep_mask[w] &= !(1u64 << tz);
+                            }
+                        }
+                    }
+                    if keep_mask == [0; 4] {
                         break;
                     }
                 }
+
+                // 2) Top-N filters on column slabs
+                if keep_mask != [0; 4] {
+                    for (ti, &(_, thresh)) in top_rules.iter().enumerate() {
+                        let Some((is_top, thr)) = thresh else {
+                            keep_mask = [0; 4];
+                            break;
+                        };
+                        match top_slabs[ti][page_idx] {
+                            None => {
+                                keep_mask = [0; 4];
+                                break;
+                            }
+                            Some(crate::store::ColSlab::Numbers(ns)) => {
+                                for w in 0..4 {
+                                    keep_mask[w] &= ns.present[w];
+                                    let mut bits = keep_mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let v = ns.values[w * 64 + tz];
+                                        let ok = v.is_finite() && if is_top { v >= thr } else { v <= thr };
+                                        if !ok {
+                                            keep_mask[w] &= !(1u64 << tz);
+                                        }
+                                    }
+                                }
+                            }
+                            Some(crate::store::ColSlab::Values(vs)) => {
+                                if vs.is_dict_text() {
+                                    keep_mask = [0; 4];
+                                    break;
+                                }
+                                for w in 0..4 {
+                                    keep_mask[w] &= vs.present[w];
+                                    let mut bits = keep_mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let ok = matches!(vs.get_val(w * 64 + tz), Some(Value::Number(v)) if v.is_finite() && if is_top { *v >= thr } else { *v <= thr });
+                                        if !ok {
+                                            keep_mask[w] &= !(1u64 << tz);
+                                        }
+                                    }
+                                }
+                            }
+                            Some(crate::store::ColSlab::Mixed(cs)) => {
+                                let pm = cs.row_mask();
+                                for w in 0..4 {
+                                    keep_mask[w] &= pm[w];
+                                    let mut bits = keep_mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let ok = matches!(cs.get_cell(w * 64 + tz), Some(c) if matches!(c.value, Value::Number(v) if v.is_finite() && if is_top { v >= thr } else { v <= thr }));
+                                        if !ok {
+                                            keep_mask[w] &= !(1u64 << tz);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if keep_mask == [0; 4] {
+                            break;
+                        }
+                    }
+                }
+
+                // 3) Dynamic filters (Above/Below Average + hoisted date serial ranges)
+                if keep_mask != [0; 4] {
+                    for (di, (_, rule)) in dyn_rules.iter().enumerate() {
+                        match dyn_slabs[di][page_idx] {
+                            None => {
+                                keep_mask = [0; 4];
+                                break;
+                            }
+                            Some(crate::store::ColSlab::Numbers(ns)) => {
+                                for w in 0..4 {
+                                    keep_mask[w] &= ns.present[w];
+                                    let mut bits = keep_mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        if !rule.matches_f64(ns.values[w * 64 + tz]) {
+                                            keep_mask[w] &= !(1u64 << tz);
+                                        }
+                                    }
+                                }
+                            }
+                            Some(crate::store::ColSlab::Values(vs)) => {
+                                if vs.is_dict_text() {
+                                    keep_mask = [0; 4];
+                                    break;
+                                }
+                                for w in 0..4 {
+                                    keep_mask[w] &= vs.present[w];
+                                    let mut bits = keep_mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let ok = matches!(vs.get_val(w * 64 + tz), Some(Value::Number(v)) if rule.matches_f64(*v));
+                                        if !ok {
+                                            keep_mask[w] &= !(1u64 << tz);
+                                        }
+                                    }
+                                }
+                            }
+                            Some(crate::store::ColSlab::Mixed(cs)) => {
+                                let pm = cs.row_mask();
+                                for w in 0..4 {
+                                    keep_mask[w] &= pm[w];
+                                    let mut bits = keep_mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let ok = matches!(cs.get_cell(w * 64 + tz), Some(c) if matches!(c.value, Value::Number(v) if rule.matches_f64(v)));
+                                        if !ok {
+                                            keep_mask[w] &= !(1u64 << tz);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if keep_mask == [0; 4] {
+                            break;
+                        }
+                    }
+                }
+
+                // 4) Date-group filters (with optional OR allows on the same column)
+                if keep_mask != [0; 4] && !date_matchers.is_empty() {
+                    let mut is_date_sid = |sid: u16| -> bool {
+                        let idx = usize::from(sid);
+                        if idx >= is_date_style_cache.len() {
+                            is_date_style_cache.resize(idx + 1, None);
+                        }
+                        *is_date_style_cache[idx]
+                            .get_or_insert_with(|| crate::style::is_date_format(&styles.get(sid).format))
+                    };
+                    for (gi, (col, groups)) in date_matchers.iter().enumerate() {
+                        let sc = sheet.styles.page_col(pi, *col);
+                        let col_fb = date_col_fbs[gi];
+                        let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
+                            Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
+                            None if !has_row_styles => Some(col_fb),
+                            _ => None,
+                        };
+                        let uniform_is_date = uniform_sid.map(&mut is_date_sid);
+                        let allow_opt = or_allows.get(col);
+                        if uniform_is_date == Some(false) && allow_opt.is_none() {
+                            keep_mask = [0; 4];
+                            break;
+                        }
+                        let slab = date_slabs[gi][page_idx];
+                        let empty_ok = allow_opt.is_some_and(AllowsMatcher::allows_empty);
+                        if slab.is_none() {
+                            if !empty_ok {
+                                keep_mask = [0; 4];
+                                break;
+                            }
+                            continue;
+                        }
+                        let slab = slab.unwrap();
+                        let day_cache = &mut date_day_cache[gi];
+                        let mut match_date_serial = |n: f64| -> bool {
+                            if !n.is_finite() || n < 0.0 {
+                                return false;
+                            }
+                            let day = n.floor() as i64;
+                            if let Some((cached_day, hit)) = *day_cache
+                                && cached_day == day
+                            {
+                                return hit;
+                            }
+                            let hit = crate::formula::functions::serial_to_date_in(sys, n)
+                                .is_some_and(|(y, m, d)| groups.matches(y, m, d));
+                            *day_cache = Some((day, hit));
+                            hit
+                        };
+                        for w in 0..4 {
+                            let mut bits = keep_mask[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = (w * 64 + tz) as u32;
+                                let is_date_fmt = match uniform_is_date {
+                                    Some(b) => b,
+                                    None => {
+                                        let sid = sc
+                                            .and_then(|c| c.get(r_off).copied())
+                                            .or_else(|| {
+                                                has_row_styles
+                                                    .then(|| sheet.row_styles.get(&(base + r_off)).copied())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(col_fb);
+                                        is_date_sid(sid)
+                                    }
+                                };
+                                let ok = match slab.value_ref(r_off) {
+                                    None => empty_ok,
+                                    Some(val_cow) => {
+                                        let val = val_cow.as_ref();
+                                        let date_hit = is_date_fmt
+                                            && matches!(val, Value::Number(n) if match_date_serial(*n));
+                                        date_hit || allow_opt.is_some_and(|a| a.matches_value(val))
+                                    }
+                                };
+                                if !ok {
+                                    keep_mask[w] &= !(1u64 << tz);
+                                }
+                            }
+                        }
+                        if keep_mask == [0; 4] {
+                            break;
+                        }
+                    }
+                }
+
+                let newly_hidden = [
+                    init_keep[0] & !keep_mask[0],
+                    init_keep[1] & !keep_mask[1],
+                    init_keep[2] & !keep_mask[2],
+                    init_keep[3] & !keep_mask[3],
+                ];
+                if newly_hidden != [0; 4] {
+                    push_mask_intervals(base, newly_hidden, &mut extra_intervals);
+                }
             }
-            if !keep {
-                if let Some(last) = extra_intervals.last_mut()
-                    && r == last.1.saturating_add(1)
-                {
-                    last.1 = r;
-                } else {
-                    extra_intervals.push((r, r));
+        } else {
+            let resolve_cell = |r: u32, col: u32| -> (u32, u32) {
+                col_merges
+                    .get(&col)
+                    .map_or((r, col), |cm| cm.resolve(r, col))
+            };
+            let vis_intervals = if hidden.is_empty() {
+                vec![(first, r2)]
+            } else {
+                hidden.complement_in(first, r2)
+            };
+            for (va, vb) in vis_intervals {
+                for r in va..=vb {
+                    let mut keep = true;
+                    for (col, groups) in &date_matchers {
+                        let col = *col;
+                        let (er, ec) = resolve_cell(r, col);
+                        let val_cow = sheet.value_ref(er, ec);
+                        let val = val_cow.as_ref();
+                        let sid = sheet.style_of(er, ec);
+                        let is_date_fmt = {
+                            let idx = usize::from(sid);
+                            if idx >= is_date_style_cache.len() {
+                                is_date_style_cache.resize(idx + 1, None);
+                            }
+                            *is_date_style_cache[idx]
+                                .get_or_insert_with(|| crate::style::is_date_format(&styles.get(sid).format))
+                        };
+                        let date_matched = match val {
+                            Value::Number(n) if is_date_fmt => {
+                                crate::formula::functions::serial_to_date_in(sys, *n)
+                                    .is_some_and(|(y, m, d)| groups.matches(y, m, d))
+                            }
+                            _ => false,
+                        };
+                        let allow_matched = or_allows
+                            .get(&col)
+                            .is_some_and(|a| a.matches_value(val));
+                        if !(date_matched || allow_matched) {
+                            keep = false;
+                            break;
+                        }
+                    }
+                    if keep {
+                        for (col, lut, default_ok) in &color_rules {
+                            let (er, ec) = resolve_cell(r, *col);
+                            let sid = sheet.style_of(er, ec);
+                            if !lut.get(usize::from(sid)).copied().unwrap_or(*default_ok) {
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                    if keep {
+                        for &(col, thresh) in &top_rules {
+                            let (er, ec) = resolve_cell(r, col);
+                            let matched = match (thresh, sheet.value_ref(er, ec).as_ref()) {
+                                (Some((is_top, thr)), Value::Number(v)) if v.is_finite() => {
+                                    if is_top { *v >= thr } else { *v <= thr }
+                                }
+                                _ => false,
+                            };
+                            if !matched {
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                    if keep {
+                        for (col, rule) in &dyn_rules {
+                            let (er, ec) = resolve_cell(r, *col);
+                            let matched = matches!(
+                                sheet.value_ref(er, ec).as_ref(),
+                                Value::Number(v) if rule.matches_f64(*v)
+                            );
+                            if !matched {
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !keep {
+                        push_interval(&mut extra_intervals, r, r);
+                    }
                 }
             }
         }
+
         if !extra_intervals.is_empty() {
             if hidden.is_empty() {
                 hidden = crate::layout::HiddenIndices::from_intervals(extra_intervals);
@@ -3260,6 +4234,8 @@ pub fn cascading_column_choices_with_counts(
 }
 
 /// 在已预计算 `other_hidden`（其他列筛选隐藏行）的前提下收集级联候选项及每项计数。
+/// 采用列式页切片 + `HiddenIndices::complement_in` 区间扫描 + `DictText` 字典计数 + `StyleColumn::Uniform`
+/// 整页样式缓存，避免逐行 `other_hidden.contains`、`Value::display()` 分配及 `parse::<f64>()`。
 pub fn cascading_column_choices_with_counts_and_hidden(
     sheet: &Sheet,
     range: (u32, u32, u32, u32),
@@ -3270,59 +4246,617 @@ pub fn cascading_column_choices_with_counts_and_hidden(
 ) -> (Vec<(String, String, u32)>, bool) {
     let (r1, _, r2_raw, _) = range;
     let r2 = effective_filter_last_row(sheet, r1, r2_raw);
-    let mut map: FxHashMap<String, (String, u32)> = FxHashMap::default();
-    let mut all_numeric = true;
-    let mut any_nonempty = false;
+    if r1 >= r2 {
+        return (Vec::new(), false);
+    }
+    let first = r1 + 1;
     let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
-    for r in (r1 + 1)..=r2 {
-        if other_hidden.is_some_and(|h| h.contains(&r)) {
-            continue;
+
+    let vis_intervals: Vec<(u32, u32)> = match other_hidden {
+        Some(h) if !h.is_empty() && h.intersects_range(first, r2) => h.complement_in(first, r2),
+        _ => vec![(first, r2)],
+    };
+    if vis_intervals.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    // Track (first_row, first_sid, count) per distinct raw value so labels use the exact
+    // style of the earliest visible row without formatting on every cell.
+    struct TextAcc {
+        first_row: u32,
+        first_sid: u16,
+        count: u32,
+        /// Set only when a `Value::Number` collides with a `Value::Text` of the same display
+        /// string and appeared on an earlier row, so label formatting uses the numeric value.
+        num_override: Option<f64>,
+    }
+
+    let p_lo = first / crate::store::PAGE_ROWS;
+    let p_hi = r2 / crate::store::PAGE_ROWS;
+    let col_slabs = if merges.is_empty() {
+        sheet.cells().col_page_slices(col, p_lo, p_hi)
+    } else {
+        Vec::new()
+    };
+    let est_text = match col_slabs.first().copied().flatten() {
+        Some(crate::store::ColSlab::Values(vs))
+            if !vs.is_dict_text() && vs.occupied_count() > 128 =>
+        {
+            (col_slabs.len() * 256).min(131_072)
         }
-        let (eff_r, eff_c) = merges.resolve(r, col);
-        let v = sheet.value_ref(eff_r, eff_c);
-        let raw_key = v.display();
-        if !raw_key.is_empty() {
-            any_nonempty = true;
-            if !matches!(v.as_ref(), Value::Number(_)) && raw_key.trim().parse::<f64>().is_err() {
-                all_numeric = false;
+        _ => (col_slabs.len() * 64).min(4096),
+    };
+    let mut text_counts: FxHashMap<&str, TextAcc> =
+        FxHashMap::with_capacity_and_hasher(est_text, Default::default());
+    let mut ptr_counts: FxHashMap<usize, (&str, u32, u16, u32)> = FxHashMap::default();
+    let mut num_counts: FxHashMap<u64, (f64, u32, u16, u32)> = FxHashMap::default();
+    let mut empty_count = 0u32;
+    let mut true_acc: Option<(u32, u16, u32)> = None;
+    let mut false_acc: Option<(u32, u16, u32)> = None;
+    let mut err_counts: Vec<(&'static str, crate::formula::ErrKind, u32, u16, u32)> = Vec::new();
+    let mut any_nonempty_num = false;
+
+    macro_rules! record_val {
+        ($v:expr, $row:expr, $sid:expr, $cnt:expr) => {{
+            let row: u32 = $row;
+            let sid: u16 = $sid;
+            let cnt: u32 = $cnt;
+            match $v {
+                Value::Empty => {
+                    empty_count = empty_count.saturating_add(cnt);
+                }
+                Value::Number(n) => {
+                    any_nonempty_num = true;
+                    let nb = if *n == 0.0 { 0u64 } else { n.to_bits() };
+                    num_counts
+                        .entry(nb)
+                        .and_modify(|e| {
+                            if row < e.1 {
+                                e.1 = row;
+                                e.2 = sid;
+                            }
+                            e.3 = e.3.saturating_add(cnt);
+                        })
+                        .or_insert((*n, row, sid, cnt));
+                }
+                Value::Text(s) => {
+                    let s_ref: &str = s.as_ref();
+                    if s_ref.is_empty() {
+                        empty_count = empty_count.saturating_add(cnt);
+                    } else if std::sync::Arc::strong_count(s) > 1 {
+                        let ptr = s.as_ptr() as usize;
+                        ptr_counts
+                            .entry(ptr)
+                            .and_modify(|e| {
+                                if row < e.1 {
+                                    e.1 = row;
+                                    e.2 = sid;
+                                }
+                                e.3 = e.3.saturating_add(cnt);
+                            })
+                            .or_insert((s_ref, row, sid, cnt));
+                    } else {
+                        text_counts
+                            .entry(s_ref)
+                            .and_modify(|e| {
+                                if row < e.first_row {
+                                    e.first_row = row;
+                                    e.first_sid = sid;
+                                }
+                                e.count = e.count.saturating_add(cnt);
+                            })
+                            .or_insert(TextAcc {
+                                first_row: row,
+                                first_sid: sid,
+                                count: cnt,
+                                num_override: None,
+                            });
+                    }
+                }
+                Value::Bool(true) => match &mut true_acc {
+                    Some((fr, fs, c)) => {
+                        if row < *fr {
+                            *fr = row;
+                            *fs = sid;
+                        }
+                        *c = c.saturating_add(cnt);
+                    }
+                    None => true_acc = Some((row, sid, cnt)),
+                },
+                Value::Bool(false) => match &mut false_acc {
+                    Some((fr, fs, c)) => {
+                        if row < *fr {
+                            *fr = row;
+                            *fs = sid;
+                        }
+                        *c = c.saturating_add(cnt);
+                    }
+                    None => false_acc = Some((row, sid, cnt)),
+                },
+                Value::Error(e) => {
+                    let t = e.text();
+                    if let Some((_, _, fr, fs, c)) = err_counts.iter_mut().find(|(k, ..)| *k == t) {
+                        if row < *fr {
+                            *fr = row;
+                            *fs = sid;
+                        }
+                        *c = c.saturating_add(cnt);
+                    } else {
+                        err_counts.push((t, *e, row, sid, cnt));
+                    }
+                }
+            }
+        }};
+    }
+
+    if merges.is_empty() {
+        let has_row_styles = !sheet.row_styles.is_empty();
+        let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
+        for &(va, vb) in &vis_intervals {
+            let vp_lo = va / crate::store::PAGE_ROWS;
+            let vp_hi = vb / crate::store::PAGE_ROWS;
+            for pi in vp_lo..=vp_hi {
+                let base = pi * crate::store::PAGE_ROWS;
+                let lo = va.saturating_sub(base) as usize;
+                let hi = (vb - base).min(crate::store::PAGE_ROWS - 1) as usize;
+                let span_rows = (hi - lo + 1) as u32;
+                let Some(slab) = col_slabs[(pi - p_lo) as usize] else {
+                    empty_count = empty_count.saturating_add(span_rows);
+                    continue;
+                };
+                let end = (hi + 1).min(slab.len());
+                if lo >= end {
+                    empty_count = empty_count.saturating_add(span_rows);
+                    continue;
+                }
+                let tail_empty = (hi + 1 - end) as u32;
+                empty_count = empty_count.saturating_add(tail_empty);
+
+                let sc = sheet.styles.page_col(pi, col);
+                let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
+                    Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
+                    None if !has_row_styles => Some(col_fb),
+                    _ => None,
+                };
+                let row_sid = |r_off: usize| -> u16 {
+                    if let Some(sid) = uniform_sid {
+                        return sid;
+                    }
+                    sc.and_then(|c| c.get(r_off as u32).copied())
+                        .or_else(|| {
+                            has_row_styles
+                                .then(|| sheet.row_styles.get(&(base + r_off as u32)).copied())
+                                .flatten()
+                        })
+                        .unwrap_or(col_fb)
+                };
+
+                let hi_idx = end - 1;
+                let start_w = lo / 64;
+                let end_w = hi_idx / 64;
+                let span_present_cap = (end - lo) as u32;
+
+                match slab {
+                    crate::store::ColSlab::Numbers(ns) => {
+                        let mut present_cnt = 0u32;
+                        for w in start_w..=end_w {
+                            let mut bits = ns.present[w];
+                            if w == start_w {
+                                bits &= !0u64 << (lo % 64);
+                            }
+                            if w == end_w && (hi_idx % 64) < 63 {
+                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                            }
+                            present_cnt = present_cnt.saturating_add(bits.count_ones());
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                let n = ns.values[r_off];
+                                any_nonempty_num = true;
+                                let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                                let row = base + r_off as u32;
+                                let sid = row_sid(r_off);
+                                num_counts
+                                    .entry(nb)
+                                    .and_modify(|e| {
+                                        if row < e.1 {
+                                            e.1 = row;
+                                            e.2 = sid;
+                                        }
+                                        e.3 = e.3.saturating_add(1);
+                                    })
+                                    .or_insert((n, row, sid, 1));
+                            }
+                        }
+                        empty_count =
+                            empty_count.saturating_add(span_present_cap.saturating_sub(present_cnt));
+                    }
+                    crate::store::ColSlab::Values(vs) => {
+                        if let Some((codes, dict)) = vs.dict_text() {
+                            if let Some(sid) = uniform_sid {
+                                let mut code_counts = [0u32; 129];
+                                for &code in &codes[lo..end] {
+                                    code_counts[code as usize] += 1;
+                                }
+                                empty_count = empty_count.saturating_add(code_counts[0]);
+                                let page_first_row = base + lo as u32;
+                                for (code, &cnt) in
+                                    code_counts.iter().enumerate().take(dict.len()).skip(1)
+                                {
+                                    if cnt > 0 {
+                                        record_val!(&dict[code], page_first_row, sid, cnt);
+                                    }
+                                }
+                            } else {
+                                for r_off in lo..end {
+                                    let code = codes[r_off] as usize;
+                                    if code == 0 {
+                                        empty_count = empty_count.saturating_add(1);
+                                    } else {
+                                        record_val!(
+                                            &dict[code],
+                                            base + r_off as u32,
+                                            row_sid(r_off),
+                                            1
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut present_cnt = 0u32;
+                            for w in start_w..=end_w {
+                                let mut bits = vs.present[w];
+                                if w == start_w {
+                                    bits &= !0u64 << (lo % 64);
+                                }
+                                if w == end_w && (hi_idx % 64) < 63 {
+                                    bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                                }
+                                present_cnt = present_cnt.saturating_add(bits.count_ones());
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let r_off = w * 64 + tz;
+                                    if let Some(v) = vs.get_val(r_off) {
+                                        record_val!(v, base + r_off as u32, row_sid(r_off), 1);
+                                    }
+                                }
+                            }
+                            empty_count = empty_count
+                                .saturating_add(span_present_cap.saturating_sub(present_cnt));
+                        }
+                    }
+                    crate::store::ColSlab::Mixed(cs) => {
+                        let pm = cs.row_mask();
+                        let mut present_cnt = 0u32;
+                        for w in start_w..=end_w {
+                            let mut bits = pm[w];
+                            if w == start_w {
+                                bits &= !0u64 << (lo % 64);
+                            }
+                            if w == end_w && (hi_idx % 64) < 63 {
+                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                            }
+                            present_cnt = present_cnt.saturating_add(bits.count_ones());
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                if let Some(cell) = cs.get_cell(r_off) {
+                                    record_val!(&cell.value, base + r_off as u32, row_sid(r_off), 1);
+                                }
+                            }
+                        }
+                        empty_count =
+                            empty_count.saturating_add(span_present_cap.saturating_sub(present_cnt));
+                    }
+                }
             }
         }
-        if let Some((_, count)) = map.get_mut(&raw_key) {
-            *count = count.saturating_add(1);
-        } else {
-            let lbl = if raw_key.is_empty() {
-                String::new()
-            } else {
-                let fmt = &styles.get(sheet.style_of(eff_r, eff_c)).format;
-                if fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
-                    raw_key.clone()
-                } else {
-                    crate::style::format_value_in(sys, v.as_ref(), fmt)
+    } else {
+        for &(va, vb) in &vis_intervals {
+            for r in va..=vb {
+                let (eff_r, eff_c) = merges.resolve(r, col);
+                let sid = sheet.style_of(eff_r, eff_c);
+                match sheet.get_view(eff_r, eff_c) {
+                    None => empty_count = empty_count.saturating_add(1),
+                    Some(crate::store::CellView::Number(n)) => {
+                        any_nonempty_num = true;
+                        let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                        num_counts
+                            .entry(nb)
+                            .and_modify(|e| {
+                                if r < e.1 {
+                                    e.1 = r;
+                                    e.2 = sid;
+                                }
+                                e.3 = e.3.saturating_add(1);
+                            })
+                            .or_insert((n, r, sid, 1));
+                    }
+                    Some(crate::store::CellView::Value(v)) => {
+                        record_val!(v, r, sid, 1);
+                    }
+                    Some(crate::store::CellView::Cell(c)) => {
+                        record_val!(&c.value, r, sid, 1);
+                    }
                 }
-            };
-            map.insert(raw_key, (lbl, 1));
+            }
         }
     }
-    let mut pairs: Vec<(Option<f64>, String, String, u32)> = map
-        .into_iter()
-        .map(|(k, (lbl, cnt))| (k.trim().parse::<f64>().ok(), k, lbl, cnt))
-        .collect();
-    pairs.sort_unstable_by(|(an, a, _, _), (bn, b, _, _)| match (an, bn) {
-        (Some(x), Some(y)) => x.total_cmp(y).then_with(|| a.cmp(b)),
-        (Some(_), None) if !b.is_empty() => Ordering::Less,
-        (None, Some(_)) if !a.is_empty() => Ordering::Greater,
-        _ => a.cmp(b),
-    });
+
+    for (_, (s_ref, fr, fs, cnt)) in ptr_counts {
+        text_counts
+            .entry(s_ref)
+            .and_modify(|e| {
+                if fr < e.first_row {
+                    e.first_row = fr;
+                    e.first_sid = fs;
+                }
+                e.count = e.count.saturating_add(cnt);
+            })
+            .or_insert(TextAcc {
+                first_row: fr,
+                first_sid: fs,
+                count: cnt,
+                num_override: None,
+            });
+    }
+
+    let mut sid_is_general: Vec<Option<bool>> = vec![None; styles.len().max(1)];
+    let is_gen_sid = |cache: &mut Vec<Option<bool>>, sid: u16| -> bool {
+        let idx = usize::from(sid);
+        if idx >= cache.len() {
+            cache.resize(idx + 1, None);
+        }
+        *cache[idx].get_or_insert_with(|| {
+            let fmt = &styles.get(sid).format;
+            fmt.is_empty() || fmt.eq_ignore_ascii_case("General")
+        })
+    };
+    let format_label = |cache: &mut Vec<Option<bool>>, raw: &str, sid: u16, val: &Value| -> String {
+        if raw.is_empty() {
+            return String::new();
+        }
+        if is_gen_sid(cache, sid) {
+            raw.to_owned()
+        } else {
+            crate::style::format_value_in(sys, val, &styles.get(sid).format)
+        }
+    };
+
+    let mut special_vals: FxHashMap<&'static str, (Value, u32, u16, u32)> = FxHashMap::default();
+    if let Some((fr, fs, cnt)) = true_acc {
+        special_vals.insert("TRUE", (Value::Bool(true), fr, fs, cnt));
+    }
+    if let Some((fr, fs, cnt)) = false_acc {
+        special_vals.insert("FALSE", (Value::Bool(false), fr, fs, cnt));
+    }
+    for (t, ek, fr, fs, cnt) in err_counts {
+        special_vals.insert(t, (Value::Error(ek), fr, fs, cnt));
+    }
+
+    let mut all_numeric = true;
+    let mut any_nonempty = any_nonempty_num;
+    if !special_vals.is_empty() {
+        any_nonempty = true;
+        all_numeric = false;
+    }
+
+    // Format distinct numbers ONCE (not per row!) and merge any collisions with text_counts.
+    let mut num_owned_items: Vec<(f64, String, String, u32)> =
+        Vec::with_capacity(num_counts.len());
+    let mut extra_txt: Vec<(String, String, u32)> = Vec::new();
+    if !num_counts.is_empty() {
+        let mut seen_num_idx: FxHashMap<String, (usize, u32)> =
+            FxHashMap::with_capacity_and_hasher(num_counts.len(), Default::default());
+        let mut nonfinite: Option<(u32, u16, u32, f64)> = None;
+        for (_, (n, fr, fs, cnt)) in num_counts {
+            let s = crate::model::format_number(n);
+            if let Some(tc) = text_counts.get_mut(s.as_str()) {
+                if fr < tc.first_row {
+                    tc.first_row = fr;
+                    tc.first_sid = fs;
+                    tc.num_override = Some(n);
+                }
+                tc.count = tc.count.saturating_add(cnt);
+                continue;
+            }
+            if let Some(sp) = special_vals.get_mut(s.as_str()) {
+                if fr < sp.1 {
+                    sp.0 = Value::Number(n);
+                    sp.1 = fr;
+                    sp.2 = fs;
+                }
+                sp.3 = sp.3.saturating_add(cnt);
+                continue;
+            }
+            if let Some(&(idx, prev_fr)) = seen_num_idx.get(&s) {
+                num_owned_items[idx].3 = num_owned_items[idx].3.saturating_add(cnt);
+                if fr < prev_fr {
+                    num_owned_items[idx].2 =
+                        format_label(&mut sid_is_general, &s, fs, &Value::Number(n));
+                    seen_num_idx.insert(s, (idx, fr));
+                }
+                continue;
+            }
+            if let Some(parsed) = parse_fast_f64(&s) {
+                let lbl = format_label(&mut sid_is_general, &s, fs, &Value::Number(n));
+                let idx = num_owned_items.len();
+                seen_num_idx.insert(s.clone(), (idx, fr));
+                num_owned_items.push((parsed, s, lbl, cnt));
+            } else {
+                match &mut nonfinite {
+                    Some((nf_fr, nf_fs, nf_cnt, nf_val)) => {
+                        if fr < *nf_fr {
+                            *nf_fr = fr;
+                            *nf_fs = fs;
+                            *nf_val = n;
+                        }
+                        *nf_cnt = nf_cnt.saturating_add(cnt);
+                    }
+                    None => nonfinite = Some((fr, fs, cnt, n)),
+                }
+            }
+        }
+        if let Some((fr, fs, cnt, n)) = nonfinite {
+            if let Some(tc) = text_counts.get_mut("#NUM!") {
+                if fr < tc.first_row {
+                    tc.first_row = fr;
+                    tc.first_sid = fs;
+                    tc.num_override = Some(n);
+                }
+                tc.count = tc.count.saturating_add(cnt);
+            } else if let Some(sp) = special_vals.get_mut("#NUM!") {
+                if fr < sp.1 {
+                    sp.0 = Value::Number(n);
+                    sp.1 = fr;
+                    sp.2 = fs;
+                }
+                sp.3 = sp.3.saturating_add(cnt);
+            } else {
+                let lbl = format_label(&mut sid_is_general, "#NUM!", fs, &Value::Number(n));
+                extra_txt.push(("#NUM!".to_string(), lbl, cnt));
+            }
+        }
+    }
+
+    for (t, (val, fr, fs, cnt)) in special_vals {
+        if let Some(tc) = text_counts.get_mut(t) {
+            if fr < tc.first_row {
+                tc.first_row = fr;
+                tc.first_sid = fs;
+                tc.num_override = None;
+            }
+            tc.count = tc.count.saturating_add(cnt);
+        } else {
+            let lbl = format_label(&mut sid_is_general, t, fs, &val);
+            extra_txt.push((t.to_string(), lbl, cnt));
+        }
+    }
+
+    let mut num_text_items: Vec<(f64, &str, TextAcc)> = Vec::new();
+    let mut txt_items: Vec<(&str, TextAcc)> = Vec::new();
+    for (s, acc) in text_counts {
+        any_nonempty = true;
+        let trimmed = s.trim();
+        if let Some(x) = parse_fast_f64(trimmed) {
+            num_text_items.push((x, s, acc));
+        } else {
+            all_numeric = false;
+            txt_items.push((s, acc));
+        }
+    }
+
+    let total_num = num_owned_items.len() + num_text_items.len();
+    let seen_empty = empty_count > 0;
+    let total_out = usize::from(seen_empty) + total_num + txt_items.len() + extra_txt.len();
+    let mut out: Vec<(String, String, u32)> = Vec::with_capacity(total_out);
+    if seen_empty {
+        out.push((String::new(), String::new(), empty_count));
+    }
+
+    if total_num > 0 {
+        num_owned_items.reserve(num_text_items.len());
+        for (x, s, acc) in num_text_items {
+            let lbl = if let Some(n) = acc.num_override {
+                format_label(&mut sid_is_general, s, acc.first_sid, &Value::Number(n))
+            } else if is_gen_sid(&mut sid_is_general, acc.first_sid) {
+                s.to_owned()
+            } else {
+                crate::style::format_value_in(
+                    sys,
+                    &Value::Text(s.into()),
+                    &styles.get(acc.first_sid).format,
+                )
+            };
+            num_owned_items.push((x, s.to_owned(), lbl, acc.count));
+        }
+        if num_owned_items.len() > 8_192 {
+            let mut idx: Vec<(u64, u32)> = num_owned_items
+                .iter()
+                .enumerate()
+                .map(|(i, (x, ..))| (x.to_bits(), i as u32))
+                .collect();
+            let nref = num_owned_items.as_slice();
+            parallel_stable_sort(&mut idx, &|a, b| {
+                f64::from_bits(a.0)
+                    .total_cmp(&f64::from_bits(b.0))
+                    .then_with(|| nref[a.1 as usize].1.cmp(&nref[b.1 as usize].1))
+            });
+            let mut slots: Vec<Option<(String, String, u32)>> = num_owned_items
+                .into_iter()
+                .map(|(_, k, lbl, cnt)| Some((k, lbl, cnt)))
+                .collect();
+            for (_, i) in idx {
+                out.push(slots[i as usize].take().unwrap());
+            }
+        } else {
+            num_owned_items.sort_unstable_by(|(an, a, _, _), (bn, b, _, _)| {
+                an.total_cmp(bn).then_with(|| a.cmp(b))
+            });
+            for (_, k, lbl, cnt) in num_owned_items {
+                out.push((k, lbl, cnt));
+            }
+        }
+    }
+
+    let mut fmt_text_label = |s: &str, acc: &TextAcc| -> String {
+        if let Some(n) = acc.num_override {
+            return format_label(&mut sid_is_general, s, acc.first_sid, &Value::Number(n));
+        }
+        if is_gen_sid(&mut sid_is_general, acc.first_sid) {
+            s.to_owned()
+        } else {
+            crate::style::format_value_in(
+                sys,
+                &Value::Text(s.into()),
+                &styles.get(acc.first_sid).format,
+            )
+        }
+    };
+
+    if !extra_txt.is_empty() {
+        let mut all_txt: Vec<(String, String, u32)> =
+            Vec::with_capacity(txt_items.len() + extra_txt.len());
+        for (s, acc) in txt_items {
+            let lbl = fmt_text_label(s, &acc);
+            all_txt.push((s.to_owned(), lbl, acc.count));
+        }
+        all_txt.extend(extra_txt);
+        all_txt.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out.extend(all_txt);
+    } else if txt_items.len() > 8_192 {
+        let mut idx: Vec<(u64, u32)> = txt_items
+            .iter()
+            .enumerate()
+            .map(|(i, (s, _))| (prefix_u64(s.as_bytes()), i as u32))
+            .collect();
+        let tref = txt_items.as_slice();
+        parallel_stable_sort(&mut idx, &|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| tref[a.1 as usize].0.cmp(tref[b.1 as usize].0))
+        });
+        for (_, i) in idx {
+            let (s, ref acc) = txt_items[i as usize];
+            let lbl = fmt_text_label(s, acc);
+            out.push((s.to_owned(), lbl, acc.count));
+        }
+    } else if !txt_items.is_empty() {
+        txt_items.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (s, acc) in txt_items {
+            let lbl = fmt_text_label(s, &acc);
+            out.push((s.to_owned(), lbl, acc.count));
+        }
+    }
+
     group_filter_choices(
-        pairs.iter_mut().map(|(_, key, _, count)| (key.as_str(), count)),
+        out.iter_mut().map(|(key, _, count)| (key.as_str(), count)),
         || true,
     )
     .unwrap();
-    let out = pairs
-        .into_iter()
-        .filter(|(_, _, _, count)| *count != 0)
-        .map(|(_, k, lbl, cnt)| (k, lbl, cnt))
-        .collect();
+    out.retain(|(_, _, count)| *count != 0);
     (out, any_nonempty && all_numeric)
 }
 
@@ -3371,8 +4905,8 @@ fn eval_advanced_filter_matches(
         .map(|c| sheet.value(lr1, c).display().trim().to_lowercase())
         .collect();
 
-    // 解析条件区域：每行是一条 OR 分支，行内每个非空列是 AND 约束
-    let mut or_branches: Vec<Vec<(u32, Criterion)>> = Vec::new();
+    // 解析条件区域：每行是一条 OR 分支，行内每个非空列是 AND 约束（预编译为 CompiledCriterion 避免逐行分配）
+    let mut or_branches: Vec<Vec<(u32, CompiledCriterion)>> = Vec::new();
     if let Some((cr1, cc1, cr2, cc2)) = criteria_range {
         if cr2 <= cr1 {
             return Err("条件区域至少包含标题行和一行条件".into());
@@ -3384,14 +4918,17 @@ fn eval_advanced_filter_matches(
             })
             .collect();
         for r in (cr1 + 1)..=cr2 {
-            let mut and_terms: Vec<(u32, Criterion)> = Vec::new();
+            let mut and_terms: Vec<(u32, CompiledCriterion)> = Vec::new();
             for (idx, c) in (cc1..=cc2).enumerate() {
                 let raw = sheet.value(r, c).display();
                 if raw.trim().is_empty() {
                     continue;
                 }
                 if let Some(target_col) = crit_cols[idx] {
-                    and_terms.push((target_col, parse_adv_cell_criterion(&raw)));
+                    and_terms.push((
+                        target_col,
+                        CompiledCriterion::new(&parse_adv_cell_criterion(&raw)),
+                    ));
                 }
             }
             if !and_terms.is_empty() {
@@ -3409,8 +4946,7 @@ fn eval_advanced_filter_matches(
         } else {
             or_branches.iter().any(|branch| {
                 branch.iter().all(|(col, crit)| {
-                    let v = sheet.value(r, *col).display();
-                    crit.matches(&v)
+                    crit.matches_value(sheet.value_ref(r, *col).as_ref())
                 })
             })
         };
@@ -5641,5 +7177,385 @@ mod tests {
         let mut f_num = Filter::new(0, 0, 9, 0);
         f_num.allows.insert(0, HashSet::from(["1".to_owned()]));
         assert_eq!(f_num.hidden_rows(&sh), HashSet::from([1, 2, 3, 4, 5, 6, 7, 8]));
+    }
+
+    #[test]
+    fn cascading_column_choices_columnar_matches_reference_across_types_styles_merges_and_hidden() {
+        use crate::layout::HiddenIndices;
+        use crate::style::{CellStyle, StyleTable};
+
+        let mut styles = StyleTable::new();
+        let cur_sid = styles.intern(CellStyle {
+            format: "$#,##0.00".into(),
+            ..Default::default()
+        });
+        let date_sid = styles.intern(CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        let sys = crate::model::DateSystem::D1900;
+
+        // Reference oracle matching the original per-row semantics.
+        let oracle = |sheet: &Sheet,
+                      range: (u32, u32, u32, u32),
+                      col: u32,
+                      other_hidden: Option<&HiddenIndices>|
+         -> (Vec<(String, String, u32)>, bool) {
+            let (r1, _, r2_raw, _) = range;
+            let r2 = effective_filter_last_row(sheet, r1, r2_raw);
+            let mut map: FxHashMap<String, (String, u32)> = FxHashMap::default();
+            let mut all_numeric = true;
+            let mut any_nonempty = false;
+            let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
+            for r in (r1 + 1)..=r2 {
+                if other_hidden.is_some_and(|h| h.contains(&r)) {
+                    continue;
+                }
+                let (eff_r, eff_c) = merges.resolve(r, col);
+                let v = sheet.value_ref(eff_r, eff_c);
+                let raw_key = v.display();
+                if !raw_key.is_empty() {
+                    any_nonempty = true;
+                    if !matches!(v.as_ref(), Value::Number(_))
+                        && raw_key.trim().parse::<f64>().is_err()
+                    {
+                        all_numeric = false;
+                    }
+                }
+                if let Some((_, count)) = map.get_mut(&raw_key) {
+                    *count = count.saturating_add(1);
+                } else {
+                    let lbl = if raw_key.is_empty() {
+                        String::new()
+                    } else {
+                        let fmt = &styles.get(sheet.style_of(eff_r, eff_c)).format;
+                        if fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
+                            raw_key.clone()
+                        } else {
+                            crate::style::format_value_in(sys, v.as_ref(), fmt)
+                        }
+                    };
+                    map.insert(raw_key, (lbl, 1));
+                }
+            }
+            let mut pairs: Vec<(Option<f64>, String, String, u32)> = map
+                .into_iter()
+                .map(|(k, (lbl, cnt))| (k.trim().parse::<f64>().ok(), k, lbl, cnt))
+                .collect();
+            pairs.sort_unstable_by(|(an, a, _, _), (bn, b, _, _)| match (an, bn) {
+                (Some(x), Some(y)) => x.total_cmp(y).then_with(|| a.cmp(b)),
+                (Some(_), None) if !b.is_empty() => Ordering::Less,
+                (None, Some(_)) if !a.is_empty() => Ordering::Greater,
+                _ => a.cmp(b),
+            });
+            group_filter_choices(
+                pairs.iter_mut().map(|(_, key, _, count)| (key.as_str(), count)),
+                || true,
+            )
+            .unwrap();
+            let out = pairs
+                .into_iter()
+                .filter(|(_, _, _, count)| *count != 0)
+                .map(|(_, k, lbl, cnt)| (k, lbl, cnt))
+                .collect();
+            (out, any_nonempty && all_numeric)
+        };
+
+        // Case 1: Multi-page DictText + Numbers + Mixed (collision between Number 100 and Text "100",
+        // bools, errors, blanks, custom formats) + multi-interval other_hidden.
+        let mut sh = Sheet::new("Cascading");
+        sh.set(0, 0, Cell { value: Value::Text("Dept".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Amount".into()), formula: None });
+        sh.set(0, 2, Cell { value: Value::Text("Mix".into()), formula: None });
+        sh.set(0, 3, Cell { value: Value::Text("Date".into()), formula: None });
+        let depts = ["Alpha", "ALPHA", "Beta", "研发部"];
+        for r in 1..=600u32 {
+            if r % 19 != 0 {
+                sh.set(r, 0, Cell { value: Value::Text(depts[(r as usize) % 4].into()), formula: None });
+            }
+            if r % 13 != 0 {
+                sh.set(r, 1, Cell { value: Value::Number((r % 25) as f64 * 10.5), formula: None });
+                sh.set_style(r, 1, cur_sid);
+            }
+            let mix_cell = match r % 7 {
+                0 => Cell { value: Value::Number(100.0), formula: None },
+                1 => Cell { value: Value::Text("100".into()), formula: None },
+                2 => Cell { value: Value::Bool(true), formula: None },
+                3 => Cell { value: Value::Text("true".into()), formula: None },
+                4 => Cell { value: Value::Error(crate::formula::ErrKind::Na), formula: None },
+                5 => Cell { value: Value::Number(f64::NAN), formula: Some("=0/0".into()) },
+                _ => Cell { value: Value::Text(" 42 ".into()), formula: None },
+            };
+            sh.set(r, 2, mix_cell);
+            if r == 7 {
+                sh.set_style(r, 2, cur_sid);
+            }
+            sh.set(r, 3, Cell { value: Value::Number(45000.0 + (r % 5) as f64), formula: None });
+            sh.set_style(r, 3, date_sid);
+        }
+        let hidden = HiddenIndices::from_intervals(vec![(1, 5), (200, 310), (500, 550)]);
+        let range = (0, 0, 600, 3);
+        for col in 0..=3 {
+            for h_opt in [None, Some(&hidden)] {
+                let got = cascading_column_choices_with_counts_and_hidden(
+                    &sh, range, col, &styles, sys, h_opt,
+                );
+                let exp = oracle(&sh, range, col, h_opt);
+                assert_eq!(got, exp, "cascading mismatch col={col} hidden={}", h_opt.is_some());
+            }
+        }
+
+        // Case 2: Data merges + hidden intervals.
+        sh.merges.push((10, 0, 14, 0));
+        sh.set(10, 0, Cell { value: Value::Text("MergedAnchor".into()), formula: None });
+        for r in 11..=14 {
+            sh.remove(r, 0);
+        }
+        let got_m = cascading_column_choices_with_counts_and_hidden(
+            &sh, range, 0, &styles, sys, Some(&hidden),
+        );
+        let exp_m = oracle(&sh, range, 0, Some(&hidden));
+        assert_eq!(got_m, exp_m, "cascading mismatch with merges");
+    }
+
+    #[test]
+    fn wildcard_zero_alloc_matcher_matches_ascii_unicode_escapes_and_advanced_filter() {
+        // Basic wildcards, escapes, case-insensitivity, CJK, long (>64) strings, Greek sigma.
+        assert!(wildcard_match_ci("HelloWorld", "hello*"));
+        assert!(wildcard_match_ci("HelloWorld", "*WORLD"));
+        assert!(wildcard_match_ci("HelloWorld", "h?llo*d"));
+        assert!(!wildcard_match_ci("HelloWorld", "h?ll?d"));
+        assert!(wildcard_match_ci("price*100?", "PRICE~*100~?"));
+        assert!(!wildcard_match_ci("priceX100Y", "PRICE~*100~?"));
+        assert!(wildcard_match_ci("a~b", "a~~b"));
+        assert!(wildcard_match_ci("trail~", "trail~"));
+        assert!(wildcard_match_ci("财务报表2026Q1", "财务*2026?1"));
+        assert!(!wildcard_match_ci("财务报表2026Q12", "财务*2026?1"));
+        assert!(wildcard_match_ci("ΣΟΦΟΣ", "σοφος"));
+
+        let long_ascii = format!("Prefix_{}_Suffix", "aB".repeat(50));
+        let long_pat = format!("prefix_{}*suffix", "ab".repeat(35));
+        assert!(wildcard_match_ci(&long_ascii, &long_pat));
+        let long_cjk = format!("部门_{}_汇总", "甲乙".repeat(40));
+        assert!(wildcard_match_ci(&long_cjk, "部门_*甲乙*_汇总"));
+
+        // CompiledCriterion wildcard parity across Eq/Ne/Contains/NotContains/Begins/Ends.
+        let cases = [
+            (CmpOp::Eq, "ab?d*"),
+            (CmpOp::Ne, "ab?d*"),
+            (CmpOp::Contains, "c?e"),
+            (CmpOp::NotContains, "c?e"),
+            (CmpOp::Begins, "a~*"),
+            (CmpOp::Ends, "?z"),
+        ];
+        let samples = ["abXd123", "ABcDE", "a*hello", "aXhello", "fooYz", "财务c1e表", ""];
+        for (op, pat) in cases {
+            let crit = Criterion::new(op, pat);
+            let comp = CompiledCriterion::new(&crit);
+            for s in samples {
+                assert_eq!(
+                    comp.matches_str(s),
+                    crit.matches(s),
+                    "CompiledCriterion parity failed op={op:?} pat={pat:?} s={s:?}"
+                );
+            }
+        }
+
+        // Advanced filter precompiled criterion parity.
+        let mut sh = Sheet::new("AdvWild");
+        sh.set(0, 0, Cell { value: Value::Text("Code".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Val".into()), formula: None });
+        for (i, (code, val)) in [
+            ("AB-01", 10.0),
+            ("ab-02", 50.0),
+            ("CD-01", 80.0),
+            ("AB*99", 100.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = (i + 1) as u32;
+            sh.set(r, 0, Cell { value: Value::Text(code.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(val), formula: None });
+        }
+        // Criteria block at D1:E2: Code matches "ab-??" AND Val >= 20
+        sh.set(0, 3, Cell { value: Value::Text("Code".into()), formula: None });
+        sh.set(0, 4, Cell { value: Value::Text("Val".into()), formula: None });
+        sh.set(1, 3, Cell { value: Value::Text("ab-??".into()), formula: None });
+        sh.set(1, 4, Cell { value: Value::Text(">=20".into()), formula: None });
+        let (rep, hidden) =
+            compute_advanced_filter_hidden(&sh, (0, 0, 4, 1), Some((0, 3, 1, 4)), false)
+                .expect("adv filter");
+        assert_eq!(rep.matched, 1);
+        assert!(!hidden.contains(&2));
+        assert!(hidden.contains(&1) && hidden.contains(&3) && hidden.contains(&4));
+    }
+
+    #[test]
+    fn filter_eval_dict_text_uniform_color_numeric_allows_and_hoisted_dynamic_date_parity() {
+        use crate::style::{CellStyle, StyleTable};
+
+        let mut styles = StyleTable::new();
+        let red_sid = styles.intern(CellStyle {
+            fill: Some([255, 0, 0]),
+            ..Default::default()
+        });
+        let blue_sid = styles.intern(CellStyle {
+            fill: Some([0, 0, 255]),
+            ..Default::default()
+        });
+        let green_sid = styles.intern(CellStyle {
+            fill: Some([0, 255, 0]),
+            ..Default::default()
+        });
+
+        // 1) Multi-page DictText + Numbers + StyleColumn::Uniform color skip.
+        let mut sh = Sheet::new("ColEval");
+        sh.set(0, 0, Cell { value: Value::Text("Cat".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Num".into()), formula: None });
+        sh.set(0, 2, Cell { value: Value::Text("Tag".into()), formula: None });
+        let cats = ["East", "West", "North", "South"];
+        for r in 1..=900u32 {
+            sh.set(r, 0, Cell { value: Value::Text(cats[(r as usize) % 4].into()), formula: None });
+            let n = if r == 10 {
+                0.1 + 0.2 // 0.30000000000000004 -> formats to "0.3"
+            } else if r == 11 {
+                -0.0
+            } else if r == 12 {
+                1e20
+            } else {
+                (r % 50) as f64
+            };
+            sh.set(r, 1, Cell { value: Value::Number(n), formula: None });
+            sh.set(r, 2, Cell { value: Value::Text(format!("Item-{r}").into()), formula: None });
+        }
+        // Page 0 (rows 0..255): Uniform red; Page 1 (rows 256..511): Uniform blue;
+        // Page 2 (rows 512..767): Uniform green; Page 3 (rows 768..900): sparse mixed red/blue.
+        sh.set_style_rect(0, 0, 255, 0, red_sid);
+        sh.set_style_rect(256, 0, 511, 0, blue_sid);
+        sh.set_style_rect(512, 0, 767, 0, green_sid);
+        sh.set_style(800, 0, red_sid);
+        sh.set_style(801, 0, blue_sid);
+
+        // DictText wildcard + canonical numeric allows (including 0.1+0.2=="0.3", -0.0=="0", 1e20=="1E+20")
+        let mut f = Filter::new(0, 0, 900, 2);
+        f.allows.insert(0, HashSet::from(["east".to_owned(), "NORTH".to_owned()]));
+        f.allows.insert(
+            1,
+            HashSet::from([
+                "0.3".to_owned(),
+                "0".to_owned(),
+                "1e+20".to_owned(),
+                "25".to_owned(),
+            ]),
+        );
+        let h_basic = f.hidden_row_intervals(&sh);
+        let m0 = AllowsMatcher::new(&f.allows[&0]);
+        let m1 = AllowsMatcher::new(&f.allows[&1]);
+        for r in 1..=900u32 {
+            let keep = m0.matches_value(sh.value_ref(r, 0).as_ref())
+                && m1.matches_value(sh.value_ref(r, 1).as_ref());
+            assert_eq!(h_basic.contains(&r), !keep, "basic filter mismatch at row {r}");
+        }
+        assert!(!h_basic.contains(&10), "0.1+0.2 must match \"0.3\"");
+        assert!(!h_basic.contains(&12), "1e20 must match \"1e+20\"");
+        // Verify AllowsMatcher rejects "01" for Number(1.0)
+        let leading_zero = HashSet::from(["01".to_owned()]);
+        assert!(!AllowsMatcher::new(&leading_zero).matches_f64(1.0));
+
+        // StyleColumn::Uniform single-color & multi-color filter parity.
+        let mut f_col = Filter::new(0, 0, 900, 2);
+        f_col.set_col_colors(0, vec![ColorFilter::Fill(Some([255, 0, 0]))]);
+        let h_red = f_col.hidden_row_intervals_with_styles(&sh, &styles, crate::model::DateSystem::D1900);
+        for r in 1..=900u32 {
+            let is_red = styles.get(sh.style_of(r, 0)).fill == Some([255, 0, 0]);
+            assert_eq!(h_red.contains(&r), !is_red, "red color filter mismatch at row {r}");
+        }
+        f_col.set_col_colors(
+            0,
+            vec![
+                ColorFilter::Fill(Some([255, 0, 0])),
+                ColorFilter::Fill(Some([0, 255, 0])),
+            ],
+        );
+        let h_rg = f_col.hidden_row_intervals_with_styles(&sh, &styles, crate::model::DateSystem::D1900);
+        for r in 1..=900u32 {
+            let fill = styles.get(sh.style_of(r, 0)).fill;
+            let keep = fill == Some([255, 0, 0]) || fill == Some([0, 255, 0]);
+            assert_eq!(h_rg.contains(&r), !keep, "multi-color filter mismatch at row {r}");
+        }
+
+        // 2) Hoisted DynamicFilter date_serial_range parity across all 12 variants, D1900 & D1904,
+        // including Jan/Dec year rollovers and leap years.
+        let all_date_dfs = [
+            DynamicFilter::Today,
+            DynamicFilter::Yesterday,
+            DynamicFilter::Tomorrow,
+            DynamicFilter::ThisWeek,
+            DynamicFilter::LastWeek,
+            DynamicFilter::NextWeek,
+            DynamicFilter::ThisMonth,
+            DynamicFilter::LastMonth,
+            DynamicFilter::NextMonth,
+            DynamicFilter::ThisYear,
+            DynamicFilter::LastYear,
+            DynamicFilter::NextYear,
+        ];
+        let oracle_date = |df: DynamicFilter, serial: f64, today_serial: i64, sys: crate::model::DateSystem| -> bool {
+            let Some((y, m, _)) = crate::formula::functions::serial_to_date_in(sys, serial) else {
+                return false;
+            };
+            let Some((ty, tm, _)) =
+                crate::formula::functions::serial_to_date_in(sys, today_serial as f64)
+            else {
+                return false;
+            };
+            let d = serial.floor() as i64;
+            match df {
+                DynamicFilter::Today => d == today_serial,
+                DynamicFilter::Yesterday => d == today_serial - 1,
+                DynamicFilter::Tomorrow => d == today_serial + 1,
+                DynamicFilter::ThisWeek | DynamicFilter::LastWeek | DynamicFilter::NextWeek => {
+                    let dow = (today_serial - 1).rem_euclid(7);
+                    let ws = today_serial - dow;
+                    let (lo, hi) = match df {
+                        DynamicFilter::ThisWeek => (ws, ws + 6),
+                        DynamicFilter::LastWeek => (ws - 7, ws - 1),
+                        DynamicFilter::NextWeek => (ws + 7, ws + 13),
+                        _ => unreachable!(),
+                    };
+                    d >= lo && d <= hi
+                }
+                DynamicFilter::ThisMonth => y == ty && m == tm,
+                DynamicFilter::LastMonth => {
+                    let (wy, wm) = if tm == 1 { (ty - 1, 12) } else { (ty, tm - 1) };
+                    y == wy && m == wm
+                }
+                DynamicFilter::NextMonth => {
+                    let (wy, wm) = if tm == 12 { (ty + 1, 1) } else { (ty, tm + 1) };
+                    y == wy && m == wm
+                }
+                DynamicFilter::ThisYear => y == ty,
+                DynamicFilter::LastYear => y == ty - 1,
+                DynamicFilter::NextYear => y == ty + 1,
+                _ => false,
+            }
+        };
+        for sys in [crate::model::DateSystem::D1900, crate::model::DateSystem::D1904] {
+            for (ty, tm, td) in [(2024, 1, 1), (2024, 2, 29), (2025, 12, 31), (1904, 1, 5)] {
+                let today_s = crate::formula::functions::date_to_serial_in(sys, ty, tm, td)
+                    .expect("today") as i64;
+                for df in all_date_dfs {
+                    for delta in -400..=400i64 {
+                        let s = (today_s + delta) as f64 + 0.5;
+                        assert_eq!(
+                            df.matches_date(s, today_s, sys),
+                            oracle_date(df, s, today_s, sys),
+                            "date range mismatch sys={sys:?} today=({ty},{tm},{td}) df={df:?} delta={delta}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

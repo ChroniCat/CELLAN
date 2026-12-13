@@ -102,6 +102,8 @@ pub(super) struct Choices {
     pub(super) shown_rows: u64,
     /// 当前已勾选候选项对应的总行数
     pub(super) checked_rows_total: u64,
+    /// 当前搜索可见候选项中、在基础勾选态下已勾选的行数（与 `checked` 同步维护，使 `preview_apply_rows` 保持 O(1)）
+    checked_rows_in_shown: u64,
     /// 非 ASCII 项的小写紧凑拼接池；纯 ASCII 项记 `(u32::MAX, 0)` 直接零分配字节匹配，
     /// 百万唯一单号/数字列节省 ~32MB 独立 `String` 分配。
     folded_arena: String,
@@ -125,6 +127,8 @@ pub(super) struct Choices {
     pub(super) add_search_to_selection: bool,
     /// 搜索模式中用户在当前搜索结果里主动取消勾选的原始下标集合（搜索词改变时清空，默认全选搜索结果）
     search_unchecked: HashSet<usize>,
+    /// `search_unchecked` 对应行数的增量汇总（O(1) `search_checked_rows`）
+    search_unchecked_rows: u64,
     /// 当前是否处于非空搜索结果模式
     search_active: bool,
     /// 日期层级筛选：是否勾选「(空白)」
@@ -135,6 +139,8 @@ pub(super) struct Choices {
     pub(super) date_search_unchecked: HashSet<(i32, u32, u32)>,
     /// 日期层级筛选搜索模式：用户在搜索结果中取消勾选「(空白)」
     pub(super) date_search_blank_unchecked: bool,
+    /// 日期层级虚拟化树缓存（仅在元数据/搜索词/展开态/勾选态变更时重建）
+    pub(super) date_tree: AutoFilterDateTreeCache,
     /// 筛选弹窗当前宽度（<= 0.0 表示使用默认宽度）
     pub(super) popup_width: f32,
     /// 筛选弹窗列表区域自定义高度（拖拽下边/右下角缩放时更新）
@@ -202,15 +208,10 @@ impl Choices {
         if !self.search_active {
             return self.checked_rows_total;
         }
-        let unchecked_rows: u64 = self
-            .search_unchecked
-            .iter()
-            .map(|&idx| u64::from(self.item_count(idx)))
-            .sum();
-        self.shown_rows.saturating_sub(unchecked_rows)
+        self.shown_rows.saturating_sub(self.search_unchecked_rows)
     }
 
-    /// 预览点击「确定」后将保留的总行数
+    /// 预览点击「确定」后将保留的总行数（O(1)）
     #[inline]
     pub(super) fn preview_apply_rows(&self) -> u64 {
         if !self.search_active {
@@ -218,13 +219,9 @@ impl Choices {
         } else if !self.add_search_to_selection {
             self.search_checked_rows()
         } else {
-            let checked_in_shown: u64 = self
-                .shown
-                .iter()
-                .filter(|&&idx| self.item_checked(idx))
-                .map(|&idx| u64::from(self.item_count(idx)))
-                .sum();
-            self.checked_rows_total.saturating_sub(checked_in_shown) + self.search_checked_rows()
+            self.checked_rows_total
+                .saturating_sub(self.checked_rows_in_shown)
+                + self.search_checked_rows()
         }
     }
 
@@ -250,6 +247,7 @@ impl Choices {
             if !self.all_shown || !self.query.is_empty() || self.search_active {
                 self.search("");
                 self.search_unchecked.clear();
+                self.search_unchecked_rows = 0;
                 self.search_active = false;
                 self.add_search_to_selection = false;
             }
@@ -258,6 +256,7 @@ impl Choices {
         if !self.search_active || self.query != trimmed {
             self.search(trimmed);
             self.search_unchecked.clear();
+            self.search_unchecked_rows = 0;
             self.search_active = true;
         }
     }
@@ -445,6 +444,7 @@ impl Choices {
         }
         list.shown_rows = list.total_rows;
         list.checked_total = list.checked;
+        list.checked_rows_in_shown = list.checked_rows_total;
         Some(list)
     }
 
@@ -458,6 +458,7 @@ impl Choices {
             self.all_shown = true;
             self.checked = self.checked_total;
             self.shown_rows = self.total_rows;
+            self.checked_rows_in_shown = self.checked_rows_total;
             return;
         }
         let q = text.to_lowercase();
@@ -470,29 +471,40 @@ impl Choices {
             let mut checked = 0usize;
             let mut write = 0usize;
             let mut shown_rows = 0u64;
+            let mut checked_rows_in_shown = 0u64;
             for read in 0..self.shown.len() {
                 let idx = self.shown[read];
                 if self.matches_folded(idx, &q, q_ascii) {
                     self.shown[write] = idx;
                     write += 1;
-                    checked += usize::from(self.item_checked(idx));
-                    shown_rows += u64::from(self.item_count(idx));
+                    let cnt = u64::from(self.item_count(idx));
+                    shown_rows += cnt;
+                    if self.item_checked(idx) {
+                        checked += 1;
+                        checked_rows_in_shown += cnt;
+                    }
                 }
             }
             self.shown.truncate(write);
             self.checked = checked;
             self.shown_rows = shown_rows;
+            self.checked_rows_in_shown = checked_rows_in_shown;
             return;
         }
         self.all_shown = false;
         self.shown.clear();
         self.checked = 0;
         self.shown_rows = 0;
+        self.checked_rows_in_shown = 0;
         for i in 0..self.items.len() {
             if self.matches_folded(i, &q, q_ascii) {
                 self.shown.push(i);
-                self.checked += usize::from(self.item_checked(i));
-                self.shown_rows += u64::from(self.item_count(i));
+                let cnt = u64::from(self.item_count(i));
+                self.shown_rows += cnt;
+                if self.item_checked(i) {
+                    self.checked += 1;
+                    self.checked_rows_in_shown += cnt;
+                }
             }
         }
     }
@@ -530,8 +542,10 @@ impl Choices {
                             ) {
                                 if all {
                                     self.search_unchecked.extend(self.shown.iter().copied());
+                                    self.search_unchecked_rows = self.shown_rows;
                                 } else {
                                     self.search_unchecked.clear();
+                                    self.search_unchecked_rows = 0;
                                 }
                             }
                         } else {
@@ -554,6 +568,7 @@ impl Choices {
                                     self.checked_total = self.checked;
                                     self.checked_rows_total =
                                         if target { self.total_rows } else { 0 };
+                                    self.checked_rows_in_shown = self.checked_rows_total;
                                 } else {
                                     for pos in 0..visible_len {
                                         let i = self.shown[pos];
@@ -577,6 +592,8 @@ impl Choices {
                                     self.checked_total -= self.checked;
                                     self.checked = if target { visible_len } else { 0 };
                                     self.checked_total += self.checked;
+                                    self.checked_rows_in_shown =
+                                        if target { self.shown_rows } else { 0 };
                                 }
                             }
                         }
@@ -599,11 +616,15 @@ impl Choices {
                         let cnt_text = (cnt > 0).then(|| ui_kit::format_count(u64::from(cnt)));
                         if checkbox_with_count(ui, label.as_ref(), cnt_text.as_deref(), on, false) {
                             let next = !on;
+                            let c = u64::from(cnt);
                             if search_active {
                                 if next {
-                                    self.search_unchecked.remove(&i);
-                                } else {
-                                    self.search_unchecked.insert(i);
+                                    if self.search_unchecked.remove(&i) {
+                                        self.search_unchecked_rows =
+                                            self.search_unchecked_rows.saturating_sub(c);
+                                    }
+                                } else if self.search_unchecked.insert(i) {
+                                    self.search_unchecked_rows += c;
                                 }
                             } else {
                                 if !self.toggled.insert(i) {
@@ -614,16 +635,18 @@ impl Choices {
                                     self.items[i].1 = next;
                                 }
                                 Arc::make_mut(changes).insert(self.items[i].0.to_lowercase(), next);
-                                let c = u64::from(cnt);
                                 if next {
                                     self.checked += 1;
                                     self.checked_total += 1;
                                     self.checked_rows_total += c;
+                                    self.checked_rows_in_shown += c;
                                 } else {
                                     self.checked -= 1;
                                     self.checked_total -= 1;
                                     self.checked_rows_total =
                                         self.checked_rows_total.saturating_sub(c);
+                                    self.checked_rows_in_shown =
+                                        self.checked_rows_in_shown.saturating_sub(c);
                                 }
                             }
                         }
@@ -633,12 +656,728 @@ impl Choices {
     }
 }
 
-/// 日期层级筛选：判断查询词是否匹配「(空白)」项。
-pub(crate) fn date_blank_matches_query(raw_query: &str) -> bool {
-    let q = raw_query.trim().to_lowercase();
-    if q.is_empty() {
+/// 栈上日期格式化缓冲（最多 32 字节，零堆分配，用于零分配日期搜索子串匹配）。
+struct StackDateBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackDateBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 64],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        if self.len < self.buf.len() {
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() <= self.buf.len() {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
+    }
+
+    #[inline]
+    fn push_u32(&mut self, mut v: u32) {
+        let mut tmp = [0u8; 10];
+        let mut n = 0usize;
+        if v == 0 {
+            self.push_byte(b'0');
+            return;
+        }
+        while v > 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+        while n > 0 {
+            n -= 1;
+            self.push_byte(tmp[n]);
+        }
+    }
+
+    #[inline]
+    fn push_u32_2(&mut self, v: u32) {
+        if v < 10 {
+            self.push_byte(b'0');
+            self.push_byte(b'0' + v as u8);
+        } else if v < 100 {
+            self.push_byte(b'0' + (v / 10) as u8);
+            self.push_byte(b'0' + (v % 10) as u8);
+        } else {
+            self.push_u32(v);
+        }
+    }
+
+    #[inline]
+    fn push_i32(&mut self, v: i32) {
+        if v < 0 {
+            self.push_byte(b'-');
+            self.push_u32(v.unsigned_abs());
+        } else {
+            self.push_u32(v as u32);
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CompiledDateKind {
+    Empty,
+    Never,
+    Structured {
+        want_y: Option<i32>,
+        want_m: Option<u32>,
+        want_d: Option<u32>,
+        leading_zero_m: bool,
+        leading_zero_d: bool,
+    },
+    Substring(String),
+}
+
+/// 预编译日期查询器：一次解析搜索词，逐日匹配零堆分配。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompiledDateQuery {
+    kind: CompiledDateKind,
+}
+
+#[inline]
+fn parse_chinese_date_query(q: &str) -> Option<(Option<i32>, Option<u32>, Option<u32>, bool, bool)> {
+    if !(q.contains('年') || q.contains('月') || q.contains('日') || q.contains('号')) {
+        return None;
+    }
+    let mut rest = q;
+    let mut matched_any = false;
+    let mut want_y: Option<i32> = None;
+    let mut want_m: Option<u32> = None;
+    let mut want_d: Option<u32> = None;
+    let mut leading_zero_m = false;
+    let mut leading_zero_d = false;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return None;
+        }
+        let num_str = &rest[..num_end];
+        rest = &rest[num_end..];
+        if let Some(after) = rest.strip_prefix('年') {
+            match num_str.parse::<i32>() {
+                Ok(v) if want_y.is_none() => {
+                    want_y = Some(v);
+                    matched_any = true;
+                    rest = after.trim_start();
+                }
+                _ => return None,
+            }
+        } else if let Some(after) = rest.strip_prefix('月') {
+            match num_str.parse::<u32>() {
+                Ok(v) if want_m.is_none() => {
+                    want_m = Some(v);
+                    matched_any = true;
+                    rest = after.trim_start();
+                }
+                _ => return None,
+            }
+        } else if let Some(after) = rest.strip_prefix('日').or_else(|| rest.strip_prefix('号')) {
+            match num_str.parse::<u32>() {
+                Ok(v) if want_d.is_none() => {
+                    want_d = Some(v);
+                    matched_any = true;
+                    rest = after.trim_start();
+                }
+                _ => return None,
+            }
+        } else if rest.is_empty() {
+            if want_y.is_some() && want_m.is_none() {
+                if num_str == "0" {
+                    leading_zero_m = true;
+                    matched_any = true;
+                } else if let Ok(v) = num_str.parse::<u32>() {
+                    want_m = Some(v);
+                    matched_any = true;
+                } else {
+                    return None;
+                }
+            } else if want_m.is_some() && want_d.is_none() {
+                if num_str == "0" {
+                    leading_zero_d = true;
+                    matched_any = true;
+                } else if let Ok(v) = num_str.parse::<u32>() {
+                    want_d = Some(v);
+                    matched_any = true;
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+            break;
+        } else {
+            return None;
+        }
+    }
+    matched_any.then_some((want_y, want_m, want_d, leading_zero_m, leading_zero_d))
+}
+
+/// 解析分隔符日期词（如 `2026-07`、`2026/7/12`、`7/12`）。
+/// 返回 `Some(Some(...))` 表示命中结构化条件，`Some(None)` 表示确定不匹配，`None` 表示回退到子串匹配。
+#[inline]
+fn parse_sep_date_query(
+    q: &str,
+) -> Option<Option<(Option<i32>, Option<u32>, Option<u32>, bool, bool)>> {
+    if !(q.contains('-') || q.contains('/') || q.contains('.')) {
+        return None;
+    }
+    let mut parts = [""; 4];
+    let mut n = 0usize;
+    for p in q.split(['-', '/', '.']) {
+        if n >= 4 {
+            return None;
+        }
+        parts[n] = p;
+        n += 1;
+    }
+    if !(2..=3).contains(&n)
+        || parts[0].is_empty()
+        || !parts[..n]
+            .iter()
+            .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if parts[0].len() == 4 {
+        let Ok(qy) = parts[0].parse::<i32>() else {
+            return Some(None);
+        };
+        if parts[1].is_empty() {
+            return Some(Some((Some(qy), None, None, false, false)));
+        }
+        let (want_m, leading_zero_m) = if parts[1] == "0" {
+            (None, true)
+        } else {
+            let Ok(qm) = parts[1].parse::<u32>() else {
+                return Some(None);
+            };
+            (Some(qm), false)
+        };
+        if n == 2 || parts[2].is_empty() {
+            return Some(Some((Some(qy), want_m, None, leading_zero_m, false)));
+        }
+        let (want_d, leading_zero_d) = if parts[2] == "0" {
+            (None, true)
+        } else {
+            let Ok(qd) = parts[2].parse::<u32>() else {
+                return Some(None);
+            };
+            (Some(qd), false)
+        };
+        Some(Some((Some(qy), want_m, want_d, leading_zero_m, leading_zero_d)))
+    } else if n == 2 && parts[0].len() <= 2 && parts[1].len() <= 2 {
+        let Ok(qm) = parts[0].parse::<u32>() else {
+            return Some(None);
+        };
+        if parts[1].is_empty() {
+            return Some(Some((None, Some(qm), None, false, false)));
+        }
+        let (want_d, leading_zero_d) = if parts[1] == "0" {
+            (None, true)
+        } else {
+            let Ok(qd) = parts[1].parse::<u32>() else {
+                return Some(None);
+            };
+            (Some(qd), false)
+        };
+        Some(Some((None, Some(qm), want_d, false, leading_zero_d)))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn date_day_matches_substring_zero_alloc(year: i32, month: u32, day: u32, q: &str) -> bool {
+    let mut sb = StackDateBuf::new();
+    // 1. "{year}-{month:02}-{day:02}"
+    sb.push_i32(year);
+    sb.push_byte(b'-');
+    sb.push_u32_2(month);
+    sb.push_byte(b'-');
+    sb.push_u32_2(day);
+    if sb.as_str().contains(q) {
         return true;
     }
+    // 2. "{year}/{month}/{day}"
+    sb.clear();
+    sb.push_i32(year);
+    sb.push_byte(b'/');
+    sb.push_u32(month);
+    sb.push_byte(b'/');
+    sb.push_u32(day);
+    if sb.as_str().contains(q) {
+        return true;
+    }
+    // 3. "{year}/{month:02}/{day:02}"
+    if month < 10 || day < 10 {
+        sb.clear();
+        sb.push_i32(year);
+        sb.push_byte(b'/');
+        sb.push_u32_2(month);
+        sb.push_byte(b'/');
+        sb.push_u32_2(day);
+        if sb.as_str().contains(q) {
+            return true;
+        }
+    }
+    // 4. "{year}年{month}月{day}日"
+    sb.clear();
+    sb.push_i32(year);
+    sb.push_str("年");
+    sb.push_u32(month);
+    sb.push_str("月");
+    sb.push_u32(day);
+    sb.push_str("日");
+    if sb.as_str().contains(q) {
+        return true;
+    }
+    // 5. "{year}年{month:02}月{day:02}日"
+    if month < 10 || day < 10 {
+        sb.clear();
+        sb.push_i32(year);
+        sb.push_str("年");
+        sb.push_u32_2(month);
+        sb.push_str("月");
+        sb.push_u32_2(day);
+        sb.push_str("日");
+        if sb.as_str().contains(q) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn date_query_char_possible_in_formats(ch: char) -> bool {
+    ch.is_ascii_digit() || matches!(ch, '-' | '/' | '年' | '月' | '日')
+}
+
+impl CompiledDateQuery {
+    pub(crate) fn compile(raw_query: &str) -> Self {
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            return Self {
+                kind: CompiledDateKind::Empty,
+            };
+        }
+        let q = trimmed.to_lowercase();
+        if let Some((want_y, want_m, want_d, leading_zero_m, leading_zero_d)) =
+            parse_chinese_date_query(&q)
+        {
+            return Self {
+                kind: CompiledDateKind::Structured {
+                    want_y,
+                    want_m,
+                    want_d,
+                    leading_zero_m,
+                    leading_zero_d,
+                },
+            };
+        }
+        if let Some(parsed) = parse_sep_date_query(&q) {
+            return Self {
+                kind: match parsed {
+                    Some((want_y, want_m, want_d, leading_zero_m, leading_zero_d)) => {
+                        CompiledDateKind::Structured {
+                            want_y,
+                            want_m,
+                            want_d,
+                            leading_zero_m,
+                            leading_zero_d,
+                        }
+                    }
+                    None => CompiledDateKind::Never,
+                },
+            };
+        }
+        if !q.chars().all(date_query_char_possible_in_formats) {
+            return Self {
+                kind: CompiledDateKind::Never,
+            };
+        }
+        Self {
+            kind: CompiledDateKind::Substring(q),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, year: i32, month: u32, day: u32) -> bool {
+        match &self.kind {
+            CompiledDateKind::Empty => true,
+            CompiledDateKind::Never => false,
+            CompiledDateKind::Structured {
+                want_y,
+                want_m,
+                want_d,
+                leading_zero_m,
+                leading_zero_d,
+            } => {
+                want_y.is_none_or(|y| y == year)
+                    && want_m.is_none_or(|m| m == month)
+                    && (!*leading_zero_m || (1..=9).contains(&month))
+                    && want_d.is_none_or(|d| d == day)
+                    && (!*leading_zero_d || (1..=9).contains(&day))
+            }
+            CompiledDateKind::Substring(q) => {
+                date_day_matches_substring_zero_alloc(year, month, day, q)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AutoFilterDateMonthNode {
+    pub(crate) month: u32,
+    pub(crate) day_start: usize,
+    pub(crate) day_end: usize,
+    pub(crate) count_label: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AutoFilterDateYearNode {
+    pub(crate) year: i32,
+    pub(crate) day_start: usize,
+    pub(crate) day_end: usize,
+    pub(crate) count_label: Option<String>,
+    pub(crate) months: Vec<AutoFilterDateMonthNode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoFilterDateRow {
+    SelectAll,
+    Year { yi: usize },
+    Month { yi: usize, mi: usize },
+    Day { yi: usize, mi: usize, day_idx: usize },
+    Blanks,
+    NoMatches,
+}
+
+/// 自动筛选日期层级树三层缓存：
+/// 1) `valid`: 按元数据 + 搜索词预建年/月/日节点与可见日期扁平切片（零克隆 `BTreeMap`）；
+/// 2) `flat_valid`: 按展开态扁平化当前可见行，供 `ScrollArea::show_rows` 虚拟化渲染；
+/// 3) `counts_valid`: 按勾选态汇总年/月选中数及底部预览行数（O(1) 渲染与摘要）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AutoFilterDateTreeCache {
+    valid: bool,
+    cached_query: String,
+    cached_has_blanks: bool,
+    cached_blank_count: u32,
+    cached_dates_len: usize,
+    cached_date_counts_len: usize,
+    cached_first_last: Option<((i32, u32, u32), (i32, u32, u32))>,
+
+    flat_valid: bool,
+    cached_exp_years: Vec<i32>,
+    cached_exp_months: Vec<(i32, u32)>,
+
+    counts_valid: bool,
+    sel_rev: u64,
+    cached_sel_rev: u64,
+    cached_sel_len: usize,
+    cached_search_uncheck_len: usize,
+    cached_include_blanks: bool,
+    cached_search_blank_unchecked: bool,
+
+    pub(crate) total_days: usize,
+    pub(crate) total_date_rows: u64,
+    pub(crate) total_count_label: Option<String>,
+    pub(crate) blank_visible: bool,
+    pub(crate) blank_rows: u64,
+    pub(crate) blank_count_label: Option<String>,
+    pub(crate) vis_rows: u64,
+    pub(crate) vis_count_label: Option<String>,
+
+    /// 当前匹配搜索词的所有 `(ymd, row_count)`（按年/月/日有序，供节点按区间切片借用）。
+    pub(crate) visible_days: Vec<((i32, u32, u32), u32)>,
+    pub(crate) years: Vec<AutoFilterDateYearNode>,
+    pub(crate) flat_rows: Vec<AutoFilterDateRow>,
+
+    pub(crate) year_sel: Vec<usize>,
+    pub(crate) month_sel: Vec<Vec<usize>>,
+    pub(crate) vis_checked_days: usize,
+    pub(crate) vis_checked_rows: u64,
+    pub(crate) all_selected_rows: u64,
+
+    pub(crate) tree_rebuilds: usize,
+    pub(crate) flat_rebuilds: usize,
+    pub(crate) count_rebuilds: usize,
+}
+
+impl AutoFilterDateTreeCache {
+    pub(crate) fn invalidate(&mut self) {
+        self.valid = false;
+        self.flat_valid = false;
+        self.counts_valid = false;
+    }
+
+    pub(crate) fn mark_selection_changed(&mut self) {
+        self.sel_rev = self.sel_rev.wrapping_add(1);
+        self.counts_valid = false;
+    }
+
+    pub(crate) fn mark_expand_changed(&mut self) {
+        self.flat_valid = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync(
+        &mut self,
+        meta: &sheetcore::sort_filter::ColumnFilterMeta,
+        query: &str,
+        date_has_blanks: bool,
+        expanded_years: &HashSet<i32>,
+        expanded_months: &HashSet<(i32, u32)>,
+        date_selected: &HashSet<(i32, u32, u32)>,
+        date_include_blanks: bool,
+        date_search_unchecked: &HashSet<(i32, u32, u32)>,
+        date_search_blank_unchecked: bool,
+    ) {
+        let searching = !query.is_empty();
+        let first_last = meta
+            .date_counts
+            .first_key_value()
+            .zip(meta.date_counts.last_key_value())
+            .map(|((&a, _), (&b, _))| (a, b));
+
+        let tree_stale = !self.valid
+            || self.cached_query != query
+            || self.cached_has_blanks != date_has_blanks
+            || self.cached_blank_count != meta.blank_count
+            || self.cached_dates_len != meta.dates.len()
+            || self.cached_date_counts_len != meta.date_counts.len()
+            || self.cached_first_last != first_last;
+
+        if tree_stale {
+            let compiled = CompiledDateQuery::compile(query);
+            self.visible_days.clear();
+            self.years.clear();
+            let mut total_days = 0usize;
+            let mut all_date_rows = 0u64;
+            let mut vis_date_rows = 0u64;
+
+            for (&year, months) in &meta.dates {
+                let y_start = self.visible_days.len();
+                let mut y_rows = 0u64;
+                let mut y_months = Vec::new();
+                for (&month, days) in months {
+                    let m_start = self.visible_days.len();
+                    let mut m_rows = 0u64;
+                    for &day in days {
+                        total_days += 1;
+                        let key = (year, month, day);
+                        let cnt = meta.date_counts.get(&key).copied().unwrap_or(0);
+                        all_date_rows += u64::from(cnt);
+                        if !searching || compiled.matches(year, month, day) {
+                            self.visible_days.push((key, cnt));
+                            m_rows += u64::from(cnt);
+                        }
+                    }
+                    let m_end = self.visible_days.len();
+                    if m_end > m_start {
+                        y_rows += m_rows;
+                        y_months.push(AutoFilterDateMonthNode {
+                            month,
+                            day_start: m_start,
+                            day_end: m_end,
+                            count_label: (m_rows > 0).then(|| ui_kit::format_count(m_rows)),
+                        });
+                    }
+                }
+                let y_end = self.visible_days.len();
+                if y_end > y_start {
+                    vis_date_rows += y_rows;
+                    self.years.push(AutoFilterDateYearNode {
+                        year,
+                        day_start: y_start,
+                        day_end: y_end,
+                        count_label: (y_rows > 0).then(|| ui_kit::format_count(y_rows)),
+                        months: y_months,
+                    });
+                }
+            }
+
+            let blank_rows = if date_has_blanks {
+                u64::from(meta.blank_count)
+            } else {
+                0
+            };
+            let blank_visible =
+                date_has_blanks && (!searching || date_blank_matches_query(query));
+            self.total_days = total_days;
+            self.blank_rows = blank_rows;
+            self.blank_visible = blank_visible;
+            self.blank_count_label = (blank_rows > 0).then(|| ui_kit::format_count(blank_rows));
+            self.total_date_rows = all_date_rows + blank_rows;
+            self.total_count_label =
+                (self.total_date_rows > 0).then(|| ui_kit::format_count(self.total_date_rows));
+            self.vis_rows = vis_date_rows + if blank_visible { blank_rows } else { 0 };
+            self.vis_count_label =
+                (self.vis_rows > 0).then(|| ui_kit::format_count(self.vis_rows));
+
+            self.cached_query.clear();
+            self.cached_query.push_str(query);
+            self.cached_has_blanks = date_has_blanks;
+            self.cached_blank_count = meta.blank_count;
+            self.cached_dates_len = meta.dates.len();
+            self.cached_date_counts_len = meta.date_counts.len();
+            self.cached_first_last = first_last;
+            self.valid = true;
+            self.flat_valid = false;
+            self.counts_valid = false;
+            self.tree_rebuilds += 1;
+        }
+
+        let exp_years_same = expanded_years.len() == self.cached_exp_years.len()
+            && self
+                .cached_exp_years
+                .iter()
+                .all(|y| expanded_years.contains(y));
+        let exp_months_same = expanded_months.len() == self.cached_exp_months.len()
+            && self
+                .cached_exp_months
+                .iter()
+                .all(|ym| expanded_months.contains(ym));
+
+        if !self.flat_valid || !exp_years_same || !exp_months_same {
+            self.flat_rows.clear();
+            self.flat_rows.push(AutoFilterDateRow::SelectAll);
+            for (yi, ynode) in self.years.iter().enumerate() {
+                self.flat_rows.push(AutoFilterDateRow::Year { yi });
+                let y_exp = searching || expanded_years.contains(&ynode.year);
+                if y_exp {
+                    for (mi, mnode) in ynode.months.iter().enumerate() {
+                        self.flat_rows.push(AutoFilterDateRow::Month { yi, mi });
+                        let m_exp =
+                            searching || expanded_months.contains(&(ynode.year, mnode.month));
+                        if m_exp {
+                            for day_idx in mnode.day_start..mnode.day_end {
+                                self.flat_rows
+                                    .push(AutoFilterDateRow::Day { yi, mi, day_idx });
+                            }
+                        }
+                    }
+                }
+            }
+            if self.blank_visible {
+                self.flat_rows.push(AutoFilterDateRow::Blanks);
+            }
+            if searching && self.years.is_empty() && !self.blank_visible {
+                self.flat_rows.push(AutoFilterDateRow::NoMatches);
+            }
+            self.cached_exp_years.clear();
+            self.cached_exp_years.extend(expanded_years.iter().copied());
+            self.cached_exp_months.clear();
+            self.cached_exp_months
+                .extend(expanded_months.iter().copied());
+            self.flat_valid = true;
+            self.flat_rebuilds += 1;
+        }
+
+        let counts_stale = !self.counts_valid
+            || self.cached_sel_rev != self.sel_rev
+            || self.cached_sel_len != date_selected.len()
+            || self.cached_search_uncheck_len != date_search_unchecked.len()
+            || self.cached_include_blanks != date_include_blanks
+            || self.cached_search_blank_unchecked != date_search_blank_unchecked;
+
+        if counts_stale {
+            self.year_sel.clear();
+            self.month_sel.clear();
+            let mut vis_checked_days = 0usize;
+            let mut vis_checked_rows = 0u64;
+            for ynode in &self.years {
+                let mut y_cnt = 0usize;
+                let mut m_counts = Vec::with_capacity(ynode.months.len());
+                for mnode in &ynode.months {
+                    let mut m_cnt = 0usize;
+                    for &(ymd, cnt) in &self.visible_days[mnode.day_start..mnode.day_end] {
+                        let on = if searching {
+                            !date_search_unchecked.contains(&ymd)
+                        } else {
+                            date_selected.contains(&ymd)
+                        };
+                        if on {
+                            m_cnt += 1;
+                            vis_checked_rows += u64::from(cnt);
+                        }
+                    }
+                    y_cnt += m_cnt;
+                    m_counts.push(m_cnt);
+                }
+                vis_checked_days += y_cnt;
+                self.year_sel.push(y_cnt);
+                self.month_sel.push(m_counts);
+            }
+            if searching {
+                if self.blank_visible && !date_search_blank_unchecked {
+                    vis_checked_rows += self.blank_rows;
+                }
+                self.all_selected_rows = 0;
+            } else {
+                if date_has_blanks && date_include_blanks {
+                    vis_checked_rows += self.blank_rows;
+                }
+                self.all_selected_rows = vis_checked_rows;
+            }
+            self.vis_checked_days = vis_checked_days;
+            self.vis_checked_rows = vis_checked_rows;
+            self.cached_sel_rev = self.sel_rev;
+            self.cached_sel_len = date_selected.len();
+            self.cached_search_uncheck_len = date_search_unchecked.len();
+            self.cached_include_blanks = date_include_blanks;
+            self.cached_search_blank_unchecked = date_search_blank_unchecked;
+            self.counts_valid = true;
+            self.count_rebuilds += 1;
+        }
+    }
+}
+
+/// 日期层级筛选：判断查询词是否匹配「(空白)」项（ASCII 路径零堆分配）。
+pub(crate) fn date_blank_matches_query(raw_query: &str) -> bool {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let owned: String;
+    let mut stack = [0u8; 64];
+    let q: &str = if trimmed.is_ascii() && trimmed.len() <= stack.len() {
+        for (dst, &src) in stack.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack[..trimmed.len()]).unwrap_or("")
+    } else {
+        owned = trimmed.to_lowercase();
+        &owned
+    };
     let q_clean = q.trim_matches(|c| matches!(c, '(' | ')' | '（' | '）'));
     if q_clean.is_empty() {
         return false;
@@ -647,167 +1386,52 @@ pub(crate) fn date_blank_matches_query(raw_query: &str) -> bool {
         || (q_clean.len() >= 2 && ("blank".starts_with(q_clean) || "empty".starts_with(q_clean)))
 }
 
-/// 日期层级筛选：灵活匹配年/月/日查询词（支持 `2026`、`2026年`、`2026-07`、`2026/7`、`2026/7/12`、`7月`、`12日`、`7月12日` 等）。
+/// 日期层级筛选：灵活匹配年/月/日查询词（支持 `2026`、`2026年`、`2026-07`、`2026/7`、`2026/7/12`、`7月`、`12日`、`7月12日` 等；零堆分配）。
+#[cfg(test)]
 pub(crate) fn date_day_matches_query(year: i32, month: u32, day: u32, raw_query: &str) -> bool {
-    let q = raw_query.trim().to_lowercase();
-    if q.is_empty() {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
         return true;
     }
-    // 1. 中文结构化日期词（如 "2026年"、"7月"、"12日"、"2026年7月12日"、"7月12日"）
-    if q.contains('年') || q.contains('月') || q.contains('日') || q.contains('号') {
-        let mut rest = q.as_str();
-        let mut matched_any = false;
-        let mut parsed_ok = true;
-        let mut want_y: Option<i32> = None;
-        let mut want_m: Option<u32> = None;
-        let mut want_d: Option<u32> = None;
-        let mut leading_zero_m = false;
-        let mut leading_zero_d = false;
-        while !rest.is_empty() {
-            let num_end = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            if num_end == 0 {
-                parsed_ok = false;
-                break;
-            }
-            let num_str = &rest[..num_end];
-            rest = &rest[num_end..];
-            if let Some(after) = rest.strip_prefix('年') {
-                match num_str.parse::<i32>() {
-                    Ok(v) if want_y.is_none() => {
-                        want_y = Some(v);
-                        matched_any = true;
-                        rest = after.trim_start();
-                    }
-                    _ => {
-                        parsed_ok = false;
-                        break;
-                    }
-                }
-            } else if let Some(after) = rest.strip_prefix('月') {
-                match num_str.parse::<u32>() {
-                    Ok(v) if want_m.is_none() => {
-                        want_m = Some(v);
-                        matched_any = true;
-                        rest = after.trim_start();
-                    }
-                    _ => {
-                        parsed_ok = false;
-                        break;
-                    }
-                }
-            } else if let Some(after) = rest.strip_prefix('日').or_else(|| rest.strip_prefix('号')) {
-                match num_str.parse::<u32>() {
-                    Ok(v) if want_d.is_none() => {
-                        want_d = Some(v);
-                        matched_any = true;
-                        rest = after.trim_start();
-                    }
-                    _ => {
-                        parsed_ok = false;
-                        break;
-                    }
-                }
-            } else if rest.is_empty() {
-                if want_y.is_some() && want_m.is_none() {
-                    if num_str == "0" {
-                        leading_zero_m = true;
-                        matched_any = true;
-                    } else if let Ok(v) = num_str.parse::<u32>() {
-                        want_m = Some(v);
-                        matched_any = true;
-                    } else {
-                        parsed_ok = false;
-                    }
-                } else if want_m.is_some() && want_d.is_none() {
-                    if num_str == "0" {
-                        leading_zero_d = true;
-                        matched_any = true;
-                    } else if let Ok(v) = num_str.parse::<u32>() {
-                        want_d = Some(v);
-                        matched_any = true;
-                    } else {
-                        parsed_ok = false;
-                    }
-                } else {
-                    parsed_ok = false;
-                }
-                break;
-            } else {
-                parsed_ok = false;
-                break;
-            }
+    let owned: String;
+    let mut stack = [0u8; 64];
+    let q: &str = if trimmed.is_ascii() && trimmed.len() <= stack.len() {
+        for (dst, &src) in stack.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
         }
-        if parsed_ok && matched_any {
-            return want_y.is_none_or(|y| y == year)
-                && want_m.is_none_or(|m| m == month)
-                && (!leading_zero_m || (1..=9).contains(&month))
-                && want_d.is_none_or(|d| d == day)
-                && (!leading_zero_d || (1..=9).contains(&day));
-        }
-    }
+        std::str::from_utf8(&stack[..trimmed.len()]).unwrap_or("")
+    } else if !trimmed.chars().any(char::is_uppercase) {
+        trimmed
+    } else {
+        owned = trimmed.to_lowercase();
+        &owned
+    };
 
-    // 2. 分隔符日期词（如 "2026-07"、"2026/7"、"2026/7/12"、"2026.7.12"、"7/12"）
-    if q.contains('-') || q.contains('/') || q.contains('.') {
-        let parts: Vec<&str> = q.split(['-', '/', '.']).collect();
-        if (2..=3).contains(&parts.len())
-            && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
-            && !parts[0].is_empty()
-        {
-            if parts[0].len() == 4 {
-                let Ok(qy) = parts[0].parse::<i32>() else {
-                    return false;
-                };
-                if year != qy {
-                    return false;
-                }
-                if parts[1].is_empty() {
-                    return true;
-                }
-                if parts[1] == "0" {
-                    if !(1..=9).contains(&month) {
-                        return false;
-                    }
-                } else {
-                    let Ok(qm) = parts[1].parse::<u32>() else {
-                        return false;
-                    };
-                    if month != qm {
-                        return false;
-                    }
-                }
-                if parts.len() == 2 || parts[2].is_empty() {
-                    return true;
-                }
-                if parts[2] == "0" {
-                    return (1..=9).contains(&day);
-                }
-                return parts[2].parse::<u32>().ok() == Some(day);
-            } else if parts.len() == 2 && parts[0].len() <= 2 && parts[1].len() <= 2 {
-                let Ok(qm) = parts[0].parse::<u32>() else {
-                    return false;
-                };
-                if month != qm {
-                    return false;
-                }
-                if parts[1].is_empty() {
-                    return true;
-                }
-                if parts[1] == "0" {
-                    return (1..=9).contains(&day);
-                }
-                return parts[1].parse::<u32>().ok() == Some(day);
-            }
-        }
+    if let Some((want_y, want_m, want_d, leading_zero_m, leading_zero_d)) =
+        parse_chinese_date_query(q)
+    {
+        return want_y.is_none_or(|y| y == year)
+            && want_m.is_none_or(|m| m == month)
+            && (!leading_zero_m || (1..=9).contains(&month))
+            && want_d.is_none_or(|d| d == day)
+            && (!leading_zero_d || (1..=9).contains(&day));
     }
-
-    // 3. 普通子串匹配（如 "2026"、"07"）
-    format!("{year}-{month:02}-{day:02}").contains(&q)
-        || format!("{year}/{month}/{day}").contains(&q)
-        || format!("{year}/{month:02}/{day:02}").contains(&q)
-        || format!("{year}年{month}月{day}日").contains(&q)
-        || format!("{year}年{month:02}月{day:02}日").contains(&q)
+    if let Some(parsed) = parse_sep_date_query(q) {
+        return match parsed {
+            Some((want_y, want_m, want_d, leading_zero_m, leading_zero_d)) => {
+                want_y.is_none_or(|y| y == year)
+                    && want_m.is_none_or(|m| m == month)
+                    && (!leading_zero_m || (1..=9).contains(&month))
+                    && want_d.is_none_or(|d| d == day)
+                    && (!leading_zero_d || (1..=9).contains(&day))
+            }
+            None => false,
+        };
+    }
+    if !q.chars().all(date_query_char_possible_in_formats) {
+        return false;
+    }
+    date_day_matches_substring_zero_alloc(year, month, day, q)
 }
 
 fn checkbox_with_count(
@@ -873,6 +1497,7 @@ impl FilterPopup {
             self.date_mode = draft.mode.unwrap_or(true);
         }
         self.meta = Some(meta);
+        self.list.date_tree.invalidate();
     }
 
     fn table_name_for_range(sheet: &Sheet, range: grid::CellRect) -> Option<&str> {
@@ -964,6 +1589,7 @@ impl FilterPopup {
         popup.meta = None;
         popup.meta_loading = None;
         popup.date_mode = false;
+        popup.list.date_tree.invalidate();
         if popup.use_cascading {
             popup.cancel_load.store(true, Ordering::Relaxed);
             popup.cancel_load = Arc::default();
@@ -1049,6 +1675,7 @@ impl FilterPopup {
                 }
                 list.shown_rows = list.total_rows;
                 list.checked_total = list.checked;
+                list.checked_rows_in_shown = list.checked_rows_total;
                 Some(list)
             };
 
@@ -3304,5 +3931,187 @@ mod tests {
                 assert!(fast.contains(&3), "xyz must be hidden");
             }
         }
+    }
+
+    #[test]
+    fn autofilter_date_tree_cache_virtualizes_and_skips_rebuilds_on_steady_frames() {
+        let mut meta = sheetcore::sort_filter::ColumnFilterMeta::default();
+        let mut all_dates = HashSet::new();
+        for y in 2022..=2026 {
+            for m in 1..=12u32 {
+                for d in 1..=28u32 {
+                    meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
+                    meta.date_counts.insert((y, m, d), 2);
+                    all_dates.insert((y, m, d));
+                }
+            }
+        }
+        meta.has_blanks = true;
+        meta.blank_count = 5;
+
+        let mut cache = AutoFilterDateTreeCache::default();
+        let mut exp_years: HashSet<i32> = HashSet::new();
+        let mut exp_months: HashSet<(i32, u32)> = HashSet::new();
+        let mut selected = all_dates.clone();
+        let mut search_unchecked: HashSet<(i32, u32, u32)> = HashSet::new();
+
+        // First frame builds all 3 tiers once.
+        cache.sync(&meta, "", true, &exp_years, &exp_months, &selected, true, &search_unchecked, false);
+        assert_eq!(cache.tree_rebuilds, 1);
+        assert_eq!(cache.flat_rebuilds, 1);
+        assert_eq!(cache.count_rebuilds, 1);
+        assert_eq!(cache.total_days, 5 * 12 * 28);
+        assert_eq!(cache.total_date_rows, (5 * 12 * 28 * 2 + 5) as u64);
+        assert_eq!(cache.all_selected_rows, cache.total_date_rows);
+        // Collapsed: SelectAll + 5 years + Blanks = 7 flat rows.
+        assert_eq!(cache.flat_rows.len(), 7);
+
+        // Steady frames (idle / scroll) perform ZERO rebuilds.
+        for _ in 0..10 {
+            cache.sync(&meta, "", true, &exp_years, &exp_months, &selected, true, &search_unchecked, false);
+        }
+        assert_eq!(cache.tree_rebuilds, 1);
+        assert_eq!(cache.flat_rebuilds, 1);
+        assert_eq!(cache.count_rebuilds, 1);
+
+        // Expanding a year + month rebuilds ONLY flat_rows (no tree or count rebuild).
+        exp_years.insert(2026);
+        exp_months.insert((2026, 7));
+        cache.sync(&meta, "", true, &exp_years, &exp_months, &selected, true, &search_unchecked, false);
+        assert_eq!(cache.tree_rebuilds, 1);
+        assert_eq!(cache.flat_rebuilds, 2);
+        assert_eq!(cache.count_rebuilds, 1);
+        assert_eq!(cache.flat_rows.len(), 7 + 12 + 28);
+
+        // Toggling a day rebuilds ONLY counts.
+        selected.remove(&(2026, 7, 12));
+        cache.mark_selection_changed();
+        cache.sync(&meta, "", true, &exp_years, &exp_months, &selected, true, &search_unchecked, false);
+        assert_eq!(cache.tree_rebuilds, 1);
+        assert_eq!(cache.flat_rebuilds, 2);
+        assert_eq!(cache.count_rebuilds, 2);
+        assert_eq!(cache.all_selected_rows, cache.total_date_rows - 2);
+
+        // Search mode: CompiledDateQuery parity + automatic expansion + NoMatches.
+        for q in ["2026-07", "7月12日", "2026/7", "07", "2026年0", "空白", "nonexistent"] {
+            let compiled = CompiledDateQuery::compile(q);
+            for &(y, m, d) in &all_dates {
+                assert_eq!(
+                    compiled.matches(y, m, d),
+                    date_day_matches_query(y, m, d, q),
+                    "CompiledDateQuery parity failed for q={q:?} ({y},{m},{d})"
+                );
+            }
+        }
+        cache.sync(&meta, "2026-07", true, &exp_years, &exp_months, &selected, true, &search_unchecked, false);
+        assert_eq!(cache.visible_days.len(), 28);
+        assert!(!cache.blank_visible);
+        assert_eq!(cache.vis_checked_rows, 56);
+        search_unchecked.insert((2026, 7, 1));
+        cache.mark_selection_changed();
+        cache.sync(&meta, "2026-07", true, &exp_years, &exp_months, &selected, true, &search_unchecked, false);
+        assert_eq!(cache.vis_checked_days, 27);
+        assert_eq!(cache.vis_checked_rows, 54);
+
+        cache.sync(&meta, "zzz-no-match", true, &exp_years, &exp_months, &selected, true, &search_unchecked, false);
+        assert_eq!(
+            cache.flat_rows,
+            vec![AutoFilterDateRow::SelectAll, AutoFilterDateRow::NoMatches]
+        );
+    }
+
+    #[test]
+    fn choices_preview_apply_rows_o1_matches_exact_sum_across_search_and_add_modes() {
+        let mut sheet = Sheet::new("PreviewO1");
+        sheet.set(0, 0, Cell { value: Value::Text("Key".into()), formula: None });
+        let data = [
+            ("apple", 3u32),
+            ("apricot", 5),
+            ("banana", 7),
+            ("berry", 11),
+            ("cherry", 13),
+        ];
+        let mut r = 1u32;
+        for &(k, cnt) in &data {
+            for _ in 0..cnt {
+                sheet.set(r, 0, Cell { value: Value::Text(k.into()), formula: None });
+                r += 1;
+            }
+        }
+        let allows = HashSet::from(["apple".to_owned(), "banana".to_owned(), "cherry".to_owned()]);
+        let mut list = Choices::prepare(
+            FilterColumn::new(&sheet, (0, 0, r - 1, 0), 0),
+            Some(&allows),
+            &HashMap::new(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        let exact_oracle = |l: &Choices| -> u64 {
+            if !l.search_active {
+                (0..l.items.len())
+                    .filter(|&i| l.item_checked(i))
+                    .map(|i| u64::from(l.item_count(i)))
+                    .sum()
+            } else if !l.add_search_to_selection {
+                l.shown
+                    .iter()
+                    .filter(|&&i| !l.search_unchecked.contains(&i))
+                    .map(|&i| u64::from(l.item_count(i)))
+                    .sum()
+            } else {
+                let mut total = 0u64;
+                for i in 0..l.items.len() {
+                    let keep = if l.shown.contains(&i) {
+                        !l.search_unchecked.contains(&i)
+                    } else {
+                        l.item_checked(i)
+                    };
+                    if keep {
+                        total += u64::from(l.item_count(i));
+                    }
+                }
+                total
+            }
+        };
+
+        assert_eq!(list.preview_apply_rows(), exact_oracle(&list)); // 3 + 7 + 13 = 23
+
+        // Search "ap" -> matches apple (3, base checked) + apricot (5, base unchecked).
+        list.sync_search("ap");
+        assert_eq!(list.preview_apply_rows(), 8);
+        assert_eq!(list.preview_apply_rows(), exact_oracle(&list));
+        list.add_search_to_selection = true;
+        // Keeps banana(7) + cherry(13) + apple(3) + apricot(5) = 28
+        assert_eq!(list.preview_apply_rows(), 28);
+        assert_eq!(list.preview_apply_rows(), exact_oracle(&list));
+
+        // Narrow search "app" -> matches apple (3, base checked) only.
+        list.sync_search("app");
+        assert_eq!(list.preview_apply_rows(), 23);
+        assert_eq!(list.preview_apply_rows(), exact_oracle(&list));
+
+        // Simulate unchecking apple in search mode via draw / helper state check.
+        let apple_idx = list.shown[0];
+        list.search_unchecked.insert(apple_idx);
+        list.search_unchecked_rows += u64::from(list.item_count(apple_idx));
+        // add_search_to_selection=true: banana(7) + cherry(13) = 20
+        assert_eq!(list.preview_apply_rows(), 20);
+        assert_eq!(list.preview_apply_rows(), exact_oracle(&list));
+        list.add_search_to_selection = false;
+        assert_eq!(list.preview_apply_rows(), 0);
+        assert_eq!(list.preview_apply_rows(), exact_oracle(&list));
+
+        // Clear search -> back to baseline 23.
+        list.sync_search("");
+        assert_eq!(list.preview_apply_rows(), 23);
+        assert_eq!(list.preview_apply_rows(), exact_oracle(&list));
+
+        // Boundary check on StackDateBuf / CompiledDateQuery with extreme i32/u32 values
+        // ("-2147483648年4294967295月4294967295日" = 40 bytes, must never truncate mid-UTF-8).
+        assert!(CompiledDateQuery::compile("年").matches(i32::MIN, u32::MAX, u32::MAX));
+        assert!(CompiledDateQuery::compile("日").matches(i32::MIN, u32::MAX, u32::MAX));
+        assert!(CompiledDateQuery::compile("4294967295").matches(i32::MIN, u32::MAX, u32::MAX));
     }
 }
