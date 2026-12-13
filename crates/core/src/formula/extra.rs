@@ -2555,16 +2555,16 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 }
                 let frac = if v.len() == 1 {
                     1.0
-                } else if let Some(i) = v.iter().position(|y| *y == x) {
-                    i as f64 / (v.len() - 1) as f64
                 } else {
-                    let mut k = 0;
-                    while k + 1 < v.len() && v[k + 1] < x {
-                        k += 1;
+                    let lo = v.partition_point(|&y| y < x);
+                    if v.get(lo).is_some_and(|&y| y == x) {
+                        lo as f64 / (v.len() - 1) as f64
+                    } else {
+                        let k = lo - 1;
+                        let lo_v = v[k];
+                        let hi_v = v[k + 1];
+                        (k as f64 + (x - lo_v) / (hi_v - lo_v)) / (v.len() - 1) as f64
                     }
-                    let lo = v[k];
-                    let hi = v[k + 1];
-                    (k as f64 + (x - lo) / (hi - lo)) / (v.len() - 1) as f64
                 };
                 let scale = 10f64.powi(sig.min(15) as i32);
                 Ok(FValue::number(
@@ -2965,12 +2965,85 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             // k is an argument to the statistic, never part of the data or error filtering.
             let k = &args[3];
-            let compute = |k: &FValue| super::functions::call(operation, &[data[0].clone(), Arg::Val(k.clone())]);
             let (rows, cols) = range_dims(k);
             if rows * cols <= 1 {
-                Ok(compute(&k.first()))
+                Ok(super::functions::call(operation, &[data[0].clone(), Arg::Val(k.first())]))
             } else {
-                let values = k.slice().iter().map(compute).collect();
+                // Sort `data[0]` ONCE for all elements of array `k` instead of O(|k| * N log N).
+                let mut sorted = data[0].numbers()?;
+                sorted.sort_unstable_by(f64::total_cmp);
+                let n = sorted.len();
+                let compute_one = |kv: &FValue| -> FValue {
+                    let kf = match kv.to_number() {
+                        Ok(v) => v,
+                        Err(e) => return FValue::Error(e),
+                    };
+                    match func {
+                        14 | 15 => {
+                            if !kf.is_finite() {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let ki = kf.trunc() as i64;
+                            if ki < 1 || ki as usize > n {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let idx = if func == 14 { n - ki as usize } else { ki as usize - 1 };
+                            FValue::number(sorted[idx])
+                        }
+                        16 => {
+                            if n == 0 || !(0.0..=1.0).contains(&kf) {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let pos = kf * (n - 1) as f64;
+                            let lo = pos.floor() as usize;
+                            let hi = pos.ceil() as usize;
+                            FValue::number(sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64))
+                        }
+                        17 => {
+                            if !kf.is_finite() {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let q = kf.trunc() as i64;
+                            if !(0..=4).contains(&q) || n == 0 {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let pos = (q as f64 / 4.0) * (n - 1) as f64;
+                            let lo = pos.floor() as usize;
+                            let hi = pos.ceil() as usize;
+                            FValue::number(sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64))
+                        }
+                        18 => {
+                            if n == 0 || !(kf > 0.0 && kf < 1.0) {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let pos = kf * (n + 1) as f64 - 1.0;
+                            if pos < 0.0 || pos > (n - 1) as f64 {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let lo = pos.floor() as usize;
+                            let hi = pos.ceil() as usize;
+                            FValue::number(sorted[lo] + (sorted[hi.min(n - 1)] - sorted[lo]) * (pos - lo as f64))
+                        }
+                        19 => {
+                            if !kf.is_finite() {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let q = kf.trunc() as i64;
+                            if !(1..=3).contains(&q) || n == 0 {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let pos = (q as f64 / 4.0) * (n + 1) as f64 - 1.0;
+                            if pos < 0.0 || pos > (n - 1) as f64 {
+                                return FValue::Error(ErrKind::Num);
+                            }
+                            let lo = pos.floor() as usize;
+                            let hi = pos.ceil() as usize;
+                            FValue::number(sorted[lo] + (sorted[hi.min(n - 1)] - sorted[lo]) * (pos - lo as f64))
+                        }
+                        _ => super::functions::call(operation, &[data[0].clone(), Arg::Val(kv.clone())]),
+                    }
+                };
+                let values = k.slice().iter().map(compute_one).collect();
                 Ok(FValue::Array(Arc::new(super::value::Array::new(rows, cols, values))))
             }
         }),
@@ -3389,17 +3462,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     return Err(ErrKind::Na);
                 }
                 let n = v.len() as f64;
-                let frac = match v.iter().position(|y| *y == x) {
-                    Some(i) => (i as f64 + 1.0) / (n + 1.0),
-                    None => {
-                        let mut k = 0;
-                        while k + 1 < v.len() && v[k + 1] < x {
-                            k += 1;
-                        }
-                        let lo = v[k];
-                        let hi = v[k + 1];
-                        (k as f64 + 1.0 + (x - lo) / (hi - lo)) / (n + 1.0)
-                    }
+                let lo = v.partition_point(|&y| y < x);
+                let frac = if v.get(lo).is_some_and(|&y| y == x) {
+                    (lo as f64 + 1.0) / (n + 1.0)
+                } else {
+                    let k = lo - 1;
+                    let lo_v = v[k];
+                    let hi_v = v[k + 1];
+                    (k as f64 + 1.0 + (x - lo_v) / (hi_v - lo_v)) / (n + 1.0)
                 };
                 let scale = 10f64.powi(sig.min(15) as i32);
                 Ok(FValue::number(

@@ -174,20 +174,27 @@ impl Groups {
                 .iter()
                 .map(|(s, _)| s.to_lowercase()),
         );
+        let mut style_date_cache: crate::sort_filter::FxHashMap<u16, bool> = Default::default();
+        let mut col_dates_cache: crate::sort_filter::FxHashMap<u32, bool> = Default::default();
         let levels: Vec<Level> = crate::formula::with_date_system(wb.date_system, || {
             requests
                 .into_iter()
                 .map(|(col, mode, calendar_part)| {
                     let (r1, c1, r2, _) = model.spec.source;
                     let base = (col - c1) as usize;
-                    let dates = sheet
-                        .iter_rect_views((r1 + 1, col, r2, col))
-                        .all(|(pos, cell)| {
-                            matches!(cell.value().as_ref(), Value::Number(_))
-                                && crate::style::is_date_format(
-                                    &wb.styles.get(sheet.style_of(pos.row, col)).format,
-                                )
-                        });
+                    let dates = *col_dates_cache.entry(col).or_insert_with(|| {
+                        sheet
+                            .iter_rect_views((r1 + 1, col, r2, col))
+                            .all(|(pos, cell)| {
+                                if !matches!(cell.value().as_ref(), Value::Number(_)) {
+                                    return false;
+                                }
+                                let sid = sheet.style_of(pos.row, col);
+                                *style_date_cache.entry(sid).or_insert_with(|| {
+                                    crate::style::is_date_format(&wb.styles.get(sid).format)
+                                })
+                            })
+                    });
                     let base_name = format!("{}（{}）", names[base], mode.label());
                     let mut name = base_name.clone();
                     let mut number = 2;
@@ -1084,5 +1091,68 @@ mod tests {
         assert_eq!(groups[&1].mode, GroupBy::Year);
         assert_eq!(groups[&1].base, 0);
         assert_eq!(groups[&1].keys[2], ["2025"]);
+    }
+
+    #[test]
+    fn wave3_groups_new_caches_date_style_checks_and_groups_dates() {
+        use crate::pivot::Agg;
+        use crate::pivot_engine::PivotTableModel;
+        use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+        use crate::style::CellStyle;
+
+        let mut wb = Workbook::new_blank();
+        let date_sid = wb.styles.intern(CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        let num_sid = wb.styles.intern(CellStyle {
+            format: "#,##0.00".into(),
+            ..Default::default()
+        });
+        let mut date_items = crate::pivot_parts2::cache_items::CacheItems::default();
+        let mut amt_items = crate::pivot_parts2::cache_items::CacheItems::default();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Date".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Amount".into()), formula: None });
+            // 2024-01-15 = 45306, 2024-06-15 = 45458, 2025-03-10 = 45726
+            let serials = [45306.0, 45458.0, 45726.0];
+            for r in 1..=300u32 {
+                let d = serials[(r as usize) % serials.len()];
+                let dv = Value::Number(d);
+                let av = Value::Number((r as f64) * 10.0);
+                date_items.insert(&dv, true);
+                amt_items.insert(&av, false);
+                sh.set(r, 0, Cell { value: dv, formula: None });
+                sh.set_style(r, 0, date_sid);
+                sh.set(r, 1, Cell { value: av, formula: None });
+                sh.set_style(r, 1, num_sid);
+            }
+        }
+        let spec = PivotSpec2 {
+            source: (0, 0, 300, 1),
+            rows: vec![
+                AxisField { col: 0, group: GroupBy::Year },
+                AxisField { col: 0, group: GroupBy::Quarter },
+            ],
+            cols: vec![],
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        };
+        let model = PivotTableModel::new("DateGrp".into(), wb.sheets[0].name.clone(), None, 0, (0, 0), spec);
+        wb.pivots = vec![model.clone()];
+        let names = vec!["Date".to_string(), "Amount".to_string()];
+        let shared = vec![date_items, amt_items];
+        let groups = Groups::new(&wb, &wb.sheets[0], &model, &shared, &names);
+        assert!(groups.date_items(0), "Date column must be recognized as typed date via cached style check");
+        assert!(!groups.date_items(1), "Numeric currency column must not be treated as date");
+        assert_eq!(groups.levels.len(), 2);
     }
 }
