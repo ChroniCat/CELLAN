@@ -2449,16 +2449,235 @@ const COLLAB_STYLE_CLEAR_CAP: usize = 200_000;
 const COLLAB_STYLE_CLEAR_TOO_LARGE_MSG: &str =
     "选区包含过多带格式单元格（超过 20 万格），协作模式下不能整块清除格式，请缩小选区";
 
+#[inline]
+fn is_full_col_rect((r1, _c1, r2, _c2): (u32, u32, u32, u32)) -> bool {
+    r1 == 0 && r2 >= 1_000_000
+}
+
+#[inline]
+fn is_full_row_rect((_r1, c1, _r2, c2): (u32, u32, u32, u32)) -> bool {
+    c1 == 0 && c2 >= 16_000
+}
+
+#[inline]
+fn is_full_sheet_rect(rect: (u32, u32, u32, u32)) -> bool {
+    is_full_col_rect(rect) && is_full_row_rect(rect)
+}
+
+#[inline]
+fn reset_cell_style_to_default(style: &mut sheetcore::style::CellStyle) {
+    *style = sheetcore::style::CellStyle::default_dark();
+}
+
+/// True iff `StyleTable::intern_derived(sid, CellStyle::default_dark())` resolves cleanly to style
+/// id `0` without retaining hidden `quote_prefix` / `theme` / `pattern` extras.
+#[inline]
+fn style_clears_via_axis_reset(styles: &sheetcore::style::StyleTable, sid: u16) -> bool {
+    sid == 0
+        || (*styles.get(0) == sheetcore::style::CellStyle::default_dark()
+            && !styles.quote_of(sid)
+            && styles.theme_of(sid) == Default::default()
+            && styles.pattern_of(sid).is_none())
+}
+
+/// Returns `true` when a single-sheet collab style clear over full-column / full-row / full-sheet
+/// axis styles can safely delegate to `host.apply_style_with(reset_cell_style_to_default)` so
+/// `col_styles`/`row_styles` clear atomically via `AxisStylePatch` without expanding 1M per-cell
+/// style deltas, while still bounding explicit `sh.styles` + non-axis cells within
+/// `COLLAB_STYLE_CLEAR_CAP` and never leaving perpendicular axis styles or extra metadata behind.
+fn can_delegate_collab_axis_clear(
+    wb: &Workbook,
+    si: usize,
+    rects: &[(u32, u32, u32, u32)],
+    cur_rect_idx: &ClearRectIndex,
+    policy: CellTransferPolicy,
+    carry_dv: bool,
+    change_runs: bool,
+) -> bool {
+    if !policy.writes_styles() || carry_dv || change_runs {
+        return false;
+    }
+    let sh = wb.sheet(si);
+    if sh.col_styles.is_empty() && sh.row_styles.is_empty() {
+        return false;
+    }
+    if *wb.styles.get(0) != sheetcore::style::CellStyle::default_dark() {
+        return false;
+    }
+    let mut has_full_sheet = false;
+    let mut has_full_col = false;
+    let mut has_full_row = false;
+    let mut hits_axis_style = false;
+    let mut non_axis_area = 0usize;
+    for &rect in rects {
+        let (r1, c1, r2, c2) = rect;
+        if r1 > r2 || c1 > c2 {
+            continue;
+        }
+        if is_full_sheet_rect(rect) {
+            has_full_sheet = true;
+            if sh.col_styles.values().any(|&s| s != 0) || sh.row_styles.values().any(|&s| s != 0) {
+                hits_axis_style = true;
+            }
+        } else if is_full_col_rect(rect) {
+            has_full_col = true;
+            if sh.col_styles.iter().any(|(&c, &s)| s != 0 && c >= c1 && c <= c2) {
+                hits_axis_style = true;
+            }
+        } else if is_full_row_rect(rect) {
+            has_full_row = true;
+            if sh.row_styles.iter().any(|(&r, &s)| s != 0 && r >= r1 && r <= r2) {
+                hits_axis_style = true;
+            }
+        } else {
+            let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+            if area > COLLAB_STYLE_CLEAR_CAP as u64 {
+                return false;
+            }
+            non_axis_area = non_axis_area.saturating_add(area as usize);
+            if non_axis_area > COLLAB_STYLE_CLEAR_CAP {
+                return false;
+            }
+            if sh.col_styles.iter().any(|(&c, &s)| {
+                c >= c1 && c <= c2 && !style_clears_via_axis_reset(&wb.styles, s)
+            }) || sh.row_styles.iter().any(|(&r, &s)| {
+                r >= r1 && r <= r2 && !style_clears_via_axis_reset(&wb.styles, s)
+            }) {
+                return false;
+            }
+        }
+    }
+    if !hits_axis_style {
+        return false;
+    }
+    if has_full_sheet {
+        if sh
+            .col_styles
+            .values()
+            .any(|&s| !style_clears_via_axis_reset(&wb.styles, s))
+            || sh
+                .row_styles
+                .values()
+                .any(|&s| !style_clears_via_axis_reset(&wb.styles, s))
+        {
+            return false;
+        }
+    } else {
+        if has_full_col {
+            for (&r, &s) in &sh.row_styles {
+                if s != 0
+                    && !rects
+                        .iter()
+                        .any(|&rc| is_full_row_rect(rc) && r >= rc.0 && r <= rc.2)
+                {
+                    return false;
+                }
+            }
+            for (&c, &s) in &sh.col_styles {
+                if rects
+                    .iter()
+                    .any(|&rc| is_full_col_rect(rc) && c >= rc.1 && c <= rc.3)
+                    && !style_clears_via_axis_reset(&wb.styles, s)
+                {
+                    return false;
+                }
+            }
+        }
+        if has_full_row {
+            for (&c, &s) in &sh.col_styles {
+                if s != 0
+                    && !rects
+                        .iter()
+                        .any(|&rc| is_full_col_rect(rc) && c >= rc.1 && c <= rc.3)
+                {
+                    return false;
+                }
+            }
+            for (&r, &s) in &sh.row_styles {
+                if rects
+                    .iter()
+                    .any(|&rc| is_full_row_rect(rc) && r >= rc.0 && r <= rc.2)
+                    && !style_clears_via_axis_reset(&wb.styles, s)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    // For `ClearAll`, only delegate to axis-style-only clear when no cells/notes/threads exist in
+    // the selection (preserving a single atomic undo step).
+    if policy.writes_cells()
+        && rects.iter().any(|&rect| {
+            sh.iter_rect(rect)
+                .any(|(k, _)| sh.authored_input(k.row, k.col).is_some())
+        })
+    {
+        return false;
+    }
+    if policy.writes_comments()
+        && (sh
+            .notes
+            .keys()
+            .any(|k| cell_ref_hits_clear_index(sh, cur_rect_idx, k))
+            || sh
+                .threads
+                .keys()
+                .any(|k| cell_ref_hits_clear_index(sh, cur_rect_idx, k)))
+    {
+        return false;
+    }
+    // Bound explicit `sh.styles` entries so `apply_axis_style_xy_to_sheet`'s `sparse_wire` never
+    // expands >200k explicit/Uniform cells.
+    let mut explicit_entries = non_axis_area;
+    if !sh.styles.is_empty() {
+        let mut ok = true;
+        for &rect in rects {
+            if rect.0 > rect.2 || rect.1 > rect.3 {
+                continue;
+            }
+            let is_axis = is_full_col_rect(rect) || is_full_row_rect(rect);
+            sh.styles.visit_rect_style_runs(rect, |_col, rr1, rr2, sid| {
+                if !style_clears_via_axis_reset(&wb.styles, sid) {
+                    ok = false;
+                    return std::ops::ControlFlow::Break(());
+                }
+                if is_axis {
+                    explicit_entries =
+                        explicit_entries.saturating_add((rr2 - rr1 + 1) as usize);
+                    if explicit_entries > COLLAB_STYLE_CLEAR_CAP {
+                        ok = false;
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Count non-zero styled cells inside a single `rect` without allocating cell coordinates,
 /// aborting immediately once `limit` is exceeded. Used before allocating keys on giant rects
 /// so collab full-column / `Ctrl+A` style clears never enumerate 1M empty rows or silently drop
 /// non-zero styles.
+///
+/// When `skip_whole_axis_styles` is `true` (e.g. a `ConditionalPastePatch` transaction that
+/// cannot mutate `col_styles`/`row_styles` or expand 1M inherited axis overrides), whole-column
+/// `col_styles` on full-column rects and whole-row `row_styles` on full-row rects are excluded
+/// from per-cell expansion, while explicit cell-level `sh.styles` and partial-axis slices remain
+/// strictly counted and capped.
 fn count_styled_cells_in_rect_bounded(
     sh: &sheetcore::Sheet,
     rect: (u32, u32, u32, u32),
     limit: usize,
+    skip_whole_axis_styles: bool,
 ) -> Option<usize> {
     let (r1, c1, r2, c2) = rect;
+    let skip_col_styles = skip_whole_axis_styles && is_full_col_rect(rect);
+    let skip_row_styles = skip_whole_axis_styles && is_full_row_rect(rect);
     let mut total = 0usize;
 
     if !sh.styles.is_empty() {
@@ -2479,7 +2698,7 @@ fn count_styled_cells_in_rect_bounded(
         }
     }
 
-    if !sh.col_styles.is_empty() {
+    if !skip_col_styles && !sh.col_styles.is_empty() {
         let col_rows = (r2 - r1 + 1) as usize;
         for (&col, &sid) in &sh.col_styles {
             if sid == 0 || col < c1 || col > c2 {
@@ -2511,13 +2730,13 @@ fn count_styled_cells_in_rect_bounded(
         }
     }
 
-    if !sh.row_styles.is_empty() {
+    if !skip_row_styles && !sh.row_styles.is_empty() {
         let row_cols = (c2 - c1 + 1) as usize;
         for (&row, &sid) in &sh.row_styles {
             if sid == 0 || row < r1 || row > r2 {
                 continue;
             }
-            if sh.styles.is_empty() && sh.col_styles.is_empty() {
+            if sh.styles.is_empty() && (skip_col_styles || sh.col_styles.is_empty()) {
                 total = total.saturating_add(row_cols);
                 if total > limit {
                     return None;
@@ -2525,7 +2744,7 @@ fn count_styled_cells_in_rect_bounded(
             } else {
                 for c in c1..=c2 {
                     if sh.explicit_style_of(row, c).is_none()
-                        && sh.col_styles.get(&c).copied().unwrap_or(0) == 0
+                        && (skip_col_styles || sh.col_styles.get(&c).copied().unwrap_or(0) == 0)
                         && sh.style_of(row, c) != 0
                     {
                         total = total.saturating_add(1);
@@ -2545,13 +2764,18 @@ fn count_styled_cells_in_rect_bounded(
 /// `sh` (contents and/or styles).
 /// - `ClearContents` is strictly O(populated) via `sh.iter_rect` + `authored_input.is_some()`.
 /// - `ClearFormats` / `ClearAll` skips `sid == 0` empty rows via `visit_rect_style_runs`, never
-///   silently drops non-zero styled cells, and returns `Err` pre-mutation if styled cells exceed
+///   silently drops non-zero explicit styles, and returns `Err` pre-mutation if styled cells exceed
 ///   `style_cap` (preventing 1M-row delta / `CellStyle::default()` explosions in collab mode).
+/// - When `skip_whole_axis_styles` is `true`, full-column `col_styles` and full-row `row_styles`
+///   are not expanded into 1M per-cell style keys (letting `ConditionalPastePatch` clear populated
+///   cells + sparse explicit styles + DV atomically), while explicit `sh.styles` and partial-axis
+///   slices remain strictly expanded/capped.
 fn collect_clear_keys_for_sheet(
     sh: &sheetcore::Sheet,
     rects: &[(u32, u32, u32, u32)],
     policy: CellTransferPolicy,
     style_cap: Option<usize>,
+    skip_whole_axis_styles: bool,
 ) -> Result<Vec<(u32, u32)>, &'static str> {
     let mut keys = Vec::new();
     let mut style_keys = Vec::new();
@@ -2583,10 +2807,17 @@ fn collect_clear_keys_for_sheet(
             }
         }
         if policy.writes_styles() {
+            let skip_col_styles = skip_whole_axis_styles && is_full_col_rect(rect);
+            let skip_row_styles = skip_whole_axis_styles && is_full_row_rect(rect);
             if let Some(cap) = style_cap {
                 let rect_area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
                 if rect_area > cap as u64 {
-                    let Some(rect_styled) = count_styled_cells_in_rect_bounded(sh, rect, cap) else {
+                    let Some(rect_styled) = count_styled_cells_in_rect_bounded(
+                        sh,
+                        rect,
+                        cap,
+                        skip_whole_axis_styles,
+                    ) else {
                         return Err(COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
                     };
                     if rects.len() == 1 && style_keys.len().saturating_add(rect_styled) > cap {
@@ -2630,7 +2861,7 @@ fn collect_clear_keys_for_sheet(
                 }
             }
 
-            if !sh.col_styles.is_empty() {
+            if !skip_col_styles && !sh.col_styles.is_empty() {
                 let end = u64::from(r2);
                 for (&col, &sid) in &sh.col_styles {
                     if sid == 0 || col < c1 || col > c2 {
@@ -2675,14 +2906,14 @@ fn collect_clear_keys_for_sheet(
                 }
             }
 
-            if !sh.row_styles.is_empty() {
+            if !skip_row_styles && !sh.row_styles.is_empty() {
                 for (&row, &sid) in &sh.row_styles {
                     if sid == 0 || row < r1 || row > r2 {
                         continue;
                     }
                     for c in c1..=c2 {
                         if sh.explicit_style_of(row, c).is_none()
-                            && sh.col_styles.get(&c).copied().unwrap_or(0) == 0
+                            && (skip_col_styles || sh.col_styles.get(&c).copied().unwrap_or(0) == 0)
                             && sh.style_of(row, c) != 0
                         {
                             style_keys.push((row, c));
@@ -3002,6 +3233,48 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             return;
         }
     }
+    // Single-sheet collab whole-axis style clear (`ClearFormats`, or `ClearAll` on a purely
+    // style-formatted empty axis with no cells/notes/threads/DV): route through `apply_style_with`
+    // so `col_styles`/`row_styles` sync atomically via `AxisStylePatch` without expanding 1M cell
+    // style deltas.
+    if targets.len() == 1
+        && (host.in_room() || host.has_net())
+        && {
+            let ctx = host.ctx_mut();
+            can_delegate_collab_axis_clear(
+                ctx.wb,
+                si_cur,
+                &targets[0].1,
+                &cur_rect_idx,
+                policy,
+                carry_dv,
+                change_runs,
+            )
+        }
+    {
+        let (before_rev, prev_status) = {
+            let ctx = host.ctx_mut();
+            (
+                ctx.wb.sheet(si_cur).display_style_revision(),
+                std::mem::take(ctx.status),
+            )
+        };
+        host.apply_style_with(reset_cell_style_to_default);
+        let changed = host.ctx_mut().wb.sheet(si_cur).display_style_revision() != before_rev;
+        if changed {
+            host.set_repeat_action(RepeatAction::Clear(part));
+            *host.ctx_mut().status = format!("已{what}");
+        } else {
+            let ctx = host.ctx_mut();
+            if ctx.status.is_empty() {
+                *ctx.status = prev_status;
+            }
+        }
+        return;
+    }
+
+    let room_original = host.room_paste_original(carry_dv || change_runs);
+    let skip_whole_axis_styles = room_original.is_some();
     let style_cap = (host.in_room() || host.has_net()).then_some(COLLAB_STYLE_CLEAR_CAP);
     let mut target_keys: Vec<(usize, Vec<(u32, u32)>, Vec<(u32, u32, u32, u32)>)> =
         Vec::with_capacity(targets.len());
@@ -3009,7 +3282,13 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         let ctx = host.ctx_mut();
         for (target_si, rects) in targets {
             let sh = ctx.wb.sheet(target_si);
-            let keys = match collect_clear_keys_for_sheet(sh, &rects, policy, style_cap) {
+            let keys = match collect_clear_keys_for_sheet(
+                sh,
+                &rects,
+                policy,
+                style_cap,
+                skip_whole_axis_styles,
+            ) {
                 Ok(keys) => keys,
                 Err(msg) => {
                     *ctx.status = msg.into();
@@ -3019,7 +3298,6 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             target_keys.push((target_si, keys, rects));
         }
     }
-    let room_original = host.room_paste_original(carry_dv || change_runs);
     let (before_dvs, all_deltas, clear_note_edit) = {
         let ctx = host.ctx_mut();
         let before_dvs: Vec<(usize, Vec<sheetcore::dv::DataValidation>)> = if room_original.is_none()
@@ -4377,6 +4655,7 @@ mod tests {
         smart_fill_calls: Vec<(u32, bool, fill_seq::FillMode, bool)>,
         broadcast_cells_log: Vec<Vec<(usize, u32, u32)>>,
         broadcast_styles_log: Vec<(usize, Vec<(u32, u32, sheetcore::style::CellStyle)>)>,
+        axis_styles_log: Vec<(usize, sheetcore::sync::AxisStylePatch)>,
     }
 
     impl MockFillHost {
@@ -4402,6 +4681,7 @@ mod tests {
                 smart_fill_calls: Vec::new(),
                 broadcast_cells_log: Vec::new(),
                 broadcast_styles_log: Vec::new(),
+                axis_styles_log: Vec::new(),
             }
         }
 
@@ -4665,8 +4945,63 @@ mod tests {
         }
 
         fn apply_style_with(&mut self, f: fn(&mut sheetcore::style::CellStyle)) {
-            let (r1, c1, r2, c2) = self.sel_rect();
             let si = self.sheet_idx;
+            let mut sel_rects = self.extra_sel.clone();
+            sel_rects.push(self.sel_rect());
+            let rects = visible_rects_for_filter(self.wb.sheet(si), &sel_rects);
+            if rects.iter().any(|&rc| is_full_col_rect(rc) || is_full_row_rect(rc)) {
+                let mut full_sheet = false;
+                let mut full_cols = Vec::new();
+                let mut full_rows = Vec::new();
+                let mut other_rects = Vec::new();
+                for &rc in &rects {
+                    if is_full_sheet_rect(rc) {
+                        full_sheet = true;
+                    } else if is_full_col_rect(rc) {
+                        full_cols.push((rc.1, rc.3));
+                    } else if is_full_row_rect(rc) {
+                        full_rows.push((rc.0, rc.2));
+                    } else {
+                        other_rects.push(rc);
+                    }
+                }
+                if full_sheet {
+                    full_cols.clear();
+                    full_rows.clear();
+                    other_rects.clear();
+                }
+                let before_sheet = self.wb.sheet(si).clone();
+                let applied = self.wb.apply_axis_style_xy_to_sheet(
+                    si,
+                    full_sheet,
+                    &full_cols,
+                    &full_rows,
+                    &other_rects,
+                    false,
+                    false,
+                    self.has_net,
+                    |st, _r, _c| f(st),
+                );
+                if self.has_net {
+                    if !applied.axis_patch.is_empty() {
+                        self.axis_styles_log.push((si, applied.axis_patch));
+                    }
+                    if !applied.sparse_wire.is_empty() {
+                        self.broadcast_styles_log.push((si, applied.sparse_wire));
+                    }
+                }
+                let focus = (si, self.sel.0, self.sel.1);
+                let _ = self.commit_fill_cow_batch_tx(
+                    "设置格式",
+                    si,
+                    &before_sheet,
+                    focus,
+                    sheetcore::tx::RecalcScope::None,
+                    false,
+                );
+                return;
+            }
+            let (r1, c1, r2, c2) = self.sel_rect();
             for r in r1..=r2 {
                 for c in c1..=c2 {
                     let old_id = self.wb.sheet(si).style_of(r, c);
@@ -5716,13 +6051,15 @@ mod tests {
         assert_eq!(host.wb.sheet(0).value(5, 0), Value::Text("keep-until-cleared".into()));
         assert_eq!(host.wb.sheet(0).formula_of(10, 0), Some("=A1*2"));
 
-        // 3) Full-column ClearFormats & ClearAll on col 0 (1M uniform style) and on empty formatted
-        // template col 4 (1M col_style, zero populated cells): must refuse pre-mutation with clear
-        // status message and ZERO partial mutations / broadcasts / undo pushes (never silently drop
-        // unpopulated styled rows or pretend to succeed as a no-op!).
+        // 3) Full-column ClearFormats & ClearAll on col 0 (1M explicit Uniform sh.styles) AND
+        // partial-column slice >200k rows on col 4 (col_styles[4]): must refuse pre-mutation with
+        // clear status message and ZERO partial mutations / broadcasts / undo pushes; while
+        // full-column ClearFormats & empty-template ClearAll on col 4 (col_styles[4]) clear
+        // atomically via AxisStylePatch without expanding 1M per-cell style deltas!
         host.wb.sheet_mut(0).col_styles.insert(4, fill_sid);
         host.broadcast_cells_log.clear();
         host.broadcast_styles_log.clear();
+        host.axis_styles_log.clear();
         let undo_depth_before = host.undo.depth();
         let doc_gen_before = host.doc_gen;
         host.sel = (0, 0);
@@ -5735,6 +6072,7 @@ mod tests {
         assert_eq!(host.doc_gen, doc_gen_before);
         assert!(host.broadcast_cells_log.is_empty());
         assert!(host.broadcast_styles_log.is_empty());
+        assert!(host.axis_styles_log.is_empty());
 
         host.status.clear();
         clear_all(&mut host);
@@ -5749,17 +6087,56 @@ mod tests {
         assert_eq!(host.doc_gen, doc_gen_before);
         assert!(host.broadcast_cells_log.is_empty());
         assert!(host.broadcast_styles_log.is_empty());
+        assert!(host.axis_styles_log.is_empty());
 
+        // Partial-column slice (>200k rows) of col_styles col 4 cannot be cleared as a whole-axis
+        // op -> must refuse cleanly pre-mutation with zero mutations or broadcasts.
+        host.status.clear();
+        host.sel = (0, 4);
+        host.sel_end = (300_000, 4);
+        clear_formats(&mut host);
+        assert_eq!(
+            host.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG,
+            "partial-column slice >200k on col_styles must refuse pre-mutation"
+        );
+        assert_eq!(host.wb.sheet(0).style_of(0, 4), fill_sid);
+        assert_eq!(host.wb.sheet(0).style_of(300_000, 4), fill_sid);
+        assert_eq!(host.undo.depth(), undo_depth_before);
+        assert_eq!(host.doc_gen, doc_gen_before);
+        assert!(host.broadcast_styles_log.is_empty());
+        assert!(host.axis_styles_log.is_empty());
+
+        // Full-column ClearFormats on formatted empty template col 4 (col_styles[4] = fill_sid)
+        // routes through axis-style sync: clears col_styles[4] atomically without 1M cell deltas!
         host.status.clear();
         host.sel = (0, 4);
         host.sel_end = (sheetcore::sync::MAX_ROWS - 1, 4);
         clear_formats(&mut host);
-        assert_eq!(
-            host.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG,
-            "formatted empty template column must refuse cleanly rather than no-op"
+        assert_eq!(host.status, "已清除格式");
+        assert!(
+            !host.wb.sheet(0).col_styles.contains_key(&4),
+            "full-column ClearFormats must remove col_styles[4]"
         );
+        assert_eq!(host.wb.sheet(0).style_of(0, 4), 0);
+        assert_eq!(host.wb.sheet(0).style_of(500_000, 4), 0);
+        assert!(
+            host.broadcast_styles_log.is_empty(),
+            "whole-axis col_styles clear must not expand 1M per-cell style broadcasts"
+        );
+        assert_eq!(host.axis_styles_log.len(), 1);
+        assert_eq!(host.axis_styles_log[0].1.cols, vec![(4, None)]);
+        // Undo restores col_styles[4] cleanly, then full-column ClearAll on empty template col 4
+        // also clears col_styles[4] atomically via AxisStylePatch.
+        assert!(host.undo.undo_workbook(&mut host.wb, |_, _, _, _| true).is_some());
         assert_eq!(host.wb.sheet(0).style_of(0, 4), fill_sid);
-        assert!(host.broadcast_styles_log.is_empty());
+        host.axis_styles_log.clear();
+        host.status.clear();
+        clear_all(&mut host);
+        assert_eq!(host.status, "已清除全部");
+        assert!(!host.wb.sheet(0).col_styles.contains_key(&4));
+        assert_eq!(host.wb.sheet(0).style_of(500_000, 4), 0);
+        assert_eq!(host.axis_styles_log.len(), 1);
+        assert_eq!(host.axis_styles_log[0].1.cols, vec![(4, None)]);
 
         // 4) Full-column ClearFormats on col 1 (single sparse explicit styled cell at row 777_777):
         // skips 1,048,575 empty rows and clears the exact sparse styled cell atomically.
@@ -5843,5 +6220,137 @@ mod tests {
         assert_eq!(sparse_host.wb.sheet(0).value(500_000, 2), Value::Number(99.0));
         assert_eq!(sparse_host.wb.sheet(0).style_of(999_999, 5), s_fill_sid);
         assert!(sparse_host.wb.sheet(0).notes.contains_key(&sheetcore::CellRef::new(5, 0)));
+    }
+
+    #[test]
+    fn collab_whole_axis_clear_formats_and_dv_clear_all_converge_while_partial_and_uniform_refuse() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use crate::test_env::TestEnv;
+        use sheetcore::dv::{self, DataValidation, DvKind};
+
+        let env = TestEnv::new("fill-ops-collab-whole-axis-clear");
+        let baseline = |wb: &mut Workbook| {
+            let bold_sid = wb.styles.intern(sheetcore::style::CellStyle {
+                bold: true,
+                ..Default::default()
+            });
+            let col_sid = wb.styles.intern(sheetcore::style::CellStyle {
+                fill: Some([255, 242, 204]),
+                ..Default::default()
+            });
+            let sh = wb.sheet_mut(0);
+            // Col 4: whole-column col_styles + 1 sparse explicit style (ClearFormats clears atomically).
+            sh.col_styles.insert(4, col_sid);
+            sh.set_style(2, 4, bold_sid);
+            // Col 5: whole-column col_styles (partial >200k slice must refuse pre-mutation).
+            sh.col_styles.insert(5, col_sid);
+            // Col 6: populated cell (1M explicit Uniform sh.styles applied post-join below so
+            // XLSX save/load cannot collapse it into col_styles).
+            sh.set(10, 6, Cell { value: Value::Number(7.0), formula: None });
+            // Col 14: whole-column col_styles + cell value (plus DV below) for ConditionalPastePatch.
+            sh.col_styles.insert(14, col_sid);
+            sh.set(4, 14, Cell { value: Value::Text("待清除".into()), formula: None });
+        };
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+        let bold_sid = guest.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        guest
+            .wb
+            .sheet_mut(0)
+            .set_style_rect(0, 6, sheetcore::sync::MAX_ROWS - 1, 6, bold_sid);
+        assert!(!guest.wb.sheet(0).col_styles.contains_key(&6));
+        assert_eq!(guest.wb.sheet(0).explicit_style_of(500_000, 6), Some(bold_sid));
+        let rule = DataValidation {
+            ranges: vec![(0, 14, sheetcore::sync::MAX_ROWS - 1, 14)],
+            kind: DvKind::List,
+            f1: r#""普通常规,普通常规1""#.into(),
+            ..Default::default()
+        };
+        assert!(
+            host.replace_validation_rule((0, 14, sheetcore::sync::MAX_ROWS - 1, 14), Some(rule.clone())),
+            "{}",
+            host.status
+        );
+        until(&mut host, &mut guest, |h, g| {
+            dv::find(&h.wb.sheet(0).dv, 4, 14).is_some_and(|d| d.same_rule(&rule))
+                && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+        });
+
+        // 1) Whole-column ClearFormats on col 4 (col_styles + 1 sparse explicit style) clears
+        // col_styles[4] and sparse explicit style atomically on BOTH Host and Guest.
+        guest.sel = (0, 4);
+        guest.sel_end = (sheetcore::sync::MAX_ROWS - 1, 4);
+        clear_formats(&mut guest);
+        assert_eq!(guest.status, "已清除格式");
+        until(&mut host, &mut guest, |h, g| {
+            !h.wb.sheet(0).col_styles.contains_key(&4)
+                && !g.wb.sheet(0).col_styles.contains_key(&4)
+                && h.wb.sheet(0).style_of(0, 4) == 0
+                && h.wb.sheet(0).style_of(2, 4) == 0
+                && h.wb.sheet(0).style_of(500_000, 4) == 0
+                && g.wb.sheet(0).style_of(0, 4) == 0
+                && g.wb.sheet(0).style_of(2, 4) == 0
+                && g.wb.sheet(0).style_of(500_000, 4) == 0
+        });
+
+        // 2) Partial-column (>200k rows) ClearFormats on col 5 (col_styles) refuses pre-mutation
+        // with zero leftovers on both peers.
+        guest.status.clear();
+        guest.sel = (0, 5);
+        guest.sel_end = (300_000, 5);
+        clear_formats(&mut guest);
+        assert_eq!(guest.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+        assert!(guest.wb.sheet(0).col_styles.contains_key(&5));
+        assert!(host.wb.sheet(0).col_styles.contains_key(&5));
+
+        // 3) Full-column ClearFormats & ClearAll on col 6 (1M explicit Uniform sh.styles) refuses
+        // pre-mutation with zero mutations.
+        guest.status.clear();
+        guest.sel = (0, 6);
+        guest.sel_end = (sheetcore::sync::MAX_ROWS - 1, 6);
+        clear_formats(&mut guest);
+        assert_eq!(guest.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+        assert_eq!(guest.wb.sheet(0).explicit_style_of(0, 6), Some(bold_sid));
+        assert_eq!(guest.wb.sheet(0).explicit_style_of(500_000, 6), Some(bold_sid));
+        guest.status.clear();
+        clear_all(&mut guest);
+        assert_eq!(guest.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+        assert_eq!(guest.wb.sheet(0).value(10, 6), Value::Number(7.0));
+        assert_eq!(guest.wb.sheet(0).explicit_style_of(10, 6), Some(bold_sid));
+
+        // 4) Partial-column (>200k rows) ClearAll on col 14 (col_styles + DV) still refuses
+        // pre-mutation with DV and value untouched!
+        guest.status.clear();
+        guest.sel = (0, 14);
+        guest.sel_end = (300_000, 14);
+        clear_all(&mut guest);
+        assert_eq!(guest.status, COLLAB_STYLE_CLEAR_TOO_LARGE_MSG);
+        assert_eq!(guest.wb.sheet(0).value(4, 14), Value::Text("待清除".into()));
+        assert!(dv::find(&guest.wb.sheet(0).dv, 4, 14).is_some_and(|d| d.same_rule(&rule)));
+
+        // 5) Whole-column ClearAll on col 14 (col_styles + populated cell + DV) commits via
+        // ConditionalPastePatch without expanding 1M cell style deltas, converges, and undoes!
+        guest.status.clear();
+        guest.sel = (0, 14);
+        guest.sel_end = (sheetcore::sync::MAX_ROWS - 1, 14);
+        clear_all(&mut guest);
+        until(&mut host, &mut guest, |h, g| {
+            dv::find(&h.wb.sheet(0).dv, 4, 14).is_none()
+                && dv::find(&h.wb.sheet(0).dv, sheetcore::sync::MAX_ROWS - 1, 14).is_none()
+                && h.wb.sheet(0).value(4, 14) == Value::Empty
+                && h.wb.sheet(0).style_of(4, 14) == 0
+                && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+                && g.wb.sheet(0).value(4, 14) == Value::Empty
+                && g.wb.sheet(0).style_of(4, 14) == 0
+        });
+        assert!(guest.apply_undo(false), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| {
+            dv::find(&h.wb.sheet(0).dv, 4, 14).is_some_and(|d| d.same_rule(&rule))
+                && h.wb.sheet(0).value(4, 14) == Value::Text("待清除".into())
+                && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+                && g.wb.sheet(0).value(4, 14) == Value::Text("待清除".into())
+        });
     }
 }
