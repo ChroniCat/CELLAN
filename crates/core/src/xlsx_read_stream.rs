@@ -4,11 +4,13 @@ use super::{
     Formulas, Loaded, MasterSpec, RowLayout, SharedMasters, Strings, StyleLookup, expand_shared,
     formula_range, office_cell_text, parse_section, string_item,
 };
+use crate::store::{LoadedPage, LoadedPagesBuilder, LoadedStylePage, LoadedStylesBuilder};
 use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, events::Event};
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::{Mutex, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, RwLock};
 
 const READ_BUF_BYTES: usize = 256 * 1024;
 
@@ -375,33 +377,36 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Fast scan to the end of a non-nested element (`row` or `si`, with or without namespace prefix)
-/// starting after its opening `<tag...>`. Skips over `<c>`, `<v>`, `<f>`, `<t>`, etc. in a couple
-/// of instructions without parsing attributes, while still respecting XML comments and CDATA.
+/// starting after its opening `<tag...>`. Skips over `<c>`, `<v>`, `<f>`, `<t>`, etc. in a single
+/// SIMD sweep without parsing attributes, while still respecting XML comments and CDATA.
 fn find_matching_close(buf: &[u8], mut cursor: usize, raw_target: &[u8]) -> Result<Option<usize>> {
     let local_target = local_tag_name(raw_target);
     if !raw_target.is_empty() && raw_target.len() <= 29 {
-        let mut close_buf = [0u8; 32];
-        close_buf[0] = b'<';
-        close_buf[1] = b'/';
-        close_buf[2..2 + raw_target.len()].copy_from_slice(raw_target);
-        close_buf[2 + raw_target.len()] = b'>';
-        let close_len = raw_target.len() + 3;
-        let close_tag = &close_buf[..close_len];
         let last = raw_target[raw_target.len() - 1];
-        let back = close_len - 2;
-        let mut search = cursor;
-        while let Some(rel) = simd_memchr(last, &buf[search..]) {
-            let idx = search + rel;
-            if idx >= cursor + back
-                && idx + 1 < buf.len()
-                && &buf[idx - back..idx + 2] == close_tag
-            {
-                if find_subslice(&buf[cursor..idx - back], b"<!").is_none() {
+        if last != b'!' {
+            let mut close_buf = [0u8; 32];
+            close_buf[0] = b'<';
+            close_buf[1] = b'/';
+            close_buf[2..2 + raw_target.len()].copy_from_slice(raw_target);
+            close_buf[2 + raw_target.len()] = b'>';
+            let close_len = raw_target.len() + 3;
+            let close_tag = &close_buf[..close_len];
+            let back = close_len - 2;
+            let mut search = cursor;
+            while let Some(rel) = simd_memchr2(last, b'!', &buf[search..]) {
+                let idx = search + rel;
+                if buf[idx] == b'!' {
+                    if idx > cursor && buf[idx - 1] == b'<' {
+                        break;
+                    }
+                } else if idx >= cursor + back
+                    && idx + 1 < buf.len()
+                    && &buf[idx - back..idx + 2] == close_tag
+                {
                     return Ok(Some(idx + 2));
                 }
-                break;
+                search = idx + 1;
             }
-            search = idx + 1;
         }
     }
     while cursor < buf.len() {
@@ -556,6 +561,9 @@ fn extract_row_attr(tag_bytes: &[u8]) -> Result<Option<u32>> {
         let val = &tag_bytes[val_start..i];
         i += 1;
         if key == b"r" {
+            if let Some(n) = parse_u32_ascii(val) {
+                return Ok(Some(n.checked_sub(1).context("行号为零")?));
+            }
             let s = std::str::from_utf8(val).context("无效行号编码")?;
             let n = s.parse::<u32>().context("无效行号")?;
             return Ok(Some(n.checked_sub(1).context("行号为零")?));
@@ -922,7 +930,11 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
             sb.prefetch_window(SST_BATCH_BYTES);
         }
         let rel = loop {
-            if let Some(p) = simd_memchr(b'<', sb.rem()) {
+            let rem = sb.rem();
+            if rem.first() == Some(&b'<') {
+                break Some(0);
+            }
+            if let Some(p) = simd_memchr(b'<', rem) {
                 break Some(p);
             }
             let rem_str = std::str::from_utf8(sb.rem())?;
@@ -1043,17 +1055,52 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
     Ok(())
 }
 
+/// Pre-located `<row ...>...</row>` byte offsets inside `Chunk::bytes` recorded
+/// during the initial streaming scan so workers never re-scan row boundaries.
+#[derive(Clone, Copy)]
+struct RowSpan {
+    start: u32,
+    open_end: u32,
+    end: u32,
+    prefix_len: u16,
+    empty: bool,
+}
+
 #[derive(Default)]
 struct Chunk {
     first_row: u32,
     bytes: Vec<u8>,
+    rows: Vec<RowSpan>,
+    has_non_ws_gaps: bool,
+}
+
+struct WorkerScratch {
+    row_cells: Vec<((u32, u32), crate::model::Cell)>,
+    row_styles: Vec<(crate::model::CellRef, u16)>,
+    row_non_canon: Vec<(crate::model::CellRef, u16)>,
+    render_buf: String,
+    unesc_f_buf: String,
+    unesc_v_buf: String,
+}
+
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            row_cells: Vec::with_capacity(64),
+            row_styles: Vec::with_capacity(64),
+            row_non_canon: Vec::new(),
+            render_buf: String::with_capacity(128),
+            unesc_f_buf: String::with_capacity(128),
+            unesc_v_buf: String::with_capacity(64),
+        }
+    }
 }
 
 struct Rows {
     local: Loaded,
-    cells: Vec<((u32, u32), crate::model::Cell)>,
-    styles: Vec<(crate::model::CellRef, u16)>,
-    non_canon_xfs: Vec<(crate::model::CellRef, u16)>,
+    cell_pages: Vec<LoadedPage>,
+    style_pages: Vec<LoadedStylePage>,
+    non_canon_pages: Vec<LoadedStylePage>,
     row_layout: RowLayout,
     shared: Formulas,
     shell: String,
@@ -1308,6 +1355,8 @@ enum FastRow {
 #[allow(clippy::too_many_arguments)]
 fn try_fast_decode_row(
     row: &[u8],
+    open_len: usize,
+    row_empty: bool,
     prefix: &[u8],
     table: &Strings,
     lookup: &StyleLookup<'_>,
@@ -1324,11 +1373,13 @@ fn try_fast_decode_row(
     unesc_v_buf: &mut String,
     text_interner: &mut FastTextInterner,
 ) -> FastRow {
-    if starts_with_open_tag(row, prefix, b"row").is_none() {
+    let min_open = 1 + prefix.len() + 3 + if row_empty { 2 } else { 1 };
+    if open_len < min_open || open_len > row.len() {
         return FastRow::FallbackChunk;
     }
 
-    // Parse `<{prefix}row ...>` open tag attributes
+    // Parse `<{prefix}row ...>` open tag attributes within pre-located `open_len`.
+    let attr_end = open_len - if row_empty { 2 } else { 1 };
     let mut i = 1 + prefix.len() + 3;
     let mut row_idx: Option<u32> = None;
     let mut ht = 0f32;
@@ -1336,55 +1387,41 @@ fn try_fast_decode_row(
     let mut hidden = false;
     let mut row_s = 0u32;
     let mut row_lv = 0u8;
-    let open_end;
-    let row_empty;
-    loop {
-        while i < row.len() && is_xml_ws(row[i]) {
+    let open_end = open_len;
+    while i < attr_end {
+        while i < attr_end && is_xml_ws(row[i]) {
             i += 1;
         }
-        if i >= row.len() {
-            return FastRow::FallbackChunk;
-        }
-        if row[i] == b'>' {
-            open_end = i + 1;
-            row_empty = false;
-            break;
-        }
-        if row[i] == b'/' {
-            if row.get(i + 1) != Some(&b'>') {
-                return FastRow::FallbackChunk;
-            }
-            open_end = i + 2;
-            row_empty = true;
+        if i >= attr_end {
             break;
         }
         let ks = i;
-        while i < row.len() && !is_xml_ws(row[i]) && row[i] != b'=' && row[i] != b'>' && row[i] != b'/' {
+        while i < attr_end && !is_xml_ws(row[i]) && row[i] != b'=' && row[i] != b'>' && row[i] != b'/' {
             i += 1;
         }
         let key = &row[ks..i];
-        while i < row.len() && is_xml_ws(row[i]) {
+        while i < attr_end && is_xml_ws(row[i]) {
             i += 1;
         }
-        if row.get(i) != Some(&b'=') {
+        if i >= attr_end || row[i] != b'=' {
             return FastRow::FallbackChunk;
         }
         i += 1;
-        while i < row.len() && is_xml_ws(row[i]) {
+        while i < attr_end && is_xml_ws(row[i]) {
             i += 1;
         }
-        let Some(&q) = row.get(i).filter(|&&b| b == b'"' || b == b'\'') else {
+        let Some(&q) = row.get(i).filter(|&&b| i < attr_end && (b == b'"' || b == b'\'')) else {
             return FastRow::FallbackChunk;
         };
         i += 1;
         let vs = i;
-        while i < row.len() && row[i] != q {
+        while i < attr_end && row[i] != q {
             if row[i] == b'<' {
                 return FastRow::FallbackChunk;
             }
             i += 1;
         }
-        if i >= row.len() {
+        if i >= attr_end {
             return FastRow::FallbackChunk;
         }
         let val = &row[vs..i];
@@ -2001,106 +2038,53 @@ impl Rows {
         name: &str,
         part: &str,
         text_interner: &mut FastTextInterner,
+        scratch: &mut WorkerScratch,
     ) -> Result<Self> {
         let mut local = Loaded::empty(name, part);
-        let mut cells = Vec::with_capacity(chunk.bytes.len() / 24);
-        let mut styles = Vec::new();
-        let mut non_canon_xfs = Vec::new();
+        let hint_rows = if chunk.rows.len() >= 128 {
+            crate::store::PAGE_ROWS as usize
+        } else {
+            chunk.rows.len().max(8)
+        };
+        let mut cell_builder = LoadedPagesBuilder::new(hint_rows);
+        let mut style_builder = LoadedStylesBuilder::new(hint_rows);
+        let mut non_canon_builder = LoadedStylesBuilder::new(8);
         let mut shared = Formulas::default();
         let mut shell = String::new();
 
-        // Try fast raw-byte row decoding whenever `style_lookup` is active (including prefixed
-        // `<x:row>`, real Excel attributes like `spans="1:20"` / `x14ac:dyDescent="..."`, plain
-        // `<f>...</f>` formulas, and plain `t="inlineStr"` cells). Any individual row containing
+        // Try fast raw-byte row decoding whenever `style_lookup` is active and pre-located
+        // row spans cover the chunk with whitespace-only gaps. Any individual row containing
         // array/dataTable/volatile formulas, numeric entities, rich inline strings, rich SST items,
         // or implicit cell coordinates falls back seamlessly to `parse_section`.
-        let can_fast = style_lookup.is_some();
+        let can_fast =
+            style_lookup.is_some() && !chunk.has_non_ws_gaps && !chunk.rows.is_empty();
         let mut used_fast = false;
         let mut had_fallback_row = false;
         if can_fast {
             let lookup = style_lookup.unwrap();
             let bytes = chunk.bytes.as_slice();
-            let mut pos = 0usize;
+            let mut prev_end = 0usize;
             let mut fast_ok = true;
             let mut row_layout = RowLayout::default();
-            let mut render_buf = String::with_capacity(128);
-            let mut unesc_f_buf = String::with_capacity(128);
-            let mut unesc_v_buf = String::with_capacity(64);
-            while pos < bytes.len() {
-                let ws_start = pos;
-                while pos < bytes.len() && is_xml_ws(bytes[pos]) {
-                    pos += 1;
-                }
-                if pos > ws_start {
+            for &span in &chunk.rows {
+                let start = span.start as usize;
+                let open_end = span.open_end as usize;
+                let end = span.end as usize;
+                if start > prev_end {
                     // Preserve any inter-row whitespace in `shell` just like `parse_section`.
-                    let Ok(ws) = std::str::from_utf8(&bytes[ws_start..pos]) else {
+                    let Ok(ws) = std::str::from_utf8(&bytes[prev_end..start]) else {
                         fast_ok = false;
                         break;
                     };
                     shell.push_str(ws);
                 }
-                if pos >= bytes.len() {
-                    break;
-                }
-                let Some(prefix) = extract_tag_prefix(&bytes[pos..], b"row") else {
-                    fast_ok = false;
-                    break;
-                };
-                let raw_name_len = prefix.len() + 3;
-                let Some(&after_row) = bytes.get(pos + 1 + raw_name_len) else {
-                    fast_ok = false;
-                    break;
-                };
-                if !is_xml_ws(after_row) && after_row != b'>' && after_row != b'/' {
-                    fast_ok = false;
-                    break;
-                }
-                let raw_row_name = &bytes[pos + 1..pos + 1 + raw_name_len];
-                // Find end of this `<{prefix}row ...>` open tag with quote awareness.
-                let open_slice = &bytes[pos..];
-                let mut ti = 1 + raw_name_len;
-                let mut quote = 0u8;
-                let mut open_gt_opt = None;
-                while ti < open_slice.len() {
-                    if quote != 0 {
-                        let Some(qrel) = simd_memchr(quote, &open_slice[ti..]) else {
-                            break;
-                        };
-                        ti += qrel + 1;
-                        quote = 0;
-                    } else {
-                        let Some(trel) = simd_memchr3(b'>', b'"', b'\'', &open_slice[ti..]) else {
-                            break;
-                        };
-                        ti += trel;
-                        let b = open_slice[ti];
-                        if b == b'>' {
-                            open_gt_opt = Some(ti);
-                            break;
-                        }
-                        quote = b;
-                        ti += 1;
-                    }
-                }
-                let Some(open_gt) = open_gt_opt else {
-                    fast_ok = false;
-                    break;
-                };
-                let open_end = pos + open_gt + 1;
-                let row_end = if open_gt >= 1 && bytes[pos + open_gt - 1] == b'/' {
-                    open_end
-                } else {
-                    let Ok(Some(e)) = find_matching_close(bytes, open_end, raw_row_name) else {
-                        fast_ok = false;
-                        break;
-                    };
-                    e
-                };
-                let row_slice = &bytes[pos..row_end];
+                let row_slice = &bytes[start..end];
+                let open_len = open_end - start;
+                let prefix = &row_slice[1..1 + span.prefix_len as usize];
+                scratch.row_cells.clear();
+                scratch.row_styles.clear();
+                scratch.row_non_canon.clear();
                 let saved_lens = (
-                    cells.len(),
-                    styles.len(),
-                    non_canon_xfs.len(),
                     row_layout.row_heights.len(),
                     row_layout.hidden_rows.len(),
                     row_layout.row_levels.len(),
@@ -2109,25 +2093,46 @@ impl Rows {
                 );
                 match try_fast_decode_row(
                     row_slice,
+                    open_len,
+                    span.empty,
                     prefix,
                     table,
                     lookup,
                     col_has_xf,
-                    &mut cells,
-                    &mut styles,
-                    &mut non_canon_xfs,
+                    &mut scratch.row_cells,
+                    &mut scratch.row_styles,
+                    &mut scratch.row_non_canon,
                     &mut row_layout,
                     &mut shared,
                     shared_masters,
                     &mut local.full_calc_on_load,
-                    &mut render_buf,
-                    &mut unesc_f_buf,
-                    &mut unesc_v_buf,
+                    &mut scratch.render_buf,
+                    &mut scratch.unesc_f_buf,
+                    &mut scratch.unesc_v_buf,
                     text_interner,
                 ) {
-                    FastRow::Ok => {}
+                    FastRow::Ok => {
+                        for ((r, c), cell) in scratch.row_cells.drain(..) {
+                            cell_builder.set(r, c, cell);
+                        }
+                        for (k, id) in scratch.row_styles.drain(..) {
+                            style_builder.set(k, id);
+                        }
+                        for (k, raw_xf) in scratch.row_non_canon.drain(..) {
+                            non_canon_builder.set(k, raw_xf);
+                        }
+                    }
                     FastRow::OkNotClean => {
                         had_fallback_row = true;
+                        for ((r, c), cell) in scratch.row_cells.drain(..) {
+                            cell_builder.set(r, c, cell);
+                        }
+                        for (k, id) in scratch.row_styles.drain(..) {
+                            style_builder.set(k, id);
+                        }
+                        for (k, raw_xf) in scratch.row_non_canon.drain(..) {
+                            non_canon_builder.set(k, raw_xf);
+                        }
                     }
                     FastRow::FallbackChunk => {
                         fast_ok = false;
@@ -2135,14 +2140,14 @@ impl Rows {
                     }
                     FastRow::FallbackRow => {
                         had_fallback_row = true;
-                        cells.truncate(saved_lens.0);
-                        styles.truncate(saved_lens.1);
-                        non_canon_xfs.truncate(saved_lens.2);
-                        row_layout.row_heights.truncate(saved_lens.3);
-                        row_layout.hidden_rows.truncate(saved_lens.4);
-                        row_layout.row_levels.truncate(saved_lens.5);
-                        row_layout.row_xfs.truncate(saved_lens.6);
-                        shared.children.truncate(saved_lens.7);
+                        scratch.row_cells.clear();
+                        scratch.row_styles.clear();
+                        scratch.row_non_canon.clear();
+                        row_layout.row_heights.truncate(saved_lens.0);
+                        row_layout.hidden_rows.truncate(saved_lens.1);
+                        row_layout.row_levels.truncate(saved_lens.2);
+                        row_layout.row_xfs.truncate(saved_lens.3);
+                        shared.children.truncate(saved_lens.4);
                         let row_xml = std::str::from_utf8(row_slice)?;
                         let row_shell = parse_section(
                             row_xml,
@@ -2153,23 +2158,42 @@ impl Rows {
                             &mut local,
                             calamine::SheetType::WorkSheet,
                             &mut shared,
-                            Some((&mut cells, &mut styles)),
+                            Some((&mut scratch.row_cells, &mut scratch.row_styles)),
                             chunk.first_row,
                         )?;
                         shell.push_str(&row_shell);
                         row_layout.extend(std::mem::take(&mut local.row_layout));
+                        for ((r, c), cell) in scratch.row_cells.drain(..) {
+                            cell_builder.set(r, c, cell);
+                        }
+                        for (k, id) in scratch.row_styles.drain(..) {
+                            style_builder.set(k, id);
+                        }
+                        if !local.non_canonical_xfs.is_empty() {
+                            let ncx = std::mem::take(&mut local.non_canonical_xfs);
+                            for (k, &raw_xf) in ncx.iter() {
+                                non_canon_builder.set(k, raw_xf);
+                            }
+                        }
                     }
                 }
-                pos = row_end;
+                prev_end = end;
+            }
+            if fast_ok && prev_end < bytes.len() {
+                if let Ok(ws) = std::str::from_utf8(&bytes[prev_end..]) {
+                    shell.push_str(ws);
+                } else {
+                    fast_ok = false;
+                }
             }
             if fast_ok {
                 local.row_layout = row_layout;
                 used_fast = true;
             } else {
                 // Full clean rollback to `parse_section` for the whole chunk.
-                cells.clear();
-                styles.clear();
-                non_canon_xfs.clear();
+                cell_builder = LoadedPagesBuilder::new(hint_rows);
+                style_builder = LoadedStylesBuilder::new(hint_rows);
+                non_canon_builder = LoadedStylesBuilder::new(8);
                 shared = Formulas::default();
                 shell.clear();
                 local = Loaded::empty(name, part);
@@ -2177,6 +2201,8 @@ impl Rows {
         }
 
         if !used_fast {
+            scratch.row_cells.clear();
+            scratch.row_styles.clear();
             let xml = std::str::from_utf8(&chunk.bytes)?;
             shell = parse_section(
                 xml,
@@ -2187,49 +2213,32 @@ impl Rows {
                 &mut local,
                 calamine::SheetType::WorkSheet,
                 &mut shared,
-                Some((&mut cells, &mut styles)),
+                Some((&mut scratch.row_cells, &mut scratch.row_styles)),
                 chunk.first_row,
             )?;
+            for ((r, c), cell) in scratch.row_cells.drain(..) {
+                cell_builder.set(r, c, cell);
+            }
+            for (k, id) in scratch.row_styles.drain(..) {
+                style_builder.set(k, id);
+            }
+            if !local.non_canonical_xfs.is_empty() {
+                let ncx = std::mem::take(&mut local.non_canonical_xfs);
+                for (k, &raw_xf) in ncx.iter() {
+                    non_canon_builder.set(k, raw_xf);
+                }
+            }
         }
 
         let row_layout = std::mem::take(&mut local.row_layout);
-        // When coordinates in the chunk are strictly unique (normal OOXML), reorder cells by
-        // `(page, Reverse(col), Reverse(row))` so the single-threaded merger's `Page::ensure`
-        // allocates each `page.cols` and each 256-slot column `Vec<Cell>` ONCE (zero reallocs).
-        if cells.len() >= 32 {
-            let mut strictly_ordered = true;
-            let mut prev: Option<(u32, u32)> = None;
-            for &((r, c), _) in &cells {
-                if let Some(p) = prev {
-                    if (r, c) <= p {
-                        strictly_ordered = false;
-                        break;
-                    }
-                }
-                prev = Some((r, c));
-            }
-            if strictly_ordered {
-                cells.sort_unstable_by_key(|&((r, c), _)| {
-                    (
-                        r / crate::store::PAGE_ROWS,
-                        std::cmp::Reverse(c),
-                        std::cmp::Reverse(r),
-                    )
-                });
-            }
-        }
-        // Keep styles in ascending `(page, col, row)` order so `StyleColumn::insert` appends in O(1).
-        if styles.len() >= 64 {
-            styles.sort_unstable_by_key(|&(k, _)| (k.row / crate::store::PAGE_ROWS, k.col, k.row));
-        }
-        if non_canon_xfs.len() >= 64 {
-            non_canon_xfs.sort_unstable_by_key(|&(k, _)| (k.row / crate::store::PAGE_ROWS, k.col, k.row));
-        }
+        let cell_pages = cell_builder.finish();
+        let style_pages = style_builder.finish();
+        let non_canon_pages = non_canon_builder.finish();
         Ok(Self {
             local,
-            cells,
-            styles,
-            non_canon_xfs,
+            cell_pages,
+            style_pages,
+            non_canon_pages,
             row_layout,
             shared,
             shell,
@@ -2242,34 +2251,12 @@ impl Rows {
         out.full_calc_on_load |= self.local.full_calc_on_load;
         out.dirty_formulas.extend(self.local.dirty_formulas);
         out.sheet.source_needs_dom_repair |= self.local.sheet.source_needs_dom_repair;
-        for ((r, c), cell) in self.cells {
-            out.sheet.set(r, c, cell);
+        if out.sheet.cells.install_loaded_pages(self.cell_pages) {
+            out.sheet.bump_formula_revision();
         }
-        let mut si = 0usize;
-        while si < self.styles.len() {
-            let (k0, id) = self.styles[si];
-            let col = k0.col;
-            let r1 = k0.row;
-            let mut r2 = r1;
-            si += 1;
-            while si < self.styles.len() {
-                let (kn, idn) = self.styles[si];
-                if kn.col == col && kn.row == r2 + 1 && idn == id {
-                    r2 = kn.row;
-                    si += 1;
-                } else {
-                    break;
-                }
-            }
-            if r2 > r1 {
-                out.sheet.styles.insert_rect(r1, col, r2, col, id);
-            } else {
-                out.sheet.styles.insert(k0, id);
-            }
-        }
-        for (key, raw_xf) in self.non_canon_xfs {
-            out.non_canonical_xfs.insert(key, raw_xf);
-        }
+        out.sheet.styles.install_loaded_pages(self.style_pages);
+        out.non_canonical_xfs
+            .install_loaded_pages(self.non_canon_pages);
         if !self.local.non_canonical_xfs.is_empty() {
             for (key, &raw_xf) in self.local.non_canonical_xfs.iter() {
                 out.non_canonical_xfs.insert(key, raw_xf);
@@ -2279,7 +2266,9 @@ impl Rows {
         out.row_layout.extend(self.row_layout);
         out.sheet.rich.extend(self.local.sheet.rich);
         out.sheet.arrays.extend(self.local.sheet.arrays);
-        out.sheet.declared_dynamic_formulas.extend(self.local.sheet.declared_dynamic_formulas);
+        out.sheet
+            .declared_dynamic_formulas
+            .extend(self.local.sheet.declared_dynamic_formulas);
         out.sheet.spill_shapes.extend(self.local.sheet.spill_shapes);
         for p in self.local.diag.problems {
             if !out.diag.problems.iter().any(|old| old.what == p.what) {
@@ -2298,10 +2287,6 @@ impl Rows {
     }
 }
 
-enum NonRowPiece {
-    Shell(String),
-}
-
 enum StreamItem {
     RowChunk(Chunk),
     Shell(String),
@@ -2311,6 +2296,7 @@ fn scan_worksheet_stream<R: Read>(
     input: R,
     chunk_size: usize,
     col_has_xf_out: &RwLock<Vec<bool>>,
+    has_col_xf: &AtomicBool,
     mut emit: impl FnMut(StreamItem) -> Result<()>,
 ) -> Result<()> {
     let mut sb = StreamBuf::new(input);
@@ -2329,7 +2315,11 @@ fn scan_worksheet_stream<R: Read>(
 
     loop {
         let rel = loop {
-            if let Some(p) = simd_memchr(b'<', sb.rem()) {
+            let rem = sb.rem();
+            if rem.first() == Some(&b'<') {
+                break Some(0);
+            }
+            if let Some(p) = simd_memchr(b'<', rem) {
                 break Some(p);
             }
             if sb.rem().is_empty() {
@@ -2343,6 +2333,9 @@ fn scan_worksheet_stream<R: Read>(
                 ensure!(text.trim().is_empty(), "工作表存在根外内容");
             } else if in_data {
                 if !chunk.bytes.is_empty() {
+                    if !sb.rem().iter().all(|&b| is_xml_ws(b)) {
+                        chunk.has_non_ws_gaps = true;
+                    }
                     chunk.bytes.extend_from_slice(sb.rem());
                 } else if !text.trim().is_empty() {
                     anyhow::bail!("sheetData 含非法文本");
@@ -2365,6 +2358,9 @@ fn scan_worksheet_stream<R: Read>(
                 ensure!(lead.trim().is_empty(), "工作表存在根外内容");
             } else if in_data {
                 if !chunk.bytes.is_empty() {
+                    if !lead_bytes.iter().all(|&b| is_xml_ws(b)) {
+                        chunk.has_non_ws_gaps = true;
+                    }
                     chunk.bytes.extend_from_slice(lead_bytes);
                 } else {
                     ensure!(lead.trim().is_empty(), "sheetData 含非法文本");
@@ -2394,6 +2390,7 @@ fn scan_worksheet_stream<R: Read>(
                 let slice = &sb.buf[sb.pos..end];
                 let s = std::str::from_utf8(slice)?;
                 if in_data && !chunk.bytes.is_empty() {
+                    chunk.has_non_ws_gaps = true;
                     chunk.bytes.extend_from_slice(slice);
                 } else {
                     let s = s.to_owned();
@@ -2407,12 +2404,13 @@ fn scan_worksheet_stream<R: Read>(
                 // Fast zero-allocation branch for `<row>` / `<p:row>` inside `<sheetData>`.
                 if opened && !closed && in_data && local_tag_name(&sb.buf[name_start..name_end]) == b"row" {
                     let rel_end = end - sb.pos;
+                    let raw_len = name_end - name_start;
+                    let prefix_len = raw_len - 3;
                     let r_idx = extract_row_attr(&sb.buf[sb.pos..end])?.unwrap_or(next_row);
                     next_row = r_idx.saturating_add(1);
                     let rel_row_end = if empty {
                         rel_end
                     } else {
-                        let raw_len = name_end - name_start;
                         let mut raw_stack = [0u8; 32];
                         let raw_heap;
                         let raw_target: &[u8] = if raw_len <= raw_stack.len() {
@@ -2437,8 +2435,26 @@ fn scan_worksheet_stream<R: Read>(
                     if chunk.bytes.is_empty() {
                         chunk.first_row = r_idx;
                         chunk.bytes.reserve(chunk_size.saturating_add(65536));
+                        chunk.rows.reserve(512);
                     }
+                    let chunk_row_start = chunk.bytes.len();
                     chunk.bytes.extend_from_slice(&sb.buf[sb.pos..row_end]);
+                    if let (Ok(start), Ok(open_end), Ok(end), Ok(plen)) = (
+                        u32::try_from(chunk_row_start),
+                        u32::try_from(chunk_row_start + rel_end),
+                        u32::try_from(chunk_row_start + rel_row_end),
+                        u16::try_from(prefix_len),
+                    ) {
+                        chunk.rows.push(RowSpan {
+                            start,
+                            open_end,
+                            end,
+                            prefix_len: plen,
+                            empty,
+                        });
+                    } else {
+                        chunk.has_non_ws_gaps = true;
+                    }
                     sb.pos = row_end;
                     if chunk.bytes.len() >= chunk_size
                         && (next_row % crate::store::PAGE_ROWS == 0
@@ -2486,6 +2502,9 @@ fn scan_worksheet_stream<R: Read>(
                         let s = std::str::from_utf8(&sb.buf[sb.pos..elem_end])?.to_owned();
                         if !in_data && local == b"cols" {
                             record_col_xfs(&s, col_has_xf_out);
+                            if !col_has_xf_out.read().unwrap().is_empty() {
+                                has_col_xf.store(true, Ordering::Release);
+                            }
                         }
                         flush_chunk(&mut chunk, &mut emit)?;
                         emit(StreamItem::Shell(s))?;
@@ -2634,6 +2653,34 @@ pub(super) fn worksheet(
     worksheet_with_styles(input, table, None, out, workers, chunk_size)
 }
 
+/// Wraps a non-`Send`/`Sync` reader strictly accessed on its creating thread (`tid == 0`)
+/// inside `crate::formula::pool::run_parallel`.
+struct OwnerThreadOnly<T> {
+    owner: std::thread::ThreadId,
+    inner: std::cell::RefCell<Option<T>>,
+}
+
+// Safety: `take()` enforces at runtime that `inner` is ONLY accessed on `owner`, and
+// `run_parallel` joins all helper threads before `OwnerThreadOnly` can be dropped.
+unsafe impl<T> Sync for OwnerThreadOnly<T> {}
+
+impl<T> OwnerThreadOnly<T> {
+    fn new(val: T) -> Self {
+        Self {
+            owner: std::thread::current().id(),
+            inner: std::cell::RefCell::new(Some(val)),
+        }
+    }
+
+    fn take(&self) -> T {
+        assert_eq!(std::thread::current().id(), self.owner);
+        self.inner
+            .borrow_mut()
+            .take()
+            .expect("OwnerThreadOnly::take called more than once")
+    }
+}
+
 pub(super) fn worksheet_with_styles(
     input: impl Read,
     table: &Strings,
@@ -2645,33 +2692,62 @@ pub(super) fn worksheet_with_styles(
     let mut shared = Formulas::default();
     let mut shell = String::new();
     let col_has_xf = RwLock::new(Vec::<bool>::new());
+    let has_col_xf = AtomicBool::new(false);
     let shared_masters = RwLock::new(SharedMasters::default());
     let name = out.sheet.name.clone();
     let part = out.sheet.source_part.clone().unwrap_or_default();
 
+    let decode_chunk = |chunk: Chunk,
+                        text_interner: &mut FastTextInterner,
+                        scratch: &mut WorkerScratch|
+     -> Result<Rows> {
+        if has_col_xf.load(Ordering::Acquire) {
+            let cols = col_has_xf.read().unwrap();
+            Rows::decode(
+                chunk,
+                table,
+                style_lookup,
+                &cols,
+                &shared_masters,
+                &name,
+                &part,
+                text_interner,
+                scratch,
+            )
+        } else {
+            Rows::decode(
+                chunk,
+                table,
+                style_lookup,
+                &[],
+                &shared_masters,
+                &name,
+                &part,
+                text_interner,
+                scratch,
+            )
+        }
+    };
+
     if workers <= 1 {
         let mut text_interner = FastTextInterner::new();
-        scan_worksheet_stream(input, chunk_size.max(1), &col_has_xf, |item| match item {
-            StreamItem::RowChunk(chunk) => {
-                let cols = col_has_xf.read().unwrap();
-                let rows = Rows::decode(
-                    chunk,
-                    table,
-                    style_lookup,
-                    &cols,
-                    &shared_masters,
-                    &name,
-                    &part,
-                    &mut text_interner,
-                )?;
-                drop(cols);
-                rows.append(out, &mut shared, &mut shell)
-            }
-            StreamItem::Shell(s) => {
-                shell.push_str(&s);
-                Ok(())
-            }
-        })?;
+        let mut scratch = WorkerScratch::new();
+        scan_worksheet_stream(
+            input,
+            chunk_size.max(1),
+            &col_has_xf,
+            &has_col_xf,
+            |item| match item {
+                StreamItem::RowChunk(chunk) => {
+                    let rows = decode_chunk(chunk, &mut text_interner, &mut scratch)?;
+                    rows.append(out, &mut shared, &mut shell)
+                }
+                StreamItem::Shell(s) => {
+                    shell.push_str(&s);
+                    Ok(())
+                }
+            },
+        )?;
         if out.all_rows_clean {
             out.clean_shell = collapse_empty_sheet_data(&shell).map(std::sync::Arc::from);
         }
@@ -2681,101 +2757,184 @@ pub(super) fn worksheet_with_styles(
 
     enum OrderedEvent {
         Rows(Result<Rows>),
-        Shell(NonRowPiece),
+        Shell(String),
+    }
+
+    struct WorkQueue {
+        pending: VecDeque<(usize, Chunk)>,
+        done: bool,
+        failed: bool,
+    }
+
+    struct DoneGuard<'a> {
+        mu: &'a Mutex<WorkQueue>,
+        cv: &'a Condvar,
+    }
+
+    impl Drop for DoneGuard<'_> {
+        fn drop(&mut self) {
+            let mut q = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            q.done = true;
+            self.cv.notify_all();
+        }
     }
 
     let worker_count = workers.max(2);
-    let (tx_work, rx_work) = mpsc::sync_channel::<(usize, Chunk)>(worker_count * 2);
-    let rx_work = Mutex::new(rx_work);
-    let (tx_done, rx_done) = mpsc::sync_channel::<(usize, OrderedEvent)>(worker_count * 3);
-    let (name_ref, part_ref) = (name.as_str(), part.as_str());
+    let work_mu = Mutex::new(WorkQueue {
+        pending: VecDeque::with_capacity(worker_count * 2),
+        done: false,
+        failed: false,
+    });
+    let work_cv = Condvar::new();
+    let helpers_started = AtomicUsize::new(0);
+    let completed: Mutex<Vec<(usize, OrderedEvent)>> = Mutex::new(Vec::new());
+    let scan_res_slot: Mutex<Option<Result<()>>> = Mutex::new(None);
+    let input_owner = OwnerThreadOnly::new(input);
+    let chunk_bytes = chunk_size.max(1);
 
-    std::thread::scope(|pool| -> Result<()> {
-        for _ in 0..worker_count {
-            let rx_work = &rx_work;
-            let tx_done = tx_done.clone();
-            let col_has_xf = &col_has_xf;
-            let shared_masters = &shared_masters;
-            pool.spawn(move || {
-                let mut text_interner = FastTextInterner::new();
-                loop {
-                    let next = rx_work.lock().unwrap().recv();
-                    let Ok((seq, chunk)) = next else { break };
-                    let cols = col_has_xf.read().unwrap();
-                    let res = Rows::decode(
-                        chunk,
-                        table,
-                        style_lookup,
-                        &cols,
-                        shared_masters,
-                        name_ref,
-                        part_ref,
-                        &mut text_interner,
-                    );
-                    drop(cols);
-                    if tx_done.send((seq, OrderedEvent::Rows(res))).is_err() {
-                        break;
+    // Reuse the persistent `formula::pool` instead of spawning fresh OS threads per worksheet.
+    // `tid == 0` streams/slices `input` on the caller thread, pushes bounded chunks for persistent
+    // helpers, and decodes inline under backpressure (or when 0 helpers join), so this pipeline
+    // is deadlock-free regardless of how many helpers the shared `parallel_budget` grants.
+    crate::formula::pool::run_parallel(worker_count.saturating_add(1), |tid| {
+        let mut text_interner = FastTextInterner::new();
+        let mut scratch = WorkerScratch::new();
+        if tid == 0 {
+            let reader = input_owner.take();
+            let done_guard = DoneGuard {
+                mu: &work_mu,
+                cv: &work_cv,
+            };
+            let mut seq = 0usize;
+            let scan_res = scan_worksheet_stream(
+                reader,
+                chunk_bytes,
+                &col_has_xf,
+                &has_col_xf,
+                |item| {
+                    let cur = seq;
+                    seq += 1;
+                    match item {
+                        StreamItem::RowChunk(chunk) => {
+                            let inline = {
+                                let mut q = work_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                if q.failed {
+                                    return Err(anyhow::anyhow!("行块工作线程提前退出"));
+                                }
+                                let active = helpers_started.load(Ordering::Relaxed);
+                                let cap = if active > 0 { (active * 2).max(4) } else { 2 };
+                                if q.pending.len() < cap {
+                                    q.pending.push_back((cur, chunk));
+                                    work_cv.notify_one();
+                                    None
+                                } else {
+                                    Some(chunk)
+                                }
+                            };
+                            if let Some(chunk) = inline {
+                                let res = decode_chunk(chunk, &mut text_interner, &mut scratch);
+                                let is_err = res.is_err();
+                                if is_err {
+                                    let mut q = work_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    q.failed = true;
+                                    work_cv.notify_all();
+                                }
+                                completed
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((cur, OrderedEvent::Rows(res)));
+                                if is_err {
+                                    return Err(anyhow::anyhow!("行块工作线程提前退出"));
+                                }
+                            }
+                        }
+                        StreamItem::Shell(s) => {
+                            completed
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((cur, OrderedEvent::Shell(s)));
+                        }
                     }
+                    Ok(())
+                },
+            );
+            *scan_res_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(scan_res);
+            drop(done_guard);
+
+            // Help drain any tail chunks remaining in the queue (also handles 0-helper fallback).
+            loop {
+                let next = {
+                    let mut q = work_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.failed {
+                        None
+                    } else {
+                        q.pending.pop_front()
+                    }
+                };
+                let Some((seq, chunk)) = next else { break };
+                let res = decode_chunk(chunk, &mut text_interner, &mut scratch);
+                if res.is_err() {
+                    let mut q = work_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    q.failed = true;
+                    work_cv.notify_all();
                 }
-            });
+                completed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((seq, OrderedEvent::Rows(res)));
+            }
+        } else {
+            helpers_started.fetch_add(1, Ordering::Relaxed);
+            loop {
+                let next = {
+                    let mut q = work_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if q.failed {
+                            break None;
+                        }
+                        if let Some(job) = q.pending.pop_front() {
+                            break Some(job);
+                        }
+                        if q.done {
+                            break None;
+                        }
+                        q = work_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some((seq, chunk)) = next else { break };
+                let res = decode_chunk(chunk, &mut text_interner, &mut scratch);
+                if res.is_err() {
+                    let mut q = work_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    q.failed = true;
+                    work_cv.notify_all();
+                }
+                completed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((seq, OrderedEvent::Rows(res)));
+            }
         }
+    });
 
-        let tx_shell = tx_done.clone();
-        drop(tx_done);
-
-        // Merger runs concurrently on a dedicated scoped thread while the current thread
-        // streams `input: impl Read` (which does not need to be `Send`).
-        let merger = pool.spawn(move || -> Result<(Loaded, Formulas, String)> {
-            let mut merged = Loaded::empty(name_ref, part_ref);
-            let mut formulas = Formulas::default();
-            let mut merged_shell = String::new();
-            let mut pending: BTreeMap<usize, OrderedEvent> = BTreeMap::new();
-            let mut next_seq = 0usize;
-            while let Ok((seq, ev)) = rx_done.recv() {
-                pending.insert(seq, ev);
-                while let Some(ready) = pending.remove(&next_seq) {
-                    next_seq += 1;
-                    match ready {
-                        OrderedEvent::Rows(res) => {
-                            res?.append(&mut merged, &mut formulas, &mut merged_shell)?;
-                        }
-                        OrderedEvent::Shell(NonRowPiece::Shell(s)) => {
-                            merged_shell.push_str(&s);
-                        }
-                    }
-                }
+    let mut done_events = completed.into_inner().unwrap();
+    done_events.sort_unstable_by_key(|(seq, _)| *seq);
+    let mut merged = Loaded::empty(&name, &part);
+    let mut formulas = Formulas::default();
+    let mut merged_shell = String::new();
+    for (_, ev) in done_events {
+        match ev {
+            OrderedEvent::Rows(res) => {
+                res?.append(&mut merged, &mut formulas, &mut merged_shell)?;
             }
-            Ok((merged, formulas, merged_shell))
-        });
-
-        let mut seq = 0usize;
-        let scan_res = scan_worksheet_stream(input, chunk_size.max(1), &col_has_xf, |item| {
-            let cur = seq;
-            seq += 1;
-            match item {
-                StreamItem::RowChunk(chunk) => {
-                    tx_work.send((cur, chunk)).map_err(|_| anyhow::anyhow!("行块工作线程提前退出"))?;
-                }
-                StreamItem::Shell(s) => {
-                    tx_shell
-                        .send((cur, OrderedEvent::Shell(NonRowPiece::Shell(s))))
-                        .map_err(|_| anyhow::anyhow!("行块归并线程提前退出"))?;
-                }
+            OrderedEvent::Shell(s) => {
+                merged_shell.push_str(&s);
             }
-            Ok(())
-        });
-        drop(tx_work);
-        drop(tx_shell);
-
-        let join_res = merger
-            .join()
-            .map_err(|_| anyhow::anyhow!("行块归并线程异常退出"))?;
-        let (merged, formulas, merged_shell) = join_res?;
-        *out = merged;
-        shared = formulas;
-        shell = merged_shell;
-        scan_res
-    })?;
+        }
+    }
+    *out = merged;
+    shared = formulas;
+    shell = merged_shell;
+    scan_res_slot.into_inner().unwrap().unwrap_or(Ok(()))?;
 
     if out.all_rows_clean {
         out.clean_shell = collapse_empty_sheet_data(&shell).map(std::sync::Arc::from);
@@ -2914,5 +3073,316 @@ mod tests {
             out.sheet.value(0, 3),
             crate::Value::Error(crate::formula::ErrKind::Div0)
         );
+    }
+
+    fn make_test_style_lookup(styles_xml: &str) -> (super::super::ParsedStylesBook, crate::style::StyleTable, std::collections::HashMap<u16, u16>) {
+        let parsed = super::super::ParsedStylesBook::parse_xml(styles_xml, None).unwrap();
+        let mut table = crate::style::StyleTable::default();
+        let mut ids = std::collections::HashMap::new();
+        for xf in 0..parsed.xf_count() as u16 {
+            let id = parsed.intern_xf(&mut table, xf);
+            ids.insert(xf, id);
+        }
+        (parsed, table, ids)
+    }
+
+    fn assert_loaded_bit_for_bit_eq(a: &Loaded, b: &Loaded, label: &str) {
+        assert_eq!(a.sheet.len(), b.sheet.len(), "{label}: len");
+        assert_eq!(a.sheet.used_bounds(), b.sheet.used_bounds(), "{label}: used_bounds");
+        assert_eq!(a.sheet.cells().formula_count(), b.sheet.cells().formula_count(), "{label}: formula_count");
+        assert_eq!(a.sheet.cells().has_formulas(), b.sheet.cells().has_formulas(), "{label}: has_formulas");
+        let a_cells: Vec<_> = a.sheet.iter().map(|(k, c)| (k, c.into_owned())).collect();
+        let b_cells: Vec<_> = b.sheet.iter().map(|(k, c)| (k, c.into_owned())).collect();
+        assert_eq!(a_cells.len(), b_cells.len(), "{label}: iter len");
+        for ((ka, ca), (kb, cb)) in a_cells.iter().zip(b_cells.iter()) {
+            assert_eq!(ka, kb, "{label}: coord mismatch");
+            assert_eq!(ca.formula, cb.formula, "{label}: formula mismatch at {ka:?}");
+            match (&ca.value, &cb.value) {
+                (crate::Value::Number(na), crate::Value::Number(nb)) => {
+                    assert_eq!(na.to_bits(), nb.to_bits(), "{label}: f64 bits at {ka:?}");
+                }
+                (va, vb) => assert_eq!(va, vb, "{label}: value mismatch at {ka:?}"),
+            }
+        }
+        assert_eq!(a.sheet.styles.len(), b.sheet.styles.len(), "{label}: styles len");
+        assert_eq!(a.sheet.styles, b.sheet.styles, "{label}: styles eq");
+        assert_eq!(a.non_canonical_xfs, b.non_canonical_xfs, "{label}: non_canonical_xfs");
+        assert_eq!(a.sheet.rich, b.sheet.rich, "{label}: rich");
+        assert_eq!(a.sheet.arrays, b.sheet.arrays, "{label}: arrays");
+        assert_eq!(
+            a.sheet.declared_dynamic_formulas, b.sheet.declared_dynamic_formulas,
+            "{label}: declared_dynamic_formulas"
+        );
+        assert_eq!(a.sheet.spill_shapes, b.sheet.spill_shapes, "{label}: spill_shapes");
+        assert_eq!(a.row_layout.row_heights, b.row_layout.row_heights, "{label}: row_heights");
+        assert_eq!(a.row_layout.hidden_rows, b.row_layout.hidden_rows, "{label}: hidden_rows");
+        assert_eq!(a.row_layout.row_levels, b.row_layout.row_levels, "{label}: row_levels");
+        assert_eq!(a.row_layout.row_xfs, b.row_layout.row_xfs, "{label}: row_xfs");
+        assert_eq!(a.dirty_formulas, b.dirty_formulas, "{label}: dirty_formulas");
+        assert_eq!(a.full_calc_on_load, b.full_calc_on_load, "{label}: full_calc_on_load");
+    }
+
+    #[test]
+    fn direct_page_parallel_load_matches_serial_bit_for_bit_all_ooxml_features() {
+        // Style book with XF 0 (default), XF 1 (bold), XF 2 (duplicate bold -> non-canonical!), XF 3 (italic).
+        let styles_xml = concat!(
+            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<fonts count="3"><font><sz val="11"/><name val="Calibri"/></font>"#,
+            r#"<font><b/><sz val="11"/><name val="Calibri"/></font>"#,
+            r#"<font><i/><sz val="11"/><name val="Calibri"/></font></fonts>"#,
+            r#"<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>"#,
+            r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
+            r#"<cellXfs count="4">"#,
+            r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>"#,
+            r#"<xf numFmtId="0" fontId="1" fillId="0" borderId="0"/>"#,
+            r#"<xf numFmtId="0" fontId="1" fillId="0" borderId="0"/>"#,
+            r#"<xf numFmtId="0" fontId="2" fillId="0" borderId="0"/>"#,
+            r#"</cellXfs></styleSheet>"#
+        );
+        let (parsed, st, ids) = make_test_style_lookup(styles_xml);
+        let lookup = StyleLookup::new(st, ids, &parsed);
+
+        // Shared string table with plain SST entries + a rich SST item (index 2).
+        let sst_xml = concat!(
+            r#"<sst count="4" uniqueCount="4">"#,
+            r#"<si><t>DeptA</t></si>"#,
+            r#"<si><t>DeptB</t></si>"#,
+            r#"<si><r><rPr><b/></rPr><t>Bold</t></r><r><t>Tail</t></r></si>"#,
+            r#"<si><t xml:space="preserve"> spaced </t></si>"#,
+            r#"</sst>"#
+        );
+        let mut table = Strings::default();
+        string_table(sst_xml.as_bytes(), &mut table).unwrap();
+        table.dynamic.insert(1);
+
+        // Build 600-row worksheet spanning 3 pages (0..256, 256..512, 512..600) with every feature.
+        let mut xml = String::from(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="4" max="4" style="1"/></cols><sheetData>"#,
+        );
+        for row in 1..=600u32 {
+            let row_attrs = match row {
+                1 => r#" r="1" ht="24" customHeight="1""#,
+                2 => r#" r="2" hidden="1" outlineLevel="2" s="3""#,
+                _ => "",
+            };
+            if row_attrs.is_empty() {
+                xml.push_str(&format!(r#"<row r="{row}">"#));
+            } else {
+                xml.push_str(&format!("<row{row_attrs}>"));
+            }
+            // Col A: uniform style XF=1 across all 600 rows, numbers including -0.0 and scientific
+            let val_a = match row {
+                1 => "-0.0".to_owned(),
+                2 => "1.25e-4".to_owned(),
+                _ => format!("{}.5", row),
+            };
+            xml.push_str(&format!(r#"<c r="A{row}" s="1"><v>{val_a}</v></c>"#));
+
+            // Col B: SST strings (including rich SST on row 5 and preserved spaces on row 6)
+            let sst_i = match row {
+                5 => 2,
+                6 => 3,
+                _ => (row % 2) as usize,
+            };
+            xml.push_str(&format!(r#"<c r="B{row}" t="s"><v>{sst_i}</v></c>"#));
+
+            // Col C: shared formula with master at row 1 (covering C1:C300) and late master at row 600 (covering C301:C600)
+            let f_c = if row == 1 {
+                r#"<f t="shared" si="0" ref="C1:C300">A1*2</f>"#
+            } else if row <= 300 {
+                r#"<f t="shared" si="0"/>"#
+            } else if row == 600 {
+                r#"<f t="shared" si="1" ref="C301:C600">A600+10</f>"#
+            } else {
+                r#"<f t="shared" si="1"/>"#
+            };
+            xml.push_str(&format!(r#"<c r="C{row}">{f_c}<v>{row}</v></c>"#));
+
+            // Col D: column has XF -> explicit s="0" overrides on even rows, non-canonical XF=2 on odd rows, blank styled cells
+            if row % 2 == 0 {
+                xml.push_str(&format!(r#"<c r="D{row}" s="0"/>"#));
+            } else if row % 3 == 0 {
+                xml.push_str(&format!(r#"<c r="D{row}" s="2"></c>"#));
+            } else {
+                xml.push_str(&format!(r#"<c r="D{row}" s="2" t="b"><v>{}</v></c>"#, row % 2));
+            }
+
+            // Col E: inline strings (plain + preserve + rich), dates, errors, CSE array, dynamic array, cross-sheet formula
+            match row {
+                1 => xml.push_str(r#"<c r="E1" t="inlineStr"><is><t>plain &amp; inline</t></is></c>"#),
+                2 => xml.push_str(r#"<c r="E2" t="inlineStr"><is><t xml:space="preserve">  keep  </t></is></c>"#),
+                3 => xml.push_str(r#"<c r="E3" t="inlineStr"><is><r><rPr><i/></rPr><t>Rich</t></r><r><t>Inline</t></r></is></c>"#),
+                4 => xml.push_str(r#"<c r="E4" t="d"><v>2026-01-15</v></c>"#),
+                5 => xml.push_str(r#"<c r="E5" t="e"><v>#DIV/0!</v></c>"#),
+                6 => xml.push_str(r#"<c r="E6"><f t="array" ref="E6:E7">SUM(A1:A5)</f><v>15</v></c>"#),
+                8 => xml.push_str(r#"<c r="E8" cm="1"><f t="array" ref="E8:E9">A1:A2</f><v>1</v></c>"#),
+                9 => xml.push_str(r#"<c r="E9"><v>2</v></c>"#),
+                10 => xml.push_str(r#"<c r="E10"><f>Sheet2!A1+5</f><v>5</v></c>"#),
+                _ => {}
+            }
+            xml.push_str("</row>\n");
+        }
+        xml.push_str("</sheetData></worksheet>");
+
+        let mut serial = Loaded::empty("Sheet1", "xl/worksheets/sheet1.xml");
+        let serial_shell = super::super::parse(
+            &xml,
+            &table,
+            Some(&lookup),
+            &mut serial,
+            calamine::SheetType::WorkSheet,
+        )
+        .unwrap();
+
+        for (label, workers, chunk_size) in [
+            ("stream-serial-small-chunks", 1usize, 512usize),
+            ("stream-parallel-small-chunks", 4usize, 512usize),
+            ("stream-parallel-page-aligned", 4usize, 64 * 1024usize),
+        ] {
+            let mut got = Loaded::empty("Sheet1", "xl/worksheets/sheet1.xml");
+            let got_shell = worksheet_with_styles(
+                xml.as_bytes(),
+                &table,
+                Some(&lookup),
+                &mut got,
+                workers,
+                chunk_size,
+            )
+            .unwrap();
+            assert_eq!(got_shell, serial_shell, "{label}: shell");
+            assert_loaded_bit_for_bit_eq(&got, &serial, label);
+            // Verify uniform style page compression on col A (pages 0 and 1 are full 256 rows).
+            assert!(got.sheet.styles.uniform_page_count() >= 2, "{label}: uniform styles");
+            // Verify non-canonical XF=2 was tracked cleanly.
+            assert!(!got.non_canonical_xfs.is_empty(), "{label}: non_canonical_xfs populated");
+        }
+    }
+
+    #[test]
+    fn out_of_order_rows_duplicate_coords_and_formula_count_cache_invariants() {
+        let styles_xml = concat!(
+            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>"#,
+            r#"<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>"#,
+            r#"<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>"#,
+            r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
+            r#"<cellXfs count="2">"#,
+            r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>"#,
+            r#"<xf numFmtId="0" fontId="1" fillId="0" borderId="0"/>"#,
+            r#"</cellXfs></styleSheet>"#
+        );
+        let (parsed, st, ids) = make_test_style_lookup(styles_xml);
+        let lookup = StyleLookup::new(st, ids, &parsed);
+        let table = Strings::default();
+
+        // 1) Pure formula-free clean sheet: verifies `has_formulas() == false`, `formula_count() == 0`,
+        //    exact `used_bounds()`, and `clean_shell` capture.
+        let mut clean_xml = String::from("<worksheet><sheetData>");
+        for row in 1..=600u32 {
+            clean_xml.push_str(&format!(
+                r#"<row r="{row}"><c r="A{row}"><v>{row}</v></c><c r="B{row}" t="inlineStr"><is><t>R{}</t></is></c></row>"#,
+                row % 16
+            ));
+        }
+        clean_xml.push_str("</sheetData></worksheet>");
+        let mut clean_out = Loaded::empty("Clean", "xl/worksheets/sheet1.xml");
+        worksheet_with_styles(
+            clean_xml.as_bytes(),
+            &table,
+            Some(&lookup),
+            &mut clean_out,
+            4,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(clean_out.sheet.len(), 1200);
+        assert_eq!(clean_out.sheet.used_bounds(), Some((0, 0, 599, 1)));
+        assert!(!clean_out.sheet.cells().has_formulas());
+        assert_eq!(clean_out.sheet.cells().formula_count(), 0);
+        assert!(clean_out.all_rows_clean);
+        assert!(clean_out.clean_shell.is_some());
+
+        // 2) Out-of-order rows + duplicate coordinates spanning across chunks (formula <-> number overwrites, style overrides).
+        let ooo_xml = concat!(
+            "<worksheet><sheetData>",
+            r#"<row r="300"><c r="A300" s="1"><f>1+2</f><v>3</v></c><c r="B300"><v>10</v></c></row>"#,
+            r#"<row r="1"><c r="A1" s="1"><v>100</v></c><c r="A1" s="0"><v>200</v></c></row>"#,
+            r#"<row r="520"><c r="C520"><f>A1+B300</f><v>210</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>5</v></c></row>"#,
+            r#"<row r="300"><c r="A300" s="0"><v>999</v></c><c r="B300"><f>A1*2</f><v>400</v></c></row>"#,
+            r#"<row r="1"><c r="A1"><v>300</v></c></row>"#,
+            "</sheetData></worksheet>"
+        );
+        let mut serial = Loaded::empty("Ooo", "xl/worksheets/sheet1.xml");
+        super::super::parse(
+            ooo_xml,
+            &table,
+            Some(&lookup),
+            &mut serial,
+            calamine::SheetType::WorkSheet,
+        )
+        .unwrap();
+        for (label, workers, chunk_size) in [
+            ("ooo-serial-tiny", 1usize, 64usize),
+            ("ooo-parallel-tiny", 4usize, 64usize),
+        ] {
+            let mut got = Loaded::empty("Ooo", "xl/worksheets/sheet1.xml");
+            worksheet_with_styles(
+                ooo_xml.as_bytes(),
+                &table,
+                Some(&lookup),
+                &mut got,
+                workers,
+                chunk_size,
+            )
+            .unwrap();
+            assert_loaded_bit_for_bit_eq(&got, &serial, label);
+            assert_eq!(got.sheet.value(0, 0), crate::Value::Number(300.0));
+            assert_eq!(got.sheet.value(299, 0), crate::Value::Number(999.0));
+            assert_eq!(got.sheet.get(299, 0).unwrap().formula, None);
+            assert_eq!(got.sheet.get(299, 1).unwrap().formula.as_deref(), Some("=A1*2"));
+            assert_eq!(got.sheet.cells().formula_count(), 2);
+        }
+    }
+
+    #[test]
+    fn find_matching_close_handles_bang_in_formulas_errors_and_comments() {
+        // `!` inside error literals, cross-sheet formulas, and text must not break single-pass scan.
+        let normal = br#"<row r="1"><c r="A1" t="e"><v>#DIV/0!</v></c><c r="B1"><f>Sheet2!A1+1</f><v>2</v></c><c r="C1" t="inlineStr"><is><t>Wow!</t></is></c></row><row r="2"/>"#;
+        let open_end = normal.iter().position(|&b| b == b'>').unwrap() + 1;
+        let end = find_matching_close(normal, open_end, b"row").unwrap().unwrap();
+        assert_eq!(&normal[..end], &normal[..normal.len() - br#"<row r="2"/>"#.len()]);
+
+        // Comments and CDATA containing `</row>` must NOT prematurely terminate the row.
+        let commented = br#"<row r="1"><!-- fake </row> --><c r="A1"><v>7</v></c></row><row r="2"/>"#;
+        let c_open = commented.iter().position(|&b| b == b'>').unwrap() + 1;
+        let c_end = find_matching_close(commented, c_open, b"row").unwrap().unwrap();
+        assert_eq!(&commented[..c_end], &commented[..commented.len() - br#"<row r="2"/>"#.len()]);
+
+        let cdata = br#"<row r="1"><c r="A1" t="inlineStr"><is><t><![CDATA[a</row>b]]></t></is></c></row>"#;
+        let d_open = cdata.iter().position(|&b| b == b'>').unwrap() + 1;
+        let d_end = find_matching_close(cdata, d_open, b"row").unwrap().unwrap();
+        assert_eq!(d_end, cdata.len());
+    }
+
+    #[test]
+    fn parallel_pool_nested_inside_formula_pool_completes_without_deadlock() {
+        let mut xml = String::from("<worksheet><sheetData>");
+        for row in 1..=300u32 {
+            xml.push_str(&format!(
+                r#"<row r="{row}"><c r="A{row}"><v>{row}</v></c></row>"#
+            ));
+        }
+        xml.push_str("</sheetData></worksheet>");
+        let table = Strings::default();
+        let results: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        crate::formula::pool::run_parallel(2, |_| {
+            let mut out = Loaded::empty("Nested", "xl/worksheets/sheet1.xml");
+            worksheet(xml.as_bytes(), &table, &mut out, 4, 256).unwrap();
+            assert_eq!(out.sheet.len(), 300);
+            assert_eq!(out.sheet.value(299, 0), crate::Value::Number(300.0));
+            results.lock().unwrap().push(out.sheet.len());
+        });
+        assert!(!results.into_inner().unwrap().is_empty());
     }
 }
