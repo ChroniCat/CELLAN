@@ -1,7 +1,236 @@
 use crate::Workbook;
 use anyhow::{Context, Result};
-use std::io;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+const CONFLICT_ERR: &str = "其他进程已修改或移走保存目标，请重新选择文件";
+
+/// Lightweight file metadata captured on the UI thread without reading file contents.
+/// Verified on the save worker thread right before and after streaming SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeferredFileSnapshot {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(windows)]
+    volume_serial: Option<u32>,
+    #[cfg(windows)]
+    index_high: u32,
+    #[cfg(windows)]
+    index_low: u32,
+    #[cfg(windows)]
+    creation_high: u32,
+    #[cfg(windows)]
+    creation_low: u32,
+    #[cfg(windows)]
+    write_high: u32,
+    #[cfg(windows)]
+    write_low: u32,
+}
+
+impl DeferredFileSnapshot {
+    fn matches(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            if self.volume_serial.is_some()
+                && other.volume_serial.is_some()
+                && (self.volume_serial != other.volume_serial
+                    || self.index_high != other.index_high
+                    || self.index_low != other.index_low)
+            {
+                return false;
+            }
+            self.creation_high == other.creation_high
+                && self.creation_low == other.creation_low
+                && self.write_high == other.write_high
+                && self.write_low == other.write_low
+        }
+        #[cfg(not(windows))]
+        {
+            self.modified == other.modified
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_snapshot_from_handle(file: &File) -> Option<DeferredFileSnapshot> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    if (info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return None;
+    }
+    let len = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+    let has_index =
+        info.volume_serial_number != 0 || info.file_index_high != 0 || info.file_index_low != 0;
+    Some(DeferredFileSnapshot {
+        len,
+        modified: file.metadata().ok().and_then(|m| m.modified().ok()),
+        volume_serial: has_index.then_some(info.volume_serial_number),
+        index_high: info.file_index_high,
+        index_low: info.file_index_low,
+        creation_high: info.creation_time.high,
+        creation_low: info.creation_time.low,
+        write_high: info.last_write_time.high,
+        write_low: info.last_write_time.low,
+    })
+}
+
+fn snapshot_from_metadata(meta: &std::fs::Metadata) -> io::Result<DeferredFileSnapshot> {
+    if meta.is_dir() {
+        return Err(io::Error::other("保存目标是目录，请选择文件"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let creation = meta.creation_time();
+        let write = meta.last_write_time();
+        Ok(DeferredFileSnapshot {
+            len: meta.file_size(),
+            modified: meta.modified().ok(),
+            volume_serial: None,
+            index_high: 0,
+            index_low: 0,
+            creation_high: (creation >> 32) as u32,
+            creation_low: creation as u32,
+            write_high: (write >> 32) as u32,
+            write_low: write as u32,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(DeferredFileSnapshot {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+fn snapshot_from_handle(file: &File) -> io::Result<DeferredFileSnapshot> {
+    #[cfg(windows)]
+    if let Some(snap) = win_snapshot_from_handle(file) {
+        return Ok(snap);
+    }
+    snapshot_from_metadata(&file.metadata()?)
+}
+
+fn capture_file_snapshot(path: &Path) -> io::Result<Option<DeferredFileSnapshot>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_READ_ATTRIBUTES (0x80) inspects only MFT metadata without requesting data access,
+        // avoiding whole-file reads over SMB and Defender on-access scans on the UI thread.
+        const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+        match File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(1 | 2 | 4)
+            .open(path)
+        {
+            Ok(file) => {
+                if let Some(snap) = win_snapshot_from_handle(&file) {
+                    return Ok(Some(snap));
+                }
+                return snapshot_from_metadata(&file.metadata()?).map(Some);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {}
+        }
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => snapshot_from_metadata(&meta).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn resolve_deferred_digest(path: &Path, expected_snap: &DeferredFileSnapshot) -> Result<[u8; 32]> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, CONFLICT_ERR).into());
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("无法核验保存目标 {}", path.display()));
+        }
+    };
+    let before = snapshot_from_handle(&file)
+        .with_context(|| format!("无法核验保存目标 {}", path.display()))?;
+    if !expected_snap.matches(&before) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, CONFLICT_ERR).into());
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total_read = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("无法核验保存目标 {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    let after = snapshot_from_handle(&file)
+        .with_context(|| format!("无法核验保存目标 {}", path.display()))?;
+    if total_read != expected_snap.len || !expected_snap.matches(&after) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, CONFLICT_ERR).into());
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn known_workbook_digest(wb: &Workbook, path: &Path) -> Option<[u8; 32]> {
+    // In-place saves compare with the opened version, even if the public
+    // file has already been replaced or removed before Ctrl+S.
+    wb.package_revision.expected(path).or_else(|| {
+        wb.path
+            .as_deref()
+            .filter(|source| super::same_file(source, path))?;
+        wb.document_signature_source
+            .or(wb.biff8_source)
+            .or(wb.xlsb_source)
+            .or_else(|| {
+                wb.office_source
+                    .as_ref()
+                    .map(|source| source.original_digest)
+            })
+    })
+}
 
 /// The exact destination and file contents approved for this save. A missing
 /// destination may only be created. The worker must never recapture it.
@@ -9,6 +238,7 @@ use std::path::{Path, PathBuf};
 pub struct SaveTarget {
     path: PathBuf,
     pub(super) expected: Option<[u8; 32]>,
+    deferred: Option<DeferredFileSnapshot>,
 }
 
 impl SaveTarget {
@@ -28,6 +258,20 @@ impl SaveTarget {
         Ok(Self {
             path: path.to_owned(),
             expected,
+            deferred: None,
+        })
+    }
+
+    /// Capture lightweight target file identity without reading file contents on the UI thread.
+    /// Call [`SaveTarget::resolve`] on the background save worker before committing to stream
+    /// SHA-256 and verify no external modification occurred since selection.
+    pub fn capture_deferred(path: &Path) -> Result<Self> {
+        let deferred = capture_file_snapshot(path)
+            .with_context(|| format!("无法核验保存目标 {}", path.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            expected: None,
+            deferred,
         })
     }
 
@@ -41,32 +285,52 @@ impl SaveTarget {
         Ok(Self {
             path: path.to_owned(),
             expected: None,
+            deferred: None,
         })
     }
 
     pub fn for_workbook(wb: &Workbook, path: &Path) -> Result<Self> {
-        // In-place saves compare with the opened version, even if the public
-        // file has already been replaced or removed before Ctrl+S.
-        let expected = wb.package_revision.expected(path).or_else(|| {
-            wb.path
-                .as_deref()
-                .filter(|source| super::same_file(source, path))?;
-            wb.document_signature_source
-                .or(wb.biff8_source)
-                .or(wb.xlsb_source)
-                .or_else(|| {
-                    wb.office_source
-                        .as_ref()
-                        .map(|source| source.original_digest)
-                })
-        });
-        match expected {
+        match known_workbook_digest(wb, path) {
             Some(digest) => Ok(Self {
                 path: path.to_owned(),
                 expected: Some(digest),
+                deferred: None,
             }),
             None => Self::capture(path),
         }
+    }
+
+    /// Non-blocking UI-thread target binding for workbook saves:
+    /// reuses any precomputed open-time digest immediately (zero disk I/O), and otherwise records
+    /// lightweight file identity so the background save worker streams SHA-256 off the UI thread.
+    pub fn prepare_deferred(wb: &Workbook, path: &Path) -> Result<Self> {
+        match known_workbook_digest(wb, path) {
+            Some(digest) => Ok(Self {
+                path: path.to_owned(),
+                expected: Some(digest),
+                deferred: None,
+            }),
+            None => Self::capture_deferred(path),
+        }
+    }
+
+    /// Resolve any deferred target identity into an authoritative SHA-256 digest on a worker
+    /// thread, failing closed if another process modified or removed the target since selection.
+    pub fn resolve(self) -> Result<Self> {
+        let Some(snapshot) = self.deferred else {
+            return Ok(self);
+        };
+        let digest = resolve_deferred_digest(&self.path, &snapshot)?;
+        Ok(Self {
+            path: self.path,
+            expected: Some(digest),
+            deferred: None,
+        })
+    }
+
+    /// Whether whole-file SHA-256 hashing is deferred until [`SaveTarget::resolve`].
+    pub fn is_deferred(&self) -> bool {
+        self.deferred.is_some()
     }
 
     /// Digest bound to this target. Commit still verifies the file before replacing it.
@@ -75,7 +339,7 @@ impl SaveTarget {
     }
 
     pub fn exists_at_selection(&self) -> bool {
-        self.expected.is_some()
+        self.expected.is_some() || self.deferred.is_some()
     }
 
     pub fn path(&self) -> &Path {
@@ -85,12 +349,18 @@ impl SaveTarget {
     /// Publish an export only when the selected destination is still the approved version.
     /// The producer receives a same-volume temporary path with the requested extension.
     pub fn write_export<T>(&self, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-        let parent = self
+        let resolved = if self.deferred.is_some() {
+            Some(self.clone().resolve()?)
+        } else {
+            None
+        };
+        let target = resolved.as_ref().unwrap_or(self);
+        let parent = target
             .path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let suffix = self
+        let suffix = target
             .path
             .extension()
             .map(|s| format!(".{}", s.to_string_lossy()))
@@ -105,7 +375,7 @@ impl SaveTarget {
             .write(true)
             .open(&temp)?
             .sync_all()?;
-        self.commit_export(&temp)?;
+        target.commit_export(&temp)?;
         Ok(result)
     }
 
@@ -116,7 +386,15 @@ impl SaveTarget {
 
     pub(super) fn commit(&self, staged: &Path, saved_digest: [u8; 32]) -> io::Result<()> {
         let target = self.path();
-        if let Some(expected) = self.expected {
+        let expected = match (self.expected, &self.deferred) {
+            (Some(digest), _) => Some(digest),
+            (None, Some(snapshot)) => Some(
+                resolve_deferred_digest(target, snapshot)
+                    .map_err(|e| e.downcast::<io::Error>().unwrap_or_else(io::Error::other))?,
+            ),
+            (None, None) => None,
+        };
+        if let Some(expected) = expected {
             #[cfg(windows)]
             return crate::document_sign::replace_verified(target, staged, expected, saved_digest)
                 .map_err(|e| e.downcast::<io::Error>().unwrap_or_else(io::Error::other));
@@ -126,10 +404,7 @@ impl SaveTarget {
                 static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
                 let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
                 if super::binary::native::digest(target).ok() != Some(expected) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "其他进程已修改或移走保存目标，请重新选择文件",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, CONFLICT_ERR));
                 }
                 return std::fs::rename(staged, target);
             }
@@ -174,5 +449,134 @@ pub fn export_folder(
             None => first_suffix,
             Some(n) => n.checked_add(1).context("导出目录名称已用尽")?,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cell, Value};
+
+    #[test]
+    fn prepare_deferred_reuses_known_workbook_digest_without_deferral() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("hello".into()),
+                formula: None,
+            },
+        );
+        crate::xlsx::save(&path, &wb).unwrap();
+        let loaded = crate::xlsx::load(&path).unwrap();
+
+        let target = SaveTarget::prepare_deferred(&loaded, &path).unwrap();
+        assert!(!target.is_deferred(), "loaded workbook has known digest and needs no deferred read");
+        assert!(target.exists_at_selection());
+        assert_eq!(
+            target.expected_digest(),
+            SaveTarget::capture(&path).unwrap().expected_digest()
+        );
+    }
+
+    #[test]
+    fn prepare_deferred_defers_hashing_and_detects_external_changes_before_and_after_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.xlsx");
+        std::fs::write(&path, b"original-payload-v1").unwrap();
+
+        // A blank workbook without package_revision mimics a Save As / stale-digest path where
+        // SaveTarget::for_workbook previously read & hashed the full target on the UI thread.
+        let wb = Workbook::new_blank();
+        let deferred = SaveTarget::prepare_deferred(&wb, &path).unwrap();
+        assert!(deferred.is_deferred(), "existing file without known digest must defer SHA-256");
+        assert!(deferred.exists_at_selection());
+        assert!(
+            deferred.expected_digest().is_none(),
+            "UI-thread prepare_deferred must not compute whole-file SHA-256 synchronously"
+        );
+
+        // Unchanged file resolves to the exact same digest as synchronous SaveTarget::capture.
+        let resolved = deferred.clone().resolve().unwrap();
+        assert!(!resolved.is_deferred());
+        assert_eq!(
+            resolved.expected_digest(),
+            SaveTarget::capture(&path).unwrap().expected_digest()
+        );
+
+        // External atomic replacement before resolve must fail closed and preserve external bytes.
+        let external_v2 = b"external-writer-v2";
+        let staging = dir.path().join("external.tmp");
+        std::fs::write(&staging, external_v2).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&staging, &path).unwrap();
+
+        let err = deferred.clone().resolve().unwrap_err();
+        assert!(
+            err.to_string().contains("其他进程"),
+            "resolve must report external conflict, got: {err:#}"
+        );
+        let export_err = deferred
+            .write_export(|tmp| {
+                std::fs::write(tmp, b"should-not-overwrite")?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            export_err.to_string().contains("其他进程"),
+            "write_export on stale deferred target must fail closed, got: {export_err:#}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), external_v2);
+
+        // External modification after resolve (before commit) must also fail closed.
+        let after_err = resolved
+            .write_export(|tmp| {
+                std::fs::write(tmp, b"should-not-overwrite-2")?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            after_err.to_string().contains("其他进程"),
+            "resolved target commit must reject post-resolve changes, got: {after_err:#}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), external_v2);
+
+        // External deletion before resolve must also fail closed.
+        let deferred_v2 = SaveTarget::prepare_deferred(&wb, &path).unwrap();
+        assert!(deferred_v2.is_deferred());
+        std::fs::remove_file(&path).unwrap();
+        let del_err = deferred_v2.resolve().unwrap_err();
+        assert!(
+            del_err.to_string().contains("其他进程"),
+            "resolve after external removal must fail closed, got: {del_err:#}"
+        );
+    }
+
+    #[test]
+    fn prepare_deferred_missing_file_rejects_concurrent_creation_without_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brand-new.csv");
+        let wb = Workbook::new_blank();
+
+        let target = SaveTarget::prepare_deferred(&wb, &path).unwrap();
+        assert!(!target.is_deferred());
+        assert!(!target.exists_at_selection());
+        assert!(target.expected_digest().is_none());
+
+        std::fs::write(&path, b"raced-creator").unwrap();
+        let err = target
+            .write_export(|tmp| {
+                std::fs::write(tmp, b"our-export")?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("其他进程"),
+            "missing target created concurrently must fail noclobber, got: {err:#}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"raced-creator");
     }
 }

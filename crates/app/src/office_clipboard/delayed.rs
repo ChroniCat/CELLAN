@@ -23,7 +23,144 @@ pub struct Range {
     book: sheetcore::Workbook,
     rect: (u32, u32, u32, u32),
     visible_rows: Option<Vec<u32>>,
+    source_used_bounds: Option<(u32, u32, u32, u32)>,
     cells: std::sync::OnceLock<Matrix>,
+}
+
+/// Returns `true` when `rect` already covers every occupied cell, style and metadata item in
+/// `source`, so a zero-copy CoW `clipboard_snapshot()` retains zero uncopied cells.
+fn rect_covers_sheet(source: &sheetcore::Sheet, (r1, c1, r2, c2): (u32, u32, u32, u32)) -> bool {
+    let cells_inside = source
+        .used_bounds()
+        .is_none_or(|(ur1, uc1, ur2, uc2)| ur1 >= r1 && uc1 >= c1 && ur2 <= r2 && uc2 <= c2);
+    if !cells_inside {
+        return false;
+    }
+    let styles_inside = source
+        .styles
+        .max_coords()
+        .is_none_or(|(sr2, sc2)| r1 == 0 && c1 == 0 && sr2 <= r2 && sc2 <= c2);
+    if !styles_inside {
+        return false;
+    }
+    source.row_styles.keys().all(|&r| r >= r1 && r <= r2)
+        && source.col_styles.keys().all(|&c| c >= c1 && c <= c2)
+        && source
+            .merges
+            .iter()
+            .all(|&(a, b, c, d)| a >= r1 && b >= c1 && c <= r2 && d <= c2)
+        && source
+            .rich
+            .keys()
+            .all(|&(r, c)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+        && source.hyperlinks.iter().all(|(&pos, link)| {
+            let (a, b, c, d) = link.rect(pos);
+            a >= r1 && b >= c1 && c <= r2 && d <= c2
+        })
+}
+
+/// Build a minimal cropped sheet snapshot containing only the copied rectangle (and visible rows
+/// when filtered) so closing a large workbook does not pin uncopied rows/columns in Win32 TLS.
+/// Keeps CoW page sharing inside the copied rectangle while dropping exterior slabs & metadata.
+fn cropped_clipboard_sheet(
+    source: &sheetcore::Sheet,
+    rect: (u32, u32, u32, u32),
+    visible_rows: Option<&[u32]>,
+) -> sheetcore::Sheet {
+    let mut snap = source.clipboard_snapshot();
+    if visible_rows.is_none() && rect_covers_sheet(source, rect) {
+        return snap;
+    }
+    let (r1, c1, r2, c2) = rect;
+    let max_r = sheetcore::sync::MAX_ROWS - 1;
+    let max_c = sheetcore::sync::MAX_COLS - 1;
+    let mut drop_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+    if r1 > 0 {
+        drop_rects.push((0, 0, r1 - 1, max_c));
+    }
+    if r2 < max_r {
+        drop_rects.push((r2 + 1, 0, max_r, max_c));
+    }
+    if c1 > 0 {
+        drop_rects.push((r1, 0, r2, c1 - 1));
+    }
+    if c2 < max_c {
+        drop_rects.push((r1, c2 + 1, r2, max_c));
+    }
+    if let Some(rows) = visible_rows {
+        let mut next_r = r1;
+        for &vr in rows {
+            if vr < r1 {
+                continue;
+            }
+            if vr > r2 {
+                break;
+            }
+            if vr > next_r {
+                drop_rects.push((next_r, c1, vr - 1, c2));
+            }
+            next_r = vr.saturating_add(1);
+        }
+        if next_r <= r2 {
+            drop_rects.push((next_r, c1, r2, c2));
+        }
+    }
+    snap.loading = true;
+    for (dr1, dc1, dr2, dc2) in drop_rects {
+        let _ = snap.clear_cells_rect(dr1, dc1, dr2, dc2);
+        let _ = snap.styles.remove_rect(dr1, dc1, dr2, dc2);
+    }
+    snap.cleared.clear();
+    snap.loading = false;
+
+    let vis_set: Option<std::collections::HashSet<u32>> =
+        visible_rows.map(|rows| rows.iter().copied().collect());
+    let row_in_scope = |r: u32| -> bool {
+        r >= r1 && r <= r2 && vis_set.as_ref().is_none_or(|s| s.contains(&r))
+    };
+    snap.col_styles = source
+        .col_styles
+        .iter()
+        .filter(|&(&col, _)| col >= c1 && col <= c2)
+        .map(|(&col, &sid)| (col, sid))
+        .collect();
+    snap.row_styles = source
+        .row_styles
+        .iter()
+        .filter(|&(&row, _)| row_in_scope(row))
+        .map(|(&row, &sid)| (row, sid))
+        .collect();
+    let mut merges = sheetcore::merges::Merges::default();
+    for &m @ (a, b, c, d) in &source.merges {
+        if a <= r2 && b <= c2 && c >= r1 && d >= c1 {
+            merges.push(m);
+        }
+    }
+    snap.merges = merges;
+    snap.rich = if source.rich.is_empty() {
+        Default::default()
+    } else {
+        source
+            .rich
+            .iter()
+            .filter(|&(&(r, c), _)| row_in_scope(r) && c >= c1 && c <= c2)
+            .map(|(&pos, runs)| (pos, runs.clone()))
+            .collect()
+    };
+    snap.hyperlinks = if source.hyperlinks.is_empty() {
+        Default::default()
+    } else {
+        source
+            .hyperlinks
+            .iter()
+            .filter(|&(&pos, link)| {
+                let (a, b, c, d) = link.rect(pos);
+                a <= r2 && b <= c2 && c >= r1 && d >= c1
+            })
+            .map(|(&pos, link)| (pos, link.clone()))
+            .collect()
+    };
+    snap
 }
 
 impl Range {
@@ -48,13 +185,15 @@ impl Range {
     ) -> Self {
         let mut book = sheetcore::Workbook::new_blank();
         let source = wb.sheet(si);
-        book.sheets[0] = source.clipboard_snapshot();
+        let source_used_bounds = source.used_bounds();
+        book.sheets[0] = cropped_clipboard_sheet(source, rect, visible_rows.as_deref());
         book.styles = wb.styles.clone();
         book.date_system = wb.date_system;
         Self {
             book,
             rect,
             visible_rows,
+            source_used_bounds,
             cells: Default::default(),
         }
     }
@@ -194,6 +333,22 @@ impl Range {
         true
     }
 
+    /// Non-zero column-level styles `(rel_col, style_id)` in this range without expanding
+    /// full columns into 1,048,576 per-cell entries.
+    pub fn col_styles(&self) -> Vec<(u32, u16)> {
+        let (_, c1, _, c2) = self.rect;
+        let sh = self.book.sheet(0);
+        let mut out: Vec<(u32, u16)> = sh
+            .col_styles
+            .iter()
+            .filter_map(|(&col, &sid)| {
+                (sid != 0 && col >= c1 && col <= c2).then_some((col - c1, sid))
+            })
+            .collect();
+        out.sort_unstable_by_key(|&(rel_c, _)| rel_c);
+        out
+    }
+
     /// 稀疏提取选区内的非空或带非零有效样式的单元格 `(rel_row, rel_col, src_row, Option<Cell>, style_id)`，
     /// 避免大选区内部粘贴时将百万空格稠密物化进内存与 `last_paste`。
     pub fn sparse_entries(
@@ -203,11 +358,14 @@ impl Range {
     }
 
     /// 稀疏提取选区内的非空或带非零有效样式的单元格；`max_keys == None` 表示单人 CoW 路径不受 50 万格限制。
+    /// 整列选区绝不把 `col_styles` 展开为 1,048,576 个逐格条目，列级默认样式由 [`Range::col_styles`]
+    /// 或 `book().sheet(0).col_styles` 直接按列传播。
     pub fn sparse_entries_with_limit(
         &self,
         max_keys: Option<usize>,
     ) -> Result<Vec<(u32, u32, u32, Option<sheetcore::Cell>, u16)>, &'static str> {
-        use std::collections::{BTreeSet, HashMap};
+        use std::collections::HashMap;
+        const OVER_LIMIT_ERR: &str = "粘贴内容过大（实际非空或带格式单元格超过 50 万个）";
         let (r1, c1, r2, c2) = self.rect;
         let sh = self.book.sheet(0);
         let vis_map: Option<HashMap<u32, u32>> = self.visible_rows.as_ref().map(|rows| {
@@ -226,60 +384,95 @@ impl Range {
             }
         };
 
-        // Collect sparse coordinates `(rel_row, rel_col, src_row)`
-        let mut coords: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
+        // Collect sparse coordinates `(rel_row, rel_col, src_row)` in a flat Vec + sort/dedup
+        // instead of per-cell `BTreeSet` tree nodes.
+        let mut coords: Vec<(u32, u32, u32)> = Vec::new();
         let over_limit = |len: usize| max_keys.is_some_and(|limit| len > limit);
+        let soft_cap = max_keys.map(|limit| limit.saturating_mul(2).max(limit));
+        let compact_and_check = |coords: &mut Vec<(u32, u32, u32)>| -> Result<(), &'static str> {
+            coords.sort_unstable();
+            coords.dedup();
+            if over_limit(coords.len()) {
+                return Err(OVER_LIMIT_ERR);
+            }
+            Ok(())
+        };
 
         for (k, _) in sh.iter_rect(self.rect) {
             if let Some(rr) = map_row(k.row) {
-                coords.insert((rr, k.col - c1, k.row));
-                if over_limit(coords.len()) {
-                    return Err("粘贴内容过大（实际非空或带格式单元格超过 50 万个）");
+                coords.push((rr, k.col - c1, k.row));
+                if soft_cap.is_some_and(|cap| coords.len() > cap) {
+                    compact_and_check(&mut coords)?;
                 }
             }
         }
         for (k, _) in sh.styles.iter_rect(self.rect) {
             if let Some(rr) = map_row(k.row) {
-                coords.insert((rr, k.col - c1, k.row));
-                if over_limit(coords.len()) {
-                    return Err("粘贴内容过大（实际非空或带格式单元格超过 50 万个）");
+                coords.push((rr, k.col - c1, k.row));
+                if soft_cap.is_some_and(|cap| coords.len() > cap) {
+                    compact_and_check(&mut coords)?;
                 }
             }
         }
+        let width = u64::from(c2 - c1 + 1);
         for (&r, &sid) in &sh.row_styles {
             if sid != 0 {
                 if let Some(rr) = map_row(r) {
+                    if max_keys.is_some_and(|limit| width > limit as u64) {
+                        return Err(OVER_LIMIT_ERR);
+                    }
+                    coords.reserve(width as usize);
                     for col in c1..=c2 {
-                        coords.insert((rr, col - c1, r));
-                        if over_limit(coords.len()) {
-                            return Err("粘贴内容过大（实际非空或带格式单元格超过 50 万个）");
-                        }
+                        coords.push((rr, col - c1, r));
+                    }
+                    if soft_cap.is_some_and(|cap| coords.len() > cap) {
+                        compact_and_check(&mut coords)?;
                     }
                 }
             }
         }
-        for col in c1..=c2 {
-            if sh.col_styles.get(&col).copied().unwrap_or(0) != 0 {
-                match &self.visible_rows {
-                    Some(rows) => {
-                        for (idx, &r) in rows.iter().enumerate() {
-                            coords.insert((idx as u32, col - c1, r));
-                            if over_limit(coords.len()) {
-                                return Err("粘贴内容过大（实际非空或带格式单元格超过 50 万个）");
+        // Full-column selections propagate column-level styles directly as metadata rather than
+        // materializing 1,048,576 blank rows per styled column.
+        let full_cols = self.visible_rows.is_none() && is_full_columns(self.rect);
+        if !full_cols && !sh.col_styles.is_empty() {
+            let styled_cols: Vec<u32> = sh
+                .col_styles
+                .iter()
+                .filter_map(|(&col, &sid)| (sid != 0 && col >= c1 && col <= c2).then_some(col))
+                .collect();
+            if !styled_cols.is_empty() {
+                let row_count = match &self.visible_rows {
+                    Some(rows) => rows.len() as u64,
+                    None => u64::from(r2 - r1 + 1),
+                };
+                if let Some(limit) = max_keys
+                    && (styled_cols.len() as u64).saturating_mul(row_count) > limit as u64
+                {
+                    return Err(OVER_LIMIT_ERR);
+                }
+                for col in styled_cols {
+                    match &self.visible_rows {
+                        Some(rows) => {
+                            coords.reserve(rows.len());
+                            for (idx, &r) in rows.iter().enumerate() {
+                                coords.push((idx as u32, col - c1, r));
+                            }
+                        }
+                        None => {
+                            coords.reserve((r2 - r1 + 1) as usize);
+                            for r in r1..=r2 {
+                                coords.push((r - r1, col - c1, r));
                             }
                         }
                     }
-                    None => {
-                        for r in r1..=r2 {
-                            coords.insert((r - r1, col - c1, r));
-                            if over_limit(coords.len()) {
-                                return Err("粘贴内容过大（实际非空或带格式单元格超过 50 万个）");
-                            }
-                        }
+                    if soft_cap.is_some_and(|cap| coords.len() > cap) {
+                        compact_and_check(&mut coords)?;
                     }
                 }
             }
         }
+
+        compact_and_check(&mut coords)?;
 
         let mut out = Vec::with_capacity(coords.len());
         for (rel_r, rel_c, src_r) in coords {
@@ -351,7 +544,7 @@ impl Range {
         };
         let trim_empty = r2 >= 1_000_000 || c2 >= 16_000 || area > 4_096;
         let (eff_r2, eff_c2) = if trim_empty {
-            let Some((_, _, ur2, uc2)) = sh.used_bounds() else {
+            let Some((_, _, ur2, uc2)) = self.source_used_bounds.or_else(|| sh.used_bounds()) else {
                 return String::new();
             };
             let er = r2.min(ur2);
@@ -1216,5 +1409,201 @@ mod tests {
         };
         assert_eq!(decode_utf16(sel_blank.bytes(13)), "\n\0");
         assert!(large_blank.cells.get().is_none());
+    }
+
+    #[test]
+    fn full_column_with_col_styles_does_not_expand_million_rows_and_propagates_styles() {
+        let _env = crate::test_env::TestEnv::new("full-col-style-no-expand");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let col_style = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            fill: Some([220, 240, 255]),
+            ..Default::default()
+        });
+        app.wb.sheets[0].col_styles.insert(0, col_style);
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("Header".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            5,
+            0,
+            Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            },
+        );
+
+        let full_col = Range::new(&app.wb, 0, (0, 0, sheetcore::sync::MAX_ROWS - 1, 0));
+        let entries = full_col
+            .sparse_entries_with_limit(None)
+            .expect("full-column sparse entries must succeed without expanding 1M rows");
+        assert_eq!(
+            entries.len(),
+            2,
+            "col_styles must not expand full column into 1,048,576 cell entries"
+        );
+        assert_eq!(full_col.col_styles(), vec![(0, col_style)]);
+        assert!(full_col.cells.get().is_none());
+
+        // End-to-end full-column copy -> paste onto col C propagates col_styles + cells & Undo/Redo.
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 0);
+        app.clip_copy(false, &ctx);
+        let range = app
+            .clipboard
+            .clip
+            .as_ref()
+            .and_then(|c| c.deferred.clone())
+            .expect("full-column copy should produce deferred Range");
+        app.sel = (0, 2);
+        app.sel_end = (0, 2);
+        app.clip_paste(false, None);
+
+        assert!(range.cells.get().is_none(), "full-column paste must not materialize 1M dense matrix");
+        assert_eq!(app.wb.sheets[0].value(0, 2), Value::Text("Header".into()));
+        assert_eq!(app.wb.sheets[0].value(5, 2), Value::Number(42.0));
+        let dst_col_style = app.wb.sheets[0].col_styles.get(&2).copied().unwrap_or(0);
+        assert_ne!(dst_col_style, 0, "target column must receive propagated column style");
+        assert_eq!(app.wb.styles.get(dst_col_style), app.wb.styles.get(col_style));
+
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets[0].col_styles.get(&2).copied().unwrap_or(0), 0);
+        assert!(app.wb.sheets[0].get(0, 2).is_none());
+        app.do_undo(true);
+        assert_eq!(
+            app.wb.styles.get(app.wb.sheets[0].col_styles.get(&2).copied().unwrap_or(0)),
+            app.wb.styles.get(col_style)
+        );
+        assert_eq!(app.wb.sheets[0].value(5, 2), Value::Number(42.0));
+    }
+
+    #[test]
+    fn full_column_with_col_styles_nonzero_source_col_pastes_without_underflow() {
+        let _env = crate::test_env::TestEnv::new("full-col-style-col-b-to-d");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let col_style = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            fill: Some([255, 240, 200]),
+            ..Default::default()
+        });
+        // Styled full column B (sc1 = 1 > 0) -> paste onto column D (dest = 3).
+        app.wb.sheets[0].col_styles.insert(1, col_style);
+        app.wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Text("ColB".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            12,
+            1,
+            Cell {
+                value: Value::Number(123.0),
+                formula: None,
+            },
+        );
+
+        app.sel = (0, 1);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+        app.clip_copy(false, &ctx);
+        let range = app
+            .clipboard
+            .clip
+            .as_ref()
+            .and_then(|c| c.deferred.clone())
+            .expect("full-column B copy should produce deferred Range");
+        assert_eq!(range.col_styles(), vec![(0, col_style)]);
+
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        app.clip_paste(false, None);
+
+        assert!(range.cells.get().is_none());
+        assert_eq!(app.wb.sheets[0].value(0, 3), Value::Text("ColB".into()));
+        assert_eq!(app.wb.sheets[0].value(12, 3), Value::Number(123.0));
+        let dst_sid = app.wb.sheets[0].col_styles.get(&3).copied().unwrap_or(0);
+        assert_ne!(dst_sid, 0, "Col D must receive Col B's column style");
+        assert_eq!(app.wb.styles.get(dst_sid), app.wb.styles.get(col_style));
+
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets[0].col_styles.get(&3).copied().unwrap_or(0), 0);
+        assert!(app.wb.sheets[0].get(0, 3).is_none());
+        app.do_undo(true);
+        assert_eq!(
+            app.wb.styles.get(app.wb.sheets[0].col_styles.get(&3).copied().unwrap_or(0)),
+            app.wb.styles.get(col_style)
+        );
+        assert_eq!(app.wb.sheets[0].value(12, 3), Value::Number(123.0));
+    }
+
+    #[test]
+    fn delayed_range_crops_snapshot_dropping_uncopied_cells_and_hidden_rows() {
+        let mut wb = Workbook::new_blank();
+        let accent = wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let sh = &mut wb.sheets[0];
+        // Inside A1:B5 (copied rect)
+        sh.set(0, 0, Cell { value: Value::Text("keep-r0".into()), formula: None });
+        sh.set_style(0, 0, accent);
+        sh.set(2, 0, Cell { value: Value::Text("hidden-r2".into()), formula: None });
+        sh.set(4, 1, Cell { value: Value::Number(99.0), formula: None });
+        sh.merges.push((0, 0, 0, 1));
+        sh.hyperlinks.insert(
+            (0, 0),
+            sheetcore::hyperlinks::Hyperlink {
+                target: "https://example.com".into(),
+                external: true,
+                ..Default::default()
+            },
+        );
+
+        // Distant uncopied payload that must NOT be retained by the cropped clipboard snapshot.
+        for r in 100_000..100_500u32 {
+            sh.set(r, 20, Cell { value: Value::Number(r as f64), formula: None });
+            sh.set_style(r, 20, accent);
+        }
+        sh.merges.push((100_000, 20, 100_001, 21));
+        sh.hyperlinks.insert(
+            (100_000, 20),
+            sheetcore::hyperlinks::Hyperlink {
+                target: "https://distant.example".into(),
+                external: true,
+                ..Default::default()
+            },
+        );
+
+        let range = Range::new(&wb, 0, (0, 0, 4, 1));
+        let snap = range.book().sheet(0);
+        assert_eq!(snap.len(), 3, "cropped snapshot must retain only the 3 cells inside A1:B5");
+        assert!(snap.get(100_000, 20).is_none(), "distant uncopied cells must be dropped");
+        assert_eq!(snap.style_of(100_000, 20), 0, "distant styles must be dropped");
+        assert_eq!(snap.merges, vec![(0, 0, 0, 1)], "distant merges must be dropped");
+        assert!(snap.hyperlinks.contains_key(&(0, 0)));
+        assert!(!snap.hyperlinks.contains_key(&(100_000, 20)));
+        assert!(range.matches_cut_source(&wb.sheets[0]));
+
+        // Mutating an uncopied distant cell must not invalidate cut-source match, while mutating inside rect does.
+        wb.sheets[0].set(100_000, 20, Cell { value: Value::Number(1.0), formula: None });
+        assert!(range.matches_cut_source(&wb.sheets[0]));
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("changed".into()), formula: None });
+        assert!(!range.matches_cut_source(&wb.sheets[0]));
+
+        // Filtered Range must also drop hidden rows inside the rect.
+        let filtered = Range::new_filtered(&wb, 0, (0, 0, 4, 1), vec![0, 4]);
+        let fsnap = filtered.book().sheet(0);
+        assert_eq!(fsnap.len(), 2, "filtered snapshot must retain only visible rows 0 and 4");
+        assert!(fsnap.get(2, 0).is_none(), "hidden row 2 must not be retained in filtered snapshot");
+        assert_eq!(fsnap.value(4, 1), Value::Number(99.0));
     }
 }

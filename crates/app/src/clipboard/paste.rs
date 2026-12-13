@@ -132,7 +132,11 @@ impl SheetApp {
             .clipboard
             .clip
             .as_ref()
-            .filter(|clip| owns_range && office_clipboard::delayed::is_full_columns(clip.rect))
+            .filter(|clip| {
+                owns_range
+                    && clip.source_rows.is_none()
+                    && office_clipboard::delayed::is_full_columns(clip.rect)
+            })
             .and_then(|clip| {
                 clip.deferred
                     .clone()
@@ -154,7 +158,42 @@ impl SheetApp {
                     .any(|&(_, mc1, _, mc2)| mc1 <= dest_last && dest <= mc2);
                 let target_has_arrays =
                     crate::column_clip::intersects_array(target, dest, dest_last);
-                if (clip_has_merges || target_has_merges) && !target_has_arrays {
+                let in_room = self.net.is_some() || self.doc.collab.room_lost;
+                let col_defaults_differ = !values_only && !in_room && {
+                    let src_col_styles = range.col_styles();
+                    let style_diff = |s_id: u16, t_id: u16| {
+                        s_id != t_id
+                            || range.book().styles.get(s_id) != self.wb.styles.get(t_id)
+                            || range.book().styles.quote_of(s_id) != self.wb.styles.quote_of(t_id)
+                            || range.book().styles.theme_of(s_id) != self.wb.styles.theme_of(t_id)
+                            || range.book().styles.pattern_of(s_id) != self.wb.styles.pattern_of(t_id)
+                    };
+                    src_col_styles.iter().any(|&(rel_c, s_id)| {
+                        let t_id = target
+                            .col_styles
+                            .get(&(dest + rel_c))
+                            .copied()
+                            .unwrap_or(0);
+                        style_diff(s_id, t_id)
+                    }) || target.col_styles.iter().any(|(&tc, &t_id)| {
+                        tc >= dest
+                            && tc <= dest_last
+                            && t_id != 0
+                            && {
+                                let s_id = range
+                                    .book()
+                                    .sheet(0)
+                                    .col_styles
+                                    .get(&(sc1 + (tc - dest)))
+                                    .copied()
+                                    .unwrap_or(0);
+                                style_diff(s_id, t_id)
+                            }
+                    })
+                };
+                if (clip_has_merges || target_has_merges || col_defaults_differ)
+                    && !target_has_arrays
+                {
                     if self.edit_blocked() {
                         return;
                     }
@@ -347,9 +386,10 @@ impl SheetApp {
                 cut_move = Some(super::cut::CutRange::new(clip, &self.wb, si, (r,c), physical));
             }
             let target_sheet_name = self.wb.sheet(si).name.clone();
+            rows.reserve(clip.cells().len());
             for (index, row) in clip.cells().iter().enumerate() {
                 let row_shift = r as i64 + index as i64 - clip.source_row(index) as i64;
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(row.len());
                 for (col_idx, (cell, st)) in row.iter().enumerate() {
                     let col_shift = c as i64 + col_idx as i64 - clip.source_col(col_idx) as i64;
                     let cell = init_policy
@@ -1534,7 +1574,7 @@ impl SheetApp {
         fn cell_of(field: &str, quoted: bool) -> (sheetcore::model::Cell, u16) {
             let leading_zero = field.len() > 1
                 && field.starts_with('0')
-                && field[1..].chars().all(|c| c.is_ascii_digit());
+                && field.as_bytes()[1..].iter().all(u8::is_ascii_digit);
             let cell = if !quoted && field.starts_with('=') {
                 sheetcore::model::Cell {
                     value: sheetcore::model::Value::Text(field.into()),
@@ -1554,48 +1594,133 @@ impl SheetApp {
             (cell, 0u16)
         }
 
-        let mut rows = Vec::new();
-        let mut row: Vec<(sheetcore::model::Cell, u16)> = Vec::new();
+        let bytes = text.as_bytes();
+        let est_rows = bytes.iter().filter(|&&b| b == b'\n').count() + 1;
+        let first_line_end = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+        let mut est_cols = bytes[..first_line_end]
+            .iter()
+            .filter(|&&b| b == b'\t')
+            .count()
+            + 1;
+        let mut rows = Vec::with_capacity(est_rows);
+        let mut row: Vec<(sheetcore::model::Cell, u16)> = Vec::with_capacity(est_cols);
         let mut field = String::new();
+        let mut using_buf = false;
+        let mut field_start = 0usize;
         let mut quoted = false;
         let mut in_quotes = false;
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
             if in_quotes {
-                if ch == '"' {
-                    if chars.peek() == Some(&'"') {
+                if b == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
                         field.push('"');
-                        chars.next();
-                    } else {
-                        in_quotes = false;
+                        i += 2;
+                        continue;
                     }
-                } else {
-                    field.push(ch);
+                    in_quotes = false;
+                    i += 1;
+                    continue;
                 }
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                field.push_str(&text[start..i]);
                 continue;
             }
-            match ch {
-                '"' => {
+            match b {
+                b'"' => {
+                    if !using_buf {
+                        field.clear();
+                        field.push_str(&text[field_start..i]);
+                        using_buf = true;
+                    }
                     in_quotes = true;
                     quoted = true;
+                    i += 1;
                 }
-                '\t' => {
-                    row.push(cell_of(&field, quoted));
-                    field.clear();
+                b'\r' => {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        let slice = if using_buf {
+                            field.as_str()
+                        } else {
+                            &text[field_start..i]
+                        };
+                        row.push(cell_of(slice, quoted));
+                        if using_buf {
+                            field.clear();
+                            using_buf = false;
+                        }
+                        quoted = false;
+                        est_cols = est_cols.max(row.len());
+                        rows.push(std::mem::replace(&mut row, Vec::with_capacity(est_cols)));
+                        i += 2;
+                        field_start = i;
+                    } else {
+                        if !using_buf {
+                            field.clear();
+                            field.push_str(&text[field_start..i]);
+                            using_buf = true;
+                        }
+                        i += 1;
+                    }
+                }
+                b'\t' => {
+                    let slice = if using_buf {
+                        field.as_str()
+                    } else {
+                        &text[field_start..i]
+                    };
+                    row.push(cell_of(slice, quoted));
+                    if using_buf {
+                        field.clear();
+                        using_buf = false;
+                    }
                     quoted = false;
+                    i += 1;
+                    field_start = i;
                 }
-                '\r' => {}
-                '\n' => {
-                    row.push(cell_of(&field, quoted));
-                    field.clear();
+                b'\n' => {
+                    let slice = if using_buf {
+                        field.as_str()
+                    } else {
+                        &text[field_start..i]
+                    };
+                    row.push(cell_of(slice, quoted));
+                    if using_buf {
+                        field.clear();
+                        using_buf = false;
+                    }
                     quoted = false;
-                    rows.push(std::mem::take(&mut row));
+                    est_cols = est_cols.max(row.len());
+                    rows.push(std::mem::replace(&mut row, Vec::with_capacity(est_cols)));
+                    i += 1;
+                    field_start = i;
                 }
-                _ => field.push(ch),
+                _ => {
+                    if using_buf {
+                        let start = i;
+                        while i < bytes.len()
+                            && !matches!(bytes[i], b'"' | b'\r' | b'\t' | b'\n')
+                        {
+                            i += 1;
+                        }
+                        field.push_str(&text[start..i]);
+                    } else {
+                        i += 1;
+                    }
+                }
             }
         }
-        if !field.is_empty() || quoted || !row.is_empty() {
-            row.push(cell_of(&field, quoted));
+        let tail = if using_buf {
+            field.as_str()
+        } else {
+            &text[field_start..bytes.len()]
+        };
+        if !tail.is_empty() || quoted || !row.is_empty() {
+            row.push(cell_of(tail, quoted));
             rows.push(row);
         }
         rows
@@ -1604,5 +1729,26 @@ impl SheetApp {
     /// 系统剪贴板文本 → 粘贴矩阵。与普通粘贴共用 parse_tsv，保留中间空行。
     pub(crate) fn parse_clip_text(text: &str) -> Vec<Vec<(sheetcore::model::Cell, u16)>> {
         Self::parse_tsv(text)
+    }
+}
+
+#[cfg(test)]
+mod tsv_tests {
+    use super::*;
+    use sheetcore::model::Value;
+
+    #[test]
+    fn parse_tsv_handles_crlf_quotes_newlines_formulas_and_leading_zeros() {
+        let input = "00123\t=SUM(A1:A2)\t\"line1\n\"\"quoted\"\"\"\r\n42\t中文\t\r\n";
+        let rows = SheetApp::parse_clip_text(input);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 3);
+        assert_eq!(rows[0][0].0.value, Value::Text("00123".into()));
+        assert_eq!(rows[0][1].0.formula.as_deref(), Some("=SUM(A1:A2)"));
+        assert_eq!(rows[0][2].0.value, Value::Text("line1\n\"quoted\"".into()));
+        assert_eq!(rows[1].len(), 3);
+        assert_eq!(rows[1][0].0.value, Value::Number(42.0));
+        assert_eq!(rows[1][1].0.value, Value::Text("中文".into()));
+        assert_eq!(rows[1][2].0.value, Value::Empty);
     }
 }
