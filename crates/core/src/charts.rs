@@ -712,6 +712,106 @@ impl Series {
             kind => kind,
         }
     }
+
+    /// Lightweight metadata-only clone that omits all per-point data arrays
+    /// (`cats`, `vals`, `xv`, `sizes`, `point_colors`, and raw XML per-point buffers).
+    /// Intended for UI inspectors / managers so opening or editing panels never deep-clones
+    /// 200k-point series arrays at 60 FPS.
+    pub fn clone_without_data(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            cats: Vec::new(),
+            vals: Vec::new(),
+            name_ref: self.name_ref.clone(),
+            cat_ref: self.cat_ref.clone(),
+            val_ref: self.val_ref.clone(),
+            color: self.color,
+            xv: Vec::new(),
+            kind: self.kind,
+            secondary: self.secondary,
+            size_ref: self.size_ref.clone(),
+            sizes: Vec::new(),
+            smooth: self.smooth,
+            stepped: self.stepped,
+            marker: self.marker,
+            line_width: self.line_width,
+            dash: self.dash,
+            hidden: self.hidden,
+            trendlines: self.trendlines.clone(),
+            error_bars: self.error_bars.clone(),
+            point_colors: Vec::new(),
+            raw_dpts: Vec::new(),
+            raw_dlbls: Vec::new(),
+            raw_dlbls_ext: String::new(),
+            raw_ser_ext: String::new(),
+        }
+    }
+
+    /// Exact 128-bit content hash over `xv` and `vals` (detects any single-element in-place edit
+    /// without cloning `Vec<f64>`).
+    pub fn xy_data_hash(&self) -> u128 {
+        let hx = hash_f64_slice_128(&self.xv);
+        let hy = hash_f64_slice_128(&self.vals);
+        combine_hash_128(hx, hy)
+    }
+
+    /// Exact 128-bit content hash over `xv`, `vals`, and `sizes` (for Bubble / XY caches).
+    pub fn xy_size_data_hash(&self) -> u128 {
+        let hxy = self.xy_data_hash();
+        let hs = hash_f64_slice_128(&self.sizes);
+        combine_hash_128(hxy, hs)
+    }
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn combine_hash_128(a: u128, b: u128) -> u128 {
+    let a_lo = a as u64;
+    let a_hi = (a >> 64) as u64;
+    let b_lo = b as u64;
+    let b_hi = (b >> 64) as u64;
+    let lo = mix64(a_lo ^ b_lo.rotate_left(19) ^ b_hi.rotate_left(41));
+    let hi = mix64(a_hi ^ b_hi.rotate_left(29) ^ lo.rotate_left(13));
+    ((hi as u128) << 64) | (lo as u128)
+}
+
+/// Fast 4-lane unrolled 128-bit content hash covering every `f64` element's exact bits.
+#[inline]
+fn hash_f64_slice_128(slice: &[f64]) -> u128 {
+    const K0: u64 = 0x517c_c1b7_2722_0a95;
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K3: u64 = 0x94d0_49bb_1331_11eb;
+    let mut h0 = (slice.len() as u64).wrapping_mul(K0) ^ 0x243f_6a88_85a3_08d3;
+    let mut h1 = (slice.len() as u64).wrapping_mul(K1) ^ 0x1319_8a2e_0370_7344;
+    let mut h2 = 0xa409_3822_299f_31d0u64;
+    let mut h3 = 0x082e_fa98_ec4e_6c89u64;
+    let mut chunks = slice.chunks_exact(4);
+    for c in &mut chunks {
+        h0 = (h0.rotate_left(5) ^ c[0].to_bits()).wrapping_mul(K0);
+        h1 = (h1.rotate_left(7) ^ c[1].to_bits()).wrapping_mul(K1);
+        h2 = (h2.rotate_left(11) ^ c[2].to_bits()).wrapping_mul(K2);
+        h3 = (h3.rotate_left(13) ^ c[3].to_bits()).wrapping_mul(K3);
+    }
+    for (i, v) in chunks.remainder().iter().enumerate() {
+        let bits = v.to_bits();
+        match i {
+            0 => h0 = (h0.rotate_left(5) ^ bits).wrapping_mul(K0),
+            1 => h1 = (h1.rotate_left(7) ^ bits).wrapping_mul(K1),
+            _ => h2 = (h2.rotate_left(11) ^ bits).wrapping_mul(K2),
+        }
+    }
+    let lo = mix64(h0 ^ h2.rotate_left(17) ^ (slice.len() as u64));
+    let hi = mix64(h1 ^ h3.rotate_left(23) ^ lo.rotate_left(31));
+    ((hi as u128) << 64) | (lo as u128)
 }
 
 
@@ -961,6 +1061,203 @@ impl Chart {
     /// 是否有任何可见系列挂在次坐标轴上
     pub fn has_secondary_axis(&self) -> bool {
         self.series.iter().any(|s| !s.hidden && s.secondary)
+    }
+
+    /// Lightweight metadata-only clone of this `Chart` with all per-point series arrays
+    /// (`cats`, `vals`, `xv`, `sizes`) left empty. Preserves `uid`, layout/style/axis/label/
+    /// analytics settings, source references, and per-series config metadata.
+    pub fn clone_without_series_data(&self) -> Self {
+        Self {
+            uid: self.uid,
+            rotation: self.rotation,
+            picture_depth: self.picture_depth,
+            kind: self.kind,
+            title: self.title.clone(),
+            series: self.series.iter().map(Series::clone_without_data).collect(),
+            legend: self.legend,
+            anchor: self.anchor,
+            legend_pos: self.legend_pos.clone(),
+            part: self.part.clone(),
+            drawing: self.drawing.clone(),
+            show_labels: self.show_labels,
+            label_opts: LabelOpts {
+                show_cat: self.label_opts.show_cat,
+                show_ser: self.label_opts.show_ser,
+                show_pct: self.label_opts.show_pct,
+                show_legend_key: self.label_opts.show_legend_key,
+                leader_lines: self.label_opts.leader_lines,
+                position: self.label_opts.position.clone(),
+                num_fmt: self.label_opts.num_fmt.clone(),
+                raw_dlbls: Vec::new(),
+                raw_dlbls_ext: String::new(),
+            },
+            radar_style: self.radar_style.clone(),
+            ref_fixes: Vec::new(),
+            axis_x: self.axis_x.clone(),
+            axis_y: self.axis_y.clone(),
+            y_fmt: self.y_fmt.clone(),
+            y_min: self.y_min,
+            y_max: self.y_max,
+            subtitle: self.subtitle.clone(),
+            source_range: self.source_range.clone(),
+            pivot_source: self.pivot_source.clone(),
+            style: self.style.clone(),
+            x_axis: self.x_axis.clone(),
+            y_axis: self.y_axis.clone(),
+            y2_axis: self.y2_axis.clone(),
+            ref_lines: self.ref_lines.clone(),
+            analytics: self.analytics.clone(),
+            content_dirty: self.content_dirty,
+            is_chartex: self.is_chartex,
+        }
+    }
+
+    /// Fast visual & data content hash covering all style/axis/label/analytics/series metadata
+    /// and every numeric data point (`vals`, `xv`, `sizes`), plus categories (exact up to 4096
+    /// labels, head/tail/strided beyond). Independent of `uid` and `anchor`.
+    pub fn content_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let hash_axis = |ax: &AxisConfig, h: &mut std::collections::hash_map::DefaultHasher| {
+            ax.title.hash(h);
+            ax.min.map(f64::to_bits).hash(h);
+            ax.max.map(f64::to_bits).hash(h);
+            ax.major_unit.map(f64::to_bits).hash(h);
+            ax.log_base.map(f64::to_bits).hash(h);
+            ax.reverse.hash(h);
+            ax.num_fmt.hash(h);
+            ax.show_major_grid.hash(h);
+            ax.show_minor_grid.hash(h);
+            ax.hidden.hash(h);
+            ax.is_date_axis.hash(h);
+            ax.base_time_unit.hash(h);
+            ax.major_time_unit.hash(h);
+            ax.minor_time_unit.hash(h);
+        };
+        self.rotation.hash(&mut h);
+        self.kind.hash(&mut h);
+        self.title.hash(&mut h);
+        self.subtitle.hash(&mut h);
+        self.legend.hash(&mut h);
+        self.legend_pos.hash(&mut h);
+        self.show_labels.hash(&mut h);
+        self.label_opts.show_cat.hash(&mut h);
+        self.label_opts.show_ser.hash(&mut h);
+        self.label_opts.show_pct.hash(&mut h);
+        self.label_opts.show_legend_key.hash(&mut h);
+        self.label_opts.leader_lines.hash(&mut h);
+        self.label_opts.position.hash(&mut h);
+        self.label_opts.num_fmt.hash(&mut h);
+        self.radar_style.hash(&mut h);
+        self.axis_x.hash(&mut h);
+        self.axis_y.hash(&mut h);
+        self.y_fmt.hash(&mut h);
+        self.y_min.map(f64::to_bits).hash(&mut h);
+        self.y_max.map(f64::to_bits).hash(&mut h);
+        self.style.theme.hash(&mut h);
+        self.style.rounded_bars.hash(&mut h);
+        self.style.show_card_shadow.hash(&mut h);
+        self.style.transparent_bg.hash(&mut h);
+        self.style.gap_width.hash(&mut h);
+        self.style.hole_size.hash(&mut h);
+        self.style.first_slice_ang.hash(&mut h);
+        self.style.pie_explosion.hash(&mut h);
+        self.style.plot_vis_only.hash(&mut h);
+        self.style.blank_policy.hash(&mut h);
+        self.style.switch_row_col.hash(&mut h);
+        hash_axis(&self.x_axis, &mut h);
+        hash_axis(&self.y_axis, &mut h);
+        hash_axis(&self.y2_axis, &mut h);
+        self.analytics.highlight_extrema.hash(&mut h);
+        self.analytics.show_growth_badge.hash(&mut h);
+        self.analytics.show_summary_bar.hash(&mut h);
+        self.analytics.show_pareto_line.hash(&mut h);
+        self.analytics.hist_bins.hash(&mut h);
+        self.analytics.waterfall_totals.hash(&mut h);
+        self.analytics.center_kpi_title.hash(&mut h);
+        self.analytics.show_center_kpi.hash(&mut h);
+        self.is_chartex.hash(&mut h);
+        self.ref_lines.len().hash(&mut h);
+        for rl in &self.ref_lines {
+            rl.label.hash(&mut h);
+            rl.axis.hash(&mut h);
+            std::mem::discriminant(&rl.mode).hash(&mut h);
+            match rl.mode {
+                RefLineMode::Fixed(v) | RefLineMode::Percentile(v) => v.to_bits().hash(&mut h),
+                RefLineMode::Band { low, high } => {
+                    low.to_bits().hash(&mut h);
+                    high.to_bits().hash(&mut h);
+                }
+                _ => {}
+            }
+            rl.color.hash(&mut h);
+            rl.dash.hash(&mut h);
+        }
+        self.series.len().hash(&mut h);
+        for s in &self.series {
+            s.name.hash(&mut h);
+            s.color.hash(&mut h);
+            s.kind.hash(&mut h);
+            s.secondary.hash(&mut h);
+            s.smooth.hash(&mut h);
+            s.stepped.hash(&mut h);
+            s.marker.hash(&mut h);
+            s.line_width.to_bits().hash(&mut h);
+            s.dash.hash(&mut h);
+            s.hidden.hash(&mut h);
+            s.point_colors.hash(&mut h);
+            s.trendlines.len().hash(&mut h);
+            for tl in &s.trendlines {
+                tl.kind.hash(&mut h);
+                tl.name.hash(&mut h);
+                tl.forward.to_bits().hash(&mut h);
+                tl.backward.to_bits().hash(&mut h);
+                tl.show_equation.hash(&mut h);
+                tl.show_r2.hash(&mut h);
+                tl.color.hash(&mut h);
+                tl.dash.hash(&mut h);
+            }
+            s.error_bars.is_some().hash(&mut h);
+            if let Some(eb) = &s.error_bars {
+                std::mem::discriminant(&eb.kind).hash(&mut h);
+                match eb.kind {
+                    ErrorBarKind::Fixed(v)
+                    | ErrorBarKind::Percent(v)
+                    | ErrorBarKind::StdDev(v) => v.to_bits().hash(&mut h),
+                    ErrorBarKind::StdErr => {}
+                }
+                eb.dir.hash(&mut h);
+                eb.color.hash(&mut h);
+            }
+            s.vals.len().hash(&mut h);
+            hash_f64_slice_128(&s.vals).hash(&mut h);
+            s.xv.len().hash(&mut h);
+            hash_f64_slice_128(&s.xv).hash(&mut h);
+            s.sizes.len().hash(&mut h);
+            hash_f64_slice_128(&s.sizes).hash(&mut h);
+            let clen = s.cats.len();
+            clen.hash(&mut h);
+            (s.cats.as_ptr() as usize).hash(&mut h);
+            if clen <= 4096 {
+                for c in &s.cats {
+                    c.hash(&mut h);
+                }
+            } else {
+                for c in &s.cats[..128] {
+                    c.hash(&mut h);
+                }
+                for c in &s.cats[clen - 128..] {
+                    c.hash(&mut h);
+                }
+                let step = (clen / 512).max(1);
+                let mut i = 128usize;
+                while i + 128 < clen {
+                    s.cats[i].hash(&mut h);
+                    i += step;
+                }
+            }
+        }
+        h.finish()
     }
 
     /// 插删行列后改写系列引用与 source_range
@@ -3040,6 +3337,112 @@ mod tests {
     fn bar_direction() {
         let xml = r#"<c:chartSpace><c:chart><c:plotArea><c:barChart><c:barDir val="bar"/><c:ser><c:val><c:numRef><c:numCache><c:pt><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
         assert_eq!(parse_chart(xml).unwrap().kind, ChartKind::Bar);
+    }
+
+    #[test]
+    fn clone_without_series_data_preserves_metadata_and_drops_point_arrays() {
+        let mut chart = Chart {
+            kind: ChartKind::Bubble,
+            title: "Revenue vs Margin".into(),
+            subtitle: "FY2026".into(),
+            source_range: "'Sheet1'!$A$1:$D$5000".into(),
+            legend: true,
+            legend_pos: "b".into(),
+            show_labels: true,
+            series: vec![Series {
+                name: "Q1".into(),
+                name_ref: "Sheet1!$B$1".into(),
+                cat_ref: "Sheet1!$A$2:$A$5000".into(),
+                val_ref: "Sheet1!$B$2:$B$5000".into(),
+                size_ref: "Sheet1!$C$2:$C$5000".into(),
+                cats: (0..2048).map(|i| format!("Row {i}")).collect(),
+                vals: (0..2048).map(|i| i as f64 * 1.5).collect(),
+                xv: (0..2048).map(|i| i as f64).collect(),
+                sizes: vec![12.0; 2048],
+                color: Some([12, 34, 56]),
+                secondary: true,
+                smooth: true,
+                marker: MarkerStyle::Diamond,
+                line_width: 2.5,
+                dash: LineDash::Dash,
+                hidden: false,
+                trendlines: vec![Trendline::default()],
+                error_bars: Some(ErrorBar::default()),
+                point_colors: vec![(0, [255, 0, 0])],
+                ..Series::default()
+            }],
+            ..Chart::default()
+        };
+        chart.style.theme = ChartThemeId::Financial;
+        chart.y_axis.title = "USD".into();
+
+        let meta = chart.clone_without_series_data();
+        assert_eq!(meta.uid.raw(), chart.uid.raw());
+        assert_eq!(meta.kind, chart.kind);
+        assert_eq!(meta.title, chart.title);
+        assert_eq!(meta.subtitle, chart.subtitle);
+        assert_eq!(meta.source_range, chart.source_range);
+        assert_eq!(meta.style, chart.style);
+        assert_eq!(meta.y_axis, chart.y_axis);
+        assert_eq!(meta.series.len(), 1);
+        let ms = &meta.series[0];
+        assert_eq!(ms.name, "Q1");
+        assert_eq!(ms.name_ref, "Sheet1!$B$1");
+        assert_eq!(ms.cat_ref, "Sheet1!$A$2:$A$5000");
+        assert_eq!(ms.val_ref, "Sheet1!$B$2:$B$5000");
+        assert_eq!(ms.size_ref, "Sheet1!$C$2:$C$5000");
+        assert_eq!(ms.color, Some([12, 34, 56]));
+        assert!(ms.secondary && ms.smooth);
+        assert_eq!(ms.marker, MarkerStyle::Diamond);
+        assert_eq!(ms.trendlines.len(), 1);
+        assert!(ms.error_bars.is_some());
+        assert!(ms.cats.is_empty() && ms.cats.capacity() == 0);
+        assert!(ms.vals.is_empty() && ms.vals.capacity() == 0);
+        assert!(ms.xv.is_empty() && ms.xv.capacity() == 0);
+        assert!(ms.sizes.is_empty() && ms.sizes.capacity() == 0);
+    }
+
+    #[test]
+    fn chart_and_series_content_hashes_detect_in_place_value_and_style_edits() {
+        let mut chart = Chart {
+            kind: ChartKind::Scatter,
+            title: "Scatter".into(),
+            series: vec![Series {
+                name: "S1".into(),
+                cats: (0..256).map(|i| format!("C{i}")).collect(),
+                xv: (0..256).map(|i| i as f64).collect(),
+                vals: (0..256).map(|i| (i * 3) as f64).collect(),
+                sizes: vec![5.0; 256],
+                ..Series::default()
+            }],
+            ..Chart::default()
+        };
+        let h0 = chart.content_hash();
+        let xy0 = chart.series[0].xy_data_hash();
+        let xys0 = chart.series[0].xy_size_data_hash();
+        assert_eq!(h0, chart.content_hash());
+
+        // Single-element in-place edit (no Vec reallocation!) must change both hashes.
+        chart.series[0].xv[103] = 0.5;
+        let h1 = chart.content_hash();
+        let xy1 = chart.series[0].xy_data_hash();
+        assert_ne!(h0, h1, "in-place xv edit must invalidate content_hash");
+        assert_ne!(xy0, xy1, "in-place xv edit must invalidate xy_data_hash");
+
+        // Size edit must invalidate xy_size_data_hash and content_hash.
+        chart.series[0].sizes[77] = 42.0;
+        assert_ne!(xys0, chart.series[0].xy_size_data_hash());
+        assert_ne!(h1, chart.content_hash());
+
+        // Style edit must invalidate content_hash.
+        let h2 = chart.content_hash();
+        chart.style.theme = ChartThemeId::DarkBi;
+        assert_ne!(h2, chart.content_hash());
+
+        // Anchor-only change does NOT invalidate visual content_hash.
+        let h3 = chart.content_hash();
+        chart.anchor = (5, 5, 20, 14);
+        assert_eq!(h3, chart.content_hash());
     }
 }
 

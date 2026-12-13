@@ -788,10 +788,397 @@ pub(crate) struct ChartLayout {
     scatter: Option<ScatterScales>,
 }
 
+impl ChartLayout {
+    fn translated(mut self, delta: Vec2, card: Rect) -> Self {
+        self.card = card;
+        if delta != Vec2::ZERO {
+            self.inner = self.inner.translate(delta);
+            self.title_rect = self.title_rect.map(|r| r.translate(delta));
+            self.plot = self.plot.translate(delta);
+            for item in &mut self.legend_items {
+                item.rect = item.rect.translate(delta);
+            }
+        }
+        self
+    }
+}
+
+#[inline]
+fn quantize_size(size: Vec2) -> (i32, i32) {
+    ((size.x * 4.0).round() as i32, (size.y * 4.0).round() as i32)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChartViewCacheCounters {
+    layout_builds: usize,
+    derived_builds: usize,
+    plot_layer_builds: usize,
+    scatter_grid_builds: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CACHE_COUNTERS: std::cell::Cell<ChartViewCacheCounters> =
+        const { std::cell::Cell::new(ChartViewCacheCounters { layout_builds: 0, derived_builds: 0, plot_layer_builds: 0, scatter_grid_builds: 0 }) };
+}
+
+#[cfg(test)]
+fn bump_counter(f: impl FnOnce(&mut ChartViewCacheCounters)) {
+    CACHE_COUNTERS.with(|c| {
+        let mut v = c.get();
+        f(&mut v);
+        c.set(v);
+    });
+}
+
+#[cfg(test)]
+fn read_counters() -> ChartViewCacheCounters {
+    CACHE_COUNTERS.with(|c| c.get())
+}
+
+const DERIVED_CACHE_CAP: usize = 8;
+const LAYOUT_CACHE_CAP: usize = 16;
+const PLOT_LAYERS_CACHE_CAP: usize = 8;
+const SCATTER_GRID_CACHE_CAP: usize = 2;
+const SCATTER_GRID_MAX_CACHED_PTS: usize = 260_000;
+const SCATTER_GRID_THRESHOLD: usize = 512;
+const RADAR_MAX_SPOKES: usize = 360;
+
+#[derive(Default)]
+struct ChartDerivedEntry {
+    key: (u64, u64),
+    box_whisker: Option<std::sync::Arc<Vec<sheetcore::chart_engine::BoxStats>>>,
+    waterfall: Option<std::sync::Arc<Vec<sheetcore::chart_engine::WaterfallBar>>>,
+    histogram: Option<std::sync::Arc<Vec<sheetcore::chart_engine::HistogramBin>>>,
+    funnel: Option<std::sync::Arc<Vec<sheetcore::chart_engine::FunnelStage>>>,
+    treemap_top12: Option<std::sync::Arc<Vec<String>>>,
+    treemap_tiles: Option<((i32, i32), std::sync::Arc<Vec<sheetcore::chart_engine::TreemapTile>>)>,
+    cartesian_scales: Option<std::sync::Arc<(AxisScale, AxisScale, Vec<f64>)>>,
+    scatter_scales: Option<Option<ScatterScales>>,
+    radar_max_v: Option<f64>,
+}
+
+#[derive(Clone, PartialEq)]
+struct LayoutCacheKey {
+    chart_uid: u64,
+    content_hash: u64,
+    size_q: (i32, i32),
+    date_sys: DateSystem,
+    app_theme: u8,
+    is_en: bool,
+    has_painter: bool,
+    fonts_gen: u64,
+    ppp_q: u32,
+    font_atlas: Option<crate::grid_render_cache::FontAtlasId>,
+}
+
+struct LayoutCacheEntry {
+    key: LayoutCacheKey,
+    local_layout: ChartLayout,
+}
+
+#[derive(Clone, PartialEq)]
+struct PlotLayersKey {
+    chart_uid: u64,
+    content_hash: u64,
+    size_q: (i32, i32),
+    date_sys: DateSystem,
+    app_theme: u8,
+    fonts_gen: u64,
+    ppp_q: u32,
+    font_atlas: Option<crate::grid_render_cache::FontAtlasId>,
+}
+
+struct CachedSeriesLayer {
+    target_idx: usize,
+    is_pie_slice: bool,
+    is_line_pass: bool,
+    allow_lw_boost: bool,
+    shapes: Vec<egui::Shape>,
+}
+
+struct CachedPlotLayers {
+    bg_shapes: Vec<egui::Shape>,
+    fg_shapes: Vec<egui::Shape>,
+    series_layers: Vec<CachedSeriesLayer>,
+    placed_labels: Vec<(usize, bool, egui::Shape)>,
+    rem_pie_shapes: Vec<egui::Shape>,
+}
+
+struct PlotLayersEntry {
+    key: PlotLayersKey,
+    layers: std::sync::Arc<CachedPlotLayers>,
+}
+
+#[derive(Clone, Copy)]
+struct GridPt {
+    order: u32,
+    series: u16,
+    point_idx: u32,
+    lx: f32,
+    dy: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScatterGridKey {
+    chart_uid: u64,
+    content_hash: u64,
+    plot_size_bits: (u32, u32),
+}
+
+struct ScatterHitGrid {
+    key: ScatterGridKey,
+    cols: usize,
+    rows: usize,
+    cell_w: f32,
+    cell_h: f32,
+    aabb_min_x: f32,
+    aabb_min_y: f32,
+    aabb_max_x: f32,
+    aabb_max_y: f32,
+    offsets: Vec<u32>,
+    points: Vec<GridPt>,
+}
+
+thread_local! {
+    static DERIVED_STATS_CACHE: std::cell::RefCell<Vec<ChartDerivedEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static LAYOUT_CACHE: std::cell::RefCell<Vec<LayoutCacheEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PLOT_LAYERS_CACHE: std::cell::RefCell<Vec<PlotLayersEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static SCATTER_GRID_CACHE: std::cell::RefCell<Vec<std::sync::Arc<ScatterHitGrid>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_derived_entry<R>(
+    chart: &Chart,
+    content_hash: u64,
+    f: impl FnOnce(&mut ChartDerivedEntry) -> R,
+) -> R {
+    let key = (chart.uid.raw(), content_hash);
+    DERIVED_STATS_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|e| e.key == key) {
+            if pos + 1 != list.len() {
+                let entry = list.remove(pos);
+                list.push(entry);
+            }
+            return f(list.last_mut().unwrap());
+        }
+        if list.len() >= DERIVED_CACHE_CAP {
+            list.remove(0);
+        }
+        list.push(ChartDerivedEntry {
+            key,
+            ..Default::default()
+        });
+        f(list.last_mut().unwrap())
+    })
+}
+
+fn cached_box_whisker(
+    chart: &Chart,
+    content_hash: u64,
+) -> std::sync::Arc<Vec<sheetcore::chart_engine::BoxStats>> {
+    with_derived_entry(chart, content_hash, |e| {
+        if let Some(v) = &e.box_whisker {
+            return v.clone();
+        }
+        #[cfg(test)]
+        bump_counter(|c| c.derived_builds += 1);
+        let built = std::sync::Arc::new(compute_box_whisker(chart));
+        e.box_whisker = Some(built.clone());
+        built
+    })
+}
+
+fn cached_waterfall(
+    chart: &Chart,
+    s: &Series,
+    content_hash: u64,
+) -> std::sync::Arc<Vec<sheetcore::chart_engine::WaterfallBar>> {
+    with_derived_entry(chart, content_hash, |e| {
+        if let Some(v) = &e.waterfall {
+            return v.clone();
+        }
+        #[cfg(test)]
+        bump_counter(|c| c.derived_builds += 1);
+        let built = std::sync::Arc::new(compute_waterfall(s, &chart.analytics.waterfall_totals));
+        e.waterfall = Some(built.clone());
+        built
+    })
+}
+
+fn cached_histogram(
+    chart: &Chart,
+    s: &Series,
+    content_hash: u64,
+) -> std::sync::Arc<Vec<sheetcore::chart_engine::HistogramBin>> {
+    with_derived_entry(chart, content_hash, |e| {
+        if let Some(v) = &e.histogram {
+            return v.clone();
+        }
+        #[cfg(test)]
+        bump_counter(|c| c.derived_builds += 1);
+        let built = std::sync::Arc::new(compute_histogram(
+            s,
+            chart.analytics.hist_bins,
+            chart.analytics.show_pareto_line,
+        ));
+        e.histogram = Some(built.clone());
+        built
+    })
+}
+
+fn cached_funnel(
+    chart: &Chart,
+    s: &Series,
+    content_hash: u64,
+) -> std::sync::Arc<Vec<sheetcore::chart_engine::FunnelStage>> {
+    with_derived_entry(chart, content_hash, |e| {
+        if let Some(v) = &e.funnel {
+            return v.clone();
+        }
+        #[cfg(test)]
+        bump_counter(|c| c.derived_builds += 1);
+        let built = std::sync::Arc::new(compute_funnel(s));
+        e.funnel = Some(built.clone());
+        built
+    })
+}
+
+/// O(N) top-12 selection with exact stable descending-value tie breaking, avoiding a full
+/// O(N log N) sort and 200k String clones just to build Treemap legend entries.
+fn cached_treemap_top12(chart: &Chart, s: &Series, content_hash: u64) -> std::sync::Arc<Vec<String>> {
+    with_derived_entry(chart, content_hash, |e| {
+        if let Some(v) = &e.treemap_top12 {
+            return v.clone();
+        }
+        #[cfg(test)]
+        bump_counter(|c| c.derived_builds += 1);
+        let mut top: Vec<(usize, f64)> = Vec::with_capacity(13);
+        for (i, &v) in s.vals.iter().enumerate() {
+            if !v.is_finite() || v <= 0.0 {
+                continue;
+            }
+            if top.len() == 12 {
+                let last = top[11];
+                if v.total_cmp(&last.1) != std::cmp::Ordering::Greater {
+                    continue;
+                }
+            }
+            let pos = top
+                .iter()
+                .position(|&(ti, tv)| {
+                    matches!(
+                        v.total_cmp(&tv),
+                        std::cmp::Ordering::Greater
+                    ) || (v.total_cmp(&tv) == std::cmp::Ordering::Equal && i < ti)
+                })
+                .unwrap_or(top.len());
+            if pos < 12 {
+                top.insert(pos, (i, v));
+                if top.len() > 12 {
+                    top.truncate(12);
+                }
+            }
+        }
+        let labels: Vec<String> = top
+            .into_iter()
+            .map(|(i, _)| {
+                s.cats
+                    .get(i)
+                    .filter(|c| !c.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("项 {}", i + 1))
+            })
+            .collect();
+        let built = std::sync::Arc::new(labels);
+        e.treemap_top12 = Some(built.clone());
+        built
+    })
+}
+
+fn cached_treemap_tiles_local(
+    chart: &Chart,
+    s: &Series,
+    plot_size: Vec2,
+    content_hash: u64,
+) -> std::sync::Arc<Vec<sheetcore::chart_engine::TreemapTile>> {
+    let size_q = quantize_size(plot_size);
+    with_derived_entry(chart, content_hash, |e| {
+        if let Some((cached_sq, tiles)) = &e.treemap_tiles
+            && *cached_sq == size_q
+        {
+            return tiles.clone();
+        }
+        #[cfg(test)]
+        bump_counter(|c| c.derived_builds += 1);
+        let built = std::sync::Arc::new(compute_treemap(s, 0.0, 0.0, plot_size.x, plot_size.y));
+        e.treemap_tiles = Some((size_q, built.clone()));
+        built
+    })
+}
+
+fn cached_cartesian_scales(
+    chart: &Chart,
+    vis: &[(usize, &Series)],
+    content_hash: u64,
+) -> std::sync::Arc<(AxisScale, AxisScale, Vec<f64>)> {
+    with_derived_entry(chart, content_hash, |e| {
+        if let Some(v) = &e.cartesian_scales {
+            return v.clone();
+        }
+        #[cfg(test)]
+        bump_counter(|c| c.derived_builds += 1);
+        let built = std::sync::Arc::new(compute_cartesian_scales(chart, vis));
+        e.cartesian_scales = Some(built.clone());
+        built
+    })
+}
+
+fn cached_scatter_scales(
+    chart: &Chart,
+    vis: &[(usize, &Series)],
+    content_hash: u64,
+) -> Option<ScatterScales> {
+    with_derived_entry(chart, content_hash, |e| {
+        if let Some(v) = &e.scatter_scales {
+            return v.clone();
+        }
+        #[cfg(test)]
+        bump_counter(|c| c.derived_builds += 1);
+        let built = scatter_scales(chart, vis);
+        e.scatter_scales = Some(built.clone());
+        built
+    })
+}
+
+fn cached_radar_max_v(chart: &Chart, vis: &[(usize, &Series)], content_hash: u64) -> f64 {
+    with_derived_entry(chart, content_hash, |e| {
+        if let Some(v) = e.radar_max_v {
+            return v;
+        }
+        #[cfg(test)]
+        bump_counter(|c| c.derived_builds += 1);
+        let max_v = vis
+            .iter()
+            .flat_map(|(_, s)| s.vals.iter().copied())
+            .filter(|v| v.is_finite())
+            .fold(0.0f64, f64::max)
+            .max(1e-9);
+        e.radar_max_v = Some(max_v);
+        max_v
+    })
+}
+
 fn estimate_axis_label_widths(
     painter: Option<&egui::Painter>,
     chart: &Chart,
     sys: DateSystem,
+    content_hash: u64,
     scatter: &mut Option<ScatterScales>,
 ) -> (f32, f32) {
     let font = FontId::proportional(10.0);
@@ -822,10 +1209,10 @@ fn estimate_axis_label_widths(
     }
     let (sc1, sc2) = match chart.kind {
         ChartKind::Waterfall => {
-            let bars = compute_waterfall(vis[0].1, &chart.analytics.waterfall_totals);
+            let bars = cached_waterfall(chart, vis[0].1, content_hash);
             let mut dmin = 0.0f64;
             let mut dmax = 0.0f64;
-            for b in &bars {
+            for b in bars.iter() {
                 dmin = dmin.min(b.y_start).min(b.y_end);
                 dmax = dmax.max(b.y_start).max(b.y_end);
             }
@@ -842,11 +1229,7 @@ fn estimate_axis_label_widths(
             )
         }
         ChartKind::Histogram => {
-            let bins = compute_histogram(
-                vis[0].1,
-                chart.analytics.hist_bins,
-                chart.analytics.show_pareto_line,
-            );
+            let bins = cached_histogram(chart, vis[0].1, content_hash);
             let max_c = bins.iter().map(|b| b.count).max().unwrap_or(1) as f64;
             (
                 compute_axis_scale(0.0, max_c, &y1_cfg, true, 5),
@@ -861,10 +1244,10 @@ fn estimate_axis_label_widths(
             )
         }
         ChartKind::BoxWhisker => {
-            let boxes = compute_box_whisker(chart);
+            let boxes = cached_box_whisker(chart, content_hash);
             let mut lo = f64::INFINITY;
             let mut hi = f64::NEG_INFINITY;
-            for b in &boxes {
+            for b in boxes.iter() {
                 lo = lo.min(b.whisker_lo);
                 hi = hi.max(b.whisker_hi);
                 for &o in &b.outliers {
@@ -885,7 +1268,7 @@ fn estimate_axis_label_widths(
             )
         }
         ChartKind::Scatter | ChartKind::Bubble => {
-            *scatter = scatter_scales(chart, &vis);
+            *scatter = cached_scatter_scales(chart, &vis, content_hash);
             if let Some((_, ysc, y2sc, _)) = scatter.as_ref() {
                 (ysc.clone(), y2sc.clone())
             } else {
@@ -933,8 +1316,8 @@ fn estimate_axis_label_widths(
                 let s2 = compute_axis_scale(lo2, hi2, &chart.y2_axis, true, 5);
                 (s1, s2)
             } else {
-                let (s1, s2, _) = compute_cartesian_scales(chart, &vis);
-                (s1, s2)
+                let scales = cached_cartesian_scales(chart, &vis, content_hash);
+                (scales.0.clone(), scales.1.clone())
             }
         }
     };
@@ -962,6 +1345,67 @@ pub(crate) fn compute_chart_layout_in(
     rect: Rect,
     chart: &Chart,
     sys: DateSystem,
+) -> ChartLayout {
+    compute_chart_layout_in_hashed(painter, rect, chart, sys, chart.content_hash())
+}
+
+fn compute_chart_layout_in_hashed(
+    painter: Option<&egui::Painter>,
+    rect: Rect,
+    chart: &Chart,
+    sys: DateSystem,
+    content_hash: u64,
+) -> ChartLayout {
+    let key = LayoutCacheKey {
+        chart_uid: chart.uid.raw(),
+        content_hash,
+        size_q: quantize_size(rect.size()),
+        date_sys: sys,
+        app_theme: crate::theme::current_theme() as u8,
+        is_en: crate::i18n::is_en(),
+        has_painter: painter.is_some(),
+        fonts_gen: crate::system_fonts::generation(),
+        ppp_q: painter.map_or(0, |p| (p.ctx().pixels_per_point() * 100.0).round() as u32),
+        font_atlas: painter.map(|p| crate::grid_render_cache::FontAtlasId::current(p.ctx())),
+    };
+    let delta = rect.min.to_vec2();
+    let hit = LAYOUT_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|e| e.key == key) {
+            if pos + 1 != list.len() {
+                let entry = list.remove(pos);
+                list.push(entry);
+            }
+            return Some(list.last().unwrap().local_layout.clone());
+        }
+        None
+    });
+    if let Some(local_layout) = hit {
+        return local_layout.translated(delta, rect);
+    }
+    #[cfg(test)]
+    bump_counter(|c| c.layout_builds += 1);
+    let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
+    let local_layout = compute_chart_layout_uncached(painter, local_rect, chart, sys, content_hash);
+    LAYOUT_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if list.len() >= LAYOUT_CACHE_CAP {
+            list.remove(0);
+        }
+        list.push(LayoutCacheEntry {
+            key,
+            local_layout: local_layout.clone(),
+        });
+    });
+    local_layout.translated(delta, rect)
+}
+
+fn compute_chart_layout_uncached(
+    painter: Option<&egui::Painter>,
+    rect: Rect,
+    chart: &Chart,
+    sys: DateSystem,
+    content_hash: u64,
 ) -> ChartLayout {
     let ctx_opt = painter.map(|p| p.ctx());
     let mut inner = rect.shrink(10.0);
@@ -1067,10 +1511,11 @@ pub(crate) fn compute_chart_layout_in(
             }
         } else if chart.kind == ChartKind::Funnel {
             if let Some(s) = chart.series.iter().find(|s| !s.hidden) {
-                for (i, st) in compute_funnel(s).into_iter().take(12).enumerate() {
+                let stages = cached_funnel(chart, s, content_hash);
+                for (i, st) in stages.iter().take(12).enumerate() {
                     raw_entries.push((
                         i,
-                        st.label,
+                        st.label.clone(),
                         rgb(th.palette[i % th.palette.len()]),
                         false,
                         true,
@@ -1080,26 +1525,11 @@ pub(crate) fn compute_chart_layout_in(
             }
         } else if chart.kind == ChartKind::Treemap {
             if let Some(s) = chart.series.iter().find(|s| !s.hidden) {
-                let mut items: Vec<(String, f64)> = s
-                    .vals
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.is_finite() && **v > 0.0)
-                    .map(|(i, &v)| {
-                        let lbl = s
-                            .cats
-                            .get(i)
-                            .filter(|c| !c.is_empty())
-                            .cloned()
-                            .unwrap_or_else(|| format!("项 {}", i + 1));
-                        (lbl, v)
-                    })
-                    .collect();
-                items.sort_by(|a, b| b.1.total_cmp(&a.1));
-                for (i, (lbl, _)) in items.into_iter().take(12).enumerate() {
+                let labels = cached_treemap_top12(chart, s, content_hash);
+                for (i, lbl) in labels.iter().enumerate() {
                     raw_entries.push((
                         i,
-                        lbl,
+                        lbl.clone(),
                         rgb(th.palette[i % th.palette.len()]),
                         false,
                         true,
@@ -1129,10 +1559,11 @@ pub(crate) fn compute_chart_layout_in(
                 }
             }
         } else if chart.kind == ChartKind::BoxWhisker && box_whisker_is_category_grouped(chart) {
-            for (i, b) in compute_box_whisker(chart).into_iter().take(12).enumerate() {
+            let boxes = cached_box_whisker(chart, content_hash);
+            for (i, b) in boxes.iter().take(12).enumerate() {
                 raw_entries.push((
                     i,
-                    b.label,
+                    b.label.clone(),
                     rgb(th.palette[i % th.palette.len()]),
                     false,
                     true,
@@ -1307,7 +1738,7 @@ pub(crate) fn compute_chart_layout_in(
     let (left_lbl_w, right_lbl_w) = if non_axis {
         (0.0, 0.0)
     } else {
-        estimate_axis_label_widths(painter, chart, sys, &mut scatter)
+        estimate_axis_label_widths(painter, chart, sys, content_hash, &mut scatter)
     };
     let y_ax = chart.effective_y_axis();
     let left_pad = if non_axis {
@@ -1445,7 +1876,8 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
         return;
     }
 
-    let layout = compute_chart_layout_in(Some(cv.painter), rect, chart, sys);
+    let content_hash = chart.content_hash();
+    let layout = compute_chart_layout_in_hashed(Some(cv.painter), rect, chart, sys, content_hash);
     let ctx = cv.painter.ctx();
 
     // 预计算右上角首末变化徽章几何，以便主标题避让不重叠
@@ -1616,18 +2048,31 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
 
     match chart.kind {
         ChartKind::Pie | ChartKind::Doughnut => {
-            paint_pie(cv, layout.inner, plot, chart, &th, sys, None, false)
+            paint_pie(cv, layout.inner, plot, chart, &th, sys, None, false, None)
         }
-        ChartKind::Radar => paint_radar(cv, layout.inner, plot, chart, &th, sys, None, false),
-        ChartKind::Waterfall => paint_waterfall(cv, layout.inner, plot, chart, &th, sys),
-        ChartKind::Funnel => paint_funnel(cv, plot, chart, &th, sys),
-        ChartKind::Treemap => paint_treemap(cv, plot, chart, &th, sys),
-        ChartKind::Histogram => paint_histogram(cv, layout.inner, plot, chart, &th, sys),
-        ChartKind::BoxWhisker => paint_box_whisker(cv, layout.inner, plot, chart, &th, sys),
+        ChartKind::Radar => {
+            paint_radar(cv, layout.inner, plot, chart, &th, sys, content_hash, None, false, None)
+        }
+        ChartKind::Waterfall => paint_waterfall(cv, layout.inner, plot, chart, &th, sys, content_hash),
+        ChartKind::Funnel => paint_funnel(cv, plot, chart, &th, sys, content_hash),
+        ChartKind::Treemap => paint_treemap(cv, plot, chart, &th, sys, content_hash),
+        ChartKind::Histogram => paint_histogram(cv, layout.inner, plot, chart, &th, sys, content_hash),
+        ChartKind::BoxWhisker => paint_box_whisker(cv, layout.inner, plot, chart, &th, sys, content_hash),
         ChartKind::Scatter | ChartKind::Bubble => {
-            paint_scatter_bubble(cv, &layout, chart, &th, sys, None, false)
+            paint_scatter_bubble(cv, &layout, chart, &th, sys, None, false, None)
         }
-        _ => paint_cartesian(cv, layout.inner, plot, chart, &th, sys, None, false),
+        _ => paint_cartesian(
+            cv,
+            layout.inner,
+            plot,
+            chart,
+            &th,
+            sys,
+            content_hash,
+            None,
+            false,
+            None,
+        ),
     }
 }
 
@@ -1727,15 +2172,29 @@ fn paint_category_labels(
     if cats.is_empty() || n == 0 {
         return;
     }
+    let count = cats.len().min(n);
+    paint_category_labels_by(cv, plot, n, count, th, |i| cats[i].as_str());
+}
+
+fn paint_category_labels_by<'a>(
+    cv: &mut ChartCanvas<'_>,
+    plot: Rect,
+    n: usize,
+    count: usize,
+    th: &ChartThemeSpec,
+    cat_at: impl Fn(usize) -> &'a str,
+) {
+    if count == 0 || n == 0 {
+        return;
+    }
     let font = FontId::proportional(10.0);
     let slot = plot.width() / n as f32;
-    let count = cats.len().min(n);
     // 实测真实排版宽度（精准适配 CJK 宽字形与比例字体），按向上取整步长避免重叠
     let sample_stride = (count / 64).max(1);
     let mut max_raw_w = 0.0f32;
     let mut si = 0usize;
     while si < count {
-        max_raw_w = max_raw_w.max(measure_text_w(Some(cv.painter), &cats[si], &font));
+        max_raw_w = max_raw_w.max(measure_text_w(Some(cv.painter), cat_at(si), &font));
         si += sample_stride;
     }
     let min_gap = 8.0f32;
@@ -1745,10 +2204,9 @@ fn paint_category_labels(
     let avail_per_drawn = (slot * step as f32 - min_gap).max(24.0);
     let txt_c = rgb(th.text_fg);
     let mut last_right = f32::NEG_INFINITY;
-    for (i, c) in cats.iter().enumerate().take(n) {
-        if i % step != 0 {
-            continue;
-        }
+    let mut i = 0usize;
+    while i < count {
+        let c = cat_at(i);
         let x = plot.min.x + slot * (i as f32 + 0.5);
         let (lbl, lbl_w) = truncate_to_width(Some(cv.painter), c, &font, avail_per_drawn);
         let draw_x = if i == 0 {
@@ -1759,17 +2217,17 @@ fn paint_category_labels(
             x
         };
         let actual_left = draw_x - lbl_w * 0.5;
-        if actual_left < last_right + 4.0 {
-            continue;
+        if actual_left >= last_right + 4.0 {
+            cv.text(
+                Pos2::new(draw_x, plot.max.y + 4.0),
+                Align2::CENTER_TOP,
+                lbl,
+                font.clone(),
+                txt_c,
+            );
+            last_right = draw_x + lbl_w * 0.5;
         }
-        cv.text(
-            Pos2::new(draw_x, plot.max.y + 4.0),
-            Align2::CENTER_TOP,
-            lbl,
-            font.clone(),
-            txt_c,
-        );
-        last_right = draw_x + lbl_w * 0.5;
+        i += step;
     }
 }
 
@@ -2104,8 +2562,10 @@ fn paint_cartesian(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    content_hash: u64,
     focus: Option<SeriesFocus>,
     plot_only: bool,
+    mut layers_out: Option<&mut CachedPlotLayers>,
 ) {
     let vis: Vec<(usize, &Series)> = chart
         .series
@@ -2121,7 +2581,8 @@ fn paint_cartesian(
         .len()
         .max(vis.iter().map(|(_, s)| s.vals.len()).max().unwrap_or(0))
         .max(1);
-    let (sc1, sc2, totals) = compute_cartesian_scales(chart, &vis);
+    let scales = cached_cartesian_scales(chart, &vis, content_hash);
+    let (sc1, sc2, totals) = (&scales.0, &scales.1, &scales.2);
     let mut y1_cfg = chart.effective_y_axis();
     let raw_y1_fmt = y1_cfg.num_fmt.clone();
     if chart.kind.is_percent_stacked() && y1_cfg.num_fmt.is_empty() {
@@ -2137,26 +2598,28 @@ fn paint_cartesian(
             &vis,
             cats,
             n,
-            &sc1,
+            sc1,
             &y1_cfg,
             &raw_y1_fmt,
-            &totals,
+            totals,
             th,
             sys,
             focus,
             plot_only,
+            layers_out,
         );
         return;
     }
 
     let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     if !trans_focus_only {
-        paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc1, &y1_cfg, sys, plot_only);
+        let bg_start = cv.shapes.len();
+        paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, sc1, &y1_cfg, sys, plot_only);
         if !plot_only {
             paint_category_labels(cv, plot, cats, n, th);
         }
         // 次 Y 轴（右侧）
-        paint_secondary_axis(cv, inner, plot, chart, th, &sc2, sys, plot_only);
+        paint_secondary_axis(cv, inner, plot, chart, th, sc2, sys, plot_only);
 
         if !chart.ref_lines.is_empty() {
             let primary_vals: Vec<f64> = vis
@@ -2169,15 +2632,25 @@ fn paint_cartesian(
                 .filter(|(_, s)| s.secondary)
                 .flat_map(|(_, s)| s.vals.iter().copied())
                 .collect();
-            paint_reference_lines(cv, plot, chart, &sc1, &sc2, &primary_vals, &secondary_vals);
+            paint_reference_lines(cv, plot, chart, sc1, sc2, &primary_vals, &secondary_vals);
+        }
+        if let Some(sink) = layers_out.as_deref_mut() {
+            sink.bg_shapes.extend(cv.shapes.drain(bg_start..));
         }
     }
 
-    let xy = scatter_scales(chart, &vis);
+    let has_xy_series = vis
+        .iter()
+        .any(|(_, s)| matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble));
+    let xy = if has_xy_series {
+        cached_scatter_scales(chart, &vis, content_hash)
+    } else {
+        None
+    };
     let caps = chart_label_capabilities(chart);
     let has_data_labels = chart_has_visible_data_labels(chart);
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
-    let mut deferred_labels: Vec<(Pos2, Align2, String, Color32)> = Vec::new();
+    let mut deferred_labels: Vec<(usize, Pos2, Align2, String, Color32)> = Vec::new();
     let label_font = FontId::proportional(10.0);
     let bar_vis_indices: Vec<usize> = vis
         .iter()
@@ -2193,9 +2666,21 @@ fn paint_cartesian(
     let slot = plot.width() / n as f32;
     let gap_frac = (chart.style.gap_width as f32 / 100.0).clamp(0.2, 3.0);
     let group_fill = (1.0 / (1.0 + gap_frac * 0.35)).clamp(0.45, 0.86);
-    let mut pos_acc = vec![0.0f64; n];
-    let mut neg_acc = vec![0.0f64; n];
-    let mut line_acc = vec![0.0f64; n];
+    let need_bar_acc = vis.iter().any(|(_, s)| {
+        matches!(
+            s.effective_kind(chart.kind),
+            ChartKind::ColumnStacked | ChartKind::ColumnStacked100
+        )
+    });
+    let need_line_acc = vis.iter().any(|(_, s)| {
+        matches!(
+            s.effective_kind(chart.kind),
+            ChartKind::LineStacked | ChartKind::AreaStacked | ChartKind::AreaStacked100
+        )
+    });
+    let mut pos_acc = if need_bar_acc { vec![0.0f64; n] } else { Vec::new() };
+    let mut neg_acc = if need_bar_acc { vec![0.0f64; n] } else { Vec::new() };
+    let mut line_acc = if need_line_acc { vec![0.0f64; n] } else { Vec::new() };
     let max_buckets = (plot.width().ceil() as usize).clamp(64, 2048);
 
     // 先画柱形与面积，再画折线（避免柱形遮挡折线）；非堆积交互聚焦时优先画淡化系列、最后把聚焦系列置顶绘制
@@ -2221,9 +2706,11 @@ fn paint_cartesian(
                 if trans_focus_only && is_dimmed && !skind.is_stacked() {
                     continue;
                 }
-                let sc = if s.secondary { &sc2 } else { &sc1 };
+                let layer_start = cv.shapes.len();
+                let sc = if s.secondary { sc2 } else { sc1 };
                 if matches!(skind, ChartKind::Scatter | ChartKind::Bubble) {
                     if let Some((xsc, _, _, smax)) = &xy {
+                        let mut xy_labels: Vec<(Pos2, Align2, String, Color32)> = Vec::new();
                         paint_xy_series(
                             cv,
                             plot,
@@ -2236,9 +2723,22 @@ fn paint_cartesian(
                             skind == ChartKind::Bubble,
                             th,
                             sys,
-                            &mut deferred_labels,
+                            &mut xy_labels,
                             focus,
                         );
+                        for (lp, al, txt, fg) in xy_labels {
+                            deferred_labels.push((si, lp, al, txt, fg));
+                        }
+                    }
+                    if let Some(sink) = layers_out.as_deref_mut() {
+                        let shapes = cv.shapes.drain(layer_start..).collect();
+                        sink.series_layers.push(CachedSeriesLayer {
+                            target_idx: si,
+                            is_pie_slice: false,
+                            is_line_pass,
+                            allow_lw_boost: false,
+                            shapes,
+                        });
                     }
                     continue;
                 }
@@ -2333,7 +2833,7 @@ fn paint_cartesian(
                                         );
                                         if !txt.is_empty() {
                                             let (lp, al) = point_label_anchor(p, pos_code, 6.0);
-                                            deferred_labels.push((lp, al, txt, lbl_text_fg));
+                                            deferred_labels.push((si, lp, al, txt, lbl_text_fg));
                                         }
                                     }
                                     i += stride;
@@ -2430,7 +2930,7 @@ fn paint_cartesian(
                                         );
                                         if !txt.is_empty() {
                                             let (lp, al) = point_label_anchor(p, pos_code, 6.0);
-                                            deferred_labels.push((lp, al, txt, lbl_text_fg));
+                                            deferred_labels.push((si, lp, al, txt, lbl_text_fg));
                                         }
                                     }
                                 }
@@ -2512,7 +3012,7 @@ fn paint_cartesian(
                                             );
                                             let fg = focus
                                                 .map_or(fg, |f| f.apply_series_color(si, fg));
-                                            deferred_labels.push((lp, al, txt, fg));
+                                            deferred_labels.push((si, lp, al, txt, fg));
                                         }
                                     }
                                 }
@@ -2569,7 +3069,7 @@ fn paint_cartesian(
                                         );
                                         let fg =
                                             focus.map_or(fg, |f| f.apply_series_color(si, fg));
-                                        deferred_labels.push((lp, al, txt, fg));
+                                        deferred_labels.push((si, lp, al, txt, fg));
                                     }
                                 }
                             }
@@ -2676,7 +3176,7 @@ fn paint_cartesian(
                                         lbl_text_fg,
                                     );
                                     let fg = focus.map_or(fg, |f| f.apply_series_color(si, fg));
-                                    deferred_labels.push((lp, al, txt, fg));
+                                    deferred_labels.push((si, lp, al, txt, fg));
                                 }
                             }
                         }
@@ -2803,6 +3303,25 @@ fn paint_cartesian(
                         }
                     }
                 }
+
+                if let Some(sink) = layers_out.as_deref_mut() {
+                    let allow_lw_boost = matches!(
+                        skind,
+                        ChartKind::Line
+                            | ChartKind::LineStacked
+                            | ChartKind::Area
+                            | ChartKind::AreaStacked
+                            | ChartKind::AreaStacked100
+                    );
+                    let shapes = cv.shapes.drain(layer_start..).collect();
+                    sink.series_layers.push(CachedSeriesLayer {
+                        target_idx: si,
+                        is_pie_slice: false,
+                        is_line_pass,
+                        allow_lw_boost,
+                        shapes,
+                    });
+                }
             }
         }
     }
@@ -2810,8 +3329,15 @@ fn paint_cartesian(
     if !deferred_labels.is_empty() {
         let mut placer = LabelPlacer::new(96);
         let bounds = if plot_only { plot } else { inner.union(plot) };
-        for (lp, al, txt, fg) in deferred_labels {
-            placer.try_place_text(cv, lp, al, txt, label_font.clone(), fg, bounds, 1.5);
+        for (si, lp, al, txt, fg) in deferred_labels {
+            let before = cv.shapes.len();
+            if placer.try_place_text(cv, lp, al, txt, label_font.clone(), fg, bounds, 1.5)
+                && let Some(sink) = layers_out.as_deref_mut()
+            {
+                for shape in cv.shapes.drain(before..) {
+                    sink.placed_labels.push((si, false, shape));
+                }
+            }
         }
     }
 
@@ -2833,7 +3359,7 @@ fn paint_cartesian(
                 best_min = Some((i, v));
             }
         }
-        let sc = if s.secondary { &sc2 } else { &sc1 };
+        let sc = if s.secondary { sc2 } else { sc1 };
         let _col = series_color_in(chart, th, si);
         let extrema_font = chart_emphasis_small_font(Some(cv.painter.ctx()));
         for (tag, item, badge_c) in [
@@ -2898,10 +3424,12 @@ fn paint_horizontal_bars(
     sys: DateSystem,
     focus: Option<SeriesFocus>,
     plot_only: bool,
+    mut layers_out: Option<&mut CachedPlotLayers>,
 ) {
     let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     let tick_font = FontId::proportional(10.0);
     if !trans_focus_only {
+        let bg_start = cv.shapes.len();
         if !chart.style.transparent_bg {
             cv.rect_filled(plot, 2.0, rgb(th.plot_bg));
         }
@@ -2956,6 +3484,9 @@ fn paint_horizontal_bars(
                 );
             }
         }
+        if let Some(sink) = layers_out.as_deref_mut() {
+            sink.bg_shapes.extend(cv.shapes.drain(bg_start..));
+        }
     }
     let zero_x = plot.min.x + plot.width() * sc.zero_norm();
     let row_slot = plot.height() / n.max(1) as f32;
@@ -2982,7 +3513,7 @@ fn paint_horizontal_bars(
     let caps = chart_label_capabilities(chart);
     let has_data_labels = chart_has_visible_data_labels(chart);
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
-    let mut deferred_labels: Vec<(Pos2, Align2, String, Color32)> = Vec::new();
+    let mut deferred_labels: Vec<(usize, Pos2, Align2, String, Color32)> = Vec::new();
     let gap_frac = (chart.style.gap_width as f32 / 100.0).clamp(0.2, 3.0);
     let group_fill = (1.0 / (1.0 + gap_frac * 0.35)).clamp(0.45, 0.86);
     let max_h_buckets = (plot.height().ceil() as usize).clamp(64, 2048);
@@ -2993,6 +3524,7 @@ fn paint_horizontal_bars(
         for (vi, &(si, s)) in vis.iter().enumerate() {
             let is_dimmed = focus.is_some_and(|f| !f.is_focused_series(si));
             let skip_draw_this = trans_focus_only && is_dimmed;
+            let layer_start = cv.shapes.len();
             let base_col = series_color_in(chart, th, si);
             let col = focus.map_or(base_col, |f| f.apply_series_color(si, base_col));
             let lbl_text_fg = focus.map_or(rgb(th.text_fg), |f| {
@@ -3062,7 +3594,7 @@ fn paint_horizontal_bars(
                                     lbl_text_fg,
                                 );
                                 let fg = focus.map_or(fg, |f| f.apply_series_color(si, fg));
-                                deferred_labels.push((lp, al, txt, fg));
+                                deferred_labels.push((si, lp, al, txt, fg));
                             }
                         }
                     }
@@ -3113,7 +3645,7 @@ fn paint_horizontal_bars(
                                 lbl_text_fg,
                             );
                             let fg = focus.map_or(fg, |f| f.apply_series_color(si, fg));
-                            deferred_labels.push((lp, al, txt, fg));
+                            deferred_labels.push((si, lp, al, txt, fg));
                         }
                     }
                 }
@@ -3121,18 +3653,35 @@ fn paint_horizontal_bars(
             if !mesh.is_empty() {
                 cv.add(egui::Shape::mesh(mesh));
             }
+            if let Some(sink) = layers_out.as_deref_mut() {
+                let shapes = cv.shapes.drain(layer_start..).collect();
+                sink.series_layers.push(CachedSeriesLayer {
+                    target_idx: si,
+                    is_pie_slice: false,
+                    is_line_pass: false,
+                    allow_lw_boost: false,
+                    shapes,
+                });
+            }
         }
         if !deferred_labels.is_empty() {
             let mut placer = LabelPlacer::new(64);
             let bounds = if plot_only { plot } else { inner.union(plot) };
-            for (lp, al, txt, fg) in deferred_labels {
-                placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5);
+            for (si, lp, al, txt, fg) in deferred_labels {
+                let before = cv.shapes.len();
+                if placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5)
+                    && let Some(sink) = layers_out.as_deref_mut()
+                {
+                    for shape in cv.shapes.drain(before..) {
+                        sink.placed_labels.push((si, false, shape));
+                    }
+                }
             }
         }
         return;
     }
-    let mut pos_acc = vec![0.0f64; n];
-    let mut neg_acc = vec![0.0f64; n];
+    let mut pos_acc = if stacked { vec![0.0f64; n] } else { Vec::new() };
+    let mut neg_acc = if stacked { vec![0.0f64; n] } else { Vec::new() };
     let s_cnt = vis.len().max(1);
     let group_h = row_slot * group_fill;
     let inner_gap = if !stacked && s_cnt > 1 && group_h > s_cnt as f32 * 4.5 {
@@ -3156,6 +3705,7 @@ fn paint_horizontal_bars(
             if trans_focus_only && is_dimmed && !stacked {
                 continue;
             }
+            let layer_start = cv.shapes.len();
             let skip_draw_this_stacked = trans_focus_only && is_dimmed;
             let base_col = series_color_in(chart, th, si);
             let col = focus.map_or(base_col, |f| f.apply_series_color(si, base_col));
@@ -3243,17 +3793,34 @@ fn paint_horizontal_bars(
                             lbl_text_fg,
                         );
                         let fg = focus.map_or(fg, |f| f.apply_series_color(si, fg));
-                        deferred_labels.push((lp, al, txt, fg));
+                        deferred_labels.push((si, lp, al, txt, fg));
                     }
                 }
+            }
+            if let Some(sink) = layers_out.as_deref_mut() {
+                let shapes = cv.shapes.drain(layer_start..).collect();
+                sink.series_layers.push(CachedSeriesLayer {
+                    target_idx: si,
+                    is_pie_slice: false,
+                    is_line_pass: false,
+                    allow_lw_boost: false,
+                    shapes,
+                });
             }
         }
     }
     if !deferred_labels.is_empty() {
         let mut placer = LabelPlacer::new(96);
         let bounds = if plot_only { plot } else { inner.union(plot) };
-        for (lp, al, txt, fg) in deferred_labels {
-            placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5);
+        for (si, lp, al, txt, fg) in deferred_labels {
+            let before = cv.shapes.len();
+            if placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5)
+                && let Some(sink) = layers_out.as_deref_mut()
+            {
+                for shape in cv.shapes.drain(before..) {
+                    sink.placed_labels.push((si, false, shape));
+                }
+            }
         }
     }
 }
@@ -3265,28 +3832,26 @@ fn paint_waterfall(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    content_hash: u64,
 ) {
     let Some(s) = chart.series.iter().find(|s| !s.hidden) else {
         return;
     };
-    let bars = compute_waterfall(s, &chart.analytics.waterfall_totals);
+    let bars = cached_waterfall(chart, s, content_hash);
     if bars.is_empty() {
         return;
     }
     let mut dmin = 0.0f64;
     let mut dmax = 0.0f64;
-    for b in &bars {
+    for b in bars.iter() {
         dmin = dmin.min(b.y_start).min(b.y_end);
         dmax = dmax.max(b.y_start).max(b.y_end);
     }
     let y_ax = chart.effective_y_axis();
     let sc = compute_axis_scale(dmin, dmax, &y_ax, true, 5);
     paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys, false);
-    let cats: Vec<String> = bars.iter().map(|b| b.label.clone()).collect();
-    paint_category_labels(cv, plot, &cats, bars.len(), th);
+    paint_category_labels_by(cv, plot, bars.len(), bars.len(), th, |i| bars[i].label.as_str());
 
-    let slot = plot.width() / bars.len() as f32;
-    let bw = (slot * 0.62).max(4.0);
     let caps = chart_label_capabilities(chart);
     let has_data_labels = chart_has_visible_data_labels(chart);
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
@@ -3294,6 +3859,99 @@ fn paint_waterfall(
     let ser_name = series_label_name(s, 0);
     let mut placer = LabelPlacer::new(64);
     let bounds = inner.union(plot);
+
+    let max_buckets = (plot.width().ceil() as usize).clamp(64, 2048);
+    if bars.len() > max_buckets * 2 {
+        // Safe pixel-bucket envelope decimation for massive Waterfall series: preserves
+        // full vertical bridge envelope [min_y, max_y] & Total/Increase/Decrease semantics
+        // inside a single batched Mesh instead of emitting tens of thousands of Rects/Lines.
+        let len = bars.len();
+        let bslot = plot.width() / max_buckets as f32;
+        let bw = bslot.max(1.0);
+        let lbl_step = (max_buckets / 24).max(1);
+        let mut mesh = egui::Mesh::default();
+        for b in 0..max_buckets {
+            let start = b * len / max_buckets;
+            let end = ((b + 1) * len / max_buckets).min(len);
+            if start >= end {
+                continue;
+            }
+            let entry_y = bars[start].y_start;
+            let exit_y = bars[end - 1].y_end;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut has_total = false;
+            let mut peak_idx = start;
+            let mut peak_abs = -1.0f64;
+            for i in start..end {
+                let item = &bars[i];
+                min_y = min_y.min(item.y_start).min(item.y_end);
+                max_y = max_y.max(item.y_start).max(item.y_end);
+                if item.kind == WaterfallBarKind::Total {
+                    has_total = true;
+                }
+                if item.delta.abs() > peak_abs {
+                    peak_abs = item.delta.abs();
+                    peak_idx = i;
+                }
+            }
+            let kind = if has_total {
+                WaterfallBarKind::Total
+            } else if exit_y >= entry_y {
+                WaterfallBarKind::Increase
+            } else {
+                WaterfallBarKind::Decrease
+            };
+            let col = rgb(match kind {
+                WaterfallBarKind::Increase => th.pos_color,
+                WaterfallBarKind::Decrease => th.neg_color,
+                WaterfallBarKind::Total => th.total_color,
+            });
+            let ya = plot.max.y - plot.height() * sc.norm(min_y);
+            let yb = plot.max.y - plot.height() * sc.norm(max_y);
+            let bx = plot.min.x + b as f32 * bslot;
+            let r = Rect::from_min_max(
+                Pos2::new(bx, ya.min(yb)),
+                Pos2::new(bx + bw, ya.max(yb).max(ya.min(yb) + 1.0)),
+            );
+            mesh.add_colored_rect(r, col);
+            if has_data_labels && b % lbl_step == 0 {
+                let rep = &bars[peak_idx];
+                let prefix = match rep.kind {
+                    WaterfallBarKind::Increase if rep.delta > 0.0 => "+",
+                    _ => "",
+                };
+                let val_s = format!("{prefix}{}", format_chart_number(rep.delta, val_fmt, sys));
+                let txt = compose_data_label(
+                    chart,
+                    caps,
+                    Some(&ser_name),
+                    Some(&rep.label),
+                    Some(&val_s),
+                    None,
+                    " · ",
+                );
+                if !txt.is_empty() {
+                    let (lp, al, fg) = vertical_bar_label_anchor(
+                        r,
+                        kind != WaterfallBarKind::Decrease,
+                        false,
+                        pos_code,
+                        col,
+                        col,
+                    );
+                    placer.try_place_text(cv, lp, al, txt, FontId::proportional(10.0), fg, bounds, 1.5);
+                }
+            }
+        }
+        if !mesh.is_empty() {
+            cv.add(egui::Shape::mesh(mesh));
+        }
+        return;
+    }
+
+    let slot = plot.width() / bars.len() as f32;
+    let bw = (slot * 0.62).max(4.0);
     for (i, b) in bars.iter().enumerate() {
         let bx = plot.min.x + i as f32 * slot + (slot - bw) * 0.5;
         let ya = plot.max.y - plot.height() * sc.norm(b.y_start);
@@ -3367,11 +4025,12 @@ fn paint_funnel(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    content_hash: u64,
 ) {
     let Some(s) = chart.series.iter().find(|s| !s.hidden) else {
         return;
     };
-    let stages = compute_funnel(s);
+    let stages = cached_funnel(chart, s, content_hash);
     if stages.is_empty() {
         return;
     }
@@ -3472,11 +4131,12 @@ fn paint_treemap(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    content_hash: u64,
 ) {
     let Some(s) = chart.series.iter().find(|s| !s.hidden) else {
         return;
     };
-    let tiles = compute_treemap(s, plot.min.x, plot.min.y, plot.width(), plot.height());
+    let tiles = cached_treemap_tiles_local(chart, s, plot.size(), content_hash);
     let y_fmt = chart.effective_y_axis().num_fmt;
     let val_fmt = chart_value_label_fmt(chart, s, &y_fmt);
     let caps = chart_label_capabilities(chart);
@@ -3484,7 +4144,11 @@ fn paint_treemap(
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
     let ser_name = series_label_name(s, 0);
     for (i, t) in tiles.iter().enumerate() {
-        let r = Rect::from_min_size(Pos2::new(t.x, t.y), Vec2::new(t.w, t.h)).shrink(1.0);
+        let r = Rect::from_min_size(
+            Pos2::new(plot.min.x + t.x, plot.min.y + t.y),
+            Vec2::new(t.w, t.h),
+        )
+        .shrink(1.0);
         if r.width() <= 1.0 || r.height() <= 1.0 {
             continue;
         }
@@ -3566,11 +4230,12 @@ fn paint_histogram(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    content_hash: u64,
 ) {
     let Some(s) = chart.series.iter().find(|s| !s.hidden) else {
         return;
     };
-    let bins = compute_histogram(s, chart.analytics.hist_bins, chart.analytics.show_pareto_line);
+    let bins = cached_histogram(chart, s, content_hash);
     if bins.is_empty() {
         return;
     }
@@ -3579,8 +4244,7 @@ fn paint_histogram(
     let y_ax = chart.effective_y_axis();
     let sc = compute_axis_scale(0.0, max_c, &y_ax, true, 5);
     paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys, false);
-    let cats: Vec<String> = bins.iter().map(|b| b.label.clone()).collect();
-    paint_category_labels(cv, plot, &cats, bins.len(), th);
+    paint_category_labels_by(cv, plot, bins.len(), bins.len(), th, |i| bins[i].label.as_str());
 
     let slot = plot.width() / bins.len() as f32;
     let col = series_color_in(chart, th, 0);
@@ -3656,14 +4320,15 @@ fn paint_box_whisker(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    content_hash: u64,
 ) {
-    let boxes = compute_box_whisker(chart);
+    let boxes = cached_box_whisker(chart, content_hash);
     if boxes.is_empty() {
         return;
     }
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    for b in &boxes {
+    for b in boxes.iter() {
         lo = lo.min(b.whisker_lo);
         hi = hi.max(b.whisker_hi);
         for &o in &b.outliers {
@@ -3674,8 +4339,7 @@ fn paint_box_whisker(
     let y_ax = chart.effective_y_axis();
     let sc = compute_axis_scale(lo, hi, &y_ax, false, 5);
     paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys, false);
-    let cats: Vec<String> = boxes.iter().map(|b| b.label.clone()).collect();
-    paint_category_labels(cv, plot, &cats, boxes.len(), th);
+    paint_category_labels_by(cv, plot, boxes.len(), boxes.len(), th, |i| boxes[i].label.as_str());
 
     let slot = plot.width() / boxes.len() as f32;
     let bw = (slot * 0.44).clamp(12.0, 56.0);
@@ -3798,6 +4462,7 @@ fn paint_scatter_bubble(
     sys: DateSystem,
     focus: Option<SeriesFocus>,
     plot_only: bool,
+    mut layers_out: Option<&mut CachedPlotLayers>,
 ) {
     let vis: Vec<(usize, &Series)> = chart
         .series
@@ -3811,6 +4476,7 @@ fn paint_scatter_bubble(
     let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     let tick_font = FontId::proportional(10.0);
     if !trans_focus_only {
+        let bg_start = cv.shapes.len();
         paint_plot_frame_and_y_grid(
             cv,
             inner,
@@ -3849,9 +4515,12 @@ fn paint_scatter_bubble(
                 }
             }
         }
+        if let Some(sink) = layers_out.as_deref_mut() {
+            sink.bg_shapes.extend(cv.shapes.drain(bg_start..));
+        }
     }
 
-    let mut deferred_labels: Vec<(Pos2, Align2, String, Color32)> = Vec::new();
+    let mut deferred_labels: Vec<(usize, Pos2, Align2, String, Color32)> = Vec::new();
     let z_passes: usize = if focus.is_some() { 2 } else { 1 };
     for z_pass in 0..z_passes {
         for &(si, s) in &vis {
@@ -3863,7 +4532,9 @@ fn paint_scatter_bubble(
             if trans_focus_only && is_dimmed {
                 continue;
             }
+            let layer_start = cv.shapes.len();
             let yscale = if s.secondary { y2sc } else { ysc };
+            let mut xy_labels: Vec<(Pos2, Align2, String, Color32)> = Vec::new();
             paint_xy_series(
                 cv,
                 plot,
@@ -3876,39 +4547,90 @@ fn paint_scatter_bubble(
                 chart.kind == ChartKind::Bubble,
                 th,
                 sys,
-                &mut deferred_labels,
+                &mut xy_labels,
                 focus,
             );
+            for (lp, al, txt, fg) in xy_labels {
+                deferred_labels.push((si, lp, al, txt, fg));
+            }
+            if let Some(sink) = layers_out.as_deref_mut() {
+                let shapes = cv.shapes.drain(layer_start..).collect();
+                sink.series_layers.push(CachedSeriesLayer {
+                    target_idx: si,
+                    is_pie_slice: false,
+                    is_line_pass: true,
+                    allow_lw_boost: false,
+                    shapes,
+                });
+            }
         }
     }
     if !deferred_labels.is_empty() {
         let mut placer = LabelPlacer::new(96);
         let bounds = if plot_only { plot } else { inner.union(plot) };
-        for (lp, al, txt, fg) in deferred_labels {
-            placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5);
+        for (si, lp, al, txt, fg) in deferred_labels {
+            let before = cv.shapes.len();
+            if placer.try_place_text(cv, lp, al, txt, tick_font.clone(), fg, bounds, 1.5)
+                && let Some(sink) = layers_out.as_deref_mut()
+            {
+                for shape in cv.shapes.drain(before..) {
+                    sink.placed_labels.push((si, false, shape));
+                }
+            }
         }
     }
 }
 
 const DENSE_XY_THRESHOLD: usize = 2_000;
 
-/// Four bounded slots for the fully faded-in overlay. Changing focus, axes,
-/// data, marker or plot geometry immediately invalidates a slot. Keep exact
-/// coordinates because edits may replace values in place without moving a Vec.
-#[derive(PartialEq)]
+/// Bounded per-series GPU mesh batch cache for dense Scatter & Bubble charts.
+/// Keyed by exact 128-bit content hash over `xv`/`vals`/(and `sizes` for Bubble) so
+/// in-place single-element edits immediately invalidate without cloning or comparing `Vec<f64>`.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ScatterBatchKey {
-    plot: Rect,
-    axes: [(f64, f64, Option<f64>, bool); 2],
+    chart_uid: u64,
+    plot_bits: [u32; 4],
+    axes_bits: [(u64, u64, Option<u64>, bool); 2],
+    smax_bits: u64,
     color: Color32,
     focused: bool,
+    is_bubble: bool,
     marker: MarkerStyle,
+    xv_len: usize,
+    vals_len: usize,
+    sizes_len: usize,
+    data_hash: u128,
 }
 
 struct ScatterBatch {
     key: ScatterBatchKey,
-    x: Vec<f64>,
-    y: Vec<f64>,
-    mesh: std::sync::Arc<egui::Mesh>,
+    meshes: Vec<std::sync::Arc<egui::Mesh>>,
+}
+
+/// Procedural 64×64 antialiased circular ring texture for batched dense Bubble outlines.
+fn dense_bubble_ring_texture(ctx: &egui::Context) -> egui::TextureId {
+    let id = egui::Id::new("chart_bubble_ring_marker");
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return handle.id();
+    }
+    const N: usize = 64;
+    let mut rgba = Vec::with_capacity(N * N * 4);
+    for row in 0..N {
+        for col in 0..N {
+            let x = (col as f32 + 0.5) * (2.0 / N as f32) - 1.0;
+            let y = (row as f32 + 0.5) * (2.0 / N as f32) - 1.0;
+            let dist = x.hypot(y);
+            let outer = ((1.0 - dist) * 16.0).clamp(0.0, 1.0);
+            let inner = ((dist - 0.86) * 16.0).clamp(0.0, 1.0);
+            let alpha = (outer * inner).clamp(0.0, 1.0);
+            rgba.extend_from_slice(&[255, 255, 255, (alpha * 255.0).round() as u8]);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([N, N], &rgba);
+    let handle = ctx.load_texture("chart-bubble-ring", image, egui::TextureOptions::LINEAR);
+    let texture = handle.id();
+    ctx.data_mut(|d| d.insert_temp(id, handle));
+    texture
 }
 
 /// The normal scatter marker has the same fill and stroke color. Reuse a
@@ -4000,121 +4722,253 @@ fn paint_xy_series(
         s.marker
     };
     let batch_markers = dedup_grid && !is_bubble && marker_style != MarkerStyle::None;
-    let cache_slot = (batch_markers && !need_trend && !has_data_labels
-        && si < 4 && s.vals.len() <= 65_536 && s.xv.len() <= 65_536
-        && focus.is_some_and(|f| f.t >= 1.0))
-        .then(|| {
-            let axis = |a: &AxisScale| (a.min, a.max, a.log_base, a.reverse);
-            (egui::Id::new(("scatter_focused_batch", si)), ScatterBatchKey {
-                plot,
-                axes: [axis(xsc), axis(ysc)],
+    let batch_bubbles = dedup_grid && is_bubble;
+    let cache_slot = ((batch_markers || batch_bubbles)
+        && !need_trend
+        && !has_data_labels
+        && si < 8
+        && (focus.is_none() || focus.is_some_and(|f| f.t >= 1.0)))
+    .then(|| {
+        let axis = |a: &AxisScale| {
+            (
+                a.min.to_bits(),
+                a.max.to_bits(),
+                a.log_base.map(f64::to_bits),
+                a.reverse,
+            )
+        };
+        let data_hash = if is_bubble {
+            s.xy_size_data_hash()
+        } else {
+            s.xy_data_hash()
+        };
+        (
+            egui::Id::new(("scatter_batch", si, is_bubble, is_focused)),
+            ScatterBatchKey {
+                chart_uid: chart.uid.raw(),
+                plot_bits: [
+                    plot.min.x.to_bits(),
+                    plot.min.y.to_bits(),
+                    plot.max.x.to_bits(),
+                    plot.max.y.to_bits(),
+                ],
+                axes_bits: [axis(xsc), axis(ysc)],
+                smax_bits: if is_bubble { smax.to_bits() } else { 0 },
                 color: col,
                 focused: is_focused,
+                is_bubble,
                 marker: marker_style,
-            })
-        });
+                xv_len: s.xv.len(),
+                vals_len: s.vals.len(),
+                sizes_len: if is_bubble { s.sizes.len() } else { 0 },
+                data_hash,
+            },
+        )
+    });
     if let Some((id, key)) = &cache_slot
-        && let Some(batch) = cv.painter.ctx().data(|d| d.get_temp::<std::sync::Arc<ScatterBatch>>(*id))
-        && batch.key == *key && batch.x == s.xv && batch.y == s.vals
+        && let Some(batch) = cv
+            .painter
+            .ctx()
+            .data(|d| d.get_temp::<std::sync::Arc<ScatterBatch>>(*id))
+        && batch.key == *key
     {
-        cv.add(egui::Shape::Mesh(batch.mesh.clone()));
+        for mesh in &batch.meshes {
+            cv.add(egui::Shape::Mesh(mesh.clone()));
+        }
         return;
     }
-    let mut seen_bits = if dedup_grid {
-        vec![0u64; (gw * gh).div_ceil(64)]
+
+    if batch_bubbles {
+        // Dense Bubble chart (> 2000 points): 4x4 px cell dedup keeping largest radius per cell,
+        // emitted as 2 clean textured GPU meshes (semi-transparent fill disc + crisp outline ring)
+        // instead of tens of thousands of individual Shape::Circle primitives.
+        let bgw = ((plot.width().ceil() as usize) / 4).clamp(1, 512);
+        let bgh = ((plot.height().ceil() as usize) / 4).clamp(1, 512);
+        let mut cell_best: Vec<(f32, f32, f32)> = vec![(0.0, 0.0, 0.0); bgw * bgh];
+        let mut occupied: Vec<usize> = Vec::with_capacity(s.vals.len().min(bgw * bgh).min(4096));
+        for (i, x, y) in xy_points(s) {
+            if need_trend {
+                raw_xy.push((x, y));
+            }
+            let px = plot.min.x + plot.width() * xsc.norm(x);
+            let py = plot.max.y - plot.height() * ysc.norm(y);
+            let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
+            let rad = (4.5 + 22.0 * (sz / smax).sqrt() as f32).clamp(4.0, 26.0);
+            let gx = (((px - plot.min.x) * 0.25).floor() as isize).clamp(0, bgw as isize - 1) as usize;
+            let gy = (((py - plot.min.y) * 0.25).floor() as isize).clamp(0, bgh as isize - 1) as usize;
+            let cid = gy * bgw + gx;
+            if cell_best[cid].2 == 0.0 {
+                occupied.push(cid);
+                cell_best[cid] = (px, py, rad);
+            } else if rad > cell_best[cid].2 {
+                cell_best[cid] = (px, py, rad);
+            }
+            if has_data_labels && i % lbl_stride == 0 {
+                let cat_s = s
+                    .cats
+                    .get(i)
+                    .filter(|c| !c.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format_chart_number(x, &x_fmt, sys));
+                let val_s = format_chart_number(y, val_fmt, sys);
+                let txt = compose_data_label(
+                    chart,
+                    caps,
+                    Some(&ser_name),
+                    Some(&cat_s),
+                    Some(&val_s),
+                    None,
+                    " · ",
+                );
+                if !txt.is_empty() {
+                    let (lp, al) = point_label_anchor(Pos2::new(px, py), pos_code, rad + 3.0);
+                    deferred_labels.push((lp, al, txt, lbl_text_fg));
+                }
+            }
+        }
+        let mut fill_mesh =
+            egui::Mesh::with_texture(dense_marker_texture(cv.painter.ctx(), MarkerStyle::Circle));
+        let mut ring_mesh = egui::Mesh::with_texture(dense_bubble_ring_texture(cv.painter.ctx()));
+        fill_mesh.vertices.reserve(occupied.len() * 4);
+        fill_mesh.indices.reserve(occupied.len() * 6);
+        ring_mesh.vertices.reserve(occupied.len() * 4);
+        ring_mesh.indices.reserve(occupied.len() * 6);
+        let fill_col = col.gamma_multiply(130.0 / 255.0);
+        let uv_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let ring_extra = if is_focused { 1.1 } else { 0.8 };
+        for cid in occupied {
+            let (px, py, rad) = cell_best[cid];
+            let c = Pos2::new(px, py);
+            fill_mesh.add_rect_with_uv(
+                Rect::from_center_size(c, Vec2::splat(rad * 2.1)),
+                uv_rect,
+                fill_col,
+            );
+            ring_mesh.add_rect_with_uv(
+                Rect::from_center_size(c, Vec2::splat((rad + ring_extra) * 2.08)),
+                uv_rect,
+                col,
+            );
+        }
+        let mut built_meshes: Vec<std::sync::Arc<egui::Mesh>> = Vec::with_capacity(2);
+        if !fill_mesh.is_empty() {
+            built_meshes.push(std::sync::Arc::new(fill_mesh));
+        }
+        if !ring_mesh.is_empty() {
+            built_meshes.push(std::sync::Arc::new(ring_mesh));
+        }
+        if !built_meshes.is_empty() {
+            if let Some((id, key)) = cache_slot {
+                let batch = std::sync::Arc::new(ScatterBatch {
+                    key,
+                    meshes: built_meshes.clone(),
+                });
+                cv.painter.ctx().data_mut(|d| d.insert_temp(id, batch));
+            }
+            for mesh in built_meshes {
+                cv.add(egui::Shape::Mesh(mesh));
+            }
+        }
     } else {
-        Vec::new()
-    };
-    let mut marker_batch = batch_markers
-        .then(|| {
-            let mut mesh = egui::Mesh::with_texture(dense_marker_texture(cv.painter.ctx(), marker_style));
+        let mut seen_bits = if dedup_grid {
+            vec![0u64; (gw * gh).div_ceil(64)]
+        } else {
+            Vec::new()
+        };
+        let mut marker_batch = batch_markers.then(|| {
+            let mut mesh =
+                egui::Mesh::with_texture(dense_marker_texture(cv.painter.ctx(), marker_style));
             // A large source may occupy only a few buckets.
             let capacity = s.vals.len().min(gw * gh).min(4096);
             mesh.vertices.reserve(capacity * 4);
             mesh.indices.reserve(capacity * 6);
             mesh
         });
-    for (i, x, y) in xy_points(s) {
-        if need_trend {
-            raw_xy.push((x, y));
-        }
-        let px = plot.min.x + plot.width() * xsc.norm(x);
-        let py = plot.max.y - plot.height() * ysc.norm(y);
-        if dedup_grid {
-            let gx = (((px - plot.min.x) * 0.5).floor() as isize).clamp(0, gw as isize - 1) as usize;
-            let gy = (((py - plot.min.y) * 0.5).floor() as isize).clamp(0, gh as isize - 1) as usize;
-            let bit = gy * gw + gx;
-            let mask = 1u64 << (bit & 63);
-            let word = &mut seen_bits[bit >> 6];
-            if (*word & mask) != 0 {
-                continue;
+        for (i, x, y) in xy_points(s) {
+            if need_trend {
+                raw_xy.push((x, y));
             }
-            *word |= mask;
-        }
-        let r = if is_bubble {
-            let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
-            let rad = (4.5 + 22.0 * (sz / smax).sqrt() as f32).clamp(4.0, 26.0);
-            cv.circle_filled(Pos2::new(px, py), rad, col.gamma_multiply(130.0 / 255.0));
-            cv.circle_stroke(
-                Pos2::new(px, py),
-                rad,
-                Stroke::new(if is_focused { 1.8_f32 } else { 1.4_f32 }, col),
-            );
-            rad
-        } else {
-            let mrad = if is_focused { 4.3 } else { 3.8 };
-            if let Some(mesh) = marker_batch.as_mut() {
-                let half_extent = match marker_style {
-                    MarkerStyle::Square => mrad * 0.95,
-                    MarkerStyle::Diamond => mrad * 1.25 + 0.5,
-                    MarkerStyle::Triangle => mrad * 1.3 + 0.5,
-                    // epaint places a circle stroke outside its supplied radius.
-                    _ => mrad + 1.6,
-                };
-                mesh.add_rect_with_uv(
-                    // Pad the quad by 10% to accommodate the filtered alpha edge.
-                    Rect::from_center_size(Pos2::new(px, py), Vec2::splat(half_extent * 2.2)),
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    col,
+            let px = plot.min.x + plot.width() * xsc.norm(x);
+            let py = plot.max.y - plot.height() * ysc.norm(y);
+            if dedup_grid {
+                let gx = (((px - plot.min.x) * 0.5).floor() as isize).clamp(0, gw as isize - 1)
+                    as usize;
+                let gy = (((py - plot.min.y) * 0.5).floor() as isize).clamp(0, gh as isize - 1)
+                    as usize;
+                let bit = gy * gw + gx;
+                let mask = 1u64 << (bit & 63);
+                let word = &mut seen_bits[bit >> 6];
+                if (*word & mask) != 0 {
+                    continue;
+                }
+                *word |= mask;
+            }
+            let r = if is_bubble {
+                let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
+                let rad = (4.5 + 22.0 * (sz / smax).sqrt() as f32).clamp(4.0, 26.0);
+                cv.circle_filled(Pos2::new(px, py), rad, col.gamma_multiply(130.0 / 255.0));
+                cv.circle_stroke(
+                    Pos2::new(px, py),
+                    rad,
+                    Stroke::new(if is_focused { 1.8_f32 } else { 1.4_f32 }, col),
                 );
+                rad
             } else {
-                cv.marker(Pos2::new(px, py), mrad, marker_style, col, col);
-            }
-            4.0
-        };
-        if has_data_labels && i % lbl_stride == 0 {
-            let cat_s = s
-                .cats
-                .get(i)
-                .filter(|c| !c.is_empty())
-                .cloned()
-                .unwrap_or_else(|| format_chart_number(x, &x_fmt, sys));
-            let val_s = format_chart_number(y, val_fmt, sys);
-            let txt = compose_data_label(
-                chart,
-                caps,
-                Some(&ser_name),
-                Some(&cat_s),
-                Some(&val_s),
-                None,
-                " · ",
-            );
-            if !txt.is_empty() {
-                let offset = if is_bubble { r + 3.0 } else { 6.0 };
-                let (lp, al) = point_label_anchor(Pos2::new(px, py), pos_code, offset);
-                deferred_labels.push((lp, al, txt, lbl_text_fg));
+                let mrad = if is_focused { 4.3 } else { 3.8 };
+                if let Some(mesh) = marker_batch.as_mut() {
+                    let half_extent = match marker_style {
+                        MarkerStyle::Square => mrad * 0.95,
+                        MarkerStyle::Diamond => mrad * 1.25 + 0.5,
+                        MarkerStyle::Triangle => mrad * 1.3 + 0.5,
+                        // epaint places a circle stroke outside its supplied radius.
+                        _ => mrad + 1.6,
+                    };
+                    mesh.add_rect_with_uv(
+                        // Pad the quad by 10% to accommodate the filtered alpha edge.
+                        Rect::from_center_size(Pos2::new(px, py), Vec2::splat(half_extent * 2.2)),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        col,
+                    );
+                } else {
+                    cv.marker(Pos2::new(px, py), mrad, marker_style, col, col);
+                }
+                4.0
+            };
+            if has_data_labels && i % lbl_stride == 0 {
+                let cat_s = s
+                    .cats
+                    .get(i)
+                    .filter(|c| !c.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format_chart_number(x, &x_fmt, sys));
+                let val_s = format_chart_number(y, val_fmt, sys);
+                let txt = compose_data_label(
+                    chart,
+                    caps,
+                    Some(&ser_name),
+                    Some(&cat_s),
+                    Some(&val_s),
+                    None,
+                    " · ",
+                );
+                if !txt.is_empty() {
+                    let offset = if is_bubble { r + 3.0 } else { 6.0 };
+                    let (lp, al) = point_label_anchor(Pos2::new(px, py), pos_code, offset);
+                    deferred_labels.push((lp, al, txt, lbl_text_fg));
+                }
             }
         }
-    }
-    if let Some(mesh) = marker_batch.filter(|m| !m.is_empty()) {
-        let mesh = std::sync::Arc::new(mesh);
-        if let Some((id, key)) = cache_slot {
-            let batch = std::sync::Arc::new(ScatterBatch {
-                key, x: s.xv.clone(), y: s.vals.clone(), mesh: mesh.clone(),
-            });
-            cv.painter.ctx().data_mut(|d| d.insert_temp(id, batch));
+        if let Some(mesh) = marker_batch.filter(|m| !m.is_empty()) {
+            let mesh = std::sync::Arc::new(mesh);
+            if let Some((id, key)) = cache_slot {
+                let batch = std::sync::Arc::new(ScatterBatch {
+                    key,
+                    meshes: vec![mesh.clone()],
+                });
+                cv.painter.ctx().data_mut(|d| d.insert_temp(id, batch));
+            }
+            cv.add(egui::Shape::Mesh(mesh));
         }
-        cv.add(egui::Shape::Mesh(mesh));
     }
     for tl in &s.trendlines {
         if let Some(comp) = compute_trendline(&raw_xy, tl) {
@@ -4169,8 +5023,10 @@ fn paint_radar(
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    content_hash: u64,
     focus: Option<SeriesFocus>,
     plot_only: bool,
+    mut layers_out: Option<&mut CachedPlotLayers>,
 ) {
     let vis: Vec<(usize, &Series)> = chart
         .series
@@ -4186,50 +5042,77 @@ fn paint_radar(
     if n < 3 {
         return;
     }
-    let max_v = vis
-        .iter()
-        .flat_map(|(_, s)| s.vals.iter().copied())
-        .filter(|v| v.is_finite())
-        .fold(0.0f64, f64::max)
-        .max(1e-9);
+    let max_v = cached_radar_max_v(chart, &vis, content_hash);
     let center = plot.center();
     let radius = plot.width().min(plot.height()) * 0.37;
     let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     let cats: &[String] = vis.first().map(|(_, s)| s.cats.as_slice()).unwrap_or(&[]);
+    let decimated = n > RADAR_MAX_SPOKES;
+    let draw_n = if decimated { RADAR_MAX_SPOKES } else { n };
     if !trans_focus_only {
+        let bg_start = cv.shapes.len();
         if plot_only && !chart.style.transparent_bg {
             cv.circle_filled(center, radius + 4.5, rgb(th.bg));
         }
         let web = Stroke::new(0.8_f32, rgb(th.grid));
         for ring in 1..=4 {
             let r = radius * ring as f32 / 4.0;
-            let mut pts = Vec::with_capacity(n + 1);
-            for k in 0..=n {
+            let mut pts = Vec::with_capacity(draw_n + 1);
+            for k in 0..=draw_n {
                 let a = -std::f32::consts::FRAC_PI_2
-                    + std::f32::consts::TAU * (k % n) as f32 / n as f32;
+                    + std::f32::consts::TAU * (k % draw_n) as f32 / draw_n as f32;
                 pts.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
             }
             cv.add(egui::Shape::line(pts, web));
         }
-        for k in 0..n {
-            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
-            let tip = Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin());
-            cv.line_segment([center, tip], web);
-            if !plot_only
-                && let Some(lbl) = cats.get(k)
-                && !lbl.is_empty()
-            {
-                cv.text(
-                    Pos2::new(
-                        center.x + (radius + 12.0) * a.cos(),
-                        center.y + (radius + 12.0) * a.sin(),
-                    ),
-                    Align2::CENTER_CENTER,
-                    lbl,
-                    FontId::proportional(10.0),
-                    rgb(th.text_fg),
-                );
+        if decimated {
+            const DECIMATED_SPOKES: usize = 24;
+            for sp in 0..DECIMATED_SPOKES {
+                let orig_k = sp * n / DECIMATED_SPOKES;
+                let a = -std::f32::consts::FRAC_PI_2
+                    + std::f32::consts::TAU * sp as f32 / DECIMATED_SPOKES as f32;
+                let tip = Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin());
+                cv.line_segment([center, tip], web);
+                if !plot_only
+                    && let Some(lbl) = cats.get(orig_k)
+                    && !lbl.is_empty()
+                {
+                    cv.text(
+                        Pos2::new(
+                            center.x + (radius + 12.0) * a.cos(),
+                            center.y + (radius + 12.0) * a.sin(),
+                        ),
+                        Align2::CENTER_CENTER,
+                        lbl,
+                        FontId::proportional(10.0),
+                        rgb(th.text_fg),
+                    );
+                }
             }
+        } else {
+            for k in 0..n {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
+                let tip = Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin());
+                cv.line_segment([center, tip], web);
+                if !plot_only
+                    && let Some(lbl) = cats.get(k)
+                    && !lbl.is_empty()
+                {
+                    cv.text(
+                        Pos2::new(
+                            center.x + (radius + 12.0) * a.cos(),
+                            center.y + (radius + 12.0) * a.sin(),
+                        ),
+                        Align2::CENTER_CENTER,
+                        lbl,
+                        FontId::proportional(10.0),
+                        rgb(th.text_fg),
+                    );
+                }
+            }
+        }
+        if let Some(sink) = layers_out.as_deref_mut() {
+            sink.bg_shapes.extend(cv.shapes.drain(bg_start..));
         }
     }
     let caps = chart_label_capabilities(chart);
@@ -4248,6 +5131,7 @@ fn paint_radar(
             if trans_focus_only && is_dimmed {
                 continue;
             }
+            let layer_start = cv.shapes.len();
             let base_col = series_color_in(chart, th, si);
             let col = focus.map_or(base_col, |f| f.apply_series_color(si, base_col));
             let lbl_text_fg = focus.map_or(rgb(th.text_fg), |f| {
@@ -4255,46 +5139,106 @@ fn paint_radar(
             });
             let ser_name = series_label_name(s, si);
             let val_fmt = chart_value_label_fmt(chart, s, &raw_y1_fmt);
-            let mut pts = Vec::with_capacity(n);
-            for k in 0..n {
-                let v = s.vals.get(k).copied().unwrap_or(0.0);
-                let frac = if v.is_finite() {
-                    (v / max_v).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                };
-                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
-                let p = Pos2::new(
-                    center.x + radius * frac * a.cos(),
-                    center.y + radius * frac * a.sin(),
-                );
-                pts.push(p);
-                if has_data_labels && v.is_finite() && !plot_only {
-                    let cat_s = cats
-                        .get(k)
-                        .filter(|c| !c.is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| format!("维度 {}", k + 1));
-                    let val_s = format_chart_number(v, val_fmt, sys);
-                    let txt = compose_data_label(
-                        chart,
-                        caps,
-                        Some(&ser_name),
-                        Some(&cat_s),
-                        Some(&val_s),
-                        None,
-                        " · ",
+            let mut pts = Vec::with_capacity(draw_n);
+            if decimated {
+                let lbl_step = (draw_n / 24).max(1);
+                for b in 0..draw_n {
+                    let start = b * n / draw_n;
+                    let end = ((b + 1) * n / draw_n).min(n);
+                    let mut best_v = 0.0f64;
+                    let mut best_k = start;
+                    let mut found = false;
+                    let slen = s.vals.len();
+                    for k in start..end.min(slen) {
+                        let v = s.vals[k];
+                        if v.is_finite() && (!found || v > best_v) {
+                            best_v = v;
+                            best_k = k;
+                            found = true;
+                        }
+                    }
+                    let frac = if found {
+                        (best_v / max_v).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let a = -std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::TAU * b as f32 / draw_n as f32;
+                    let p = Pos2::new(
+                        center.x + radius * frac * a.cos(),
+                        center.y + radius * frac * a.sin(),
                     );
-                    if !txt.is_empty() {
-                        let (lp, al) = if pos_code.is_empty() {
-                            (
-                                Pos2::new(p.x + 10.0 * a.cos(), p.y + 10.0 * a.sin()),
-                                Align2::CENTER_CENTER,
-                            )
-                        } else {
-                            point_label_anchor(p, pos_code, 7.0)
-                        };
-                        deferred_labels.push((lp, al, txt, lbl_text_fg));
+                    pts.push(p);
+                    if has_data_labels && found && !plot_only && b % lbl_step == 0 {
+                        let cat_s = cats
+                            .get(best_k)
+                            .filter(|c| !c.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| format!("维度 {}", best_k + 1));
+                        let val_s = format_chart_number(best_v, val_fmt, sys);
+                        let txt = compose_data_label(
+                            chart,
+                            caps,
+                            Some(&ser_name),
+                            Some(&cat_s),
+                            Some(&val_s),
+                            None,
+                            " · ",
+                        );
+                        if !txt.is_empty() {
+                            let (lp, al) = if pos_code.is_empty() {
+                                (
+                                    Pos2::new(p.x + 10.0 * a.cos(), p.y + 10.0 * a.sin()),
+                                    Align2::CENTER_CENTER,
+                                )
+                            } else {
+                                point_label_anchor(p, pos_code, 7.0)
+                            };
+                            deferred_labels.push((lp, al, txt, lbl_text_fg));
+                        }
+                    }
+                }
+            } else {
+                for k in 0..n {
+                    let v = s.vals.get(k).copied().unwrap_or(0.0);
+                    let frac = if v.is_finite() {
+                        (v / max_v).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
+                    let p = Pos2::new(
+                        center.x + radius * frac * a.cos(),
+                        center.y + radius * frac * a.sin(),
+                    );
+                    pts.push(p);
+                    if has_data_labels && v.is_finite() && !plot_only {
+                        let cat_s = cats
+                            .get(k)
+                            .filter(|c| !c.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| format!("维度 {}", k + 1));
+                        let val_s = format_chart_number(v, val_fmt, sys);
+                        let txt = compose_data_label(
+                            chart,
+                            caps,
+                            Some(&ser_name),
+                            Some(&cat_s),
+                            Some(&val_s),
+                            None,
+                            " · ",
+                        );
+                        if !txt.is_empty() {
+                            let (lp, al) = if pos_code.is_empty() {
+                                (
+                                    Pos2::new(p.x + 10.0 * a.cos(), p.y + 10.0 * a.sin()),
+                                    Align2::CENTER_CENTER,
+                                )
+                            } else {
+                                point_label_anchor(p, pos_code, 7.0)
+                            };
+                            deferred_labels.push((lp, al, txt, lbl_text_fg));
+                        }
                     }
                 }
             }
@@ -4326,11 +5270,21 @@ fn paint_radar(
                 };
                 cv.add(egui::Shape::line(closed, Stroke::new(lw, col)));
             }
-            if chart.radar_style != "filled" {
+            if !decimated && chart.radar_style != "filled" {
                 let mrad = if is_focused { 3.3 } else { 2.8 };
                 for &p in &pts {
                     cv.marker(p, mrad, MarkerStyle::Circle, col, rgb(th.bg));
                 }
+            }
+            if let Some(sink) = layers_out.as_deref_mut() {
+                let shapes = cv.shapes.drain(layer_start..).collect();
+                sink.series_layers.push(CachedSeriesLayer {
+                    target_idx: si,
+                    is_pie_slice: false,
+                    is_line_pass: true,
+                    allow_lw_boost: true,
+                    shapes,
+                });
             }
         }
     }
@@ -4402,6 +5356,7 @@ fn paint_pie(
     sys: DateSystem,
     focus: Option<SeriesFocus>,
     plot_only: bool,
+    mut layers_out: Option<&mut CachedPlotLayers>,
 ) {
     let rings: Vec<(usize, &sheetcore::charts::Series)> = if chart.kind == ChartKind::Doughnut {
         let vis: Vec<_> = chart
@@ -4448,9 +5403,14 @@ fn paint_pie(
     } else {
         radius - inner
     };
+    let collecting_layers = layers_out.is_some();
     let mut mesh = egui::Mesh::default();
+    let mut per_slice_meshes: Vec<(usize, egui::Mesh)> = Vec::new();
+    let mut slice_mesh_idx: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let mut rem_mesh = egui::Mesh::default();
     let mut callout_inputs = Vec::new();
-    let mut inside_labels: Vec<(Pos2, String, Color32)> = Vec::new();
+    let mut inside_labels: Vec<(usize, Pos2, String, Color32)> = Vec::new();
     let exp_px = if ring_count == 1 {
         radius * (chart.style.pie_explosion as f32 / 100.0_f32) * 0.32_f32
     } else {
@@ -4458,7 +5418,12 @@ fn paint_pie(
     };
     let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     if plot_only && !chart.style.transparent_bg {
-        cv.circle_filled(center, radius + exp_px + 1.5, rgb(th.bg));
+        let bg_shape = egui::Shape::circle_filled(center, radius + exp_px + 1.5, rgb(th.bg));
+        if let Some(sink) = layers_out.as_deref_mut() {
+            sink.bg_shapes.push(bg_shape);
+        } else {
+            cv.add(bg_shape);
+        }
     }
     let raw_y_fmt = chart.effective_y_axis().num_fmt;
     let mut dividers: Vec<(Pos2, f32, f32, f32)> = Vec::new();
@@ -4510,7 +5475,24 @@ fn paint_pie(
             let is_dimmed = focus.is_some_and(|f| !f.is_focused_slice(i));
             let color = focus.map_or(base_color, |f| f.apply_slice_color(i, base_color));
             if !(trans_focus_only && is_dimmed) {
-                add_annular_slice(&mut mesh, scenter, r_in, r_out, start, sweep, color);
+                if collecting_layers {
+                    let slot = *slice_mesh_idx.entry(i).or_insert_with(|| {
+                        let idx = per_slice_meshes.len();
+                        per_slice_meshes.push((i, egui::Mesh::default()));
+                        idx
+                    });
+                    add_annular_slice(
+                        &mut per_slice_meshes[slot].1,
+                        scenter,
+                        r_in,
+                        r_out,
+                        start,
+                        sweep,
+                        color,
+                    );
+                } else {
+                    add_annular_slice(&mut mesh, scenter, r_in, r_out, start, sweep, color);
+                }
                 dividers.push((scenter, start, r_in, r_out));
                 ring_div_count += 1;
             }
@@ -4549,7 +5531,7 @@ fn paint_pie(
                         );
                         let fg = contrast_text_color(base_color);
                         let fg = focus.map_or(fg, |f| f.apply_slice_color(i, fg));
-                        inside_labels.push((lp, txt, fg));
+                        inside_labels.push((i, lp, txt, fg));
                     }
                 }
             }
@@ -4559,16 +5541,44 @@ fn paint_pie(
             let rem_col = focus.map_or(rgb(th.muted_fg), |f| {
                 rgb(th.muted_fg).gamma_multiply(f.dim_factor())
             });
-            add_annular_slice(&mut mesh, center, r_in, r_out, start, rem_sweep, rem_col);
+            if collecting_layers {
+                add_annular_slice(&mut rem_mesh, center, r_in, r_out, start, rem_sweep, rem_col);
+            } else {
+                add_annular_slice(&mut mesh, center, r_in, r_out, start, rem_sweep, rem_col);
+            }
         }
         if ring_div_count <= 1 {
             dividers.truncate(dividers.len().saturating_sub(ring_div_count));
         }
     }
-    if mesh.is_empty() {
-        return;
+    if collecting_layers {
+        let has_any = per_slice_meshes.iter().any(|(_, m)| !m.is_empty()) || !rem_mesh.is_empty();
+        if !has_any {
+            return;
+        }
+        if let Some(sink) = layers_out.as_deref_mut() {
+            for (slice_i, sm) in per_slice_meshes {
+                if !sm.is_empty() {
+                    sink.series_layers.push(CachedSeriesLayer {
+                        target_idx: slice_i,
+                        is_pie_slice: true,
+                        is_line_pass: false,
+                        allow_lw_boost: false,
+                        shapes: vec![egui::Shape::mesh(sm)],
+                    });
+                }
+            }
+            if !rem_mesh.is_empty() {
+                sink.rem_pie_shapes.push(egui::Shape::mesh(rem_mesh));
+            }
+        }
+    } else {
+        if mesh.is_empty() {
+            return;
+        }
+        cv.add(egui::Shape::mesh(mesh));
     }
-    cv.add(egui::Shape::mesh(mesh));
+    let fg_start = cv.shapes.len();
     if !dividers.is_empty() {
         let sep = Stroke::new(1.2_f32, rgb(th.bg));
         for (scenter, a, r_in, r_out) in dividers {
@@ -4582,12 +5592,22 @@ fn paint_pie(
             );
         }
     }
+    if let Some(sink) = layers_out.as_deref_mut() {
+        sink.fg_shapes.extend(cv.shapes.drain(fg_start..));
+    }
     let lbl_font = FontId::proportional(10.0_f32);
     if !inside_labels.is_empty() {
         let mut placer = LabelPlacer::new(48);
         let bounds = inner_bounds.union(plot);
-        for (lp, txt, fg) in inside_labels {
-            placer.try_place_text(cv, lp, Align2::CENTER_CENTER, txt, lbl_font.clone(), fg, bounds, 1.5);
+        for (slice_i, lp, txt, fg) in inside_labels {
+            let before = cv.shapes.len();
+            if placer.try_place_text(cv, lp, Align2::CENTER_CENTER, txt, lbl_font.clone(), fg, bounds, 1.5)
+                && let Some(sink) = layers_out.as_deref_mut()
+            {
+                for shape in cv.shapes.drain(before..) {
+                    sink.placed_labels.push((slice_i, true, shape));
+                }
+            }
         }
     }
     if !plot_only && !callout_inputs.is_empty() && plot.width() >= 84.0_f32 {
@@ -4629,6 +5649,7 @@ fn paint_pie(
         }
     }
     if chart.kind == ChartKind::Doughnut && chart.analytics.show_center_kpi && inner >= 24.0_f32 && outer_total > 0.0 {
+        let kpi_start = cv.shapes.len();
         let val_s = format_chart_number(outer_total, &raw_y_fmt, sys);
         let sub = if chart.analytics.center_kpi_title.is_empty() {
             "总计"
@@ -4657,6 +5678,9 @@ fn paint_pie(
             sub_font,
             rgb(th.muted_fg),
         );
+        if let Some(sink) = layers_out.as_deref_mut() {
+            sink.fg_shapes.extend(cv.shapes.drain(kpi_start..));
+        }
     }
 }
 
@@ -4926,9 +5950,299 @@ struct ScatterHit {
     size: Option<f64>,
 }
 
+impl ScatterHitGrid {
+    fn build(
+        key: ScatterGridKey,
+        plot: Rect,
+        chart: &Chart,
+        vis: &[(usize, &Series)],
+        xsc: &AxisScale,
+        primary: &AxisScale,
+        secondary: &AxisScale,
+    ) -> Self {
+        let raw_w = plot.width();
+        let raw_h = plot.height();
+        let w = raw_w.max(1.0);
+        let h = raw_h.max(1.0);
+        let cell_w = (w / 128.0).max(8.0);
+        let cell_h = (h / 128.0).max(8.0);
+        let cols = ((w / cell_w).ceil() as usize).clamp(1, 128);
+        let rows = ((h / cell_h).ceil() as usize).clamp(1, 128);
+        let cell_count = cols * rows;
+        let mut counts = vec![0u32; cell_count];
+        let mut aabb_min_x = f32::INFINITY;
+        let mut aabb_min_y = f32::INFINITY;
+        let mut aabb_max_x = f32::NEG_INFINITY;
+        let mut aabb_max_y = f32::NEG_INFINITY;
+
+        for &(_, s) in vis {
+            if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble) {
+                continue;
+            }
+            let ysc = if s.secondary { secondary } else { primary };
+            let mut prev_bits: Option<(u32, u32)> = None;
+            for (_, x, y) in xy_points(s) {
+                let lx = raw_w * xsc.norm(x);
+                let dy = raw_h * ysc.norm(y);
+                let ly = raw_h - dy;
+                let bits = (lx.to_bits(), dy.to_bits());
+                if prev_bits == Some(bits) {
+                    continue;
+                }
+                prev_bits = Some(bits);
+                aabb_min_x = aabb_min_x.min(lx);
+                aabb_min_y = aabb_min_y.min(ly);
+                aabb_max_x = aabb_max_x.max(lx);
+                aabb_max_y = aabb_max_y.max(ly);
+                let cx = ((lx / cell_w).floor() as isize).clamp(0, cols as isize - 1) as usize;
+                let cy = ((ly / cell_h).floor() as isize).clamp(0, rows as isize - 1) as usize;
+                counts[cy * cols + cx] += 1;
+            }
+        }
+
+        let mut offsets = Vec::with_capacity(cell_count + 1);
+        let mut total = 0u32;
+        for &c in &counts {
+            offsets.push(total);
+            total += c;
+        }
+        offsets.push(total);
+
+        let mut write_pos = offsets[..cell_count].to_vec();
+        let mut points = vec![
+            GridPt {
+                order: 0,
+                series: 0,
+                point_idx: 0,
+                lx: 0.0,
+                dy: 0.0,
+            };
+            total as usize
+        ];
+
+        let mut order = 0u32;
+        for &(si, s) in vis {
+            if !matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble) {
+                continue;
+            }
+            let ysc = if s.secondary { secondary } else { primary };
+            let mut prev_bits: Option<(u32, u32)> = None;
+            for (i, x, y) in xy_points(s) {
+                let lx = raw_w * xsc.norm(x);
+                let dy = raw_h * ysc.norm(y);
+                let ly = raw_h - dy;
+                let bits = (lx.to_bits(), dy.to_bits());
+                if prev_bits == Some(bits) {
+                    continue;
+                }
+                prev_bits = Some(bits);
+                let cx = ((lx / cell_w).floor() as isize).clamp(0, cols as isize - 1) as usize;
+                let cy = ((ly / cell_h).floor() as isize).clamp(0, rows as isize - 1) as usize;
+                let cid = cy * cols + cx;
+                let dst = write_pos[cid] as usize;
+                write_pos[cid] += 1;
+                points[dst] = GridPt {
+                    order,
+                    series: si as u16,
+                    point_idx: i as u32,
+                    lx,
+                    dy,
+                };
+                order = order.saturating_add(1);
+            }
+        }
+
+        // Collapse non-consecutive exact-coordinate duplicates inside dense cells while
+        // preserving the earliest `order` for exact first-tie equivalence.
+        if (0..cell_count).any(|c| offsets[c + 1] - offsets[c] > 64) {
+            let mut compacted = Vec::with_capacity(points.len());
+            let mut new_offsets = Vec::with_capacity(cell_count + 1);
+            for c in 0..cell_count {
+                new_offsets.push(compacted.len() as u32);
+                let s0 = offsets[c] as usize;
+                let s1 = offsets[c + 1] as usize;
+                if s1 - s0 > 64 {
+                    let slice = &mut points[s0..s1];
+                    slice.sort_unstable_by_key(|p| (p.lx.to_bits(), p.dy.to_bits(), p.order));
+                    let mut last: Option<(u32, u32)> = None;
+                    for &pt in slice.iter() {
+                        let b = (pt.lx.to_bits(), pt.dy.to_bits());
+                        if last != Some(b) {
+                            last = Some(b);
+                            compacted.push(pt);
+                        }
+                    }
+                } else {
+                    compacted.extend_from_slice(&points[s0..s1]);
+                }
+            }
+            new_offsets.push(compacted.len() as u32);
+            offsets = new_offsets;
+            points = compacted;
+        }
+
+        Self {
+            key,
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+            aabb_min_x,
+            aabb_min_y,
+            aabb_max_x,
+            aabb_max_y,
+            offsets,
+            points,
+        }
+    }
+
+    fn query(&self, plot: Rect, chart: &Chart, pp: Pos2) -> Option<ScatterHit> {
+        const R: f32 = 26.0;
+        const R_PAD: f32 = R + 1e-3;
+        const R_SQ: f32 = R * R;
+        const R_PAD_SQ: f32 = R_PAD * R_PAD;
+        if self.points.is_empty() {
+            return None;
+        }
+        let qx = pp.x - plot.min.x;
+        let qy = pp.y - plot.min.y;
+        if qx < self.aabb_min_x - R_PAD
+            || qx > self.aabb_max_x + R_PAD
+            || qy < self.aabb_min_y - R_PAD
+            || qy > self.aabb_max_y + R_PAD
+        {
+            return None;
+        }
+        let cx0 = (((qx - R_PAD) / self.cell_w).floor() as isize).clamp(0, self.cols as isize - 1) as usize;
+        let cx1 = (((qx + R_PAD) / self.cell_w).floor() as isize).clamp(0, self.cols as isize - 1) as usize;
+        let cy0 = (((qy - R_PAD) / self.cell_h).floor() as isize).clamp(0, self.rows as isize - 1) as usize;
+        let cy1 = (((qy + R_PAD) / self.cell_h).floor() as isize).clamp(0, self.rows as isize - 1) as usize;
+
+        let mut cand: Vec<(f32, usize)> = Vec::with_capacity((cx1 - cx0 + 1) * (cy1 - cy0 + 1));
+        for cy in cy0..=cy1 {
+            let y0 = cy as f32 * self.cell_h;
+            let y1 = y0 + self.cell_h;
+            let dy = if qy < y0 { y0 - qy } else if qy > y1 { qy - y1 } else { 0.0 };
+            let dy2 = dy * dy;
+            if dy2 > R_PAD_SQ {
+                continue;
+            }
+            for cx in cx0..=cx1 {
+                let cid = cy * self.cols + cx;
+                if self.offsets[cid] == self.offsets[cid + 1] {
+                    continue;
+                }
+                let x0 = cx as f32 * self.cell_w;
+                let x1 = x0 + self.cell_w;
+                let dx = if qx < x0 { x0 - qx } else if qx > x1 { qx - x1 } else { 0.0 };
+                let d2 = dx * dx + dy2;
+                if d2 <= R_PAD_SQ {
+                    cand.push((d2, cid));
+                }
+            }
+        }
+        cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut best_sq = R_SQ;
+        let mut best: Option<GridPt> = None;
+        for (cell_d2, cid) in cand {
+            if cell_d2 > best_sq + 1e-2 {
+                break;
+            }
+            let s0 = self.offsets[cid] as usize;
+            let s1 = self.offsets[cid + 1] as usize;
+            for &pt in &self.points[s0..s1] {
+                let pos = Pos2::new(plot.min.x + pt.lx, plot.max.y - pt.dy);
+                let d = pos.distance_sq(pp);
+                if d <= best_sq
+                    && (best.is_none()
+                        || d < best_sq
+                        || (d == best_sq && pt.order < best.unwrap().order))
+                {
+                    best_sq = d;
+                    best = Some(pt);
+                }
+            }
+        }
+        let pt = best?;
+        let si = pt.series as usize;
+        let s = chart.series.get(si)?;
+        let idx = pt.point_idx as usize;
+        let y = *s.vals.get(idx)?;
+        let x = if s.xv.len() == s.vals.len() {
+            s.xv[idx]
+        } else {
+            (idx + 1) as f64
+        };
+        Some(ScatterHit {
+            series: si,
+            pos: Pos2::new(plot.min.x + pt.lx, plot.max.y - pt.dy),
+            x,
+            y,
+            size: s.sizes.get(idx).copied(),
+        })
+    }
+}
+
+fn get_or_build_scatter_hit_grid(
+    plot: Rect,
+    chart: &Chart,
+    vis: &[(usize, &Series)],
+    xsc: &AxisScale,
+    primary: &AxisScale,
+    secondary: &AxisScale,
+    content_hash: u64,
+) -> std::sync::Arc<ScatterHitGrid> {
+    let key = ScatterGridKey {
+        chart_uid: chart.uid.raw(),
+        content_hash,
+        plot_size_bits: (plot.width().to_bits(), plot.height().to_bits()),
+    };
+    let hit = SCATTER_GRID_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|g| g.key == key) {
+            if pos + 1 != list.len() {
+                let entry = list.remove(pos);
+                list.push(entry);
+            }
+            return Some(list.last().unwrap().clone());
+        }
+        None
+    });
+    if let Some(grid) = hit {
+        return grid;
+    }
+    #[cfg(test)]
+    bump_counter(|c| c.scatter_grid_builds += 1);
+    let grid = std::sync::Arc::new(ScatterHitGrid::build(
+        key, plot, chart, vis, xsc, primary, secondary,
+    ));
+    SCATTER_GRID_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.push(grid.clone());
+        while list.len() > SCATTER_GRID_CACHE_CAP
+            || (list.len() > 1
+                && list.iter().map(|g| g.points.len()).sum::<usize>() > SCATTER_GRID_MAX_CACHED_PTS)
+        {
+            list.remove(0);
+        }
+    });
+    grid
+}
+
 /// Focus and the tooltip share one exact hit. Check the original data even
 /// when two points paint to the same 2 px bucket. Keep the first tie, as before.
+#[cfg_attr(not(test), allow(dead_code))]
 fn scatter_hit(layout: &ChartLayout, chart: &Chart, pp: Pos2) -> Option<ScatterHit> {
+    scatter_hit_hashed(layout, chart, pp, chart.content_hash())
+}
+
+fn scatter_hit_hashed(
+    layout: &ChartLayout,
+    chart: &Chart,
+    pp: Pos2,
+    content_hash: u64,
+) -> Option<ScatterHit> {
     if !chart.series.iter().any(|s| !s.hidden
         && matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble))
     {
@@ -4941,13 +6255,32 @@ fn scatter_hit(layout: &ChartLayout, chart: &Chart, pp: Pos2) -> Option<ScatterH
         scales
     } else {
         // Mixed charts share Y with their columns and lines, but keep numeric X.
-        let mut scales = scatter_scales(chart, &vis)?;
+        let mut scales = cached_scatter_scales(chart, &vis, content_hash)?;
         if chart.kind == ChartKind::Combo {
-            (scales.1, scales.2, _) = compute_cartesian_scales(chart, &vis);
+            let cs = cached_cartesian_scales(chart, &vis, content_hash);
+            scales.1 = cs.0.clone();
+            scales.2 = cs.1.clone();
         }
         mixed = scales;
         &mixed
     };
+    let total_xy_pts: usize = vis
+        .iter()
+        .filter(|(_, s)| matches!(s.effective_kind(chart.kind), ChartKind::Scatter | ChartKind::Bubble))
+        .map(|(_, s)| s.vals.len())
+        .sum();
+    if total_xy_pts > SCATTER_GRID_THRESHOLD && chart.series.len() <= u16::MAX as usize {
+        let grid = get_or_build_scatter_hit_grid(
+            plot,
+            chart,
+            &vis,
+            xsc,
+            primary,
+            secondary,
+            content_hash,
+        );
+        return grid.query(plot, chart, pp);
+    }
     let mut best = None;
     let mut best_sq = 26.0 * 26.0;
     for &(si, s) in &vis {
@@ -4975,6 +6308,7 @@ fn detect_plot_hover_focus(
     chart: &Chart,
     pp: Pos2,
     scatter: Option<ScatterHit>,
+    content_hash: u64,
 ) -> Option<HoverFocusTarget> {
     if !chart_supports_series_focus(chart) {
         return None;
@@ -5039,12 +6373,7 @@ fn detect_plot_hover_focus(
             if n < 3 {
                 return None;
             }
-            let max_v = vis
-                .iter()
-                .flat_map(|(_, s)| s.vals.iter().copied())
-                .filter(|v| v.is_finite())
-                .fold(0.0f64, f64::max)
-                .max(1e-9);
+            let max_v = cached_radar_max_v(chart, &vis, content_hash);
             let center = plot.center();
             let radius = plot.width().min(plot.height()) * 0.37;
             let d = pp - center;
@@ -5116,238 +6445,410 @@ fn detect_plot_hover_focus(
                 .max(1e-12);
             let gap_frac = (chart.style.gap_width as f32 / 100.0).clamp(0.2, 3.0);
             let group_fill = (1.0 / (1.0 + gap_frac * 0.35)).clamp(0.45, 0.86);
-            let key = chart_hover_fingerprint(chart, plot, 5);
-            hover_cache_get_or(
-                key,
-                || {
-                    let (sc1, sc2, _) = compute_cartesian_scales(chart, &vis);
-                    HoverCachePayload::Cartesian(sc1, sc2)
-                },
-                |payload| {
-                    let HoverCachePayload::Cartesian(sc1, sc2) = payload else {
-                        return None;
-                    };
-                    if stacked {
-                        if is_horiz {
-                            let row_slot = plot.height() / n as f32;
-                            let bh = (row_slot * group_fill).max(2.0);
-                            let y = plot.min.y + idx as f32 * row_slot + (row_slot - bh) * 0.5;
-                            let mut pos_acc = 0.0f64;
-                            let mut neg_acc = 0.0f64;
-                            for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
-                                let Some(&raw) = s.vals.get(idx) else { continue };
-                                if !raw.is_finite() {
-                                    continue;
-                                }
-                                let v = if pct_stacked { raw / abs_total } else { raw };
-                                let (v0, v1) = if v >= 0.0 {
-                                    let a = pos_acc;
-                                    pos_acc += v;
-                                    (a, pos_acc)
-                                } else {
-                                    let a = neg_acc;
-                                    neg_acc += v;
-                                    (neg_acc, a)
-                                };
-                                let x0 = plot.min.x + plot.width() * sc1.norm(v0);
-                                let x1 = plot.min.x + plot.width() * sc1.norm(v1);
-                                if pp.x >= x0.min(x1) - 2.0
-                                    && pp.x <= x0.max(x1) + 2.0
-                                    && pp.y >= y - 3.0
-                                    && pp.y <= y + bh + 3.0
-                                {
-                                    return Some(HoverFocusTarget::Series(si));
-                                }
-                            }
-                            None
-                        } else if matches!(
-                            chart.kind,
-                            ChartKind::ColumnStacked | ChartKind::ColumnStacked100
-                        ) {
-                            let slot = plot.width() / n as f32;
-                            let bw = (slot * group_fill).max(2.0);
-                            let bx = plot.min.x + idx as f32 * slot + (slot - bw) * 0.5;
-                            let mut pos_acc = 0.0f64;
-                            let mut neg_acc = 0.0f64;
-                            for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
-                                let Some(&raw) = s.vals.get(idx) else { continue };
-                                if !raw.is_finite() {
-                                    continue;
-                                }
-                                let v = if pct_stacked { raw / abs_total } else { raw };
-                                let (v0, v1) = if v >= 0.0 {
-                                    let a = pos_acc;
-                                    pos_acc += v;
-                                    (a, pos_acc)
-                                } else {
-                                    let a = neg_acc;
-                                    neg_acc += v;
-                                    (neg_acc, a)
-                                };
-                                let y0 = plot.max.y - plot.height() * sc1.norm(v0);
-                                let y1 = plot.max.y - plot.height() * sc1.norm(v1);
-                                if pp.y >= y0.min(y1) - 2.0
-                                    && pp.y <= y0.max(y1) + 2.0
-                                    && pp.x >= bx - 3.0
-                                    && pp.x <= bx + bw + 3.0
-                                {
-                                    return Some(HoverFocusTarget::Series(si));
-                                }
-                            }
-                            None
-                        } else {
-                            let mut acc = 0.0f64;
-                            let mut best: Option<(f32, usize)> = None;
-                            for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
-                                let Some(&raw) = s.vals.get(idx) else { continue };
-                                if !raw.is_finite() {
-                                    continue;
-                                }
-                                let v = if pct_stacked { raw / abs_total } else { raw };
-                                let prev_acc = acc;
-                                acc += v;
-                                let y0 = plot.max.y - plot.height() * sc1.norm(prev_acc);
-                                let y1 = plot.max.y - plot.height() * sc1.norm(acc);
-                                if matches!(
-                                    chart.kind,
-                                    ChartKind::AreaStacked | ChartKind::AreaStacked100
-                                ) && pp.y >= y0.min(y1) - 3.0
-                                    && pp.y <= y0.max(y1) + 3.0
-                                {
-                                    return Some(HoverFocusTarget::Series(si));
-                                }
-                                let d = (pp.y - y1).abs();
-                                if d <= 26.0 && best.is_none_or(|b| d < b.0) {
-                                    best = Some((d, si));
-                                }
-                            }
-                            best.map(|(_, si)| HoverFocusTarget::Series(si))
-                        }
-                    } else if is_horiz {
+            let scales = cached_cartesian_scales(chart, &vis, content_hash);
+            let (sc1, sc2) = (&scales.0, &scales.1);
+            {
+                if stacked {
+                    if is_horiz {
                         let row_slot = plot.height() / n as f32;
-                        let s_cnt = vis.len().max(1);
-                        let group_h = row_slot * group_fill;
-                        let inner_gap = if s_cnt > 1 && group_h > s_cnt as f32 * 4.5 {
-                            2.0f32.min(group_h * 0.14 / (s_cnt - 1) as f32)
-                        } else if s_cnt > 1 && group_h > s_cnt as f32 * 2.5 {
-                            1.5f32.min(group_h * 0.14 / (s_cnt - 1) as f32)
-                        } else {
-                            0.0
-                        };
-                        let total_inner_gap = inner_gap * (s_cnt.saturating_sub(1)) as f32;
-                        let bh = ((group_h - total_inner_gap) / s_cnt as f32).max(2.0);
-                        let zero_x = plot.min.x + plot.width() * sc1.zero_norm();
-                        for (vi, &(si, s)) in vis.iter().enumerate() {
-                            let Some(&v) = s.vals.get(idx) else { continue };
-                            if !v.is_finite() {
+                        let bh = (row_slot * group_fill).max(2.0);
+                        let y = plot.min.y + idx as f32 * row_slot + (row_slot - bh) * 0.5;
+                        let mut pos_acc = 0.0f64;
+                        let mut neg_acc = 0.0f64;
+                        for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+                            let Some(&raw) = s.vals.get(idx) else { continue };
+                            if !raw.is_finite() {
                                 continue;
                             }
-                            let y = plot.min.y
-                                + idx as f32 * row_slot
-                                + (row_slot - group_h) * 0.5
-                                + (bh + inner_gap) * vi as f32;
-                            let vx = plot.min.x + plot.width() * sc1.norm(v);
-                            let r = Rect::from_min_max(
-                                Pos2::new(zero_x.min(vx) - 4.0, y - 2.0),
-                                Pos2::new(zero_x.max(vx) + 4.0, y + bh + 2.0),
-                            );
-                            if r.contains(pp) {
+                            let v = if pct_stacked { raw / abs_total } else { raw };
+                            let (v0, v1) = if v >= 0.0 {
+                                let a = pos_acc;
+                                pos_acc += v;
+                                (a, pos_acc)
+                            } else {
+                                let a = neg_acc;
+                                neg_acc += v;
+                                (neg_acc, a)
+                            };
+                            let x0 = plot.min.x + plot.width() * sc1.norm(v0);
+                            let x1 = plot.min.x + plot.width() * sc1.norm(v1);
+                            if pp.x >= x0.min(x1) - 2.0
+                                && pp.x <= x0.max(x1) + 2.0
+                                && pp.y >= y - 3.0
+                                && pp.y <= y + bh + 3.0
+                            {
+                                return Some(HoverFocusTarget::Series(si));
+                            }
+                        }
+                        None
+                    } else if matches!(
+                        chart.kind,
+                        ChartKind::ColumnStacked | ChartKind::ColumnStacked100
+                    ) {
+                        let slot = plot.width() / n as f32;
+                        let bw = (slot * group_fill).max(2.0);
+                        let bx = plot.min.x + idx as f32 * slot + (slot - bw) * 0.5;
+                        let mut pos_acc = 0.0f64;
+                        let mut neg_acc = 0.0f64;
+                        for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+                            let Some(&raw) = s.vals.get(idx) else { continue };
+                            if !raw.is_finite() {
+                                continue;
+                            }
+                            let v = if pct_stacked { raw / abs_total } else { raw };
+                            let (v0, v1) = if v >= 0.0 {
+                                let a = pos_acc;
+                                pos_acc += v;
+                                (a, pos_acc)
+                            } else {
+                                let a = neg_acc;
+                                neg_acc += v;
+                                (neg_acc, a)
+                            };
+                            let y0 = plot.max.y - plot.height() * sc1.norm(v0);
+                            let y1 = plot.max.y - plot.height() * sc1.norm(v1);
+                            if pp.y >= y0.min(y1) - 2.0
+                                && pp.y <= y0.max(y1) + 2.0
+                                && pp.x >= bx - 3.0
+                                && pp.x <= bx + bw + 3.0
+                            {
                                 return Some(HoverFocusTarget::Series(si));
                             }
                         }
                         None
                     } else {
-                        // 非堆积垂直柱形 / 折线 / 面积 / 组合图
-                        let slot = plot.width() / n as f32;
-                        let bar_vis_indices: Vec<usize> = vis
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, (_, s))| {
-                                matches!(s.effective_kind(chart.kind), ChartKind::Column)
-                            })
-                            .map(|(i, _)| i)
-                            .collect();
-                        let b_cnt = bar_vis_indices.len().max(1);
-                        let group_w = slot * group_fill;
-                        let inner_gap = if b_cnt > 1 && group_w > b_cnt as f32 * 4.5 {
-                            2.0f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
-                        } else if b_cnt > 1 && group_w > b_cnt as f32 * 2.5 {
-                            1.5f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
-                        } else {
-                            0.0
-                        };
-                        let total_gap = inner_gap * (b_cnt.saturating_sub(1)) as f32;
-                        let bw = ((group_w - total_gap) / b_cnt as f32).max(1.5);
-                        let mut best_line: Option<(f32, usize)> = None;
-                        for (vis_i, &(si, s)) in vis.iter().enumerate() {
-                            let sk = s.effective_kind(chart.kind);
-                            let sc = if s.secondary { sc2 } else { sc1 };
-                            if sk == ChartKind::Column {
-                                let Some(&v) = s.vals.get(idx) else { continue };
-                                if !v.is_finite() {
-                                    continue;
+                        let mut acc = 0.0f64;
+                        let mut best: Option<(f32, usize)> = None;
+                        for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+                            let Some(&raw) = s.vals.get(idx) else { continue };
+                            if !raw.is_finite() {
+                                continue;
+                            }
+                            let v = if pct_stacked { raw / abs_total } else { raw };
+                            let prev_acc = acc;
+                            acc += v;
+                            let y0 = plot.max.y - plot.height() * sc1.norm(prev_acc);
+                            let y1 = plot.max.y - plot.height() * sc1.norm(acc);
+                            if matches!(
+                                chart.kind,
+                                ChartKind::AreaStacked | ChartKind::AreaStacked100
+                            ) && pp.y >= y0.min(y1) - 3.0
+                                && pp.y <= y0.max(y1) + 3.0
+                            {
+                                return Some(HoverFocusTarget::Series(si));
+                            }
+                            let d = (pp.y - y1).abs();
+                            if d <= 26.0 && best.is_none_or(|b| d < b.0) {
+                                best = Some((d, si));
+                            }
+                        }
+                        best.map(|(_, si)| HoverFocusTarget::Series(si))
+                    }
+                } else if is_horiz {
+                    let row_slot = plot.height() / n as f32;
+                    let s_cnt = vis.len().max(1);
+                    let group_h = row_slot * group_fill;
+                    let inner_gap = if s_cnt > 1 && group_h > s_cnt as f32 * 4.5 {
+                        2.0f32.min(group_h * 0.14 / (s_cnt - 1) as f32)
+                    } else if s_cnt > 1 && group_h > s_cnt as f32 * 2.5 {
+                        1.5f32.min(group_h * 0.14 / (s_cnt - 1) as f32)
+                    } else {
+                        0.0
+                    };
+                    let total_inner_gap = inner_gap * (s_cnt.saturating_sub(1)) as f32;
+                    let bh = ((group_h - total_inner_gap) / s_cnt as f32).max(2.0);
+                    let zero_x = plot.min.x + plot.width() * sc1.zero_norm();
+                    for (vi, &(si, s)) in vis.iter().enumerate() {
+                        let Some(&v) = s.vals.get(idx) else { continue };
+                        if !v.is_finite() {
+                            continue;
+                        }
+                        let y = plot.min.y
+                            + idx as f32 * row_slot
+                            + (row_slot - group_h) * 0.5
+                            + (bh + inner_gap) * vi as f32;
+                        let vx = plot.min.x + plot.width() * sc1.norm(v);
+                        let r = Rect::from_min_max(
+                            Pos2::new(zero_x.min(vx) - 4.0, y - 2.0),
+                            Pos2::new(zero_x.max(vx) + 4.0, y + bh + 2.0),
+                        );
+                        if r.contains(pp) {
+                            return Some(HoverFocusTarget::Series(si));
+                        }
+                    }
+                    None
+                } else {
+                    // 非堆积垂直柱形 / 折线 / 面积 / 组合图
+                    let slot = plot.width() / n as f32;
+                    let bar_vis_indices: Vec<usize> = vis
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, s))| {
+                            matches!(s.effective_kind(chart.kind), ChartKind::Column)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    let b_cnt = bar_vis_indices.len().max(1);
+                    let group_w = slot * group_fill;
+                    let inner_gap = if b_cnt > 1 && group_w > b_cnt as f32 * 4.5 {
+                        2.0f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
+                    } else if b_cnt > 1 && group_w > b_cnt as f32 * 2.5 {
+                        1.5f32.min(group_w * 0.14 / (b_cnt - 1) as f32)
+                    } else {
+                        0.0
+                    };
+                    let total_gap = inner_gap * (b_cnt.saturating_sub(1)) as f32;
+                    let bw = ((group_w - total_gap) / b_cnt as f32).max(1.5);
+                    let mut best_line: Option<(f32, usize)> = None;
+                    for (vis_i, &(si, s)) in vis.iter().enumerate() {
+                        let sk = s.effective_kind(chart.kind);
+                        let sc = if s.secondary { sc2 } else { sc1 };
+                        if sk == ChartKind::Column {
+                            let Some(&v) = s.vals.get(idx) else { continue };
+                            if !v.is_finite() {
+                                continue;
+                            }
+                            let b_pos =
+                                bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
+                            let bx = plot.min.x
+                                + idx as f32 * slot
+                                + (slot - group_w) * 0.5
+                                + (bw + inner_gap) * b_pos as f32;
+                            let zero_y = plot.max.y - plot.height() * sc.zero_norm();
+                            let vy = plot.max.y - plot.height() * sc.norm(v);
+                            let bar_hit = Rect::from_min_max(
+                                Pos2::new(bx - 2.0, zero_y.min(vy) - 4.0),
+                                Pos2::new(bx + bw + 2.0, zero_y.max(vy) + 4.0),
+                            );
+                            if bar_hit.contains(pp) {
+                                return Some(HoverFocusTarget::Series(si));
+                            }
+                        } else if matches!(sk, ChartKind::Line | ChartKind::Area) {
+                            // 在相邻两点间做线性插值，使指针沿折线任意位置悬停均可精确命中
+                            let cx = plot.min.x + (idx as f32 + 0.5) * slot;
+                            let py_opt = s.vals.get(idx).copied().filter(|v| v.is_finite()).map(|v0| {
+                                let y0 = plot.max.y - plot.height() * sc.norm(v0);
+                                let neighbor = if pp.x >= cx {
+                                    idx.checked_add(1).filter(|&ni| ni < n)
+                                } else {
+                                    idx.checked_sub(1)
+                                };
+                                if let Some(ni) = neighbor
+                                    && let Some(&v1) = s.vals.get(ni)
+                                    && v1.is_finite()
+                                {
+                                    let nx = plot.min.x + (ni as f32 + 0.5) * slot;
+                                    let y1 = plot.max.y - plot.height() * sc.norm(v1);
+                                    let denom = (nx - cx).abs().max(1e-3);
+                                    let frac = ((pp.x - cx).abs() / denom).clamp(0.0, 1.0);
+                                    y0 + (y1 - y0) * frac
+                                } else {
+                                    y0
                                 }
-                                let b_pos =
-                                    bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
-                                let bx = plot.min.x
-                                    + idx as f32 * slot
-                                    + (slot - group_w) * 0.5
-                                    + (bw + inner_gap) * b_pos as f32;
-                                let zero_y = plot.max.y - plot.height() * sc.zero_norm();
-                                let vy = plot.max.y - plot.height() * sc.norm(v);
-                                let bar_hit = Rect::from_min_max(
-                                    Pos2::new(bx - 2.0, zero_y.min(vy) - 4.0),
-                                    Pos2::new(bx + bw + 2.0, zero_y.max(vy) + 4.0),
-                                );
-                                if bar_hit.contains(pp) {
-                                    return Some(HoverFocusTarget::Series(si));
-                                }
-                            } else if matches!(sk, ChartKind::Line | ChartKind::Area) {
-                                // 在相邻两点间做线性插值，使指针沿折线任意位置悬停均可精确命中
-                                let cx = plot.min.x + (idx as f32 + 0.5) * slot;
-                                let py_opt = s.vals.get(idx).copied().filter(|v| v.is_finite()).map(|v0| {
-                                    let y0 = plot.max.y - plot.height() * sc.norm(v0);
-                                    let neighbor = if pp.x >= cx {
-                                        idx.checked_add(1).filter(|&ni| ni < n)
-                                    } else {
-                                        idx.checked_sub(1)
-                                    };
-                                    if let Some(ni) = neighbor
-                                        && let Some(&v1) = s.vals.get(ni)
-                                        && v1.is_finite()
-                                    {
-                                        let nx = plot.min.x + (ni as f32 + 0.5) * slot;
-                                        let y1 = plot.max.y - plot.height() * sc.norm(v1);
-                                        let denom = (nx - cx).abs().max(1e-3);
-                                        let frac = ((pp.x - cx).abs() / denom).clamp(0.0, 1.0);
-                                        y0 + (y1 - y0) * frac
-                                    } else {
-                                        y0
-                                    }
-                                });
-                                if let Some(py) = py_opt {
-                                    let d = (pp.y - py).abs();
-                                    if d <= 24.0 && best_line.is_none_or(|b| d < b.0) {
-                                        best_line = Some((d, si));
-                                    }
+                            });
+                            if let Some(py) = py_opt {
+                                let d = (pp.y - py).abs();
+                                if d <= 24.0 && best_line.is_none_or(|b| d < b.0) {
+                                    best_line = Some((d, si));
                                 }
                             }
                         }
-                        best_line.map(|(_, si)| HoverFocusTarget::Series(si))
                     }
-                },
-            )
+                    best_line.map(|(_, si)| HoverFocusTarget::Series(si))
+                }
+            }
         }
     }
 }
 
+fn transform_layer_shape(
+    shape: &egui::Shape,
+    delta: Vec2,
+    dim: Option<f32>,
+    focus_lw_boost: f32,
+) -> egui::Shape {
+    let mut s = shape.clone();
+    if delta != Vec2::ZERO {
+        s.translate(delta);
+    }
+    if let Some(factor) = dim {
+        match &mut s {
+            egui::Shape::Rect(r) => {
+                r.fill = r.fill.gamma_multiply(factor);
+                r.stroke.color = r.stroke.color.gamma_multiply(factor);
+            }
+            egui::Shape::Circle(c) => {
+                c.fill = c.fill.gamma_multiply(factor);
+                c.stroke.color = c.stroke.color.gamma_multiply(factor);
+            }
+            egui::Shape::LineSegment { stroke, .. } => {
+                stroke.color = stroke.color.gamma_multiply(factor);
+            }
+            egui::Shape::Path(p) => {
+                p.fill = p.fill.gamma_multiply(factor);
+                if let egui::epaint::ColorMode::Solid(c) = &mut p.stroke.color {
+                    *c = c.gamma_multiply(factor);
+                }
+            }
+            egui::Shape::Mesh(m) => {
+                let mut cloned = (**m).clone();
+                for v in &mut cloned.vertices {
+                    v.color = v.color.gamma_multiply(factor);
+                }
+                *m = std::sync::Arc::new(cloned);
+            }
+            egui::Shape::Text(t) => {
+                let base = t.override_text_color.unwrap_or(t.fallback_color);
+                t.override_text_color = Some(base.gamma_multiply(factor));
+            }
+            egui::Shape::Vec(vec) => {
+                for inner in vec.iter_mut() {
+                    *inner = transform_layer_shape(inner, Vec2::ZERO, Some(factor), 0.0);
+                }
+            }
+            _ => {}
+        }
+    } else if focus_lw_boost > 0.0
+        && let egui::Shape::Path(p) = &mut s
+        && p.stroke.width > 0.0
+    {
+        p.stroke.width += focus_lw_boost;
+    }
+    s
+}
+
+fn get_or_build_plot_layers(
+    painter: &egui::Painter,
+    layout: &ChartLayout,
+    chart: &Chart,
+    th: &ChartThemeSpec,
+    sys: DateSystem,
+    content_hash: u64,
+) -> std::sync::Arc<CachedPlotLayers> {
+    let key = PlotLayersKey {
+        chart_uid: chart.uid.raw(),
+        content_hash,
+        size_q: quantize_size(layout.card.size()),
+        date_sys: sys,
+        app_theme: crate::theme::current_theme() as u8,
+        fonts_gen: crate::system_fonts::generation(),
+        ppp_q: (painter.ctx().pixels_per_point() * 100.0).round() as u32,
+        font_atlas: Some(crate::grid_render_cache::FontAtlasId::current(painter.ctx())),
+    };
+    let hit = PLOT_LAYERS_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|e| e.key == key) {
+            if pos + 1 != list.len() {
+                let entry = list.remove(pos);
+                list.push(entry);
+            }
+            return Some(list.last().unwrap().layers.clone());
+        }
+        None
+    });
+    if let Some(layers) = hit {
+        return layers;
+    }
+    #[cfg(test)]
+    bump_counter(|c| c.plot_layer_builds += 1);
+    let delta = -layout.card.min.to_vec2();
+    let local_card = Rect::from_min_size(Pos2::ZERO, layout.card.size());
+    let local_layout = layout.clone().translated(delta, local_card);
+    let mut layers = CachedPlotLayers {
+        bg_shapes: Vec::new(),
+        fg_shapes: Vec::new(),
+        series_layers: Vec::new(),
+        placed_labels: Vec::new(),
+        rem_pie_shapes: Vec::new(),
+    };
+    let mut cv = ChartCanvas {
+        painter,
+        shapes: Vec::with_capacity(64),
+    };
+    match chart.kind {
+        ChartKind::Pie | ChartKind::Doughnut => {
+            paint_pie(
+                &mut cv,
+                local_layout.inner,
+                local_layout.plot,
+                chart,
+                th,
+                sys,
+                None,
+                true,
+                Some(&mut layers),
+            );
+        }
+        ChartKind::Radar => {
+            paint_radar(
+                &mut cv,
+                local_layout.inner,
+                local_layout.plot,
+                chart,
+                th,
+                sys,
+                content_hash,
+                None,
+                true,
+                Some(&mut layers),
+            );
+        }
+        ChartKind::Scatter | ChartKind::Bubble => {
+            paint_scatter_bubble(
+                &mut cv,
+                &local_layout,
+                chart,
+                th,
+                sys,
+                None,
+                true,
+                Some(&mut layers),
+            );
+        }
+        ChartKind::Waterfall
+        | ChartKind::Funnel
+        | ChartKind::Treemap
+        | ChartKind::Histogram
+        | ChartKind::BoxWhisker
+        | ChartKind::Unknown => {}
+        _ => {
+            paint_cartesian(
+                &mut cv,
+                local_layout.inner,
+                local_layout.plot,
+                chart,
+                th,
+                sys,
+                content_hash,
+                None,
+                true,
+                Some(&mut layers),
+            );
+        }
+    }
+    let arc = std::sync::Arc::new(layers);
+    PLOT_LAYERS_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if list.len() >= PLOT_LAYERS_CACHE_CAP {
+            list.remove(0);
+        }
+        list.push(PlotLayersEntry {
+            key,
+            layers: arc.clone(),
+        });
+    });
+    arc
+}
+
 /// 绘制交互式系列聚焦淡化层：柔和淡化非悬停系列、置顶突出聚焦系列，并同步强调对应图例项。
+/// 复用按 `(chart_uid, content_hash, size_q)` 缓存的逐系列图元，悬停与淡出动画全程零重算、零 `vec![0.0; n]` 分配。
 fn paint_focused_plot_overlay(
     painter: &egui::Painter,
     layout: &ChartLayout,
     chart: &Chart,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    content_hash: u64,
     focus: SeriesFocus,
 ) {
     // 1. 图例同步聚焦/淡化
@@ -5380,84 +6881,149 @@ fn paint_focused_plot_overlay(
     if plot.width() < 24.0 || plot.height() < 20.0 {
         return;
     }
+    let is_pie = matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut);
+    let is_radar = chart.kind == ChartKind::Radar;
     match chart.kind {
-        ChartKind::Pie | ChartKind::Doughnut => {
-            if !matches!(focus.target, HoverFocusTarget::PieSlice(_)) {
-                return;
-            }
-            let mut cv = ChartCanvas {
-                painter,
-                shapes: Vec::with_capacity(48),
-            };
-            if chart.style.transparent_bg {
-                let show_callout = pie_labels_use_callout(chart);
-                let radius = plot.width().min(plot.height()) * if show_callout { 0.32 } else { 0.42 };
-                cv.circle_filled(
-                    plot.center(),
-                    radius + 4.0,
-                    rgb(th.bg).gamma_multiply(0.60 * focus.t),
-                );
-            }
-            paint_pie(&mut cv, layout.inner, plot, chart, th, sys, Some(focus), true);
-            painter.extend(cv.shapes);
-        }
-        ChartKind::Radar => {
-            if !matches!(focus.target, HoverFocusTarget::Series(_)) {
-                return;
-            }
-            let mut cv = ChartCanvas {
-                painter,
-                shapes: Vec::with_capacity(48),
-            };
-            if chart.style.transparent_bg {
-                let radius = plot.width().min(plot.height()) * 0.37;
-                cv.circle_filled(
-                    plot.center(),
-                    radius + 4.5,
-                    rgb(th.bg).gamma_multiply(0.60 * focus.t),
-                );
-            }
-            paint_radar(&mut cv, layout.inner, plot, chart, th, sys, Some(focus), true);
-            painter.extend(cv.shapes);
-        }
-        ChartKind::Scatter | ChartKind::Bubble => {
-            if !matches!(focus.target, HoverFocusTarget::Series(_)) {
-                return;
-            }
-            let plot_clip = plot.expand(1.0).intersect(painter.clip_rect());
-            let clipped = painter.with_clip_rect(plot_clip);
-            let mut cv = ChartCanvas {
-                painter: &clipped,
-                shapes: Vec::with_capacity(64),
-            };
-            if chart.style.transparent_bg {
-                cv.rect_filled(plot, 2.0, rgb(th.plot_bg).gamma_multiply(0.60 * focus.t));
-            }
-            paint_scatter_bubble(&mut cv, layout, chart, th, sys, Some(focus), true);
-            clipped.extend(cv.shapes);
-        }
         ChartKind::Waterfall
         | ChartKind::Funnel
         | ChartKind::Treemap
         | ChartKind::Histogram
         | ChartKind::BoxWhisker
-        | ChartKind::Unknown => {}
+        | ChartKind::Unknown => return,
+        ChartKind::Pie | ChartKind::Doughnut => {
+            if !matches!(focus.target, HoverFocusTarget::PieSlice(_)) {
+                return;
+            }
+        }
         _ => {
             if !matches!(focus.target, HoverFocusTarget::Series(_)) {
                 return;
             }
-            let plot_clip = plot.expand(1.0).intersect(painter.clip_rect());
-            let clipped = painter.with_clip_rect(plot_clip);
-            let mut cv = ChartCanvas {
-                painter: &clipped,
-                shapes: Vec::with_capacity(64),
-            };
-            if chart.style.transparent_bg {
-                cv.rect_filled(plot, 2.0, rgb(th.plot_bg).gamma_multiply(0.60 * focus.t));
-            }
-            paint_cartesian(&mut cv, layout.inner, plot, chart, th, sys, Some(focus), true);
-            clipped.extend(cv.shapes);
         }
+    }
+
+    let layers = get_or_build_plot_layers(painter, layout, chart, th, sys, content_hash);
+    let delta = layout.card.min.to_vec2();
+    let dim = focus.dim_factor();
+    let trans_focus_only = chart.style.transparent_bg;
+    let lw_boost = if is_radar {
+        0.65 * focus.t
+    } else {
+        0.7 * focus.t
+    };
+
+    let mut out_shapes: Vec<egui::Shape> = Vec::with_capacity(
+        layers.bg_shapes.len()
+            + layers.fg_shapes.len()
+            + layers.placed_labels.len()
+            + layers.series_layers.iter().map(|l| l.shapes.len()).sum::<usize>(),
+    );
+
+    if trans_focus_only {
+        if is_pie {
+            let show_callout = pie_labels_use_callout(chart);
+            let radius = plot.width().min(plot.height()) * if show_callout { 0.32 } else { 0.42 };
+            out_shapes.push(egui::Shape::circle_filled(
+                plot.center(),
+                radius + 4.0,
+                rgb(th.bg).gamma_multiply(0.60 * focus.t),
+            ));
+        } else if is_radar {
+            let radius = plot.width().min(plot.height()) * 0.37;
+            out_shapes.push(egui::Shape::circle_filled(
+                plot.center(),
+                radius + 4.5,
+                rgb(th.bg).gamma_multiply(0.60 * focus.t),
+            ));
+        } else {
+            out_shapes.push(egui::Shape::rect_filled(
+                plot,
+                2.0,
+                rgb(th.plot_bg).gamma_multiply(0.60 * focus.t),
+            ));
+        }
+    } else {
+        for s in &layers.bg_shapes {
+            out_shapes.push(transform_layer_shape(s, delta, None, 0.0));
+        }
+    }
+
+    let is_layer_focused = |layer: &CachedSeriesLayer| -> bool {
+        if layer.is_pie_slice {
+            focus.is_focused_slice(layer.target_idx)
+        } else {
+            focus.is_focused_series(layer.target_idx)
+        }
+    };
+
+    if is_pie {
+        for layer in &layers.series_layers {
+            let focused = is_layer_focused(layer);
+            if trans_focus_only && !focused {
+                continue;
+            }
+            let dim_opt = (!focused).then_some(dim);
+            for s in &layer.shapes {
+                out_shapes.push(transform_layer_shape(s, delta, dim_opt, 0.0));
+            }
+        }
+        if !trans_focus_only {
+            for s in &layers.rem_pie_shapes {
+                out_shapes.push(transform_layer_shape(s, delta, Some(dim), 0.0));
+            }
+        }
+        for s in &layers.fg_shapes {
+            out_shapes.push(transform_layer_shape(s, delta, None, 0.0));
+        }
+    } else {
+        let use_focus_zorder = !chart.kind.is_stacked();
+        let z_passes: usize = if use_focus_zorder { 2 } else { 1 };
+        let has_both_passes = layers.series_layers.iter().any(|l| !l.is_line_pass)
+            && layers.series_layers.iter().any(|l| l.is_line_pass);
+        let passes = if has_both_passes { 2 } else { 1 };
+        for pass in 0..passes {
+            for z_pass in 0..z_passes {
+                for layer in &layers.series_layers {
+                    if has_both_passes
+                        && ((pass == 0 && layer.is_line_pass) || (pass == 1 && !layer.is_line_pass))
+                    {
+                        continue;
+                    }
+                    let focused = is_layer_focused(layer);
+                    if use_focus_zorder && ((z_pass == 0 && focused) || (z_pass == 1 && !focused)) {
+                        continue;
+                    }
+                    if trans_focus_only && !focused {
+                        continue;
+                    }
+                    let dim_opt = (!focused).then_some(dim);
+                    let boost = if focused && layer.allow_lw_boost { lw_boost } else { 0.0 };
+                    for s in &layer.shapes {
+                        out_shapes.push(transform_layer_shape(s, delta, dim_opt, boost));
+                    }
+                }
+            }
+        }
+    }
+
+    for (target_idx, is_slice, shape) in &layers.placed_labels {
+        let focused = if *is_slice {
+            focus.is_focused_slice(*target_idx)
+        } else {
+            focus.is_focused_series(*target_idx)
+        };
+        if trans_focus_only && !focused {
+            continue;
+        }
+        let dim_opt = (!focused).then_some(dim);
+        out_shapes.push(transform_layer_shape(shape, delta, dim_opt, 0.0));
+    }
+
+    if is_pie || is_radar {
+        painter.extend(out_shapes);
+    } else {
+        let plot_clip = plot.expand(1.0).intersect(painter.clip_rect());
+        painter.with_clip_rect(plot_clip).extend(out_shapes);
     }
 }
 
@@ -5476,7 +7042,32 @@ fn paint_chart_overlay_local(
     if rect.width() < 60.0 || rect.height() < 45.0 || matches!(chart.kind, ChartKind::Unknown) {
         return out;
     }
-    let layout = compute_chart_layout_in(Some(painter), rect, chart, sys);
+
+    // Idle selected-chart fast path: when there is no pointer/click/double-click over the chart
+    // and no active focus fade-out animation, return immediately without hashing or layout lookup!
+    let focus_id = egui::Id::new(("chart_series_focus", chart.uid.raw()));
+    let mem_id = focus_id.with("target");
+    let mut precomputed_fade_t: Option<f32> = None;
+    if pointer_pos.is_none() && clicked_pos.is_none() && double_clicked_pos.is_none() {
+        let had_target = painter
+            .ctx()
+            .data(|d| d.get_temp::<Option<HoverFocusTarget>>(mem_id).flatten())
+            .is_some();
+        if !had_target {
+            return out;
+        }
+        let fade_t = crate::ui_kit::anim_hover(painter.ctx(), focus_id, false);
+        if fade_t <= 0.005 {
+            painter
+                .ctx()
+                .data_mut(|d| d.remove_temp::<Option<HoverFocusTarget>>(mem_id));
+            return out;
+        }
+        precomputed_fade_t = Some(fade_t);
+    }
+
+    let content_hash = chart.content_hash();
+    let layout = compute_chart_layout_in_hashed(Some(painter), rect, chart, sys, content_hash);
     let th = effective_chart_theme(chart);
     let supports_focus = chart_supports_series_focus(chart);
 
@@ -5535,20 +7126,28 @@ fn paint_chart_overlay_local(
         .then_some(pointer_pos)
         .flatten()
         .filter(|pp| layout.plot.contains(*pp) && out.quick_action.is_none());
-    let scatter = plot_pp.and_then(|pp| scatter_hit(&layout, chart, pp));
-    let plot_hover_target = plot_pp.and_then(|pp| detect_plot_hover_focus(layout.plot, chart, pp, scatter));
+    let scatter = plot_pp.and_then(|pp| scatter_hit_hashed(&layout, chart, pp, content_hash));
+    let plot_hover_target = plot_pp
+        .and_then(|pp| detect_plot_hover_focus(layout.plot, chart, pp, scatter, content_hash));
     let hovered_target = legend_hover_target.or(plot_hover_target);
 
     if supports_focus {
-        let focus_id = egui::Id::new(("chart_series_focus", chart.uid.raw()));
-        let mem_id = focus_id.with("target");
-        let focus_t = crate::ui_kit::anim_hover(painter.ctx(), focus_id, hovered_target.is_some());
+        let focus_t = precomputed_fade_t.unwrap_or_else(|| {
+            crate::ui_kit::anim_hover(painter.ctx(), focus_id, hovered_target.is_some())
+        });
         let active_target = if let Some(tgt) = hovered_target {
-            painter.ctx().data_mut(|d| d.insert_temp(mem_id, tgt));
+            painter
+                .ctx()
+                .data_mut(|d| d.insert_temp(mem_id, Some(tgt)));
             Some(tgt)
         } else if focus_t > 0.005 {
-            painter.ctx().data(|d| d.get_temp::<HoverFocusTarget>(mem_id))
+            painter
+                .ctx()
+                .data(|d| d.get_temp::<Option<HoverFocusTarget>>(mem_id).flatten())
         } else {
+            painter
+                .ctx()
+                .data_mut(|d| d.remove_temp::<Option<HoverFocusTarget>>(mem_id));
             None
         };
         if let Some(target) = active_target
@@ -5560,6 +7159,7 @@ fn paint_chart_overlay_local(
                 chart,
                 &th,
                 sys,
+                content_hash,
                 SeriesFocus { target, t: focus_t },
             );
         }
@@ -5574,94 +7174,19 @@ fn paint_chart_overlay_local(
         Some(HoverFocusTarget::Series(si)) => Some(si),
         _ => None,
     };
-    paint_hover_tooltip(painter, rect, layout.plot, chart, pp, &th, sys, focused_series_hint, scatter);
+    paint_hover_tooltip(
+        painter,
+        rect,
+        layout.plot,
+        chart,
+        pp,
+        &th,
+        sys,
+        content_hash,
+        focused_series_hint,
+        scatter,
+    );
     out
-}
-
-enum HoverCachePayload {
-    Cartesian(AxisScale, AxisScale),
-    Treemap(Vec<sheetcore::chart_engine::TreemapTile>),
-    Histogram(Vec<sheetcore::chart_engine::HistogramBin>),
-    BoxWhisker(Vec<sheetcore::chart_engine::BoxStats>),
-    Waterfall(Vec<sheetcore::chart_engine::WaterfallBar>),
-}
-
-struct HoverCacheEntry {
-    key: u64,
-    payload: HoverCachePayload,
-}
-
-thread_local! {
-    static HOVER_CACHE: std::cell::RefCell<Vec<HoverCacheEntry>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn chart_hover_fingerprint(chart: &Chart, plot: Rect, tag: u64) -> Option<u64> {
-    let total_pts: usize = chart.series.iter().map(|s| s.vals.len()).sum();
-    if total_pts <= 256 {
-        return None;
-    }
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ tag;
-    let mix = |h: &mut u64, v: u64| {
-        *h ^= v;
-        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    mix(&mut h, chart.uid.raw());
-    mix(&mut h, chart.kind as u64);
-    mix(&mut h, plot.min.x.to_bits() as u64);
-    mix(&mut h, plot.min.y.to_bits() as u64);
-    mix(&mut h, plot.max.x.to_bits() as u64);
-    mix(&mut h, plot.max.y.to_bits() as u64);
-    mix(&mut h, chart.analytics.hist_bins.unwrap_or(0) as u64);
-    mix(&mut h, u64::from(chart.analytics.show_pareto_line));
-    mix(&mut h, chart.analytics.waterfall_totals.len() as u64);
-    for &ti in &chart.analytics.waterfall_totals {
-        mix(&mut h, ti as u64);
-    }
-    for s in &chart.series {
-        mix(&mut h, u64::from(s.hidden) | (u64::from(s.secondary) << 1));
-        mix(&mut h, s.vals.len() as u64);
-        mix(&mut h, s.vals.as_ptr() as usize as u64);
-        mix(&mut h, s.cats.len() as u64);
-        mix(&mut h, s.cats.as_ptr() as usize as u64);
-        let len = s.vals.len();
-        if len > 0 {
-            let step = (len / 8).max(1);
-            let mut i = 0usize;
-            while i < len {
-                mix(&mut h, s.vals[i].to_bits());
-                i += step;
-            }
-            mix(&mut h, s.vals[len - 1].to_bits());
-        }
-    }
-    Some(h)
-}
-
-fn hover_cache_get_or<R>(
-    key_opt: Option<u64>,
-    build: impl FnOnce() -> HoverCachePayload,
-    read: impl FnOnce(&HoverCachePayload) -> R,
-) -> R {
-    let Some(key) = key_opt else {
-        let p = build();
-        return read(&p);
-    };
-    HOVER_CACHE.with(|cell| {
-        let mut list = cell.borrow_mut();
-        if let Some(pos) = list.iter().position(|e| e.key == key) {
-            if pos + 1 != list.len() {
-                let entry = list.remove(pos);
-                list.push(entry);
-            }
-            return read(&list.last().unwrap().payload);
-        }
-        let payload = build();
-        if list.len() >= 8 {
-            list.remove(0);
-        }
-        list.push(HoverCacheEntry { key, payload });
-        read(&list.last().unwrap().payload)
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5673,6 +7198,7 @@ fn paint_hover_tooltip(
     pp: Pos2,
     th: &ChartThemeSpec,
     sys: DateSystem,
+    content_hash: u64,
     focused_series_hint: Option<usize>,
     scatter: Option<ScatterHit>,
 ) {
@@ -5754,38 +7280,26 @@ fn paint_hover_tooltip(
             }
         }
         ChartKind::Treemap => {
-            let key = chart_hover_fingerprint(chart, plot, 1);
-            hover_cache_get_or(
-                key,
-                || {
-                    HoverCachePayload::Treemap(compute_treemap(
-                        vis[0].1,
-                        plot.min.x,
-                        plot.min.y,
-                        plot.width(),
-                        plot.height(),
-                    ))
-                },
-                |payload| {
-                    let HoverCachePayload::Treemap(tiles) = payload else { return };
-                    for (i, t) in tiles.iter().enumerate() {
-                        let r = Rect::from_min_size(Pos2::new(t.x, t.y), Vec2::new(t.w, t.h));
-                        if r.contains(pp) {
-                            painter.rect_stroke(r, 3.0, Stroke::new(2.0_f32, Color32::WHITE), egui::StrokeKind::Inside);
-                            header = t.label.clone();
-                            rows.push((
-                                Some(rgb(th.palette[i % th.palette.len()])),
-                                format!("{} ({})", format_chart_number(t.value, &fmt, sys), format_percent(t.share)),
-                                true,
-                            ));
-                            break;
-                        }
-                    }
-                },
-            );
+            let tiles = cached_treemap_tiles_local(chart, vis[0].1, plot.size(), content_hash);
+            for (i, t) in tiles.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    Pos2::new(plot.min.x + t.x, plot.min.y + t.y),
+                    Vec2::new(t.w, t.h),
+                );
+                if r.contains(pp) {
+                    painter.rect_stroke(r, 3.0, Stroke::new(2.0_f32, Color32::WHITE), egui::StrokeKind::Inside);
+                    header = t.label.clone();
+                    rows.push((
+                        Some(rgb(th.palette[i % th.palette.len()])),
+                        format!("{} ({})", format_chart_number(t.value, &fmt, sys), format_percent(t.share)),
+                        true,
+                    ));
+                    break;
+                }
+            }
         }
         ChartKind::Funnel => {
-            let stages = compute_funnel(vis[0].1);
+            let stages = cached_funnel(chart, vis[0].1, content_hash);
             if !stages.is_empty() {
                 let row_h = (plot.height() / stages.len() as f32).min(46.0);
                 let y0 = plot.min.y + (plot.height() - row_h * stages.len() as f32) * 0.5;
@@ -5808,94 +7322,62 @@ fn paint_hover_tooltip(
             }
         }
         ChartKind::Waterfall => {
-            let key = chart_hover_fingerprint(chart, plot, 2);
-            hover_cache_get_or(
-                key,
-                || {
-                    HoverCachePayload::Waterfall(compute_waterfall(
-                        vis[0].1,
-                        &chart.analytics.waterfall_totals,
-                    ))
-                },
-                |payload| {
-                    let HoverCachePayload::Waterfall(bars) = payload else { return };
-                    if !bars.is_empty() {
-                        let slot = plot.width() / bars.len() as f32;
-                        let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (bars.len() - 1) as f32) as usize;
-                        let b = &bars[idx];
-                        let cx = plot.min.x + (idx as f32 + 0.5) * slot;
-                        painter.extend(egui::Shape::dashed_line(
-                            &[Pos2::new(cx, plot.min.y), Pos2::new(cx, plot.max.y)],
-                            Stroke::new(1.0_f32, rgb(th.axis_line)),
-                            4.0,
-                            3.0,
-                        ));
-                        header = b.label.clone();
-                        let col = match b.kind {
-                            WaterfallBarKind::Increase => th.pos_color,
-                            WaterfallBarKind::Decrease => th.neg_color,
-                            WaterfallBarKind::Total => th.total_color,
-                        };
-                        rows.push((
-                            Some(rgb(col)),
-                            format!("变动: {:+}", b.delta),
-                            true,
-                        ));
-                        rows.push((
-                            None,
-                            format!(
-                                "桥接: {} → {}",
-                                format_chart_number(b.y_start, &fmt, sys),
-                                format_chart_number(b.y_end, &fmt, sys)
-                            ),
-                            false,
-                        ));
-                    }
-                },
-            );
+            let bars = cached_waterfall(chart, vis[0].1, content_hash);
+            if !bars.is_empty() {
+                let slot = plot.width() / bars.len() as f32;
+                let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (bars.len() - 1) as f32) as usize;
+                let b = &bars[idx];
+                let cx = plot.min.x + (idx as f32 + 0.5) * slot;
+                painter.extend(egui::Shape::dashed_line(
+                    &[Pos2::new(cx, plot.min.y), Pos2::new(cx, plot.max.y)],
+                    Stroke::new(1.0_f32, rgb(th.axis_line)),
+                    4.0,
+                    3.0,
+                ));
+                header = b.label.clone();
+                let col = match b.kind {
+                    WaterfallBarKind::Increase => th.pos_color,
+                    WaterfallBarKind::Decrease => th.neg_color,
+                    WaterfallBarKind::Total => th.total_color,
+                };
+                rows.push((
+                    Some(rgb(col)),
+                    format!("变动: {:+}", b.delta),
+                    true,
+                ));
+                rows.push((
+                    None,
+                    format!(
+                        "桥接: {} → {}",
+                        format_chart_number(b.y_start, &fmt, sys),
+                        format_chart_number(b.y_end, &fmt, sys)
+                    ),
+                    false,
+                ));
+            }
         }
         ChartKind::Histogram => {
-            let key = chart_hover_fingerprint(chart, plot, 3);
-            hover_cache_get_or(
-                key,
-                || {
-                    HoverCachePayload::Histogram(compute_histogram(
-                        vis[0].1,
-                        chart.analytics.hist_bins,
-                        chart.analytics.show_pareto_line,
-                    ))
-                },
-                |payload| {
-                    let HoverCachePayload::Histogram(bins) = payload else { return };
-                    if !bins.is_empty() {
-                        let slot = plot.width() / bins.len() as f32;
-                        let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (bins.len() - 1) as f32) as usize;
-                        let b = &bins[idx];
-                        header = format!("区间 {}", b.label);
-                        rows.push((Some(series_color_in(chart, th, 0)), format!("频数: {}", b.count), true));
-                        rows.push((None, format!("累积占比: {}", format_percent(b.cum_pct)), false));
-                    }
-                },
-            );
+            let bins = cached_histogram(chart, vis[0].1, content_hash);
+            if !bins.is_empty() {
+                let slot = plot.width() / bins.len() as f32;
+                let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (bins.len() - 1) as f32) as usize;
+                let b = &bins[idx];
+                header = format!("区间 {}", b.label);
+                rows.push((Some(series_color_in(chart, th, 0)), format!("频数: {}", b.count), true));
+                rows.push((None, format!("累积占比: {}", format_percent(b.cum_pct)), false));
+            }
         }
         ChartKind::BoxWhisker => {
-            let key = chart_hover_fingerprint(chart, plot, 4);
-            hover_cache_get_or(
-                key,
-                || HoverCachePayload::BoxWhisker(compute_box_whisker(chart)),
-                |payload| {
-                    let HoverCachePayload::BoxWhisker(boxes) = payload else { return };
-                    if !boxes.is_empty() {
-                        let slot = plot.width() / boxes.len() as f32;
-                        let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (boxes.len() - 1) as f32) as usize;
-                        let b = &boxes[idx];
-                        header = b.label.clone();
-                        rows.push((None, format!("上须/Q3: {} / {}", format_chart_number(b.whisker_hi, &fmt, sys), format_chart_number(b.q3, &fmt, sys)), false));
-                        rows.push((Some(rgb(th.palette[idx % th.palette.len()])), format!("中位/均值: {} / {}", format_chart_number(b.median, &fmt, sys), format_chart_number(b.mean, &fmt, sys)), true));
-                        rows.push((None, format!("Q1/下须: {} / {}  (离群 {})", format_chart_number(b.q1, &fmt, sys), format_chart_number(b.whisker_lo, &fmt, sys), b.outliers.len()), false));
-                    }
-                },
-            );
+            let boxes = cached_box_whisker(chart, content_hash);
+            if !boxes.is_empty() {
+                let slot = plot.width() / boxes.len() as f32;
+                let idx = ((pp.x - plot.min.x) / slot).floor().clamp(0.0, (boxes.len() - 1) as f32) as usize;
+                let b = &boxes[idx];
+                header = b.label.clone();
+                rows.push((None, format!("上须/Q3: {} / {}", format_chart_number(b.whisker_hi, &fmt, sys), format_chart_number(b.q3, &fmt, sys)), false));
+                rows.push((Some(rgb(th.palette[idx % th.palette.len()])), format!("中位/均值: {} / {}", format_chart_number(b.median, &fmt, sys), format_chart_number(b.mean, &fmt, sys)), true));
+                rows.push((None, format!("Q1/下须: {} / {}  (离群 {})", format_chart_number(b.q1, &fmt, sys), format_chart_number(b.whisker_lo, &fmt, sys), b.outliers.len()), false));
+            }
         }
         ChartKind::Scatter | ChartKind::Bubble => {}
         ChartKind::Radar => {
@@ -5905,12 +7387,7 @@ fn paint_hover_tooltip(
                 .max()
                 .unwrap_or(0);
             if n >= 3 {
-                let max_v = vis
-                    .iter()
-                    .flat_map(|(_, s)| s.vals.iter().copied())
-                    .filter(|v| v.is_finite())
-                    .fold(0.0f64, f64::max)
-                    .max(1e-9);
+                let max_v = cached_radar_max_v(chart, &vis, content_hash);
                 let center = plot.center();
                 let radius = plot.width().min(plot.height()) * 0.37;
                 let d = pp - center;
@@ -6034,191 +7511,182 @@ fn paint_hover_tooltip(
                 .max(1e-12);
 
             let mut hovered_seg_si: Option<usize> = focused_series_hint;
-            let key = chart_hover_fingerprint(chart, plot, 5);
-            hover_cache_get_or(
-                key,
-                || {
-                    let (sc1, sc2, _) = compute_cartesian_scales(chart, &vis);
-                    HoverCachePayload::Cartesian(sc1, sc2)
-                },
-                |payload| {
-                    let HoverCachePayload::Cartesian(sc1, sc2) = payload else {
-                        return;
-                    };
-                    let gap_frac = (chart.style.gap_width as f32 / 100.0).clamp(0.2, 3.0);
-                    let group_fill = (1.0 / (1.0 + gap_frac * 0.35)).clamp(0.45, 0.86);
-                    let hi_stroke = Stroke::new(
-                        2.0_f32,
-                        if th.is_dark {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(15, 23, 42)
-                        },
-                    );
-                    if stacked {
-                        if is_horiz {
-                            let row_slot = plot.height() / n as f32;
-                            let bh = (row_slot * group_fill).max(2.0);
-                            let y = plot.min.y + idx as f32 * row_slot + (row_slot - bh) * 0.5;
-                            let mut pos_acc = 0.0f64;
-                            let mut neg_acc = 0.0f64;
-                            for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
-                                let Some(&raw) = s.vals.get(idx) else { continue };
-                                if !raw.is_finite() {
-                                    continue;
-                                }
-                                let v = if pct_stacked { raw / abs_total } else { raw };
-                                let (v0, v1) = if v >= 0.0 {
-                                    let a = pos_acc;
-                                    pos_acc += v;
-                                    (a, pos_acc)
-                                } else {
-                                    let a = neg_acc;
-                                    neg_acc += v;
-                                    (neg_acc, a)
-                                };
-                                let x0 = plot.min.x + plot.width() * sc1.norm(v0);
-                                let x1 = plot.min.x + plot.width() * sc1.norm(v1);
-                                let seg_r = Rect::from_min_max(
-                                    Pos2::new(x0.min(x1), y),
-                                    Pos2::new(x0.max(x1).max(x0.min(x1) + 1.0), y + bh),
-                                );
-                                if pp.x >= seg_r.min.x - 2.0 && pp.x <= seg_r.max.x + 2.0 {
-                                    hovered_seg_si = Some(si);
-                                    painter.rect_stroke(seg_r, 1.0, hi_stroke, egui::StrokeKind::Inside);
-                                }
+            let scales = cached_cartesian_scales(chart, &vis, content_hash);
+            let (sc1, sc2) = (&scales.0, &scales.1);
+            {
+                let gap_frac = (chart.style.gap_width as f32 / 100.0).clamp(0.2, 3.0);
+                let group_fill = (1.0 / (1.0 + gap_frac * 0.35)).clamp(0.45, 0.86);
+                let hi_stroke = Stroke::new(
+                    2.0_f32,
+                    if th.is_dark {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(15, 23, 42)
+                    },
+                );
+                if stacked {
+                    if is_horiz {
+                        let row_slot = plot.height() / n as f32;
+                        let bh = (row_slot * group_fill).max(2.0);
+                        let y = plot.min.y + idx as f32 * row_slot + (row_slot - bh) * 0.5;
+                        let mut pos_acc = 0.0f64;
+                        let mut neg_acc = 0.0f64;
+                        for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+                            let Some(&raw) = s.vals.get(idx) else { continue };
+                            if !raw.is_finite() {
+                                continue;
                             }
-                        } else if matches!(
-                            chart.kind,
-                            ChartKind::ColumnStacked | ChartKind::ColumnStacked100
-                        ) {
-                            let slot = plot.width() / n as f32;
-                            let bw = (slot * group_fill).max(2.0);
-                            let bx = plot.min.x + idx as f32 * slot + (slot - bw) * 0.5;
-                            let mut pos_acc = 0.0f64;
-                            let mut neg_acc = 0.0f64;
-                            for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
-                                let Some(&raw) = s.vals.get(idx) else { continue };
-                                if !raw.is_finite() {
-                                    continue;
-                                }
-                                let v = if pct_stacked { raw / abs_total } else { raw };
-                                let (v0, v1) = if v >= 0.0 {
-                                    let a = pos_acc;
-                                    pos_acc += v;
-                                    (a, pos_acc)
-                                } else {
-                                    let a = neg_acc;
-                                    neg_acc += v;
-                                    (neg_acc, a)
-                                };
-                                let y0 = plot.max.y - plot.height() * sc1.norm(v0);
-                                let y1 = plot.max.y - plot.height() * sc1.norm(v1);
-                                let seg_r = Rect::from_min_max(
-                                    Pos2::new(bx, y0.min(y1)),
-                                    Pos2::new(bx + bw, y0.max(y1).max(y0.min(y1) + 1.0)),
-                                );
-                                if pp.y >= seg_r.min.y - 2.0 && pp.y <= seg_r.max.y + 2.0 {
-                                    hovered_seg_si = Some(si);
-                                    painter.rect_stroke(seg_r, 1.0, hi_stroke, egui::StrokeKind::Inside);
-                                }
-                            }
-                        } else {
-                            // AreaStacked / AreaStacked100 / LineStacked
-                            let slot = plot.width() / n as f32;
-                            let cx = plot.min.x + (idx as f32 + 0.5) * slot;
-                            let mut acc = 0.0f64;
-                            let mut best_dist = f32::INFINITY;
-                            let mut best_pt: Option<(usize, Pos2, Color32)> = None;
-                            for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
-                                let Some(&raw) = s.vals.get(idx) else { continue };
-                                if !raw.is_finite() {
-                                    continue;
-                                }
-                                let v = if pct_stacked { raw / abs_total } else { raw };
-                                let prev_acc = acc;
-                                acc += v;
-                                let y0 = plot.max.y - plot.height() * sc1.norm(prev_acc);
-                                let y1 = plot.max.y - plot.height() * sc1.norm(acc);
-                                let c = series_color_in(chart, th, si);
-                                let pt = Pos2::new(cx, y1);
-                                painter.circle_filled(pt, 4.0, c);
-                                painter.circle_stroke(pt, 5.0, Stroke::new(1.5_f32, rgb(th.bg)));
-                                if matches!(
-                                    chart.kind,
-                                    ChartKind::AreaStacked | ChartKind::AreaStacked100
-                                ) && pp.y >= y0.min(y1) - 3.0
-                                    && pp.y <= y0.max(y1) + 3.0
-                                {
-                                    hovered_seg_si = Some(si);
-                                    best_pt = Some((si, pt, c));
-                                } else {
-                                    let d = (pp.y - y1).abs();
-                                    if hovered_seg_si.is_none() && d < best_dist {
-                                        best_dist = d;
-                                        best_pt = Some((si, pt, c));
-                                    }
-                                }
-                            }
-                            if let Some((si, pt, _)) = best_pt {
+                            let v = if pct_stacked { raw / abs_total } else { raw };
+                            let (v0, v1) = if v >= 0.0 {
+                                let a = pos_acc;
+                                pos_acc += v;
+                                (a, pos_acc)
+                            } else {
+                                let a = neg_acc;
+                                neg_acc += v;
+                                (neg_acc, a)
+                            };
+                            let x0 = plot.min.x + plot.width() * sc1.norm(v0);
+                            let x1 = plot.min.x + plot.width() * sc1.norm(v1);
+                            let seg_r = Rect::from_min_max(
+                                Pos2::new(x0.min(x1), y),
+                                Pos2::new(x0.max(x1).max(x0.min(x1) + 1.0), y + bh),
+                            );
+                            if pp.x >= seg_r.min.x - 2.0 && pp.x <= seg_r.max.x + 2.0 {
                                 hovered_seg_si = Some(si);
-                                painter.circle_stroke(pt, 6.5, hi_stroke);
+                                painter.rect_stroke(seg_r, 1.0, hi_stroke, egui::StrokeKind::Inside);
                             }
                         }
-                    } else if !is_horiz {
-                        let step = plot.width() / n as f32;
-                        let cx = plot.min.x + (idx as f32 + 0.5) * step;
-                        for &(si, s) in &vis {
-                            if !matches!(
-                                s.effective_kind(chart.kind),
-                                ChartKind::Scatter | ChartKind::Bubble
-                            ) && let Some(&v) = s.vals.get(idx)
-                                && v.is_finite()
-                            {
-                                let sc = if s.secondary { sc2 } else { sc1 };
-                                let py = plot.max.y - plot.height() * sc.norm(v);
-                                let base_c = series_color_in(chart, th, si);
-                                let is_dim = hovered_seg_si.is_some_and(|h| h != si);
-                                let c = if is_dim { base_c.gamma_multiply(0.35) } else { base_c };
-                                let r_dot = if hovered_seg_si == Some(si) { 5.0 } else { 4.2 };
-                                painter.circle_filled(Pos2::new(cx, py), r_dot, c);
-                                painter.circle_stroke(
-                                    Pos2::new(cx, py),
-                                    r_dot + 1.0,
-                                    Stroke::new(1.5_f32, rgb(th.bg)),
-                                );
+                    } else if matches!(
+                        chart.kind,
+                        ChartKind::ColumnStacked | ChartKind::ColumnStacked100
+                    ) {
+                        let slot = plot.width() / n as f32;
+                        let bw = (slot * group_fill).max(2.0);
+                        let bx = plot.min.x + idx as f32 * slot + (slot - bw) * 0.5;
+                        let mut pos_acc = 0.0f64;
+                        let mut neg_acc = 0.0f64;
+                        for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+                            let Some(&raw) = s.vals.get(idx) else { continue };
+                            if !raw.is_finite() {
+                                continue;
+                            }
+                            let v = if pct_stacked { raw / abs_total } else { raw };
+                            let (v0, v1) = if v >= 0.0 {
+                                let a = pos_acc;
+                                pos_acc += v;
+                                (a, pos_acc)
+                            } else {
+                                let a = neg_acc;
+                                neg_acc += v;
+                                (neg_acc, a)
+                            };
+                            let y0 = plot.max.y - plot.height() * sc1.norm(v0);
+                            let y1 = plot.max.y - plot.height() * sc1.norm(v1);
+                            let seg_r = Rect::from_min_max(
+                                Pos2::new(bx, y0.min(y1)),
+                                Pos2::new(bx + bw, y0.max(y1).max(y0.min(y1) + 1.0)),
+                            );
+                            if pp.y >= seg_r.min.y - 2.0 && pp.y <= seg_r.max.y + 2.0 {
+                                hovered_seg_si = Some(si);
+                                painter.rect_stroke(seg_r, 1.0, hi_stroke, egui::StrokeKind::Inside);
                             }
                         }
                     } else {
-                        // 非堆积横向条形图：高亮各系列条端圆点
-                        let row_slot = plot.height() / n as f32;
-                        let s_cnt = vis.len().max(1);
-                        let group_h = row_slot * group_fill;
-                        let bh = (group_h / s_cnt as f32).max(2.0);
-                        for (vi, &(si, s)) in vis.iter().enumerate() {
-                            if let Some(&v) = s.vals.get(idx)
-                                && v.is_finite()
+                        // AreaStacked / AreaStacked100 / LineStacked
+                        let slot = plot.width() / n as f32;
+                        let cx = plot.min.x + (idx as f32 + 0.5) * slot;
+                        let mut acc = 0.0f64;
+                        let mut best_dist = f32::INFINITY;
+                        let mut best_pt: Option<(usize, Pos2, Color32)> = None;
+                        for &(si, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+                            let Some(&raw) = s.vals.get(idx) else { continue };
+                            if !raw.is_finite() {
+                                continue;
+                            }
+                            let v = if pct_stacked { raw / abs_total } else { raw };
+                            let prev_acc = acc;
+                            acc += v;
+                            let y0 = plot.max.y - plot.height() * sc1.norm(prev_acc);
+                            let y1 = plot.max.y - plot.height() * sc1.norm(acc);
+                            let c = series_color_in(chart, th, si);
+                            let pt = Pos2::new(cx, y1);
+                            painter.circle_filled(pt, 4.0, c);
+                            painter.circle_stroke(pt, 5.0, Stroke::new(1.5_f32, rgb(th.bg)));
+                            if matches!(
+                                chart.kind,
+                                ChartKind::AreaStacked | ChartKind::AreaStacked100
+                            ) && pp.y >= y0.min(y1) - 3.0
+                                && pp.y <= y0.max(y1) + 3.0
                             {
-                                let vx = plot.min.x + plot.width() * sc1.norm(v);
-                                let py = plot.min.y
-                                    + idx as f32 * row_slot
-                                    + (row_slot - group_h) * 0.5
-                                    + bh * (vi as f32 + 0.5);
-                                let base_c = series_color_in(chart, th, si);
-                                let is_dim = hovered_seg_si.is_some_and(|h| h != si);
-                                let c = if is_dim { base_c.gamma_multiply(0.35) } else { base_c };
-                                let r_dot = if hovered_seg_si == Some(si) { 4.8 } else { 3.8 };
-                                painter.circle_filled(Pos2::new(vx, py), r_dot, c);
-                                painter.circle_stroke(
-                                    Pos2::new(vx, py),
-                                    r_dot + 1.0,
-                                    Stroke::new(1.5_f32, rgb(th.bg)),
-                                );
+                                hovered_seg_si = Some(si);
+                                best_pt = Some((si, pt, c));
+                            } else {
+                                let d = (pp.y - y1).abs();
+                                if hovered_seg_si.is_none() && d < best_dist {
+                                    best_dist = d;
+                                    best_pt = Some((si, pt, c));
+                                }
                             }
                         }
+                        if let Some((si, pt, _)) = best_pt {
+                            hovered_seg_si = Some(si);
+                            painter.circle_stroke(pt, 6.5, hi_stroke);
+                        }
                     }
-                },
-            );
+                } else if !is_horiz {
+                    let step = plot.width() / n as f32;
+                    let cx = plot.min.x + (idx as f32 + 0.5) * step;
+                    for &(si, s) in &vis {
+                        if !matches!(
+                            s.effective_kind(chart.kind),
+                            ChartKind::Scatter | ChartKind::Bubble
+                        ) && let Some(&v) = s.vals.get(idx)
+                            && v.is_finite()
+                        {
+                            let sc = if s.secondary { sc2 } else { sc1 };
+                            let py = plot.max.y - plot.height() * sc.norm(v);
+                            let base_c = series_color_in(chart, th, si);
+                            let is_dim = hovered_seg_si.is_some_and(|h| h != si);
+                            let c = if is_dim { base_c.gamma_multiply(0.35) } else { base_c };
+                            let r_dot = if hovered_seg_si == Some(si) { 5.0 } else { 4.2 };
+                            painter.circle_filled(Pos2::new(cx, py), r_dot, c);
+                            painter.circle_stroke(
+                                Pos2::new(cx, py),
+                                r_dot + 1.0,
+                                Stroke::new(1.5_f32, rgb(th.bg)),
+                            );
+                        }
+                    }
+                } else {
+                    // 非堆积横向条形图：高亮各系列条端圆点
+                    let row_slot = plot.height() / n as f32;
+                    let s_cnt = vis.len().max(1);
+                    let group_h = row_slot * group_fill;
+                    let bh = (group_h / s_cnt as f32).max(2.0);
+                    for (vi, &(si, s)) in vis.iter().enumerate() {
+                        if let Some(&v) = s.vals.get(idx)
+                            && v.is_finite()
+                        {
+                            let vx = plot.min.x + plot.width() * sc1.norm(v);
+                            let py = plot.min.y
+                                + idx as f32 * row_slot
+                                + (row_slot - group_h) * 0.5
+                                + bh * (vi as f32 + 0.5);
+                            let base_c = series_color_in(chart, th, si);
+                            let is_dim = hovered_seg_si.is_some_and(|h| h != si);
+                            let c = if is_dim { base_c.gamma_multiply(0.35) } else { base_c };
+                            let r_dot = if hovered_seg_si == Some(si) { 4.8 } else { 3.8 };
+                            painter.circle_filled(Pos2::new(vx, py), r_dot, c);
+                            painter.circle_stroke(
+                                Pos2::new(vx, py),
+                                r_dot + 1.0,
+                                Stroke::new(1.5_f32, rgb(th.bg)),
+                            );
+                        }
+                    }
+                }
+            }
 
             header = vis[0]
                 .1
@@ -6437,7 +7905,7 @@ mod tests {
                 let focus = SeriesFocus { target: HoverFocusTarget::Series(1), t: 1.0 };
                 paint_scatter_bubble(
                     &mut cv, &layout, chart, &effective_chart_theme(chart),
-                    DateSystem::D1900, Some(focus), true,
+                    DateSystem::D1900, Some(focus), true, None,
                 );
                 cv.shapes.into_iter().find_map(|shape| match shape {
                     egui::Shape::Mesh(m) if m.vertices.len() > 1000 => Some(m),
@@ -7223,5 +8691,645 @@ mod tests {
             );
         }
         crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+    }
+
+    #[test]
+    fn layout_and_derived_stats_caches_hit_and_invalidate_on_edits() {
+        let _env = crate::test_env::TestEnv::new("chart-layout-derived-cache");
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(20.0, 30.0), Vec2::new(480.0, 300.0));
+        let shifted = rect.translate(Vec2::new(75.0, 40.0));
+        let resized = Rect::from_min_size(rect.min, Vec2::new(560.0, 340.0));
+
+        for kind in [ChartKind::Treemap, ChartKind::BoxWhisker, ChartKind::Waterfall] {
+            let mut chart = Chart {
+                uid: sheetcore::charts::ChartUid::next(),
+                kind,
+                title: format!("Cache {kind:?}"),
+                legend: true,
+                series: vec![Series {
+                    name: "Metric".into(),
+                    cats: (0..24).map(|i| format!("Cat-{i}")).collect(),
+                    vals: (0..24)
+                        .map(|i| ((i * 17) % 50) as f64 + 10.0)
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+
+            let _ = ctx.run(Default::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let c0 = read_counters();
+                let l1 = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+                let _s1 = build_chart_shapes(&painter, rect, &chart);
+                let c1 = read_counters();
+                assert_eq!(
+                    c1.layout_builds,
+                    c0.layout_builds + 1,
+                    "{kind:?} first layout must populate cache once"
+                );
+                assert!(
+                    c1.derived_builds > c0.derived_builds,
+                    "{kind:?} first render must compute derived stats"
+                );
+
+                // Repeat at exact rect and at translated rect (same size): 0 rebuilds.
+                let l2 = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+                let l3 = compute_chart_layout_in(Some(&painter), shifted, &chart, DateSystem::D1900);
+                let _s2 = build_chart_shapes(&painter, shifted, &chart);
+                let _ov = paint_chart_interactive_overlay(
+                    &painter,
+                    shifted,
+                    &chart,
+                    Some(l3.plot.center()),
+                    None,
+                    None,
+                    false,
+                    DateSystem::D1900,
+                );
+                let c2 = read_counters();
+                assert_eq!(l1.plot, l2.plot);
+                assert_eq!(
+                    l3.plot,
+                    l1.plot.translate(Vec2::new(75.0, 40.0)),
+                    "{kind:?} translated layout must match exact shift"
+                );
+                assert_eq!(
+                    c2.layout_builds, c1.layout_builds,
+                    "{kind:?} repeat & translated layout/hover must hit LAYOUT_CACHE"
+                );
+                assert_eq!(
+                    c2.derived_builds, c1.derived_builds,
+                    "{kind:?} repeat render/hover must hit DERIVED_STATS_CACHE"
+                );
+
+                // Value edit invalidates both layout and derived stats.
+                chart.series[0].vals[3] += 77.5;
+                let _ = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+                let _ = build_chart_shapes(&painter, rect, &chart);
+                let c3 = read_counters();
+                assert_eq!(
+                    c3.layout_builds,
+                    c2.layout_builds + 1,
+                    "{kind:?} value edit must invalidate LAYOUT_CACHE"
+                );
+                assert!(
+                    c3.derived_builds > c2.derived_builds,
+                    "{kind:?} value edit must invalidate DERIVED_STATS_CACHE"
+                );
+
+                // Style edit invalidates layout cache.
+                chart.title.push_str(" v2");
+                let _ = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+                let c4 = read_counters();
+                assert_eq!(
+                    c4.layout_builds,
+                    c3.layout_builds + 1,
+                    "{kind:?} title/style edit must invalidate LAYOUT_CACHE"
+                );
+
+                // Rect resize invalidates layout cache.
+                let _ = compute_chart_layout_in(Some(&painter), resized, &chart, DateSystem::D1900);
+                let c5 = read_counters();
+                assert_eq!(
+                    c5.layout_builds,
+                    c4.layout_builds + 1,
+                    "{kind:?} rect resize must invalidate LAYOUT_CACHE"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn plot_layers_cache_reuses_geometry_across_hover_and_fade_and_invalidates() {
+        let _env = crate::test_env::TestEnv::new("chart-plot-layers-cache");
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(500.0, 320.0));
+        let shifted = rect.translate(Vec2::new(40.0, 25.0));
+        let mut chart = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Column,
+            title: "Layer Cache".into(),
+            legend: true,
+            series: vec![
+                Series {
+                    name: "Alpha".into(),
+                    cats: vec!["Q1".into(), "Q2".into(), "Q3".into()],
+                    vals: vec![120.0, 160.0, 140.0],
+                    color: Some([37, 99, 235]),
+                    ..Default::default()
+                },
+                Series {
+                    name: "Beta".into(),
+                    cats: vec!["Q1".into(), "Q2".into(), "Q3".into()],
+                    vals: vec![90.0, 110.0, 130.0],
+                    color: Some([245, 158, 11]),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("plot_layer_cache_test"),
+            ));
+            let th = effective_chart_theme(&chart);
+            let layout = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+            let shifted_layout =
+                compute_chart_layout_in(Some(&painter), shifted, &chart, DateSystem::D1900);
+            let h0 = chart.content_hash();
+
+            let c0 = read_counters();
+            paint_focused_plot_overlay(
+                &painter,
+                &layout,
+                &chart,
+                &th,
+                DateSystem::D1900,
+                h0,
+                SeriesFocus {
+                    target: HoverFocusTarget::Series(0),
+                    t: 1.0,
+                },
+            );
+            let c1 = read_counters();
+            assert_eq!(c1.plot_layer_builds, c0.plot_layer_builds + 1);
+
+            // Fade frames, switching hovered series, and scrolled rect all hit PLOT_LAYERS_CACHE.
+            for (target, t, lyt) in [
+                (HoverFocusTarget::Series(0), 0.75, &layout),
+                (HoverFocusTarget::Series(0), 0.35, &layout),
+                (HoverFocusTarget::Series(1), 1.0, &layout),
+                (HoverFocusTarget::Series(1), 0.5, &shifted_layout),
+            ] {
+                paint_focused_plot_overlay(
+                    &painter,
+                    lyt,
+                    &chart,
+                    &th,
+                    DateSystem::D1900,
+                    h0,
+                    SeriesFocus { target, t },
+                );
+            }
+            let c2 = read_counters();
+            assert_eq!(
+                c2.plot_layer_builds, c1.plot_layer_builds,
+                "hover switches, fade frames, and rect translations must reuse PLOT_LAYERS_CACHE"
+            );
+
+            // Mutating series value invalidates PLOT_LAYERS_CACHE.
+            chart.series[1].vals[2] = 210.0;
+            let h1 = chart.content_hash();
+            let layout2 = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+            paint_focused_plot_overlay(
+                &painter,
+                &layout2,
+                &chart,
+                &th,
+                DateSystem::D1900,
+                h1,
+                SeriesFocus {
+                    target: HoverFocusTarget::Series(1),
+                    t: 1.0,
+                },
+            );
+            let c3 = read_counters();
+            assert_eq!(
+                c3.plot_layer_builds,
+                c2.plot_layer_builds + 1,
+                "data edit must invalidate PLOT_LAYERS_CACHE"
+            );
+        });
+    }
+
+    #[test]
+    fn idle_selected_chart_overlay_skips_layout_rebuild() {
+        let _env = crate::test_env::TestEnv::new("chart-idle-selected-fast-path");
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 260.0));
+        let chart = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Line,
+            title: "Idle Chart".into(),
+            series: vec![Series {
+                name: "S".into(),
+                vals: (0..200).map(|i| i as f64).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let c0 = read_counters();
+            let out = paint_chart_interactive_overlay(
+                &painter,
+                rect,
+                &chart,
+                None,
+                None,
+                None,
+                true,
+                DateSystem::D1900,
+            );
+            let c1 = read_counters();
+            assert!(!out.hovered);
+            assert!(out.quick_action.is_none());
+            assert_eq!(
+                c1.layout_builds, c0.layout_builds,
+                "idle selected chart overlay with no pointer/fade must skip layout"
+            );
+        });
+    }
+
+    #[test]
+    fn scatter_hit_grid_matches_brute_force_and_invalidates_on_data_edit() {
+        let _env = crate::test_env::TestEnv::new("chart-scatter-hit-grid");
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(15.0, 25.0), Vec2::new(520.0, 340.0));
+        let shifted = rect.translate(Vec2::new(60.0, 35.0));
+
+        // 1_200 total XY points (> SCATTER_GRID_THRESHOLD = 512), including stacked duplicates
+        // and tight sub-pixel neighbors to verify exact first-tie parity against brute force.
+        let n = 600usize;
+        let mut xv0: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5).collect();
+        let mut yv0: Vec<f64> = (0..n)
+            .map(|i| ((i as f64) * 0.13).sin() * 40.0 + 50.0)
+            .collect();
+        let mut xv1: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5 + 0.15).collect();
+        let mut yv1: Vec<f64> = (0..n)
+            .map(|i| ((i as f64) * 0.13).cos() * 35.0 + 50.0)
+            .collect();
+        // Force exact duplicate coordinate across series 0 and series 1 (series 0 must win tie).
+        xv0[120] = 100.0;
+        yv0[120] = 50.0;
+        xv1[120] = 100.0;
+        yv1[120] = 50.0;
+
+        let mut chart = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Scatter,
+            title: "Grid Hit Parity".into(),
+            series: vec![
+                Series {
+                    name: "A".into(),
+                    xv: xv0,
+                    vals: yv0,
+                    ..Default::default()
+                },
+                Series {
+                    name: "B".into(),
+                    xv: xv1,
+                    vals: yv1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let brute_force = |layout: &ChartLayout, ch: &Chart, pp: Pos2| -> Option<ScatterHit> {
+            let (xsc, ysc, y2sc, _) = layout.scatter.as_ref()?;
+            let plot = layout.plot;
+            let mut best = None;
+            let mut best_sq = 26.0 * 26.0;
+            for (si, s) in ch.series.iter().enumerate() {
+                if s.hidden {
+                    continue;
+                }
+                let ys = if s.secondary { y2sc } else { ysc };
+                for (i, x, y) in xy_points(s) {
+                    let px = plot.min.x + plot.width() * xsc.norm(x);
+                    if (px - pp.x).abs() > 26.0 {
+                        continue;
+                    }
+                    let pos = Pos2::new(px, plot.max.y - plot.height() * ys.norm(y));
+                    let d = pos.distance_sq(pp);
+                    if d <= best_sq && (best.is_none() || d < best_sq) {
+                        best_sq = d;
+                        best = Some(ScatterHit {
+                            series: si,
+                            pos,
+                            x,
+                            y,
+                            size: s.sizes.get(i).copied(),
+                        });
+                    }
+                }
+            }
+            best
+        };
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let layout = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+            let shifted_layout =
+                compute_chart_layout_in(Some(&painter), shifted, &chart, DateSystem::D1900);
+            let h0 = chart.content_hash();
+
+            let c0 = read_counters();
+            let probes = [
+                layout.plot.center(),
+                Pos2::new(layout.plot.min.x - 40.0, layout.plot.min.y - 40.0), // outside AABB
+                Pos2::new(layout.plot.min.x + 12.0, layout.plot.max.y - 12.0),
+                Pos2::new(layout.plot.max.x - 18.0, layout.plot.min.y + 18.0),
+                Pos2::new(
+                    layout.plot.min.x + layout.plot.width() * 0.33,
+                    layout.plot.min.y + layout.plot.height() * 0.5,
+                ),
+            ];
+            for (pi, &pp) in probes.iter().enumerate() {
+                let got = scatter_hit_hashed(&layout, &chart, pp, h0);
+                let exp = brute_force(&layout, &chart, pp);
+                assert_eq!(
+                    got.map(|h| (h.series, h.x.to_bits(), h.y.to_bits(), h.pos.x.to_bits(), h.pos.y.to_bits())),
+                    exp.map(|h| (h.series, h.x.to_bits(), h.y.to_bits(), h.pos.x.to_bits(), h.pos.y.to_bits())),
+                    "probe {pi} must match brute-force scatter_hit bit-for-bit"
+                );
+            }
+            // Verify shifted/scrolled plot reuses the same cached grid.
+            let shifted_pp = shifted_layout.plot.center();
+            let got_s = scatter_hit_hashed(&shifted_layout, &chart, shifted_pp, h0);
+            let exp_s = brute_force(&shifted_layout, &chart, shifted_pp);
+            assert_eq!(
+                got_s.map(|h| (h.series, h.x.to_bits(), h.y.to_bits())),
+                exp_s.map(|h| (h.series, h.x.to_bits(), h.y.to_bits())),
+                "scrolled plot must preserve exact hit parity"
+            );
+            let c1 = read_counters();
+            assert_eq!(
+                c1.scatter_grid_builds,
+                c0.scatter_grid_builds + 1,
+                "multiple probes + scrolled plot must build ScatterHitGrid exactly once"
+            );
+
+            // In-place coordinate edit invalidates the grid.
+            chart.series[0].vals[120] = 88.0;
+            let h1 = chart.content_hash();
+            let layout2 = compute_chart_layout_in(Some(&painter), rect, &chart, DateSystem::D1900);
+            let got2 = scatter_hit_hashed(&layout2, &chart, layout2.plot.center(), h1);
+            let exp2 = brute_force(&layout2, &chart, layout2.plot.center());
+            assert_eq!(
+                got2.map(|h| (h.series, h.x.to_bits(), h.y.to_bits())),
+                exp2.map(|h| (h.series, h.x.to_bits(), h.y.to_bits()))
+            );
+            let c2 = read_counters();
+            assert_eq!(
+                c2.scatter_grid_builds,
+                c1.scatter_grid_builds + 1,
+                "in-place scatter edit must invalidate ScatterHitGrid"
+            );
+        });
+    }
+
+    #[test]
+    fn dense_bubble_batches_into_meshes_with_hash_invalidation_while_small_keeps_circles() {
+        let _env = crate::test_env::TestEnv::new("chart-dense-bubble-batch");
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 320.0));
+
+        // 1) Normal-sized bubble chart (<= DENSE_XY_THRESHOLD) preserves exact Circle shapes.
+        let small = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Bubble,
+            title: "Small Bubble".into(),
+            series: vec![Series {
+                name: "B".into(),
+                xv: (0..25).map(|i| i as f64).collect(),
+                vals: (0..25).map(|i| (i * 2) as f64).collect(),
+                sizes: (0..25).map(|i| (i + 5) as f64).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let shapes = build_chart_shapes(&painter, rect, &small);
+            let circles = shapes
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::Circle(_)))
+                .count();
+            let meshes = shapes
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::Mesh(_)))
+                .count();
+            assert!(circles >= 25, "normal bubble chart must keep Circle shapes, got {circles}");
+            assert_eq!(meshes, 0, "normal bubble chart must not emit batched meshes");
+        });
+
+        // 2) Dense bubble chart (> DENSE_XY_THRESHOLD) batches into <=2 meshes, hits cache,
+        // and invalidates immediately on in-place size or value edits.
+        let n = DENSE_XY_THRESHOLD + 500;
+        let mut dense = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Bubble,
+            title: "Dense Bubble".into(),
+            series: vec![Series {
+                name: "BigB".into(),
+                xv: (0..n).map(|i| (i % 200) as f64).collect(),
+                vals: (0..n).map(|i| ((i * 7) % 150) as f64).collect(),
+                sizes: (0..n).map(|i| ((i % 30) + 1) as f64).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let layout = compute_chart_layout_in(Some(&painter), rect, &dense, DateSystem::D1900);
+            let shapes1 = build_chart_shapes(&painter, rect, &dense);
+            let meshes1: Vec<_> = shapes1
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Mesh(m) => Some(m.clone()),
+                    _ => None,
+                })
+                .collect();
+            let plot_circles1 = shapes1
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::Circle(c) if layout.plot.contains(c.center)))
+                .count();
+            assert_eq!(
+                plot_circles1, 0,
+                "dense bubble must batch plot points into meshes instead of emitting circles"
+            );
+            assert!(
+                !meshes1.is_empty() && meshes1.len() <= 2,
+                "dense bubble must emit 1..=2 textured meshes, got {}",
+                meshes1.len()
+            );
+
+            // Second render hits ScatterBatch cache (same Arc).
+            let shapes2 = build_chart_shapes(&painter, rect, &dense);
+            let meshes2: Vec<_> = shapes2
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Mesh(m) => Some(m.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(meshes1.len(), meshes2.len());
+            assert!(
+                std::sync::Arc::ptr_eq(&meshes1[0], &meshes2[0]),
+                "unchanged dense bubble must hit ScatterBatch cache"
+            );
+
+            // In-place edit to `sizes` invalidates cache immediately.
+            dense.series[0].sizes[42] = 999.0;
+            let shapes3 = build_chart_shapes(&painter, rect, &dense);
+            let meshes3: Vec<_> = shapes3
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Mesh(m) => Some(m.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !std::sync::Arc::ptr_eq(&meshes1[0], &meshes3[0]),
+                "in-place bubble size edit must invalidate ScatterBatch cache"
+            );
+        });
+    }
+
+    #[test]
+    fn large_radar_and_waterfall_decimate_safely_while_normal_keeps_exact_geometry() {
+        let _env = crate::test_env::TestEnv::new("chart-radar-waterfall-decimation");
+        crate::theme::set_current_theme(crate::theme::AppTheme::Light);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 320.0));
+
+        // 1) Radar: normal (6 pts) keeps exact polygon vertices; large (2000 pts) decimates to <= RADAR_MAX_SPOKES.
+        let radar_small = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Radar,
+            title: "Small Radar".into(),
+            series: vec![Series {
+                name: "R".into(),
+                cats: (0..6).map(|i| format!("A{i}")).collect(),
+                vals: vec![10.0, 30.0, 20.0, 40.0, 25.0, 35.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut big_vals = vec![10.0; 2_000];
+        big_vals[777] = 100.0; // sharp peak must survive decimation
+        let radar_large = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Radar,
+            title: "Large Radar".into(),
+            series: vec![Series {
+                name: "BigR".into(),
+                vals: big_vals,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // 2) Waterfall: normal (8 pts) emits individual Rect bars; large (5000 pts) emits batched Mesh.
+        let wf_small = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Waterfall,
+            title: "Small WF".into(),
+            series: vec![Series {
+                name: "W".into(),
+                cats: (0..8).map(|i| format!("Step{i}")).collect(),
+                vals: vec![100.0, 20.0, -15.0, 30.0, -10.0, 25.0, -5.0, 15.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let wf_large = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Waterfall,
+            title: "Large WF".into(),
+            series: vec![Series {
+                name: "BigW".into(),
+                vals: (0..5_000)
+                    .map(|i| if i % 3 == 0 { -5.0 } else { 7.0 })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+
+            let rs = build_chart_shapes(&painter, rect, &radar_small);
+            let rs_max_path = rs
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Path(p) => Some(p.points.len()),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            assert!(rs_max_path >= 6 && rs_max_path <= 7, "small radar keeps exact 6 vertices");
+
+            let rl_layout =
+                compute_chart_layout_in(Some(&painter), rect, &radar_large, DateSystem::D1900);
+            let rl = build_chart_shapes(&painter, rect, &radar_large);
+            let rl_plot_circles = rl
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::Circle(c) if rl_layout.plot.contains(c.center)))
+                .count();
+            let rl_max_path = rl
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Path(p) => Some(p.points.len()),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            assert_eq!(
+                rl_plot_circles, 0,
+                "decimated radar must not emit 2000 individual circle markers in plot"
+            );
+            assert!(
+                rl_max_path > 0 && rl_max_path <= RADAR_MAX_SPOKES + 1,
+                "decimated radar path must be bounded by RADAR_MAX_SPOKES, got {rl_max_path}"
+            );
+            assert!(
+                rl.len() < 200,
+                "decimated radar total shape count must stay bounded, got {}",
+                rl.len()
+            );
+
+            let ws = build_chart_shapes(&painter, rect, &wf_small);
+            let ws_meshes = ws
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::Mesh(_)))
+                .count();
+            assert_eq!(ws_meshes, 0, "small waterfall keeps individual Rect bars");
+
+            let wl = build_chart_shapes(&painter, rect, &wf_large);
+            let wl_meshes = wl
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::Mesh(_)))
+                .count();
+            let wl_rects = wl
+                .iter()
+                .filter(|s| matches!(s, egui::Shape::Rect(_)))
+                .count();
+            assert!(
+                wl_meshes >= 1,
+                "large waterfall must batch decimated bars into a Mesh"
+            );
+            assert!(
+                wl_rects < 32,
+                "decimated waterfall must not emit 5000 bar Rects, got {wl_rects}"
+            );
+            assert!(
+                wl.len() < 800,
+                "decimated waterfall total shape count must stay bounded, got {}",
+                wl.len()
+            );
+        });
     }
 }

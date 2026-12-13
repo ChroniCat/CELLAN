@@ -70,6 +70,29 @@ struct ChartSourceKey {
     range: String,
 }
 
+const MAX_CHART_REFRESH_CACHE_SHEETS: usize = 8;
+
+/// Per-sheet chart live-refresh cache retained across sheet/tab switches (bounded LRU by
+/// `(doc_uid, sheet.identity)`). Snapshots inside `source_snaps` are keyed by referenced
+/// sheet `identity` rather than `sheet_idx` so sheet insertions/reorders never misattribute.
+struct SheetChartRefreshCache {
+    data_fp: u64,
+    chart_meta_fp: u64,
+    source_snaps: std::collections::HashMap<u64, (sheetcore::Sheet, (u64, u64, u64))>,
+    styles: Option<sheetcore::style::StyleTable>,
+    lru_tick: u64,
+}
+
+/// Lightweight metadata row used by `draw_modern_chart_manager` so rendering the Chart
+/// Manager dialog never deep-clones series point arrays or holds an extra `SharedList` Arc.
+struct ChartManagerRow {
+    kind: ChartKind,
+    title: String,
+    series_len: usize,
+    anchor: (u32, u32, u32, u32),
+    is_chartex: bool,
+}
+
 pub(crate) struct ChartStudioState {
     pub wizard: Option<ChartCreateWizard>,
     pub active_tab: ChartStudioTab,
@@ -91,12 +114,9 @@ pub(crate) struct ChartStudioState {
     pub new_tl_forward: String,
     pub new_tl_backward: String,
     pub inline_title_modal: Option<(usize, String, String)>,
-    pub last_refresh_sig: (u64, u64, usize),
-    pub last_refresh_data_fp: u64,
-    pub last_refresh_chart_meta_fp: u64,
-    pub last_refresh_sheet_snaps: std::collections::HashMap<usize, (u64, sheetcore::Sheet)>,
-    pub last_refresh_styles: Option<sheetcore::style::StyleTable>,
-    pub last_refresh_vis_revs: std::collections::HashMap<usize, (u64, u64, u64)>,
+    pub last_refresh_sig: (u64, u64, u64, usize, u64),
+    sheet_refresh_cache: std::collections::HashMap<(u64, u64), SheetChartRefreshCache>,
+    refresh_cache_clock: u64,
     pub refresh_eval_count: u64,
     /// 连续输入/拖动控件修改前捕获的快照，松手/失焦时合并提交为单条 `ChartUndoEdit`
     pub pending_undo: Option<(usize, String, SharedList<Chart>, Vec<(String, String)>)>,
@@ -133,12 +153,9 @@ impl Default for ChartStudioState {
             new_tl_forward: "0".into(),
             new_tl_backward: "0".into(),
             inline_title_modal: None,
-            last_refresh_sig: (u64::MAX, u64::MAX, usize::MAX),
-            last_refresh_data_fp: 0,
-            last_refresh_chart_meta_fp: 0,
-            last_refresh_sheet_snaps: std::collections::HashMap::new(),
-            last_refresh_styles: None,
-            last_refresh_vis_revs: std::collections::HashMap::new(),
+            last_refresh_sig: (u64::MAX, u64::MAX, u64::MAX, usize::MAX, u64::MAX),
+            sheet_refresh_cache: std::collections::HashMap::new(),
+            refresh_cache_clock: 0,
             refresh_eval_count: 0,
             pending_undo: None,
         }
@@ -672,40 +689,125 @@ fn inferred_editor_range(chart: &Chart, sheets: &[sheetcore::Sheet], active: usi
 }
 
 impl SheetApp {
+    fn prune_chart_refresh_cache(&mut self) {
+        if self.chart_studio.sheet_refresh_cache.is_empty() {
+            return;
+        }
+        let active_doc_uid = self.doc_uid;
+        let live_docs: Vec<u64> = std::iter::once(active_doc_uid)
+            .chain(self.workspace.tabs.iter().filter_map(|slot| match slot {
+                crate::doc_session::TabSlot::Active => None,
+                crate::doc_session::TabSlot::Parked(doc) => Some(doc.core.doc_uid),
+            }))
+            .collect();
+        let sheets = &self.wb.sheets;
+        self.chart_studio
+            .sheet_refresh_cache
+            .retain(|&(doc_uid, sheet_id), _| {
+                if !live_docs.contains(&doc_uid) {
+                    return false;
+                }
+                if doc_uid == active_doc_uid {
+                    return sheets
+                        .iter()
+                        .any(|s| s.identity == sheet_id && !s.charts.is_empty());
+                }
+                true
+            });
+    }
+
+    fn store_chart_refresh_cache(
+        &mut self,
+        cache_key: (u64, u64),
+        data_fp: u64,
+        chart_meta_fp: u64,
+        ref_sheets: &[usize],
+        fallback_all: bool,
+        styles: sheetcore::style::StyleTable,
+    ) {
+        self.chart_studio.refresh_cache_clock =
+            self.chart_studio.refresh_cache_clock.wrapping_add(1);
+        let lru_tick = self.chart_studio.refresh_cache_clock;
+        let mut source_snaps = std::collections::HashMap::new();
+        if !fallback_all {
+            source_snaps.reserve(ref_sheets.len());
+            for &si in ref_sheets {
+                let s = &self.wb.sheets[si];
+                source_snaps.insert(
+                    s.identity,
+                    (
+                        s.search_snapshot(),
+                        (
+                            s.hidden_rows.revision(),
+                            s.hidden_rows_user.revision(),
+                            s.hidden_cols.revision(),
+                        ),
+                    ),
+                );
+            }
+        }
+        self.chart_studio.sheet_refresh_cache.insert(
+            cache_key,
+            SheetChartRefreshCache {
+                data_fp,
+                chart_meta_fp: if fallback_all { 0 } else { chart_meta_fp },
+                source_snaps,
+                styles: Some(styles),
+                lru_tick,
+            },
+        );
+        while self.chart_studio.sheet_refresh_cache.len() > MAX_CHART_REFRESH_CACHE_SHEETS {
+            if let Some(evict_key) = self
+                .chart_studio
+                .sheet_refresh_cache
+                .iter()
+                .filter(|&(&k, _)| k != cache_key)
+                .min_by_key(|(_, v)| v.lru_tick)
+                .map(|(&k, _)| k)
+            {
+                self.chart_studio.sheet_refresh_cache.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+    }
+
     /// 单元格/公式/筛选变动时，实时刷新当前工作表全部图表的缓存数据（支持跨表与 `plot_vis_only` 筛选隐藏行）。
     pub(crate) fn sync_live_charts(&mut self) {
-        let sig = (self.workspace.wb_epoch, self.doc_gen, self.sheet_idx);
+        let cur_sheet_id = self
+            .wb
+            .sheets
+            .get(self.sheet_idx)
+            .map_or(0, |s| s.identity);
+        let sig = (
+            self.doc_uid,
+            self.workspace.wb_epoch,
+            self.doc_gen,
+            self.sheet_idx,
+            cur_sheet_id,
+        );
         if self.chart_studio.last_refresh_sig == sig {
             return;
         }
-        let prev_sig = self.chart_studio.last_refresh_sig;
         self.chart_studio.last_refresh_sig = sig;
-        let clear_snaps = |cs: &mut ChartStudioState| {
-            cs.last_refresh_data_fp = 0;
-            cs.last_refresh_chart_meta_fp = 0;
-            cs.last_refresh_sheet_snaps.clear();
-            cs.last_refresh_styles = None;
-            cs.last_refresh_vis_revs.clear();
-        };
+        // Evict entries for closed workbooks, deleted sheets, or sheets whose charts were all deleted,
+        // WITHOUT purging snapshots for other intact chart sheets on sheet switch!
+        self.prune_chart_refresh_cache();
         if self.sheet_idx >= self.wb.sheets.len()
             || self.wb.sheets[self.sheet_idx].charts.is_empty()
         {
-            clear_snaps(&mut self.chart_studio);
             return;
         }
-        if prev_sig.0 != self.workspace.wb_epoch || prev_sig.2 != self.sheet_idx {
-            clear_snaps(&mut self.chart_studio);
-        }
+        let cache_key = (self.doc_uid, cur_sheet_id);
         // Only recompute chart caches when a referenced source sheet's cell/style/visibility
-        // revision or chart source references actually changed — edits to unrelated sheets
-        // OR unrelated cells outside every chart's source ranges skip cloning/refreshing `Chart`s!
+        // revision or chart source references actually changed — edits to unrelated sheets,
+        // tab switches, OR unrelated cells outside every chart's source ranges skip cloning/refreshing `Chart`s!
         let mut ref_sheets: Vec<usize> = Vec::new();
         let mut fallback_all = false;
         let (chart_meta_fp, data_fp) = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.workspace.wb_epoch.hash(&mut h);
-            self.sheet_idx.hash(&mut h);
+            self.doc_uid.hash(&mut h);
             let cur_sh = &self.wb.sheets[self.sheet_idx];
             cur_sh.identity.hash(&mut h);
             (self.wb.date_system as u8).hash(&mut h);
@@ -714,6 +816,7 @@ impl SheetApp {
                 ch.uid.raw().hash(&mut h);
                 std::mem::discriminant(&ch.kind).hash(&mut h);
                 ch.style.plot_vis_only.hash(&mut h);
+                ch.pivot_source.is_empty().hash(&mut h);
                 ch.series.len().hash(&mut h);
                 for s in &ch.series {
                     s.name_ref.hash(&mut h);
@@ -752,28 +855,40 @@ impl SheetApp {
             }
             (meta_fp, h.finish())
         };
-        if prev_sig.0 == self.workspace.wb_epoch
-            && prev_sig.2 == self.sheet_idx
-            && self.chart_studio.last_refresh_data_fp == data_fp
+
+        // Fast path 1: exact cache hit for this sheet (including returning after sheet/tab switches).
+        if let Some(entry) = self.chart_studio.sheet_refresh_cache.get_mut(&cache_key)
+            && entry.data_fp == data_fp
+            && (fallback_all || entry.chart_meta_fp == chart_meta_fp)
+            && entry
+                .styles
+                .as_ref()
+                .is_some_and(|st| st.ptr_eq(&self.wb.styles))
         {
+            self.chart_studio.refresh_cache_clock =
+                self.chart_studio.refresh_cache_clock.wrapping_add(1);
+            entry.lru_tick = self.chart_studio.refresh_cache_clock;
             return;
         }
 
-        let can_diff_ranges = prev_sig.0 == self.workspace.wb_epoch
-            && prev_sig.2 == self.sheet_idx
-            && !fallback_all
-            && self.chart_studio.last_refresh_chart_meta_fp == chart_meta_fp
-            && self.chart_studio.last_refresh_styles.is_some()
-            && ref_sheets.iter().all(|&si| {
-                self.chart_studio
-                    .last_refresh_sheet_snaps
-                    .get(&si)
-                    .is_some_and(|(id, _)| *id == self.wb.sheets[si].identity)
-            });
+        // Fast path 2: per-range diff against retained sheet snapshots (also works after sheet switches!).
+        let can_diff_ranges = !fallback_all
+            && self
+                .chart_studio
+                .sheet_refresh_cache
+                .get(&cache_key)
+                .is_some_and(|entry| {
+                    entry.chart_meta_fp == chart_meta_fp
+                        && entry.styles.is_some()
+                        && ref_sheets.iter().all(|&si| {
+                            entry.source_snaps.contains_key(&self.wb.sheets[si].identity)
+                        })
+                });
 
         if can_diff_ranges {
-            let prior_styles = self.chart_studio.last_refresh_styles.as_ref().unwrap();
-            let styles_len_changed = self.wb.styles.len() != prior_styles.len();
+            let entry = self.chart_studio.sheet_refresh_cache.get(&cache_key).unwrap();
+            let prior_styles = entry.styles.as_ref().unwrap();
+            let styles_changed = !prior_styles.ptr_eq(&self.wb.styles);
             let cur_sh = &self.wb.sheets[self.sheet_idx];
             let mut dirty_charts: Vec<usize> = Vec::new();
             for (ci, ch) in cur_sh.charts.iter().enumerate() {
@@ -789,19 +904,19 @@ impl SheetApp {
                     if rects.is_empty() {
                         continue;
                     }
-                    let Some((_, prior_snap)) = self.chart_studio.last_refresh_sheet_snaps.get(&si)
+                    let cur_src = &self.wb.sheets[si];
+                    let Some((prior_snap, prior_vis)) = entry.source_snaps.get(&cur_src.identity)
                     else {
                         chart_dirty = true;
                         break;
                     };
-                    let cur_src = &self.wb.sheets[si];
                     if ch.style.plot_vis_only {
                         let cur_vis = (
                             cur_src.hidden_rows.revision(),
                             cur_src.hidden_rows_user.revision(),
                             cur_src.hidden_cols.revision(),
                         );
-                        if self.chart_studio.last_refresh_vis_revs.get(&si) != Some(&cur_vis) {
+                        if *prior_vis != cur_vis {
                             chart_dirty = true;
                             break;
                         }
@@ -811,7 +926,7 @@ impl SheetApp {
                         break;
                     }
                     if (cur_src.display_style_revision() != prior_snap.display_style_revision()
-                        || styles_len_changed)
+                        || styles_changed)
                         && !cur_src.same_display_styles_in(
                             prior_snap,
                             &rects,
@@ -827,19 +942,25 @@ impl SheetApp {
                     dirty_charts.push(ci);
                 }
             }
+            let styles = self.wb.styles.clone();
             if dirty_charts.is_empty() {
-                self.chart_studio.last_refresh_data_fp = data_fp;
+                self.store_chart_refresh_cache(
+                    cache_key,
+                    data_fp,
+                    chart_meta_fp,
+                    &ref_sheets,
+                    false,
+                    styles,
+                );
                 return;
             }
-            self.chart_studio.last_refresh_data_fp = data_fp;
             self.chart_studio.refresh_eval_count =
                 self.chart_studio.refresh_eval_count.wrapping_add(1);
             let sys = self.wb.date_system;
-            let styles = self.wb.styles.clone();
             let mut updates: Vec<(usize, Chart)> = Vec::new();
             for &ci in &dirty_charts {
                 let orig = &self.wb.sheets[self.sheet_idx].charts[ci];
-                let before_fp = crate::grid_render_cache::single_chart_fingerprint(orig);
+                let before_hash = orig.content_hash();
                 let mut cloned = orig.clone();
                 sheetcore::charts::refresh_chart_from_sheets(
                     &mut cloned,
@@ -848,7 +969,7 @@ impl SheetApp {
                     Some(&styles),
                     sys,
                 );
-                if crate::grid_render_cache::single_chart_fingerprint(&cloned) != before_fp {
+                if cloned.content_hash() != before_hash {
                     updates.push((ci, cloned));
                 }
             }
@@ -863,71 +984,71 @@ impl SheetApp {
                 }
                 self.wb.sheets[self.sheet_idx].charts = SharedList::from(charts);
             }
-            self.chart_studio.last_refresh_sheet_snaps.clear();
-            self.chart_studio.last_refresh_vis_revs.clear();
-            for &si in &ref_sheets {
-                let s = &self.wb.sheets[si];
-                self.chart_studio
-                    .last_refresh_sheet_snaps
-                    .insert(si, (s.identity, s.search_snapshot()));
-                self.chart_studio.last_refresh_vis_revs.insert(
-                    si,
-                    (
-                        s.hidden_rows.revision(),
-                        s.hidden_rows_user.revision(),
-                        s.hidden_cols.revision(),
-                    ),
-                );
-            }
-            self.chart_studio.last_refresh_styles = Some(styles);
-            self.chart_studio.last_refresh_chart_meta_fp = chart_meta_fp;
+            self.store_chart_refresh_cache(
+                cache_key,
+                data_fp,
+                chart_meta_fp,
+                &ref_sheets,
+                false,
+                styles,
+            );
             return;
         }
 
-        self.chart_studio.last_refresh_data_fp = data_fp;
+        // Cold sheet or chart reference/metadata changed: refresh only charts with active references.
         self.chart_studio.refresh_eval_count = self.chart_studio.refresh_eval_count.wrapping_add(1);
-
         let sys = self.wb.date_system;
         let styles = self.wb.styles.clone();
-        // 安全取回本表 charts 列表并基于全工作簿只读刷新（避免借用冲突）
-        let mut charts: Vec<Chart> = self.wb.sheets[self.sheet_idx].charts.iter().cloned().collect();
-        let before_fp = crate::grid_render_cache::charts_fingerprint(&charts);
-        for ch in &mut charts {
+        let chart_count = self.wb.sheets[self.sheet_idx].charts.len();
+        let mut updates: Vec<(usize, Chart)> = Vec::new();
+        for ci in 0..chart_count {
+            let orig = &self.wb.sheets[self.sheet_idx].charts[ci];
+            let is_populated_pivot = !orig.pivot_source.is_empty()
+                && orig
+                    .series
+                    .iter()
+                    .any(|s| !s.vals.is_empty() || !s.cats.is_empty());
+            let has_any_ref = orig.series.iter().any(|s| {
+                !s.name_ref.is_empty()
+                    || !s.cat_ref.is_empty()
+                    || !s.val_ref.is_empty()
+                    || !s.size_ref.is_empty()
+            });
+            if is_populated_pivot || !has_any_ref {
+                continue;
+            }
+            let before_hash = orig.content_hash();
+            let mut cloned = orig.clone();
             sheetcore::charts::refresh_chart_from_sheets(
-                ch,
+                &mut cloned,
                 &self.wb.sheets,
                 self.sheet_idx,
                 Some(&styles),
                 sys,
             );
+            if cloned.content_hash() != before_hash {
+                updates.push((ci, cloned));
+            }
         }
-        let after_fp = crate::grid_render_cache::charts_fingerprint(&charts);
-        if after_fp != before_fp {
+        if !updates.is_empty() {
+            let mut charts: Vec<Chart> = self.wb.sheets[self.sheet_idx]
+                .charts
+                .iter()
+                .cloned()
+                .collect();
+            for (ci, ch) in updates {
+                charts[ci] = ch;
+            }
             self.wb.sheets[self.sheet_idx].charts = SharedList::from(charts);
         }
-        self.chart_studio.last_refresh_sheet_snaps.clear();
-        self.chart_studio.last_refresh_vis_revs.clear();
-        if !fallback_all {
-            for &si in &ref_sheets {
-                let s = &self.wb.sheets[si];
-                self.chart_studio
-                    .last_refresh_sheet_snaps
-                    .insert(si, (s.identity, s.search_snapshot()));
-                self.chart_studio.last_refresh_vis_revs.insert(
-                    si,
-                    (
-                        s.hidden_rows.revision(),
-                        s.hidden_rows_user.revision(),
-                        s.hidden_cols.revision(),
-                    ),
-                );
-            }
-            self.chart_studio.last_refresh_styles = Some(styles);
-            self.chart_studio.last_refresh_chart_meta_fp = chart_meta_fp;
-        } else {
-            self.chart_studio.last_refresh_styles = None;
-            self.chart_studio.last_refresh_chart_meta_fp = 0;
-        }
+        self.store_chart_refresh_cache(
+            cache_key,
+            data_fp,
+            chart_meta_fp,
+            &ref_sheets,
+            fallback_all,
+            styles,
+        );
     }
 
     /// 打开「智能新建图表向导」：单格自动扩选当前数据区，支持未保存的空白工作簿！
@@ -2430,7 +2551,7 @@ impl SheetApp {
         let mut trigger_apply_source = false;
         let mut trigger_refresh_refs = false;
 
-        let chart_snapshot = self.wb.sheet(self.sheet_idx).charts[ci].clone();
+        let chart_snapshot = self.wb.sheet(self.sheet_idx).charts[ci].clone_without_series_data();
         if self.chart_studio.selected_series >= chart_snapshot.series.len() {
             self.chart_studio.selected_series = chart_snapshot.series.len().saturating_sub(1);
         }
@@ -2763,8 +2884,7 @@ impl SheetApp {
         if trigger_refresh_refs {
             let sys = self.wb.date_system;
             let styles = self.wb.styles.clone();
-            let orig = self.wb.sheets[self.sheet_idx].charts[ci].clone();
-            let mut ch_copy = orig.clone();
+            let mut ch_copy = self.wb.sheets[self.sheet_idx].charts[ci].clone();
             sheetcore::charts::refresh_chart_from_sheets(
                 &mut ch_copy,
                 &self.wb.sheets,
@@ -2772,7 +2892,7 @@ impl SheetApp {
                 Some(&styles),
                 sys,
             );
-            if ch_copy != orig {
+            if ch_copy != self.wb.sheets[self.sheet_idx].charts[ci] {
                 self.mutate_chart_at(ci, "刷新图表系列引用", |ch| {
                     *ch = ch_copy;
                     true
@@ -3014,7 +3134,8 @@ impl SheetApp {
                 ch.style.plot_vis_only = vis_only;
                 true
             });
-            self.chart_studio.last_refresh_sig = (u64::MAX, u64::MAX, usize::MAX);
+            self.chart_studio.last_refresh_sig =
+                (u64::MAX, u64::MAX, u64::MAX, usize::MAX, u64::MAX);
         }
 
         ui.horizontal(|ui| {
@@ -3219,26 +3340,27 @@ impl SheetApp {
             }
             if ui_kit::secondary_button(ui, pick("+ 新增系列", "+ Add Series")).clicked() {
                 let n = snap.series.len() + 1;
-                let base_cats = snap
-                    .series
-                    .first()
-                    .map(|s| s.cats.clone())
-                    .unwrap_or_default();
-                let base_cat_ref = snap
-                    .series
-                    .first()
-                    .map(|s| s.cat_ref.clone())
-                    .unwrap_or_default();
                 let default_series_name = if en {
                     format!("Series {n}")
                 } else {
                     format!("系列 {n}")
                 };
                 self.mutate_chart_at(ci, "新增图表系列", |ch| {
+                    let base_cats = ch
+                        .series
+                        .first()
+                        .map(|s| s.cats.clone())
+                        .unwrap_or_default();
+                    let base_cat_ref = ch
+                        .series
+                        .first()
+                        .map(|s| s.cat_ref.clone())
+                        .unwrap_or_default();
+                    let base_len = ch.series.first().map(|s| s.vals.len()).unwrap_or(3);
                     ch.series.push(Series {
                         name: default_series_name,
                         cats: base_cats,
-                        vals: vec![0.0; ch.series.first().map(|s| s.vals.len()).unwrap_or(3)],
+                        vals: vec![0.0; base_len],
                         cat_ref: base_cat_ref,
                         ..Default::default()
                     });
@@ -3809,8 +3931,27 @@ impl SheetApp {
     fn draw_studio_tab_labels(&mut self, ui: &mut egui::Ui, ci: usize, snap: &Chart) {
         let pal = crate::theme::palette();
         let en = is_en();
-        let caps = chart_label_capabilities(snap);
-        let any_label = chart_has_visible_data_labels(snap);
+        // Query label capabilities directly on the live chart (zero clone!) so data-presence
+        // checks reflect the actual point arrays even though `snap` omits series data.
+        let (caps, any_label, use_callout) = self
+            .wb
+            .sheet(self.sheet_idx)
+            .charts
+            .get(ci)
+            .map(|real| {
+                (
+                    chart_label_capabilities(real),
+                    chart_has_visible_data_labels(real),
+                    pie_labels_use_callout(real),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    chart_label_capabilities(snap),
+                    chart_has_visible_data_labels(snap),
+                    pie_labels_use_callout(snap),
+                )
+            });
 
         ui_kit::dialog_section_title(ui, pick("图例设置", "Legend"));
         let legend_tip = if caps.legend_is_series_interactive {
@@ -3965,7 +4106,7 @@ impl SheetApp {
             });
         }
 
-        let leader_enabled = caps.supports_leader_lines && pie_labels_use_callout(snap);
+        let leader_enabled = caps.supports_leader_lines && use_callout;
         let mut leader = leader_enabled && snap.label_opts.leader_lines;
         let leader_disabled_tip = if !caps.supports_leader_lines {
             pick(
@@ -4144,41 +4285,53 @@ impl SheetApp {
             });
         }
 
-        // 瀑布图小计柱标记
-        if snap.kind == ChartKind::Waterfall
-            && let Some(s0) = snap.series.first()
-        {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(pick(
-                    "瀑布图小计/总计柱（点击切换）",
-                    "Waterfall Subtotal / Total Bars (click to toggle)",
-                ))
-                .size(11.0),
-            );
-            ui.horizontal_wrapped(|ui| {
-                for i in 0..s0.vals.len().min(20) {
-                    let lbl = s0
-                        .cats
-                        .get(i)
-                        .filter(|c| !c.is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| format!("#{}", i + 1));
-                    let is_tot = snap.analytics.waterfall_totals.contains(&i);
-                    if ui_kit::selectable_item(ui, is_tot, lbl).clicked() {
-                        self.mutate_chart_at(ci, "切换瀑布图小计柱", |ch| {
-                            if let Some(pos) =
-                                ch.analytics.waterfall_totals.iter().position(|&x| x == i)
-                            {
-                                ch.analytics.waterfall_totals.remove(pos);
-                            } else {
-                                ch.analytics.waterfall_totals.push(i);
-                            }
-                            true
-                        });
+        // 瀑布图小计柱标记（仅取前 20 项分类标签，避免深拷贝整张图表数据数组）
+        if snap.kind == ChartKind::Waterfall {
+            let waterfall_labels: Vec<String> = self
+                .wb
+                .sheet(self.sheet_idx)
+                .charts
+                .get(ci)
+                .and_then(|ch| ch.series.first())
+                .map(|s0| {
+                    (0..s0.vals.len().min(20))
+                        .map(|i| {
+                            s0.cats
+                                .get(i)
+                                .filter(|c| !c.is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| format!("#{}", i + 1))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !waterfall_labels.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(pick(
+                        "瀑布图小计/总计柱（点击切换）",
+                        "Waterfall Subtotal / Total Bars (click to toggle)",
+                    ))
+                    .size(11.0),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (i, lbl) in waterfall_labels.iter().enumerate() {
+                        let is_tot = snap.analytics.waterfall_totals.contains(&i);
+                        if ui_kit::selectable_item(ui, is_tot, lbl.as_str()).clicked() {
+                            self.mutate_chart_at(ci, "切换瀑布图小计柱", |ch| {
+                                if let Some(pos) =
+                                    ch.analytics.waterfall_totals.iter().position(|&x| x == i)
+                                {
+                                    ch.analytics.waterfall_totals.remove(pos);
+                                } else {
+                                    ch.analytics.waterfall_totals.push(i);
+                                }
+                                true
+                            });
+                        }
                     }
-                }
-            });
+                });
+            }
         }
 
         // 2. 回归趋势线（6 种数学拟合 + 预测 + 公式 + R²）
@@ -4687,7 +4840,19 @@ impl SheetApp {
         let mut svg: Option<usize> = None;
         let mut open_studio: Option<usize> = None;
         let mut retype: Option<(usize, ChartKind)> = None;
-        let charts = self.wb.sheet(self.sheet_idx).charts.clone();
+        let charts: Vec<ChartManagerRow> = self
+            .wb
+            .sheet(self.sheet_idx)
+            .charts
+            .iter()
+            .map(|ch| ChartManagerRow {
+                kind: ch.kind,
+                title: ch.title.clone(),
+                series_len: ch.series.len(),
+                anchor: ch.anchor,
+                is_chartex: ch.is_chartex,
+            })
+            .collect();
         let mgr_w = if en { 640.0_f32 } else { 560.0_f32 };
         ui_kit::window(ctx, pick("图表管理", "Chart Manager"), mgr_w)
             .collapsible(false)
@@ -4742,14 +4907,14 @@ impl SheetApp {
                                         egui::RichText::new(if en {
                                             format!(
                                                 "{} series · {}-{}",
-                                                ch.series.len(),
+                                                ch.series_len,
                                                 cell_name(ch.anchor.0, ch.anchor.1),
                                                 cell_name(ch.anchor.2, ch.anchor.3)
                                             )
                                         } else {
                                             format!(
                                                 "{}系列 · {}-{}",
-                                                ch.series.len(),
+                                                ch.series_len,
                                                 cell_name(ch.anchor.0, ch.anchor.1),
                                                 cell_name(ch.anchor.2, ch.anchor.3)
                                             )
@@ -5750,5 +5915,159 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sync_live_charts_retains_snapshots_across_sheet_switches_and_enforces_bounded_eviction() {
+        let _env = TestEnv::new("chart-sync-sheet-switch-retention");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut app);
+        app.wb.sheets.push(sheetcore::Sheet::new("EmptyTab"));
+
+        app.sel = (0, 0);
+        app.sel_end = (4, 2);
+        app.open_chart_create_wizard(Some(ChartKind::Column));
+        let wiz = app.chart_studio.wizard.take().unwrap();
+        app.insert_chart_in_memory(wiz.preview_chart);
+
+        app.doc_gen += 1;
+        app.sync_live_charts();
+        let after_first = app.chart_studio.refresh_eval_count;
+        assert!(after_first >= 1);
+        assert_eq!(app.chart_studio.sheet_refresh_cache.len(), 1);
+
+        // 1) Switch to an empty sheet and back without edits: must hit retained snapshot cache (0 re-evals).
+        app.sheet_idx = 1;
+        app.sync_live_charts();
+        assert_eq!(
+            app.chart_studio.sheet_refresh_cache.len(),
+            1,
+            "switching to an empty sheet must NOT purge snapshots of other chart sheets"
+        );
+        app.sheet_idx = 0;
+        app.sync_live_charts();
+        assert_eq!(
+            app.chart_studio.refresh_eval_count, after_first,
+            "returning to chart sheet without edits must skip rescan"
+        );
+
+        // 2) Switch away, edit an UNRELATED cell on Sheet 0 (far outside A1:C5), return:
+        //    retained snapshot allows range-diff to prove chart range untouched (0 re-evals).
+        app.sheet_idx = 1;
+        app.sync_live_charts();
+        app.wb
+            .sheet_mut(0)
+            .set(200, 15, Cell { value: Value::Number(42.0), formula: None });
+        app.doc_gen += 1;
+        app.sheet_idx = 0;
+        app.sync_live_charts();
+        assert_eq!(
+            app.chart_studio.refresh_eval_count, after_first,
+            "unrelated edit while on another tab must still skip chart refresh via retained snapshot"
+        );
+
+        // 3) Switch away, edit an IN-RANGE cell B2 on Sheet 0, return: MUST refresh immediately.
+        app.sheet_idx = 1;
+        app.sync_live_charts();
+        app.wb
+            .sheet_mut(0)
+            .set(1, 1, Cell { value: Value::Number(88888.0), formula: None });
+        app.doc_gen += 1;
+        app.sheet_idx = 0;
+        app.sync_live_charts();
+        assert_eq!(app.chart_studio.refresh_eval_count, after_first + 1);
+        assert_eq!(app.wb.sheet(0).charts[0].series[0].vals[0], 88888.0);
+
+        // 4) Bounded LRU eviction: visit MAX_CHART_REFRESH_CACHE_SHEETS + 4 distinct chart sheets.
+        for k in 0..(MAX_CHART_REFRESH_CACHE_SHEETS + 4) {
+            let mut sh = sheetcore::Sheet::new(format!("ExtraChartSheet{k}"));
+            sh.set(0, 0, Cell { value: Value::Text("Cat".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(10.0 + k as f64), formula: None });
+            let ch = Chart {
+                kind: ChartKind::Column,
+                series: vec![Series {
+                    name: "V".into(),
+                    cat_ref: format!("'ExtraChartSheet{k}'!$A$1:$A$1"),
+                    val_ref: format!("'ExtraChartSheet{k}'!$B$1:$B$1"),
+                    cats: vec!["Cat".into()],
+                    vals: vec![10.0 + k as f64],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            sh.charts = SharedList::from(vec![ch]);
+            app.wb.sheets.push(sh);
+            app.sheet_idx = app.wb.sheets.len() - 1;
+            app.sync_live_charts();
+            assert!(
+                app.chart_studio.sheet_refresh_cache.len() <= MAX_CHART_REFRESH_CACHE_SHEETS,
+                "refresh snapshot cache must stay strictly bounded (len={} > cap={})",
+                app.chart_studio.sheet_refresh_cache.len(),
+                MAX_CHART_REFRESH_CACHE_SHEETS
+            );
+        }
+
+        // 5) Deleting all charts on a cached sheet immediately evicts its snapshot entry on next sync (M9).
+        let last_idx = app.wb.sheets.len() - 1;
+        let last_id = app.wb.sheets[last_idx].identity;
+        assert!(app.chart_studio.sheet_refresh_cache.contains_key(&(app.doc_uid, last_id)));
+        app.wb.sheets[last_idx].charts = SharedList::new();
+        app.doc_gen += 1;
+        app.sync_live_charts();
+        assert!(
+            !app.chart_studio.sheet_refresh_cache.contains_key(&(app.doc_uid, last_id)),
+            "deleting charts on a sheet must evict its retained snapshot cache entry"
+        );
+    }
+
+    #[test]
+    fn chart_studio_sidebar_and_manager_render_metadata_without_losing_labels_or_waterfall_controls() {
+        let _env = TestEnv::new("chart-studio-metadata-only-sidebar");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut app);
+
+        let wf = Chart {
+            kind: ChartKind::Waterfall,
+            title: "Waterfall Bridge".into(),
+            series: vec![Series {
+                name: "Delta".into(),
+                cats: vec!["Start".into(), "Sales".into(), "Cost".into(), "Net".into()],
+                vals: vec![100.0, 50.0, -30.0, 120.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ci = app.insert_chart_in_memory(wf).expect("insert waterfall");
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+        app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ChartStudio);
+        app.dialogs.collab_chart_app.chart_mgr = true;
+
+        let run_raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        // Labels tab must still see real data capabilities (not empty-data disabled state!)
+        app.chart_studio.active_tab = ChartStudioTab::Labels;
+        let _ = ctx.run(run_raw(), |ctx| {
+            app.draw_chart_studio_sidebar(ctx);
+            app.draw_modern_chart_manager(ctx);
+        });
+        assert!(app.ctl_state("ChartToggleLabels").enabled);
+
+        // Analytics tab must render Waterfall subtotal chips from the live chart's first <=20 items.
+        app.chart_studio.active_tab = ChartStudioTab::Analytics;
+        let out = ctx.run(run_raw(), |ctx| {
+            app.draw_chart_studio_sidebar(ctx);
+        });
+        assert!(
+            out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text() == "Start",
+                _ => false,
+            }),
+            "Waterfall subtotal chips must still render category labels with metadata-only sidebar snapshot"
+        );
     }
 }

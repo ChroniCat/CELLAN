@@ -1,5 +1,299 @@
 use super::*;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CanvasCacheCounters {
+    galley_builds: usize,
+    pivot_field_builds: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANVAS_CACHE_COUNTERS: std::cell::Cell<CanvasCacheCounters> =
+        const { std::cell::Cell::new(CanvasCacheCounters { galley_builds: 0, pivot_field_builds: 0 }) };
+}
+
+#[cfg(test)]
+fn bump_canvas_counter(f: impl FnOnce(&mut CanvasCacheCounters)) {
+    CANVAS_CACHE_COUNTERS.with(|c| {
+        let mut v = c.get();
+        f(&mut v);
+        c.set(v);
+    });
+}
+
+#[cfg(test)]
+fn read_canvas_counters() -> CanvasCacheCounters {
+    CANVAS_CACHE_COUNTERS.with(|c| c.get())
+}
+
+const CANVAS_GALLEY_CACHE_CAP: usize = 64;
+const PIVOT_FIELD_NAMES_CACHE_CAP: usize = 16;
+
+#[derive(Clone, PartialEq)]
+struct CanvasGalleyKey {
+    text_hash: u64,
+    text_len: usize,
+    font_size_bits: u32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    align: u8,
+    wrap: bool,
+    max_w_q: i32,
+    color: Color32,
+    fonts_gen: u64,
+    ppp_q: u32,
+    font_atlas: crate::grid_render_cache::FontAtlasId,
+    is_display_shape: bool,
+}
+
+struct CanvasGalleyEntry {
+    key: CanvasGalleyKey,
+    text: String,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PivotFieldNamesKey {
+    sheet_id: u64,
+    cell_rev: u64,
+    style_rev: u64,
+    source: (u32, u32, u32, u32),
+}
+
+struct PivotFieldNamesEntry {
+    key: PivotFieldNamesKey,
+    names: std::sync::Arc<Vec<String>>,
+}
+
+thread_local! {
+    static CANVAS_GALLEY_CACHE: std::cell::RefCell<Vec<CanvasGalleyEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PIVOT_FIELD_NAMES_CACHE: std::cell::RefCell<Vec<PivotFieldNamesEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn hash_canvas_text(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_canvas_galley(
+    tpt: &egui::Painter,
+    text: &str,
+    font: FontId,
+    col: Color32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    align: u8,
+    wrap: bool,
+    max_w: f32,
+    is_display_shape: bool,
+) -> std::sync::Arc<egui::Galley> {
+    let max_w_q = if max_w.is_finite() {
+        (max_w * 4.0).round() as i32
+    } else {
+        i32::MAX
+    };
+    let key = CanvasGalleyKey {
+        text_hash: hash_canvas_text(text),
+        text_len: text.len(),
+        font_size_bits: font.size.to_bits(),
+        bold,
+        italic,
+        underline,
+        align,
+        wrap,
+        max_w_q,
+        color: col,
+        fonts_gen: system_fonts::generation(),
+        ppp_q: (tpt.ctx().pixels_per_point() * 100.0).round() as u32,
+        font_atlas: crate::grid_render_cache::FontAtlasId::current(tpt.ctx()),
+        is_display_shape,
+    };
+    let hit = CANVAS_GALLEY_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list
+            .iter()
+            .position(|e| e.key == key && e.text.as_str() == text)
+        {
+            if pos + 1 != list.len() {
+                let entry = list.remove(pos);
+                list.push(entry);
+            }
+            return Some(list.last().unwrap().galley.clone());
+        }
+        None
+    });
+    if let Some(galley) = hit {
+        return galley;
+    }
+    #[cfg(test)]
+    bump_canvas_counter(|c| c.galley_builds += 1);
+    let eff_max_w = if max_w.is_finite() {
+        (max_w_q as f32 * 0.25).max(8.0)
+    } else {
+        f32::INFINITY
+    };
+    let galley = if is_display_shape {
+        tpt.layout(text.to_owned(), font, col, eff_max_w)
+    } else {
+        let fsz = font.size;
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = eff_max_w;
+        job.halign = match align {
+            1 => egui::Align::Center,
+            2 => egui::Align::Max,
+            _ => egui::Align::Min,
+        };
+        let mut fmt = egui::text::TextFormat::simple(font, col);
+        fmt.italics = italic;
+        if underline {
+            fmt.underline = Stroke::new((fsz * 0.07).max(1.0), col);
+        }
+        job.append(text, 0.0, fmt);
+        tpt.layout_job(job)
+    };
+    CANVAS_GALLEY_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if list.len() >= CANVAS_GALLEY_CACHE_CAP {
+            list.remove(0);
+        }
+        list.push(CanvasGalleyEntry {
+            key,
+            text: text.to_owned(),
+            galley: galley.clone(),
+        });
+    });
+    galley
+}
+
+fn cached_pivot_source_field_names(
+    s: &sheetcore::Sheet,
+    source: (u32, u32, u32, u32),
+) -> std::sync::Arc<Vec<String>> {
+    let key = PivotFieldNamesKey {
+        sheet_id: s.identity,
+        cell_rev: s.cell_revision(),
+        style_rev: s.display_style_revision(),
+        source,
+    };
+    let hit = PIVOT_FIELD_NAMES_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|e| e.key == key) {
+            if pos + 1 != list.len() {
+                let entry = list.remove(pos);
+                list.push(entry);
+            }
+            return Some(list.last().unwrap().names.clone());
+        }
+        None
+    });
+    if let Some(names) = hit {
+        return names;
+    }
+    #[cfg(test)]
+    bump_canvas_counter(|c| c.pivot_field_builds += 1);
+    let names = std::sync::Arc::new(sheetcore::pivot_engine::source_field_names(s, source));
+    PIVOT_FIELD_NAMES_CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if list.len() >= PIVOT_FIELD_NAMES_CACHE_CAP {
+            list.remove(0);
+        }
+        list.push(PivotFieldNamesEntry {
+            key,
+            names: names.clone(),
+        });
+    });
+    names
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TextboxDragHit {
+    Handle { idx: usize, rect: Rect, mode: u8 },
+    Body { idx: usize, rect: Rect },
+}
+
+fn hit_test_textbox_drag(
+    textboxes: &[sheetcore::textbox::TextBox],
+    tb_rects: &[(usize, Rect)],
+    selected_shape: Option<usize>,
+    start_pos: egui::Pos2,
+) -> Option<TextboxDragHit> {
+    if let Some(sel_i) = selected_shape
+        && let Some((_, r)) = tb_rects.iter().find(|(k, _)| *k == sel_i)
+        && let Some(tb) = textboxes.get(sel_i)
+        && let Some(handle) = crate::shape_geometry::hit_test_handles(*r, tb, start_pos)
+    {
+        let mode = match handle {
+            crate::shape_geometry::ShapeHandle::Resize(m) => m,
+            crate::shape_geometry::ShapeHandle::Rotate => 10,
+            crate::shape_geometry::ShapeHandle::Adjust(0) => 11,
+            crate::shape_geometry::ShapeHandle::Adjust(_) => 12,
+            crate::shape_geometry::ShapeHandle::LineHead => 13,
+            crate::shape_geometry::ShapeHandle::LineTail => 14,
+        };
+        return Some(TextboxDragHit::Handle {
+            idx: sel_i,
+            rect: *r,
+            mode,
+        });
+    }
+    tb_rects.iter().rev().find_map(|&(i, r)| {
+        textboxes
+            .get(i)
+            .is_some_and(|tb| crate::shape_geometry::hit_test_shape_body(r, tb, start_pos))
+            .then_some(TextboxDragHit::Body { idx: i, rect: r })
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PictureDragHit {
+    idx: usize,
+    mode: u8,
+    rect: Rect,
+    focus_body: bool,
+}
+
+fn hit_test_picture_drag(
+    pictures: &[sheetcore::pic::Picture],
+    selected_picture: Option<usize>,
+    view: &GridViewport,
+    pos: egui::Pos2,
+) -> Option<PictureDragHit> {
+    if let Some(i) = selected_picture
+        && let Some(pic) = pictures.get(i)
+    {
+        let r = view.picture_rect(pic);
+        if let Some(mode) = chart_handle_at(r, pos) {
+            return Some(PictureDragHit {
+                idx: i,
+                mode,
+                rect: r,
+                focus_body: false,
+            });
+        }
+    }
+    for (i, pic) in pictures.iter().enumerate().rev() {
+        let r = view.picture_rect(pic);
+        if r.contains(pos) {
+            return Some(PictureDragHit {
+                idx: i,
+                mode: 0,
+                rect: r,
+                focus_body: true,
+            });
+        }
+    }
+    None
+}
+
 /// Zero-allocation ASCII-insensitive check mirroring `sheetcore::cell_images::resolve`
 /// so visible-grid scans never allocate a `String` per formula cell on normal spreadsheets.
 #[inline]
@@ -97,7 +391,19 @@ impl SheetApp {
                     let font = FontId::new(fsz, fam);
                     let col = Color32::from_rgb(ds.color[0], ds.color[1], ds.color[2]);
                     let max_w = (r.width() - 8.0).max(8.0);
-                    let galley = tpt.layout(ds.text.clone(), font, col, max_w);
+                    let galley = cached_canvas_galley(
+                        &tpt,
+                        &ds.text,
+                        font,
+                        col,
+                        ds.bold,
+                        false,
+                        false,
+                        0,
+                        true,
+                        max_w,
+                        true,
+                    );
                     let gx0 = match ds.align {
                         1 => r.center().x - galley.size().x / 2.0,
                         2 => r.right() - 4.0 - galley.size().x,
@@ -148,20 +454,19 @@ impl SheetApp {
                 } else {
                     f32::INFINITY
                 };
-                let mut job = egui::text::LayoutJob::default();
-                job.wrap.max_width = max_w;
-                job.halign = match tb.align {
-                    1 => egui::Align::Center,
-                    2 => egui::Align::Max,
-                    _ => egui::Align::Min,
-                };
-                let mut fmt = egui::text::TextFormat::simple(font, col);
-                fmt.italics = tb.italic;
-                if tb.underline {
-                    fmt.underline = Stroke::new((fsz * 0.07).max(1.0), col);
-                }
-                job.append(&tb.text, 0.0, fmt);
-                let galley = tpt.layout_job(job);
+                let galley = cached_canvas_galley(
+                    &tpt,
+                    &tb.text,
+                    font,
+                    col,
+                    tb.bold,
+                    tb.italic,
+                    tb.underline,
+                    tb.align,
+                    tb.wrap,
+                    max_w,
+                    false,
+                );
                 let gx0 = match tb.align {
                     1 => r.center().x,
                     2 => r.right() - pad_x,
@@ -560,9 +865,9 @@ impl SheetApp {
                         && rect.width() >= 140.0
                         && rect.height() >= 90.0
                     {
-                        let psrc = self.wb.sheets[self.sheet_idx].charts[ci].pivot_source.clone();
+                        let psrc = self.wb.sheets[self.sheet_idx].charts[ci].pivot_source.as_str();
                         if !psrc.is_empty()
-                            && let Some(pidx) = self.find_pivot_for_chart_source(&psrc)
+                            && let Some(pidx) = self.find_pivot_for_chart_source(psrc)
                         {
                             let model = &self.wb.pivots[pidx];
                             let pid = model.id;
@@ -575,13 +880,10 @@ impl SheetApp {
                                     model.source_sheet_id.is_some_and(|id| id == s.identity)
                                         || s.name.eq_ignore_ascii_case(&model.source_sheet)
                                 })
-                                .map(|s| {
-                                    sheetcore::pivot_engine::source_field_names(s, model.spec.source)
-                                })
-                                .unwrap_or_default();
+                                .map(|s| cached_pivot_source_field_names(s, model.spec.source));
                             let fname_of = |col: u32| -> String {
                                 col.checked_sub(model.spec.source.1)
-                                    .and_then(|k| src_names.get(k as usize))
+                                    .and_then(|k| src_names.as_deref().and_then(|v| v.get(k as usize)))
                                     .cloned()
                                     .unwrap_or_else(|| sheetcore::model::col_label(col))
                             };
@@ -1006,17 +1308,18 @@ impl SheetApp {
                 }
             }
 
-            // 2) 开始拖拽（使用 press_origin 确保小手柄永不因拖拽阈值漏抓！）
+            // 2) 开始拖拽（使用 press_origin 确保小手柄永不因拖拽阈值漏抓；
+            //    先只读命中测试再克隆 textboxes，常规单元格框选零拷贝！）
             if resp.drag_started() && !chart_ui_consumed && self.interaction.tb_inline_edit.is_none() {
                 if let Some(start_pos) =
                     ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
                 {
-                    let tbs = self.wb.sheet(self.sheet_idx).textboxes.clone();
                     let mut started: Option<TbDrag> = None;
 
                     // 2a) 绘制模式：按住拖出新形状
                     if self.interaction.tb_insert {
                         if self.object_edit_allowed("绘制形状") {
+                            let tbs = self.wb.sheet(self.sheet_idx).textboxes.clone();
                             let kind = self
                                 .interaction
                                 .tb_insert_kind
@@ -1044,105 +1347,129 @@ impl SheetApp {
                         } else {
                             self.tb_cancel_draw_mode();
                         }
-                    } else {
-                        // 2b) 优先命中主选中形状的交互手柄（黄色变形点 / 线条端点 / 旋转柄 / 8 向旋转缩放柄）
-                        if let Some(sel_i) = self.interaction.selected_shape()
-                            && let Some((_, r)) = tb_rects.iter().find(|(k, _)| *k == sel_i)
-                            && let Some(tb) = tbs.get(sel_i)
-                            && let Some(handle) =
-                                crate::shape_geometry::hit_test_handles(*r, tb, start_pos)
-                        {
-                            if self.object_edit_allowed("调整形状") {
-                                let mode = match handle {
-                                    crate::shape_geometry::ShapeHandle::Resize(m) => m,
-                                    crate::shape_geometry::ShapeHandle::Rotate => 10,
-                                    crate::shape_geometry::ShapeHandle::Adjust(0) => 11,
-                                    crate::shape_geometry::ShapeHandle::Adjust(_) => 12,
-                                    crate::shape_geometry::ShapeHandle::LineHead => 13,
-                                    crate::shape_geometry::ShapeHandle::LineTail => 14,
-                                };
-                                started = Some(TbDrag {
-                                    idx: sel_i,
-                                    mode,
-                                    start: start_pos,
-                                    rect: (r.left(), r.top(), r.right(), r.bottom()),
-                                    before: tbs.clone(),
-                                    multi_rects: Vec::new(),
-                                    orig_rot_deg: tb.rot_deg,
-                                    orig_flip_h: tb.flip_h,
-                                    orig_flip_v: tb.flip_v,
-                                    ctrl_copy_idx: None,
-                                    draw_kind: None,
-                                    hud_text: String::new(),
-                                    screen_space: true,
-                                });
-                            }
-                        }
-
-                        // 2c) 其次命中任意形状本体：整体移动（支持多选同移 & Ctrl+拖拽复制！）
-                        if started.is_none() {
-                            let hit_body = tb_rects.iter().rev().find_map(|&(i, r)| {
-                                tbs.get(i)
-                                    .is_some_and(|tb| {
-                                        crate::shape_geometry::hit_test_shape_body(r, tb, start_pos)
-                                    })
-                                    .then_some((i, r))
-                            });
-                            if let Some((hit_i, hit_r)) = hit_body
-                                && self.object_edit_allowed("移动形状")
-                            {
-                                if !self.tb_selected_indices().contains(&hit_i) {
-                                    self.tb_select_single(Some(hit_i));
-                                }
-                                let mut drag_idx = hit_i;
-                                let mut ctrl_copy_idx = None;
-                                let mut multi_rects: Vec<(usize, (f32, f32, f32, f32))> = Vec::new();
-                                if ctrl_down {
-                                    // Ctrl+拖动：复制一份在手下移动，原形状纹丝不动
-                                    let mut next = tbs.clone();
-                                    let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&next);
-                                    let mut dup = tbs[hit_i].clone();
-                                    dup.id = next_id;
-                                    dup.name = format!("{} {}", dup.kind.label(), next.len() + 1);
-                                    next.push(dup);
-                                    let new_i = next.len() - 1;
-                                    self.wb.preview_sheet_textboxes_transient(self.sheet_idx, next);
-                                    drag_idx = new_i;
-                                    ctrl_copy_idx = Some(new_i);
-                                    multi_rects.push((
-                                        new_i,
-                                        (hit_r.left(), hit_r.top(), hit_r.right(), hit_r.bottom()),
-                                    ));
-                                } else {
-                                    for si in self.tb_selected_indices() {
-                                        if let Some((_, sr)) = tb_rects.iter().find(|(k, _)| *k == si) {
-                                            multi_rects.push((
-                                                si,
-                                                (sr.left(), sr.top(), sr.right(), sr.bottom()),
-                                            ));
-                                        }
+                    } else if let Some(hit) = hit_test_textbox_drag(
+                        &self.wb.sheet(self.sheet_idx).textboxes,
+                        &tb_rects,
+                        self.interaction.selected_shape(),
+                        start_pos,
+                    ) {
+                        match hit {
+                            // 2b) 优先命中主选中形状的交互手柄（黄色变形点 / 线条端点 / 旋转柄 / 8 向旋转缩放柄）
+                            TextboxDragHit::Handle {
+                                idx: sel_i,
+                                rect: r,
+                                mode,
+                            } => {
+                                if self.object_edit_allowed("调整形状") {
+                                    let tbs = self.wb.sheet(self.sheet_idx).textboxes.clone();
+                                    if let Some(tb) = tbs.get(sel_i) {
+                                        let (orig_rot_deg, orig_flip_h, orig_flip_v) =
+                                            (tb.rot_deg, tb.flip_h, tb.flip_v);
+                                        started = Some(TbDrag {
+                                            idx: sel_i,
+                                            mode,
+                                            start: start_pos,
+                                            rect: (r.left(), r.top(), r.right(), r.bottom()),
+                                            before: tbs,
+                                            multi_rects: Vec::new(),
+                                            orig_rot_deg,
+                                            orig_flip_h,
+                                            orig_flip_v,
+                                            ctrl_copy_idx: None,
+                                            draw_kind: None,
+                                            hud_text: String::new(),
+                                            screen_space: true,
+                                        });
                                     }
                                 }
-                                let (orig_rot_deg, orig_flip_h, orig_flip_v) = (
-                                    tbs[hit_i].rot_deg,
-                                    tbs[hit_i].flip_h,
-                                    tbs[hit_i].flip_v,
-                                );
-                                started = Some(TbDrag {
-                                    idx: drag_idx,
-                                    mode: 0,
-                                    start: start_pos,
-                                    rect: (hit_r.left(), hit_r.top(), hit_r.right(), hit_r.bottom()),
-                                    before: tbs,
-                                    multi_rects,
-                                    orig_rot_deg,
-                                    orig_flip_h,
-                                    orig_flip_v,
-                                    ctrl_copy_idx,
-                                    draw_kind: None,
-                                    hud_text: String::new(),
-                                    screen_space: true,
-                                });
+                            }
+                            // 2c) 其次命中任意形状本体：整体移动（支持多选同移 & Ctrl+拖拽复制！）
+                            TextboxDragHit::Body {
+                                idx: hit_i,
+                                rect: hit_r,
+                            } => {
+                                if self.object_edit_allowed("移动形状") {
+                                    if !self.tb_selected_indices().contains(&hit_i) {
+                                        self.tb_select_single(Some(hit_i));
+                                    }
+                                    let tbs = self.wb.sheet(self.sheet_idx).textboxes.clone();
+                                    if let Some(hit_tb) = tbs.get(hit_i) {
+                                        let (orig_rot_deg, orig_flip_h, orig_flip_v) =
+                                            (hit_tb.rot_deg, hit_tb.flip_h, hit_tb.flip_v);
+                                        let mut drag_idx = hit_i;
+                                        let mut ctrl_copy_idx = None;
+                                        let mut multi_rects: Vec<(usize, (f32, f32, f32, f32))> =
+                                            Vec::new();
+                                        if ctrl_down {
+                                            // Ctrl+拖动：复制一份在手下移动，原形状纹丝不动
+                                            let mut next = tbs.clone();
+                                            let next_id =
+                                                sheetcore::canvas_sync::next_stable_textbox_id(
+                                                    &next,
+                                                );
+                                            let mut dup = tbs[hit_i].clone();
+                                            dup.id = next_id;
+                                            dup.name = format!(
+                                                "{} {}",
+                                                dup.kind.label(),
+                                                next.len() + 1
+                                            );
+                                            next.push(dup);
+                                            let new_i = next.len() - 1;
+                                            self.wb.preview_sheet_textboxes_transient(
+                                                self.sheet_idx,
+                                                next,
+                                            );
+                                            drag_idx = new_i;
+                                            ctrl_copy_idx = Some(new_i);
+                                            multi_rects.push((
+                                                new_i,
+                                                (
+                                                    hit_r.left(),
+                                                    hit_r.top(),
+                                                    hit_r.right(),
+                                                    hit_r.bottom(),
+                                                ),
+                                            ));
+                                        } else {
+                                            for si in self.tb_selected_indices() {
+                                                if let Some((_, sr)) =
+                                                    tb_rects.iter().find(|(k, _)| *k == si)
+                                                {
+                                                    multi_rects.push((
+                                                        si,
+                                                        (
+                                                            sr.left(),
+                                                            sr.top(),
+                                                            sr.right(),
+                                                            sr.bottom(),
+                                                        ),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        started = Some(TbDrag {
+                                            idx: drag_idx,
+                                            mode: 0,
+                                            start: start_pos,
+                                            rect: (
+                                                hit_r.left(),
+                                                hit_r.top(),
+                                                hit_r.right(),
+                                                hit_r.bottom(),
+                                            ),
+                                            before: tbs,
+                                            multi_rects,
+                                            orig_rot_deg,
+                                            orig_flip_h,
+                                            orig_flip_v,
+                                            ctrl_copy_idx,
+                                            draw_kind: None,
+                                            hud_text: String::new(),
+                                            screen_space: true,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1618,45 +1945,42 @@ impl SheetApp {
                 }
             }
 
-            // 图片拖动 / 缩放（和图表同一套手柄判定；松手进撤销栈）
+            // 图片拖动 / 缩放（先只读命中测试再按需仅克隆命中的单张图片；常规单元格框选零拷贝！）
             if resp.drag_started() && !chart_ui_consumed && self.interaction.chart_drag.is_none() && self.interaction.tb_drag.is_none() {
                 if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
-                    let pics = self.wb.sheet(self.sheet_idx).pictures.clone();
-                    let mut started: Option<PicDrag> = None;
-                    if let Some(i) = self.interaction.selected_picture() {
-                        if let Some(pic) = pics.get(i) {
-                            let r = view.picture_rect(pic);
-                            if let Some(mode) = chart_handle_at(r, pos) {
-                                started = Some(PicDrag {
-                                    idx: i,
-                                    mode,
-                                    start: pos,
-                                    rect: (r.left(), r.top(), r.right(), r.bottom()),
-                                    before: pic.clone(),
-                                    preview: None,
-                                });
-                            }
+                    let hit = hit_test_picture_drag(
+                        &self.wb.sheet(self.sheet_idx).pictures,
+                        self.interaction.selected_picture(),
+                        view,
+                        pos,
+                    );
+                    if let Some(hit) = hit {
+                        if hit.focus_body {
+                            self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(hit.idx));
                         }
-                    }
-                    if started.is_none() {
-                        for (i, pic) in pics.iter().enumerate().rev() {
-                            let r = view.picture_rect(pic);
-                            if r.contains(pos) {
-                                self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(i));
-                                started = Some(PicDrag {
-                                    idx: i,
-                                    mode: 0,
-                                    start: pos,
-                                    rect: (r.left(), r.top(), r.right(), r.bottom()),
-                                    before: pic.clone(),
-                                    preview: None,
-                                });
-                                break;
-                            }
+                        if self.object_edit_allowed("调整图片")
+                            && let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(hit.idx)
+                        {
+                            self.interaction.pic_drag = Some(PicDrag {
+                                idx: hit.idx,
+                                mode: hit.mode,
+                                start: pos,
+                                rect: (
+                                    hit.rect.left(),
+                                    hit.rect.top(),
+                                    hit.rect.right(),
+                                    hit.rect.bottom(),
+                                ),
+                                before: pic.clone(),
+                                preview: None,
+                            });
+                            self.bind_layout_drag();
+                        } else {
+                            self.interaction.pic_drag = None;
                         }
+                    } else {
+                        self.interaction.pic_drag = None;
                     }
-                    self.interaction.pic_drag = started.filter(|_| self.object_edit_allowed("调整图片"));
-                    if self.interaction.pic_drag.is_some() { self.bind_layout_drag(); }
                 }
             }
             if resp.dragged() || resp.drag_stopped() {
@@ -1851,5 +2175,188 @@ mod tests {
             dump.iter().any(|l| l.contains("display_shape") && l.contains("OvalC") && l.contains("conn=false")),
             "GroupAC child OvalC must render read-only: {dump:?}"
         );
+    }
+
+    #[test]
+    fn deferred_textbox_and_picture_drag_hit_tests_skip_empty_cells_and_match_handles_and_bodies() {
+        let mut tb = sheetcore::textbox::TextBox::default();
+        tb.id = 1;
+        tb.kind = sheetcore::textbox::ShapeKind::Rect;
+        tb.fill = Some([240, 245, 255]);
+        let tbs = vec![tb];
+        let tb_rect = Rect::from_min_size(egui::pos2(120.0, 100.0), egui::vec2(160.0, 80.0));
+        let tb_rects = vec![(0usize, tb_rect)];
+
+        // Empty cell drag-start misses completely (triggers zero cloning in drag_started).
+        assert_eq!(
+            hit_test_textbox_drag(&tbs, &tb_rects, Some(0), egui::pos2(20.0, 20.0)),
+            None
+        );
+        // Selected shape resize handle takes precedence over body.
+        let handle_hit = hit_test_textbox_drag(&tbs, &tb_rects, Some(0), tb_rect.left_top());
+        assert!(
+            matches!(handle_hit, Some(TextboxDragHit::Handle { idx: 0, .. })),
+            "expected handle hit at top-left corner, got {handle_hit:?}"
+        );
+        // Shape body hit works even when unselected.
+        assert_eq!(
+            hit_test_textbox_drag(&tbs, &tb_rects, None, tb_rect.center()),
+            Some(TextboxDragHit::Body {
+                idx: 0,
+                rect: tb_rect,
+            })
+        );
+
+        // Pictures: empty cell misses, body hits with focus_body=true, selected handle hits with focus_body=false.
+        let sh = sheetcore::Sheet::new("PicSheet");
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let header = egui::vec2(48.0, 24.0);
+        let body = rect.min + header;
+        let view = super::GridViewport::new(
+            rect,
+            header,
+            body,
+            (&sh.cols, &sh.rows),
+            (0, 0),
+            egui::Vec2::ZERO,
+            egui::Vec2::ZERO,
+            false,
+            None,
+            1.0,
+        );
+        let pic = sheetcore::pic::Picture {
+            rect: (2, 2, 6, 5),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: None,
+            ext: "png".into(),
+            name: "Picture 1".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        };
+        let pic_rect = view.picture_rect(&pic);
+        let pics = vec![pic];
+
+        assert_eq!(
+            hit_test_picture_drag(&pics, Some(0), &view, egui::pos2(55.0, 30.0)),
+            None,
+            "dragging an empty cell outside picture must return None"
+        );
+        let pic_body = hit_test_picture_drag(&pics, None, &view, pic_rect.center());
+        assert_eq!(
+            pic_body,
+            Some(PictureDragHit {
+                idx: 0,
+                mode: 0,
+                rect: pic_rect,
+                focus_body: true,
+            })
+        );
+        let pic_handle = hit_test_picture_drag(&pics, Some(0), &view, pic_rect.left_top());
+        assert_eq!(
+            pic_handle,
+            Some(PictureDragHit {
+                idx: 0,
+                mode: 1,
+                rect: pic_rect,
+                focus_body: false,
+            })
+        );
+    }
+
+    #[test]
+    fn canvas_galley_and_pivot_field_caches_hit_and_invalidate_on_edits() {
+        let _env = crate::test_env::TestEnv::new("canvas_galley_and_pivot_cache");
+        let ctx = egui::Context::default();
+
+        // 1) Galley cache hits on repeated frames and invalidates on text or width change.
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let font = FontId::proportional(13.0);
+            let col = Color32::BLACK;
+            let c0 = read_canvas_counters();
+            let g1 = cached_canvas_galley(
+                &painter,
+                "Budget Note",
+                font.clone(),
+                col,
+                false,
+                false,
+                false,
+                0,
+                true,
+                180.0,
+                false,
+            );
+            let g2 = cached_canvas_galley(
+                &painter,
+                "Budget Note",
+                font.clone(),
+                col,
+                false,
+                false,
+                false,
+                0,
+                true,
+                180.0,
+                false,
+            );
+            let c1 = read_canvas_counters();
+            assert!(std::sync::Arc::ptr_eq(&g1, &g2));
+            assert_eq!(c1.galley_builds, c0.galley_builds + 1);
+
+            // Text edit invalidates galley cache.
+            let g3 = cached_canvas_galley(
+                &painter,
+                "Budget Note (Final)",
+                font,
+                col,
+                false,
+                false,
+                false,
+                0,
+                true,
+                180.0,
+                false,
+            );
+            let c2 = read_canvas_counters();
+            assert!(!std::sync::Arc::ptr_eq(&g1, &g3));
+            assert_eq!(c2.galley_builds, c1.galley_builds + 1);
+        });
+
+        // 2) Pivot field names cache hits while sheet unchanged and invalidates on header edit.
+        let mut sh = sheetcore::Sheet::new("Sales");
+        let text_cell = |s: &str| sheetcore::Cell {
+            value: sheetcore::Value::text(s),
+            formula: None,
+        };
+        sh.set(0, 0, text_cell("Region"));
+        sh.set(0, 1, text_cell("Amount"));
+        sh.set(1, 0, text_cell("North"));
+        sh.set(
+            1,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::parse_input("100"),
+                formula: None,
+            },
+        );
+        let src = (0, 0, 1, 1);
+
+        let c0 = read_canvas_counters();
+        let n1 = cached_pivot_source_field_names(&sh, src);
+        let n2 = cached_pivot_source_field_names(&sh, src);
+        let c1 = read_canvas_counters();
+        assert!(std::sync::Arc::ptr_eq(&n1, &n2));
+        assert_eq!(*n1, vec!["Region".to_string(), "Amount".to_string()]);
+        assert_eq!(c1.pivot_field_builds, c0.pivot_field_builds + 1);
+
+        // Editing header cell bumps cell_revision and invalidates cache.
+        sh.set(0, 0, text_cell("Area"));
+        let n3 = cached_pivot_source_field_names(&sh, src);
+        let c2 = read_canvas_counters();
+        assert!(!std::sync::Arc::ptr_eq(&n1, &n3));
+        assert_eq!(*n3, vec!["Area".to_string(), "Amount".to_string()]);
+        assert_eq!(c2.pivot_field_builds, c1.pivot_field_builds + 1);
     }
 }
