@@ -153,6 +153,12 @@ fn run_host_start_preflight(
     if cancelled.load(Ordering::Acquire) {
         return HostStartPreflightOutcome::Cancelled;
     }
+    // Wait for any previously enqueued async lock withdrawal/write to settle on disk
+    // before probing `.lock`/`.elect`, preventing close->reopen races.
+    let _ = session_lock::flush_io_queue_timeout(Duration::from_secs(2));
+    if cancelled.load(Ordering::Acquire) {
+        return HostStartPreflightOutcome::Cancelled;
+    }
     let mut probe_cache = session_lock::ProbeCache::new();
     match (&req.path, &req.kind) {
         (None, HostStartKind::Promote { old_addr, .. }) => {
@@ -371,6 +377,7 @@ fn flush_and_shutdown_session_net(
     withdraw_source: Option<&std::path::Path>,
     reason: SessionExitReason,
     timeout: Duration,
+    async_lock_io: bool,
 ) -> (Option<String>, SessionExitReport) {
     let started = std::time::Instant::now();
     let Some(net) = net else {
@@ -399,11 +406,19 @@ fn flush_and_shutdown_session_net(
     let unsent_ops = outbox.clear();
     let remaining = timeout.saturating_sub(started.elapsed());
 
+    let withdraw_target = host_session
+        .as_ref()
+        .zip(withdraw_source)
+        .map(|(sess, path)| (path.to_path_buf(), sess.clone()));
+
     let outcome = if room_lost || (drain_report.stopped_by_transport && unsent_ops > 0) {
         let rejected = net.write_deny_count() > baseline_deny;
         let expired = !room_lost && net.is_live() && remaining.is_zero();
-        if let (Some(sess), Some(path)) = (host_session.as_deref(), withdraw_source) {
-            session_lock::withdraw_host_session(path, sess);
+        if let Some((path, sess)) = withdraw_target {
+            session_lock::enqueue_withdraw_host_session(path, sess);
+            if !async_lock_io {
+                session_lock::flush_io_queue();
+            }
         }
         net.shutdown();
         if rejected {
@@ -414,16 +429,13 @@ fn flush_and_shutdown_session_net(
             DeliveryFlushOutcome::Disconnected
         }
     } else {
-        // 严格顺序：排空业务编辑 -> 回调撤除本会话 `.elect`/`.lock` -> 广播并 flush `HostClosing` -> `shutdown()`
-        net.shutdown_after_flush_with_hook(
+        // 严格顺序：排空业务编辑 -> 串行撤除本会话 `.elect`/`.lock` -> 广播并 flush `HostClosing` -> `shutdown()`
+        net.shutdown_after_flush_with_host_withdraw(
             remaining,
             baseline_deny,
             drain_report.dispatched_ops.max(unsent_ops),
-            || {
-                if let (Some(sess), Some(path)) = (host_session.as_deref(), withdraw_source) {
-                    session_lock::withdraw_host_session(path, sess);
-                }
-            },
+            withdraw_target,
+            async_lock_io,
         )
     };
 
@@ -602,6 +614,8 @@ impl SheetApp {
         if let Some(mut hb) = doc.state.collab.host_heartbeat.take() {
             hb.stop();
         }
+        let async_lock_io = doc.state.collab.host_start_wake_ctx.is_some()
+            && reason != SessionExitReason::CloseWindow;
         let (_host_session, report) = flush_and_shutdown_session_net(
             doc.core.doc_uid,
             &mut doc.state.collab.outbox,
@@ -610,6 +624,7 @@ impl SheetApp {
             source,
             reason,
             timeout,
+            async_lock_io,
         );
         doc.state.collab.peer = None;
         doc.state.collab.remote.clear();
@@ -650,7 +665,10 @@ impl SheetApp {
         }
         if let Some(p) = doc.core.wb.path.as_deref() {
             if !my_session.is_empty() {
-                session_lock::release_election_for(p, &my_session);
+                session_lock::enqueue_release_election_for(p.to_path_buf(), my_session);
+                if doc.state.collab.host_start_wake_ctx.is_none() {
+                    session_lock::flush_io_queue();
+                }
             }
         }
         doc.state.collab.outbox.clear();
@@ -729,6 +747,8 @@ impl SheetApp {
         timeout: Duration,
     ) -> (Option<String>, SessionExitReport) {
         self.release_lock();
+        let async_lock_io = self.async_host_start_wake_ctx().is_some()
+            && reason != SessionExitReason::CloseWindow;
         let net = self.net.take();
         flush_and_shutdown_session_net(
             self.doc_uid,
@@ -738,6 +758,7 @@ impl SheetApp {
             withdraw_source,
             reason,
             timeout,
+            async_lock_io,
         )
     }
 
@@ -773,6 +794,9 @@ impl SheetApp {
                 self.tasks.shared_autosave = None;
                 self.doc.collab.auto_share = false;
                 self.doc.collab.collab_ui_cache = None;
+                if let Some(p) = self.wb.path.as_deref() {
+                    session_lock::invalidate_read_cache(p);
+                }
                 self.clear_doc_rejoin_outboxes();
                 self.reset_room_tracking();
                 self.reset_struct_history();
@@ -917,7 +941,10 @@ impl SheetApp {
             n.shutdown();
         }
         if let Some(p) = self.wb.path.clone() {
-            session_lock::release_election_for(&p, &my_session);
+            session_lock::enqueue_release_election_for(p, my_session);
+            if self.async_host_start_wake_ctx().is_none() {
+                session_lock::flush_io_queue();
+            }
         }
         self.doc.collab.outbox.clear();
         self.discard_room_peer();
@@ -1241,6 +1268,7 @@ impl SheetApp {
         let spawned = std::thread::Builder::new()
             .name("cellan-host-preflight".into())
             .spawn(move || {
+                let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
                 let outcome = run_host_start_preflight(req, &worker_cancelled);
                 if let Err(std::sync::mpsc::SendError(unsent)) = tx.send(outcome) {
                     unsent.release_election_now();
@@ -1404,6 +1432,65 @@ impl SheetApp {
         }
     }
 
+    pub(crate) fn poll_pending_dir_share_results(&mut self) {
+        if !session_lock::has_pending_dir_share_results() {
+            return;
+        }
+        let active_uid = self.doc_uid;
+        let parked_uids: Vec<u64> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                TabSlot::Parked(doc) => Some(doc.core.doc_uid),
+                TabSlot::Active => None,
+            })
+            .collect();
+        let results = session_lock::take_dir_share_results_matching(|uid| {
+            uid == active_uid || parked_uids.contains(&uid)
+        });
+        for (doc_uid, path, en, res) in results {
+            if doc_uid == self.doc_uid {
+                self.doc.collab.collab_ui_cache = None;
+                self.doc.collab.collab_ui_probe_rx = None;
+                self.doc.collab.collab_ui_probe_path = None;
+                if self.wb.path.as_ref() != Some(&path) {
+                    continue;
+                }
+                match res {
+                    Ok(()) => {
+                        if en {
+                            self.doc.collab.auto_share = true;
+                            if self.net.is_none() && self.can_auto_share(&path) {
+                                self.start_host_auto(&path);
+                            }
+                        }
+                        self.status = if en {
+                            "已标记为协作目录，其他用户打开同一文件即可自动进入实时协作".into()
+                        } else {
+                            "已取消当前目录的协作共享标记".into()
+                        };
+                    }
+                    Err(e) => self.status = format!("设置协作目录失败：{e}"),
+                }
+            } else {
+                for tab in &mut self.workspace.tabs {
+                    if let TabSlot::Parked(doc) = tab {
+                        if doc.core.doc_uid == doc_uid {
+                            doc.state.collab.collab_ui_cache = None;
+                            doc.state.collab.collab_ui_probe_rx = None;
+                            doc.state.collab.collab_ui_probe_path = None;
+                            if res.is_ok() && en && doc.core.wb.path.as_ref() == Some(&path) {
+                                doc.state.collab.auto_share = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 宿主没了：通过原子选主以当前手里的数据接任，多人同时接任时只有一个升任宿主、其余自动转连赢家
     pub(crate) fn promote_to_host(&mut self) {
         let graceful = self.doc.collab.host_closed_gracefully;
@@ -1512,9 +1599,7 @@ impl SheetApp {
         if res.as_ref().is_ok_and(|s| s.success()) {
             self.doc.collab.fw_blocked_peer = None;
             if let Some(p) = self.wb.path.clone() {
-                std::thread::spawn(move || {
-                    session_lock::clear_join_blocked_hint(&p);
-                });
+                session_lock::enqueue_clear_join_blocked_hint(p);
             }
         }
         self.status = match res {
@@ -1653,6 +1738,7 @@ impl SheetApp {
             started_ms,
             |n| {
                 // O(页数) CoW 快照建立只读基准（零百万格逐格建树与零字符串深拷贝）
+                self.wb.calc_manual |= self.doc.calc.manual_calc;
                 peer.seed_workbook(&self.wb);
                 n.seed_snapshot(
                     &peer,
@@ -1668,6 +1754,8 @@ impl SheetApp {
                         end_col: Some(self.sel_end.1),
                     },
                 );
+                n.enable_cell_shift_authority();
+                n.sync_app_overlay_state(&self.wb, self.doc.calc.manual_calc);
                 if !self.wb.dirty && !self.doc.collab.wb_base_hash.is_empty() {
                     n.set_base_hash(self.doc.collab.wb_base_hash.clone());
                 }
@@ -1690,6 +1778,9 @@ impl SheetApp {
                 self.doc.collab.snapshot_is_delta = false;
                 self.doc.collab.fw_blocked_peer = None;
                 self.doc.collab.collab_ui_cache = None;
+                if let Some(p) = self.wb.path.as_deref() {
+                    session_lock::invalidate_read_cache(p);
+                }
                 self.doc.collab.peer = Some(peer);
                 let host_pivots_digest = sheetcore::pivot_sync::pivots_digest(&self.wb);
                 self.doc.collab.shift_intro.synced_pivots_digest = Some(host_pivots_digest);
@@ -1727,17 +1818,22 @@ impl SheetApp {
                         is_remote_share || session_lock::is_remote_network_share(&p);
                     if !defer_initial_write {
                         let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
-                        let _ = session_lock::write_session_full(
-                            &p,
-                            &primary_addr,
-                            &hosts,
-                            &self.app.my_name,
-                            &session_id,
+                        session_lock::enqueue_write_session_full(
+                            p.clone(),
+                            primary_addr.clone(),
+                            hosts,
+                            self.app.my_name.clone(),
+                            session_id.clone(),
                             started_ms,
-                            &lock_secret,
+                            lock_secret.clone(),
                             Some(peer_count),
+                            true,
                         );
-                        session_lock::refresh_election(&p, &session_id);
+                        if wake_ctx.is_none() {
+                            session_lock::flush_io_queue();
+                        }
+                    } else {
+                        session_lock::invalidate_read_cache(&p);
                     }
                     self.stop_host_heartbeat();
                     self.doc.collab.host_heartbeat = Some(HostHeartbeat::start(
@@ -1860,9 +1956,7 @@ impl SheetApp {
                         let disp = spec.split(',').next().unwrap_or(&spec);
                         let p_hint = path.clone();
                         let me_hint = self.app.my_name.clone();
-                        std::thread::spawn(move || {
-                            session_lock::write_join_blocked_hint(&p_hint, &me_hint);
-                        });
+                        session_lock::enqueue_write_join_blocked_hint(p_hint, me_hint);
                         self.status = format!(
                             "检测到其他用户正在打开此文件，但无法连接 {disp}（已在对方顶部提示一键放行防火墙）"
                         );
@@ -1956,6 +2050,9 @@ impl SheetApp {
                 self.doc.collab.urgent_failover = false;
                 self.doc.collab.failover_retry_at = None;
                 self.doc.collab.collab_ui_cache = None;
+                if let Some(p) = self.wb.path.as_deref() {
+                    session_lock::invalidate_read_cache(p);
+                }
                 // 从断线的旧会话换到新会话：旧副本里自己的编辑先暂存，快照后补发
                 self.stash_own_ops_for_rejoin();
                 self.doc.collab.shift_intro.clear_peer_shift_tracking();
@@ -2220,6 +2317,7 @@ impl SheetApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.doc.collab.bg_editor_rx = Some(rx);
         std::thread::spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let ed = session_lock::read(&path).and_then(|info| {
                 if session_lock::is_owned_by_session(&info, my_sess.as_deref()) {
                     return None;
@@ -2277,6 +2375,7 @@ impl SheetApp {
         }
         self.poll_host_heartbeats(ctx);
         self.poll_pending_host_start(Some(ctx));
+        self.poll_pending_dir_share_results();
         let hosting = self.net.as_ref().map(|n| n.hosting).unwrap_or(false);
         let connected = self.net.is_some();
         if hosting || connected || self.wb.path.is_none() {
@@ -2735,6 +2834,9 @@ impl SheetApp {
                 self.doc.collab.urgent_failover = false;
                 self.doc.collab.failover_retry_at = None;
                 self.doc.collab.collab_ui_cache = None;
+                if let Some(p) = self.wb.path.as_deref() {
+                    session_lock::invalidate_read_cache(p);
+                }
                 // 从断线的旧会话换到新会话：旧副本里自己的编辑先暂存，快照后补发
                 self.stash_own_ops_for_rejoin();
                 self.doc.collab.shift_intro.clear_peer_shift_tracking();
@@ -3634,6 +3736,7 @@ mod collab_outbox_session_tests {
             );
             assert!(app.doc.collab.pending_host_start.is_none());
             let my_sess = app.net.as_ref().unwrap().session_id.clone();
+            session_lock::flush_io_queue();
             assert_eq!(session_lock::read(&file).unwrap().session, my_sess);
             app.leave_session();
         }
@@ -3753,5 +3856,95 @@ mod collab_outbox_session_tests {
             );
             assert!(app.doc.collab.pending_host_start.is_none());
         }
+    }
+
+    #[test]
+    fn member_popover_does_not_perform_per_frame_session_lock_read() {
+        let env = TestEnv::new("member-popover-cached-lock-read");
+        let ctx = egui::Context::default();
+        let file = env.path("popover_cache.xlsx");
+        let wb = sheetcore::model::Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&file, &wb).unwrap();
+
+        session_lock::write_session_full(
+            &file,
+            "10.0.0.55:7878",
+            &["10.0.0.55:7878".into()],
+            "HostA",
+            "sess-pop-1",
+            1000,
+            "pw",
+            Some(2),
+        )
+        .unwrap();
+        session_lock::clear_read_cache_for_test(&file);
+
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb = sheetcore::xlsx::load(&file).unwrap();
+        app.dialogs.collab_chart_app.members_open = true;
+        // Guest Net with empty addr reproduces the exact `main.rs:6131` fallback path.
+        let (mut guest_net, _port) = net::host_for_test(2, "Guest", "pop", "pw");
+        guest_net.hosting = false;
+        guest_net.addr.clear();
+        app.net = Some(guest_net);
+
+        // 50 consecutive UI-frame queries must NOT block on UI-thread disk read and must
+        // coalesce into at most 1 background refresh within TTL.
+        for _ in 0..50 {
+            let _ = app.active_share_addr_and_secret_with_ctx(Some(&ctx));
+        }
+        session_lock::flush_io_queue();
+        assert_eq!(
+            session_lock::read_cache_disk_reads_for_path_for_test(&file),
+            1,
+            "50 popover frames within TTL must trigger exactly 1 background session_lock::read"
+        );
+
+        // Next 50 frames serve directly from cache with 0 additional disk reads.
+        for _ in 0..50 {
+            let (addr, _) = app.active_share_addr_and_secret_with_ctx(Some(&ctx));
+            assert_eq!(addr.as_deref(), Some("10.0.0.55:7878"));
+        }
+        session_lock::flush_io_queue();
+        assert_eq!(
+            session_lock::read_cache_disk_reads_for_path_for_test(&file),
+            1,
+            "fresh cache hits must trigger zero extra disk reads"
+        );
+
+        // Explicit invalidation (e.g., on room state transition) refreshes on next read.
+        session_lock::write_session_full(
+            &file,
+            "10.0.0.99:7890",
+            &["10.0.0.99:7890".into()],
+            "HostB",
+            "sess-pop-2",
+            2000,
+            "pw",
+            Some(3),
+        )
+        .unwrap();
+        session_lock::invalidate_read_cache(&file);
+        assert_eq!(app.active_share_addr_and_secret_with_ctx(Some(&ctx)).0, None);
+        session_lock::flush_io_queue();
+        assert_eq!(
+            session_lock::read_cache_disk_reads_for_path_for_test(&file),
+            2,
+            "invalidation must allow exactly 1 fresh background read"
+        );
+        assert_eq!(
+            app.active_share_addr_and_secret_with_ctx(Some(&ctx)).0.as_deref(),
+            Some("10.0.0.99:7890")
+        );
+
+        // Async ToggleDirShare offloads `set_dir_marked_shared` to background worker and applies via poll.
+        app.net = None;
+        session_lock::enqueue_set_dir_marked_shared(app.doc_uid, file.clone(), true, Some(ctx.clone()));
+        session_lock::flush_io_queue();
+        assert!(session_lock::is_dir_marked_shared(&file));
+        app.poll_pending_dir_share_results();
+        assert!(app.doc.collab.auto_share);
+        assert!(app.status.contains("已标记为协作目录"), "status={}", app.status);
+        app.leave_session();
     }
 }
