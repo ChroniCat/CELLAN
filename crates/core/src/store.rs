@@ -3398,6 +3398,309 @@ impl CellStyles {
                     })
             })
     }
+
+    /// Install pre-built 256-row `StylePage`s produced by parallel loader workers in O(pages).
+    /// Pages absent from `self` are moved in as `Arc<StylePage>` in O(1); overlapping pages
+    /// (from mid-page chunk splits or out-of-order rows) are merged with incoming-wins semantics.
+    pub(crate) fn install_loaded_pages(&mut self, pages: Vec<LoadedStylePage>) {
+        if pages.is_empty() {
+            return;
+        }
+        if let Some(max_direct) = pages
+            .iter()
+            .map(|lp| lp.page_idx)
+            .filter(|&pi| pi < DIRECT_PAGE_LIMIT)
+            .max()
+        {
+            let needed = max_direct as usize + 1;
+            if self.pages.len() < needed {
+                self.pages.resize(needed, None);
+            }
+            let needed_w = (max_direct / 64) as usize + 1;
+            if self.page_bits.len() < needed_w {
+                self.page_bits.resize(needed_w, 0);
+            }
+        }
+        let mut changed = false;
+        for LoadedStylePage {
+            page_idx: pi,
+            page,
+            len,
+        } in pages
+        {
+            if len == 0 || page.is_empty() {
+                continue;
+            }
+            changed = true;
+            if self.page(pi).is_none() {
+                self.insert_page_arc(pi, page);
+                self.len += len;
+            } else {
+                let existing = self.page_mut_existing(pi).unwrap();
+                let mut added: isize = 0;
+                for (col, incoming_sc) in page.cols.iter_entries() {
+                    if !existing.cols.has_col(col) {
+                        added += incoming_sc.len() as isize;
+                        existing.cols.set(col, Arc::clone(incoming_sc));
+                    } else {
+                        match incoming_sc.as_ref() {
+                            StyleColumn::Uniform(_) => {
+                                let prev = existing.set_col(col, Arc::clone(incoming_sc));
+                                added += PAGE_ROWS as isize - prev as isize;
+                            }
+                            StyleColumn::Sparse { rows, ids } => {
+                                let slot = existing.cols.get_mut(col).unwrap();
+                                let sc_mut = Arc::make_mut(slot);
+                                let mut rank = 0usize;
+                                for w in 0..4 {
+                                    let mut bits = rows[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros();
+                                        bits &= bits - 1;
+                                        let ro = w as u32 * 64 + tz;
+                                        if sc_mut.insert(ro, ids[rank]).is_none() {
+                                            added += 1;
+                                        }
+                                        rank += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.len = (self.len as isize + added) as usize;
+            }
+        }
+        if changed {
+            self.version.advance();
+        }
+    }
+}
+
+/// A pre-built 256-row style page ready for O(1) installation into `CellStyles`.
+pub(crate) struct LoadedStylePage {
+    pub(crate) page_idx: u32,
+    pub(crate) page: Arc<StylePage>,
+    pub(crate) len: usize,
+}
+
+struct ActiveStyleCol {
+    rows: [u64; 4],
+    ids: Vec<u16>,
+    last_ro: i16,
+    first_id: u16,
+    all_same: bool,
+}
+
+impl ActiveStyleCol {
+    #[inline]
+    fn new(hint_rows: usize) -> Self {
+        Self {
+            rows: [0; 4],
+            ids: Vec::with_capacity(hint_rows),
+            last_ro: -1,
+            first_id: 0,
+            all_same: true,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, ro: u32, id: u16) {
+        debug_assert!(ro < PAGE_ROWS);
+        let ro_i = ro as i16;
+        if ro_i > self.last_ro {
+            if self.last_ro < 0 {
+                self.first_id = id;
+                self.all_same = true;
+            } else if id != self.first_id {
+                self.all_same = false;
+            }
+            self.rows[(ro / 64) as usize] |= 1u64 << (ro % 64);
+            self.ids.push(id);
+            self.last_ro = ro_i;
+            return;
+        }
+        let (word, bit, rank) = StyleColumn::sparse_position(&self.rows, ro);
+        if (self.rows[word] & bit) != 0 {
+            self.ids[rank] = id;
+            self.all_same = false;
+        } else {
+            self.rows[word] |= bit;
+            self.ids.insert(rank, id);
+            if id != self.first_id {
+                self.all_same = false;
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        uniform_cache: &mut std::collections::HashMap<u16, Arc<StyleColumn>>,
+    ) -> (Arc<StyleColumn>, usize) {
+        let len = self.ids.len();
+        if self.rows == [u64::MAX; 4]
+            && (self.all_same || self.ids.iter().all(|&x| x == self.ids[0]))
+        {
+            return (
+                CellStyles::shared_uniform(uniform_cache, self.ids[0]),
+                PAGE_ROWS as usize,
+            );
+        }
+        if self.ids.len() * 2 < self.ids.capacity() && self.ids.capacity() > 64 {
+            self.ids.shrink_to_fit();
+        }
+        (
+            Arc::new(StyleColumn::Sparse {
+                rows: self.rows,
+                ids: self.ids,
+            }),
+            len,
+        )
+    }
+}
+
+struct ActiveStylePage {
+    pi: u32,
+    dense_nonempty: [u64; 4],
+    dense_cols: Vec<Option<ActiveStyleCol>>,
+    far_cols: Option<BTreeMap<u32, ActiveStyleCol>>,
+    hint_rows: usize,
+}
+
+impl ActiveStylePage {
+    #[inline]
+    fn new(pi: u32, hint_rows: usize) -> Self {
+        Self {
+            pi,
+            dense_nonempty: [0; 4],
+            dense_cols: Vec::new(),
+            far_cols: None,
+            hint_rows,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, ro: u32, col: u32, id: u16) {
+        if col < DENSE_COL_LIMIT {
+            let idx = col as usize;
+            if self.dense_cols.len() <= idx {
+                self.dense_cols.resize_with(idx + 1, || None);
+            }
+            self.dense_nonempty[idx / 64] |= 1u64 << (idx % 64);
+            let hint = self.hint_rows;
+            self.dense_cols[idx]
+                .get_or_insert_with(|| ActiveStyleCol::new(hint))
+                .set(ro, id);
+        } else {
+            let hint = self.hint_rows;
+            self.far_cols
+                .get_or_insert_with(BTreeMap::new)
+                .entry(col)
+                .or_insert_with(|| ActiveStyleCol::new(hint))
+                .set(ro, id);
+        }
+    }
+
+    fn finish(
+        self,
+        uniform_cache: &mut std::collections::HashMap<u16, Arc<StyleColumn>>,
+    ) -> Option<LoadedStylePage> {
+        let mut total_len = 0usize;
+        let cols = if let Some(far) = self.far_cols {
+            let mut pc = PageCols::default();
+            for (c, col_opt) in self.dense_cols.into_iter().enumerate() {
+                if let Some(col_b) = col_opt {
+                    let (arc, clen) = col_b.finish(uniform_cache);
+                    total_len += clen;
+                    pc.set(c as u32, arc);
+                }
+            }
+            for (c, col_b) in far {
+                let (arc, clen) = col_b.finish(uniform_cache);
+                total_len += clen;
+                pc.set(c, arc);
+            }
+            pc
+        } else {
+            let mut slots = Vec::with_capacity(self.dense_cols.len());
+            for col_opt in self.dense_cols {
+                if let Some(col_b) = col_opt {
+                    let (arc, clen) = col_b.finish(uniform_cache);
+                    total_len += clen;
+                    slots.push(Some(arc));
+                } else {
+                    slots.push(None);
+                }
+            }
+            PageCols::Dense {
+                nonempty: self.dense_nonempty,
+                slots,
+            }
+        };
+        (total_len > 0).then(|| LoadedStylePage {
+            page_idx: self.pi,
+            page: Arc::new(StylePage { cols }),
+            len: total_len,
+        })
+    }
+}
+
+/// Worker-local builder that constructs finished 256-row `LoadedStylePage`s directly
+/// in document order without intermediate sorting or `Arc::make_mut` churn.
+pub(crate) struct LoadedStylesBuilder {
+    hint_rows: usize,
+    current: Option<ActiveStylePage>,
+    others: BTreeMap<u32, ActiveStylePage>,
+}
+
+impl LoadedStylesBuilder {
+    #[inline]
+    pub(crate) fn new(hint_rows: usize) -> Self {
+        Self {
+            hint_rows: hint_rows.min(PAGE_ROWS as usize),
+            current: None,
+            others: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, key: CellRef, id: u16) {
+        let pi = key.row / PAGE_ROWS;
+        let ro = key.row % PAGE_ROWS;
+        let active = match &mut self.current {
+            Some(cur) if cur.pi == pi => cur,
+            slot => {
+                if let Some(prev) = slot.take() {
+                    self.others.insert(prev.pi, prev);
+                }
+                let hint = self.hint_rows;
+                let next = self
+                    .others
+                    .remove(&pi)
+                    .unwrap_or_else(|| ActiveStylePage::new(pi, hint));
+                slot.insert(next)
+            }
+        };
+        active.set(ro, key.col, id);
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<LoadedStylePage> {
+        if let Some(cur) = self.current.take() {
+            self.others.insert(cur.pi, cur);
+        }
+        if self.others.is_empty() {
+            return Vec::new();
+        }
+        let mut uniform_cache: std::collections::HashMap<u16, Arc<StyleColumn>> =
+            std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(self.others.len());
+        for (_, page) in self.others {
+            if let Some(lp) = page.finish(&mut uniform_cache) {
+                out.push(lp);
+            }
+        }
+        out
+    }
 }
 
 /// Pure numeric 256-row column slab: 256-bit occupancy mask (32 B) + dense `Vec<f64>` (8 B/row).
@@ -3585,10 +3888,14 @@ impl NumberSlab {
         let word = idx / 64;
         let bit = 1u64 << (idx % 64);
         let existed = (self.present[word] & bit) != 0;
-        if self.values.len() <= idx {
-            grow_slab_vec(&mut self.values, idx + 1, 0.0);
+        if idx == self.values.len() && self.values.capacity() > idx {
+            self.values.push(val);
+        } else {
+            if self.values.len() <= idx {
+                grow_slab_vec(&mut self.values, idx + 1, 0.0);
+            }
+            self.values[idx] = val;
         }
-        self.values[idx] = val;
         self.present[word] |= bit;
         existed
     }
@@ -4858,6 +5165,19 @@ impl MixedSlab {
             return cells.iter().any(|c| c.formula.is_some());
         }
         self.formula_mask != [0; 4]
+    }
+
+    #[inline]
+    pub(crate) fn formula_count(&self) -> usize {
+        if self.dirty_mut
+            && let MixedSlabRepr::Dense(cells) = &self.repr
+        {
+            return cells.iter().filter(|c| c.formula.is_some()).count();
+        }
+        (self.formula_mask[0].count_ones()
+            + self.formula_mask[1].count_ones()
+            + self.formula_mask[2].count_ones()
+            + self.formula_mask[3].count_ones()) as usize
     }
 
     #[inline]
@@ -10193,6 +10513,454 @@ impl Store {
             .sum();
         (used, alloc)
     }
+
+    /// Install pre-built 256-row `Page`s produced by parallel loader workers in O(pages).
+    /// Pages absent from `self` are moved in as `Arc<Page>` in O(1); overlapping pages
+    /// (from mid-page chunk splits or out-of-order rows) are merged with incoming-wins semantics.
+    /// Maintains exact `len`, `formula_count` (preserving `Some(0)` on formula-free sheets and
+    /// caching exact counts on formula sheets), and `bounds`. Returns `true` if any formula
+    /// cell was installed or replaced.
+    pub(crate) fn install_loaded_pages(&mut self, pages: Vec<LoadedPage>) -> bool {
+        if pages.is_empty() {
+            return false;
+        }
+        self.finish_cell_edit();
+        if let Some(max_direct) = pages
+            .iter()
+            .map(|lp| lp.page_idx)
+            .filter(|&pi| pi < DIRECT_PAGE_LIMIT)
+            .max()
+        {
+            let needed = max_direct as usize + 1;
+            if self.pages.len() < needed {
+                self.pages.resize(needed, None);
+            }
+            let needed_w = (max_direct / 64) as usize + 1;
+            if self.page_bits.len() < needed_w {
+                self.page_bits.resize(needed_w, 0);
+            }
+        }
+
+        let was_empty = self.len == 0;
+        let mut any_formula = false;
+        let mut any_written = false;
+        let mut batch_bounds: Option<(u32, u32, u32, u32)> = None;
+
+        for LoadedPage {
+            page_idx: pi,
+            page,
+            cell_count,
+            formula_count,
+            bounds,
+        } in pages
+        {
+            if cell_count == 0 || page.is_empty() {
+                continue;
+            }
+            any_written = true;
+            batch_bounds = Some(match batch_bounds {
+                Some((r1, c1, r2, c2)) => (
+                    r1.min(bounds.0),
+                    c1.min(bounds.1),
+                    r2.max(bounds.2),
+                    c2.max(bounds.3),
+                ),
+                None => bounds,
+            });
+            if self.page(pi).is_none() {
+                self.insert_page_arc(pi, page);
+                self.len += cell_count;
+                if formula_count > 0 {
+                    any_formula = true;
+                    if let Some(fc) = self.formula_count.get_mut() {
+                        *fc += formula_count;
+                    }
+                }
+            } else {
+                let existing = self.page_mut_existing(pi).unwrap();
+                let mut added_cells = 0usize;
+                let mut formula_delta: isize = 0;
+                for (col, incoming_slab) in page.cols.iter_entries() {
+                    if !existing.cols.has_col(col) {
+                        let rm = incoming_slab.row_mask();
+                        for w in 0..4 {
+                            existing.row_mask[w] |= rm[w];
+                        }
+                        existing.n_rows = existing.n_rows.max(highest_bit_plus_one(&rm) as u32);
+                        added_cells += incoming_slab.occupied_count();
+                        if let ColSlab::Mixed(m) = incoming_slab.as_ref() {
+                            let fcnt = m.formula_count();
+                            if fcnt > 0 {
+                                formula_delta += fcnt as isize;
+                                any_formula = true;
+                                existing.may_have_formula = true;
+                                existing.may_have_qualified_formula |=
+                                    page.may_have_qualified_formula;
+                            }
+                        }
+                        existing.cols.set(col, Arc::clone(incoming_slab));
+                    } else if let ColSlab::Numbers(src_ns) = incoming_slab.as_ref()
+                        && existing
+                            .cols
+                            .get(col)
+                            .is_some_and(|s| matches!(s.as_ref(), ColSlab::Numbers(_)))
+                    {
+                        let dst_slot = existing.cols.get_mut(col).unwrap();
+                        let ColSlab::Numbers(dst_ns) = Arc::make_mut(dst_slot) else {
+                            unreachable!()
+                        };
+                        let max_src_len = src_ns.values.len();
+                        if dst_ns.values.len() < max_src_len {
+                            dst_ns.values.resize(max_src_len, 0.0);
+                        }
+                        dst_ns.agg_cache.take();
+                        for w in 0..4 {
+                            let mut bits = src_ns.present[w];
+                            if bits == 0 {
+                                continue;
+                            }
+                            let new_bits = bits & !dst_ns.present[w];
+                            added_cells += new_bits.count_ones() as usize;
+                            dst_ns.present[w] |= bits;
+                            existing.row_mask[w] |= bits;
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let ro = w * 64 + tz;
+                                dst_ns.values[ro] = src_ns.values[ro];
+                            }
+                        }
+                        existing.n_rows = existing.n_rows.max(max_src_len as u32);
+                    } else {
+                        let rm = incoming_slab.row_mask();
+                        for w in 0..4 {
+                            let mut bits = rm[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ro = w as u32 * 64 + tz;
+                                if let Some(view) = incoming_slab.get_view(ro) {
+                                    let cell = view.to_cell();
+                                    let new_f = cell.formula.is_some();
+                                    let new_q = new_f
+                                        && cell.formula.as_deref().is_some_and(|f| f.contains('!'));
+                                    if new_f {
+                                        existing.may_have_formula = true;
+                                        existing.may_have_qualified_formula |= new_q;
+                                        any_formula = true;
+                                    }
+                                    let (existed, old_f) = existing.set(ro, col, cell);
+                                    if !existed {
+                                        added_cells += 1;
+                                    }
+                                    if new_f != old_f {
+                                        any_formula = true;
+                                        if new_f {
+                                            formula_delta += 1;
+                                        } else {
+                                            formula_delta -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.len += added_cells;
+                if formula_delta != 0
+                    && let Some(fc) = self.formula_count.get_mut()
+                {
+                    *fc = (*fc as isize + formula_delta).max(0) as usize;
+                }
+            }
+        }
+
+        if any_written {
+            if let Some(bb) = batch_bounds {
+                if was_empty {
+                    self.bounds = OnceLock::from(Some(bb));
+                } else if let Some(cur) = self.bounds.get_mut() {
+                    *cur = Some(match *cur {
+                        Some((r1, c1, r2, c2)) => (
+                            r1.min(bb.0),
+                            c1.min(bb.1),
+                            r2.max(bb.2),
+                            c2.max(bb.3),
+                        ),
+                        None => bb,
+                    });
+                }
+            }
+            self.bump_input_and_version();
+        }
+        any_formula
+    }
+}
+
+/// A pre-built, self-contained 256-row data page produced by a parallel loader worker
+/// (e.g., `xlsx_read_stream`), ready for O(1) installation into `Store`.
+pub(crate) struct LoadedPage {
+    pub(crate) page_idx: u32,
+    pub(crate) page: Arc<Page>,
+    pub(crate) cell_count: usize,
+    pub(crate) formula_count: usize,
+    /// Exact `(min_r, min_c, max_r, max_c)` in sheet coordinates.
+    pub(crate) bounds: (u32, u32, u32, u32),
+}
+
+struct ActivePage {
+    pi: u32,
+    may_have_formula: bool,
+    may_have_qualified_formula: bool,
+    n_rows: u32,
+    row_mask: [u64; 4],
+    dense_nonempty: [u64; 4],
+    dense_cols: Vec<Option<ColSlab>>,
+    far_cols: Option<BTreeMap<u32, ColSlab>>,
+    cell_count: usize,
+    formula_count: usize,
+    min_r_off: u32,
+    max_r_off: u32,
+    min_col: u32,
+    max_col: u32,
+    hint_rows: usize,
+}
+
+impl ActivePage {
+    #[inline]
+    fn new(pi: u32, hint_rows: usize) -> Self {
+        Self {
+            pi,
+            may_have_formula: false,
+            may_have_qualified_formula: false,
+            n_rows: 0,
+            row_mask: [0; 4],
+            dense_nonempty: [0; 4],
+            dense_cols: Vec::new(),
+            far_cols: None,
+            cell_count: 0,
+            formula_count: 0,
+            min_r_off: PAGE_ROWS,
+            max_r_off: 0,
+            min_col: u32::MAX,
+            max_col: 0,
+            hint_rows,
+        }
+    }
+
+    #[inline]
+    fn new_slab_with_cell(ro: u32, cell: Cell, hint_rows: usize) -> ColSlab {
+        if cell.formula.is_none() {
+            if let Value::Number(n) = cell.value {
+                let mut ns = NumberSlab::from_parts([0; 4], Vec::with_capacity(hint_rows));
+                ns.set(ro, n);
+                ColSlab::Numbers(ns)
+            } else {
+                let mut vs = ValueSlab::default();
+                vs.set(ro, cell.value);
+                ColSlab::Values(vs)
+            }
+        } else {
+            let mut ms = MixedSlab::default();
+            ms.set(ro, cell);
+            ColSlab::Mixed(ms)
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, ro: u32, col: u32, cell: Cell) {
+        debug_assert!(!cell.is_blank() && ro < PAGE_ROWS);
+        let new_has_formula = cell.formula.is_some();
+        let new_has_qual =
+            new_has_formula && cell.formula.as_deref().is_some_and(|f| f.contains('!'));
+        self.row_mask[(ro / 64) as usize] |= 1u64 << (ro % 64);
+        if ro >= self.n_rows {
+            self.n_rows = ro + 1;
+        }
+        if ro < self.min_r_off {
+            self.min_r_off = ro;
+        }
+        if ro > self.max_r_off {
+            self.max_r_off = ro;
+        }
+        if col < self.min_col {
+            self.min_col = col;
+        }
+        if col > self.max_col {
+            self.max_col = col;
+        }
+        let hint = self.hint_rows;
+        let (existed, old_has_formula) = if col < DENSE_COL_LIMIT {
+            let idx = col as usize;
+            if self.dense_cols.len() <= idx {
+                self.dense_cols.resize_with(idx + 1, || None);
+            }
+            self.dense_nonempty[idx / 64] |= 1u64 << (idx % 64);
+            match &mut self.dense_cols[idx] {
+                Some(slab) => slab.set(ro, cell),
+                slot => {
+                    *slot = Some(Self::new_slab_with_cell(ro, cell, hint));
+                    (false, false)
+                }
+            }
+        } else {
+            let map = self.far_cols.get_or_insert_with(BTreeMap::new);
+            match map.get_mut(&col) {
+                Some(slab) => slab.set(ro, cell),
+                None => {
+                    map.insert(col, Self::new_slab_with_cell(ro, cell, hint));
+                    (false, false)
+                }
+            }
+        };
+        if !existed {
+            self.cell_count += 1;
+        }
+        if new_has_formula {
+            self.may_have_formula = true;
+            self.may_have_qualified_formula |= new_has_qual;
+            if !old_has_formula {
+                self.formula_count += 1;
+            }
+        } else if old_has_formula {
+            self.formula_count = self.formula_count.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    fn shrink_slab(slab: &mut ColSlab) {
+        match slab {
+            ColSlab::Numbers(ns) => {
+                if ns.values.len() * 2 < ns.values.capacity() && ns.values.capacity() > 64 {
+                    ns.values.shrink_to_fit();
+                }
+            }
+            ColSlab::Values(vs) => {
+                if let ValueSlabRepr::Dict { codes, dict } = &mut vs.repr {
+                    if codes.len() * 2 < codes.capacity() && codes.capacity() > 64 {
+                        codes.shrink_to_fit();
+                    }
+                    if dict.len() < dict.capacity() {
+                        dict.shrink_to_fit();
+                    }
+                }
+            }
+            ColSlab::Mixed(_) => {}
+        }
+    }
+
+    fn finish(mut self) -> Option<LoadedPage> {
+        if self.cell_count == 0 {
+            return None;
+        }
+        if self.formula_count == 0 {
+            self.may_have_formula = false;
+            self.may_have_qualified_formula = false;
+        }
+        let cols = if let Some(far) = self.far_cols {
+            let mut pc = PageCols::default();
+            for (c, slab_opt) in self.dense_cols.into_iter().enumerate() {
+                if let Some(mut slab) = slab_opt {
+                    Self::shrink_slab(&mut slab);
+                    pc.set(c as u32, Arc::new(slab));
+                }
+            }
+            for (c, mut slab) in far {
+                Self::shrink_slab(&mut slab);
+                pc.set(c, Arc::new(slab));
+            }
+            pc
+        } else {
+            let mut slots = Vec::with_capacity(self.dense_cols.len());
+            for slab_opt in self.dense_cols {
+                if let Some(mut slab) = slab_opt {
+                    Self::shrink_slab(&mut slab);
+                    slots.push(Some(Arc::new(slab)));
+                } else {
+                    slots.push(None);
+                }
+            }
+            PageCols::Dense {
+                nonempty: self.dense_nonempty,
+                slots,
+            }
+        };
+        let base = self.pi * PAGE_ROWS;
+        Some(LoadedPage {
+            page_idx: self.pi,
+            page: Arc::new(Page {
+                may_have_qualified_formula: self.may_have_qualified_formula,
+                may_have_formula: self.may_have_formula,
+                n_rows: self.n_rows,
+                row_mask: self.row_mask,
+                cols,
+            }),
+            cell_count: self.cell_count,
+            formula_count: self.formula_count,
+            bounds: (
+                base + self.min_r_off,
+                self.min_col,
+                base + self.max_r_off,
+                self.max_col,
+            ),
+        })
+    }
+}
+
+/// Worker-local builder that constructs finished 256-row columnar `LoadedPage`s directly
+/// in document order without intermediate sorting or `Arc::make_mut` churn.
+pub(crate) struct LoadedPagesBuilder {
+    hint_rows: usize,
+    current: Option<ActivePage>,
+    others: BTreeMap<u32, ActivePage>,
+}
+
+impl LoadedPagesBuilder {
+    #[inline]
+    pub(crate) fn new(hint_rows: usize) -> Self {
+        Self {
+            hint_rows: hint_rows.min(PAGE_ROWS as usize),
+            current: None,
+            others: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, r: u32, c: u32, cell: Cell) {
+        if cell.is_blank() || r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
+            return;
+        }
+        let pi = r / PAGE_ROWS;
+        let ro = r % PAGE_ROWS;
+        let active = match &mut self.current {
+            Some(cur) if cur.pi == pi => cur,
+            slot => {
+                if let Some(prev) = slot.take() {
+                    self.others.insert(prev.pi, prev);
+                }
+                let hint = self.hint_rows;
+                let next = self
+                    .others
+                    .remove(&pi)
+                    .unwrap_or_else(|| ActivePage::new(pi, hint));
+                slot.insert(next)
+            }
+        };
+        active.set(ro, c, cell);
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<LoadedPage> {
+        if let Some(cur) = self.current.take() {
+            self.others.insert(cur.pi, cur);
+        }
+        let mut out = Vec::with_capacity(self.others.len());
+        for (_, page) in self.others {
+            if let Some(lp) = page.finish() {
+                out.push(lp);
+            }
+        }
+        out
+    }
 }
 
 #[inline]
@@ -11799,5 +12567,148 @@ mod wave5_storage_tests {
         assert_eq!(sh.cells.formula_count.get(), None);
         assert!(sh.cells.has_formulas());
         assert_eq!(sh.cells.formula_count(), 1);
+    }
+
+    #[test]
+    fn loaded_pages_and_styles_builders_preserve_invariants_across_disjoint_and_overlap_merges() {
+        let num = |n: f64| Cell {
+            value: Value::Number(n),
+            formula: None,
+        };
+        let txt = |s: &str| Cell {
+            value: Value::Text(s.into()),
+            formula: None,
+        };
+        let frm = |v: f64, f: &str| Cell {
+            value: Value::Number(v),
+            formula: Some(Arc::from(f)),
+        };
+
+        // 1) Formula-free multi-page batch (dense + dict text + far XFD column) keeps Some(0).
+        let mut b0 = LoadedPagesBuilder::new(256);
+        let mut ref_store = Store::default();
+        for r in 0..600u32 {
+            let c0 = num(r as f64);
+            let c1 = txt(if r % 2 == 0 { "DeptA" } else { "DeptB" });
+            b0.set(r, 0, c0.clone());
+            b0.set(r, 1, c1.clone());
+            ref_store.set(r, 0, c0);
+            ref_store.set(r, 1, c1);
+        }
+        b0.set(300, 16_383, num(-0.0));
+        ref_store.set(300, 16_383, num(-0.0));
+
+        let mut store = Store::default();
+        assert!(!store.install_loaded_pages(b0.finish()));
+        assert_eq!(store.formula_count.get(), Some(&0));
+        assert!(!store.has_formulas());
+        assert_eq!(store.len(), ref_store.len());
+        assert_eq!(store.used_bounds(), Some((0, 0, 599, 16_383)));
+        assert_eq!(store.used_bounds(), ref_store.used_bounds());
+
+        // 2) Overlapping mid-page merge + out-of-order rows + duplicate overwrites
+        //    (num->num, num->formula, formula->num, formula->text, qualified '!').
+        let mut b1 = LoadedPagesBuilder::new(64);
+        // Out-of-order rows touching page 2, page 0, page 3
+        let ops_b1: Vec<(u32, u32, Cell)> = vec![
+            (550, 0, num(999.5)),
+            (10, 0, frm(10.0, "=A1+1")),
+            (11, 2, frm(20.0, "=Sheet2!B2*2")),
+            (11, 2, frm(21.0, "=Sheet2!B3*2")), // duplicate within same chunk (last wins)
+            (800, 5, frm(5.0, "=SUM(A1:A5)")),
+            (800, 5, num(42.0)),                // formula overwritten by plain number in same chunk
+            (260, 16_383, txt("FarText")),
+        ];
+        for (r, c, cell) in ops_b1 {
+            b1.set(r, c, cell.clone());
+            ref_store.set(r, c, cell);
+        }
+        assert!(store.install_loaded_pages(b1.finish()));
+        assert_eq!(store.formula_count.get(), Some(&2));
+        assert!(store.has_formulas());
+        assert_eq!(store.len(), ref_store.len());
+        assert_eq!(store.used_bounds(), ref_store.used_bounds());
+
+        // 3) Second overlapping chunk overwrites a formula with a plain value and adds another formula.
+        let mut b2 = LoadedPagesBuilder::new(16);
+        let ops_b2: Vec<(u32, u32, Cell)> = vec![
+            (10, 0, num(123.0)),                // overwrites formula at (10,0) across chunks
+            (11, 2, txt("ReplacedFormula")),    // overwrites last formula on page 0
+            (900, 4, frm(7.0, "=1+6")),         // disjoint new page with formula
+        ];
+        for (r, c, cell) in ops_b2 {
+            b2.set(r, c, cell.clone());
+            ref_store.set(r, c, cell);
+        }
+        assert!(store.install_loaded_pages(b2.finish()));
+        assert_eq!(store.formula_count.get(), Some(&1));
+        assert_eq!(store.formula_count(), 1);
+        assert_eq!(store.len(), ref_store.len());
+        assert_eq!(store.used_bounds(), ref_store.used_bounds());
+
+        // Bit-for-bit equivalence across every occupied cell.
+        let got: Vec<_> = store
+            .iter()
+            .map(|(k, c)| (k, c.into_owned()))
+            .collect();
+        let want: Vec<_> = ref_store
+            .iter()
+            .map(|(k, c)| (k, c.into_owned()))
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(
+            store.get_f64(300, 16_383).unwrap().to_bits(),
+            (-0.0_f64).to_bits()
+        );
+
+        // 4) LoadedStylesBuilder + CellStyles::install_loaded_pages: uniform compression,
+        //    Arc sharing across columns, sparse, far XFD, duplicates, and overlap merges.
+        let mut sb0 = LoadedStylesBuilder::new(256);
+        let mut ref_styles = CellStyles::default();
+        for r in 0..256u32 {
+            for c in [0u32, 1u32] {
+                sb0.set(CellRef::new(r, c), 7);
+                ref_styles.insert(CellRef::new(r, c), 7);
+            }
+            if r % 5 == 0 {
+                sb0.set(CellRef::new(r, 2), (r % 13) as u16 + 1);
+                ref_styles.insert(CellRef::new(r, 2), (r % 13) as u16 + 1);
+            }
+        }
+        sb0.set(CellRef::new(500, 16_383), 9);
+        ref_styles.insert(CellRef::new(500, 16_383), 9);
+
+        let mut styles = CellStyles::default();
+        let pages0 = sb0.finish();
+        // Uniform columns 0 and 1 on page 0 share a single Arc<StyleColumn::Uniform(7)>.
+        assert!(Arc::ptr_eq(
+            pages0[0].page.get_col(0).unwrap(),
+            pages0[0].page.get_col(1).unwrap()
+        ));
+        styles.install_loaded_pages(pages0);
+        assert_eq!(styles.uniform_page_count(), 2);
+        assert_eq!(styles.len(), ref_styles.len());
+        assert_eq!(styles, ref_styles);
+
+        // Overlapping chunk: sparse overwrite into uniform col 0, uniform overwrite over sparse col 2,
+        // out-of-order + duplicate inside chunk.
+        let mut sb1 = LoadedStylesBuilder::new(256);
+        sb1.set(CellRef::new(10, 0), 3);
+        sb1.set(CellRef::new(10, 0), 4); // duplicate last wins
+        sb1.set(CellRef::new(2, 0), 8);  // out-of-order before 10
+        ref_styles.insert(CellRef::new(10, 0), 3);
+        ref_styles.insert(CellRef::new(10, 0), 4);
+        ref_styles.insert(CellRef::new(2, 0), 8);
+        for r in 0..256u32 {
+            sb1.set(CellRef::new(r, 2), 11);
+            ref_styles.insert(CellRef::new(r, 2), 11);
+        }
+        styles.install_loaded_pages(sb1.finish());
+        assert_eq!(styles.len(), ref_styles.len());
+        assert_eq!(styles, ref_styles);
+        assert_eq!(styles.get(&CellRef::new(10, 0)), Some(&4));
+        assert_eq!(styles.get(&CellRef::new(2, 0)), Some(&8));
+        assert_eq!(styles.get(&CellRef::new(255, 2)), Some(&11));
+        assert_eq!(styles.get(&CellRef::new(500, 16_383)), Some(&9));
     }
 }
