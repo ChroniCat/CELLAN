@@ -102,7 +102,16 @@ unsafe extern "C" {
 }
 
 #[inline]
+pub(crate) fn ensure_worker_heap_collect_hook() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        sheetcore::formula::set_worker_idle_hook(collect_current_thread_heap);
+    });
+}
+
+#[inline]
 pub(crate) fn collect_current_thread_heap() {
+    ensure_worker_heap_collect_hook();
     #[cfg(all(windows, not(debug_assertions)))]
     unsafe {
         mi_collect(true);
@@ -111,6 +120,7 @@ pub(crate) fn collect_current_thread_heap() {
 
 #[inline]
 pub(crate) fn collect_current_thread_heap_light() {
+    ensure_worker_heap_collect_hook();
     #[cfg(all(windows, not(debug_assertions)))]
     unsafe {
         mi_collect(false);
@@ -132,6 +142,17 @@ impl Drop for CollectHeapOnDrop {
     fn drop(&mut self) {
         collect_current_thread_heap();
         sheetcore::formula::request_worker_heap_collect();
+    }
+}
+
+/// Lightweight RAII guard that runs `collect_current_thread_heap()` (`mi_collect(true)` on
+/// Windows release) when a spawned worker thread exits or unwinds, reclaiming thread-local and
+/// abandoned mimalloc segments without spuriously waking formula pool workers.
+pub(crate) struct CollectThreadHeapGuard;
+
+impl Drop for CollectThreadHeapGuard {
+    fn drop(&mut self) {
+        collect_current_thread_heap();
     }
 }
 
@@ -274,6 +295,8 @@ fn set_background_thread_priority() {
 #[cfg(test)]
 pub(crate) static DISPOSED_LARGE_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
+pub(crate) static DISPOSED_BASE_PACKAGE_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
 pub(crate) static DISPOSED_LARGE_DEPS: AtomicUsize = AtomicUsize::new(0);
 
 // Cached formula results can replace a large audit snapshot during first paint.
@@ -326,9 +349,18 @@ pub(crate) fn drop_large_sheets_and_collect(sheets: Vec<sheetcore::Sheet>) {
 #[inline]
 pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
     let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
-    if total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS {
+    let is_large = total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS;
+    let has_base_package = wb.base_package.is_some();
+    if is_large || has_base_package {
         #[cfg(test)]
-        DISPOSED_LARGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+        {
+            if is_large {
+                DISPOSED_LARGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+            }
+            if has_base_package {
+                DISPOSED_BASE_PACKAGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         dispose_large(Box::new(wb));
     }
 }
@@ -336,9 +368,18 @@ pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
 #[inline]
 pub(crate) fn drop_large_boxed_workbook_and_collect(wb: Box<Workbook>) {
     let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
-    if total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS {
+    let is_large = total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS;
+    let has_base_package = wb.base_package.is_some();
+    if is_large || has_base_package {
         #[cfg(test)]
-        DISPOSED_LARGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+        {
+            if is_large {
+                DISPOSED_LARGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+            }
+            if has_base_package {
+                DISPOSED_BASE_PACKAGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         dispose_large(wb);
     }
 }
@@ -3420,5 +3461,59 @@ mod tests {
             "apply_recalculated_workbook must offload large displaced sheets off the UI thread"
         );
         assert_eq!(live.sheets[0].value(0, 1), Value::Number(42.0));
+    }
+
+    #[test]
+    fn small_workbook_with_base_package_is_offloaded_without_inflating_large_counter() {
+        let env = crate::test_env::TestEnv::new("base-package-bg-dispose");
+        let make_small_with_pkg = |tag: &str| {
+            let dir = env.path(&format!("cellan-workbook-{tag}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("base.xlsx");
+            std::fs::write(&file, b"PK\x03\x04dummy").unwrap();
+            let pkg = sheetcore::model::BasePackage::retained_temp(file.clone());
+            let weak = Arc::downgrade(&pkg);
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(1.0),
+                    formula: None,
+                },
+            );
+            wb.base_package = Some(pkg);
+            (wb, weak, dir)
+        };
+
+        let (wb1, weak1, dir1) = make_small_with_pkg("owned");
+        let (wb2, weak2, dir2) = make_small_with_pkg("boxed");
+        let large_before = DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        let pkg_before = DISPOSED_BASE_PACKAGE_WORKBOOKS.load(Ordering::Relaxed);
+
+        drop_large_workbook_and_collect(wb1);
+        drop_large_boxed_workbook_and_collect(Box::new(wb2));
+
+        let large_after = DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        let pkg_after = DISPOSED_BASE_PACKAGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(
+            pkg_after >= pkg_before + 2,
+            "small workbooks with base_package must be offloaded to background disposal"
+        );
+        assert_eq!(
+            large_after, large_before,
+            "small base_package workbooks must not inflate DISPOSED_LARGE_WORKBOOKS"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (weak1.strong_count() > 0 || weak2.strong_count() > 0 || dir1.exists() || dir2.exists())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(weak1.strong_count(), 0);
+        assert_eq!(weak2.strong_count(), 0);
+        assert!(!dir1.exists(), "background disposal must clean temp base_package dir");
+        assert!(!dir2.exists(), "background disposal must clean boxed base_package dir");
     }
 }
