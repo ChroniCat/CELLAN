@@ -2377,3 +2377,365 @@ fn parallel_plan_single_lookup_mixed_vlookup_sumifs_and_chains_match_serial() {
         );
     }
 }
+
+#[test]
+fn xlookup_binary_search_dense_and_filtered_matches_linear_across_modes() {
+    let mut wb = Workbook::new_blank();
+    let n = 400u32;
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..n {
+            // Col A: ascending dense numbers (0, 10, 20, ...)
+            sh.set(r, 0, Cell { value: Value::Number((r * 10) as f64), formula: None });
+            // Col B: descending dense numbers
+            sh.set(r, 1, Cell { value: Value::Number(((n - 1 - r) * 10) as f64), formula: None });
+            // Col C: ascending numbers with embedded #DIV/0! error cells (filtered positions)
+            let c_val = if r % 50 == 25 {
+                Value::Error(ErrKind::Div0)
+            } else {
+                Value::Number((r * 10) as f64)
+            };
+            sh.set(r, 2, Cell { value: c_val, formula: None });
+            // Col D: return payload
+            sh.set(r, 3, Cell { value: Value::Number((r * 100 + 7) as f64), formula: None });
+        }
+    }
+    let queries = [
+        ("=XLOOKUP(1500, A1:A400, D1:D400, -1, 0, 2)", Value::Number(15007.0)),
+        ("=XLOOKUP(1505, A1:A400, D1:D400, -1, 0, 2)", Value::Number(-1.0)),
+        ("=XLOOKUP(1505, A1:A400, D1:D400, -1, -1, 2)", Value::Number(15007.0)),
+        ("=XLOOKUP(1505, A1:A400, D1:D400, -1, 1, 2)", Value::Number(15107.0)),
+        ("=XMATCH(1500, A1:A400, 0, 2)", Value::Number(151.0)),
+        ("=XLOOKUP(1500, B1:B400, D1:D400, -1, 0, -2)", Value::Number(24907.0)),
+        ("=XLOOKUP(1505, B1:B400, D1:D400, -1, -1, -2)", Value::Number(24907.0)),
+        ("=XLOOKUP(1505, B1:B400, D1:D400, -1, 1, -2)", Value::Number(24807.0)),
+        ("=XMATCH(1500, B1:B400, 0, -2)", Value::Number(250.0)),
+        // Filtered (error-containing) column C: row 25 is #DIV/0!, row 24=240, row 26=260
+        ("=XLOOKUP(250, C1:C400, D1:D400, -1, 0, 2)", Value::Number(-1.0)),
+        ("=XLOOKUP(250, C1:C400, D1:D400, -1, -1, 2)", Value::Number(2407.0)),
+        ("=XLOOKUP(250, C1:C400, D1:D400, -1, 1, 2)", Value::Number(2607.0)),
+        ("=XLOOKUP(260, C1:C400, D1:D400, -1, 0, 2)", Value::Number(2607.0)),
+        // Full-column A:A with cropped empty tail
+        ("=XLOOKUP(3990, A:A, D:D, -1, 0, 2)", Value::Number(39907.0)),
+    ];
+    for (idx, (f, _)) in queries.iter().enumerate() {
+        wb.sheet_mut(0).set(idx as u32, 5, Cell { value: Value::Empty, formula: Some((*f).into()) });
+    }
+    super::recalc_all_force(&mut wb);
+    for (idx, (f, expected)) in queries.iter().enumerate() {
+        assert_eq!(wb.sheet(0).value(idx as u32, 5), *expected, "binary search mismatch for {f}");
+    }
+    let deps = deps::Deps::build_after_recalc(&wb);
+    wb.sheet_mut(0).set(150, 3, Cell { value: Value::Number(888_888.0), formula: None });
+    let evals = super::recalc_dirty(&mut wb, &deps, &[(0, 150, 3)]);
+    assert!(evals > 0);
+    assert_eq!(wb.sheet(0).value(0, 5), Value::Number(888_888.0));
+    assert_eq!(wb.sheet(0).value(2, 5), Value::Number(888_888.0));
+}
+
+#[test]
+fn expanding_range_exact_lookups_match_linear_for_xlookup_vlookup_and_match() {
+    let mut wb = Workbook::new_blank();
+    let rows = 360u32;
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..rows {
+            // Mix repeating keys, case variants, numeric 0, and occasional blank keys.
+            let key_val = match r % 30 {
+                0 => Value::Empty,
+                1 => Value::Number(0.0),
+                k if k % 2 == 0 => Value::Text(format!("K-{:02}", k).into()),
+                k => Value::Text(format!("k-{:02}", k).into()),
+            };
+            sh.set(r, 0, Cell { value: key_val, formula: None });
+            sh.set(r, 1, Cell { value: Value::Number((r + 1) as f64 * 10.0), formula: None });
+            if r >= 1 {
+                let row_num = r + 1;
+                let prev = r;
+                sh.set(
+                    r,
+                    2,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=XLOOKUP(A{row_num},$A$1:A{prev},$B$1:B{prev},\"NEW\",0,-1)").into()),
+                    },
+                );
+                sh.set(
+                    r,
+                    3,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=XLOOKUP(A{row_num},$A$1:A{prev},$B$1:B{prev},\"NEW\",0,1)").into()),
+                    },
+                );
+                sh.set(
+                    r,
+                    4,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=IFERROR(VLOOKUP(A{row_num},$A$1:B{prev},2,FALSE),\"NEW\")").into()),
+                    },
+                );
+                sh.set(
+                    r,
+                    5,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=IFERROR(MATCH(A{row_num},$A$1:A{prev},0),0)").into()),
+                    },
+                );
+            }
+        }
+    }
+    super::recalc_all_force(&mut wb);
+    let check_all = |wb: &Workbook| {
+        let sh = wb.sheet(0);
+        for r in 1..rows {
+            let key = sh.value(r, 0);
+            let mut first_modern = None;
+            let mut last_modern = None;
+            let mut first_legacy = None;
+            for p in 0..r {
+                let cand = sh.value(p, 0);
+                let modern_eq = match (&key, &cand) {
+                    (Value::Empty, Value::Empty) => true,
+                    (Value::Number(a), Value::Number(b)) => a == b,
+                    (Value::Text(a), Value::Text(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                };
+                if modern_eq {
+                    if first_modern.is_none() {
+                        first_modern = Some(p);
+                    }
+                    last_modern = Some(p);
+                }
+                let legacy_eq = match (&key, &cand) {
+                    (Value::Empty, Value::Number(b)) => *b == 0.0,
+                    (Value::Number(a), Value::Number(b)) => a == b,
+                    (Value::Text(a), Value::Text(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                };
+                if legacy_eq && first_legacy.is_none() {
+                    first_legacy = Some(p);
+                }
+            }
+            let exp_rev = last_modern.map_or(Value::Text("NEW".into()), |p| sh.value(p, 1));
+            let exp_fwd = first_modern.map_or(Value::Text("NEW".into()), |p| sh.value(p, 1));
+            let exp_vl = first_legacy.map_or(Value::Text("NEW".into()), |p| sh.value(p, 1));
+            let exp_m = first_legacy.map_or(Value::Number(0.0), |p| Value::Number((p + 1) as f64));
+            assert_eq!(sh.value(r, 2), exp_rev, "XLOOKUP reverse expanding mismatch at row {r}");
+            assert_eq!(sh.value(r, 3), exp_fwd, "XLOOKUP forward expanding mismatch at row {r}");
+            assert_eq!(sh.value(r, 4), exp_vl, "VLOOKUP expanding mismatch at row {r}");
+            assert_eq!(sh.value(r, 5), exp_m, "MATCH expanding mismatch at row {r}");
+        }
+    };
+    check_all(&wb);
+
+    // Edit key & value at row 10 and verify incremental dirty recalc matches linear ground truth.
+    let deps = deps::Deps::build_after_recalc(&wb);
+    wb.sheet_mut(0).set(10, 0, Cell { value: Value::Text("K-04".into()), formula: None });
+    wb.sheet_mut(0).set(10, 1, Cell { value: Value::Number(999_999.0), formula: None });
+    super::recalc_dirty(&mut wb, &deps, &[(0, 10, 0), (0, 10, 1)]);
+    check_all(&wb);
+}
+
+#[test]
+fn bool_mul_wrapped_column_and_computed_return_lookups_match_generic() {
+    let mut wb = Workbook::new_blank();
+    let mut src = crate::Sheet::new("Src");
+    let rows = 120u32;
+    for r in 0..rows {
+        let dept = if r % 3 == 0 { "FIN" } else if r % 3 == 1 { "OPS" } else { "ENG" };
+        // Col A: dept (with a duplicate pair and one error cell at row 55)
+        if r == 55 {
+            src.set(r, 0, Cell { value: Value::Error(ErrKind::Div0), formula: None });
+        } else {
+            src.set(r, 0, Cell { value: Value::Text(dept.into()), formula: None });
+        }
+        // Col B: code (padded spaces + mixed case for TRIM/UPPER/LEFT/MID/CLEAN tests)
+        let code = if r == 40 {
+            format!("  Sku-0040\u{0007}  ")
+        } else {
+            format!("  SKU-{:04}  ", r % 60)
+        };
+        src.set(r, 1, Cell { value: Value::Text(code.into()), formula: None });
+        // Col C: numeric metric (row 12 has 0.1 + 0.2 float ULP test)
+        let metric = if r == 12 { 0.1_f64 + 0.2_f64 } else { (r as f64) * 5.0 };
+        src.set(r, 2, Cell { value: Value::Number(metric), formula: None });
+        // Col D: return payload
+        src.set(r, 3, Cell { value: Value::Number((r as f64) * 100.0 + 1.0), formula: None });
+        // Col E: numeric text for VALUE() test
+        src.set(r, 4, Cell { value: Value::Text(format!("{}", 1000 + r).into()), formula: None });
+        // Col F: clean code for exact bool_mul (r % 60 so row 10 and row 70 share pair ("OPS", "C-10"))
+        src.set(r, 5, Cell { value: Value::Text(format!("C-{:02}", r % 60).into()), formula: None });
+    }
+    wb.sheets.push(src);
+
+    // Report sheet formulas covering every new fast path and edge case
+    let cases: &[(&str, Value)] = &[
+        // 1. Boolean multiplication XLOOKUP forward & reverse
+        ("=XLOOKUP(1,(Src!A:A=\"OPS\")*(Src!F:F=\"C-10\"),Src!D:D,\"MISS\",0,1)", Value::Number(1001.0)),
+        ("=XLOOKUP(1,(Src!A:A=\"OPS\")*(Src!F:F=\"C-10\"),Src!D:D,\"MISS\",0,-1)", Value::Number(7001.0)),
+        // 2. Mixed Eq + inequality predicate
+        ("=XLOOKUP(1,(Src!A:A=\"OPS\")*(Src!F:F=\"C-10\")*(Src!C:C>100),Src!D:D,\"MISS\",0,1)", Value::Number(7001.0)),
+        // 3. Single comparison: TRUE matches, Number(1) must NOT match Bool (returns MISS), -- coerces to 1
+        ("=XLOOKUP(TRUE,Src!F:F=\"C-10\",Src!D:D,\"MISS\",0,1)", Value::Number(1001.0)),
+        ("=XLOOKUP(1,Src!F:F=\"C-10\",Src!D:D,\"MISS\",0,1)", Value::Text("MISS".into())),
+        ("=XLOOKUP(1,--(Src!F:F=\"C-10\"),Src!D:D,\"MISS\",0,1)", Value::Number(1001.0)),
+        // 4. Float ULP tolerance in bool-mul equality (`0.1+0.2 = 0.3` at row 12)
+        ("=XLOOKUP(1,(Src!A:A=\"FIN\")*(Src!C:C=0.3),Src!D:D,\"MISS\",0,1)", Value::Number(1201.0)),
+        // 5. Error row in Src!A56 (#DIV/0!) is safely skipped (finds row 115 = 11501, or MISS if only row)
+        ("=XLOOKUP(1,(Src!A:A=\"OPS\")*(Src!F:F=\"C-55\"),Src!D:D,\"MISS\",0,1)", Value::Number(11501.0)),
+        ("=XLOOKUP(1,(Src!A:A=\"OPS\")*(Src!C:C=275),Src!D:D,\"MISS\",0,1)", Value::Text("MISS".into())),
+        // 5b. Blank-tail matching predicates (`A=""` and `C=0` both match Empty rows 120..124)
+        ("=XMATCH(1,(Src!A1:A125=\"\")*(Src!C1:C125=0),0,1)", Value::Number(121.0)),
+        ("=XMATCH(1,(Src!A1:A125=\"\")*(Src!C1:C125=0),0,-1)", Value::Number(125.0)),
+        // 6. XMATCH & INDEX+MATCH with bool-mul
+        ("=XMATCH(1,(Src!A:A=\"OPS\")*(Src!F:F=\"C-10\"),0,1)", Value::Number(11.0)),
+        ("=XMATCH(1,(Src!A:A=\"OPS\")*(Src!F:F=\"C-10\"),0,-1)", Value::Number(71.0)),
+        ("=INDEX(Src!D:D,MATCH(1,(Src!A:A=\"OPS\")*(Src!F:F=\"C-10\"),0))", Value::Number(1001.0)),
+        // 7. LOOKUP(1, 0/(...), C:C) and LOOKUP(2, 1/(...), C:C) return LAST matching row
+        ("=LOOKUP(1,0/((Src!A:A=\"OPS\")*(Src!F:F=\"C-10\")),Src!D:D)", Value::Number(7001.0)),
+        ("=LOOKUP(2,1/((Src!A:A=\"OPS\")*(Src!F:F=\"C-10\")),Src!D:D)", Value::Number(7001.0)),
+        ("=LOOKUP(1,0/(Src!F:F=\"C-10\"),Src!D:D)", Value::Number(7001.0)),
+        // 8. Wrapped lookup columns: TRIM, CLEAN, UPPER, LOWER, VALUE, TEXT, LEFT, RIGHT, MID, + concat
+        ("=XLOOKUP(\"SKU-0010\",TRIM(Src!B:B),Src!D:D,\"MISS\",0,1)", Value::Number(1001.0)),
+        ("=XLOOKUP(\"SKU-0010\",TRIM(Src!B:B),Src!D:D,\"MISS\",0,-1)", Value::Number(7001.0)),
+        ("=XLOOKUP(\"  Sku-0040  \",CLEAN(Src!B:B),Src!D:D,\"MISS\",0,1)", Value::Number(4001.0)),
+        ("=XLOOKUP(\"  SKU-0015  \",UPPER(Src!B:B),Src!D:D,\"MISS\",0,1)", Value::Number(1501.0)),
+        ("=XLOOKUP(\"  sku-0015  \",LOWER(Src!B:B),Src!D:D,\"MISS\",0,1)", Value::Number(1501.0)),
+        ("=XLOOKUP(1042,VALUE(Src!E:E),Src!D:D,\"MISS\",0,1)", Value::Number(4201.0)),
+        ("=XLOOKUP(\"0050\",TEXT(Src!C:C,\"0000\"),Src!D:D,\"MISS\",0,1)", Value::Number(1001.0)),
+        ("=XLOOKUP(\"  SKU-0020\",LEFT(Src!B:B,10),Src!D:D,\"MISS\",0,1)", Value::Number(2001.0)),
+        ("=XLOOKUP(\"0021  \",RIGHT(Src!B:B,6),Src!D:D,\"MISS\",0,1)", Value::Number(2101.0)),
+        ("=XLOOKUP(\"SKU-0022\",MID(Src!B:B,3,8),Src!D:D,\"MISS\",0,1)", Value::Number(2201.0)),
+        ("=XLOOKUP(\"OPS-SKU-0010\",Src!A:A&\"-\"&TRIM(Src!B:B),Src!D:D,\"MISS\",0,1)", Value::Number(1001.0)),
+        ("=MATCH(\"SKU-0010\",TRIM(Src!B:B),0)", Value::Number(11.0)),
+        // 9. Computed elementwise binary return_array (O(1) cell eval on match + miss)
+        ("=XLOOKUP(\"C-10\",Src!F:F,Src!C:C+Src!D:D,\"MISS\")", Value::Number(50.0 + 1001.0)),
+        ("=XLOOKUP(\"C-10\",Src!F:F,Src!D:D*2,\"MISS\")", Value::Number(2002.0)),
+        ("=XLOOKUP(\"NOPE\",Src!F:F,Src!C:C+Src!D:D,\"MISS\")", Value::Text("MISS".into())),
+        ("=XLOOKUP(\"C-10\",Src!F:F,Src!A:A&\":\"&Src!F:F,\"MISS\")", Value::Text("OPS:C-10".into())),
+    ];
+    for (idx, (f, _)) in cases.iter().enumerate() {
+        wb.sheet_mut(0).set(idx as u32, 0, Cell { value: Value::Empty, formula: Some((*f).into()) });
+    }
+    super::recalc_all_force(&mut wb);
+    for (idx, (f, expected)) in cases.iter().enumerate() {
+        assert_eq!(wb.sheet(0).value(idx as u32, 0), *expected, "mismatch for {f}");
+    }
+
+    // Mutate source row 10 (`Src!D11`, `Src!B11`) and verify incremental dirty recalc updates caches.
+    let deps = deps::Deps::build_after_recalc(&wb);
+    wb.sheet_mut(1).set(10, 3, Cell { value: Value::Number(55_555.0), formula: None });
+    wb.sheet_mut(1).set(10, 1, Cell { value: Value::Text("   SKU-9999   ".into()), formula: None });
+    super::recalc_dirty(&mut wb, &deps, &[(1, 10, 3), (1, 10, 1)]);
+    assert_eq!(wb.sheet(0).value(0, 0), Value::Number(55_555.0));
+    assert_eq!(wb.sheet(0).value(17, 0), Value::Number(7001.0), "TRIM cache must invalidate after editing Src!B11");
+    assert_eq!(wb.sheet(0).value(29, 0), Value::Number(50.0 + 55_555.0), "computed binary return_array must refresh");
+}
+
+#[test]
+fn batch_multicol_spill_in_place_updates_and_unique_key_wildcards_match_exact() {
+    // Part A: Batch multi-column spilling XLOOKUP (in-place same-shape fast path + obstruction/recovery)
+    let mut wb = Workbook::new_blank();
+    let mut src = crate::Sheet::new("Src");
+    let n = 300u32;
+    for r in 0..n {
+        src.set(r, 0, Cell { value: Value::Text(format!("ITEM-{r:05}-TAIL").into()), formula: None });
+        for c in 1..=5u32 {
+            src.set(r, c, Cell { value: Value::Number((r * 10 + c) as f64), formula: None });
+        }
+    }
+    wb.sheets.push(src);
+
+    for r in 0..n {
+        wb.sheet_mut(0).set(r, 0, Cell { value: Value::Text(format!("ITEM-{r:05}-TAIL").into()), formula: None });
+        wb.sheet_mut(0).set(
+            r,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("=XLOOKUP(A{},Src!$A$1:$A${n},Src!$B$1:$F${n})", r + 1).into()),
+            },
+        );
+        // Downstream reader consuming spilled tail cells B..F
+        wb.sheet_mut(0).set(
+            r,
+            6,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("=SUM(B{}:F{})", r + 1, r + 1).into()),
+            },
+        );
+    }
+    super::recalc_all_force(&mut wb);
+    let expected_sum_10 = (1..=5).map(|c| (10 * 10 + c) as f64).sum::<f64>();
+    assert_eq!(wb.sheet(0).value(10, 6), Value::Number(expected_sum_10));
+    assert_eq!(wb.sheet(0).spill_shapes.len(), n as usize);
+    assert_eq!(wb.sheet(0).spilled.len(), (n * 4) as usize);
+
+    // 1. Same-shape in-place dirty update: edit 1 source cell, verify tail & downstream SUM update.
+    let deps = deps::Deps::build_after_recalc(&wb);
+    wb.sheet_mut(1).set(10, 4, Cell { value: Value::Number(9_000.0), formula: None });
+    super::recalc_dirty(&mut wb, &deps, &[(1, 10, 4)]);
+    assert_eq!(wb.sheet(0).value(10, 4), Value::Number(9_000.0));
+    assert_eq!(
+        wb.sheet(0).value(10, 6),
+        Value::Number(expected_sum_10 - 104.0 + 9_000.0),
+        "downstream SUM over spilled tail cells must refresh on in-place spill update"
+    );
+
+    // 2. Obstruction with literal causes #SPILL!, clearing restores full 1x5 spill.
+    wb.sheet_mut(0).set(20, 3, Cell { value: Value::Text("BLOCK".into()), formula: None });
+    wb.sheet_mut(0).spilled.remove(&crate::CellRef::new(20, 3));
+    let deps2 = deps::Deps::build_after_recalc(&wb);
+    super::recalc_dirty(&mut wb, &deps2, &[(0, 20, 3)]);
+    assert_eq!(wb.sheet(0).value(20, 1), Value::Error(ErrKind::Spill));
+    wb.sheet_mut(0).set(20, 3, Cell::default());
+    super::recalc_dirty(&mut wb, &deps2, &[(0, 20, 3)]);
+    assert_eq!(wb.sheet(0).value(20, 1), Value::Number(201.0));
+    assert_eq!(wb.sheet(0).value(20, 5), Value::Number(205.0));
+
+    // Part B: High-cardinality unique-key wildcards (prefix, prefix+wild, suffix, contains, escaped, reverse, edit invalidation)
+    let mut wb_w = Workbook::new_blank();
+    {
+        let sh = wb_w.sheet_mut(0);
+        for r in 0..320u32 {
+            let s = match r {
+                100 => "PRE*LITERAL-100".to_owned(),
+                200 => "ΟΣ-GREEK-200".to_owned(),
+                _ => format!("ACC-{r:04}-END"),
+            };
+            sh.set(r, 0, Cell { value: Value::Text(s.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number((r + 1) as f64), formula: None });
+        }
+        let w_cases = [
+            ("=VLOOKUP(\"ACC-0123*\",$A$1:$B$320,2,FALSE)", Value::Number(124.0)),
+            ("=XLOOKUP(\"ACC-012*\",$A$1:$A$320,$B$1:$B$320,-1,2,1)", Value::Number(121.0)),
+            ("=XLOOKUP(\"ACC-012*\",$A$1:$A$320,$B$1:$B$320,-1,2,-1)", Value::Number(130.0)),
+            ("=XLOOKUP(\"*-0299-END\",$A$1:$A$320,$B$1:$B$320,-1,2,1)", Value::Number(300.0)),
+            ("=XLOOKUP(\"*0250*\",$A$1:$A$320,$B$1:$B$320,-1,2,1)", Value::Number(251.0)),
+            ("=XLOOKUP(\"ACC-012?-END\",$A$1:$A$320,$B$1:$B$320,-1,2,-1)", Value::Number(130.0)),
+            ("=XLOOKUP(\"PRE~*LITERAL-100\",$A$1:$A$320,$B$1:$B$320,-1,2,1)", Value::Number(101.0)),
+            ("=XLOOKUP(\"*ς-greek*\",$A$1:$A$320,$B$1:$B$320,-1,2,1)", Value::Number(201.0)),
+        ];
+        for (i, (f, _)) in w_cases.iter().enumerate() {
+            sh.set(i as u32, 3, Cell { value: Value::Empty, formula: Some((*f).into()) });
+        }
+    }
+    super::recalc_all_force(&mut wb_w);
+    let expected_w = [124.0, 121.0, 130.0, 300.0, 251.0, 130.0, 101.0, 201.0];
+    for (i, exp) in expected_w.iter().enumerate() {
+        assert_eq!(wb_w.sheet(0).value(i as u32, 3), Value::Number(*exp), "wildcard case {i} failed");
+    }
+    // Edit row 120 so "ACC-0120-END" becomes "ZZZ-0120-END" -> sorted_texts overlay must update!
+    let deps_w = deps::Deps::build_after_recalc(&wb_w);
+    wb_w.sheet_mut(0).set(120, 0, Cell { value: Value::Text("ZZZ-0120-END".into()), formula: None });
+    super::recalc_dirty(&mut wb_w, &deps_w, &[(0, 120, 0)]);
+    assert_eq!(
+        wb_w.sheet(0).value(1, 3),
+        Value::Number(122.0),
+        "prefix wildcard must reflect edited row after sorted_texts invalidation"
+    );
+}

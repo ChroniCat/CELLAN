@@ -268,6 +268,164 @@ pub(crate) struct LookupNarrowing<'a> {
     pub offset: i64,
     /// `true` for `VLOOKUP` (narrow columns), `false` for `HLOOKUP` (narrow rows).
     pub vertical: bool,
+    /// `true` if `args[2]` folded a position/layout function (`COLUMN`/`COLUMNS`/`ROW`/`ROWS`),
+    /// so callers must mark the formula structurally sensitive while skipping value deps on `args[2]`.
+    pub uses_pos_fn: bool,
+}
+
+/// Evaluate a static integer `VLOOKUP`/`HLOOKUP` index expression.
+///
+/// Returns `(index_value, uses_position_fn)`.
+/// When `cell_shift` is `None`, only shift-invariant expressions are folded (safe for
+/// template-wide `TemplateRefSummary::Simple` caching across arbitrary fill offsets).
+/// When `cell_shift` is `Some((cur_row, cur_col, dr, dc))`, cell-position functions such as
+/// `COLUMN()`, `COLUMN(B1)`, `COLUMNS($A$1:B1)`, `ROW()`, `ROW(A2)`, `ROWS($A$1:A2)` and
+/// `+/-` integer arithmetic are also folded for that exact cell.
+fn eval_static_lookup_index(
+    node: &Node,
+    cell_shift: Option<(u32, u32, i64, i64)>,
+) -> Option<(i64, bool)> {
+    match node {
+        Node::Number(n) => (n.is_finite()
+            && n.fract() == 0.0
+            && *n >= (i64::MIN as f64)
+            && *n <= (i64::MAX as f64))
+            .then_some((*n as i64, false)),
+        Node::Unary(true, inner) => {
+            let (v, p) = eval_static_lookup_index(inner, cell_shift)?;
+            Some((v.checked_neg()?, p))
+        }
+        Node::Unary(false, inner) => eval_static_lookup_index(inner, cell_shift),
+        Node::Binary(op, l, r) => {
+            let (lv, lp) = eval_static_lookup_index(l, cell_shift)?;
+            let (rv, rp) = eval_static_lookup_index(r, cell_shift)?;
+            let val = match op {
+                super::BinOp::Add | super::BinOp::FinalAdd => lv.checked_add(rv)?,
+                super::BinOp::Sub | super::BinOp::FinalSub => lv.checked_sub(rv)?,
+                _ => return None,
+            };
+            Some((val, lp || rp))
+        }
+        Node::Func(f, items)
+            if f.id() == super::FuncId::InternalBinChain
+                && items.len() >= 3
+                && items.len() % 2 == 1 =>
+        {
+            let (mut acc, mut uses_pos) = eval_static_lookup_index(&items[0], cell_shift)?;
+            let mut i = 1usize;
+            while i + 1 < items.len() {
+                let (rv, rp) = eval_static_lookup_index(&items[i + 1], cell_shift)?;
+                acc = match super::binop_from_node(&items[i]) {
+                    Some(super::BinOp::Add | super::BinOp::FinalAdd) => acc.checked_add(rv)?,
+                    Some(super::BinOp::Sub | super::BinOp::FinalSub) => acc.checked_sub(rv)?,
+                    _ => return None,
+                };
+                uses_pos |= rp;
+                i += 2;
+            }
+            Some((acc, uses_pos))
+        }
+        Node::Func(f, items) => match f.id() {
+            super::FuncId::Column => match items.as_slice() {
+                [] => cell_shift.map(|(_, cur_col, _, _)| (i64::from(cur_col) + 1, true)),
+                [Node::Ref(r)] if r.book.is_none() && r.sheet.is_none() && r.sheet2.is_none() => {
+                    if r.col_abs {
+                        (r.col >= 0).then_some((r.col + 1, true))
+                    } else {
+                        let (_, _, _, dc) = cell_shift?;
+                        let c = r.col + dc;
+                        (c >= 0).then_some((c + 1, true))
+                    }
+                }
+                _ => None,
+            },
+            super::FuncId::Row => match items.as_slice() {
+                [] => cell_shift.map(|(cur_row, _, _, _)| (i64::from(cur_row) + 1, true)),
+                [Node::Ref(r)] if r.book.is_none() && r.sheet.is_none() && r.sheet2.is_none() => {
+                    if r.row_abs {
+                        (r.row >= 0).then_some((r.row + 1, true))
+                    } else {
+                        let (_, _, dr, _) = cell_shift?;
+                        let rr = r.row + dr;
+                        (rr >= 0).then_some((rr + 1, true))
+                    }
+                }
+                _ => None,
+            },
+            super::FuncId::Columns => match items.as_slice() {
+                [Node::Ref(r)] if r.book.is_none() && r.sheet.is_none() && r.sheet2.is_none() => {
+                    Some((1, true))
+                }
+                [Node::Range(a, b)]
+                    if a.book.is_none()
+                        && b.book.is_none()
+                        && a.sheet.is_none()
+                        && b.sheet.is_none()
+                        && a.sheet2.is_none()
+                        && b.sheet2.is_none() =>
+                {
+                    if a.col_abs == b.col_abs {
+                        (a.col >= 0 && b.col >= 0).then(|| ((b.col - a.col).abs() + 1, true))
+                    } else {
+                        let (_, _, _, dc) = cell_shift?;
+                        let ca = if a.col_abs { a.col } else { a.col + dc };
+                        let cb = if b.col_abs { b.col } else { b.col + dc };
+                        (ca >= 0 && cb >= 0).then(|| ((cb - ca).abs() + 1, true))
+                    }
+                }
+                _ => None,
+            },
+            super::FuncId::Rows => match items.as_slice() {
+                [Node::Ref(r)] if r.book.is_none() && r.sheet.is_none() && r.sheet2.is_none() => {
+                    Some((1, true))
+                }
+                [Node::Range(a, b)]
+                    if a.book.is_none()
+                        && b.book.is_none()
+                        && a.sheet.is_none()
+                        && b.sheet.is_none()
+                        && a.sheet2.is_none()
+                        && b.sheet2.is_none() =>
+                {
+                    if a.row_abs == b.row_abs {
+                        (a.row >= 0 && b.row >= 0).then(|| ((b.row - a.row).abs() + 1, true))
+                    } else {
+                        let (_, _, dr, _) = cell_shift?;
+                        let ra = if a.row_abs { a.row } else { a.row + dr };
+                        let rb = if b.row_abs { b.row } else { b.row + dr };
+                        (ra >= 0 && rb >= 0).then(|| ((rb - ra).abs() + 1, true))
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns `true` when `VLOOKUP`/`HLOOKUP` has a static table and a shift-dependent
+/// `COLUMN`/`COLUMNS`/`ROW`/`ROWS` index expression that can be narrowed cell-specifically
+/// in `deps::Walker` instead of keeping a conservative whole-table `TemplateRefSummary::Simple`.
+fn has_cell_specific_lookup_narrowing(id: super::FuncId, args: &[Node]) -> bool {
+    if !matches!(id, super::FuncId::VLookup | super::FuncId::HLookup) || !(3..=4).contains(&args.len()) {
+        return false;
+    }
+    let Node::Range(a, b) = &args[1] else {
+        return false;
+    };
+    if a.book.is_some() || b.book.is_some() || a.sheet2.is_some() || b.sheet2.is_some() {
+        return false;
+    }
+    if let (Some(sa), Some(sb)) = (a.sheet.as_deref(), b.sheet.as_deref())
+        && !sa.eq_ignore_ascii_case(sb)
+    {
+        return false;
+    }
+    // Only route to `Walker` when the index genuinely depends on cell position (failed
+    // shift-invariant folding `None`, yet folds when given a concrete cell shift).
+    eval_static_lookup_index(&args[2], None).is_none()
+        && eval_static_lookup_index(&args[2], Some((0, 0, 0, 0))).is_some()
 }
 
 pub(crate) fn lookup_narrowing(id: super::FuncId, args: &[Node]) -> Option<LookupNarrowing<'_>> {
@@ -290,10 +448,8 @@ pub(crate) fn lookup_narrowing(id: super::FuncId, args: &[Node]) -> Option<Looku
     {
         return None;
     }
-    let Node::Number(index) = args[2] else {
-        return None;
-    };
-    if !index.is_finite() || index.fract() != 0.0 || index < 1.0 {
+    let (index, uses_pos_fn) = eval_static_lookup_index(&args[2], None)?;
+    if index < 1 {
         return None;
     }
     let (first, last, first_abs, last_abs) = if vertical {
@@ -304,15 +460,74 @@ pub(crate) fn lookup_narrowing(id: super::FuncId, args: &[Node]) -> Option<Looku
     if first_abs != last_abs || first > last || first < 0 {
         return None;
     }
-    let extent = (last - first + 1) as f64;
+    let extent = last - first + 1;
     if index > extent {
         return None;
     }
     Some(LookupNarrowing {
         a,
         b,
-        offset: index as i64 - 1,
+        offset: index - 1,
         vertical,
+        uses_pos_fn,
+    })
+}
+
+pub(crate) fn lookup_narrowing_at(
+    id: super::FuncId,
+    args: &[Node],
+    cur_row: u32,
+    cur_col: u32,
+    dr: i64,
+    dc: i64,
+) -> Option<LookupNarrowing<'_>> {
+    let vertical = match id {
+        super::FuncId::VLookup => true,
+        super::FuncId::HLookup => false,
+        _ => return None,
+    };
+    if !(3..=4).contains(&args.len()) {
+        return None;
+    }
+    let Node::Range(a, b) = &args[1] else {
+        return None;
+    };
+    if a.book.is_some() || b.book.is_some() || a.sheet2.is_some() || b.sheet2.is_some() {
+        return None;
+    }
+    if let (Some(sa), Some(sb)) = (a.sheet.as_deref(), b.sheet.as_deref())
+        && !sa.eq_ignore_ascii_case(sb)
+    {
+        return None;
+    }
+    let (index, uses_pos_fn) = eval_static_lookup_index(&args[2], Some((cur_row, cur_col, dr, dc)))?;
+    if index < 1 {
+        return None;
+    }
+    let (first, last) = if vertical {
+        (
+            if a.col_abs { a.col } else { a.col + dc },
+            if b.col_abs { b.col } else { b.col + dc },
+        )
+    } else {
+        (
+            if a.row_abs { a.row } else { a.row + dr },
+            if b.row_abs { b.row } else { b.row + dr },
+        )
+    };
+    if first < 0 || first > last {
+        return None;
+    }
+    let extent = last - first + 1;
+    if index > extent {
+        return None;
+    }
+    Some(LookupNarrowing {
+        a,
+        b,
+        offset: index - 1,
+        vertical,
+        uses_pos_fn,
     })
 }
 
@@ -472,8 +687,11 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
                     }
                 }
                 if let Some(narrow) = lookup_narrowing(id, args) {
+                    if narrow.uses_pos_fn {
+                        acc.flags |= TEMPLATE_FLAG_STRUCTURAL_SENSITIVE;
+                    }
                     for (i, a) in args.iter().enumerate() {
-                        if i == 1 {
+                        if i == 1 || i == 2 {
                             continue;
                         }
                         walk(a, acc);
@@ -488,6 +706,10 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
                         }
                         acc.spans.push(span);
                     }
+                    return;
+                }
+                if has_cell_specific_lookup_narrowing(id, args) {
+                    acc.complex = true;
                     return;
                 }
                 for a in args {
@@ -2241,9 +2463,25 @@ mod tests {
         assert_eq!(v, vec![(6, 0, 6, 0), (6, 2, 19, 2)]);
         let v = spans("HLOOKUP(5,$A$1:$K$9,3,0)", 0, 12);
         assert_eq!(v, vec![(0, 0, 0, 10), (2, 0, 2, 10)]);
-        // Out-of-range, computed or mixed-anchor indexes keep the whole table.
+        // Shift-invariant static expressions (`1+1`, `COLUMN($C$1)`, `COLUMNS($A$1:$C$1)`) narrow too.
+        assert_eq!(
+            spans("VLOOKUP(A2,B1:C9,1+1,FALSE)", 1, 0),
+            vec![(1, 0, 1, 0), (0, 1, 8, 1), (0, 2, 8, 2)]
+        );
+        assert_eq!(
+            spans("VLOOKUP(A2,Data!$B$1:$Z$500,COLUMN($D$1),FALSE)", 1, 0),
+            vec![(1, 0, 1, 0), (0, 1, 499, 1), (0, 4, 499, 4)]
+        );
+        assert_eq!(
+            spans("VLOOKUP(A2,Data!$B$1:$Z$500,COLUMNS($A$1:$D$1),FALSE)", 1, 0),
+            vec![(1, 0, 1, 0), (0, 1, 499, 1), (0, 4, 499, 4)]
+        );
+        // Shift-dependent `COLUMN(B1)` / `COLUMNS($A$1:B1)` route to `Complex` for exact per-cell narrowing.
+        assert!(spans("VLOOKUP(A2,Data!$B$1:$Z$500,COLUMN(D1),FALSE)", 1, 0).is_empty());
+        assert!(spans("VLOOKUP(A2,Data!$B$1:$Z$500,COLUMNS($A$1:D1),FALSE)", 1, 0).is_empty());
+        // Out-of-range, dynamic, mixed-anchor, or non-integer indexes keep the whole table.
         assert_eq!(spans("VLOOKUP(A2,B1:C9,3,FALSE)", 1, 0)[1], (0, 1, 8, 2));
-        assert_eq!(spans("VLOOKUP(A2,B1:C9,1+1,FALSE)", 1, 0)[1], (0, 1, 8, 2));
+        assert_eq!(spans("VLOOKUP(A2,B1:C9,D1+1,FALSE)", 1, 0)[1], (0, 1, 8, 2));
         assert_eq!(spans("VLOOKUP(A2,$B1:C9,2,FALSE)", 1, 0)[1], (0, 1, 8, 2));
         assert_eq!(spans("VLOOKUP(A2,B1:C9,2.5,FALSE)", 1, 0)[1], (0, 1, 8, 2));
     }
