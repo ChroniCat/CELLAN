@@ -18,7 +18,9 @@ try {
         [Environment]::SetEnvironmentVariable($key, $dir, "Process")
     }
     # Always exercise the small correctness fixture here. Timed workloads run separately.
-    foreach ($key in @('CELLAN_SHARED_ON','CELLAN_SHARED_ROWS','CELLAN_SHARED_ROUNDS','CELLAN_SHARED_SECONDS',
+    foreach ($key in @('CELLAN_SHARED_ON','CELLAN_SHARED_BOOKS','CELLAN_SHARED_ROWS','CELLAN_SHARED_ROUNDS','CELLAN_SHARED_SECONDS',
+                       'CELLAN_SHARED_WIDE_BOOKS','CELLAN_SHARED_WIDE_ROWS','CELLAN_SHARED_WIDE_ROUNDS',
+                       'CELLAN_SHARED_FIVE_BOOKS','CELLAN_SHARED_FIVE_ROWS','CELLAN_SHARED_FIVE_ROUNDS',
                        'CELLAN_SHARED_JOIN_LIMIT_MS','CELLAN_SHARED_LIVE_P95_MS','CELLAN_SHARED_RESOURCES',
                        'CELLAN_CYCLE_ROWS','CELLAN_CYCLE_COUNT')) {
         $prior[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
@@ -270,7 +272,21 @@ try {
         "formula::calc_sheet_tests::match_desc_sorted_vs_unsorted_lookup_vec_and_xlookup_approx",
         "formula::calc_sheet_tests::formula_key_col_persists_and_serial_cross_sheet_topo_order",
         "formula::calc_sheet_tests::recalc_interactive_plan_with_viewport_updates_visible_cells_before_background",
-        "formula::value::tests::compare_text_fast_path_matches_collation_on_codes_and_punctuation")
+        "formula::value::tests::compare_text_fast_path_matches_collation_on_codes_and_punctuation",
+        "xlsx::tests::ooxml_adopt_clears_all_17_metadata_flags_and_preserves_fast_baselines_across_saves",
+        "xlsx::tests::ooxml_multi_sheet_concurrent_save_clears_sheet1_while_preserving_sheet2_edits",
+        "xlsx::tests::ooxml_same_sheet_concurrent_save_preserves_post_snapshot_edits_and_prunes_journals",
+        "xlsx::tests::adopt_document_disposing_old_does_not_block_on_inflight_base_package_drop",
+        "xlsx::tests::ooxml_reconcile_non_canonical_xfs_ignores_inherited_axis_style",
+        "backup::vault::perf_w3_tests::presave_nonblocking_returns_busy_promptly_when_gc_or_doc_lock_held",
+        "backup::vault::perf_w3_tests::background_and_autosave_captures_bound_chunk_worker_parallelism",
+        "backup::vault::perf_w3_tests::capture_post_save_reads_local_retained_copy_and_falls_back_on_mismatch",
+        "backup::vault::perf_w3_tests::needs_retention_stops_looping_when_only_pinned_snapshots_exceed_quota",
+        "xlsx::tests::autosave_bounded_parallelism_uses_low_priority_helpers_and_restores_on_unwind",
+        "xlsx::tests::sweep_stale_saving_files_throttles_consecutive_clean_saves_and_runs_on_force_or_error",
+        "document_sign::replacement_tests::distinct_target_paths_do_not_serialize_on_commit_lock",
+        "document_sign::replacement_tests::same_path_commits_serialize_and_conflict_skips_recovery_tempdir",
+        "document_sign::replacement_tests::replace_error_without_previous_preserves_original_and_cleans_recovery_dir")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -1121,7 +1137,24 @@ try {
         "clipboard::regression_tests::paste_values_visible_rejections_noop_and_protection_preserve_redo_and_skip_hidden_locks",
         "clipboard::regression_tests::paste_values_visible_tcp_collab_convergence_and_hidden_vs_visible_leases",
         "clipboard::regression_tests::paste_values_visible_threshold_boundaries_cow_and_sync_recalc",
-        "clipboard::regression_tests::paste_values_visible_context_menu_strip_and_ribbon_entries_work_with_raw_input")
+        "clipboard::regression_tests::paste_values_visible_context_menu_strip_and_ribbon_entries_work_with_raw_input",
+        "frame_pipeline::tests::should_prioritize_window_activates_for_any_tab_autosave_or_bg_recalc",
+        "backup_center::stagger_tests::autosave_post_save_coalesces_burst_throttles_cooldown_and_manual_bypasses",
+        "backup_center::stagger_tests::post_save_worker_reads_local_retained_copy_without_touching_saved_path",
+        "backup_center::stagger_tests::auto_retention_tracker_throttles_frequent_gc_sweeps",
+        "document_tasks::partial_calc_tests::autosave_skips_redundant_legacy_timeline_when_backup_center_enabled_but_keeps_manual_and_fallback",
+        "recovery::panel::stagger_tests::delegated_collab_guest_skips_timed_backup_and_synced_recovery_while_host_and_local_run",
+        "audit_ui::tests::guest_audit_sync_burst_coalesces_to_latest_discards_stale_and_detects_tampering",
+        "net::integrity_tests::host_audit_sync_sender_deduplicates_coalesces_and_preserves_wire_parity",
+        "collaboration::events::ux_safety_collab_tests::incremental_remember_saved_inputs_reuses_unchanged_sheets_and_matches_full_snapshot",
+        "document_tasks::partial_calc_tests::last_save_ms_measures_pure_write_duration_excluding_presave_lock_and_backup_overhead",
+        "document_tasks::partial_calc_tests::adaptive_large_quiet_window_scales_for_bursts_shared_and_multitab_while_keeping_isolated_fast",
+        "document_tasks::partial_calc_tests::bounded_bg_recalc_grace_avoids_duplicate_large_recalc_while_respecting_max_ms_ceiling",
+        "doc_io::save::p2_sched_tests::autosave_pace_round_robin_fairness_and_no_starvation_under_continuous_edits",
+        "doc_io::save::p2_sched_tests::check_save_host_skips_probes_for_active_host_caches_stale_dead_and_blocks_external_takeover",
+        "session_lock::tests::pending_write_path_key_normalizes_separators_case_and_verbatim_prefixes",
+        "shared_perf_tests::wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges",
+        "shared_perf_tests::five_shared_tabs_continuous_edits_fair_autosave_drain_and_audit_mode")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
