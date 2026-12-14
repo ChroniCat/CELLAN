@@ -13,7 +13,7 @@
   - 本仓库使用 **Windows 原生 MSVC Rust 工具链**（位于 Windows 侧 `%USERPROFILE%\.cargo\bin\cargo.exe`）。
   - **若当前 Agent 运行在 WSL / Linux Bash 环境**：必须通过 `powershell.exe` 调用 Windows 侧的 `cargo` 与脚本，并始终附带 `-NoProfile -NonInteractive -InputFormat None` 及 `< /dev/null` 防止标准输入挂起。
   - 优先追加 `--offline` 使用本地依赖缓存构建与测试。
-  - **目录收敛约束**：所有开发、测试与发布 worktree 统一创建在本仓库根目录的 `.worktrees/` 下（已在 `.gitignore` 中忽略），**严禁**在仓库外部（如 `../LANCell-*` 或 `F:\` 等盘符根目录）散落临时目录。常规开发测试如需跨 worktree 复用编译缓存可按需设置 `CARGO_TARGET_DIR`；正式发版由 `scripts/publish.ps1` 自动将验证缓存（`.worktrees/.release-cache/verify-target`）与正式 `fat LTO` 产物缓存（`.worktrees/.release-cache/dist-target`）隔离收敛在仓库 `.worktrees/` 内（传 `-CleanTarget` 可回退到发布 worktree 自身的冷 `target/`），既避免重复冷编第三方依赖又防止性能测试 `lto=off` 与正式 `fat LTO` 产物互踩缓存。`.worktrees/.release-cache/` 跨发版持久化且不随 `git worktree remove` 自动删除，磁盘空间紧张或升级 Rust 工具链后可安全整目录清理。
+  - **目录收敛约束**：所有开发、测试与发布 worktree 统一创建在本仓库根目录的 `.worktrees/` 下（已在 `.gitignore` 中忽略），**严禁**在仓库外部（如 `../LANCell-*` 或 `F:\` 等盘符根目录）散落临时目录。`scripts/verify-main.ps1`、`scripts/arch-baseline.ps1`、`scripts/test-data-integrity.ps1`、`scripts/test-performance.ps1`、`scripts/test-shared-performance.ps1`、`scripts/test-workbook-cycles.ps1` 在调用方未显式设置 `CARGO_TARGET_DIR` 时，默认复用仓库共享验证缓存（`<主仓库>\.worktrees\.release-cache\verify-target`），并与 `scripts/publish.ps1` 的验证阶段共享同一份缓存，同时自动补齐 `%USERPROFILE%\.cargo\bin` 到 `PATH`；正式发版由 `scripts/publish.ps1` 将正式 `fat LTO` 产物缓存隔离在 `<主仓库>\.worktrees\.release-cache\dist-target`（传 `-CleanTarget` 可回退到发布 worktree 自身的冷 `target/`），既避免跨 worktree 重复冷编第三方依赖，又防止测试/性能 `lto=off` 与正式 `fat LTO` 产物互踩缓存。多 worktree 并发跑 `cargo` 指向同一共享缓存时，Cargo 会通过目录锁自动排队（安全但会串行等待），如需隔离可显式覆盖 `CARGO_TARGET_DIR`。`.worktrees/.release-cache/` 跨任务与发版持久化且不随 `git worktree remove` 自动删除，磁盘空间紧张或升级 Rust 工具链后可安全整目录清理。
 
 ### 每个任务使用独立 worktree
 
@@ -32,15 +32,16 @@
 
 以下命令均从当前任务的 worktree 根目录运行。
 
-- **在 Windows PowerShell 中**：
+- **在 Windows PowerShell 中**（手动跑 `cargo test` 时建议一并指向共享验证缓存 `.worktrees\.release-cache\verify-target`，避免每个 worktree 重复冷编译）：
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+  $env:CARGO_TARGET_DIR = Join-Path (Split-Path -Parent (git rev-parse --path-format=absolute --git-common-dir)) ".worktrees\.release-cache\verify-target"
   cargo test --offline -p sheetcore
   cargo test --offline -p app --no-default-features --features glow --bin app <测试过滤名>
   ```
 - **在 WSL / Bash 中**：
   ```bash
-  powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"; cargo test --offline -p app --no-default-features --features glow --bin app <测试过滤名>' < /dev/null
+  powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"; $env:CARGO_TARGET_DIR = Join-Path (Split-Path -Parent (git rev-parse --path-format=absolute --git-common-dir)) ".worktrees\.release-cache\verify-target"; cargo test --offline -p app --no-default-features --features glow --bin app <测试过滤名>' < /dev/null
   ```
 - **测试隔离约束**：客户端测试必须使用 `crates/app/src/test_env.rs` 中的 `TestEnv` / `scratch` 隔离 `TEMP` 与 `LOCALAPPDATA`，严禁污染本机真实的 `%LOCALAPPDATA%\CELLAN`。
 

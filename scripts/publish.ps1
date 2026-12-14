@@ -262,6 +262,7 @@ if ($unsyncedFiles.Count -gt 0) {
 }
 
 . (Join-Path $PSScriptRoot 'performance-report.ps1')
+Ensure-CellanCargoPath
 
 # Separate verification cache (debug + lto=off release/bench) from the official fat-LTO release binary cache
 # so test/perf runs never invalidate the +crt-static x86-64-v3 fat-LTO dependency tree.
@@ -269,9 +270,8 @@ if ($CleanTarget) {
     $verifyTargetDir = Join-Path $repoRoot "target\verify"
     $distTargetDir = Join-Path $repoRoot "target\dist"
 } else {
-    $cacheRoot = Join-Path (Get-CellanPerformanceRoot $repoRoot) ".worktrees\.release-cache"
-    $verifyTargetDir = Join-Path $cacheRoot "verify-target"
-    $distTargetDir = Join-Path $cacheRoot "dist-target"
+    $verifyTargetDir = Get-CellanSharedVerifyTargetDir $repoRoot
+    $distTargetDir = [IO.Path]::GetFullPath((Join-Path (Get-CellanPerformanceRoot $repoRoot) ".worktrees\.release-cache\dist-target"))
 }
 [void][IO.Directory]::CreateDirectory($verifyTargetDir)
 [void][IO.Directory]::CreateDirectory($distTargetDir)

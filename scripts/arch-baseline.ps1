@@ -26,10 +26,9 @@ if ([string]::IsNullOrWhiteSpace($WorktreePath)) {
 }
 $WorktreePath = (Resolve-Path -LiteralPath $WorktreePath).Path
 
+. (Join-Path $PSScriptRoot "performance-report.ps1")
+Ensure-CellanCargoPath
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
-if ((Test-Path -LiteralPath $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
-    $env:PATH = "$cargoBin;$env:PATH"
-}
 $cargo = Join-Path $cargoBin "cargo.exe"
 if (-not (Test-Path -LiteralPath $cargo)) {
     $cargo = "cargo"
@@ -1293,32 +1292,42 @@ if ($Mode -eq "Release" -and [string]::IsNullOrWhiteSpace($effectiveCompareJson)
 if ($runMetrics) {
     $report["metrics"] = Collect-StructuralMetrics -RepoRoot $WorktreePath
 }
-if ($runGate -or $Mode -eq "Fast") {
-    $prevBase = $env:CELLAN_ARCH_DIFF_BASE
-    try {
-        if (!$DiffBase) { $DiffBase = $prevBase }
-        if (!$DiffBase) {
-            # Prefer the fork point. A clean main/release checkout still checks its last commit.
-            $DiffBase = & git -C $WorktreePath merge-base HEAD refs/remotes/origin/main
-            if ($LASTEXITCODE -ne 0 -or !$DiffBase) { throw "Fetch origin/main or pass -DiffBase <commit>" }
-            if ($DiffBase -eq $commit -and !(& git -C $WorktreePath status --porcelain)) { $DiffBase = "HEAD^" }
-        }
-        $base = & git -C $WorktreePath rev-parse --verify --end-of-options "$DiffBase^{commit}"
-        if ($LASTEXITCODE -ne 0 -or $base -notmatch '^[0-9a-f]{40}$') { throw "Invalid -DiffBase $DiffBase" }
-        $env:CELLAN_ARCH_DIFF_BASE = $base
-        $report["diff_base"] = $base
-        Write-Host "==> [Admission] Base $base -> $commit and worktree"
-        if ($Mode -eq "Fast") {
-            $report["fast"] = Run-FastSuites -RepoRoot $WorktreePath
-        } else {
-            $report["gate"] = Run-GateSuites -RepoRoot $WorktreePath
-        }
-    } finally {
-        $env:CELLAN_ARCH_DIFF_BASE = $prevBase
+$prevCargoTargetDir = [Environment]::GetEnvironmentVariable("CARGO_TARGET_DIR", "Process")
+try {
+    if ($runGate -or $Mode -eq "Fast" -or $runPerf) {
+        $verifyTarget = Resolve-CellanVerifyTargetDir $WorktreePath
+        [void][IO.Directory]::CreateDirectory($verifyTarget)
+        [Environment]::SetEnvironmentVariable("CARGO_TARGET_DIR", $verifyTarget, "Process")
     }
-}
-if ($runPerf) {
-    $report["perf"] = Run-PerfBaseline -RepoRoot $WorktreePath -SkipApp ([bool]$SkipAppPerf) -FatLto ([bool]$FatLtoPerf)
+    if ($runGate -or $Mode -eq "Fast") {
+        $prevBase = $env:CELLAN_ARCH_DIFF_BASE
+        try {
+            if (!$DiffBase) { $DiffBase = $prevBase }
+            if (!$DiffBase) {
+                # Prefer the fork point. A clean main/release checkout still checks its last commit.
+                $DiffBase = & git -C $WorktreePath merge-base HEAD refs/remotes/origin/main
+                if ($LASTEXITCODE -ne 0 -or !$DiffBase) { throw "Fetch origin/main or pass -DiffBase <commit>" }
+                if ($DiffBase -eq $commit -and !(& git -C $WorktreePath status --porcelain)) { $DiffBase = "HEAD^" }
+            }
+            $base = & git -C $WorktreePath rev-parse --verify --end-of-options "$DiffBase^{commit}"
+            if ($LASTEXITCODE -ne 0 -or $base -notmatch '^[0-9a-f]{40}$') { throw "Invalid -DiffBase $DiffBase" }
+            $env:CELLAN_ARCH_DIFF_BASE = $base
+            $report["diff_base"] = $base
+            Write-Host "==> [Admission] Base $base -> $commit and worktree"
+            if ($Mode -eq "Fast") {
+                $report["fast"] = Run-FastSuites -RepoRoot $WorktreePath
+            } else {
+                $report["gate"] = Run-GateSuites -RepoRoot $WorktreePath
+            }
+        } finally {
+            $env:CELLAN_ARCH_DIFF_BASE = $prevBase
+        }
+    }
+    if ($runPerf) {
+        $report["perf"] = Run-PerfBaseline -RepoRoot $WorktreePath -SkipApp ([bool]$SkipAppPerf) -FatLto ([bool]$FatLtoPerf)
+    }
+} finally {
+    [Environment]::SetEnvironmentVariable("CARGO_TARGET_DIR", $prevCargoTargetDir, "Process")
 }
 
 $comparison = $null

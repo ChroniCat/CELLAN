@@ -43,7 +43,10 @@ function Set-GateStatus([string]$State, [string]$Description) {
 }
 
 Push-Location (Split-Path -Parent $PSScriptRoot)
+$prevCargoTargetDir = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
 try {
+    . (Join-Path $PSScriptRoot 'performance-report.ps1')
+    Ensure-CellanCargoPath
     $sha = Git-Line @('rev-parse','HEAD')
     $base = Git-Line @('rev-parse','--verify','refs/remotes/origin/main^{commit}')
     Assert-Candidate
@@ -51,6 +54,10 @@ try {
     if ($LASTEXITCODE -or $sha -eq $base) { throw 'Expected an unmerged candidate containing current origin/main' }
     git diff --check $base $sha
     if ($LASTEXITCODE) { throw 'Whitespace check failed' }
+    $verifyTarget = Resolve-CellanVerifyTargetDir $PWD
+    [void][IO.Directory]::CreateDirectory($verifyTarget)
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $verifyTarget, 'Process')
+    Write-Host "[cache] Verify target : $verifyTarget"
     $out = Join-Path $PWD ("target/verify-main-" + [guid]::NewGuid().ToString('N'))
     $metrics = Join-Path $out 'metrics.json'
     $gate = Join-Path $out 'gate.json'
@@ -75,7 +82,6 @@ try {
                 throw "Missing or incomplete suite $key"
             }
         }
-        . (Join-Path $PSScriptRoot 'performance-report.ps1')
         $changes = @(git -c core.quotepath=false diff --no-renames --name-only $base $sha --)
         if ($LASTEXITCODE) { throw 'Cannot classify the candidate' }
         $perfVerdict = 'not applicable'
@@ -92,5 +98,6 @@ try {
     Set-GateStatus success $message
     Write-Host "$sha $message"
 } finally {
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $prevCargoTargetDir, 'Process')
     Pop-Location
 }

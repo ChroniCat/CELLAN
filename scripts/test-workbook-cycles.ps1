@@ -6,14 +6,19 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'performance-report.ps1')
+Ensure-CellanCargoPath
 $repo = Split-Path -Parent $PSScriptRoot
 $prior = @{}
 Push-Location -LiteralPath $repo
 try {
     $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
     if (!(Test-Path -LiteralPath $cargo)) { $cargo = 'cargo.exe' }
-    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
-    $run = Join-Path ([IO.Path]::GetFullPath($target)) ('workbook-cycles-' + [guid]::NewGuid().ToString('N'))
+    $prior['CARGO_TARGET_DIR'] = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
+    $target = Resolve-CellanVerifyTargetDir $repo
+    [void][IO.Directory]::CreateDirectory($target)
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $target, 'Process')
+    $run = Join-Path $target ('workbook-cycles-' + [guid]::NewGuid().ToString('N'))
     $tmp = Join-Path $run 'tmp'
     $profilePath = Join-Path $run 'profile'
     [void][IO.Directory]::CreateDirectory($tmp)

@@ -116,4 +116,36 @@ $archive = Join-Path $root 'dist\CELLAN\版本.txt'
 Assert-ReportTest ((Get-CellanPreviousRelease $root).commit -ceq $commit) 'select by archived commit'
 [IO.File]::WriteAllText($archive, "Git: $($base.commit)`n")
 Assert-ReportTest ($null -eq (Get-CellanPreviousRelease $root)) 'do not select another version'
+
+# Shared verification target resolution & cargo PATH helper checks
+$expectedVerifyTarget = [IO.Path]::GetFullPath((Join-Path $root '.worktrees\.release-cache\verify-target'))
+Assert-ReportTest ((Get-CellanSharedVerifyTargetDir $root) -ceq $expectedVerifyTarget) 'shared verify target path'
+$savedTargetDir = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
+try {
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $null, 'Process')
+    Assert-ReportTest ((Resolve-CellanVerifyTargetDir $root) -ceq $expectedVerifyTarget) 'default shared verify target when unset'
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', '   ', 'Process')
+    Assert-ReportTest ((Resolve-CellanVerifyTargetDir $root) -ceq $expectedVerifyTarget) 'default shared verify target when whitespace'
+    $customTarget = Join-Path $root 'custom-target'
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', ($customTarget -replace '\\', '/'), 'Process')
+    Assert-ReportTest ((Resolve-CellanVerifyTargetDir $root) -ceq ([IO.Path]::GetFullPath($customTarget))) 'explicit CARGO_TARGET_DIR override'
+} finally {
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $savedTargetDir, 'Process')
+}
+$cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+if (Test-Path -LiteralPath $cargoBin) {
+    $savedPath = [Environment]::GetEnvironmentVariable('PATH', 'Process')
+    try {
+        [Environment]::SetEnvironmentVariable('PATH', 'C:\Windows\System32', 'Process')
+        Ensure-CellanCargoPath
+        $afterFirst = [Environment]::GetEnvironmentVariable('PATH', 'Process')
+        Assert-ReportTest ($afterFirst.StartsWith("$cargoBin;", [System.StringComparison]::OrdinalIgnoreCase)) 'Ensure-CellanCargoPath prepends .cargo\bin'
+        Ensure-CellanCargoPath
+        $afterSecond = [Environment]::GetEnvironmentVariable('PATH', 'Process')
+        Assert-ReportTest ($afterSecond -ceq $afterFirst) 'Ensure-CellanCargoPath is idempotent'
+    } finally {
+        [Environment]::SetEnvironmentVariable('PATH', $savedPath, 'Process')
+    }
+}
+
 Write-Host "Performance report checks passed ($($PSVersionTable.PSVersion))"
