@@ -2838,16 +2838,12 @@ impl SaveReceipt {
             sheet.source_needs_dom_repair = saved.source_needs_dom_repair;
 
             // Prune `sheet.cleared` safely even when concurrent post-snapshot edits changed
-            // `cell_version`: only retire keys proven absent in the newly committed store.
+            // `cell_version`: `saved.cleared` was already filtered against `saved.source_cells.store`
+            // on the background save worker, so UI adoption only needs O(1) `Arc::ptr_eq` / O(pages)
+            // bitmask subtraction instead of O(cleared_cells) synchronous store lookups.
             let cells_match = sheet.cell_version() == &saved.cells;
             if !saved.cleared.is_empty() {
-                if cells_match {
-                    sheet.cleared.subtract(&saved.cleared);
-                } else if let Some(src) = &saved.source_cells {
-                    sheet.cleared.retain(|key| {
-                        !saved.cleared.contains(key) || src.store.contains(key.row, key.col)
-                    });
-                }
+                sheet.cleared.subtract(&saved.cleared);
             }
 
             // Reconcile every per-sheet metadata dirty flag independently of other sheets,
@@ -2880,6 +2876,26 @@ impl SaveReceipt {
                 if !dirty.style_edits.is_empty() {
                     if cell_styles_same {
                         sheet.style_edits.subtract(&dirty.style_edits);
+                    } else if all_unchanged {
+                        // Fast O(pages + concurrent_edits) reconciliation: only cells whose
+                        // `CellStyles` entry changed between snapshot (`src.styles`) and live
+                        // (`sheet.styles`) need to remain in `sheet.style_edits`.
+                        let mut keep_concurrent: Vec<crate::model::CellRef> = Vec::new();
+                        for key in sheet
+                            .styles
+                            .changed_keys(&src.styles)
+                            .chain(src.styles.changed_keys(&sheet.styles))
+                        {
+                            if sheet.style_edits.contains(&key)
+                                && dirty.style_edits.contains(&key)
+                            {
+                                keep_concurrent.push(key);
+                            }
+                        }
+                        sheet.style_edits.subtract(&dirty.style_edits);
+                        for key in keep_concurrent {
+                            sheet.style_edits.insert(key);
+                        }
                     } else {
                         let saved_styles = &src.styles;
                         let live_styles = &sheet.styles;
@@ -2892,8 +2908,7 @@ impl SaveReceipt {
                             if saved_sid != live_sid {
                                 return true;
                             }
-                            if !all_unchanged
-                                && let Some(sid) = live_sid
+                            if let Some(sid) = live_sid
                                 && !style_table_id_unchanged(
                                     saved_table,
                                     wb_styles,
@@ -3093,6 +3108,9 @@ struct CellWrite {
         u64,
         std::collections::HashMap<crate::model::CellRef, Option<u16>>,
     >,
+    rebuilt_non_canonical_xfs:
+        std::collections::HashMap<u64, std::sync::Arc<crate::store::CellStyles>>,
+    updated_clean_shells: std::collections::HashMap<u64, std::sync::Arc<str>>,
 }
 
 // Reconstruct only unambiguous raw XF numbers from the committed style part via the
@@ -3166,37 +3184,77 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
     let sheets = wb.sheets.iter().map(|sheet| {
         let part = targets.get(&sheet.name)
             .with_context(|| format!("已保存文件缺少工作表: {}", sheet.name))?;
+        let source_cells = delta::SourceCells::capture_for_save(
+            zip,
+            part,
+            sheet,
+            write.cell_xfs_preserved,
+            write.updated_clean_shells.get(&sheet.identity),
+        )
+        .map(|mut source| {
+            if let Some(styles) = &write.styles {
+                styles.attach_if_compatible(&mut source, write.cell_xfs_preserved);
+            } else if sheet.source_part.is_none()
+                && sheet.styles.is_empty()
+                && sheet.row_styles.is_empty()
+                && sheet.col_styles.is_empty()
+            {
+                // No user XF was assigned when this sheet was created. On
+                // its next save, font edits must still prove the raw cell XF
+                // is zero and the original font properties match the model.
+                source.set_style_map(
+                    unstyled_map
+                        .get_or_init(|| {
+                            delta::StyleMap::new(
+                                &Default::default(),
+                                &crate::style::StyleTable::new(),
+                            )
+                        })
+                        .clone(),
+                );
+            }
+            if !source.has_style_map()
+                && let Some(map) = rebuilt.get_or_init(|| committed_style_map(zip, wb))
+            {
+                source.set_style_map(map.clone());
+            }
+            source.reconcile_non_canonical_xfs(
+                sheet,
+                &wb.styles,
+                write.used_delta,
+                write.cell_xfs_preserved,
+                write.style_xf_updates.get(&sheet.identity),
+                write.rebuilt_non_canonical_xfs.get(&sheet.identity),
+            );
+            source
+        });
+        // Pre-filter `cleared` against the saved store on the background save worker so
+        // `adopt_document_disposing_old` on the UI thread can always use O(1) `Arc::ptr_eq` /
+        // O(pages) bitmask subtraction without synchronous per-cell store lookups.
+        let cleared = if sheet.cleared.is_empty() {
+            sheet.cleared.clone()
+        } else if let Some(src) = &source_cells {
+            if sheet
+                .cleared
+                .iter()
+                .any(|key| src.store.contains(key.row, key.col))
+            {
+                let mut filtered = sheet.cleared.clone();
+                filtered.retain(|key| !src.store.contains(key.row, key.col));
+                filtered
+            } else {
+                sheet.cleared.clone()
+            }
+        } else {
+            sheet.cleared.clone()
+        };
         Ok((sheet.identity, SavedSheet {
             part: part.clone(),
             source_needs_dom_repair: sheet.source_needs_dom_repair &&
                 (write.used_delta || !(sheet.row_styles_dirty || sheet.col_styles_dirty)),
-            source_cells: SourceCells::capture_for_save(zip, part, sheet, write.cell_xfs_preserved).map(|mut source| {
-                if let Some(styles) = &write.styles {
-                    styles.attach_if_compatible(&mut source, write.cell_xfs_preserved);
-                } else if sheet.source_part.is_none() && sheet.styles.is_empty()
-                    && sheet.row_styles.is_empty() && sheet.col_styles.is_empty() {
-                    // No user XF was assigned when this sheet was created. On
-                    // its next save, font edits must still prove the raw cell XF
-                    // is zero and the original font properties match the model.
-                    source.set_style_map(unstyled_map.get_or_init(||
-                        delta::StyleMap::new(&Default::default(), &crate::style::StyleTable::new())
-                    ).clone());
-                }
-                if !source.has_style_map() && let Some(map) = rebuilt.get_or_init(||
-                    committed_style_map(zip, wb)) {
-                    source.set_style_map(map.clone());
-                }
-                source.reconcile_non_canonical_xfs(
-                    sheet,
-                    &wb.styles,
-                    write.used_delta,
-                    write.cell_xfs_preserved,
-                    write.style_xf_updates.get(&sheet.identity),
-                );
-                source
-            }),
+            source_cells,
             cells: sheet.cell_version().clone(),
-            cleared: sheet.cleared.clone(),
+            cleared,
             dirty: OoxmlSheetDirtySnapshot::capture(sheet),
         }))
     }).collect::<Result<_>>()?;
@@ -4259,7 +4317,7 @@ pub(super) fn with_autosave_flag<T>(autosave: bool, f: impl FnOnce() -> T) -> T 
     f()
 }
 
-fn with_autosave_budget<T>(save: impl FnOnce() -> T) -> T {
+pub(crate) fn with_autosave_budget<T>(save: impl FnOnce() -> T) -> T {
     struct Restore {
         prev_autosave: bool,
         #[cfg(windows)]
@@ -4300,6 +4358,14 @@ fn with_autosave_budget<T>(save: impl FnOnce() -> T) -> T {
         restore_normal_priority,
     };
     save()
+}
+
+pub(crate) fn is_autosave_budget() -> bool {
+    AUTOSAVE.get()
+}
+
+pub(crate) fn autosave_worker_limit(fallback: usize) -> usize {
+    save_parallelism(fallback)
 }
 
 fn save_parallelism(fallback: usize) -> usize {
@@ -4422,6 +4488,25 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
     crate::model::rebase_pivot_shifts(&mut snapshot.pivot_shifts, &base.pivot_shifts);
     snapshot.package_revision.set(Some(verified));
     Ok(())
+}
+
+fn stream_copy_with_sha256(src_path: &Path, dst_path: &Path) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let mut src = std::fs::File::open(src_path)?;
+    let mut out = std::fs::File::create(dst_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+    }
+    sync_save_file(&out)?;
+    Ok(hasher.finalize().into())
 }
 
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
@@ -4633,9 +4718,23 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
             ooxml_template: bool,
         },
     }
+    static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".~{name}.saving-{}-{sequence}", std::process::id()));
+    #[cfg(windows)]
+    let orig_attrs = {
+        use std::os::windows::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| m.file_attributes())
+            .unwrap_or(0x80) // FILE_ATTRIBUTE_NORMAL
+    };
+    let _ = std::fs::create_dir_all(dir);
     let same_vol = same_drive_hint(&staged, dir);
     let mut deferred_retain: Option<DeferredRetain> = None;
     let mut cross_vol_bytes: Option<Vec<u8>> = None;
+    let mut synced_tmp = false;
+    let mut wrote_tmp_already = false;
     let saved_digest = if need_retain {
         const ASYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
         if let Some((bytes, digest)) = prebuilt_encrypted_bytes.take() {
@@ -4678,54 +4777,27 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                 }
                 digest
             }
-        } else if std::fs::metadata(&staged).is_ok_and(|m| m.len() <= ASYNC_MAX_BYTES) {
+        } else if !same_vol {
+            // 跨卷目标（如从盘 D: HDD / SMB，不限文件大小）：
+            // 1) 直接把已在 `%TEMP%` 的暂存文件 O(1) 移入保留目录（零额外写入）；
+            // 2) 若已有内存缓存直接写盘，否则用 256 KiB 流式缓冲边拷贝到目标 `.saving-*` 边计算 SHA-256，
+            //    彻底消除 30+ MiB `cross_vol_bytes` 全包内存峰值与 >64 MiB 二次复制。
             use sha2::{Digest, Sha256};
-            use std::io::Read;
             let scratch = private_workbook_dir()?;
             let file = scratch
                 .path()
                 .join("base")
                 .with_extension(path.extension().unwrap_or_default());
-            if same_vol {
-                let bytes = if let Some(cached) = verified_staged_bytes.take() {
-                    let f = std::fs::OpenOptions::new().write(true).open(&staged)?;
-                    sync_save_file(&f)?;
-                    synced_staged = true;
-                    drop(f);
-                    cached
-                } else {
-                    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&staged)?;
-                    let cap = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-                    let mut bytes = Vec::with_capacity(cap);
-                    f.read_to_end(&mut bytes)?;
-                    // 替换原文件前刷盘，降低断电导致目录项已改名但数据未落盘的风险；
-                    // 提前在同卷暂存文件上完成 sync_all，避免 rename 后二次写打开 `.saving-*` 触发杀软重扫。
-                    sync_save_file(&f)?;
-                    synced_staged = true;
-                    drop(f);
-                    bytes
-                };
-                let digest: [u8; 32] = Sha256::digest(&bytes).into();
-                deferred_retain = Some(DeferredRetain::Async {
-                    scratch,
-                    file,
-                    bytes,
-                    digest,
-                    ooxml_template: ooxml,
-                });
-                digest
+            let moved_to_retain = std::fs::rename(&staged, &file).is_ok();
+            let read_path = if moved_to_retain {
+                file.as_path()
             } else {
-                // 跨卷目标（如从盘 HDD / SMB）：直接把已在 `%TEMP%` 的暂存文件 O(1) 移入保留目录，
-                // 一次读入内存校验并顺序落盘到目标目录，免去对 `%TEMP%` 的重复写入与无效 sync_all。
-                let moved_to_retain = std::fs::rename(&staged, &file).is_ok();
-                let read_path = if moved_to_retain { file.as_path() } else { staged.as_path() };
-                let bytes = match verified_staged_bytes.take() {
-                    Some(cached) => cached,
-                    None => std::fs::read(read_path)?,
-                };
-                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                staged.as_path()
+            };
+            if let Some(cached) = verified_staged_bytes.take() {
+                let digest: [u8; 32] = Sha256::digest(&cached).into();
                 if moved_to_retain {
-                    cross_vol_bytes = Some(bytes);
+                    cross_vol_bytes = Some(cached);
                     deferred_retain = Some(DeferredRetain::Ready {
                         scratch,
                         file,
@@ -4736,13 +4808,81 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                     deferred_retain = Some(DeferredRetain::Async {
                         scratch,
                         file,
-                        bytes,
+                        bytes: cached,
+                        digest,
+                        ooxml_template: ooxml,
+                    });
+                }
+                digest
+            } else {
+                let digest = match stream_copy_with_sha256(read_path, &tmp) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        invalidate_sweep_throttle(dir, &name);
+                        return Err(e.context(format!("写入 {} 失败", path.display())));
+                    }
+                };
+                wrote_tmp_already = true;
+                synced_tmp = true;
+                if moved_to_retain {
+                    deferred_retain = Some(DeferredRetain::Ready {
+                        scratch,
+                        file,
+                        digest,
+                        ooxml_template: ooxml,
+                    });
+                } else {
+                    if let Err(e) = std::fs::copy(&staged, &file) {
+                        let _ = std::fs::remove_file(&tmp);
+                        invalidate_sweep_throttle(dir, &name);
+                        return Err(anyhow::Error::new(e)
+                            .context(format!("保留保存基准失败 {}", file.display())));
+                    }
+                    deferred_retain = Some(DeferredRetain::Ready {
+                        scratch,
+                        file,
                         digest,
                         ooxml_template: ooxml,
                     });
                 }
                 digest
             }
+        } else if std::fs::metadata(&staged).is_ok_and(|m| m.len() <= ASYNC_MAX_BYTES) {
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+            let scratch = private_workbook_dir()?;
+            let file = scratch
+                .path()
+                .join("base")
+                .with_extension(path.extension().unwrap_or_default());
+            let bytes = if let Some(cached) = verified_staged_bytes.take() {
+                let f = std::fs::OpenOptions::new().write(true).open(&staged)?;
+                sync_save_file(&f)?;
+                synced_staged = true;
+                drop(f);
+                cached
+            } else {
+                let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&staged)?;
+                let cap = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                let mut bytes = Vec::with_capacity(cap);
+                f.read_to_end(&mut bytes)?;
+                // 替换原文件前刷盘，降低断电导致目录项已改名但数据未落盘的风险；
+                // 提前在同卷暂存文件上完成 sync_all，避免 rename 后二次写打开 `.saving-*` 触发杀软重扫。
+                sync_save_file(&f)?;
+                synced_staged = true;
+                drop(f);
+                bytes
+            };
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            deferred_retain = Some(DeferredRetain::Async {
+                scratch,
+                file,
+                bytes,
+                digest,
+                ooxml_template: ooxml,
+            });
+            digest
         } else {
             let mut source = retain_package(path, std::fs::File::open(&staged)?)?;
             source.ooxml_template = ooxml;
@@ -4755,20 +4895,9 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     } else {
         binary::native::digest(&staged)?
     };
-    static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let sequence = NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".~{name}.saving-{}-{sequence}", std::process::id()));
-    #[cfg(windows)]
-    let orig_attrs = {
-        use std::os::windows::fs::MetadataExt;
-        std::fs::metadata(path)
-            .ok()
-            .map(|m| m.file_attributes())
-            .unwrap_or(0x80) // FILE_ATTRIBUTE_NORMAL
-    };
-    let _ = std::fs::create_dir_all(dir);
-    let mut synced_tmp = false;
-    if let Some(bytes) = cross_vol_bytes.take() {
+    if wrote_tmp_already {
+        // Cross-volume streaming copy already wrote and synced `tmp`.
+    } else if let Some(bytes) = cross_vol_bytes.take() {
         let write_res = (|| -> Result<()> {
             use std::io::Write;
             let mut out = std::fs::File::create(&tmp)?;
@@ -5460,9 +5589,10 @@ fn try_save_encrypted_delta_in_memory(
                 && s.dv.iter().all(|v| !v.multi_select)
                 && !s.charts_dirty
                 && s.deleted_charts.is_empty()
-                && s.charts.is_empty()
+                && s.charts.iter().all(|c| {
+                    !c.part.is_empty() && !c.content_dirty && c.ref_fixes.is_empty()
+                })
                 && !s.tables_dirty
-                && s.tables.is_empty()
                 && !s.notes_dirty
                 && !s.threads_dirty
                 && !s.rich_dirty
@@ -5482,7 +5612,9 @@ fn try_save_encrypted_delta_in_memory(
                 && !s.freeze_dirty
                 && !s.filter_dirty
                 && !s.page_dirty
-                && s.hidden_rows_user.is_empty()
+                && s.source_cells
+                    .as_ref()
+                    .is_some_and(|src| src.manual_hidden_unchanged(s))
                 && !s.has_in_place_advanced_filter(&wb.styles, wb.date_system)
         });
     if !all_sheets_clean_for_mem {
@@ -5591,6 +5723,8 @@ fn try_save_encrypted_delta_in_memory(
         created_charts: std::collections::HashMap::new(),
         trusted_parts,
         style_xf_updates,
+        rebuilt_non_canonical_xfs: std::collections::HashMap::new(),
+        updated_clean_shells: std::collections::HashMap::new(),
     };
     let mut out_zip = zip::ZipArchive::new(std::io::Cursor::new(plain_bytes.as_slice()))?;
     let receipt = package_receipt_from_zip(&mut out_zip, wb, write)?;
@@ -6772,9 +6906,9 @@ fn save_plain_at(
     // 先在基准包上协调工作表的增删改名与重排，保留既有工作表部件路径与非网格部件。
     let prepared_base = structure::prepare_base(&original_base, path, wb)?;
     let base = prepared_base.path.clone();
-    // Single ZIP probe on `base`: check VBA presence and reusability metadata together,
-    // eliminating redundant `File::open` + ZIP central directory scans per delta save.
-    let (base_has_vba, base_reusable_ok) = if base.exists() {
+    // Single ZIP probe on `base`: check VBA presence, reusability metadata, and main Content-Type
+    // together, eliminating redundant `File::open` + ZIP central directory scans per delta save.
+    let (base_has_vba, base_reusable_ok, base_ct_is_xlsx) = if base.exists() {
         std::fs::File::open(&base)
             .ok()
             .and_then(|f| {
@@ -6782,6 +6916,12 @@ fn save_plain_at(
             })
             .map(|mut zip| {
                 let has_vba = zip.index_for_name("xl/vbaProject.bin").is_some();
+                let ct_is_xlsx = zip
+                    .index_for_name("[Content_Types].xml")
+                    .and_then(|_| read_zip_text(&mut zip, "[Content_Types].xml").ok())
+                    .is_some_and(|ct| {
+                        ct.contains("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
+                    });
                 let reusable = !fail_step_active
                     && zip
                         .index_for_name("xl/workbook.xml")
@@ -6800,11 +6940,11 @@ fn save_plain_at(
                             bt.len() == wb.sheets.len()
                                 && wb.sheets.iter().all(|s| bt.contains_key(&s.name))
                         });
-                (has_vba, reusable)
+                (has_vba, reusable, ct_is_xlsx)
             })
-            .unwrap_or((false, false))
+            .unwrap_or((false, false, false))
     } else {
-        (false, false)
+        (false, false, false)
     };
     let vba = if wb.has_vba || base_has_vba {
         crate::vba::read_vba(&base)
@@ -6865,6 +7005,8 @@ fn save_plain_at(
             created_charts: std::collections::HashMap::new(),
             trusted_parts: fresh_res.trusted_parts,
             style_xf_updates: std::collections::HashMap::new(),
+            rebuilt_non_canonical_xfs: fresh_res.rebuilt_non_canonical_xfs,
+            updated_clean_shells: fresh_res.updated_clean_shells,
         });
     }
 
@@ -6887,7 +7029,6 @@ fn save_plain_at(
             || s.row_styles_dirty
             || s.col_styles_dirty
             || s.merges_dirty
-            || s.notes_dirty
             || s.rich_dirty
             || !s.style_edits.is_empty()
     };
@@ -6898,11 +7039,15 @@ fn save_plain_at(
         let _ = std::fs::create_dir_all(parent);
     }
     let unchanged_cells = !wb.sheets.iter().any(&sheet_needs_rebuild);
-    let any_delta_aux = wb
-        .sheets
-        .iter()
-        .any(|s| s.layout_dirty || s.freeze_dirty || s.filter_dirty || s.page_dirty)
-        || wb.audit.log.is_some()
+    let any_delta_aux = wb.sheets.iter().any(|s| {
+        s.layout_dirty
+            || s.freeze_dirty
+            || s.filter_dirty
+            || s.page_dirty
+            || s.cf_dirty
+            || s.dv_dirty
+            || s.notes_dirty
+    }) || wb.audit.log.is_some()
         || wb.audit.strip_on_save;
     let mut saved_styles = None;
     let delta_summary = if reusable_package && (!unchanged_cells || any_delta_aux) {
@@ -6941,10 +7086,30 @@ fn save_plain_at(
     } else {
         std::collections::HashMap::new()
     };
+    let mut updated_clean_shells = if patched {
+        delta_summary.updated_clean_shells
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut rebuilt_non_canonical_xfs: std::collections::HashMap<
+        u64,
+        std::sync::Arc<crate::store::CellStyles>,
+    > = std::collections::HashMap::new();
+    let mut rebuild_xfs_preserved = false;
 
     let mut handled_layout_sheets: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut handled_filter_sheets: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut handled_freeze_sheets: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut handled_cf_sheets: std::collections::HashSet<u64> = if patched {
+        delta_summary.handled_cf_sheets
+    } else {
+        std::collections::HashSet::new()
+    };
+    let mut handled_dv_sheets: std::collections::HashSet<u64> = if patched {
+        delta_summary.handled_dv_sheets
+    } else {
+        std::collections::HashSet::new()
+    };
     if can_bypass {
         if !patched && base != path {
             std::fs::copy(&base, path).with_context(|| format!("写入失败 {}", path.display()))?;
@@ -6967,11 +7132,19 @@ fn save_plain_at(
         }
     } else {
         let rebuild_res = fresh::rebuild_from_base(&restore_base, path, wb)?;
+        if let Some(st) = rebuild_res.styles {
+            saved_styles = Some(st);
+        }
         trusted_parts.extend(rebuild_res.trusted_parts);
         handled_layout_sheets = rebuild_res.handled_layout_sheets;
         handled_filter_sheets = rebuild_res.handled_filter_sheets;
         handled_freeze_sheets = rebuild_res.handled_freeze_sheets;
+        handled_cf_sheets = rebuild_res.handled_cf_sheets;
+        handled_dv_sheets = rebuild_res.handled_dv_sheets;
         handled_audit = rebuild_res.handled_audit;
+        rebuilt_non_canonical_xfs = rebuild_res.rebuilt_non_canonical_xfs;
+        updated_clean_shells.extend(rebuild_res.updated_clean_shells);
+        rebuild_xfs_preserved = rebuild_res.cell_xfs_preserved;
         if prof {
             eprintln!(
                 "  [save] 原生流式重打包 {:.3}s rss {:.0}MB",
@@ -6988,6 +7161,7 @@ fn save_plain_at(
         must_save!("merge-sheet-data", Ok(()));
     }
 
+    let had_vba_blob = vba.is_some();
     if let Some(v) = vba {
         let has_vba_now = crate::patch::stage_entries(path)
             .iter()
@@ -7186,13 +7360,15 @@ fn save_plain_at(
     }
 
     let any_cf = wb.sheets.iter().any(|s| {
-        s.cf_dirty
-            || ((fresh_base || s.source_part.is_none() || fail_step_active)
-                && !s.cf.blocks.is_empty())
+        !handled_cf_sheets.contains(&s.identity)
+            && (s.cf_dirty
+                || ((fresh_base || s.source_part.is_none() || fail_step_active)
+                    && !s.cf.blocks.is_empty()))
     });
     let any_dv = wb.sheets.iter().any(|s| {
-        s.dv_dirty
-            || ((fresh_base || s.source_part.is_none() || fail_step_active) && !s.dv.is_empty())
+        !handled_dv_sheets.contains(&s.identity)
+            && (s.dv_dirty
+                || ((fresh_base || s.source_part.is_none() || fail_step_active) && !s.dv.is_empty()))
     });
     let any_freeze = !delta_summary.handled_freeze
         && wb
@@ -7252,6 +7428,8 @@ fn save_plain_at(
                 fresh_base || fail_step_active,
                 &handled_filter_sheets,
                 &handled_freeze_sheets,
+                &handled_cf_sheets,
+                &handled_dv_sheets,
                 &mut table_filters,
             )
         );
@@ -7294,26 +7472,35 @@ fn save_plain_at(
             eprintln!("  [save] 刷新 {refreshed} 个外部链接缓存");
         }
     }
-    match crate::patch::commit_stage_with_raw_copies(path, &restore_base) {
+    let stage2_committed = match commit_stage_fast(
+        path,
+        Some(&restore_base),
+        wb,
+        &mut trusted_parts,
+        &mut updated_clean_shells,
+    ) {
         Ok(n) if n > 0 => {
             if prof {
                 eprintln!("  [save] 一次落盘 {n} 个部件");
             }
+            n
         }
-        Ok(_) => {}
+        Ok(_) => 0,
         Err(e) => return Err(e).context("保存补丁落盘失败"),
-    }
+    };
     if prof {
         eprintln!("  [save] 收尾修补 {:.2}s", t_fix.elapsed().as_secs_f64());
     }
     // 第三批内存暂存合并：布局、隐藏行、分级、标签色、保护、迷你图、页面设置与收尾校验
     crate::patch::begin_stage_for(path);
 
-    // 列宽/行高/手动隐藏的行列：流式 delta 或流式重建已顺手改写时直接跳过整包重扫；
-    // 全新流式写盘时由 `RowMetaCursor` 负责写出全部行属性，此处只需补列宽/隐藏列。
-    if !delta_summary.handled_layout
-        && !(delta_summary.handled_filter && !wb.sheets.iter().any(|s| s.layout_dirty))
-    {
+    // 列宽/行高/手动隐藏的行列：仅在存在未由 delta/重建处理的脏布局工作表（或故障注入测试）时才调用，
+    // 彻底避免纯数值编辑每次进入布局补丁分支。
+    let any_pending_layout = wb
+        .sheets
+        .iter()
+        .any(|s| s.layout_dirty && !handled_layout_sheets.contains(&s.identity));
+    if fail_step_active || (!delta_summary.handled_layout && any_pending_layout) {
         let cols_only_sheets: std::collections::HashSet<u64> = if fresh_base {
             wb.sheets
                 .iter()
@@ -7334,21 +7521,54 @@ fn save_plain_at(
         );
     }
     // 手动隐藏行来源写成隐藏 definedName（直接存闭区间 SCMH2，避免百万行展开 HashSet）；
-    // 若工作表存在原地高级筛选（无普通 AutoFilter 但有 filter hidden_rows），即使无手动隐藏行也要写入空列表条目，
-    // 以便重开时区分原地高级筛选隐藏行与手动隐藏行。
-    let manual_hidden: std::collections::BTreeMap<String, Vec<(u32, u32)>> = wb
-        .sheets
-        .iter()
-        .filter(|s| {
-            !s.hidden_rows_user.is_empty()
-                || s.has_in_place_advanced_filter(&wb.styles, wb.date_system)
-        })
-        .map(|s| (s.name.clone(), s.hidden_rows_user.intervals().to_vec()))
-        .collect();
-    must_save!(
-        "manual-hidden",
-        crate::patch::write_manual_hidden_intervals(path, &manual_hidden)
-    );
+    // 仅当隐藏行集合、原地高级筛选、工作表名/结构或自定义名称可能变化时才校验/回写，
+    // 彻底避免纯数值/公式/样式保存反复打开/改写 xl/workbook.xml。
+    let need_manual_hidden_check = fresh_base
+        || fail_step_active
+        || !can_bypass
+        || wb.names_dirty
+        || prepared_base.path != original_base
+        || wb.sheets.iter().any(|s| {
+            s.source_part.is_none()
+                || s.source_cells
+                    .as_ref()
+                    .is_none_or(|src| !src.manual_hidden_unchanged(s))
+        });
+    if need_manual_hidden_check {
+        let manual_hidden: std::collections::BTreeMap<String, Vec<(u32, u32)>> = wb
+            .sheets
+            .iter()
+            .filter(|s| {
+                !s.hidden_rows_user.is_empty()
+                    || s.has_in_place_advanced_filter(&wb.styles, wb.date_system)
+            })
+            .map(|s| (s.name.clone(), s.hidden_rows_user.intervals().to_vec()))
+            .collect();
+        let skip_noop_manual_hidden = !fail_step_active
+            && crate::patch::stage_read_part(path, "xl/workbook.xml")
+                .and_then(|b| String::from_utf8(b).ok())
+                .is_some_and(|xml| {
+                    if manual_hidden.is_empty() {
+                        !xml.contains(crate::patch::MANUAL_HIDDEN_NAME)
+                    } else {
+                        crate::patch::encode_manual_hidden_intervals(&manual_hidden)
+                            .ok()
+                            .is_some_and(|encoded| {
+                                let needle = format!(
+                                    "name=\"{}\" hidden=\"1\">{encoded}<",
+                                    crate::patch::MANUAL_HIDDEN_NAME
+                                );
+                                xml.contains(&needle)
+                            })
+                    }
+                });
+        if !skip_noop_manual_hidden {
+            must_save!(
+                "manual-hidden",
+                crate::patch::write_manual_hidden_intervals(path, &manual_hidden)
+            );
+        }
+    }
     must_save!("filter-range", crate::patch::update_filter_database_ranges(path, wb));
     // 关闭筛选后清掉 workbook.xml 的 _FilterDatabase
     for sheet in &wb.sheets {
@@ -7395,8 +7615,16 @@ fn save_plain_at(
             crate::patch::apply_workbook_protection(path, wb_ref)
         );
     }
-    // 确保 calcMode / 迭代计算设置始终与内存模型一致
-    if let Some(wb_bytes) = crate::patch::stage_read_part(path, "xl/workbook.xml") {
+    // 确保 calcMode / 迭代计算 / 显示精度 / 兼容版本设置始终与内存模型一致
+    // （纯增量保存已于 `write_delta_core` 单遍内完成时跳过，避免重复打开暂存 ZIP）
+    let need_stage3_calc_props = !(patched
+        && delta_summary.handled_workbook_calc_props
+        && !wb.names_dirty
+        && !wb.protection_dirty
+        && !fail_step_active);
+    if need_stage3_calc_props
+        && let Some(wb_bytes) = crate::patch::stage_read_part(path, "xl/workbook.xml")
+    {
         if let Ok(wb_xml) = String::from_utf8(wb_bytes) {
             let mode_xml = if crate::patch::calc_manual_xml(&wb_xml) == wb.calc_manual {
                 std::borrow::Cow::Borrowed(wb_xml.as_str())
@@ -7442,14 +7670,22 @@ fn save_plain_at(
     if !delta_summary.handled_page {
         must_save!("page-setup", crate::patch::apply_page_setup(path, wb));
     }
-    let any_notes_work = wb.sheets.iter().any(|s| {
-        !delta_summary.handled_note_sheets.contains(&s.identity)
-            && (s.notes_dirty || (s.source_part.is_none() && !s.notes.is_empty()))
-    });
-    if any_notes_work
-        || wb.sheets.iter().any(|s| s.tables_dirty || s.threads_dirty || (!s.threads.is_empty() && s.source_part.is_none()))
-    {
-        crate::patch::commit_stage(path).context("保存表/批注前落盘失败")?;
+    // 批注、线程批注与表格同步均支持内存暂存合并（仅多表同时写线程批注时才需落盘防序号冲突），
+    // 不再在批注前额外落盘拷贝整份 30 MiB ZIP。
+    let threaded_write_sheets = wb
+        .sheets
+        .iter()
+        .filter(|s| {
+            let cleared = !delta_summary.handled_note_sheets.contains(&s.identity)
+                && s.notes_dirty
+                && s.notes.is_empty();
+            s.threads_dirty
+                || ((s.source_part.is_none() || s.notes_dirty || cleared) && !s.threads.is_empty())
+        })
+        .count();
+    if threaded_write_sheets > 1 {
+        commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
+            .context("保存多表线程批注前落盘失败")?;
     }
     // 批注：原生写入 commentsN.xml + vmlDrawingN.vml，删空时清掉旧部件；
     // 已由 xlsx_delta 就地补丁的表不再整份覆写，避免毁掉线程批注与 VML 控件。
@@ -7477,7 +7713,12 @@ fn save_plain_at(
             );
         }
     }
-    // 表格对象：删除/转换/新建后同步 table 部件
+    // 表格对象：`table::sync_with_tables` 内部 `rewrite_zip_skip_where` 直接读写磁盘 ZIP（非 stage 感知），
+    // 因此仅在存在 `tables_dirty` 表时先落盘当前 stage（释放句柄并避免后续 `commit_stage_fast` 用旧暂存覆盖删表结果）。
+    if wb.sheets.iter().any(|s| s.tables_dirty) {
+        commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
+            .context("保存表格变更前落盘失败")?;
+    }
     for sheet in &wb.sheets {
         if sheet.tables_dirty {
             must_save!(
@@ -7496,32 +7737,51 @@ fn save_plain_at(
         crate::audit::stage_package_audit(path, wb)?;
         handled_audit = true;
     }
-    must_save!("prune-content-types-final", crate::fixups::prune_content_types(path));
+    let stage3_has_pending = !crate::patch::staged_names_at(path).is_empty()
+        || !crate::patch::staged_deleted_at(path).is_empty();
+    let skip_noop_final_ct = patched
+        && !fail_step_active
+        && !stage3_has_pending
+        && stage2_committed == 0
+        && !any_rels_dirty
+        && !wb.names_dirty
+        && !wb.protection_dirty
+        && !wants_macro
+        && target_is_xlsx
+        && base_ct_is_xlsx;
+    if !skip_noop_final_ct {
+        must_save!("prune-content-types-final", crate::fixups::prune_content_types(path));
+    }
     if target_is_xlsx
+        && (base_has_vba || wb.has_vba || had_vba_blob || fail_step_active)
         && crate::patch::stage_entries(path)
             .iter()
             .any(|n| n == "xl/vbaProject.bin")
     {
         anyhow::bail!("这份工作簿带 VBA 宏，只能另存为 .xlsm（写成 .xlsx 会丢宏）");
     }
-    if wants_macro || target_is_xlsx {
+    if (wants_macro || target_is_xlsx) && !skip_noop_final_ct {
         must_save!(
             "content-type-main",
             crate::fixups::normalise_workbook_ct(path, wants_macro)
         );
     }
     // 最后一步：外链关系按原文恢复，避免 URL 被归一、TargetMode 被丢
-    must_save!(
-        "restore-external-rels",
-        crate::notes::restore_external_rels(path, &external_rels)
-    );
-    crate::patch::commit_stage(path).context("保存收尾补丁落盘失败")?;
+    if !external_rels.is_empty() || fail_step_active {
+        must_save!(
+            "restore-external-rels",
+            crate::notes::restore_external_rels(path, &external_rels)
+        );
+    }
+    commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
+        .context("保存收尾补丁落盘失败")?;
     if fresh_base && streamed.iter().any(|&s| s) {
         let fresh_res = fresh::write(path, wb, &streamed, true)?;
         if let Some(st) = fresh_res.styles {
             saved_styles = Some(st);
         }
         trusted_parts.extend(fresh_res.trusted_parts);
+        rebuilt_non_canonical_xfs.extend(fresh_res.rebuilt_non_canonical_xfs);
     }
     // 透视表的 numFmtId 引用最终写入的样式表，须在流式工作表落盘后注册。
     // 一等公民数据透视表对象：仅对新建或已修改的透视表写出真 pivotTable 部件（未改动的导入透视表原样保留）
@@ -7643,10 +7903,13 @@ fn save_plain_at(
         crate::audit::sync_package_audit(path, wb)?;
     }
     let any_pivot_rebuilt = wb.pivots.iter().any(|p| p.needs_rebuild(wb));
+    if any_pivot_rebuilt {
+        rebuilt_non_canonical_xfs.clear();
+    }
     Ok(CellWrite {
         styles: saved_styles,
         used_delta: patched,
-        cell_xfs_preserved: can_bypass && !any_pivot_rebuilt,
+        cell_xfs_preserved: (can_bypass || rebuild_xfs_preserved) && !any_pivot_rebuilt,
         created_charts,
         trusted_parts,
         style_xf_updates: if patched {
@@ -7654,7 +7917,114 @@ fn save_plain_at(
         } else {
             std::collections::HashMap::new()
         },
+        rebuilt_non_canonical_xfs,
+        updated_clean_shells,
     })
+}
+
+/// Commit staged parts using parallel level-2 deflate + speculative XML verification for any
+/// staged worksheet parts, updating `trusted_parts` and `updated_clean_shells` so post-delta
+/// patches (`apply_cf_patch`, layout, notes, hyperlinks, tables) avoid single-threaded level-4
+/// re-deflate and 50+ MiB XML re-parse during `verify_saved_zip_reader`.
+fn commit_stage_fast(
+    path: &Path,
+    raw_source: Option<&Path>,
+    wb: &Workbook,
+    trusted_parts: &mut std::collections::HashMap<String, (u32, u64)>,
+    updated_clean_shells: &mut std::collections::HashMap<u64, std::sync::Arc<str>>,
+) -> Result<usize> {
+    let staged_names = crate::patch::staged_names_at(path);
+    let staged_deleted = crate::patch::staged_deleted_at(path);
+    let has_staged_sheet = staged_names
+        .iter()
+        .any(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"));
+    if !has_staged_sheet || raw_source.is_some() {
+        return match raw_source {
+            Some(src) => crate::patch::commit_stage_with_raw_copies(path, src),
+            None => crate::patch::commit_stage(path),
+        };
+    }
+    let mut pending_writes: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::with_capacity(staged_names.len());
+    for name in staged_names {
+        if let Some(Some(body)) = crate::patch::staged_at(path, &name) {
+            pending_writes.insert(name, body);
+        }
+    }
+    let count = pending_writes.len() + staged_deleted.len();
+    crate::patch::clear_stage();
+    if count == 0 {
+        return Ok(0);
+    }
+
+    use std::io::{BufReader, BufWriter, Write};
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(
+        64 * 1024,
+        std::fs::File::open(path)?,
+    ))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (file, temp) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+    let mut out = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(2));
+
+    let write_part = |out: &mut zip::ZipWriter<BufWriter<std::fs::File>>,
+                      name: String,
+                      body: Vec<u8>,
+                      trusted_parts: &mut std::collections::HashMap<String, (u32, u64)>,
+                      updated_clean_shells: &mut std::collections::HashMap<
+        u64,
+        std::sync::Arc<str>,
+    >|
+     -> Result<()> {
+        if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
+            if let Some(sh) = wb
+                .sheets
+                .iter()
+                .find(|s| s.source_part.as_deref() == Some(name.as_str()))
+                && let Some(shell) = delta::extract_clean_shell_from_bytes(&body)
+            {
+                updated_clean_shells.insert(sh.identity, shell);
+            }
+            if let Some(sig) =
+                fresh::write_parallel_deflate_slice(out, &name, 2, Some("worksheet"), &body)?
+                && !wb.load_incomplete
+            {
+                trusted_parts.insert(name, sig);
+            }
+        } else {
+            out.start_file(name, opts)?;
+            out.write_all(&body)?;
+        }
+        Ok(())
+    };
+
+    for i in 0..zip.len() {
+        let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+        if staged_deleted.contains(&name) {
+            continue;
+        }
+        if let Some(body) = pending_writes.remove(&name) {
+            write_part(&mut out, name, body, trusted_parts, updated_clean_shells)?;
+        } else {
+            out.raw_copy_file(zip.by_index_raw(i)?)?;
+        }
+    }
+    let mut extra_keys: Vec<String> = pending_writes.keys().cloned().collect();
+    extra_keys.sort_unstable();
+    for name in extra_keys {
+        if let Some(body) = pending_writes.remove(&name) {
+            write_part(&mut out, name, body, trusted_parts, updated_clean_shells)?;
+        }
+    }
+    out.finish()?.flush()?;
+    drop(zip);
+    temp.persist(path)?;
+    Ok(count)
 }
 
 /// A legacy table filter can occupy the worksheet slot. Only an exact
@@ -7723,6 +8093,7 @@ fn write_table_filters(path: &Path, filters: &TableFilters) -> Result<()> {
 }
 
 /// 把条件格式写进 xlsx（重写 sheet XML 与 styles.xml 的 dxfs）
+#[allow(clippy::too_many_arguments)]
 fn apply_cf_patch(
     path: &Path,
     wb: &Workbook,
@@ -7734,6 +8105,8 @@ fn apply_cf_patch(
     force_all_sheets: bool,
     handled_filter_sheets: &std::collections::HashSet<u64>,
     handled_freeze_sheets: &std::collections::HashSet<u64>,
+    handled_cf_sheets: &std::collections::HashSet<u64>,
+    handled_dv_sheets: &std::collections::HashSet<u64>,
     table_filters: &mut TableFilters,
 ) -> Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
@@ -7825,6 +8198,7 @@ fn apply_cf_patch(
             let map = &sheet_dxf_maps[si];
             let identity = map.iter().enumerate().all(|(i, &m)| i == m);
             let write_cf = do_cf
+                && !handled_cf_sheets.contains(&sheet.identity)
                 && (sheet.cf_dirty
                     || force_all_sheets
                     || sheet.source_part.is_none()
@@ -7845,6 +8219,7 @@ fn apply_cf_patch(
                 None
             };
             let write_dv = do_dv
+                && !handled_dv_sheets.contains(&sheet.identity)
                 && (sheet.dv_dirty
                     || ((force_all_sheets || sheet.source_part.is_none()) && !sheet.dv.is_empty()));
             let dv = if write_dv {
@@ -11134,6 +11509,645 @@ mod tests {
         assert!(s_other.underline, "(1, 0) explicit underline edit must persist");
         assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(123.0));
         assert_eq!(reopened.sheets[0].value(2, 4), Value::Number(456.0));
+    }
+
+    #[test]
+    fn pure_value_save_on_realistic_excel_skips_spurious_layout_and_manual_hidden_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("realistic-pure-value.xlsx");
+
+        // Build a realistic workbook containing shared strings, formulas, styles, CF, DV,
+        // merges, autofilter, table, legacy note, AND manually hidden rows.
+        let mut seed = Workbook::new_blank();
+        let mut bold_style = seed.styles.get(0).clone();
+        bold_style.bold = true;
+        let bold = seed.styles.intern(bold_style);
+        {
+            let sh = &mut seed.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Amount".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("Double".into()), formula: None });
+            sh.set_style(0, 0, bold);
+            for r in 1..=20u32 {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Text(if r % 2 == 0 { "East" } else { "West" }.into()),
+                        formula: None,
+                    },
+                );
+                sh.set(r, 1, Cell { value: Value::Number((r * 10) as f64), formula: None });
+                sh.set(
+                    r,
+                    2,
+                    Cell {
+                        value: Value::Number((r * 20) as f64),
+                        formula: Some(format!("=B{}*2", r + 1).into()),
+                    },
+                );
+            }
+            // Pad sheet >= 1 MiB XML so `load_diag` exercises the real streaming loader (`clean_shell` + `non_canonical_xfs`).
+            for r in 30..6_530u32 {
+                for c in 0..6u32 {
+                    sh.set(r, c, Cell { value: Value::Number((r * 10 + c) as f64), formula: None });
+                }
+            }
+            sh.merges.push((22, 0, 22, 1));
+            sh.merges_dirty = true;
+            sh.tables.push(crate::table::Table {
+                name: "Sales".into(),
+                display: "Sales".into(),
+                range: (0, 0, 20, 2),
+                columns: vec!["Region".into(), "Amount".into(), "Double".into()],
+                header_row: true,
+                ..Default::default()
+            });
+            sh.tables_dirty = true;
+            sh.cf.dxfs.push(crate::cf::Dxf { bold: true, ..Default::default() });
+            sh.cf.blocks.push(crate::cf::CfBlock {
+                ranges: vec![(1, 1, 20, 1)],
+                rules: vec![crate::cf::CfRule {
+                    kind: crate::cf::CfKind::CellIs {
+                        op: crate::cf::CfOp::Greater,
+                        a: "50".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+            sh.cf_dirty = true;
+            sh.dv.push(crate::dv::DataValidation {
+                ranges: vec![(1, 1, 20, 1)],
+                kind: crate::dv::DvKind::Whole,
+                op: crate::dv::DvOp::Between,
+                f1: "1".into(),
+                f2: "10000".into(),
+                ..Default::default()
+            });
+            sh.dv_dirty = true;
+            sh.notes.insert(
+                CellRef::new(1, 0),
+                crate::notes::Note {
+                    r: 1,
+                    c: 0,
+                    author: "Reviewer".into(),
+                    text: "Check East total".into(),
+                },
+            );
+            sh.notes_dirty = true;
+            sh.hidden_rows_user.insert(10);
+            sh.layout_dirty = true;
+        }
+        save_atomic(&path, &seed).unwrap();
+
+        let part_sig = |p: &Path, name: &str| -> (u32, u64) {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+            let idx = z.index_for_name(name).unwrap();
+            let raw = z.by_index_raw(idx).unwrap();
+            (raw.crc32(), raw.size())
+        };
+
+        let (mut wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert!(wb.sheets[0].hidden_rows_user.contains(&10));
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some());
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some());
+
+        let wb_sig_before = part_sig(&path, "xl/workbook.xml");
+        let styles_sig_before = part_sig(&path, "xl/styles.xml");
+        let table_sig_before = part_sig(&path, "xl/tables/table1.xml");
+        let comments_sig_before = part_sig(&path, "xl/comments1.xml");
+
+        // Save 1: pure 1-cell value edit — must NOT rewrite xl/workbook.xml (no spurious manual_hidden / layout!).
+        wb.sheets[0].set(1, 1, Cell { value: Value::Number(999.0), formula: None });
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r1.used_cell_delta, "pure value edit must stay on delta fast path");
+        r1.adopt_document(&mut wb, &path, true);
+        assert_eq!(
+            part_sig(&path, "xl/workbook.xml"),
+            wb_sig_before,
+            "pure value save must not rewrite xl/workbook.xml (spurious manual_hidden / Stage-3 rewrite)"
+        );
+        assert_eq!(part_sig(&path, "xl/styles.xml"), styles_sig_before);
+        assert_eq!(part_sig(&path, "xl/tables/table1.xml"), table_sig_before);
+        assert_eq!(part_sig(&path, "xl/comments1.xml"), comments_sig_before);
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some());
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some());
+
+        // Save 2: second pure 1-cell value edit — xl/workbook.xml stays untouched across steady-state saves.
+        wb.sheets[0].set(2, 1, Cell { value: Value::Number(888.0), formula: None });
+        let r2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r2.used_cell_delta, "Save 2 pure value edit must stay on delta fast path");
+        r2.adopt_document(&mut wb, &path, true);
+        assert_eq!(part_sig(&path, "xl/workbook.xml"), wb_sig_before);
+
+        // Reload and verify full fidelity.
+        let reloaded = load(&path).unwrap();
+        assert_eq!(reloaded.sheets[0].value(1, 1), Value::Number(999.0));
+        assert_eq!(reloaded.sheets[0].value(2, 1), Value::Number(888.0));
+        assert!(reloaded.sheets[0].hidden_rows_user.contains(&10));
+        assert_eq!(reloaded.sheets[0].merges, vec![(22, 0, 22, 1)]);
+        assert_eq!(reloaded.sheets[0].tables.len(), 1);
+        assert_eq!(reloaded.sheets[0].cf.blocks.len(), 1);
+        assert_eq!(reloaded.sheets[0].dv.len(), 1);
+        assert_eq!(reloaded.sheets[0].notes.len(), 1);
+
+        // Save 3: real manual hidden row unhide MUST still be detected and persisted.
+        wb.sheets[0].hidden_rows_user.remove(&10);
+        wb.sheets[0].layout_dirty = true;
+        let r3 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r3.adopt_document(&mut wb, &path, true);
+        let reloaded2 = load(&path).unwrap();
+        assert!(!reloaded2.sheets[0].hidden_rows_user.contains(&10));
+    }
+
+    #[test]
+    fn insert_and_delete_rows_preserve_non_canonical_xfs_fold_cf_and_keep_next_bold_on_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("struct-ncx-trap3b.xlsx");
+        save(&path, &Workbook::new_blank()).unwrap();
+
+        // Construct a realistic Excel stylesheet with duplicate non-canonical XFs (XF 1 & XF 2 both bold,
+        // XF 3 italic for row/col axis style) plus CF & DV in sheet1.xml.
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<fonts count="3">
+  <font><sz val="11"/><name val="Calibri"/></font>
+  <font><b/><sz val="11"/><name val="Calibri"/></font>
+  <font><i/><sz val="11"/><name val="Calibri"/></font>
+</fonts>
+<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="4">
+  <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+  <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+  <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+  <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+</cellXfs>
+<dxfs count="1"><dxf><font><b/></font></dxf></dxfs>
+</styleSheet>"#;
+        let mut sheet_xml = String::with_capacity(1_400_000);
+        sheet_xml.push_str(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<dimension ref="A1:C16000"/>
+<cols><col min="3" max="3" width="12" style="3"/></cols>
+<sheetData>
+  <row r="1" s="3" customFormat="1"><c r="A1" s="1"><v>10</v></c><c r="B1" s="2"><v>20</v></c><c r="C1" s="3"><v>30</v></c></row>
+  <row r="2"><c r="A2" s="2"><v>40</v></c><c r="B2"><v>50</v></c><c r="C2" s="3"><v>60</v></c></row>
+  <row r="3"><c r="A3"><v>70</v></c><c r="B3"><v>80</v></c><c r="C3" s="3"><v>90</v></c></row>"#,
+        );
+        for r in 4..=16_000u32 {
+            use std::fmt::Write as _;
+            let _ = write!(
+                sheet_xml,
+                "<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c><c r=\"B{r}\"><v>{}</v></c></row>",
+                r * 2
+            );
+        }
+        sheet_xml.push_str(
+            r#"</sheetData>
+<conditionalFormatting sqref="A1:A10"><cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>25</formula></cfRule></conditionalFormatting>
+<dataValidations count="1"><dataValidation type="whole" operator="between" sqref="B1:B10"><formula1>1</formula1><formula2>500</formula2></dataValidation></dataValidations>
+</worksheet>"#,
+        );
+        assert!(sheet_xml.len() >= 1024 * 1024);
+        crate::fixups::write_parts(
+            &path,
+            &[
+                ("xl/styles.xml".to_owned(), styles_xml.as_bytes().to_vec()),
+                ("xl/worksheets/sheet1.xml".to_owned(), sheet_xml.into_bytes()),
+            ],
+        )
+        .unwrap();
+
+        let (mut wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some());
+        let initial_ncx = wb.sheets[0]
+            .source_cells
+            .as_ref()
+            .and_then(|s| s.non_canonical_xfs())
+            .expect("initial load must populate non_canonical_xfs");
+        assert!(
+            initial_ncx.get(&CellRef::new(0, 1)) == Some(&2)
+                && initial_ncx.get(&CellRef::new(1, 0)) == Some(&2),
+            "duplicate XF 2 must be recorded in non_canonical_xfs"
+        );
+
+        // Save 1: InsertRows (structural rebuild with CF + DV + row_styles + col_styles + non_canonical_xfs).
+        wb.sheets[0].insert_rows(0, 1);
+        wb.sheets[0].cf_dirty = true;
+        wb.sheets[0].dv_dirty = true;
+        let r_ins = save_atomic_with_receipt(&path, &wb).unwrap();
+        r_ins.adopt_document(&mut wb, &path, true);
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.non_canonical_xfs())
+                .is_some(),
+            "InsertRows rebuild MUST preserve non_canonical_xfs (Trap 3B)"
+        );
+        assert!(
+            wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some(),
+            "InsertRows rebuild MUST preserve clean_shell"
+        );
+
+        // Save 2: VERY NEXT 1-cell bold style edit MUST stay on delta fast path (no 6x cliff!).
+        let mut bold_st = wb.styles.get(0).clone();
+        bold_st.bold = true;
+        let bold_id = wb.styles.intern(bold_st);
+        wb.sheets[0].set_style(3, 0, bold_id);
+        let r_bold = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(
+            r_bold.used_cell_delta,
+            "1-cell bold edit immediately after InsertRows MUST hit delta fast path"
+        );
+        r_bold.adopt_document(&mut wb, &path, true);
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some());
+
+        // Save 3: DeleteRows -> Save 4: 1-cell bold style edit MUST ALSO stay on delta fast path!
+        wb.sheets[0].delete_rows(0, 1);
+        wb.sheets[0].cf_dirty = true;
+        wb.sheets[0].dv_dirty = true;
+        let r_del = save_atomic_with_receipt(&path, &wb).unwrap();
+        r_del.adopt_document(&mut wb, &path, true);
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some());
+
+        wb.sheets[0].set_style(2, 1, bold_id);
+        let r_bold2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(
+            r_bold2.used_cell_delta,
+            "1-cell bold edit immediately after DeleteRows MUST hit delta fast path"
+        );
+
+        let (reloaded, diag2) = load_diag(&path).unwrap();
+        assert!(diag2.is_complete());
+        assert_eq!(reloaded.sheets[0].value(0, 0), Value::Number(10.0));
+        assert_eq!(reloaded.sheets[0].value(2, 0), Value::Number(70.0));
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(0, 0)).bold);
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(0, 1)).bold);
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(2, 0)).bold);
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(2, 1)).bold);
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(1, 2)).italic);
+        assert_eq!(reloaded.sheets[0].cf.blocks.len(), 1);
+        assert_eq!(reloaded.sheets[0].dv.len(), 1);
+    }
+
+    #[test]
+    fn cf_dv_and_note_only_edits_use_single_pass_delta_and_preserve_clean_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cf-dv-note-delta.xlsx");
+        let mut seed = Workbook::new_blank();
+        for r in 0..6_500u32 {
+            for c in 0..6u32 {
+                seed.sheets[0].set(r, c, Cell { value: Value::Number((r * 10 + c) as f64), formula: None });
+            }
+        }
+        save_atomic(&path, &seed).unwrap();
+
+        let (mut wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some());
+
+        // 1. CF (with new DXF) + DV only edit -> single-pass delta!
+        wb.sheets[0].cf.dxfs.push(crate::cf::Dxf {
+            bold: true,
+            fill: Some([255, 240, 200]),
+            ..Default::default()
+        });
+        wb.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(0, 0, 499, 0)],
+            rules: vec![crate::cf::CfRule {
+                kind: crate::cf::CfKind::CellIs {
+                    op: crate::cf::CfOp::Greater,
+                    a: "100".into(),
+                    b: String::new(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        wb.sheets[0].cf_dirty = true;
+        wb.sheets[0].dv.push(crate::dv::DataValidation {
+            ranges: vec![(0, 1, 499, 1)],
+            kind: crate::dv::DvKind::Whole,
+            op: crate::dv::DvOp::Between,
+            f1: "0".into(),
+            f2: "2000".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].dv_dirty = true;
+        let r_cf = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r_cf.used_cell_delta, "CF+DV-only edit must stay on single-pass delta (Trap 3D)");
+        r_cf.adopt_document(&mut wb, &path, true);
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some());
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some());
+
+        // 2. Add brand-new legacy note (unmodified grid) -> single-pass delta via fallback_note_sheets!
+        wb.sheets[0].notes.insert(
+            CellRef::new(3, 0),
+            crate::notes::Note {
+                r: 3,
+                c: 0,
+                author: "Alice".into(),
+                text: "Initial note".into(),
+            },
+        );
+        wb.sheets[0].notes_dirty = true;
+        let r_note_add = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(
+            r_note_add.used_cell_delta,
+            "adding first note on unmodified grid must stay on single-pass delta"
+        );
+        r_note_add.adopt_document(&mut wb, &path, true);
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some());
+
+        // 3. Edit existing note -> in-place edit_notes delta!
+        wb.sheets[0].notes.get_mut(&CellRef::new(3, 0)).unwrap().text = "Updated note".into();
+        wb.sheets[0].notes_dirty = true;
+        let r_note_edit = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r_note_edit.used_cell_delta, "editing existing note must use single-pass delta");
+        r_note_edit.adopt_document(&mut wb, &path, true);
+        let back_mid = load(&path).unwrap();
+        assert_eq!(back_mid.sheets[0].cf.blocks.len(), 1);
+        assert_eq!(back_mid.sheets[0].cf.dxfs.len(), 1);
+        assert_eq!(back_mid.sheets[0].dv.len(), 1);
+        assert_eq!(
+            back_mid.sheets[0].notes.get(&CellRef::new(3, 0)).map(|n| n.text.as_str()),
+            Some("Updated note")
+        );
+
+        // 4. Delete all notes -> single-pass delta via clear_sheet_notes!
+        wb.sheets[0].notes.clear();
+        wb.sheets[0].notes_dirty = true;
+        let r_note_del = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r_note_del.used_cell_delta, "deleting all notes must use single-pass delta");
+        r_note_del.adopt_document(&mut wb, &path, true);
+        let back_end = load(&path).unwrap();
+        assert!(back_end.sheets[0].notes.is_empty());
+        assert_eq!(back_end.sheets[0].value(499, 1), Value::Number(4991.0));
+
+        // 5. Direct unit test of `commit_stage_fast` on a >= 2 MiB staged worksheet:
+        // verifies parallel level-2 deflate + trusted_parts + updated_clean_shells + XML integrity.
+        let big_path = dir.path().join("stage-fast-big.xlsx");
+        save_atomic(&big_path, &seed).unwrap();
+        let (big_wb, _) = load_diag(&big_path).unwrap();
+        let mut big_xml = String::with_capacity(2_200_000);
+        big_xml.push_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<dimension ref=\"A1:B45000\"/><sheetData>",
+        );
+        for r in 1..=45_000u32 {
+            use std::fmt::Write as _;
+            let _ = write!(big_xml, "<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c></row>");
+        }
+        big_xml.push_str("</sheetData></worksheet>");
+        assert!(big_xml.len() >= 2 * 1024 * 1024);
+
+        let mut trusted = std::collections::HashMap::new();
+        let mut shells = std::collections::HashMap::new();
+        crate::patch::begin_stage_for(&big_path);
+        crate::patch::append_entry(&big_path, "xl/worksheets/sheet1.xml", big_xml.as_bytes()).unwrap();
+        let committed = commit_stage_fast(&big_path, None, &big_wb, &mut trusted, &mut shells).unwrap();
+        assert_eq!(committed, 1);
+        assert!(
+            trusted.contains_key("xl/worksheets/sheet1.xml"),
+            "commit_stage_fast must record verified worksheet signature in trusted_parts"
+        );
+        assert!(
+            shells.contains_key(&big_wb.sheets[0].identity),
+            "commit_stage_fast must extract updated_clean_shell without re-reading ZIP"
+        );
+        verify_saved_package_against(&big_path, Some(&trusted), None).unwrap();
+    }
+
+    #[test]
+    fn encrypted_delta_with_table_and_chart_stays_in_memory_and_cross_vol_stream_hashes() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enc-table-chart.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.encryption = Some(crate::crypto::EncryptionSettings::new("pw-4b-test"));
+        {
+            let sh = &mut seed.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Month".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Sales".into()), formula: None });
+            for r in 1..=10u32 {
+                sh.set(r, 0, Cell { value: Value::Text(format!("M{r}").into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number((r * 100) as f64), formula: None });
+            }
+            sh.tables.push(crate::table::Table {
+                name: "TblSales".into(),
+                display: "TblSales".into(),
+                range: (0, 0, 10, 1),
+                columns: vec!["Month".into(), "Sales".into()],
+                header_row: true,
+                ..Default::default()
+            });
+            sh.tables_dirty = true;
+            let chart = crate::chart_write::chart_from_selection(
+                sh,
+                &sh.name,
+                (0, 0, 10, 1),
+                "Monthly",
+                crate::charts::ChartKind::Column,
+            );
+            sh.charts.push(chart);
+            sh.charts_dirty = true;
+            sh.hidden_rows_user.insert(5);
+            sh.layout_dirty = true;
+        }
+        save_atomic(&path, &seed).unwrap();
+
+        let (mut wb, diag) = load_with_password_diag(&path, "pw-4b-test").unwrap();
+        assert!(diag.is_complete());
+        assert_eq!(wb.sheets[0].tables.len(), 1);
+        assert_eq!(wb.sheets[0].charts.len(), 1);
+        assert!(wb.sheets[0].hidden_rows_user.contains(&5));
+
+        // 1-cell value edit under autosave budget must hit in-memory encrypted delta!
+        wb.sheets[0].set(1, 1, Cell { value: Value::Number(777.0), formula: None });
+        let receipt = with_autosave_budget(|| save_atomic_with_receipt(&path, &wb)).unwrap();
+        assert!(
+            receipt.used_cell_delta,
+            "encrypted 1-cell autosave with unmodified Table/Chart/hidden_rows_user must stay on in-memory delta"
+        );
+        receipt.adopt_document(&mut wb, &path, true);
+
+        let (reloaded, diag2) = load_with_password_diag(&path, "pw-4b-test").unwrap();
+        assert!(diag2.is_complete());
+        assert_eq!(reloaded.sheets[0].value(1, 1), Value::Number(777.0));
+        assert_eq!(reloaded.sheets[0].tables.len(), 1);
+        assert_eq!(reloaded.sheets[0].charts.len(), 1);
+        assert!(reloaded.sheets[0].hidden_rows_user.contains(&5));
+
+        // Verify cross-volume streaming helper computes exact SHA-256 without loading full file into RAM.
+        let src = dir.path().join("stream-src.bin");
+        let dst = dir.path().join("stream-dst.bin");
+        let sample: Vec<u8> = (0..(600 * 1024)).map(|i| ((i * 31 + 7) % 256) as u8).collect();
+        std::fs::write(&src, &sample).unwrap();
+        let digest = stream_copy_with_sha256(&src, &dst).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&sample).into();
+        assert_eq!(digest, expected);
+        assert_eq!(std::fs::read(&dst).unwrap(), sample);
+    }
+
+    #[test]
+    fn adopt_document_reconciles_large_cleared_and_style_edits_with_concurrent_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adopt-fast-reconcile.xlsx");
+        let mut wb = Workbook::new_blank();
+        let mut bold_st = wb.styles.get(0).clone();
+        bold_st.bold = true;
+        let s_bold = wb.styles.intern(bold_st);
+        let mut italic_st = wb.styles.get(0).clone();
+        italic_st.italic = true;
+        let s_italic = wb.styles.intern(italic_st);
+        for r in 0..5_000u32 {
+            wb.sheets[0].set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            wb.sheets[0].set(r, 1, Cell { value: Value::Number((r + 1) as f64), formula: None });
+        }
+        save_atomic_with_receipt(&path, &wb)
+            .unwrap()
+            .adopt_document(&mut wb, &path, true);
+
+        // Bulk clear 3,000 cells + bulk style 2,000 cells, then snapshot for async save.
+        for r in 0..3_000u32 {
+            wb.sheets[0].remove(r, 0);
+        }
+        for r in 0..2_000u32 {
+            wb.sheets[0].set_style(r, 1, s_bold);
+        }
+        let saved_snapshot = wb.clone();
+        let receipt = save_atomic_with_receipt(&path, &saved_snapshot).unwrap();
+
+        // Simulate concurrent post-snapshot UI edits BEFORE adopting receipt:
+        // 1) re-populate a cleared cell (5, 0) and edit an untouched cell (4_999, 0)
+        // 2) re-style a bulk-styled cell (10, 1) and style an untouched cell (4_998, 1)
+        wb.sheets[0].set(5, 0, Cell { value: Value::Number(12345.0), formula: None });
+        wb.sheets[0].set(4_999, 0, Cell { value: Value::Number(99999.0), formula: None });
+        wb.sheets[0].set_style(10, 1, s_italic);
+        wb.sheets[0].set_style(4_998, 1, s_italic);
+
+        let _retired = receipt.adopt_document_disposing_old(&mut wb, &path, true);
+        assert!(
+            wb.sheets[0].cleared.is_empty(),
+            "all 3,000 saved clears must be pruned cleanly; remaining: {}",
+            wb.sheets[0].cleared.len()
+        );
+        let remaining_style_edits: std::collections::HashSet<_> =
+            wb.sheets[0].style_edits.iter().collect();
+        let expected_style_edits: std::collections::HashSet<_> =
+            [CellRef::new(10, 1), CellRef::new(4_998, 1)].into_iter().collect();
+        assert_eq!(
+            remaining_style_edits, expected_style_edits,
+            "only concurrent post-snapshot style edits may remain in style_edits"
+        );
+
+        // Next save persists all 4 concurrent edits while preserving the earlier 2,999 clears and 1,999 bolds.
+        let r2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r2.used_cell_delta);
+        let reloaded = load(&path).unwrap();
+        assert_eq!(reloaded.sheets[0].value(5, 0), Value::Number(12345.0));
+        assert_eq!(reloaded.sheets[0].value(4_999, 0), Value::Number(99999.0));
+        assert_eq!(reloaded.sheets[0].value(6, 0), Value::Empty);
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(10, 1)).italic);
+        assert!(!reloaded.styles.get(reloaded.sheets[0].style_of(10, 1)).bold);
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(11, 1)).bold);
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(4_998, 1)).italic);
+    }
+
+    #[test]
+    fn layout_and_note_edit_with_table_deletion_commits_stage_without_dangling_table_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stage-table-delete.xlsx");
+        let mut seed = Workbook::new_blank();
+        {
+            let sh = &mut seed.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Name".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Score".into()), formula: None });
+            for r in 1..=5u32 {
+                sh.set(r, 0, Cell { value: Value::Text(format!("U{r}").into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number((r * 10) as f64), formula: None });
+            }
+            sh.tables.push(crate::table::Table {
+                name: "Scores".into(),
+                display: "Scores".into(),
+                range: (0, 0, 5, 1),
+                columns: vec!["Name".into(), "Score".into()],
+                header_row: true,
+                ..Default::default()
+            });
+            sh.tables_dirty = true;
+        }
+        save_atomic(&path, &seed).unwrap();
+
+        let (mut wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert_eq!(wb.sheets[0].tables.len(), 1);
+
+        // Simultaneously mutate Stage-3 parts (row height layout + manual hidden row + brand-new note)
+        // AND delete the Table (`tables_dirty = true`) in the exact same save.
+        wb.sheets[0].rows.set(2, 24.0);
+        wb.sheets[0].hidden_rows_user.insert(4);
+        wb.sheets[0].layout_dirty = true;
+        wb.sheets[0].notes.insert(
+            CellRef::new(1, 0),
+            crate::notes::Note {
+                r: 1,
+                c: 0,
+                author: "Auditor".into(),
+                text: "Table converted to plain range".into(),
+            },
+        );
+        wb.sheets[0].notes_dirty = true;
+        wb.sheets[0].tables.clear();
+        wb.sheets[0].tables_dirty = true;
+
+        let receipt = save_atomic_with_receipt(&path, &wb).unwrap();
+        receipt.adopt_document(&mut wb, &path, true);
+        verify_saved_package_against(&path, None, None).unwrap();
+
+        // Ensure no stale staged `sheet1.xml` / `.rels` / `[Content_Types].xml` resurrected table parts.
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let entry_names: Vec<String> = (0..z.len())
+            .map(|i| z.name_for_index(i).unwrap().to_owned())
+            .collect();
+        assert!(
+            !entry_names.iter().any(|n| n.starts_with("xl/tables/")),
+            "deleted table parts must not remain in package: {entry_names:?}"
+        );
+        let sheet_xml = read_zip_text(&mut z, "xl/worksheets/sheet1.xml").unwrap();
+        assert!(
+            !sheet_xml.contains("<tableParts"),
+            "sheet1.xml must not contain dangling <tableParts>"
+        );
+        let ct_xml = read_zip_text(&mut z, "[Content_Types].xml").unwrap();
+        assert!(
+            !ct_xml.contains("/xl/tables/"),
+            "[Content_Types].xml must not contain dangling table overrides"
+        );
+
+        let (reloaded, diag2) = load_diag(&path).unwrap();
+        assert!(diag2.is_complete(), "reloaded workbook must be 100% complete");
+        assert!(reloaded.sheets[0].tables.is_empty());
+        assert_eq!(reloaded.sheets[0].rows.size(2), 24.0);
+        assert!(reloaded.sheets[0].hidden_rows_user.contains(&4));
+        assert_eq!(
+            reloaded.sheets[0].notes.get(&CellRef::new(1, 0)).map(|n| n.text.as_str()),
+            Some("Table converted to plain range")
+        );
     }
 }
 

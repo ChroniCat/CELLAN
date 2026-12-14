@@ -40,6 +40,10 @@ pub(crate) struct SourceCells {
     clean_shell: Option<Arc<str>>,
     sst_arcs: Option<Arc<[Arc<str>]>>,
     non_canonical_xfs: Option<Arc<CellStyles>>,
+    sheet_name: String,
+    manual_hidden_rows: crate::layout::HiddenIndices,
+    filter_hidden_rows: crate::layout::HiddenIndices,
+    has_filter: bool,
 }
 
 type Rect = (u32, u32, u32, u32);
@@ -136,6 +140,57 @@ impl StyleMap {
         self.derived_from.is_empty() && self.origin_only.is_empty()
     }
 
+    pub(super) fn is_derived(&self, id: u16) -> bool {
+        self.derived_from.contains_key(&id)
+    }
+
+    pub(super) fn origin_only_conflicts_with(&self, id: u16) -> bool {
+        match self.origin_only.get(&id) {
+            None => false,
+            Some(opt) => self.xfs.get(&id).copied().flatten() != *opt || opt.is_none(),
+        }
+    }
+
+    pub(super) fn all_old_unchanged(&self, current: &StyleTable) -> bool {
+        self.original.unchanged_prefix_len(current) >= self.original.len()
+    }
+
+    pub(super) fn with_appended_xfs(
+        &self,
+        appended: &HashMap<u16, u16>,
+        current: &StyleTable,
+    ) -> Option<Arc<Self>> {
+        if !self.all_old_unchanged(current) {
+            return None;
+        }
+        let mut xfs = self.xfs.clone();
+        let mut canonical_xfs = self.canonical_xfs.clone();
+        for (&id, &xf) in appended {
+            xfs.entry(id)
+                .and_modify(|entry| {
+                    if *entry != Some(xf) {
+                        *entry = None;
+                    }
+                })
+                .or_insert(Some(xf));
+            canonical_xfs
+                .entry(id)
+                .and_modify(|cur| {
+                    if xf < *cur {
+                        *cur = xf;
+                    }
+                })
+                .or_insert(xf);
+        }
+        Some(Arc::new(Self {
+            xfs,
+            canonical_xfs,
+            derived_from: self.derived_from.clone(),
+            origin_only: self.origin_only.clone(),
+            original: current.clone(),
+        }))
+    }
+
     pub(super) fn canonical_xf(&self, id: u16, current: &StyleTable) -> Option<u16> {
         self.unchanged(id, current)
             .then(|| self.canonical_xfs.get(&id).copied())
@@ -208,6 +263,10 @@ impl SavedStyles {
             signature,
             map: StyleMap::new(ids, styles),
         }
+    }
+
+    pub(super) fn from_map(signature: Signature, map: Arc<StyleMap>) -> Self {
+        Self { signature, map }
     }
 
     pub(super) fn attach_if_compatible(&self, source: &mut SourceCells, cell_xfs_preserved: bool) {
@@ -482,6 +541,10 @@ impl SourceCells {
         self.style_map.as_deref()
     }
 
+    pub(super) fn style_map_arc(&self) -> Option<Arc<StyleMap>> {
+        self.style_map.clone()
+    }
+
     pub(super) fn base_styles(&self) -> &CellStyles {
         &self.styles
     }
@@ -506,12 +569,23 @@ impl SourceCells {
         (self.signature, self.strings, self.style_part)
     }
 
+    pub(super) fn style_part_sig(&self) -> Option<(u32, u64)> {
+        self.style_part
+    }
+
+    pub(super) fn manual_hidden_unchanged(&self, sheet: &Sheet) -> bool {
+        self.sheet_name == sheet.name
+            && self.manual_hidden_rows == sheet.hidden_rows_user
+            && self.filter_hidden_rows == sheet.hidden_rows
+            && self.has_filter == sheet.filter.is_some()
+    }
+
     pub(super) fn capture<R: std::io::Read + std::io::Seek>(
         zip: &mut ZipArchive<R>,
         part: &str,
         sheet: &Sheet,
     ) -> Option<Self> {
-        Self::capture_for_save(zip, part, sheet, false)
+        Self::capture_for_save(zip, part, sheet, false, None)
     }
 
     pub(super) fn capture_for_save<R: std::io::Read + std::io::Seek>(
@@ -519,6 +593,7 @@ impl SourceCells {
         part: &str,
         sheet: &Sheet,
         cell_xfs_preserved: bool,
+        updated_clean_shell: Option<&Arc<str>>,
     ) -> Option<Self> {
         let part_sig = signature(zip, part)?;
         let style_part = signature(zip, "xl/styles.xml");
@@ -573,6 +648,11 @@ impl SourceCells {
             let existing = old.clean_shell.as_ref()?;
             if old.signature == part_sig || !shell_meta_dirty {
                 Some(Arc::clone(existing))
+            } else if let Some(shell) = updated_clean_shell
+                && sheet.source_part.as_deref() == Some(part)
+                && !sheet.source_needs_dom_repair
+            {
+                Some(Arc::clone(shell))
             } else if sheet.source_part.as_deref() == Some(part) && !sheet.source_needs_dom_repair {
                 extract_clean_shell_from_zip(zip, part)
             } else {
@@ -610,6 +690,10 @@ impl SourceCells {
             clean_shell: keep_shell,
             sst_arcs: keep_sst_arcs,
             non_canonical_xfs: keep_non_canonical_xfs,
+            sheet_name: sheet.name.clone(),
+            manual_hidden_rows: sheet.hidden_rows_user.clone(),
+            filter_hidden_rows: sheet.hidden_rows.clone(),
+            has_filter: sheet.filter.is_some(),
         })
     }
 
@@ -620,7 +704,12 @@ impl SourceCells {
         used_delta: bool,
         cell_xfs_preserved: bool,
         style_xf_updates: Option<&HashMap<CellRef, Option<u16>>>,
+        rebuilt_non_canonical_xfs: Option<&Arc<CellStyles>>,
     ) {
+        if let Some(rebuilt) = rebuilt_non_canonical_xfs {
+            self.non_canonical_xfs = Some(Arc::clone(rebuilt));
+            return;
+        }
         if self.non_canonical_xfs.is_some() {
             return;
         }
@@ -907,6 +996,89 @@ fn extract_clean_shell_from_zip<R: std::io::Read + std::io::Seek>(
     shell.contains(&empty_tag).then(|| Arc::from(shell))
 }
 
+/// Extract `<worksheet>` shell (header + `<sheetData/>` + footer) directly from in-memory
+/// worksheet bytes in O(header + footer) time without scanning `<sheetData>` rows.
+pub(super) fn extract_clean_shell_from_bytes(bytes: &[u8]) -> Option<Arc<str>> {
+    const MAX_SHELL_BYTES: usize = 4 * 1024 * 1024;
+    if bytes.is_empty()
+        || (bytes.len() >= 2 && super::sheets::utf16_encoding(bytes).is_some())
+    {
+        return None;
+    }
+    let probe_len = bytes.len().min(64 * 1024);
+    let probe = std::str::from_utf8(&bytes[..probe_len])
+        .ok()
+        .or_else(|| {
+            // Back off at most 3 bytes if `probe_len` split a UTF-8 codepoint.
+            for k in 1..=3 {
+                if probe_len > k
+                    && let Ok(s) = std::str::from_utf8(&bytes[..probe_len - k])
+                {
+                    return Some(s);
+                }
+            }
+            None
+        })?;
+    let (_, prefix) = extract_ws_prefix(probe)?;
+    let open_tag = format!("<{prefix}sheetData");
+    let close_tag = format!("</{prefix}sheetData>");
+    let empty_tag = format!("<{prefix}sheetData/>");
+    let head_limit = bytes.len().min(MAX_SHELL_BYTES);
+    let head_slice = &bytes[..head_limit];
+    let mut search = 0usize;
+    let mut sd_pos = None;
+    while let Some(rel) = find_subslice(&head_slice[search..], open_tag.as_bytes()) {
+        let pos = search + rel;
+        let after = pos + open_tag.len();
+        if let Some(&b) = head_slice.get(after)
+            && (b == b'>' || b == b'/' || b.is_ascii_whitespace())
+        {
+            sd_pos = Some(pos);
+            break;
+        }
+        search = pos + 1;
+    }
+    let sd_pos = sd_pos?;
+    let header = &bytes[..sd_pos];
+    if find_subslice(header, b"<!--").is_some() || find_subslice(header, b"<![").is_some() {
+        return None;
+    }
+    let gt_rel = super::sheets::stream::simd_memchr(b'>', &head_slice[sd_pos..])?;
+    let gt = sd_pos + gt_rel;
+    let footer = if gt > sd_pos && bytes[gt - 1] == b'/' {
+        &bytes[gt + 1..]
+    } else {
+        let tail_start = bytes.len().saturating_sub(MAX_SHELL_BYTES).max(gt + 1);
+        let tail_slice = &bytes[tail_start..];
+        let close_bytes = close_tag.as_bytes();
+        // Reverse scan for `</{prefix}sheetData>` inside the bounded tail.
+        let mut last_rel = None;
+        let mut pos = 0usize;
+        while let Some(rel) = find_subslice(&tail_slice[pos..], close_bytes) {
+            last_rel = Some(pos + rel);
+            pos += rel + 1;
+        }
+        let close_abs = tail_start + last_rel?;
+        &bytes[close_abs + close_bytes.len()..]
+    };
+    if header.len() + empty_tag.len() + footer.len() > MAX_SHELL_BYTES {
+        return None;
+    }
+    if find_subslice(footer, b"<!--").is_some()
+        || find_subslice(footer, b"<![").is_some()
+        || find_subslice(footer, open_tag.as_bytes()).is_some()
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(header.len() + empty_tag.len() + footer.len());
+    out.extend_from_slice(header);
+    out.extend_from_slice(empty_tag.as_bytes());
+    out.extend_from_slice(footer);
+    let shell = String::from_utf8(out).ok()?;
+    extract_ws_prefix(&shell)?;
+    shell.contains(&empty_tag).then(|| Arc::from(shell))
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct DeltaSummary {
     pub patched: bool,
@@ -915,9 +1087,13 @@ pub(super) struct DeltaSummary {
     pub handled_filter: bool,
     pub handled_page: bool,
     pub handled_audit: bool,
+    pub handled_workbook_calc_props: bool,
     pub handled_note_sheets: HashSet<u64>,
+    pub handled_cf_sheets: HashSet<u64>,
+    pub handled_dv_sheets: HashSet<u64>,
     pub trusted_parts: HashMap<String, (u32, u64)>,
     pub style_xf_updates: HashMap<u64, HashMap<CellRef, Option<u16>>>,
+    pub updated_clean_shells: HashMap<u64, Arc<str>>,
 }
 
 #[derive(Default)]
@@ -976,7 +1152,13 @@ impl Changes {
         self.bulk_dirty_count.max(self.keys.len())
     }
 
-    fn ensure_keys_populated(&mut self, sheet: &Sheet, base: &Store) {
+    fn ensure_keys_populated(
+        &mut self,
+        sheet: &Sheet,
+        source: &SourceCells,
+        styles: &StyleTable,
+    ) {
+        let base = &source.store;
         if self.bulk_dirty_count > 0 && self.keys.is_empty() {
             let mut raw = Vec::with_capacity(self.bulk_dirty_count);
             raw.extend(sheet.cells().changed_keys(base));
@@ -986,6 +1168,23 @@ impl Changes {
             );
             raw.sort_unstable();
             self.keys = raw.into_iter().collect();
+            if !sheet.row_styles.is_empty() || !sheet.col_styles.is_empty() {
+                for &key in &self.keys {
+                    if !sheet.contains(key.row, key.col)
+                        || sheet.explicit_style_of(key.row, key.col).is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(&id) = sheet
+                        .row_styles
+                        .get(&key.row)
+                        .or_else(|| sheet.col_styles.get(&key.col))
+                        && let Some(xf) = source.existing_xf(id, styles)
+                    {
+                        self.styles.updates.insert(key, Some(xf));
+                    }
+                }
+            }
         }
     }
 }
@@ -1057,6 +1256,12 @@ fn coordinates(
 ) -> Option<Changes> {
     let editable_dynamic = dynamic_index.is_some();
     let base = &source.store;
+    let axis_styles_direct_for_bulk = (sheet.row_styles.is_empty() && sheet.col_styles.is_empty())
+        || sheet
+            .row_styles
+            .values()
+            .chain(sheet.col_styles.values())
+            .all(|&sid| source.existing_xf(sid, styles).is_some());
     let can_bulk_fast = source.clean_shell.is_some()
         && !editable_dynamic
         && sheet.len() >= 32_768
@@ -1065,8 +1270,7 @@ fn coordinates(
         && sheet.style_edits.is_empty()
         && !sheet.row_styles_dirty
         && !sheet.col_styles_dirty
-        && sheet.row_styles.is_empty()
-        && sheet.col_styles.is_empty()
+        && axis_styles_direct_for_bulk
         && !sheet.merges_dirty
         && !sheet.rich_dirty
         && !sheet.layout_dirty
@@ -2623,8 +2827,6 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         || !changes.styles.rows.is_empty()
         || !changes.styles.cols.is_empty()
         || !changes.styles.dynamic.is_empty()
-        || (!changes.styles.updates.is_empty()
-            && (!sheet.row_styles.is_empty() || !sheet.col_styles.is_empty()))
         || changes.layout.is_some()
         || changes.freeze_edit
         || changes.filter_xml.is_some()
@@ -2673,9 +2875,6 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         let Some(map) = source.style_map.as_ref() else {
             return Ok(None);
         };
-        if !map.derived_from.is_empty() || !map.origin_only.is_empty() {
-            return Ok(None);
-        }
         let n_styles = wb.styles.len().max(1);
         let unchanged_prefix = map.original.unchanged_prefix_len(&wb.styles);
         let all_old_unchanged = unchanged_prefix >= map.original.len();
@@ -2693,7 +2892,22 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         direct_xf[0] = Some(0);
         let mut any_ambiguous = false;
         let mut zero_ambiguous = false;
+        for (&sid, &opt) in &map.origin_only {
+            if map.xfs.get(&sid).copied().flatten() != opt || opt.is_none() {
+                if sid == 0 {
+                    zero_ambiguous = true;
+                }
+                any_ambiguous = true;
+            }
+        }
         for (&sid, &opt) in &map.xfs {
+            if map.origin_only_conflicts_with(sid) || map.is_derived(sid) {
+                if sid == 0 {
+                    zero_ambiguous = true;
+                }
+                any_ambiguous = true;
+                continue;
+            }
             let Some(xf) = opt else {
                 if sid == 0 {
                     zero_ambiguous = true;
@@ -2714,6 +2928,9 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
             }
             direct_xf[idx] = Some(xf);
         }
+        if zero_ambiguous {
+            direct_xf[0] = None;
+        }
         let all_style_edits_covered = sheet
             .style_edits
             .iter()
@@ -2723,9 +2940,13 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         } else {
             sheet.styles_dirty || !sheet.style_edits.is_empty()
         };
+        let axis_styles_direct = sheet
+            .row_styles
+            .values()
+            .chain(sheet.col_styles.values())
+            .all(|&sid| direct_xf.get(usize::from(sid)).copied().flatten().is_some());
         let can_orig_xf = source.non_canonical_xfs.is_some()
-            && sheet.row_styles.is_empty()
-            && sheet.col_styles.is_empty()
+            && axis_styles_direct
             && all_style_edits_covered
             && styles_consistent;
         if !changes.styles.updates.is_empty() {
@@ -2745,7 +2966,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
                 canonical_xf_vec.resize(n_styles, None);
                 style_unchanged_vec.resize(n_styles, false);
                 for sid in 0..n_styles as u16 {
-                    let unch = is_sid_unchanged(sid);
+                    let unch = is_sid_unchanged(sid) && !map.origin_only_conflicts_with(sid);
                     style_unchanged_vec[usize::from(sid)] = unch;
                     canonical_xf_vec[usize::from(sid)] =
                         unch.then(|| map.canonical_xfs.get(&sid).copied()).flatten();
@@ -2981,6 +3202,7 @@ pub(super) fn write_with_style_receipt(
     write_delta_core(
         || Ok(ZipArchive::new(File::open(base)?)?),
         |zip, part, sheet| crate::notes::edited_parts(zip, part, sheet),
+        Some(base),
         Some(dir),
         wb,
         saved_styles,
@@ -3010,6 +3232,7 @@ pub(super) fn write_to_memory(
         || Ok(ZipArchive::new(std::io::Cursor::new(base_bytes))?),
         |_, _, _| Ok(None),
         None,
+        None,
         wb,
         saved_styles,
         || Ok((std::io::Cursor::new(Vec::with_capacity(cap)), ())),
@@ -3024,6 +3247,7 @@ pub(super) fn write_to_memory(
 fn write_delta_core<R, W, S, FOpen, FNotes, FMake, FFinish>(
     open_zip: FOpen,
     mut edit_notes: FNotes,
+    base_path: Option<&Path>,
     temp_dir: Option<&Path>,
     wb: &Workbook,
     saved_styles: &mut Option<SavedStyles>,
@@ -3040,9 +3264,14 @@ where
 {
     let mut zip = open_zip()?;
     check_note_sources(&mut zip, wb)?;
-    let mut sheets = HashMap::new();
+    let mut sheets: HashMap<String, (&Sheet, &SourceCells, Changes)> = HashMap::new();
     let mut new_plain_sheets: HashMap<String, &Sheet> = HashMap::new();
     let mut parts = PackageParts::new();
+    let mut extra_new_parts: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut patched_sheet_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut updated_clean_shells: HashMap<u64, Arc<str>> = HashMap::new();
+    let mut cf_dv_only_sheets: Vec<(&Sheet, String)> = Vec::new();
+    let mut fallback_note_sheets: Vec<(&Sheet, String)> = Vec::new();
     let mut formula_changed = false;
     let mut need_new_metadata = false;
     let mut any_layout = false;
@@ -3050,6 +3279,8 @@ where
     let mut any_filter = false;
     let mut any_page = false;
     let mut handled_note_sheets: HashSet<u64> = HashSet::new();
+    let mut handled_cf_sheets: HashSet<u64> = HashSet::new();
+    let mut handled_dv_sheets: HashSet<u64> = HashSet::new();
     let mut style_xf_updates: HashMap<u64, HashMap<CellRef, Option<u16>>> = HashMap::new();
     let sst = signature(&mut zip, "xl/sharedStrings.xml");
     let style_part = signature(&mut zip, "xl/styles.xml");
@@ -3068,7 +3299,12 @@ where
             || sheet.merges_dirty
             || sheet.notes_dirty
             || sheet.rich_dirty;
-        let aux_dirty = sheet.layout_dirty || sheet.freeze_dirty || sheet.filter_dirty || sheet.page_dirty;
+        let aux_dirty = sheet.layout_dirty
+            || sheet.freeze_dirty
+            || sheet.filter_dirty
+            || sheet.page_dirty
+            || sheet.cf_dirty
+            || sheet.dv_dirty;
         if !cell_or_meta_dirty && !aux_dirty {
             continue;
         }
@@ -3176,16 +3412,18 @@ where
                 if !Arc::ptr_eq(prior, map) { return Ok(DeltaSummary::default()); }
             } else { base_map = Some(map.clone()); }
         }
+        let mut note_fallback_needed = false;
         if sheet.notes_dirty {
-            let Some(notes) = edit_notes(&mut zip, part, sheet)? else {
-                return Ok(DeltaSummary::default());
-            };
-            for (name, data) in notes {
-                if parts.insert(name, data).is_some() {
-                    return Ok(DeltaSummary::default());
+            if let Some(notes) = edit_notes(&mut zip, part, sheet)? {
+                for (name, data) in notes {
+                    if parts.insert(name, data).is_some() {
+                        return Ok(DeltaSummary::default());
+                    }
                 }
+                handled_note_sheets.insert(sheet.identity);
+            } else {
+                note_fallback_needed = true;
             }
-            handled_note_sheets.insert(sheet.identity);
         }
         formula_changed |= changes.formula_changed;
         let has_sheet_work = changes.dirty_count() > 0
@@ -3197,6 +3435,9 @@ where
             || changes.filter_xml.is_some()
             || changes.page_edit;
         if has_sheet_work {
+            if note_fallback_needed {
+                return Ok(DeltaSummary::default());
+            }
             if source.non_canonical_xfs.is_some()
                 && !changes.styles.updates.is_empty()
                 && changes.styles.rows.is_empty()
@@ -3205,10 +3446,21 @@ where
                 style_xf_updates.insert(sheet.identity, changes.styles.updates.clone());
             }
             if sheets
-                .insert(part.clone(), (sheet, &source.store, changes))
+                .insert(part.clone(), (sheet, source, changes))
                 .is_some()
             {
                 return Ok(DeltaSummary::default());
+            }
+        } else {
+            if (sheet.cf_dirty || sheet.dv_dirty) && base_path.is_some() {
+                cf_dv_only_sheets.push((sheet, part.clone()));
+            }
+            if note_fallback_needed
+                && base_path.is_some()
+                && !sheet.threads_dirty
+                && sheet.threads.is_empty()
+            {
+                fallback_note_sheets.push((sheet, part.clone()));
             }
         }
     }
@@ -3322,19 +3574,233 @@ where
         parts.insert("xl/styles.xml".to_owned(), style_bytes);
     }
     let mut deleted = HashSet::new();
+    // Single-pass CF / DV metadata patch for sheets whose `<sheetData>` did not change
+    // (eliminates `std::fs::copy` + single-thread level-4 `commit_stage` + 50 MiB XML re-parse!).
+    if !cf_dv_only_sheets.is_empty()
+        && let Some(base) = base_path
+    {
+        let has_table_color_filter = wb.sheets.iter().any(|s| {
+            (s.tables_dirty || s.filter_dirty)
+                && s.tables.iter().any(|t| {
+                    t.filter_range()
+                        .and_then(|r| s.filter_for_range(r))
+                        .is_some_and(|f| f.has_any_color_filter())
+                })
+        });
+        let cf_dirty_total = wb.sheets.iter().filter(|s| s.cf_dirty).count();
+        let cf_only_count = cf_dv_only_sheets.iter().filter(|(s, _)| s.cf_dirty).count();
+        let can_do_cf = cf_only_count > 0
+            && cf_only_count == cf_dirty_total
+            && !has_table_color_filter
+            && zip.index_for_name("xl/styles.xml").is_some();
+        let mut dxfs = Vec::new();
+        let mut saved_dxfs = 0usize;
+        let mut dxf_maps: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut styles_xml_for_dxf: Option<String> = None;
+        let mut cf_ready = false;
+        if can_do_cf {
+            let s_bytes = match parts.get("xl/styles.xml") {
+                Some(b) => Some(b.clone()),
+                None => zip.by_name("xl/styles.xml").ok().and_then(|mut e| {
+                    crate::fixups::read_zip_entry_limited(&mut e, crate::fixups::MAX_META_PART_BYTES).ok()
+                }),
+            };
+            if let Some(sb) = s_bytes
+                && let Ok(s_xml) = super::patch_xml_text(&sb, "xl/styles.xml")
+            {
+                let theme = crate::style_theme::load(base, &[]);
+                dxfs = crate::cf::parse_dxfs_with_theme(&s_xml, &theme);
+                saved_dxfs = dxfs.len();
+                for &(sheet, _) in &cf_dv_only_sheets {
+                    if !sheet.cf_dirty {
+                        continue;
+                    }
+                    let mut map = Vec::with_capacity(sheet.cf.dxfs.len());
+                    for (i, d) in sheet.cf.dxfs.iter().enumerate() {
+                        if dxfs.get(i) == Some(d) {
+                            map.push(i);
+                        } else if let Some(pos) = dxfs.iter().position(|x| x == d) {
+                            map.push(pos);
+                        } else {
+                            let pos = dxfs.len();
+                            dxfs.push(d.clone());
+                            map.push(pos);
+                        }
+                    }
+                    dxf_maps.insert(sheet.identity, map);
+                }
+                styles_xml_for_dxf = Some(s_xml.into_owned());
+                cf_ready = true;
+            }
+        }
+        let mut styles_dxf_ok = true;
+        if cf_ready && dxfs.len() > saved_dxfs {
+            if let Some(s_xml) = styles_xml_for_dxf.as_deref() {
+                let edited_res = if saved_dxfs == 0 {
+                    Ok(crate::patch::replace_dxfs(s_xml, &dxfs))
+                } else {
+                    crate::patch::append_dxfs(s_xml, saved_dxfs, &dxfs[saved_dxfs..])
+                };
+                match edited_res {
+                    Ok(edited) if edited != s_xml => {
+                        let style_bytes = edited.into_bytes();
+                        let mut crc = flate2::Crc::new();
+                        crc.update(&style_bytes);
+                        let sig = (crc.sum(), style_bytes.len() as u64);
+                        if updated_map.is_some() {
+                            updated_styles_sig = Some(sig);
+                        }
+                        trusted_parts.insert("xl/styles.xml".to_owned(), sig);
+                        parts.insert("xl/styles.xml".to_owned(), style_bytes);
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        styles_dxf_ok = false;
+                    }
+                }
+            }
+        }
+        if styles_dxf_ok {
+            for &(sheet, ref part) in &cf_dv_only_sheets {
+                let do_cf = cf_ready && sheet.cf_dirty;
+                let do_dv = sheet.dv_dirty;
+                if !do_cf && !do_dv {
+                    continue;
+                }
+                let cf_xml = if do_cf {
+                    let map = &dxf_maps[&sheet.identity];
+                    let identity = map.iter().enumerate().all(|(i, &m)| i == m);
+                    Some(if identity {
+                        crate::patch::cf_blocks_xml_with_tables(&sheet.cf.blocks, &formula_names)
+                    } else {
+                        let mut remapped = sheet.cf.blocks.clone();
+                        for blk in &mut remapped {
+                            for rule in &mut blk.rules {
+                                rule.kind.remap_dxf(map);
+                            }
+                        }
+                        crate::patch::cf_blocks_xml_with_tables(&remapped, &formula_names)
+                    })
+                } else {
+                    None
+                };
+                let dv_xml = do_dv.then(|| crate::patch::dv_xml_with_tables(&sheet.dv, &formula_names));
+                let Ok(mut entry) = zip.by_name(part) else {
+                    continue;
+                };
+                let Ok(raw) = crate::fixups::read_zip_entry_limited(
+                    &mut entry,
+                    crate::fixups::MAX_SHEET_PART_BYTES,
+                ) else {
+                    continue;
+                };
+                drop(entry);
+                let patched_opt = crate::patch::transform_worksheet(part, &raw, true, |xml| {
+                    let mut x = xml.to_owned();
+                    if let Some(ref cf) = cf_xml {
+                        x = crate::patch::insert_cf(&x, cf);
+                    }
+                    if let Some(ref dv) = dv_xml {
+                        x = crate::patch::insert_dv(&x, dv);
+                    }
+                    Ok(x)
+                })?;
+                if let Some(updated_bytes) = patched_opt {
+                    if let Some(shell) = extract_clean_shell_from_bytes(&updated_bytes) {
+                        updated_clean_shells.insert(sheet.identity, shell);
+                    }
+                    patched_sheet_bytes.insert(part.clone(), updated_bytes);
+                }
+                if do_cf {
+                    handled_cf_sheets.insert(sheet.identity);
+                }
+                if do_dv {
+                    handled_dv_sheets.insert(sheet.identity);
+                }
+            }
+        }
+    }
+    // Single-pass note add/clear for a single unmodified-grid sheet (e.g. adding/deleting a comment
+    // without touching 100k rows!). Uses thread-local staging on `base` without modifying `base`.
+    if fallback_note_sheets.len() == 1
+        && let Some(base) = base_path
+    {
+        let (sheet, part) = &fallback_note_sheets[0];
+        if !patched_sheet_bytes.contains_key(part) && !sheets.contains_key(part) {
+            struct ClearStageGuard;
+            impl Drop for ClearStageGuard {
+                fn drop(&mut self) {
+                    crate::patch::clear_stage();
+                }
+            }
+            crate::patch::begin_stage_for(base);
+            let _guard = ClearStageGuard;
+            let note_res = if sheet.notes.is_empty() {
+                crate::notes::clear_sheet_notes(base, &sheet.name)
+            } else {
+                crate::notes::write_sheet_notes(base, &sheet.name, &sheet.notes)
+            };
+            if note_res.is_ok() {
+                let staged_names = crate::patch::staged_names_at(base);
+                let staged_deleted = crate::patch::staged_deleted_at(base);
+                let collision = staged_names.iter().any(|n| {
+                    parts.contains_key(n)
+                        || sheets.contains_key(n)
+                        || patched_sheet_bytes.contains_key(n)
+                        || extra_new_parts.contains_key(n)
+                        || deleted.contains(n)
+                }) || staged_deleted.iter().any(|n| {
+                    parts.contains_key(n)
+                        || sheets.contains_key(n)
+                        || patched_sheet_bytes.contains_key(n)
+                });
+                if !collision {
+                    let mut staged_items: Vec<(String, Vec<u8>)> =
+                        Vec::with_capacity(staged_names.len());
+                    let mut all_present = true;
+                    for n in staged_names {
+                        if let Some(Some(body)) = crate::patch::staged_at(base, &n) {
+                            staged_items.push((n, body));
+                        } else {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    if all_present {
+                        for (n, body) in staged_items {
+                            if &n == part {
+                                if let Some(shell) = extract_clean_shell_from_bytes(&body) {
+                                    updated_clean_shells.insert(sheet.identity, shell);
+                                }
+                                patched_sheet_bytes.insert(n, body);
+                            } else if zip.index_for_name(&n).is_some() {
+                                parts.insert(n, body);
+                            } else {
+                                extra_new_parts.insert(n, body);
+                            }
+                        }
+                        deleted.extend(staged_deleted);
+                        handled_note_sheets.insert(sheet.identity);
+                    }
+                }
+            }
+        }
+    }
     if formula_changed {
         let Some((chain, remove)) = invalidate_chain(&mut zip, wb.calc_manual)? else {
             return Ok(DeltaSummary::default());
         };
-        deleted = remove;
+        deleted.extend(remove);
         for (name, data) in chain {
             if parts.insert(name, data).is_some() {
                 return Ok(DeltaSummary::default());
             }
         }
     }
-    // Fold calcMode / calcIteration / print_names / recalc_on_open into xl/workbook.xml
-    // during this single ZIP write so save_plain_at does not perform a 2nd full-ZIP copy.
+    // Fold calcMode / calcIteration / displayedPrecision / compatibilityVersion / print_names /
+    // recalc_on_open into xl/workbook.xml during this single ZIP write so save_plain_at does not
+    // reopen or perform a 2nd full-ZIP copy in Stage Window #3.
+    let mut handled_workbook_calc_props = false;
     if !wb.names_dirty && zip.index_for_name("xl/workbook.xml").is_some() {
         let wb_bytes = match parts.get("xl/workbook.xml") {
             Some(b) => Some(b.clone()),
@@ -3359,6 +3825,8 @@ where
                 wb.calc_max_iterations,
                 wb.calc_max_change,
             );
+            crate::patch::set_displayed_precision(&mut next_xml, wb.precision_as_displayed)?;
+            crate::patch::set_compatibility_version(&mut next_xml, wb.compatibility_version)?;
             if any_page {
                 for (idx, sheet) in wb.sheets.iter().enumerate() {
                     if sheet.page_dirty {
@@ -3384,6 +3852,7 @@ where
             if updated != wb_bytes {
                 parts.insert("xl/workbook.xml".to_owned(), updated);
             }
+            handled_workbook_calc_props = true;
         }
     }
     if need_new_metadata {
@@ -3409,9 +3878,31 @@ where
         &mut audit_new_parts,
         &mut deleted,
     )?;
-    if parts
-        .keys()
-        .any(|name| sheets.contains_key(name) || new_plain_sheets.contains_key(name) || deleted.contains(name))
+    if parts.keys().any(|name| {
+        sheets.contains_key(name)
+            || new_plain_sheets.contains_key(name)
+            || patched_sheet_bytes.contains_key(name)
+            || deleted.contains(name)
+    }) {
+        return Ok(DeltaSummary::default());
+    }
+    if sheets.is_empty()
+        && new_plain_sheets.is_empty()
+        && patched_sheet_bytes.is_empty()
+        && parts.is_empty()
+        && extra_new_parts.is_empty()
+        && audit_new_parts.is_empty()
+        && deleted.is_empty()
+        && !need_new_metadata
+        && !formula_changed
+        && !any_layout
+        && !any_freeze
+        && !any_filter
+        && !any_page
+        && !handled_audit
+        && handled_note_sheets.is_empty()
+        && handled_cf_sheets.is_empty()
+        && handled_dv_sheets.is_empty()
     {
         return Ok(DeltaSummary::default());
     }
@@ -3429,13 +3920,13 @@ where
     let is_autosave = super::AUTOSAVE.get();
     let delta_avail = super::save_parallelism(2).min(8);
     if sheets.len() >= 2 && delta_avail >= 2 {
-        let mut jobs: Vec<(String, usize, &Sheet, &Store, Changes)> =
+        let mut jobs: Vec<(String, usize, &Sheet, &SourceCells, Changes)> =
             Vec::with_capacity(sheets.len());
-        for (part, (sheet, store, changes)) in sheets.drain() {
+        for (part, (sheet, source, changes)) in sheets.drain() {
             let Some(idx) = zip.index_for_name(&part) else {
                 return Ok(DeltaSummary::default());
             };
-            jobs.push((part, idx, sheet, store, changes));
+            jobs.push((part, idx, sheet, source, changes));
         }
         let avail = delta_avail;
         let job_count = jobs.len();
@@ -3458,9 +3949,10 @@ where
             let res = &results;
             loop {
                 let next = { q.lock().unwrap().next() };
-                let Some((part, idx, sheet, store, mut changes)) = next else {
+                let Some((part, idx, sheet, source, mut changes)) = next else {
                     break;
                 };
+                let store = &source.store;
                 let one = (|| -> Result<
                     Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>,
                 > {
@@ -3486,7 +3978,7 @@ where
                             sig,
                         )));
                     }
-                    changes.ensure_keys_populated(sheet, store);
+                    changes.ensure_keys_populated(sheet, source, &wb.styles);
                     // Match `xlsx_fresh` level 2: avoids level 1 fixed-Huffman bloat while keeping
                     // fast parallel compression and Excel/zlib-equivalent file sizes.
                     let deflate_opts = SimpleFileOptions::default()
@@ -3686,7 +4178,19 @@ where
                     out.raw_copy_file(part_zip.by_index_raw(0)?)?;
                 }
             }
-        } else if let Some((sheet, store, mut changes)) = sheets.remove(&part) {
+        } else if let Some(sheet_bytes) = patched_sheet_bytes.remove(&part) {
+            if let Some(sig) = super::fresh::write_parallel_deflate_slice(
+                &mut out,
+                &part,
+                2,
+                Some("worksheet"),
+                &sheet_bytes,
+            )? && !wb.load_incomplete
+            {
+                trusted_parts.insert(part, sig);
+            }
+        } else if let Some((sheet, source, mut changes)) = sheets.remove(&part) {
+            let store = &source.store;
             let raw_size = zip.by_index_raw(index)?.size();
             if let Some((entry, sig, used_sst_before)) = try_parallel_high_dirty_sheet(
                 &mut zip,
@@ -3705,7 +4209,7 @@ where
                     trusted_parts.insert(part, s);
                 }
             } else {
-                changes.ensure_keys_populated(sheet, store);
+                changes.ensure_keys_populated(sheet, source, &wb.styles);
                 let entry = zip.by_index(index)?;
                 let sig_opt = if !wb.load_incomplete {
                     let mut emitted_ok = true;
@@ -3779,8 +4283,28 @@ where
             out.raw_copy_file(raw)?;
         }
     }
-    if !sheets.is_empty() || !parallel_sheets.is_empty() || !new_plain_sheets.is_empty() || !parts.is_empty() {
+    if !sheets.is_empty()
+        || !parallel_sheets.is_empty()
+        || !new_plain_sheets.is_empty()
+        || !patched_sheet_bytes.is_empty()
+        || !parts.is_empty()
+    {
         return Ok(DeltaSummary::default());
+    }
+    if !extra_new_parts.is_empty() {
+        let mut keys: Vec<String> = extra_new_parts.keys().cloned().collect();
+        keys.sort_unstable();
+        for name in keys {
+            if let Some(bytes) = extra_new_parts.remove(&name) {
+                out.start_file(
+                    &name,
+                    SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .compression_level(Some(2)),
+                )?;
+                out.write_all(&bytes)?;
+            }
+        }
     }
     if need_new_metadata {
         out.start_file(
@@ -3904,9 +4428,13 @@ where
         handled_filter: any_filter && !any_color_filter_dirty,
         handled_page: any_page,
         handled_audit,
+        handled_workbook_calc_props,
         handled_note_sheets,
+        handled_cf_sheets,
+        handled_dv_sheets,
         trusted_parts,
         style_xf_updates,
+        updated_clean_shells,
     })
 }
 #[cfg(test)]
@@ -5507,5 +6035,303 @@ mod tests {
         );
         assert!(saved.contains("<extLst><ext uri=\"urn:keep\"/></extLst>"));
         let _ = wb.sheets.len();
+    }
+
+    #[test]
+    fn default_uncustom_row_height_preserves_clean_shell_while_non_default_disables_it() {
+        use std::fmt::Write as _;
+        // Pad rows to >= 1 MiB XML so `load_diag` runs the real streaming loader (`xlsx_read_stream`),
+        // which is where `clean_shell` and `try_fast_decode_row` operate.
+        let build_big_rows = |first_row: &str| -> String {
+            let mut rows = String::with_capacity(1_300_000);
+            rows.push_str(first_row);
+            for r in 3..=25_000u32 {
+                let _ = write!(rows, "<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c></row>");
+            }
+            rows
+        };
+
+        // Case A: default 15pt (omitted sheetFormatPr) + Excel auto-written `ht="15"` without customHeight="1".
+        {
+            let rows = build_big_rows(
+                r#"<row r="1" ht="15"><c r="A1"><v>10</v></c></row><row r="2" ht="15.0"><c r="A2"><v>20</v></c></row>"#,
+            );
+            let (_dir, path, _) = fixture(&rows, "");
+            let (mut wb, diag) = load_diag(&path).unwrap();
+            assert!(diag.is_complete());
+            assert!(
+                wb.sheets[0]
+                    .source_cells
+                    .as_ref()
+                    .and_then(|s| s.clean_shell())
+                    .is_some(),
+                "Excel default-height uncustom ht=\"15\" must preserve clean_shell"
+            );
+            wb.sheets[0].set(0, 0, num(42.0));
+            let r = save_atomic_with_receipt(&path, &wb).unwrap();
+            assert!(r.used_cell_delta);
+            let (back, _) = load_diag(&path).unwrap();
+            assert_eq!(back.sheets[0].value(0, 0), Value::Number(42.0));
+            assert_eq!(back.sheets[0].value(1, 0), Value::Number(20.0));
+        }
+
+        // Case B: WPS / CJK Excel `<sheetFormatPr defaultRowHeight="13.5"/>` + uncustom `ht="13.5"`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("wps-default-ht.xlsx");
+            save(&path, &Workbook::new_blank()).unwrap();
+            let part = crate::patch::sheet_targets(&path).unwrap()["Sheet1"].clone();
+            let rows = build_big_rows(
+                r#"<row r="1" ht="13.5"><c r="A1"><v>7</v></c></row><row r="2"><c r="A2"><v>8</v></c></row>"#,
+            );
+            let xml = format!(
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<sheetFormatPr defaultRowHeight=\"13.5\"/>\
+<sheetData>{rows}</sheetData></worksheet>"
+            );
+            crate::fixups::write_parts(&path, &[(part, xml.into_bytes())]).unwrap();
+            let (wb, diag) = load_diag(&path).unwrap();
+            assert!(diag.is_complete());
+            assert!(
+                wb.sheets[0]
+                    .source_cells
+                    .as_ref()
+                    .and_then(|s| s.clean_shell())
+                    .is_some(),
+                "uncustom ht matching sheetFormatPr defaultRowHeight=13.5 must preserve clean_shell"
+            );
+        }
+
+        // Case C: Non-default uncustom `ht="18"` against default 15pt still disables clean_shell
+        // so untouched non-default row height is preserved verbatim.
+        {
+            let rows = build_big_rows(
+                r#"<row r="1" ht="18"><c r="A1"><v>9</v></c></row><row r="2"><c r="A2"><v>11</v></c></row>"#,
+            );
+            let (_dir, path, _) = fixture(&rows, "");
+            let (wb, diag) = load_diag(&path).unwrap();
+            assert!(diag.is_complete());
+            assert!(
+                wb.sheets[0]
+                    .source_cells
+                    .as_ref()
+                    .and_then(|s| s.clean_shell())
+                    .is_none(),
+                "non-default uncustom ht=\"18\" must disable clean_shell for exact roundtrip"
+            );
+        }
+
+        // Case D: ECMA-376 §18.3.1.81 `<sheetFormatPr zeroHeight="1"/>`: rows without `ht`
+        // default to 0pt (hidden), so uncustom `ht="15"` makes row 1 visible and MUST disable
+        // clean_shell so `ht="15"` is preserved verbatim on save.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("zero-height-default.xlsx");
+            save(&path, &Workbook::new_blank()).unwrap();
+            let part = crate::patch::sheet_targets(&path).unwrap()["Sheet1"].clone();
+            let rows = build_big_rows(
+                r#"<row r="1" ht="15"><c r="A1"><v>7</v></c></row><row r="2"><c r="A2"><v>8</v></c></row>"#,
+            );
+            let xml = format!(
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<sheetFormatPr defaultRowHeight=\"15\" zeroHeight=\"1\"/>\
+<sheetData>{rows}</sheetData></worksheet>"
+            );
+            crate::fixups::write_parts(&path, &[(part.clone(), xml.into_bytes())]).unwrap();
+            let (mut wb, diag) = load_diag(&path).unwrap();
+            assert!(diag.is_complete());
+            assert!(
+                wb.sheets[0]
+                    .source_cells
+                    .as_ref()
+                    .and_then(|s| s.clean_shell())
+                    .is_none(),
+                "zeroHeight=\"1\" + uncustom ht=\"15\" must disable clean_shell so row stays visible"
+            );
+            wb.sheets[0].set(1, 0, num(99.0));
+            let r = save_atomic_with_receipt(&path, &wb).unwrap();
+            assert!(r.used_cell_delta);
+            let mut saved_xml = String::new();
+            ZipArchive::new(File::open(&path).unwrap())
+                .unwrap()
+                .by_name(&part)
+                .unwrap()
+                .read_to_string(&mut saved_xml)
+                .unwrap();
+            assert!(
+                saved_xml.contains("<row r=\"1\" ht=\"15\">"),
+                "untouched visible row under zeroHeight=\"1\" must preserve ht=\"15\" verbatim"
+            );
+        }
+    }
+
+    #[test]
+    fn derived_style_map_keeps_parallel_high_dirty_fast_path_and_vendor_xf_isolation() {
+        use std::fmt::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("derived-parallel.xlsx");
+        save(&path, &Workbook::new_blank()).unwrap();
+
+        // Build a >= 1 MiB 16,000-row sheet (exercises real streaming loader -> `clean_shell` +
+        // `non_canonical_xfs` AND `use_parallel_rewrite` when > 4,096 cells change).
+        // XF 1 carries vendor attribute `e:vendor="v"` on A1 and C1; B1 and other cells use XF 0.
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:e="urn:test">
+<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="2">
+  <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+  <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" e:vendor="v"/>
+</cellXfs>
+</styleSheet>"#;
+        let rows_count = 18_000u32;
+        let mut sheet_xml = String::with_capacity(1_700_000);
+        sheet_xml.push_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<dimension ref=\"A1:C18000\"/><sheetData>",
+        );
+        sheet_xml.push_str(
+            "<row r=\"1\"><c r=\"A1\" s=\"1\"><v>10</v></c><c r=\"B1\"><v>20</v></c><c r=\"C1\" s=\"1\"><v>30</v></c></row>",
+        );
+        for r in 2..=rows_count {
+            let _ = write!(
+                sheet_xml,
+                "<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c><c r=\"B{r}\"><v>{}</v></c></row>",
+                r * 2
+            );
+        }
+        sheet_xml.push_str("</sheetData></worksheet>");
+        assert!(sheet_xml.len() >= 1024 * 1024);
+        crate::fixups::write_parts(
+            &path,
+            &[
+                ("xl/styles.xml".to_owned(), styles_xml.as_bytes().to_vec()),
+                ("xl/worksheets/sheet1.xml".to_owned(), sheet_xml.into_bytes()),
+            ],
+        )
+        .unwrap();
+
+        let (mut wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some());
+
+        // Save 1: apply explicit bold style to A1 (origin XF 1 with `e:vendor="v"`), populating `derived_from`.
+        let mut bold = wb.styles.get(wb.sheets[0].style_of(0, 0)).clone();
+        bold.bold = true;
+        let bold_id = wb.styles.intern(bold);
+        wb.sheets[0].set_style(0, 0, bold_id);
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r1.used_cell_delta, "Save 1 explicit bold edit must use delta");
+        r1.adopt_document(&mut wb, &path, true);
+        let smap = wb.sheets[0]
+            .source_cells
+            .as_ref()
+            .and_then(|s| s.style_map_ref())
+            .expect("Save 1 must retain StyleMap");
+        assert!(smap.is_derived(bold_id), "Save 1 must record derived_from for bold_id");
+
+        // Save 2: bulk 6,000-cell value edit (> 4,096 / > 10% rows) — MUST route through
+        // `try_parallel_high_dirty_sheet` even with non-empty `StyleMap.derived_from`!
+        for r in 1..6_001u32 {
+            wb.sheets[0].set(r, 0, num((r + 10_000) as f64));
+        }
+        {
+            let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            let raw_uncomp = zip.by_name("xl/worksheets/sheet1.xml").unwrap().size();
+            let src = wb.sheets[0].source_cells.as_ref().unwrap();
+            let changes = coordinates(&wb.sheets[0], src, &wb.styles, None, |_, _, _| None)
+                .expect("bulk edit must produce delta Changes");
+            let parallel = try_parallel_high_dirty_sheet(
+                &mut zip,
+                "xl/worksheets/sheet1.xml",
+                raw_uncomp,
+                &wb,
+                &wb.sheets[0],
+                &changes,
+                false,
+                &crate::FormulaNames::default(),
+                4,
+            )
+            .unwrap();
+            assert!(
+                parallel.is_some(),
+                "parallel high-dirty fast path must stay enabled when StyleMap.derived_from is non-empty"
+            );
+
+            // Guard check: if a row axis style references derived `bold_id`, parallel high-dirty
+            // MUST decline (`axis_styles_direct` must reject derived IDs to prevent vendor XF leaks).
+            let mut axis_wb = wb.clone();
+            axis_wb.sheets[0].row_styles.insert(5, bold_id);
+            let parallel_derived_axis = try_parallel_high_dirty_sheet(
+                &mut zip,
+                "xl/worksheets/sheet1.xml",
+                raw_uncomp,
+                &axis_wb,
+                &axis_wb.sheets[0],
+                &changes,
+                false,
+                &crate::FormulaNames::default(),
+                4,
+            )
+            .unwrap();
+            assert!(
+                parallel_derived_axis.is_none(),
+                "derived axis style must not be accepted as direct_xf in try_parallel_high_dirty_sheet"
+            );
+        }
+        let r2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r2.used_cell_delta, "Save 2 bulk edit after derived style must use delta");
+        r2.adopt_document(&mut wb, &path, true);
+
+        // Save 3: apply `bold_id` to C1 (same origin XF 1) and `italic_id` to B1 (clean origin XF 0).
+        // Both stay on delta; A1 & C1 keep `e:vendor="v"`, while B1 does NOT inherit `e:vendor="v"`.
+        let mut italic = wb.styles.get(0).clone();
+        italic.italic = true;
+        let italic_id = wb.styles.intern(italic);
+        wb.sheets[0].set_style(0, 2, bold_id);
+        wb.sheets[0].set_style(0, 1, italic_id);
+        let r3 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r3.used_cell_delta, "Save 3 must stay on delta fast path");
+
+        // Verify XML fidelity: A1 & C1 share the vendor-preserving bold XF; B1 has clean italic XF.
+        let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut sxml = String::new();
+        z.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut sxml).unwrap();
+        let mut stxml = String::new();
+        z.by_name("xl/styles.xml").unwrap().read_to_string(&mut stxml).unwrap();
+        let sdoc = roxmltree::Document::parse(&sxml).unwrap();
+        let find_xf = |cell_ref: &str| -> usize {
+            sdoc.descendants()
+                .find(|n| n.has_tag_name("c") && n.attribute("r") == Some(cell_ref))
+                .and_then(|n| n.attribute("s"))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let a1_xf = find_xf("A1");
+        let b1_xf = find_xf("B1");
+        let c1_xf = find_xf("C1");
+        assert_eq!(a1_xf, c1_xf, "A1 and C1 share origin XF 1 and bold style");
+        assert_ne!(a1_xf, b1_xf, "A1 (vendor origin) and B1 (clean origin) must have distinct XFs");
+        let stdoc = roxmltree::Document::parse(&stxml).unwrap();
+        let xfs: Vec<_> = stdoc
+            .descendants()
+            .find(|n| n.has_tag_name("cellXfs"))
+            .unwrap()
+            .children()
+            .filter(|n| n.has_tag_name("xf"))
+            .collect();
+        assert_eq!(xfs[a1_xf].attribute(("urn:test", "vendor")), Some("v"));
+        assert_eq!(xfs[b1_xf].attribute(("urn:test", "vendor")), None);
+
+        let (reloaded, diag2) = load_diag(&path).unwrap();
+        assert!(diag2.is_complete());
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(0, 0)).bold);
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(0, 2)).bold);
+        assert!(reloaded.styles.get(reloaded.sheets[0].style_of(0, 1)).italic);
+        assert_eq!(reloaded.sheets[0].value(500, 0), Value::Number(10_500.0));
     }
 }

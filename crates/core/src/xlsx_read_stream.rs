@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, events::Event};
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 
 const READ_BUF_BYTES: usize = 256 * 1024;
@@ -1361,6 +1361,7 @@ fn try_fast_decode_row(
     table: &Strings,
     lookup: &StyleLookup<'_>,
     col_has_xf: &[bool],
+    default_row_ht: f32,
     cells: &mut Vec<((u32, u32), crate::model::Cell)>,
     styles: &mut Vec<(crate::model::CellRef, u16)>,
     non_canon_xfs: &mut Vec<(crate::model::CellRef, u16)>,
@@ -1461,7 +1462,11 @@ fn try_fast_decode_row(
     let Some(r_idx) = row_idx else {
         return FastRow::FallbackChunk;
     };
-    let row_not_clean = ht > 0.0 && !custom_ht;
+    // Excel/WPS routinely auto-write `ht="<defaultRowHeight>"` without `customHeight="1"`.
+    // When `ht` already matches the worksheet's `<sheetFormatPr defaultRowHeight="..."/>`
+    // (or OOXML default 15pt), omitting it on clean-shell rewrites preserves exact row heights
+    // while keeping non-default uncustom `ht` (e.g. wrapped-text auto-fit `ht="18"`) on `OkNotClean`.
+    let row_not_clean = ht > 0.0 && !custom_ht && (ht - default_row_ht).abs() > 0.05;
     let row_has_xf = row_s > 0;
     if row_lv > 0 {
         row_layout.row_levels.push((r_idx, row_lv));
@@ -2034,6 +2039,7 @@ impl Rows {
         table: &Strings,
         style_lookup: Option<&StyleLookup<'_>>,
         col_has_xf: &[bool],
+        default_row_ht: f32,
         shared_masters: &RwLock<SharedMasters>,
         name: &str,
         part: &str,
@@ -2099,6 +2105,7 @@ impl Rows {
                     table,
                     lookup,
                     col_has_xf,
+                    default_row_ht,
                     &mut scratch.row_cells,
                     &mut scratch.row_styles,
                     &mut scratch.row_non_canon,
@@ -2297,6 +2304,7 @@ fn scan_worksheet_stream<R: Read>(
     chunk_size: usize,
     col_has_xf_out: &RwLock<Vec<bool>>,
     has_col_xf: &AtomicBool,
+    default_row_ht_bits: &AtomicU32,
     mut emit: impl FnMut(StreamItem) -> Result<()>,
 ) -> Result<()> {
     let mut sb = StreamBuf::new(input);
@@ -2505,6 +2513,11 @@ fn scan_worksheet_stream<R: Read>(
                             if !col_has_xf_out.read().unwrap().is_empty() {
                                 has_col_xf.store(true, Ordering::Release);
                             }
+                        } else if !in_data
+                            && local == b"sheetFormatPr"
+                            && let Some(ht) = parse_default_row_height(&s)
+                        {
+                            default_row_ht_bits.store(ht.to_bits(), Ordering::Release);
                         }
                         flush_chunk(&mut chunk, &mut emit)?;
                         emit(StreamItem::Shell(s))?;
@@ -2532,6 +2545,41 @@ fn scan_worksheet_stream<R: Read>(
     flush_chunk(&mut chunk, &mut emit)?;
     ensure!(opened && closed && saw_data && !in_data, "工作表 XML 不完整");
     Ok(())
+}
+
+fn parse_default_row_height(xml: &str) -> Option<f32> {
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == "sheetFormatPr" =>
+            {
+                let mut default_ht: Option<f32> = None;
+                for a in e.attributes().flatten() {
+                    match a.key.as_ref() {
+                        "zeroHeight" if matches!(a.value.as_ref(), "1" | "true") => {
+                            // ECMA-376 §18.3.1.81: under zeroHeight="1", rows without `ht`
+                            // are hidden (0pt), so positive uncustom `ht` makes the row visible
+                            // and must stay `OkNotClean` to preserve the attribute verbatim.
+                            return Some(0.0);
+                        }
+                        "defaultRowHeight" => {
+                            if let Ok(ht) = a.value.parse::<f32>()
+                                && ht.is_finite()
+                                && ht > 0.0
+                            {
+                                default_ht = Some(ht);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return default_ht;
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn record_col_xfs(cols_xml: &str, col_has_xf_out: &RwLock<Vec<bool>>) {
@@ -2693,6 +2741,7 @@ pub(super) fn worksheet_with_styles(
     let mut shell = String::new();
     let col_has_xf = RwLock::new(Vec::<bool>::new());
     let has_col_xf = AtomicBool::new(false);
+    let default_row_ht_bits = AtomicU32::new(15.0f32.to_bits());
     let shared_masters = RwLock::new(SharedMasters::default());
     let name = out.sheet.name.clone();
     let part = out.sheet.source_part.clone().unwrap_or_default();
@@ -2701,6 +2750,7 @@ pub(super) fn worksheet_with_styles(
                         text_interner: &mut FastTextInterner,
                         scratch: &mut WorkerScratch|
      -> Result<Rows> {
+        let default_row_ht = f32::from_bits(default_row_ht_bits.load(Ordering::Acquire));
         if has_col_xf.load(Ordering::Acquire) {
             let cols = col_has_xf.read().unwrap();
             Rows::decode(
@@ -2708,6 +2758,7 @@ pub(super) fn worksheet_with_styles(
                 table,
                 style_lookup,
                 &cols,
+                default_row_ht,
                 &shared_masters,
                 &name,
                 &part,
@@ -2720,6 +2771,7 @@ pub(super) fn worksheet_with_styles(
                 table,
                 style_lookup,
                 &[],
+                default_row_ht,
                 &shared_masters,
                 &name,
                 &part,
@@ -2737,6 +2789,7 @@ pub(super) fn worksheet_with_styles(
             chunk_size.max(1),
             &col_has_xf,
             &has_col_xf,
+            &default_row_ht_bits,
             |item| match item {
                 StreamItem::RowChunk(chunk) => {
                     let rows = decode_chunk(chunk, &mut text_interner, &mut scratch)?;
@@ -2811,6 +2864,7 @@ pub(super) fn worksheet_with_styles(
                 chunk_bytes,
                 &col_has_xf,
                 &has_col_xf,
+                &default_row_ht_bits,
                 |item| {
                     let cur = seq;
                     seq += 1;
