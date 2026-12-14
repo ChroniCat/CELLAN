@@ -183,11 +183,11 @@ fn shift_axis(v: u32, at: u32, n: u32, del: bool, limit: u32) -> Option<u32> {
 }
 
 /// 行插入到表格数据区时，从相邻数据行复制计算列公式。
-struct TableRowFill {
-    row: u32,
-    col: u32,
-    formula: std::sync::Arc<str>,
-    style: Option<u16>,
+pub(crate) struct TableRowFill {
+    pub(crate) row: u32,
+    pub(crate) col: u32,
+    pub(crate) formula: std::sync::Arc<str>,
+    pub(crate) style: Option<u16>,
 }
 
 /// Conservative O(formula.len()) pre-filter: returns `false` ONLY when it is guaranteed
@@ -1535,6 +1535,25 @@ impl Sheet {
     /// 插入行前抓取表格计算列公式。插入点落在表体内（或表尾下一行）时，
     /// Excel 会扩展表格并把上一数据行的计算列公式填到新行。
     fn capture_table_row_fills(&self, at: u32, n: u32, later_insertions: &[u32]) -> Vec<TableRowFill> {
+        self.capture_table_row_fills_with_templates(at, n, later_insertions, |source, col| {
+            (
+                self.formula_of(source, col).map(std::borrow::Cow::Borrowed),
+                self.styles.get(&CellRef::new(source, col)).copied(),
+            )
+        })
+    }
+
+    pub(crate) fn capture_table_row_fills_direct(&self, at: u32, n: u32) -> Vec<TableRowFill> {
+        self.capture_table_row_fills(at, n, &[])
+    }
+
+    pub(crate) fn capture_table_row_fills_with_templates<'a>(
+        &'a self,
+        at: u32,
+        n: u32,
+        later_insertions: &[u32],
+        mut get_template: impl FnMut(u32, u32) -> (Option<std::borrow::Cow<'a, str>>, Option<u16>),
+    ) -> Vec<TableRowFill> {
         let mut out = Vec::new();
         for t in &self.tables {
             let (r1, c1, r2, c2) = t.range;
@@ -1549,15 +1568,20 @@ impl Sheet {
                 continue;
             }
             for col in c1..=c2 {
-                let template = self.get(source, col);
-                let declared = t.columns.get((col-c1) as usize).and_then(|name| t.calculated_columns.get(name));
+                let (template_formula, style) = get_template(source, col);
+                let declared = t
+                    .columns
+                    .get((col - c1) as usize)
+                    .and_then(|name| t.calculated_columns.get(name));
                 let normalized;
                 let (formula_origin, formula) = if let Some(body) = declared {
                     normalized = format!("={}", body.trim_start_matches('='));
                     (data_start, normalized.as_str())
-                } else if let Some(f) = template.as_ref().and_then(|cell| cell.formula.as_deref()) {
+                } else if let Some(f) = template_formula.as_deref() {
                     (source, f)
-                } else { continue };
+                } else {
+                    continue;
+                };
                 // In descending insertion order, the source formula has already
                 // been rewritten for all group boundaries below this one.
                 let rewritten;
@@ -1565,12 +1589,19 @@ impl Sheet {
                     formula
                 } else {
                     let shift = crate::refs::Shift {
-                        own_sheet: self.name.clone(), target_sheet: self.name.clone(), ..Default::default()
+                        own_sheet: self.name.clone(),
+                        target_sheet: self.name.clone(),
+                        ..Default::default()
                     };
-                    rewritten = crate::refs::rewrite_mapped(formula, &MappedShift { shift: &shift, insertions: later_insertions });
+                    rewritten = crate::refs::rewrite_mapped(
+                        formula,
+                        &MappedShift {
+                            shift: &shift,
+                            insertions: later_insertions,
+                        },
+                    );
                     &rewritten
                 };
-                let style = self.styles.get(&CellRef::new(source, col)).copied();
                 let mut shift = crate::refs::Shift {
                     axis: crate::refs::Axis::Row,
                     translate: Some((1, 0)),
@@ -2979,6 +3010,25 @@ impl crate::model::Workbook {
 }
 
 pub fn apply_structural_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, op: &Structural) {
+    apply_structural_wb_inner(wb, sheet_idx, op, true);
+}
+
+/// Metadata-only variant of [`apply_structural_wb`] for cell-less/style-less dry-run shells
+/// (skips table calculated-column cell fill synthesis/writes while preserving exact metadata shifts).
+pub(crate) fn apply_structural_wb_metadata_only(
+    wb: &mut crate::model::Workbook,
+    sheet_idx: usize,
+    op: &Structural,
+) {
+    apply_structural_wb_inner(wb, sheet_idx, op, false);
+}
+
+fn apply_structural_wb_inner(
+    wb: &mut crate::model::Workbook,
+    sheet_idx: usize,
+    op: &Structural,
+    with_table_fills: bool,
+) {
     let tx = crate::transform::CoordTransform::from_structural(sheet_idx, op);
     if tx.is_noop() || tx.preflight(wb).is_err() {
         return;
@@ -2997,7 +3047,15 @@ pub fn apply_structural_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, op
         && sheet.has_in_place_advanced_filter(&wb.styles, wb.date_system))
         .then(|| sheet.hidden_rows.clone());
     let deferred_fills = if let Structural::InsertRows { at, n } = *op {
-        sheet.insert_rows_deferred_fills(at, n)
+        if with_table_fills {
+            sheet.insert_rows_deferred_fills(at, n)
+        } else {
+            let shift = (Structural::InsertRows { at, n }).reference_shift();
+            sheet.insert_mapped_rows_inner(&MappedShift { shift: &shift, insertions: &[] }, true);
+            sheet.extend_table_dv_for_row_insert(at, n);
+            sheet.adjust_tables_for_row_insert(at, n);
+            Vec::new()
+        }
     } else {
         sheet.apply_structural(op);
         Vec::new()
