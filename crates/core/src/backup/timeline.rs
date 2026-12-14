@@ -2,9 +2,11 @@
 //! application's ordinary save, including its signature and unmodeled parts.
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_VERSIONS: usize = 10;
@@ -22,15 +24,45 @@ pub struct Version {
     pub bytes: u64,
 }
 
-pub fn protect_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
+const PROTECTED_DIR_CACHE_CAP: usize = 512;
+
+fn protected_dir_cache() -> &'static Mutex<HashSet<PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Ensure `path` exists with owner-only ACLs (applied once per process per canonical directory,
+/// or whenever the directory is newly created) and return its canonicalized path.
+pub(crate) fn protect_directory_canonical(path: &Path) -> Result<PathBuf> {
+    let existed = path.is_dir();
+    if !existed {
+        fs::create_dir_all(path)?;
+    }
+    let canonical = path.canonicalize()?;
+    if existed
+        && let Ok(cache) = protected_dir_cache().lock()
+        && cache.contains(&canonical)
+    {
+        return Ok(canonical);
+    }
     #[cfg(windows)]
-    crate::office_compat::restrict_scratch(&path.canonicalize()?)?;
+    crate::office_compat::restrict_scratch(&canonical)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&canonical, fs::Permissions::from_mode(0o700))?;
     }
+    if let Ok(mut cache) = protected_dir_cache().lock() {
+        if cache.len() >= PROTECTED_DIR_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(canonical.clone());
+    }
+    Ok(canonical)
+}
+
+pub fn protect_directory(path: &Path) -> Result<()> {
+    let _ = protect_directory_canonical(path)?;
     Ok(())
 }
 
@@ -177,9 +209,8 @@ fn capture_with_limits(
     check_existing: bool,
 ) -> Result<()> {
     ensure!(count > 0, "本地历史至少需保留一个版本");
-    protect_directory(root)?;
     // Canonical Windows paths use the extended-length prefix, including on redirected profiles.
-    let root = root.canonicalize()?;
+    let root = protect_directory_canonical(root)?;
     let dir = directory(&root, source)?;
     fs::create_dir_all(&dir)?;
     // Acquire before opening the source: two writers for this document cannot

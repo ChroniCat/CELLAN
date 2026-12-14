@@ -43,6 +43,88 @@ const DOC_META_INDEX_VERSION: u32 = 1;
 const DOC_META_INDEX_FILE: &str = ".meta-index.json";
 const DOC_META_INDEX_TMP_PREFIX: &str = ".meta-index.json.tmp-";
 const CHUNK_BATCH_SIZE: usize = 24;
+const BACKGROUND_CHUNK_WORKERS: usize = 2;
+const MANUAL_CHUNK_WORKERS: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    static MAX_CHUNK_BATCH_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+pub(crate) fn chunk_worker_cap(trigger: BackupTrigger, low_cpu: bool) -> usize {
+    if low_cpu
+        || matches!(
+            trigger,
+            BackupTrigger::TimedIncremental | BackupTrigger::AutoRecover
+        )
+    {
+        BACKGROUND_CHUNK_WORKERS
+    } else {
+        MANUAL_CHUNK_WORKERS
+    }
+}
+
+/// Opaque handle to a workbook's local retained package copy in `%TEMP%`.
+/// Keeps the underlying `BasePackage` alive via `Arc` so background backup workers
+/// can wait for async retain I/O off the UI thread and read from local NVMe instead
+/// of re-reading an SMB workbook path over the network.
+#[derive(Clone, Debug)]
+pub struct LocalPackageSource {
+    preserved: std::sync::Arc<crate::model::BasePackage>,
+    digest: [u8; 32],
+}
+
+impl LocalPackageSource {
+    /// Construct from an existing local file path and its expected SHA-256 digest.
+    pub fn from_borrowed_path(path: PathBuf, digest: [u8; 32]) -> Self {
+        Self {
+            preserved: crate::model::BasePackage::borrowed(path),
+            digest,
+        }
+    }
+
+    /// Wait (off the UI thread) until any pending async retain write completes and return
+    /// the local file path if it exists on disk.
+    pub fn ready_path(&self) -> Option<PathBuf> {
+        self.preserved.ready_path()
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+/// Non-blocking UI-thread lookup of a workbook's local retained temp copy for `saved_path`.
+/// Performs zero disk I/O and returns `None` for delegated guest rollback packages or when
+/// no distinct local retained copy exists.
+pub fn local_package_source_for_path(
+    wb: &crate::model::Workbook,
+    saved_path: &Path,
+) -> Option<LocalPackageSource> {
+    let source = wb.package_revision.snapshot(None)?;
+    if source.delegated.is_some()
+        || wb.path.as_deref() != Some(saved_path)
+        || source.path != saved_path
+        || source.preserved.path == saved_path
+    {
+        return None;
+    }
+    Some(LocalPackageSource {
+        preserved: std::sync::Arc::clone(&source.preserved),
+        digest: source.digest,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct CaptureOptions {
+    expected: Option<[u8; 32]>,
+    large_autosave: bool,
+    non_blocking_locks: bool,
+    low_cpu: bool,
+    skip_if_existing_snapshot: bool,
+    require_source_digest: Option<[u8; 32]>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct DocMetaIndexEntry {
@@ -314,6 +396,7 @@ pub enum VaultError {
     },
     NeedsPassword,
     WrongPassword,
+    Busy,
     Io(io::Error),
     Other(String),
 }
@@ -338,6 +421,7 @@ impl fmt::Display for VaultError {
             } => write!(f, "备份快照 {doc_id}/{snap_id} 已损坏：{detail}"),
             Self::NeedsPassword => write!(f, "此备份快照受密码保护，请输入打开密码"),
             Self::WrongPassword => write!(f, "打开密码不正确"),
+            Self::Busy => write!(f, "本地备份库正在维护中，已跳过本次后台快照"),
             Self::Io(e) => write!(f, "本地备份读写失败：{e}"),
             Self::Other(msg) => write!(f, "{msg}"),
         }
@@ -686,11 +770,13 @@ impl Vault {
     /// Open or initialize a local incremental backup vault at `root`.
     /// Applies owner-only directory ACLs and loads/creates the DPAPI-protected `vault.key`.
     pub fn open(root: PathBuf) -> Result<Self, VaultError> {
-        crate::backup::timeline::protect_directory(&root)?;
-        let root = root.canonicalize()?;
-        fs::create_dir_all(root.join("objects"))?;
-        fs::create_dir_all(root.join("snapshots"))?;
-        fs::create_dir_all(root.join("locks"))?;
+        let root = crate::backup::timeline::protect_directory_canonical(&root)?;
+        for sub in ["objects", "snapshots", "locks"] {
+            let dir = root.join(sub);
+            if !dir.is_dir() {
+                fs::create_dir_all(&dir)?;
+            }
+        }
 
         let init_lock = open_lock_file(&root.join("locks").join("gc.lock"))?;
         init_lock.lock_shared()?;
@@ -713,6 +799,15 @@ impl Vault {
         Ok(f)
     }
 
+    fn try_gc_lock_shared(&self) -> Result<Option<File>, VaultError> {
+        let f = open_lock_file(&self.root.join("locks").join("gc.lock"))?;
+        match f.try_lock_shared() {
+            Ok(()) => Ok(Some(f)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(VaultError::Io(e)),
+        }
+    }
+
     fn gc_lock_exclusive(&self) -> Result<File, VaultError> {
         let f = open_lock_file(&self.root.join("locks").join("gc.lock"))?;
         f.lock()?;
@@ -724,6 +819,16 @@ impl Vault {
         let f = open_lock_file(&self.root.join("locks").join(format!("doc-{doc_id}.lock")))?;
         f.lock()?;
         Ok(f)
+    }
+
+    fn try_doc_lock(&self, doc_id: &str) -> Result<Option<File>, VaultError> {
+        validate_doc_id(doc_id)?;
+        let f = open_lock_file(&self.root.join("locks").join(format!("doc-{doc_id}.lock")))?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(f)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(VaultError::Io(e)),
+        }
     }
 
     fn catalog_lock(&self) -> Result<File, VaultError> {
@@ -792,15 +897,19 @@ impl Vault {
 
     /// Store a batch of plaintext chunks in parallel on `formula::pool` (compress + encrypt +
     /// content-addressed atomic write), deduplicating both against existing on-disk chunks and
-    /// duplicate chunks within the same batch.
+    /// duplicate chunks within the same batch, bounded by `max_workers_cap`.
     fn put_chunk_batch(
         &self,
         batch: &[(Vec<u8>, bool)],
+        max_workers_cap: usize,
     ) -> Result<(Vec<String>, u64, u64, usize), VaultError> {
         if batch.is_empty() {
             return Ok((Vec::new(), 0, 0, 0));
         }
-        if batch.len() < 4 {
+        let cap = max_workers_cap.max(1);
+        if batch.len() < 4 || cap <= 1 {
+            #[cfg(test)]
+            MAX_CHUNK_BATCH_WORKERS.with(|cell| cell.set(cell.get().max(1)));
             let mut ids = Vec::with_capacity(batch.len());
             let mut added_bytes = 0u64;
             let mut reused_bytes = 0u64;
@@ -820,7 +929,9 @@ impl Vault {
 
         // Phase A: compute keyed chunk IDs + check on-disk presence in parallel.
         let n = batch.len();
-        let workers = crate::formula::pool::max_workers().min(8).min(n).max(1);
+        let workers = crate::formula::pool::max_workers().min(cap).min(n).max(1);
+        #[cfg(test)]
+        MAX_CHUNK_BATCH_WORKERS.with(|cell| cell.set(cell.get().max(workers)));
         let id_slots: Vec<Mutex<Option<Result<(String, PathBuf, bool), VaultError>>>> =
             (0..n).map(|_| Mutex::new(None)).collect();
         let next_a = AtomicUsize::new(0);
@@ -857,7 +968,9 @@ impl Vault {
 
         // Phase B: compress, encrypt, authenticate, and persist unique new chunks in parallel.
         let m = to_seal.len();
-        let seal_workers = crate::formula::pool::max_workers().min(8).min(m).max(1);
+        let seal_workers = crate::formula::pool::max_workers().min(cap).min(m).max(1);
+        #[cfg(test)]
+        MAX_CHUNK_BATCH_WORKERS.with(|cell| cell.set(cell.get().max(seal_workers)));
         let seal_slots: Vec<Mutex<Option<Result<(u64, u64), VaultError>>>> =
             (0..m).map(|_| Mutex::new(None)).collect();
         let next_b = AtomicUsize::new(0);
@@ -1121,7 +1234,52 @@ impl Vault {
 
     /// Capture an existing file on disk into the incremental backup vault.
     pub fn capture_file(&self, req: CaptureFileRequest) -> Result<CaptureOutcome, VaultError> {
-        self.capture_with_source(req, None, false, open_capture_source)
+        self.capture_with_options(req, CaptureOptions::default(), open_capture_source)
+    }
+
+    /// Capture an existing file using low-CPU background chunk worker budget.
+    pub fn capture_file_low_cpu(&self, req: CaptureFileRequest) -> Result<CaptureOutcome, VaultError> {
+        self.capture_with_options(
+            req,
+            CaptureOptions {
+                low_cpu: true,
+                ..Default::default()
+            },
+            open_capture_source,
+        )
+    }
+
+    /// Capture a newly saved workbook (`PostSave`), preferring a verified local retained copy in
+    /// `%TEMP%` when available so `cellan-backup` avoids re-reading SMB paths over the network.
+    /// Always preserves `req.doc_key` / `req.original_path` and falls back to `req.source_path`.
+    pub fn capture_post_save(
+        &self,
+        req: CaptureFileRequest,
+        local_source: Option<&LocalPackageSource>,
+        low_cpu: bool,
+    ) -> Result<CaptureOutcome, VaultError> {
+        if let Some(local) = local_source
+            && let Some(local_path) = local.ready_path()
+        {
+            let mut local_req = req.clone();
+            local_req.source_path = local_path;
+            let opts = CaptureOptions {
+                low_cpu,
+                require_source_digest: Some(local.digest()),
+                ..Default::default()
+            };
+            if let Ok(outcome) = self.capture_with_options(local_req, opts, open_capture_source) {
+                return Ok(outcome);
+            }
+        }
+        self.capture_with_options(
+            req,
+            CaptureOptions {
+                low_cpu,
+                ..Default::default()
+            },
+            open_capture_source,
+        )
     }
 
     /// Capture the approved original before a conditional save. The caller must
@@ -1132,17 +1290,62 @@ impl Vault {
         req: CaptureFileRequest,
         expected: Option<[u8; 32]>,
     ) -> Result<CaptureOutcome, VaultError> {
-        self.capture_with_source(req, expected, false, open_capture_source)
+        self.capture_with_options(
+            req,
+            CaptureOptions {
+                expected,
+                ..Default::default()
+            },
+            open_capture_source,
+        )
     }
 
     /// Like `capture_before_save`, with a byte-exact first checkpoint for
-    /// large, highly compressed worksheets. Only opt in for automatic saves.
+    /// large, highly compressed worksheets, non-blocking `gc.lock`/`doc.lock`
+    /// acquisition (returns `Err(VaultError::Busy)` rather than stalling
+    /// `cellan-autosave`), and bounded background chunk parallelism.
     pub fn capture_before_large_autosave(
         &self,
         req: CaptureFileRequest,
         expected: Option<[u8; 32]>,
     ) -> Result<CaptureOutcome, VaultError> {
-        self.capture_with_source(req, expected, true, open_capture_source)
+        self.capture_with_options(
+            req,
+            CaptureOptions {
+                expected,
+                large_autosave: true,
+                non_blocking_locks: true,
+                low_cpu: true,
+                ..Default::default()
+            },
+            open_capture_source,
+        )
+    }
+
+    /// Non-blocking, low-CPU `PreSave` entry point for automatic saves.
+    /// When `own_prior_save` is true (the on-disk file's `expected` digest matches a save
+    /// already committed by this session) and at least one snapshot already exists for the
+    /// document in the vault, returns `Unchanged` without opening or decompressing the
+    /// workbook file synchronously on the autosave worker.
+    pub fn capture_before_autosave_if_needed(
+        &self,
+        req: CaptureFileRequest,
+        expected: Option<[u8; 32]>,
+        large_autosave: bool,
+        own_prior_save: bool,
+    ) -> Result<CaptureOutcome, VaultError> {
+        self.capture_with_options(
+            req,
+            CaptureOptions {
+                expected,
+                large_autosave,
+                non_blocking_locks: true,
+                low_cpu: true,
+                skip_if_existing_snapshot: own_prior_save && expected.is_some(),
+                require_source_digest: None,
+            },
+            open_capture_source,
+        )
     }
 
     /// Stage an in-memory `Workbook` into a private temporary directory and ingest it.
@@ -1207,6 +1410,69 @@ impl Vault {
         Ok(outcome)
     }
 
+    /// Stage an owned `Workbook` snapshot into a private temp directory and ingest it.
+    /// When `low_cpu` is true (timed background backups), runs XLSX serialization under
+    /// `save_autosave_snapshot_to_target` (single-core compression) and caps chunk workers,
+    /// releasing the cloned `Workbook` before chunk ingestion begins.
+    pub fn capture_workbook_owned(
+        &self,
+        wb: crate::model::Workbook,
+        req: CaptureWorkbookRequest,
+        low_cpu: bool,
+    ) -> Result<CaptureOutcome, VaultError> {
+        let ext = req
+            .ext
+            .as_deref()
+            .map(sanitize_ext)
+            .filter(|e| e == "xlsx" || e == "xlsm")
+            .or_else(|| {
+                wb.path
+                    .as_deref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                    .map(sanitize_ext)
+                    .filter(|e| e == "xlsx" || e == "xlsm")
+            })
+            .unwrap_or_else(|| if wb.has_vba { "xlsm" } else { "xlsx" }.to_owned());
+
+        let scratch = crate::xlsx::private_workbook_dir()?;
+        let staged = scratch.path().join(format!("backup-stage.{ext}"));
+        let is_unsigned_draft = wb.document_signature_source.is_some();
+        let load_incomplete = wb.load_incomplete;
+        let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+
+        if low_cpu {
+            let target = crate::xlsx::SaveTarget::for_workbook(&wb, &staged)?;
+            let (_receipt, _wb) = crate::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
+        } else {
+            crate::xlsx::save_atomic(&staged, &wb)?;
+            drop(wb);
+        }
+
+        let file_req = CaptureFileRequest {
+            source_path: staged,
+            doc_key: req.doc_key,
+            title: req.title,
+            original_path: req.original_path,
+            ext: Some(ext),
+            trigger: req.trigger,
+            note: req.note,
+            is_unsigned_draft,
+            load_incomplete,
+            sheet_names,
+        };
+        let outcome = self.capture_with_options(
+            file_req,
+            CaptureOptions {
+                low_cpu,
+                ..Default::default()
+            },
+            open_capture_source,
+        )?;
+        drop(scratch);
+        Ok(outcome)
+    }
+
     // Keep the existing object-presence guarantee for incremental deduplication.
     // Missing objects can be recreated from the original. Authenticate objects
     // touched since publication instead of accepting a possibly damaged chunk.
@@ -1239,6 +1505,7 @@ impl Vault {
         Ok(complete)
     }
 
+    #[cfg(test)]
     fn capture_with_source<R: Read + Seek>(
         &self,
         req: CaptureFileRequest,
@@ -1246,25 +1513,71 @@ impl Vault {
         large_autosave: bool,
         open: impl FnOnce(&Path) -> io::Result<(R, u64)>,
     ) -> Result<CaptureOutcome, VaultError> {
-        let _gc = self.gc_lock_shared()?;
+        self.capture_with_options(
+            req,
+            CaptureOptions {
+                expected,
+                large_autosave,
+                non_blocking_locks: large_autosave,
+                low_cpu: large_autosave,
+                skip_if_existing_snapshot: false,
+                require_source_digest: None,
+            },
+            open,
+        )
+    }
+
+    fn capture_with_options<R: Read + Seek>(
+        &self,
+        req: CaptureFileRequest,
+        opts: CaptureOptions,
+        open: impl FnOnce(&Path) -> io::Result<(R, u64)>,
+    ) -> Result<CaptureOutcome, VaultError> {
+        let _gc = if opts.non_blocking_locks {
+            match self.try_gc_lock_shared()? {
+                Some(lock) => lock,
+                None => return Err(VaultError::Busy),
+            }
+        } else {
+            self.gc_lock_shared()?
+        };
         let doc_key = match req.doc_key {
             DocKey::Path(p) => DocKey::Path(normalize_doc_path(Path::new(&p))),
             DocKey::Untitled(u) => DocKey::Untitled(u),
         };
         let doc_id = doc_key.doc_id();
-        let _doc_lock = self.doc_lock(&doc_id)?;
+        let _doc_lock = if opts.non_blocking_locks {
+            match self.try_doc_lock(&doc_id)? {
+                Some(lock) => lock,
+                None => return Err(VaultError::Busy),
+            }
+        } else {
+            self.doc_lock(&doc_id)?
+        };
 
-        let (mut source, source_len) = open(&req.source_path)?;
         let mut existing = self.load_doc_meta_entries_unlocked(&doc_id, true)?;
         let latest_meta = existing
             .first()
             .filter(|e| e.meta.doc_id == doc_id && e.meta.doc_key == doc_key)
             .map(|e| &e.meta);
+
+        // For subsequent automatic saves in a session that already protected this document,
+        // avoid re-opening and synchronously decompressing the workbook on `cellan-autosave`
+        // when at least one snapshot already exists in the vault.
+        if opts.skip_if_existing_snapshot
+            && req.trigger == BackupTrigger::PreSave
+            && opts.expected.is_some()
+            && let Some(m_meta) = latest_meta
+        {
+            return Ok(CaptureOutcome::Unchanged(m_meta.clone()));
+        }
+
+        let (mut source, source_len) = open(&req.source_path)?;
         let mut latest_manifest: Option<SnapshotManifest> = None;
         let mut use_latest = latest_meta.is_some();
 
         if req.trigger == BackupTrigger::PreSave
-            && let Some(expected) = expected
+            && let Some(expected) = opts.expected
             && let Some(m_meta) = latest_meta
             && m_meta.logical_bytes == source_len
             && m_meta.file_sha256 == crate::audit::hex_encode(&expected)
@@ -1286,7 +1599,7 @@ impl Vault {
             .map(sanitize_ext)
             .unwrap_or_else(|| "xlsx".to_owned());
         let ooxml_ext = matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm");
-        let first_package = large_autosave
+        let first_package = opts.large_autosave
             && req.trigger == BackupTrigger::PreSave
             && existing.is_empty()
             && ooxml_ext
@@ -1325,8 +1638,15 @@ impl Vault {
             }
         }
         let file_sha256 = crate::audit::hex_encode(&hasher.finalize());
+        if let Some(required) = opts.require_source_digest
+            && file_sha256 != crate::audit::hex_encode(&required)
+        {
+            return Err(VaultError::Other(
+                "本地暂存副本摘要不匹配，将回退至保存路径重新读取".into(),
+            ));
+        }
         let expected_digest_matches =
-            expected.is_some_and(|exp| file_sha256 == crate::audit::hex_encode(&exp));
+            opts.expected.is_some_and(|exp| file_sha256 == crate::audit::hex_encode(&exp));
 
         if req.trigger.skips_identical_content()
             && use_latest
@@ -1383,6 +1703,7 @@ impl Vault {
             SnapshotPayload::RawChunks { .. } => None,
         });
 
+        let max_chunk_workers = chunk_worker_cap(req.trigger, opts.low_cpu);
         let mut sheet_names = req.sheet_names;
         let (payload, content_hash, added_bytes, reused_bytes, added_chunks) =
             if looks_like_zip && ooxml_ext && !is_encrypted && !is_signed {
@@ -1392,6 +1713,7 @@ impl Vault {
                     parent_ooxml,
                     &mut sheet_names,
                     first_package.then_some((logical_bytes, file_sha256.as_str(), expected_digest_matches)),
+                    max_chunk_workers,
                 )? {
                     Some(res) => res,
                     None => {
@@ -1401,6 +1723,7 @@ impl Vault {
                             !is_encrypted,
                             logical_bytes,
                             &file_sha256,
+                            max_chunk_workers,
                         )?
                     }
                 }
@@ -1411,6 +1734,7 @@ impl Vault {
                     !is_encrypted,
                     logical_bytes,
                     &file_sha256,
+                    max_chunk_workers,
                 )?
             };
 
@@ -1512,6 +1836,7 @@ impl Vault {
         parent_entries: Option<&[ZipPartRef]>,
         sheet_names: &mut Vec<String>,
         first_package: Option<(u64, &str, bool)>,
+        max_chunk_workers: usize,
     ) -> Result<Option<(SnapshotPayload, String, u64, u64, usize)>, VaultError> {
         let Ok(mut zip) = ZipArchive::new(BufReader::with_capacity(64 * 1024, &mut *src_file))
         else {
@@ -1528,7 +1853,9 @@ impl Vault {
         {
             drop(zip);
             src_file.rewind()?;
-            return self.ingest_raw_chunks(src_file, false, len, hash).map(Some);
+            return self
+                .ingest_raw_chunks(src_file, false, len, hash, max_chunk_workers)
+                .map(Some);
         }
 
         let parent_map: HashMap<&str, &ZipPartRef> = parent_entries
@@ -1648,7 +1975,8 @@ impl Vault {
                     crc_check.update(chunk);
                     pending.push((chunk.to_vec(), try_compress));
                     if pending.len() >= CHUNK_BATCH_SIZE {
-                        let (ids, added, reused, cnt) = self.put_chunk_batch(&pending)?;
+                        let (ids, added, reused, cnt) =
+                            self.put_chunk_batch(&pending, max_chunk_workers)?;
                         added_bytes = added_bytes.saturating_add(added);
                         reused_bytes = reused_bytes.saturating_add(reused);
                         added_chunks += cnt;
@@ -1658,7 +1986,8 @@ impl Vault {
                     Ok(())
                 })?;
                 if !pending.is_empty() {
-                    let (ids, added, reused, cnt) = self.put_chunk_batch(&pending)?;
+                    let (ids, added, reused, cnt) =
+                        self.put_chunk_batch(&pending, max_chunk_workers)?;
                     added_bytes = added_bytes.saturating_add(added);
                     reused_bytes = reused_bytes.saturating_add(reused);
                     added_chunks += cnt;
@@ -1714,6 +2043,7 @@ impl Vault {
         try_compress: bool,
         expected_bytes: u64,
         expected_sha256: &str,
+        max_chunk_workers: usize,
     ) -> Result<(SnapshotPayload, String, u64, u64, usize), VaultError> {
         let reader = BufReader::with_capacity(STREAM_BUF_SIZE, src_file);
         let mut chunks = Vec::new();
@@ -1727,7 +2057,8 @@ impl Vault {
             hash.update(chunk);
             pending.push((chunk.to_vec(), try_compress));
             if pending.len() >= CHUNK_BATCH_SIZE {
-                let (ids, added, reused, cnt) = self.put_chunk_batch(&pending)?;
+                let (ids, added, reused, cnt) =
+                    self.put_chunk_batch(&pending, max_chunk_workers)?;
                 added_bytes = added_bytes.saturating_add(added);
                 reused_bytes = reused_bytes.saturating_add(reused);
                 added_chunks += cnt;
@@ -1737,7 +2068,7 @@ impl Vault {
             Ok(())
         })?;
         if !pending.is_empty() {
-            let (ids, added, reused, cnt) = self.put_chunk_batch(&pending)?;
+            let (ids, added, reused, cnt) = self.put_chunk_batch(&pending, max_chunk_workers)?;
             added_bytes = added_bytes.saturating_add(added);
             reused_bytes = reused_bytes.saturating_add(reused);
             added_chunks += cnt;
@@ -2470,7 +2801,11 @@ impl Vault {
         let Some(catalog) = try_load_catalog(&self.root) else {
             return true;
         };
-        if policy.max_total_bytes > 0 && catalog.stats.total_stored_bytes > policy.max_total_bytes {
+        if policy.max_total_bytes > 0
+            && catalog.stats.total_stored_bytes > policy.max_total_bytes
+            && !(catalog.stats.pinned_exceeds_quota
+                && catalog.stats.snapshot_count <= catalog.stats.pinned_count)
+        {
             return true;
         }
         if policy.max_versions_per_doc > 0
@@ -3243,6 +3578,249 @@ mod perf_w3_tests {
         assert_eq!(
             snaps2[0].original_path.as_deref(),
             Some(case_path.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn presave_nonblocking_returns_busy_promptly_when_gc_or_doc_lock_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let path = tmp.path().join("locked_presave.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("V1".into()), formula: None });
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let doc_id = doc_id_for_path(&path);
+
+        let make_req = || CaptureFileRequest {
+            source_path: path.clone(),
+            doc_key: DocKey::Path(normalize_doc_path(&path)),
+            title: "locked_presave.xlsx".into(),
+            original_path: Some(path.clone()),
+            ext: Some("xlsx".into()),
+            trigger: BackupTrigger::PreSave,
+            note: String::new(),
+            is_unsigned_draft: false,
+            load_incomplete: false,
+            sheet_names: vec!["Sheet1".into()],
+        };
+
+        // 1. Exclusive gc.lock held (e.g. retention GC running) -> non-blocking PreSave returns Busy promptly.
+        let gc_guard = vault.gc_lock_exclusive().unwrap();
+        let t0 = std::time::Instant::now();
+        let res_large = vault.capture_before_large_autosave(make_req(), Some(digest));
+        let res_auto = vault.capture_before_autosave_if_needed(make_req(), Some(digest), false, false);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "non-blocking PreSave must not stall behind exclusive gc.lock"
+        );
+        assert!(matches!(res_large, Err(VaultError::Busy)));
+        assert!(matches!(res_auto, Err(VaultError::Busy)));
+        drop(gc_guard);
+
+        // 2. Per-doc lock held (e.g. PostSave actively capturing this doc) -> returns Busy promptly.
+        let doc_guard = vault.doc_lock(&doc_id).unwrap();
+        let t1 = std::time::Instant::now();
+        let res_doc = vault.capture_before_large_autosave(make_req(), Some(digest));
+        assert!(t1.elapsed() < std::time::Duration::from_millis(500));
+        assert!(matches!(res_doc, Err(VaultError::Busy)));
+        drop(doc_guard);
+
+        // 3. Once locks are released, initial PreSave succeeds.
+        let first = vault
+            .capture_before_large_autosave(make_req(), Some(digest))
+            .unwrap();
+        assert!(first.is_created());
+
+        // 4. Subsequent autosave matching own prior save skips synchronous PreSave without reading source.
+        fs::remove_file(&path).unwrap();
+        let mut fake_next_digest = digest;
+        fake_next_digest[0] ^= 0x55;
+        let skipped = vault
+            .capture_before_autosave_if_needed(make_req(), Some(fake_next_digest), true, true)
+            .expect("own_prior_save with existing snapshot must skip without opening source path");
+        assert!(!skipped.is_created());
+        assert_eq!(skipped.meta().snap_id, first.meta().snap_id);
+    }
+
+    #[test]
+    fn background_and_autosave_captures_bound_chunk_worker_parallelism() {
+        assert_eq!(chunk_worker_cap(BackupTrigger::Manual, false), MANUAL_CHUNK_WORKERS);
+        assert!(chunk_worker_cap(BackupTrigger::PostSave, true) <= BACKGROUND_CHUNK_WORKERS);
+        assert!(chunk_worker_cap(BackupTrigger::PreSave, true) <= BACKGROUND_CHUNK_WORKERS);
+        assert!(chunk_worker_cap(BackupTrigger::TimedIncremental, false) <= BACKGROUND_CHUNK_WORKERS);
+        assert!(chunk_worker_cap(BackupTrigger::AutoRecover, false) <= BACKGROUND_CHUNK_WORKERS);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let raw_path = tmp.path().join("bg_workers.bin");
+
+        // Build > 2 MiB pseudo-random payload to trigger multi-batch `put_chunk_batch`.
+        let mut data = vec![0u8; 2 * 1024 * 1024 + 4096];
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        for b in &mut data {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (s >> 33) as u8;
+        }
+        fs::write(&raw_path, &data).unwrap();
+
+        MAX_CHUNK_BATCH_WORKERS.with(|cell| cell.set(0));
+        let out = vault
+            .capture_file_low_cpu(CaptureFileRequest {
+                source_path: raw_path.clone(),
+                doc_key: DocKey::Path(normalize_doc_path(&raw_path)),
+                title: "bg_workers.bin".into(),
+                original_path: Some(raw_path.clone()),
+                ext: Some("bin".into()),
+                trigger: BackupTrigger::PostSave,
+                note: String::new(),
+                is_unsigned_draft: false,
+                load_incomplete: false,
+                sheet_names: Vec::new(),
+            })
+            .unwrap();
+        let used_workers = MAX_CHUNK_BATCH_WORKERS.with(|cell| cell.get());
+        assert!(
+            (1..=BACKGROUND_CHUNK_WORKERS).contains(&used_workers),
+            "low-CPU background capture must cap chunk workers to <= {}, got {}",
+            BACKGROUND_CHUNK_WORKERS,
+            used_workers
+        );
+        let mat = vault
+            .materialize_to_temp(&out.meta().doc_id, &out.meta().snap_id)
+            .unwrap();
+        assert_eq!(fs::read(mat.path()).unwrap(), data);
+
+        // Verify `capture_workbook_owned` with low_cpu=true roundtrips faithfully.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("LowCpuBook".into()), formula: None });
+        let wb_out = vault
+            .capture_workbook_owned(
+                wb,
+                CaptureWorkbookRequest {
+                    doc_key: DocKey::Untitled("low-cpu-wb".into()),
+                    title: "low_cpu.xlsx".into(),
+                    original_path: None,
+                    ext: Some("xlsx".into()),
+                    trigger: BackupTrigger::TimedIncremental,
+                    note: String::new(),
+                },
+                true,
+            )
+            .unwrap();
+        let wb_mat = vault
+            .materialize_to_temp(&wb_out.meta().doc_id, &wb_out.meta().snap_id)
+            .unwrap();
+        let loaded = crate::xlsx::load(wb_mat.path()).unwrap();
+        assert_eq!(loaded.sheets[0].value(0, 0), Value::Text("LowCpuBook".into()));
+    }
+
+    #[test]
+    fn capture_post_save_reads_local_retained_copy_and_falls_back_on_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let real_path = tmp.path().join("smb_share_book.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("RetainedV1".into()), formula: None });
+        crate::xlsx::save_atomic(&real_path, &wb).unwrap();
+        wb = crate::xlsx::load(&real_path).unwrap();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("RetainedV2".into()), formula: None });
+        let receipt = crate::xlsx::save_atomic_with_receipt(&real_path, &wb).unwrap();
+        receipt.adopt_document(&mut wb, &real_path, true);
+
+        let local_src = local_package_source_for_path(&wb, &real_path)
+            .expect("saved OOXML workbook must expose local retained copy");
+        let saved_bytes = fs::read(&real_path).unwrap();
+
+        // Remove `real_path` to prove `capture_post_save` reads exclusively from local NVMe `%TEMP%`.
+        fs::remove_file(&real_path).unwrap();
+        let req = CaptureFileRequest {
+            source_path: real_path.clone(),
+            doc_key: DocKey::Path(normalize_doc_path(&real_path)),
+            title: "smb_share_book.xlsx".into(),
+            original_path: Some(real_path.clone()),
+            ext: Some("xlsx".into()),
+            trigger: BackupTrigger::PostSave,
+            note: String::new(),
+            is_unsigned_draft: false,
+            load_incomplete: false,
+            sheet_names: Vec::new(),
+        };
+        let cap = vault
+            .capture_post_save(req.clone(), Some(&local_src), true)
+            .expect("capture_post_save must read from LocalPackageSource without touching real_path");
+        assert!(cap.is_created());
+        assert_eq!(cap.meta().doc_id, doc_id_for_path(&real_path));
+        assert_eq!(
+            cap.meta().original_path.as_deref(),
+            Some(real_path.to_string_lossy().as_ref())
+        );
+        let mat = vault
+            .materialize_to_temp(&cap.meta().doc_id, &cap.meta().snap_id)
+            .unwrap();
+        let reloaded = crate::xlsx::load(mat.path()).unwrap();
+        assert_eq!(reloaded.sheets[0].value(0, 0), Value::Text("RetainedV2".into()));
+
+        // Verify fallback when local copy digest mismatches: restore `real_path` with V3 and pass wrong local copy.
+        let mut wb3 = Workbook::new_blank();
+        wb3.sheets[0].set(0, 0, Cell { value: Value::Text("FallbackV3".into()), formula: None });
+        crate::xlsx::save_atomic(&real_path, &wb3).unwrap();
+        let bad_local_path = tmp.path().join("bad_local.xlsx");
+        fs::write(&bad_local_path, &saved_bytes).unwrap();
+        let mut wrong_digest = local_src.digest();
+        wrong_digest[0] ^= 0xFF;
+        let bad_src = LocalPackageSource::from_borrowed_path(bad_local_path, wrong_digest);
+        let fallback_cap = vault
+            .capture_post_save(req, Some(&bad_src), true)
+            .expect("digest mismatch on local copy must fall back cleanly to real_path");
+        assert!(fallback_cap.is_created());
+        let mat3 = vault
+            .materialize_to_temp(&fallback_cap.meta().doc_id, &fallback_cap.meta().snap_id)
+            .unwrap();
+        assert_eq!(
+            crate::xlsx::load(mat3.path()).unwrap().sheets[0].value(0, 0),
+            Value::Text("FallbackV3".into())
+        );
+    }
+
+    #[test]
+    fn needs_retention_stops_looping_when_only_pinned_snapshots_exceed_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let src = tmp.path().join("pinned_big.bin");
+        fs::write(&src, vec![0x7Au8; 64 * 1024]).unwrap();
+
+        let snap = vault
+            .capture_file(CaptureFileRequest {
+                source_path: src.clone(),
+                doc_key: DocKey::Path(normalize_doc_path(&src)),
+                title: "pinned_big.bin".into(),
+                original_path: Some(src.clone()),
+                ext: Some("bin".into()),
+                trigger: BackupTrigger::Manual,
+                note: String::new(),
+                is_unsigned_draft: false,
+                load_incomplete: false,
+                sheet_names: Vec::new(),
+            })
+            .unwrap()
+            .meta()
+            .clone();
+        vault.set_pinned(&snap.doc_id, &snap.snap_id, true).unwrap();
+
+        let tiny_quota = RetentionPolicy {
+            max_versions_per_doc: 50,
+            max_age_days: 0,
+            max_total_bytes: 16,
+        };
+        let rep = vault.enforce_retention(&tiny_quota).unwrap();
+        assert!(rep.pinned_exceeds_quota);
+        assert!(
+            !vault.needs_retention(&snap.doc_id, &tiny_quota, false),
+            "needs_retention must not spin forever when every snapshot is pinned over quota"
         );
     }
 }
