@@ -2000,8 +2000,9 @@ fn formula_may_fail_roundtrip(formula: &str, op: &Structural, biff8: bool) -> bo
                     }
                     continue;
                 }
-                if (ch.is_ascii_alphabetic() || ch >= 0x80)
-                    && (i == 0 || !is_ref_ident_byte(b[i - 1]))
+                if !saw_colon
+                    && (ch.is_ascii_alphabetic() || ch >= 0x80)
+                    && (i == 0 || (b[i - 1] != b'$' && !is_ref_ident_byte(b[i - 1])))
                 {
                     let mut j = i;
                     while j < len && is_ref_ident_byte(b[j]) {
@@ -2047,6 +2048,9 @@ fn formula_may_fail_roundtrip(formula: &str, op: &Structural, biff8: bool) -> bo
                     }
                     prev_num = Some(val);
                     continue;
+                }
+                if ch != b'$' && !ch.is_ascii_uppercase() {
+                    saw_colon = false;
                 }
                 i += 1;
             }
@@ -2124,8 +2128,9 @@ fn formula_may_fail_roundtrip(formula: &str, op: &Structural, biff8: bool) -> bo
                     }
                     continue;
                 }
-                if (ch.is_ascii_alphabetic() || ch >= 0x80)
-                    && (i == 0 || !is_ref_ident_byte(b[i - 1]))
+                if !saw_colon
+                    && (ch.is_ascii_alphabetic() || ch >= 0x80)
+                    && (i == 0 || (b[i - 1] != b'$' && !is_ref_ident_byte(b[i - 1])))
                 {
                     let mut j = i;
                     while j < len && is_ref_ident_byte(b[j]) {
@@ -2178,6 +2183,9 @@ fn formula_may_fail_roundtrip(formula: &str, op: &Structural, biff8: bool) -> bo
                         prev_col = Some(c0);
                     }
                     continue;
+                }
+                if ch != b'$' {
+                    saw_colon = false;
                 }
                 i += 1;
             }
@@ -5162,6 +5170,20 @@ mod tests {
             sh.set(9, 5, formula("=SUM(10:5)+SUM(D:B)")); // reversed whole-row & whole-col
             sh.set(9, 6, formula("=\"a1\"&\"A1048576\"&B5")); // string literals + ordinary ref
             sh.set(10, 0, formula("=B2*2")); // clean round-tripping formula
+            // Trailing-`!` after `$`-prefixed refs and `:` range RHS (must not be skipped as bare sheet names!)
+            sh.set(10, 1, formula("=$a5!B1"));
+            sh.set(10, 2, formula("=$A1048576!B1"));
+            sh.set(10, 3, formula("=$A3!B1"));
+            sh.set(10, 4, formula("=$XFD1!B1"));
+            sh.set(10, 5, formula("=$C1!B1"));
+            sh.set(10, 6, formula("=A1:B1048576!C1"));
+            sh.set(10, 8, formula("=A1:A3!C1"));
+            sh.set(10, 9, formula("=A1:b2!C1"));
+            sh.set(10, 10, formula("=A5:B2!C1"));
+            sh.set(10, 11, formula("=A1:XFD1!C1"));
+            sh.set(10, 12, formula("=A1:C1!D1"));
+            sh.set(10, 13, formula("=A1:B002!C1"));
+            sh.set(10, 14, formula("=SUM(A:C)+Data!B3+SUM(1:5)+Data!B5"));
 
             // Dynamic spill that will be split by InsertRows(12, 1)
             sh.set(11, 0, formula("=SEQUENCE(3)"));
@@ -5372,9 +5394,11 @@ mod tests {
             Structural::InsertRows { at: 6, n: 1 }, // table bottom insert (r2 + 1)
             Structural::InsertRows { at: 12, n: 1 }, // splits dynamic spill
             Structural::DeleteRows { at: 3, n: 1 },
+            Structural::DeleteRows { at: 2, n: 1 },
             Structural::DeleteRows { at: 2, n: 2 },
             Structural::InsertCols { at: 2, n: 2 },
             Structural::DeleteCols { at: 1, n: 1 },
+            Structural::DeleteCols { at: 2, n: 1 },
             Structural::DeleteCols { at: 2, n: 2 },
         ];
 
