@@ -1169,21 +1169,19 @@ impl Changes {
             raw.sort_unstable();
             self.keys = raw.into_iter().collect();
             if !sheet.row_styles.is_empty() || !sheet.col_styles.is_empty() {
-                if let Some(map) = source.style_map.as_ref() {
-                    for &key in &self.keys {
-                        if !sheet.contains(key.row, key.col)
-                            || sheet.explicit_style_of(key.row, key.col).is_some()
-                        {
-                            continue;
-                        }
-                        if let Some(&id) = sheet
-                            .row_styles
-                            .get(&key.row)
-                            .or_else(|| sheet.col_styles.get(&key.col))
-                            && let Some(xf) = map.xf(id, styles)
-                        {
-                            self.styles.updates.insert(key, Some(xf));
-                        }
+                for &key in &self.keys {
+                    if !sheet.contains(key.row, key.col)
+                        || sheet.explicit_style_of(key.row, key.col).is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(&id) = sheet
+                        .row_styles
+                        .get(&key.row)
+                        .or_else(|| sheet.col_styles.get(&key.col))
+                        && let Some(xf) = source.existing_xf(id, styles)
+                    {
+                        self.styles.updates.insert(key, Some(xf));
                     }
                 }
             }
@@ -1259,13 +1257,11 @@ fn coordinates(
     let editable_dynamic = dynamic_index.is_some();
     let base = &source.store;
     let axis_styles_direct_for_bulk = (sheet.row_styles.is_empty() && sheet.col_styles.is_empty())
-        || source.style_map.as_ref().is_some_and(|map| {
-            sheet
-                .row_styles
-                .values()
-                .chain(sheet.col_styles.values())
-                .all(|&sid| map.xf(sid, styles).is_some())
-        });
+        || sheet
+            .row_styles
+            .values()
+            .chain(sheet.col_styles.values())
+            .all(|&sid| source.existing_xf(sid, styles).is_some());
     let can_bulk_fast = source.clean_shell.is_some()
         && !editable_dynamic
         && sheet.len() >= 32_768
@@ -2905,7 +2901,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
             }
         }
         for (&sid, &opt) in &map.xfs {
-            if map.origin_only_conflicts_with(sid) {
+            if map.origin_only_conflicts_with(sid) || map.is_derived(sid) {
                 if sid == 0 {
                     zero_ambiguous = true;
                 }
@@ -6124,6 +6120,49 @@ mod tests {
                 "non-default uncustom ht=\"18\" must disable clean_shell for exact roundtrip"
             );
         }
+
+        // Case D: ECMA-376 §18.3.1.81 `<sheetFormatPr zeroHeight="1"/>`: rows without `ht`
+        // default to 0pt (hidden), so uncustom `ht="15"` makes row 1 visible and MUST disable
+        // clean_shell so `ht="15"` is preserved verbatim on save.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("zero-height-default.xlsx");
+            save(&path, &Workbook::new_blank()).unwrap();
+            let part = crate::patch::sheet_targets(&path).unwrap()["Sheet1"].clone();
+            let rows = build_big_rows(
+                r#"<row r="1" ht="15"><c r="A1"><v>7</v></c></row><row r="2"><c r="A2"><v>8</v></c></row>"#,
+            );
+            let xml = format!(
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<sheetFormatPr defaultRowHeight=\"15\" zeroHeight=\"1\"/>\
+<sheetData>{rows}</sheetData></worksheet>"
+            );
+            crate::fixups::write_parts(&path, &[(part.clone(), xml.into_bytes())]).unwrap();
+            let (mut wb, diag) = load_diag(&path).unwrap();
+            assert!(diag.is_complete());
+            assert!(
+                wb.sheets[0]
+                    .source_cells
+                    .as_ref()
+                    .and_then(|s| s.clean_shell())
+                    .is_none(),
+                "zeroHeight=\"1\" + uncustom ht=\"15\" must disable clean_shell so row stays visible"
+            );
+            wb.sheets[0].set(1, 0, num(99.0));
+            let r = save_atomic_with_receipt(&path, &wb).unwrap();
+            assert!(r.used_cell_delta);
+            let mut saved_xml = String::new();
+            ZipArchive::new(File::open(&path).unwrap())
+                .unwrap()
+                .by_name(&part)
+                .unwrap()
+                .read_to_string(&mut saved_xml)
+                .unwrap();
+            assert!(
+                saved_xml.contains("<row r=\"1\" ht=\"15\">"),
+                "untouched visible row under zeroHeight=\"1\" must preserve ht=\"15\" verbatim"
+            );
+        }
     }
 
     #[test]
@@ -6220,6 +6259,27 @@ mod tests {
             assert!(
                 parallel.is_some(),
                 "parallel high-dirty fast path must stay enabled when StyleMap.derived_from is non-empty"
+            );
+
+            // Guard check: if a row axis style references derived `bold_id`, parallel high-dirty
+            // MUST decline (`axis_styles_direct` must reject derived IDs to prevent vendor XF leaks).
+            let mut axis_wb = wb.clone();
+            axis_wb.sheets[0].row_styles.insert(5, bold_id);
+            let parallel_derived_axis = try_parallel_high_dirty_sheet(
+                &mut zip,
+                "xl/worksheets/sheet1.xml",
+                raw_uncomp,
+                &axis_wb,
+                &axis_wb.sheets[0],
+                &changes,
+                false,
+                &crate::FormulaNames::default(),
+                4,
+            )
+            .unwrap();
+            assert!(
+                parallel_derived_axis.is_none(),
+                "derived axis style must not be accepted as direct_xf in try_parallel_high_dirty_sheet"
             );
         }
         let r2 = save_atomic_with_receipt(&path, &wb).unwrap();

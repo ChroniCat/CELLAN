@@ -2554,13 +2554,27 @@ fn parse_default_row_height(xml: &str) -> Option<f32> {
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if e.local_name().as_ref() == "sheetFormatPr" =>
             {
+                let mut default_ht: Option<f32> = None;
                 for a in e.attributes().flatten() {
-                    if a.key.as_ref() == "defaultRowHeight" {
-                        let ht = a.value.parse::<f32>().ok()?;
-                        return (ht.is_finite() && ht > 0.0).then_some(ht);
+                    match a.key.as_ref() {
+                        "zeroHeight" if matches!(a.value.as_ref(), "1" | "true") => {
+                            // ECMA-376 §18.3.1.81: under zeroHeight="1", rows without `ht`
+                            // are hidden (0pt), so positive uncustom `ht` makes the row visible
+                            // and must stay `OkNotClean` to preserve the attribute verbatim.
+                            return Some(0.0);
+                        }
+                        "defaultRowHeight" => {
+                            if let Ok(ht) = a.value.parse::<f32>()
+                                && ht.is_finite()
+                                && ht > 0.0
+                            {
+                                default_ht = Some(ht);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                return None;
+                return default_ht;
             }
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}

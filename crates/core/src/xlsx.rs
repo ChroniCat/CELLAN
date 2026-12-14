@@ -4833,8 +4833,12 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                         ooxml_template: ooxml,
                     });
                 } else {
-                    std::fs::copy(&staged, &file)
-                        .with_context(|| format!("保留保存基准失败 {}", file.display()))?;
+                    if let Err(e) = std::fs::copy(&staged, &file) {
+                        let _ = std::fs::remove_file(&tmp);
+                        invalidate_sweep_throttle(dir, &name);
+                        return Err(anyhow::Error::new(e)
+                            .context(format!("保留保存基准失败 {}", file.display())));
+                    }
                     deferred_retain = Some(DeferredRetain::Ready {
                         scratch,
                         file,
@@ -7709,7 +7713,12 @@ fn save_plain_at(
             );
         }
     }
-    // 表格对象：删除/转换/新建后同步 table 部件（已原生支持活跃 stage 窗口，无需提前拆包拷贝）
+    // 表格对象：`table::sync_with_tables` 内部 `rewrite_zip_skip_where` 直接读写磁盘 ZIP（非 stage 感知），
+    // 因此仅在存在 `tables_dirty` 表时先落盘当前 stage（释放句柄并避免后续 `commit_stage_fast` 用旧暂存覆盖删表结果）。
+    if wb.sheets.iter().any(|s| s.tables_dirty) {
+        commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
+            .context("保存表格变更前落盘失败")?;
+    }
     for sheet in &wb.sheets {
         if sheet.tables_dirty {
             must_save!(
@@ -12057,6 +12066,88 @@ mod tests {
         assert!(!reloaded.styles.get(reloaded.sheets[0].style_of(10, 1)).bold);
         assert!(reloaded.styles.get(reloaded.sheets[0].style_of(11, 1)).bold);
         assert!(reloaded.styles.get(reloaded.sheets[0].style_of(4_998, 1)).italic);
+    }
+
+    #[test]
+    fn layout_and_note_edit_with_table_deletion_commits_stage_without_dangling_table_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stage-table-delete.xlsx");
+        let mut seed = Workbook::new_blank();
+        {
+            let sh = &mut seed.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Name".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Score".into()), formula: None });
+            for r in 1..=5u32 {
+                sh.set(r, 0, Cell { value: Value::Text(format!("U{r}").into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number((r * 10) as f64), formula: None });
+            }
+            sh.tables.push(crate::table::Table {
+                name: "Scores".into(),
+                display: "Scores".into(),
+                range: (0, 0, 5, 1),
+                columns: vec!["Name".into(), "Score".into()],
+                header_row: true,
+                ..Default::default()
+            });
+            sh.tables_dirty = true;
+        }
+        save_atomic(&path, &seed).unwrap();
+
+        let (mut wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert_eq!(wb.sheets[0].tables.len(), 1);
+
+        // Simultaneously mutate Stage-3 parts (row height layout + manual hidden row + brand-new note)
+        // AND delete the Table (`tables_dirty = true`) in the exact same save.
+        wb.sheets[0].rows.set(2, 24.0);
+        wb.sheets[0].hidden_rows_user.insert(4);
+        wb.sheets[0].layout_dirty = true;
+        wb.sheets[0].notes.insert(
+            CellRef::new(1, 0),
+            crate::notes::Note {
+                r: 1,
+                c: 0,
+                author: "Auditor".into(),
+                text: "Table converted to plain range".into(),
+            },
+        );
+        wb.sheets[0].notes_dirty = true;
+        wb.sheets[0].tables.clear();
+        wb.sheets[0].tables_dirty = true;
+
+        let receipt = save_atomic_with_receipt(&path, &wb).unwrap();
+        receipt.adopt_document(&mut wb, &path, true);
+        verify_saved_package_against(&path, None, None).unwrap();
+
+        // Ensure no stale staged `sheet1.xml` / `.rels` / `[Content_Types].xml` resurrected table parts.
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let entry_names: Vec<String> = (0..z.len())
+            .map(|i| z.name_for_index(i).unwrap().to_owned())
+            .collect();
+        assert!(
+            !entry_names.iter().any(|n| n.starts_with("xl/tables/")),
+            "deleted table parts must not remain in package: {entry_names:?}"
+        );
+        let sheet_xml = read_zip_text(&mut z, "xl/worksheets/sheet1.xml").unwrap();
+        assert!(
+            !sheet_xml.contains("<tableParts"),
+            "sheet1.xml must not contain dangling <tableParts>"
+        );
+        let ct_xml = read_zip_text(&mut z, "[Content_Types].xml").unwrap();
+        assert!(
+            !ct_xml.contains("/xl/tables/"),
+            "[Content_Types].xml must not contain dangling table overrides"
+        );
+
+        let (reloaded, diag2) = load_diag(&path).unwrap();
+        assert!(diag2.is_complete(), "reloaded workbook must be 100% complete");
+        assert!(reloaded.sheets[0].tables.is_empty());
+        assert_eq!(reloaded.sheets[0].rows.size(2), 24.0);
+        assert!(reloaded.sheets[0].hidden_rows_user.contains(&4));
+        assert_eq!(
+            reloaded.sheets[0].notes.get(&CellRef::new(1, 0)).map(|n| n.text.as_str()),
+            Some("Table converted to plain range")
+        );
     }
 }
 
