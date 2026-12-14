@@ -362,6 +362,10 @@ pub(crate) struct DocumentTasks {
     /// 1500ms anti-starvation ceiling). Cleared when a worker dispatches or recalc settles.
     pub(crate) bg_recalc_debouncing: bool,
     pub autosave_dirty_since: Option<Instant>,
+    /// First timestamp observed while a live collaboration Guest has unconfirmed local edits
+    /// waiting on Host acknowledgment, preventing continuous typing against a stalled Host
+    /// from indefinitely resetting the AutoRecover grace window.
+    pub(crate) guest_unconfirmed_since: Option<Instant>,
     /// Highest `last_edit` timestamp observed in the current dirty wave (forward-only so tests
     /// rewinding `last_edit` to simulate elapsed time do not look like a burst).
     autosave_observed_edit: Option<Instant>,
