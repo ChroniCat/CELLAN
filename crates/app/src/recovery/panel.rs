@@ -385,17 +385,19 @@ fn is_synced_collab_guest_full(
 /// unconfirmed state is a freshly sent cell/style edit waiting on the Host's LAN `OpAck`.
 /// Prevents cloning an entire workbook to local AutoRecover on the 0ms frame while a TCP
 /// ack is in flight, while immediately falling back to AutoRecover if the Host stalls
-/// (`>= LIVE_GUEST_ACK_GRACE`), disconnects (`room_lost`), or unshared local edits exist.
+/// (`>= LIVE_GUEST_ACK_GRACE` since the first unconfirmed edit, never reset by continuous
+/// typing), disconnects (`room_lost`), enters snapshot/rejoin replay, or unshared local edits exist.
 fn live_collab_guest_ack_grace_wait(
     doc_uid: u64,
     doc_gen: u64,
     wb: &Workbook,
-    tasks: &crate::document_tasks::DocumentTasks,
+    tasks: &mut crate::document_tasks::DocumentTasks,
     net: Option<&net::Net>,
     collab: &crate::doc_session::DocCollabState,
 ) -> Option<std::time::Duration> {
     const LIVE_GUEST_ACK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
     if collab.room_lost
+        || collab.in_snapshot
         || !crate::collab_session::is_doc_delegated_collab_client(
             doc_uid,
             wb.path.as_ref(),
@@ -403,13 +405,19 @@ fn live_collab_guest_ack_grace_wait(
             collab,
         )
         || !collab.outbox.is_empty()
+        || collab.rejoin_outbox.is_some()
+        || !collab.rejoin_style_outbox.is_empty()
+        || !collab.rejoin_merge_outbox.is_empty()
         || !collab.rejoin_pivot_outbox.is_empty()
         || !net.is_some_and(|n| n.is_live() && n.has_unconfirmed_guest_edits())
         || !crate::collab_session::doc_only_shared_cell_edits(doc_uid, doc_gen, wb, collab)
     {
         return None;
     }
-    let since = tasks.last_edit?;
+    let first = *tasks
+        .guest_unconfirmed_since
+        .get_or_insert_with(|| tasks.last_edit.unwrap_or_else(std::time::Instant::now));
+    let since = tasks.last_edit.map_or(first, |le| first.min(le));
     let elapsed = since.elapsed();
     (elapsed < LIVE_GUEST_ACK_GRACE).then(|| LIVE_GUEST_ACK_GRACE.saturating_sub(elapsed))
 }
@@ -502,6 +510,26 @@ impl SheetApp {
                 }
             }
         }
+        if !self.wb.dirty
+            || !self
+                .net
+                .as_ref()
+                .is_some_and(|n| n.has_unconfirmed_guest_edits())
+        {
+            self.tasks.guest_unconfirmed_since = None;
+        }
+        for tab in &mut self.workspace.tabs {
+            let TabSlot::Parked(doc) = tab else { continue };
+            if !doc.core.wb.dirty
+                || !doc
+                    .core
+                    .net
+                    .as_ref()
+                    .is_some_and(|n| n.has_unconfirmed_guest_edits())
+            {
+                doc.core.tasks.guest_unconfirmed_since = None;
+            }
+        }
         if !self.app.prefs.autorecover || !self.workspace.has_open_workbook {
             return;
         }
@@ -580,7 +608,7 @@ impl SheetApp {
                     self.doc_uid,
                     self.doc_gen,
                     &self.wb,
-                    &self.tasks,
+                    &mut self.tasks,
                     self.net.as_ref(),
                     &self.doc.collab,
                 )
@@ -597,7 +625,11 @@ impl SheetApp {
                     uid: self.doc_uid,
                     cells,
                     never_saved: !self.app.recovery_saved_gen.contains_key(&self.doc_uid),
-                    dirty_since: self.tasks.autosave_dirty_since.or(self.tasks.last_edit),
+                    dirty_since: self
+                        .tasks
+                        .autosave_dirty_since
+                        .or(self.tasks.guest_unconfirmed_since)
+                        .or(self.tasks.last_edit),
                 });
             }
         }
@@ -635,7 +667,7 @@ impl SheetApp {
                         doc.core.doc_uid,
                         doc.core.doc_gen,
                         &doc.core.wb,
-                        &doc.core.tasks,
+                        &mut doc.core.tasks,
                         doc.core.net.as_ref(),
                         &doc.state.collab,
                     )
@@ -656,6 +688,7 @@ impl SheetApp {
                             .core
                             .tasks
                             .autosave_dirty_since
+                            .or(doc.core.tasks.guest_unconfirmed_since)
                             .or(doc.core.tasks.last_edit),
                     });
                 }
@@ -2085,6 +2118,10 @@ mod stagger_tests {
             guest.app.recovery_inflight_gen.is_empty(),
             "active connected Guest must defer AutoRecover during fresh in-flight ack grace"
         );
+        assert!(
+            guest.tasks.guest_unconfirmed_since.is_some(),
+            "grace deferral must record the first unconfirmed edit timestamp"
+        );
 
         // Park the collab tab on Guest and verify parked Guest tab also defers during ack grace.
         let collab_tab = guest.workspace.active_tab;
@@ -2097,26 +2134,153 @@ mod stagger_tests {
             "parked connected Guest must defer AutoRecover during fresh in-flight ack grace"
         );
 
-        // If Host stalls past `LIVE_GUEST_ACK_GRACE` (>= 5s) without acking, AutoRecover MUST fire!
+        let drain_guest_recovery = |guest: &mut SheetApp| {
+            let rec_dl = Instant::now() + Duration::from_secs(15);
+            while !guest.app.recovery_inflight_gen.is_empty() {
+                guest.tick_recovery(&ctx);
+                assert!(Instant::now() < rec_dl, "guest recovery write timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Continuous typing against a stalled Host MUST NOT starve AutoRecover: once
+        // `guest_unconfirmed_since` ages >= 5s, a fresh 0ms `last_edit` still fires AutoRecover!
         guest.switch_tab(collab_tab);
-        guest.tasks.last_edit = Some(Instant::now() - Duration::from_secs(6));
+        guest.tasks.guest_unconfirmed_since = Some(Instant::now() - Duration::from_secs(6));
+        guest.tasks.last_edit = Some(Instant::now());
         guest.app.recovery_last_tick = Instant::now() - Duration::from_secs(300);
         guest.tick_recovery(&ctx);
         assert_eq!(
             guest.app.recovery_inflight_gen.keys().copied().collect::<Vec<_>>(),
             vec![collab_uid],
-            "unconfirmed Guest edit aged past ack grace must trigger AutoRecover backstop"
+            "continuous fresh edits once guest_unconfirmed_since >= 5s must still trigger AutoRecover"
         );
-        let rec_dl = Instant::now() + Duration::from_secs(15);
-        while !guest.app.recovery_inflight_gen.is_empty() {
+        drain_guest_recovery(&mut guest);
+
+        // Once Host catches up and confirms the Guest's edits, `guest_unconfirmed_since` MUST reset.
+        let confirm_dl = Instant::now() + Duration::from_secs(15);
+        loop {
+            host.poll_net();
+            guest.poll_net();
             guest.tick_recovery(&ctx);
-            assert!(Instant::now() < rec_dl);
+            if !guest.net.as_ref().unwrap().has_unconfirmed_guest_edits()
+                && guest.tasks.guest_unconfirmed_since.is_none()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < confirm_dl,
+                "Host confirmation did not clear unconfirmed flag and guest_unconfirmed_since"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
+
+        // Re-arm a fresh unconfirmed edit while Host is paused, then verify snapshot replay
+        // (`in_snapshot`) and every rejoin outbox (`rejoin_outbox`, `rejoin_style_outbox`,
+        // `rejoin_merge_outbox`) NEVER defer AutoRecover even on a 0ms fresh edit.
+        let _ = guest.net.as_ref().unwrap().broadcast_sheet_meta(
+            0,
+            sheetcore::sync::SheetMetaKind::SheetFilter {
+                before: None,
+                after: None,
+                before_hidden: None,
+                after_hidden: None,
+            },
+        );
+        guest.sel = (1, 0);
+        guest.sel_end = (1, 0);
+        guest.apply_style(|st| st.italic = true);
+        assert!(guest.net.as_ref().unwrap().has_unconfirmed_guest_edits());
+        assert!(guest.only_shared_cell_edits());
+        guest.app.recovery_last_tick = Instant::now() - Duration::from_secs(300);
+        guest.tick_recovery(&ctx);
+        assert!(
+            guest.app.recovery_inflight_gen.is_empty(),
+            "fresh unconfirmed edit after Host confirmation reset must start a new grace window"
+        );
+        assert!(guest.tasks.guest_unconfirmed_since.is_some());
+
+        // (1) `in_snapshot = true` must NOT defer
+        guest.doc.collab.in_snapshot = true;
+        guest.doc_gen = guest.doc_gen.wrapping_add(1);
+        guest.doc.collab.shared_cell_generation = Some((collab_uid, guest.doc_gen));
+        guest.tasks.guest_unconfirmed_since = Some(Instant::now());
+        guest.tasks.last_edit = Some(Instant::now());
+        guest.app.recovery_last_tick = Instant::now() - Duration::from_secs(300);
+        guest.tick_recovery(&ctx);
+        assert_eq!(
+            guest.app.recovery_inflight_gen.keys().copied().collect::<Vec<_>>(),
+            vec![collab_uid],
+            "in_snapshot Guest must not defer AutoRecover"
+        );
+        drain_guest_recovery(&mut guest);
+        guest.doc.collab.in_snapshot = false;
+
+        // (2) `rejoin_outbox.is_some()` must NOT defer
+        guest.doc.collab.rejoin_outbox = Some((collab_uid, Vec::new()));
+        guest.doc_gen = guest.doc_gen.wrapping_add(1);
+        guest.doc.collab.shared_cell_generation = Some((collab_uid, guest.doc_gen));
+        guest.tasks.guest_unconfirmed_since = Some(Instant::now());
+        guest.tasks.last_edit = Some(Instant::now());
+        guest.app.recovery_last_tick = Instant::now() - Duration::from_secs(300);
+        guest.tick_recovery(&ctx);
+        assert_eq!(
+            guest.app.recovery_inflight_gen.keys().copied().collect::<Vec<_>>(),
+            vec![collab_uid],
+            "Guest with pending rejoin_outbox must not defer AutoRecover"
+        );
+        drain_guest_recovery(&mut guest);
+        guest.doc.collab.rejoin_outbox = None;
+
+        // (3) `!rejoin_style_outbox.is_empty()` must NOT defer
+        guest.doc.collab.rejoin_style_outbox.push(crate::cell_shift::RejoinStyleEntry {
+            doc_uid: collab_uid,
+            coord: Default::default(),
+            sheet: 0,
+            items: Vec::new(),
+        });
+        guest.doc_gen = guest.doc_gen.wrapping_add(1);
+        guest.doc.collab.shared_cell_generation = Some((collab_uid, guest.doc_gen));
+        guest.tasks.guest_unconfirmed_since = Some(Instant::now());
+        guest.tasks.last_edit = Some(Instant::now());
+        guest.app.recovery_last_tick = Instant::now() - Duration::from_secs(300);
+        guest.tick_recovery(&ctx);
+        assert_eq!(
+            guest.app.recovery_inflight_gen.keys().copied().collect::<Vec<_>>(),
+            vec![collab_uid],
+            "Guest with pending rejoin_style_outbox must not defer AutoRecover"
+        );
+        drain_guest_recovery(&mut guest);
+        guest.doc.collab.rejoin_style_outbox.clear();
+
+        // (4) `!rejoin_merge_outbox.is_empty()` must NOT defer
+        guest.doc.collab.rejoin_merge_outbox.push(crate::cell_shift::RejoinMergeEntry {
+            doc_uid: collab_uid,
+            coord: Default::default(),
+            sheet: 0,
+            rect: (0, 0, 0, 1),
+            before_present: false,
+            on: true,
+        });
+        guest.doc_gen = guest.doc_gen.wrapping_add(1);
+        guest.doc.collab.shared_cell_generation = Some((collab_uid, guest.doc_gen));
+        guest.tasks.guest_unconfirmed_since = Some(Instant::now());
+        guest.tasks.last_edit = Some(Instant::now());
+        guest.app.recovery_last_tick = Instant::now() - Duration::from_secs(300);
+        guest.tick_recovery(&ctx);
+        assert_eq!(
+            guest.app.recovery_inflight_gen.keys().copied().collect::<Vec<_>>(),
+            vec![collab_uid],
+            "Guest with pending rejoin_merge_outbox must not defer AutoRecover"
+        );
+        drain_guest_recovery(&mut guest);
+        guest.doc.collab.rejoin_merge_outbox.clear();
 
         // If Guest disconnects (`room_lost = true`), even a 0ms-old edit MUST trigger AutoRecover!
         guest.doc.collab.room_lost = true;
         guest.doc_gen = guest.doc_gen.wrapping_add(1);
+        guest.doc.collab.shared_cell_generation = Some((collab_uid, guest.doc_gen));
+        guest.tasks.guest_unconfirmed_since = Some(Instant::now());
         guest.tasks.last_edit = Some(Instant::now());
         guest.app.recovery_last_tick = Instant::now() - Duration::from_secs(300);
         guest.tick_recovery(&ctx);
@@ -2125,12 +2289,7 @@ mod stagger_tests {
             vec![collab_uid],
             "disconnected Guest (room_lost) must immediately trigger AutoRecover even on fresh edit"
         );
-        let rec_dl2 = Instant::now() + Duration::from_secs(15);
-        while !guest.app.recovery_inflight_gen.is_empty() {
-            guest.tick_recovery(&ctx);
-            assert!(Instant::now() < rec_dl2);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        drain_guest_recovery(&mut guest);
 
         // Unblock Host's pending meta request cleanly before closing rooms.
         host.poll_net();
