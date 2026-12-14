@@ -44,20 +44,162 @@ impl SortTarget {
 
 type StyleItem = (u32, u32, CellStyle);
 
+/// Compact palette-deduplicated style list for [`SortBatch`].
+///
+/// Stores each unique [`CellStyle`] once behind `Arc<CellStyle>` and compact
+/// `(row, col, palette_idx)` entries per styled cell, eliminating hundreds of thousands
+/// of full `CellStyle` clones on Host UI, background sort expansion, `RoomGrids::apply`,
+/// SHA-256 digesting, and Guest `apply_remote_sort`.
+///
+/// Legacy wire fallback / repair / confirmation call sites that require `&[(u32, u32, CellStyle)]`
+/// materialize the flat slice lazily on demand via `OnceLock`.
+#[derive(Debug, Default)]
+pub(crate) struct SortStyles {
+    palette: Vec<Arc<CellStyle>>,
+    palette_index: std::collections::HashMap<u64, Vec<u32>>,
+    entries: Vec<(u32, u32, u32)>,
+    materialized: std::sync::OnceLock<Vec<StyleItem>>,
+}
+
+impl SortStyles {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn palette(&self) -> &[Arc<CellStyle>] {
+        &self.palette
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &[(u32, u32, u32)] {
+        &self.entries
+    }
+
+    pub fn intern_style(&mut self, style: CellStyle) -> u32 {
+        let h = sheetcore::sync::cell_style_hash(&style);
+        if let Some(bucket) = self.palette_index.get(&h) {
+            for &idx in bucket {
+                if *self.palette[idx as usize] == style {
+                    return idx;
+                }
+            }
+        }
+        let idx = self.palette.len() as u32;
+        self.palette.push(Arc::new(style));
+        self.palette_index.entry(h).or_default().push(idx);
+        idx
+    }
+
+    pub fn intern_arc(&mut self, style: &Arc<CellStyle>) -> u32 {
+        let h = sheetcore::sync::cell_style_hash(style);
+        if let Some(bucket) = self.palette_index.get(&h) {
+            for &idx in bucket {
+                if Arc::ptr_eq(&self.palette[idx as usize], style)
+                    || *self.palette[idx as usize] == **style
+                {
+                    return idx;
+                }
+            }
+        }
+        let idx = self.palette.len() as u32;
+        self.palette.push(style.clone());
+        self.palette_index.entry(h).or_default().push(idx);
+        idx
+    }
+
+    #[inline]
+    pub fn push_indexed(&mut self, row: u32, col: u32, palette_idx: u32) {
+        debug_assert!((palette_idx as usize) < self.palette.len());
+        self.materialized.take();
+        self.entries.push((row, col, palette_idx));
+    }
+
+    pub fn push(&mut self, (row, col, style): StyleItem) {
+        let idx = self.intern_style(style);
+        self.push_indexed(row, col, idx);
+    }
+
+    fn as_materialized_slice(&self) -> &[StyleItem] {
+        self.materialized.get_or_init(|| {
+            self.entries
+                .iter()
+                .map(|&(r, c, idx)| (r, c, (*self.palette[idx as usize]).clone()))
+                .collect()
+        })
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, StyleItem> {
+        self.as_materialized_slice().iter()
+    }
+
+    pub fn chunks(&self, chunk_size: usize) -> std::slice::Chunks<'_, StyleItem> {
+        self.as_materialized_slice().chunks(chunk_size)
+    }
+}
+
+impl From<Vec<StyleItem>> for SortStyles {
+    fn from(items: Vec<StyleItem>) -> Self {
+        let mut out = Self {
+            entries: Vec::with_capacity(items.len()),
+            ..Self::default()
+        };
+        for item in items {
+            out.push(item);
+        }
+        out
+    }
+}
+
+impl PartialEq for SortStyles {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(other.entries.iter())
+                .all(|(&(r1, c1, i1), &(r2, c2, i2))| {
+                    r1 == r2
+                        && c1 == c2
+                        && (Arc::ptr_eq(&self.palette[i1 as usize], &other.palette[i2 as usize])
+                            || *self.palette[i1 as usize] == *other.palette[i2 as usize])
+                })
+    }
+}
+
+impl<'a> IntoIterator for &'a SortStyles {
+    type Item = &'a (u32, u32, u32);
+    type IntoIter = std::slice::Iter<'a, (u32, u32, u32)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SortBatch {
     pub plan: SortPermutation,
     pub ops: Vec<Arc<Op>>,
-    pub styles: Vec<StyleItem>,
+    pub styles: SortStyles,
     checksum: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl SortBatch {
-    pub fn new(plan: SortPermutation, ops: Vec<Arc<Op>>, styles: Vec<StyleItem>) -> Self {
+    pub fn new(plan: SortPermutation, ops: Vec<Arc<Op>>, styles: impl Into<SortStyles>) -> Self {
         Self {
             plan,
             ops,
-            styles,
+            styles: styles.into(),
             checksum: Default::default(),
         }
     }
@@ -100,7 +242,9 @@ impl SortBatch {
             }
         };
         let mut ops = Vec::new();
-        let mut styles = Vec::new();
+        let mut styles = SortStyles::new();
+        let mut style_ptr_cache: std::collections::HashMap<usize, u32> =
+            std::collections::HashMap::new();
         for (i, &src) in plan.order.iter().enumerate() {
             if i % 64 == 0 && !pending() {
                 return None;
@@ -131,11 +275,24 @@ impl SortBatch {
                         Arc::<str>::from(translated)
                     }
                 });
-                if before == value && formula == prev_formula && style == prev_style {
+                let same_style = Arc::ptr_eq(&style, &prev_style) || style == prev_style;
+                if before == value && formula == prev_formula && same_style {
                     return Some(());
                 }
-                if style != prev_style {
-                    styles.push((row, col, (*style).clone()));
+                if !same_style {
+                    let ptr = Arc::as_ptr(&style) as usize;
+                    let pidx = if let Some(&cached) = style_ptr_cache.get(&ptr) {
+                        cached
+                    } else {
+                        let idx = styles.intern_arc(&style);
+                        // Cache only when `styles.palette[idx]` pins this exact `Arc` alive
+                        // for the entire expansion, preventing any pointer-reuse ABA.
+                        if Arc::ptr_eq(&styles.palette[idx as usize], &style) {
+                            style_ptr_cache.insert(ptr, idx);
+                        }
+                        idx
+                    };
+                    styles.push_indexed(row, col, pidx);
                 }
                 let ts = plan.first_ts.checked_add(ops.len() as u64)?;
                 if ts > sheetcore::sync::MAX_LOGICAL_TS {
@@ -171,7 +328,7 @@ impl SortBatch {
     }
 }
 
-fn digest(ops: &[Arc<Op>], styles: &[StyleItem]) -> [u8; 32] {
+fn digest(ops: &[Arc<Op>], styles: &SortStyles) -> [u8; 32] {
     fn bytes(hash: &mut Sha256, value: &[u8]) {
         hash.update((value.len() as u64).to_le_bytes());
         hash.update(value);
@@ -211,21 +368,16 @@ fn digest(ops: &[Arc<Op>], styles: &[StyleItem]) -> [u8; 32] {
             bytes(&mut hash, f.as_bytes());
         }
     }
-    // 按唯一 CellStyle 缓存 JSON 字节，消除百万格带样式排序时百万次重复 serde_json::to_vec
-    let mut style_json_cache: std::collections::HashMap<u64, Vec<(CellStyle, Vec<u8>)>> =
-        std::collections::HashMap::new();
-    for (r, c, style) in styles {
+    // 调色板已按唯一 CellStyle 去重：每条唯一样式仅序列化一次 JSON，零哈希/零克隆，摘要与逐格完全一致。
+    let palette_json: Vec<Vec<u8>> = styles
+        .palette()
+        .iter()
+        .map(|s| serde_json::to_vec(s.as_ref()).expect("serializable style"))
+        .collect();
+    for &(r, c, idx) in styles.entries() {
         hash.update(r.to_le_bytes());
         hash.update(c.to_le_bytes());
-        let h = sheetcore::sync::cell_style_hash(style);
-        let bucket = style_json_cache.entry(h).or_default();
-        if let Some((_, encoded)) = bucket.iter().find(|(s, _)| s == style) {
-            bytes(&mut hash, encoded);
-        } else {
-            let encoded = serde_json::to_vec(style).expect("serializable style");
-            bytes(&mut hash, &encoded);
-            bucket.push((style.clone(), encoded));
-        }
+        bytes(&mut hash, &palette_json[idx as usize]);
     }
     hash.finalize().into()
 }
@@ -277,6 +429,7 @@ pub(crate) fn from_sheet(
     } else {
         None
     };
+    let no_spills = sh.spilled.is_empty();
     let mut styles = std::collections::HashMap::new();
     SortBatch::expand_while(
         plan,
@@ -285,6 +438,14 @@ pub(crate) fn from_sheet(
             let style = styles
                 .entry(sh.style_of(r, c))
                 .or_insert_with_key(|id| Arc::new(palette.get(*id).clone()));
+            if no_spills {
+                if let Some(v) = sh.get_view(r, c) {
+                    let val = ValueWire::from(&*v.value());
+                    let formula = v.formula_arc().cloned();
+                    return (val, formula, style.clone());
+                }
+                return (ValueWire::Empty, None, style.clone());
+            }
             let cell = sh.authored_input(r, c);
             (
                 cell.as_deref().map_or(ValueWire::Empty, |v| (&v.value).into()),
@@ -495,9 +656,10 @@ impl RoomGrids {
         }
         let styles = Arc::make_mut(&mut next.styles);
         let delta_styles = Arc::make_mut(&mut next.delta_styles);
-        for (r, c, style) in &batch.styles {
-            let key = (batch.plan.sheet, *r, *c);
-            let style = Arc::new(style.clone());
+        let palette = batch.styles.palette();
+        for &(r, c, pidx) in batch.styles.entries() {
+            let key = (batch.plan.sheet, r, c);
+            let style = palette[pidx as usize].clone();
             styles.insert_cow(key, style.clone());
             delta_styles.insert_cow(key, style);
         }
@@ -627,5 +789,134 @@ mod tests {
         let target3 = SortTarget::capture(doc, &wb, 0).unwrap();
         wb.sheet_mut(0).apply_structural(&Structural::InsertCols { at: 0, n: 1 });
         assert!(!target3.valid(doc, &wb));
+    }
+
+    #[test]
+    fn sort_styles_palette_dedup_matches_flat_digest_and_compat_apis() {
+        use super::{Grid, RoomGrids, SortBatch, SortStyles};
+        use sheetcore::style::CellStyle;
+        use sheetcore::sync::{Op, SortPermutation, ValueWire};
+        use std::sync::Arc;
+
+        let s0 = CellStyle::default();
+        let s1 = CellStyle { bold: true, ..Default::default() };
+        let s2 = CellStyle {
+            fill: Some([0xDD, 0xEE, 0xFF]),
+            format: "0.00".into(),
+            ..Default::default()
+        };
+        let s3 = CellStyle { italic: true, underline: true, ..Default::default() };
+        let palette_src = [s0, s1, s2, s3];
+
+        let mut wb = Workbook::new_blank();
+        let sids: Vec<u16> = palette_src
+            .iter()
+            .map(|st| wb.styles.intern(st.clone()))
+            .collect();
+        let n_rows = 400u32;
+        for r in 0..n_rows {
+            wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((n_rows - r) as f64),
+                    formula: None,
+                },
+            );
+            wb.sheet_mut(0).set_style(r, 0, sids[(r as usize) % sids.len()]);
+        }
+
+        // Reverse rows [0..400)
+        let order: Vec<u32> = (0..n_rows).rev().collect();
+        let mut ops = Vec::with_capacity(n_rows as usize);
+        let mut flat_styles = Vec::with_capacity(n_rows as usize);
+        let mut compact_styles = SortStyles::new();
+        let mut sid_map = std::collections::HashMap::new();
+        for (dst, &src) in order.iter().enumerate() {
+            let dst = dst as u32;
+            let src_val = ValueWire::Number((n_rows - src) as f64);
+            ops.push(Arc::new(Op {
+                sheet: 0,
+                row: dst,
+                col: 0,
+                value: src_val,
+                formula: None,
+                ts: 10 + dst as u64,
+                site: 1,
+            }));
+            let src_sid = sids[(src as usize) % sids.len()];
+            let dst_sid = sids[(dst as usize) % sids.len()];
+            if src_sid != dst_sid {
+                let st = wb.styles.get(src_sid).clone();
+                flat_styles.push((dst, 0, st.clone()));
+                let pidx = *sid_map
+                    .entry(src_sid)
+                    .or_insert_with(|| compact_styles.intern_style(st));
+                compact_styles.push_indexed(dst, 0, pidx);
+            }
+        }
+        assert!(compact_styles.len() >= 200);
+        assert!(
+            compact_styles.palette().len() <= palette_src.len(),
+            "palette must deduplicate to <= {} unique styles, got {}",
+            palette_src.len(),
+            compact_styles.palette().len()
+        );
+
+        let plan = SortPermutation {
+            structural_revision: 0,
+            sheet: 0,
+            name: wb.sheet(0).name.clone(),
+            region: (0, 0, n_rows - 1, 0),
+            horizontal: false,
+            order,
+            first_ts: 10,
+            site: 1,
+            digest: [0; 32],
+        };
+        let batch_compact = SortBatch::new(plan.clone(), ops.clone(), compact_styles);
+        let batch_flat = SortBatch::new(plan, ops, flat_styles.clone());
+
+        // Exact SHA-256 digest parity + PartialEq without materialization
+        let offer_compact = batch_compact.offer();
+        let offer_flat = batch_flat.offer();
+        assert_eq!(offer_compact.digest, offer_flat.digest);
+        assert_eq!(batch_compact.styles, batch_flat.styles);
+
+        // `from_sheet` expands and matches exact digest & palette dedup
+        let expanded = super::from_sheet(wb.sheet(0), &wb.styles, &offer_compact, || true)
+            .expect("from_sheet expand must match offer digest");
+        assert_eq!(expanded.styles, batch_compact.styles);
+        assert!(expanded.styles.palette().len() <= palette_src.len());
+
+        // `RoomGrids::apply` shares `Arc<CellStyle>` pointers directly from the palette
+        let grids = RoomGrids {
+            baseline: None,
+            axis_styles: Default::default(),
+            cells: Arc::new(Grid::new()),
+            delta: Arc::new(Grid::new()),
+            styles: Arc::new(Grid::new()),
+            delta_styles: Arc::new(Grid::new()),
+        };
+        let next = grids.apply(&batch_compact);
+        let first_entry = batch_compact.styles.entries()[0];
+        let installed = next
+            .styles
+            .get(&(0, first_entry.0, first_entry.1))
+            .expect("installed style");
+        assert!(
+            Arc::ptr_eq(installed, &batch_compact.styles.palette()[first_entry.2 as usize]),
+            "RoomGrids::apply should share palette Arc<CellStyle> without per-cell cloning"
+        );
+
+        // Legacy `.iter()` / `.chunks()` materialize identical flat tuples
+        let materialized: Vec<_> = batch_compact.styles.iter().cloned().collect();
+        assert_eq!(materialized, flat_styles);
+        let chunked: Vec<_> = batch_compact
+            .styles
+            .chunks(64)
+            .flat_map(|c| c.iter().cloned())
+            .collect();
+        assert_eq!(chunked, flat_styles);
     }
 }

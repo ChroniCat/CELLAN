@@ -406,6 +406,9 @@ impl SheetApp {
         }
 
         if let Some(updates) = structural_recalc {
+            if matches!(updates, StructuralRecalc::Full) {
+                self.wb.calc_manual |= self.doc.calc.manual_calc;
+            }
             self.recalc_after_structural(updates);
         } else {
             match recalc {
@@ -583,6 +586,14 @@ impl SheetApp {
         // Undo consumes only the transaction delta. Transfer host effects and
         // sync buffers instead of duplicating a whole column on the UI thread.
         let mut effects = std::mem::take(&mut commit.effects);
+        if let Some(StructuralRecalc::Local(ref keys)) = opts.structural_recalc {
+            effects.invalidate_deps = false;
+            effects.recalc = if keys.is_empty() {
+                RecalcScope::None
+            } else {
+                RecalcScope::Cells(keys.clone())
+            };
+        }
         let deferred_recalc_cells = match &mut effects.recalc {
             RecalcScope::Cells(keys) if opts.defer_recalc => std::mem::take(keys),
             RecalcScope::Cells(keys) => keys.clone(),

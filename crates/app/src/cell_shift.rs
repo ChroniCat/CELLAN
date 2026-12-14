@@ -182,6 +182,15 @@ pub(super) struct ShiftIntro {
     pub(crate) applying_room_axis_structural: bool,
     /// True only while applying a host-confirmed `RoomTxPatch::Subtotal` through `execute_local_tx`.
     pub(crate) applying_room_subtotal: bool,
+    /// Single-slot Host-local cache of the just-prepared `RoomTxPatch::AxisStructural` so
+    /// loopback `NetEvent::CheckRoomTx` skips a redundant second `AxisStructuralPatch::prepare`
+    /// when `self.wb` has not mutated in between (M9 bounded: 1 slot per doc).
+    pub(super) host_prepared_axis_structural:
+        Option<crate::collab_session::HostPreparedAxisStructuralCache>,
+    #[cfg(test)]
+    pub(crate) host_prepared_axis_cache_hits: usize,
+    #[cfg(test)]
+    pub(crate) host_prepared_axis_cache_misses: usize,
 }
 
 impl ShiftIntro {
@@ -208,6 +217,7 @@ impl ShiftIntro {
         self.applying_room_delete_row_intervals = false;
         self.applying_room_axis_structural = false;
         self.applying_room_subtotal = false;
+        self.host_prepared_axis_structural = None;
         self.clear_peer_shift_tracking();
     }
 
@@ -215,6 +225,7 @@ impl ShiftIntro {
         self.pre_shift_stale_ts = 0;
         self.pre_shift_seq = 0;
         self.committed_shift_ts_ranges.clear();
+        self.host_prepared_axis_structural = None;
     }
 
     pub(super) fn sync_struct_rev(&mut self, rev: usize) {
@@ -1729,6 +1740,62 @@ impl SheetApp {
         res.is_ok()
     }
 
+    fn workbook_mutation_fingerprint(&self) -> u64 {
+        let peer_clock = self.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
+        crate::collab_session::workbook_mutation_fingerprint(
+            &self.wb,
+            peer_clock,
+            self.doc.collab.shift_intro.applied_seq,
+            self.doc.collab.shift_intro.last_struct_rev,
+        )
+    }
+
+    /// Cheap O(cap) early-bail check before `AxisStructuralPatch::prepare` clones the workbook:
+    /// when an unprotected, non-pivot/non-array `DeleteRows`/`DeleteCols` would delete more than
+    /// `MAX_STRUCTURAL_UNDO_CELLS` populated cells or explicit styles, `prepare` will deterministically
+    /// decline with `AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR`, so we skip straight to legacy fallback.
+    fn axis_delete_exceeds_undo_cap(
+        wb: &sheetcore::Workbook,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) -> bool {
+        let deleted_rect = match *op {
+            sheetcore::structural::Structural::DeleteRows { at, n }
+                if n > 0
+                    && at
+                        .checked_add(n)
+                        .is_some_and(|end| end <= sheetcore::sync::MAX_ROWS) =>
+            {
+                (at, 0, at + n - 1, sheetcore::sync::MAX_COLS - 1)
+            }
+            sheetcore::structural::Structural::DeleteCols { at, n }
+                if n > 0
+                    && at
+                        .checked_add(n)
+                        .is_some_and(|end| end <= sheetcore::sync::MAX_COLS) =>
+            {
+                (0, at, sheetcore::sync::MAX_ROWS - 1, at + n - 1)
+            }
+            _ => return false,
+        };
+        let Some(sh) = wb.sheets.get(sheet) else {
+            return false;
+        };
+        if sh.protection.as_ref().is_some_and(|p| p.sheet)
+            || !sh.arrays.is_empty()
+            || !wb.pivots.is_empty()
+            || !wb.external_pivots.is_empty()
+        {
+            return false;
+        }
+        if WorkbookTx::preflight(wb, &TxIntent::from_structural(sheet, op)).is_err() {
+            return false;
+        }
+        let limit = sheetcore::axis_structural_sync::MAX_STRUCTURAL_UNDO_CELLS;
+        sh.iter_rect_views(deleted_rect).take(limit + 1).count() > limit
+            || sh.styles.iter_rect(deleted_rect).take(limit + 1).count() > limit
+    }
+
     /// Submit a reversible Gen 6 whole-row / whole-column insert or delete via
     /// `RoomTxPatch::AxisStructural` when all room members support Gen 6.
     ///
@@ -1742,6 +1809,7 @@ impl SheetApp {
         sheet: usize,
         op: &sheetcore::structural::Structural,
     ) -> Result<bool, String> {
+        self.doc.collab.shift_intro.host_prepared_axis_structural = None;
         let Some(net) = self.net.as_ref() else {
             return Ok(false);
         };
@@ -1751,6 +1819,13 @@ impl SheetApp {
         if self.doc.collab.room_lost {
             return Err("协作连接已断开，请重连后再执行行列增删".into());
         }
+        if Self::axis_delete_exceeds_undo_cap(&self.wb, sheet, op) {
+            return Ok(false);
+        }
+        let pre_doc_uid = self.doc_uid;
+        let pre_doc_gen = self.doc_gen;
+        let pre_coord_epoch = self.wb.coord_epoch();
+        let pre_fp = self.workbook_mutation_fingerprint();
         let patch = match sheetcore::room_tx::AxisStructuralPatch::prepare(&self.wb, sheet, op.clone()) {
             Ok(p) => p,
             Err(err) if sheetcore::room_tx::AxisStructuralPatch::is_payload_too_large_error(&err) => {
@@ -1759,8 +1834,22 @@ impl SheetApp {
             Err(err) => return Err(err),
         };
         let wait_label = patch.label().to_owned();
-        match self.request_room_tx(RoomTxPatch::AxisStructural(patch)) {
-            Ok(_) => {
+        let patch_arc = Arc::new(RoomTxPatch::AxisStructural(patch));
+        match self.request_room_tx_arc(patch_arc.clone()) {
+            Ok(tx_id) => {
+                if let Some(net) = self.net.as_ref().filter(|n| n.hosting) {
+                    self.doc.collab.shift_intro.host_prepared_axis_structural = Some(
+                        crate::collab_session::HostPreparedAxisStructuralCache {
+                            tx_id,
+                            site: net.site,
+                            doc_uid: pre_doc_uid,
+                            doc_gen: pre_doc_gen,
+                            coord_epoch: pre_coord_epoch,
+                            sheet_revs_fingerprint: pre_fp,
+                            patch: patch_arc,
+                        },
+                    );
+                }
                 self.status = format!("正在等待主持人确认{wait_label}");
                 Ok(true)
             }
@@ -1854,6 +1943,78 @@ impl SheetApp {
         Ok(status_text)
     }
 
+    /// Plan incremental `StructuralRecalc` for a committed `AxisStructuralPatch` so
+    /// collaborative row/column inserts, deletes, and small/pure-inverse undos preserve
+    /// `DepGraph` instead of triggering a full `RecalcScope::Full` rebuild & `deps_pending` burst.
+    fn plan_axis_structural_recalc(
+        &self,
+        patch: &sheetcore::room_tx::AxisStructuralPatch,
+        forward: bool,
+    ) -> crate::StructuralRecalc {
+        if patch.sheet() >= self.wb.sheets.len() {
+            return crate::StructuralRecalc::Full;
+        }
+        let eff = patch.effective_structural(forward);
+        if forward {
+            return self.structural_updates(patch.sheet(), &eff);
+        }
+        let undo = &patch.undo;
+        let undo_changes_pivots = undo.pivots.as_ref().is_some_and(|p| {
+            !p.models.is_empty()
+                || !p.removed_parts.is_empty()
+                || !self.wb.pivots.is_empty()
+                || !self.wb.external_pivots.is_empty()
+        });
+        let undo_changes_formula_meta = undo.names.is_some()
+            || undo.tables.is_some()
+            || undo.arrays.is_some()
+            || undo_changes_pivots
+            || !undo.declared_dynamic.is_empty()
+            || undo.hidden_rows.is_some()
+            || undo.hidden_rows_user.is_some()
+            || undo.filter.is_some()
+            || (self.wb.precision_as_displayed
+                && (!undo.row_styles.is_empty()
+                    || !undo.col_styles.is_empty()
+                    || !undo.restored_cells.is_empty()));
+        if undo_changes_formula_meta {
+            return crate::StructuralRecalc::Full;
+        }
+        let restored_input_count = undo
+            .restored_cells
+            .iter()
+            .filter(|c| c.changes_input)
+            .count();
+        if restored_input_count == 0 {
+            return self.structural_updates(patch.sheet(), &eff);
+        }
+        const MAX_INCREMENTAL_UNDO_RESTORED_CELLS: usize = 4_096;
+        if undo.restored_cells.len() > MAX_INCREMENTAL_UNDO_RESTORED_CELLS {
+            return crate::StructuralRecalc::Full;
+        }
+        match self.structural_updates(patch.sheet(), &eff) {
+            crate::StructuralRecalc::Local(mut keys) => {
+                keys.reserve(restored_input_count + undo.formula_guards.len());
+                for c in &undo.restored_cells {
+                    if c.changes_input {
+                        keys.push((c.sheet, c.row, c.col));
+                    }
+                }
+                for g in &undo.formula_guards {
+                    keys.push((g.sheet, g.before_row, g.before_col));
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                crate::StructuralRecalc::Local(keys)
+            }
+            // `Background` (`Deps::recalc_structural`) only models pure structural shifts
+            // and does not re-index restored cell/formula payloads, so fall back to Full.
+            crate::StructuralRecalc::Background(..) | crate::StructuralRecalc::Full => {
+                crate::StructuralRecalc::Full
+            }
+        }
+    }
+
     fn apply_room_axis_structural_locally(
         &mut self,
         patch: &sheetcore::room_tx::AxisStructuralPatch,
@@ -1861,11 +2022,13 @@ impl SheetApp {
         label: &str,
     ) -> bool {
         let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let updates = self.plan_axis_structural_recalc(patch, forward);
         self.doc.collab.shift_intro.applying_room_axis_structural = true;
-        let res = self.execute_local_tx(
+        let res = self.execute_local_tx_with_recalc(
             TxIntent::from_axis_structural_patch(Arc::new(patch.clone()), forward),
             Some(label.to_string()),
             focus,
+            Some(updates),
         );
         self.doc.collab.shift_intro.applying_room_axis_structural = false;
         res.is_ok()
@@ -1942,6 +2105,11 @@ impl SheetApp {
     }
 
     fn request_room_tx(&mut self, patch: RoomTxPatch) -> Result<u64, String> {
+        self.request_room_tx_arc(Arc::new(patch))
+    }
+
+    fn request_room_tx_arc(&mut self, patch: Arc<RoomTxPatch>) -> Result<u64, String> {
+        self.doc.collab.shift_intro.host_prepared_axis_structural = None;
         self.flush_before_ordered_change()?;
         let Some(net) = &self.net else {
             return Err("当前未处于协作会话".into());
@@ -1949,16 +2117,16 @@ impl SheetApp {
         if !net.supports_room_tx() {
             return Err("协作主持人版本较旧，请升级后再执行该协作操作".into());
         }
-        if matches!(patch, RoomTxPatch::AxisPermute(_)) && !net.supports_full_tx_overlay() {
+        if matches!(*patch, RoomTxPatch::AxisPermute(_)) && !net.supports_full_tx_overlay() {
             return Err("协作主持人版本较旧，不支持完整元数据快照，请升级主持人后再移动行或列".into());
         }
-        if matches!(patch, RoomTxPatch::SheetTab(_)) && !net.supports_sheet_tab_tx() {
+        if matches!(*patch, RoomTxPatch::SheetTab(_)) && !net.supports_sheet_tab_tx() {
             return Err(
                 "协作主持人或房间成员版本较旧，请所有成员升级后再增删、改名、移动、复制或隐藏工作表"
                     .into(),
             );
         }
-        if matches!(patch, RoomTxPatch::CanvasObjects(_)) && !net.supports_canvas_object_tx() {
+        if matches!(*patch, RoomTxPatch::CanvasObjects(_)) && !net.supports_canvas_object_tx() {
             return Err(
                 "协作主持人或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
@@ -1973,7 +2141,7 @@ impl SheetApp {
         let Ok(id) = getrandom::u64() else {
             return Err("无法创建本次协作操作，请重试".into());
         };
-        net.request_room_tx(id, CellShiftPhase::Forward, Arc::new(patch))?;
+        net.request_room_tx(id, CellShiftPhase::Forward, patch)?;
         Ok(id)
     }
 
@@ -2143,7 +2311,7 @@ impl SheetApp {
     }
 
     pub(super) fn validate_room_tx_request(
-        &self,
+        &mut self,
         site: u32,
         phase: CellShiftPhase,
         patch: Arc<RoomTxPatch>,
@@ -2167,7 +2335,56 @@ impl SheetApp {
                     )
                 }
                 RoomTxPatch::AxisStructural(ap) => {
-                    if let Some(next) = ap.canonical_forward(&self.wb) {
+                    let my_host_site = self
+                        .net
+                        .as_ref()
+                        .filter(|n| n.hosting)
+                        .map(|n| n.site);
+                    if my_host_site == Some(site) {
+                        let fp = self.workbook_mutation_fingerprint();
+                        let cached = self
+                            .doc
+                            .collab
+                            .shift_intro
+                            .host_prepared_axis_structural
+                            .take();
+                        if let Some(entry) = cached
+                            && entry.matches_request(
+                                site,
+                                self.doc_uid,
+                                self.doc_gen,
+                                self.wb.coord_epoch(),
+                                fp,
+                                &patch,
+                            )
+                        {
+                            if ap.matches(&self.wb, true) {
+                                #[cfg(test)]
+                                {
+                                    self.doc.collab.shift_intro.host_prepared_axis_cache_hits += 1;
+                                }
+                                entry.patch
+                            } else {
+                                #[cfg(test)]
+                                {
+                                    self.doc.collab.shift_intro.host_prepared_axis_cache_misses += 1;
+                                }
+                                ap.check_protection_and_conflicts(&self.wb, true)?;
+                                return Err("目标行列或关联内容已由其他成员修改，请重新操作".into());
+                            }
+                        } else {
+                            #[cfg(test)]
+                            {
+                                self.doc.collab.shift_intro.host_prepared_axis_cache_misses += 1;
+                            }
+                            if let Some(next) = ap.canonical_forward(&self.wb) {
+                                Arc::new(RoomTxPatch::AxisStructural(next))
+                            } else {
+                                ap.check_protection_and_conflicts(&self.wb, true)?;
+                                return Err("目标行列或关联内容已由其他成员修改，请重新操作".into());
+                            }
+                        }
+                    } else if let Some(next) = ap.canonical_forward(&self.wb) {
                         Arc::new(RoomTxPatch::AxisStructural(next))
                     } else {
                         ap.check_protection_and_conflicts(&self.wb, true)?;
@@ -2587,6 +2804,7 @@ impl SheetApp {
         pre_clock: u64,
         first_ts: u64,
     ) -> bool {
+        self.doc.collab.shift_intro.host_prepared_axis_structural = None;
         let forward = !matches!(phase, CellShiftPhase::Undo);
         if !patch.can_install(&self.wb) {
             self.resync_room_cell_shift();
@@ -3999,5 +4217,406 @@ fn moved_extent(
         (r1, c1, r2, last)
     } else {
         (r1, c1, last, c2)
+    }
+}
+
+#[cfg(test)]
+mod track_d_tests {
+    use super::*;
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use sheetcore::room_tx::AxisStructuralPatch;
+    use sheetcore::structural::Structural;
+    use sheetcore::{Cell, Sheet, Value};
+
+    fn formula_cell(f: &str) -> Cell {
+        Cell {
+            value: Value::Empty,
+            formula: Some(f.into()),
+        }
+    }
+
+    fn num_cell(n: f64) -> Cell {
+        Cell {
+            value: Value::Number(n),
+            formula: None,
+        }
+    }
+
+    fn text_cell(s: &str) -> Cell {
+        Cell {
+            value: Value::Text(s.into()),
+            formula: None,
+        }
+    }
+
+    fn assert_values_match_full_recalc(app: &SheetApp, stage: &str) {
+        let mut expected = app.wb.clone();
+        sheetcore::formula::recalc_all(&mut expected);
+        assert_eq!(app.wb.sheets.len(), expected.sheets.len(), "{stage}: sheet count");
+        for (si, (actual_sh, exp_sh)) in app.wb.sheets.iter().zip(&expected.sheets).enumerate() {
+            for r in 0..32u32 {
+                for c in 0..10u32 {
+                    assert_eq!(
+                        actual_sh.value(r, c),
+                        exp_sh.value(r, c),
+                        "{stage}: value mismatch at sheet {si} ({r},{c}) formula={:?}",
+                        actual_sh.formula_of(r, c)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_check_room_tx_axis_structural_cache_hit_and_invalidation_preserves_cas() {
+        let env = crate::test_env::TestEnv::new("track-d-host-check-room-tx-cache");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            wb.sheets.push(Sheet::new("Summary"));
+            for r in 0..8u32 {
+                wb.sheets[0].set(r, 0, num_cell((r + 1) as f64 * 10.0));
+                wb.sheets[0].set(r, 1, formula_cell(&format!("=A{}*2", r + 1)));
+            }
+            wb.sheets[1].set(0, 0, formula_cell("=SUM(Sheet1!A1:A8)"));
+            sheetcore::formula::recalc_all(wb);
+        });
+
+        // 1. Live Host loopback: `try_request_room_axis_structural` caches the prepared patch
+        //    and `CheckRoomTx` hits the cache without re-running `canonical_forward`.
+        let ins = Structural::InsertRows { at: 2, n: 2 };
+        assert!(host.try_request_room_axis_structural(0, &ins).unwrap());
+        let cached = host
+            .doc
+            .collab
+            .shift_intro
+            .host_prepared_axis_structural
+            .as_ref()
+            .expect("host prepare cache slot should be populated");
+        assert_ne!(cached.tx_id, 0);
+        assert_eq!(cached.doc_uid, host.doc_uid);
+
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(4, 0) == Value::Number(30.0)
+                && g.wb.sheet(0).value(4, 0) == Value::Number(30.0)
+                && h.doc.collab.shift_intro.applied_seq > 0
+                && g.doc.collab.shift_intro.applied_seq == h.doc.collab.shift_intro.applied_seq
+        });
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 1);
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_misses, 0);
+        assert!(
+            host.doc.collab.shift_intro.host_prepared_axis_structural.is_none(),
+            "cache slot must be consumed on hit / cleared on commit"
+        );
+
+        // 2. Direct `validate_room_tx_request` hit returns exact `Arc::ptr_eq` cached patch,
+        //    and a Guest CheckRoomTx does NOT disturb Host's cached slot.
+        let host_site = host.net.as_ref().unwrap().site;
+        let guest_site = guest.net.as_ref().unwrap().site;
+        let del = Structural::DeleteRows { at: 4, n: 1 };
+        let prepared = Arc::new(RoomTxPatch::AxisStructural(
+            AxisStructuralPatch::prepare(&host.wb, 0, del.clone()).unwrap(),
+        ));
+        let fp = host.workbook_mutation_fingerprint();
+        host.doc.collab.shift_intro.host_prepared_axis_structural = Some(
+            crate::collab_session::HostPreparedAxisStructuralCache {
+                tx_id: 9001,
+                site: host_site,
+                doc_uid: host.doc_uid,
+                doc_gen: host.doc_gen,
+                coord_epoch: host.wb.coord_epoch(),
+                sheet_revs_fingerprint: fp,
+                patch: prepared.clone(),
+            },
+        );
+        // Guest request for the same op must NOT consume Host's cache slot.
+        let guest_res = host
+            .validate_room_tx_request(guest_site, CellShiftPhase::Forward, prepared.clone())
+            .expect("guest validation succeeds");
+        assert!(!Arc::ptr_eq(&guest_res, &prepared));
+        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_some());
+
+        // Host's own loopback request hits the cache and returns the exact same `Arc`.
+        let host_res = host
+            .validate_room_tx_request(host_site, CellShiftPhase::Forward, prepared.clone())
+            .expect("host cache hit validation succeeds");
+        assert!(Arc::ptr_eq(&host_res, &prepared));
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 2);
+        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_none());
+
+        // 3a. Intervening edit OUTSIDE deleted slice invalidates cache (even if doc_gen unchanged!)
+        //     and falls back cleanly to full `canonical_forward`.
+        let fp2 = host.workbook_mutation_fingerprint();
+        host.doc.collab.shift_intro.host_prepared_axis_structural = Some(
+            crate::collab_session::HostPreparedAxisStructuralCache {
+                tx_id: 9002,
+                site: host_site,
+                doc_uid: host.doc_uid,
+                doc_gen: host.doc_gen,
+                coord_epoch: host.wb.coord_epoch(),
+                sheet_revs_fingerprint: fp2,
+                patch: prepared.clone(),
+            },
+        );
+        host.wb.sheet_mut(0).set(0, 5, text_cell("intervening-unrelated"));
+        let fallback_res = host
+            .validate_room_tx_request(host_site, CellShiftPhase::Forward, prepared.clone())
+            .expect("non-conflicting intervening edit should fall back to canonical_forward");
+        assert!(!Arc::ptr_eq(&fallback_res, &prepared));
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 2);
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_misses, 1);
+        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_none());
+
+        // 3b. Intervening edit INSIDE deleted slice (CAS conflict!) invalidates cache and REJECTS!
+        let fp3 = host.workbook_mutation_fingerprint();
+        host.doc.collab.shift_intro.host_prepared_axis_structural = Some(
+            crate::collab_session::HostPreparedAxisStructuralCache {
+                tx_id: 9003,
+                site: host_site,
+                doc_uid: host.doc_uid,
+                doc_gen: host.doc_gen,
+                coord_epoch: host.wb.coord_epoch(),
+                sheet_revs_fingerprint: fp3,
+                patch: prepared.clone(),
+            },
+        );
+        host.wb.sheet_mut(0).set(4, 0, num_cell(9999.0));
+        let conflict_err = host
+            .validate_room_tx_request(host_site, CellShiftPhase::Forward, prepared.clone())
+            .expect_err("intervening edit inside deleted slice must be rejected by CAS");
+        assert!(conflict_err.contains("已由其他成员修改"));
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 2);
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_misses, 2);
+        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_none());
+
+        // 4. `begin_welcome` clears any stale slot (M9 bounded = 1 slot per doc).
+        host.doc.collab.shift_intro.host_prepared_axis_structural = Some(
+            crate::collab_session::HostPreparedAxisStructuralCache {
+                tx_id: 9004,
+                site: host_site,
+                doc_uid: host.doc_uid,
+                doc_gen: host.doc_gen,
+                coord_epoch: host.wb.coord_epoch(),
+                sheet_revs_fingerprint: 0,
+                patch: prepared,
+            },
+        );
+        host.doc.collab.shift_intro.begin_welcome("new-room".into());
+        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_none());
+
+        // 5. Early-bail undo cap check skips `prepare` on unprotected >200k-cell deletes.
+        let mut big = sheetcore::Workbook::new_blank();
+        for r in 0..100_005u32 {
+            big.sheets[0].set(r, 0, num_cell(r as f64));
+            big.sheets[0].set(r, 1, num_cell(r as f64));
+        }
+        assert!(SheetApp::axis_delete_exceeds_undo_cap(
+            &big,
+            0,
+            &Structural::DeleteCols { at: 0, n: 2 }
+        ));
+        assert!(!SheetApp::axis_delete_exceeds_undo_cap(
+            &big,
+            0,
+            &Structural::DeleteCols { at: 0, n: 1 }
+        ));
+        big.sheets[0].protection = Some(sheetcore::protection::SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+        assert!(
+            !SheetApp::axis_delete_exceeds_undo_cap(
+                &big,
+                0,
+                &Structural::DeleteCols { at: 0, n: 2 }
+            ),
+            "protected sheet must never early-bail past protection error reporting"
+        );
+    }
+
+    #[test]
+    fn room_axis_structural_preserves_dep_graph_and_matches_full_recalc_across_formulas() {
+        let _env = crate::test_env::TestEnv::new("track-d-incremental-axis-recalc");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.wb.sheets[0].name = "Data".into();
+        app.wb.sheets.push(Sheet::new("Summary"));
+
+        // Seed Data sheet (rows 0..=10) with region keys, values, and formulas
+        app.wb.sheets[0].set(0, 0, text_cell("Region"));
+        app.wb.sheets[0].set(0, 1, text_cell("Key"));
+        app.wb.sheets[0].set(0, 2, text_cell("Amount"));
+        app.wb.sheets[0].set(0, 3, text_cell("Double"));
+        for r in 1..=10u32 {
+            let reg = if r % 2 == 0 { "North" } else { "South" };
+            app.wb.sheets[0].set(r, 0, text_cell(reg));
+            app.wb.sheets[0].set(r, 1, text_cell(&format!("K{r}")));
+            app.wb.sheets[0].set(r, 2, num_cell(r as f64 * 10.0));
+            app.wb.sheets[0].set(r, 3, formula_cell(&format!("=C{}*2", r + 1)));
+        }
+        // Surviving formula referencing row 4 directly (will turn #REF! on DeleteRows(4, 2) and restore on Undo!)
+        app.wb.sheets[0].set(12, 2, formula_cell("=C5+C6+C7"));
+        app.wb.sheets[0].set(13, 2, formula_cell("=SUM(C2:C11)"));
+
+        // Cross-sheet SUMIFS, VLOOKUP, and direct reference on Summary
+        app.wb.sheets[1].set(0, 0, formula_cell("=SUMIFS(Data!C2:C11,Data!A2:A11,\"North\")"));
+        app.wb.sheets[1].set(1, 0, formula_cell("=VLOOKUP(\"K8\",Data!B2:D11,3,FALSE)"));
+        app.wb.sheets[1].set(2, 0, formula_cell("=Data!C5+Data!D8"));
+        app.wb.sheets[1].set(3, 0, formula_cell("=SUM(Data!D2:D11)"));
+
+        app.recalc_all_and_deps_adaptive();
+        assert!(app.doc.calc.deps_built);
+        assert!(!app.doc.calc.deps_pending);
+        assert_values_match_full_recalc(&app, "initial");
+
+        // 1. InsertRows (forward) preserves DepGraph and converges identically to full recalc.
+        let p_ins_rows =
+            AxisStructuralPatch::prepare(&app.wb, 0, Structural::InsertRows { at: 4, n: 2 })
+                .unwrap();
+        assert!(matches!(
+            app.plan_axis_structural_recalc(&p_ins_rows, true),
+            crate::StructuralRecalc::Local(_)
+        ));
+        assert!(app.apply_room_axis_structural_locally(&p_ins_rows, true, "插入行"));
+        assert!(app.doc.calc.deps_built, "InsertRows forward must preserve DepGraph");
+        assert!(!app.doc.calc.deps_pending);
+        assert_values_match_full_recalc(&app, "after InsertRows forward");
+
+        // 2. Undo InsertRows (restored_cells is empty!) preserves DepGraph and restores exact values.
+        assert!(p_ins_rows.undo.restored_cells.is_empty());
+        let undo_ins_plan = app.plan_axis_structural_recalc(&p_ins_rows, false);
+        assert!(
+            matches!(undo_ins_plan, crate::StructuralRecalc::Local(_)),
+            "expected Local for Undo InsertRows, got non-Local; deps_built={} deps_pending={} tasks_pending={} wb_calc_pending={} can_reuse={} supports={} undo={:?}",
+            app.doc.calc.deps_built,
+            app.doc.calc.deps_pending,
+            app.tasks.recalc_pending(),
+            app.wb.calc_pending,
+            app.doc.calc.deps.can_reuse_calculated_sheets(&app.wb),
+            app.doc.calc.deps.supports_structural(&app.wb),
+            p_ins_rows.undo,
+        );
+        assert!(app.apply_room_axis_structural_locally(&p_ins_rows, false, "撤销插入行"));
+        assert!(app.doc.calc.deps_built, "Undo InsertRows must preserve DepGraph");
+        assert!(!app.doc.calc.deps_pending);
+        assert_values_match_full_recalc(&app, "after InsertRows undo");
+
+        // 3. DeleteRows (forward) creates #REF! in Data!C13 & Summary!A3, updates SUMIFS/VLOOKUP, preserves DepGraph.
+        let p_del_rows =
+            AxisStructuralPatch::prepare(&app.wb, 0, Structural::DeleteRows { at: 4, n: 2 })
+                .unwrap();
+        assert!(!p_del_rows.undo.restored_cells.is_empty());
+        assert!(matches!(
+            app.plan_axis_structural_recalc(&p_del_rows, true),
+            crate::StructuralRecalc::Local(_)
+        ));
+        assert!(app.apply_room_axis_structural_locally(&p_del_rows, true, "删除行"));
+        assert!(app.doc.calc.deps_built, "DeleteRows forward must preserve DepGraph");
+        assert!(!app.doc.calc.deps_pending);
+        assert_values_match_full_recalc(&app, "after DeleteRows forward");
+
+        // 4. Undo small DeleteRows merges restored cell/formula keys into Local StructuralRecalc
+        //    and restores #REF! formulas, SUMIFS, VLOOKUP, and cross-sheet refs without wiping DepGraph!
+        assert!(matches!(
+            app.plan_axis_structural_recalc(&p_del_rows, false),
+            crate::StructuralRecalc::Local(_)
+        ));
+        assert!(app.apply_room_axis_structural_locally(&p_del_rows, false, "撤销删除行"));
+        assert!(app.doc.calc.deps_built, "Undo small DeleteRows must preserve DepGraph");
+        assert!(!app.doc.calc.deps_pending);
+        assert_values_match_full_recalc(&app, "after DeleteRows undo");
+
+        // 5. InsertCols forward + Undo preserves DepGraph and converges identically.
+        let p_ins_cols =
+            AxisStructuralPatch::prepare(&app.wb, 0, Structural::InsertCols { at: 1, n: 1 })
+                .unwrap();
+        assert!(matches!(
+            app.plan_axis_structural_recalc(&p_ins_cols, true),
+            crate::StructuralRecalc::Local(_)
+        ));
+        assert!(app.apply_room_axis_structural_locally(&p_ins_cols, true, "插入列"));
+        assert!(app.doc.calc.deps_built, "InsertCols forward must preserve DepGraph");
+        assert_values_match_full_recalc(&app, "after InsertCols forward");
+
+        assert!(matches!(
+            app.plan_axis_structural_recalc(&p_ins_cols, false),
+            crate::StructuralRecalc::Local(_)
+        ));
+        assert!(app.apply_room_axis_structural_locally(&p_ins_cols, false, "撤销插入列"));
+        assert!(app.doc.calc.deps_built, "Undo InsertCols must preserve DepGraph");
+        assert_values_match_full_recalc(&app, "after InsertCols undo");
+
+        // 6. Safety fallback: undo patches modifying names/tables/arrays/real pivots or >4,096 restored cells
+        //    must cleanly select `StructuralRecalc::Full`.
+        let mut p_names = p_ins_rows.clone();
+        p_names.undo.names = Some(vec![("X".into(), None, "=1".into())]);
+        assert!(matches!(
+            app.plan_axis_structural_recalc(&p_names, false),
+            crate::StructuralRecalc::Full
+        ));
+        let mut p_pivots = p_ins_rows.clone();
+        p_pivots.undo.pivots = Some(Box::new(sheetcore::axis_structural_sync::PortablePivotsUndo {
+            models: Vec::new(),
+            removed_parts: vec!["xl/pivotTables/pivotTable1.xml".into()],
+            shifts: Vec::new(),
+        }));
+        assert!(matches!(
+            app.plan_axis_structural_recalc(&p_pivots, false),
+            crate::StructuralRecalc::Full
+        ));
+        let mut p_huge_undo = p_del_rows.clone();
+        let sample_cell = p_huge_undo.undo.restored_cells[0].clone();
+        while p_huge_undo.undo.restored_cells.len() <= 4_096 {
+            p_huge_undo.undo.restored_cells.push(sample_cell.clone());
+        }
+        assert!(matches!(
+            app.plan_axis_structural_recalc(&p_huge_undo, false),
+            crate::StructuralRecalc::Full
+        ));
+
+        // 7. Large workbook (> 2,000 cells, <= 2,000 affected formulas): incremental StructuralRecalc
+        //    MUST keep `deps_built == true`, `!tasks.needs_full`, and populate `dirty_recalc_seeds`
+        //    instead of wiping DepGraph and triggering a full recalc!
+        let mut large = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        for r in 0..2_500u32 {
+            large.wb.sheets[0].set(r, 0, num_cell((r + 1) as f64));
+        }
+        for r in 0..20u32 {
+            large.wb.sheets[0].set(r, 1, formula_cell(&format!("=A{}*3", r + 1)));
+        }
+        large.wb.sheets[0].set(0, 2, formula_cell("=SUM(A1:A2500)"));
+        sheetcore::formula::recalc_all(&mut large.wb);
+        large.doc.calc.deps =
+            std::sync::Arc::new(sheetcore::formula::deps::Deps::build_after_recalc(&large.wb));
+        large.doc.calc.deps_built = true;
+        large.doc.calc.deps_pending = false;
+
+        let p_large_ins =
+            AxisStructuralPatch::prepare(&large.wb, 0, Structural::InsertRows { at: 5, n: 2 })
+                .unwrap();
+        assert!(matches!(
+            large.plan_axis_structural_recalc(&p_large_ins, true),
+            crate::StructuralRecalc::Local(_)
+        ));
+        assert!(large.apply_room_axis_structural_locally(&p_large_ins, true, "插入行"));
+        assert!(
+            large.doc.calc.deps_built,
+            "large workbook InsertRows with <=2000 affected formulas must NOT wipe DepGraph"
+        );
+        assert!(!large.doc.calc.deps_pending);
+        assert!(
+            !large.tasks.needs_full,
+            "large workbook incremental structural recalc must queue dirty_recalc_seeds instead of needs_full"
+        );
+        assert!(!large.tasks.dirty_recalc_seeds.is_empty());
+        let seeds: Vec<_> = large.tasks.dirty_recalc_seeds.iter().copied().collect();
+        sheetcore::formula::recalc_dirty(&mut large.wb, &large.doc.calc.deps, &seeds);
+        let mut expected_large = large.wb.clone();
+        sheetcore::formula::recalc_all(&mut expected_large);
+        assert_eq!(large.wb.sheets[0].value(0, 2), expected_large.sheets[0].value(0, 2));
+        for r in 0..25u32 {
+            assert_eq!(
+                large.wb.sheets[0].value(r, 1),
+                expected_large.sheets[0].value(r, 1),
+                "large workbook formula mismatch at row {r}"
+            );
+        }
     }
 }
