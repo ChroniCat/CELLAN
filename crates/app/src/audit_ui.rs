@@ -166,11 +166,10 @@ impl DirtyCellAuthors {
     /// overlay layer backed by `base` when a background save or undo snapshot shares the `Arc`.
     pub(crate) fn fork_or_mut(slot: &mut Arc<Self>) -> &mut Self {
         if Arc::strong_count(slot) > 1 && !slot.is_empty() {
-            let frozen_base = if slot.cells.is_empty() {
-                slot.base.clone()
-            } else {
-                Some(Arc::clone(slot))
-            };
+            // Always wrap `slot` itself (even when `slot.cells.is_empty() && slot.base.is_some()`)
+            // so `slot.id` stays in the overlay chain and `detach_committed_snapshot(slot, id)`
+            // always finds and drops the exact committed snapshot on save completion.
+            let frozen_base = Some(Arc::clone(slot));
             *slot = Arc::new(Self {
                 id: next_dirty_cell_authors_id(),
                 authors: Arc::new(Vec::new()),
@@ -1476,6 +1475,7 @@ pub(crate) fn into_audit_baseline_arc(wb: Workbook) -> Arc<Workbook> {
     stripped.sheets = wb.sheets;
     stripped.date_system = wb.date_system;
     stripped.protection = wb.protection;
+    stripped.encryption = wb.encryption;
     for sh in stripped.sheets.iter_mut() {
         let orig_identity = sh.identity;
         let orig_audit_slot = sh.audit_sheet_idx;
@@ -7651,12 +7651,58 @@ mod tests {
         wb.audit.log = Some(Arc::new(init_log));
 
         // 1. `into_audit_baseline_arc` strips heavy non-audit fields (styles/base_package/etc.)
-        //    while preserving exact `workbook_state_hash` parity.
+        //    while preserving exact `workbook_state_hash` and `encryption` metadata parity
+        //    (no bogus "设置工作簿打开密码" diff entries on encrypted audited workbooks).
+        wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+            password: "secret".into(),
+            spin: 100_000,
+        });
         let orig_hash = sheetcore::audit::workbook_state_hash(&wb);
         let stripped_base = into_audit_baseline_arc(wb.clone());
         assert_eq!(sheetcore::audit::workbook_state_hash(&stripped_base), orig_hash);
         assert!(stripped_base.base_package.is_none());
         assert!(stripped_base.sheets[0].styles.is_empty());
+        assert!(stripped_base.encryption.is_some());
+        let enc_diff = sheetcore::audit::compute_net_diff(
+            &stripped_base,
+            &wb,
+            &host_author,
+            &HashMap::new(),
+            &[],
+        );
+        assert!(
+            enc_diff.bulk_ops.is_empty() && enc_diff.is_empty(),
+            "encrypted workbook baseline must emit 0 spurious password-change audit ops, got {:?}",
+            enc_diff.bulk_ops
+        );
+        wb.encryption = None;
+
+        // 1b. Empty top layer + non-empty `base` MUST preserve `slot.id` across `fork_or_mut`
+        //     so `detach_committed_snapshot` still finds and drops the committed base in O(1).
+        {
+            let mut layered = Arc::new(DirtyCellAuthors::default());
+            DirtyCellAuthors::fork_or_mut(&mut layered).insert((sid, 0, 0), &guest_author);
+            let _hold_first = Arc::clone(&layered);
+            DirtyCellAuthors::fork_or_mut(&mut layered).insert((sid, 0, 1), &host_author);
+            // Empty top layer while retaining `base` (e.g. post-`retain` or post-structural shift).
+            Arc::make_mut(&mut layered).cells.clear();
+            Arc::make_mut(&mut layered).author_counts.clear();
+            assert!(layered.has_base() && layered.top_layer_len() == 0 && !layered.is_empty());
+            let save_hold = Arc::clone(&layered);
+            let saved_id = save_hold.id();
+            DirtyCellAuthors::fork_or_mut(&mut layered).insert((sid, 0, 2), &guest_author);
+            drop(save_hold);
+            assert!(
+                !DirtyCellAuthors::detach_committed_snapshot(&mut layered, saved_id),
+                "concurrent edit on top layer must remain after detaching committed id"
+            );
+            assert!(
+                !layered.has_base(),
+                "committed base with empty top layer must be detached cleanly by saved_id"
+            );
+            assert_eq!(layered.len(), 1);
+            assert_eq!(layered.get(&(sid, 0, 2)), Some(&guest_author));
+        }
 
         let mut audit_state = DocAuditState {
             baseline: Some(Arc::clone(&stripped_base)),

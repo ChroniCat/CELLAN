@@ -1174,7 +1174,10 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                     .tasks
                     .save_bg_adopted_gen_bumps
                     .saturating_add(gen_bumped);
-            } else {
+            } else if matches!(
+                outcome,
+                ApplyOutcome::FullySynced | ApplyOutcome::PartialUntaintedAdopted
+            ) {
                 ctx.tasks.save_superseded_by_bg_recalc = true;
                 mark_save_concurrent_overflow(ctx.tasks);
             }
