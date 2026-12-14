@@ -286,7 +286,16 @@ try {
         "xlsx::tests::sweep_stale_saving_files_throttles_consecutive_clean_saves_and_runs_on_force_or_error",
         "document_sign::replacement_tests::distinct_target_paths_do_not_serialize_on_commit_lock",
         "document_sign::replacement_tests::same_path_commits_serialize_and_conflict_skips_recovery_tempdir",
-        "document_sign::replacement_tests::replace_error_without_previous_preserves_original_and_cleans_recovery_dir")
+        "document_sign::replacement_tests::replace_error_without_previous_preserves_original_and_cleans_recovery_dir",
+        "crypto::tests::autosave_budget_caps_crypto_parallel_workers_and_roundtrips_payload",
+        "xlsx::delta::tests::default_uncustom_row_height_preserves_clean_shell_while_non_default_disables_it",
+        "xlsx::delta::tests::derived_style_map_keeps_parallel_high_dirty_fast_path_and_vendor_xf_isolation",
+        "xlsx::tests::pure_value_save_on_realistic_excel_skips_spurious_layout_and_manual_hidden_rewrites",
+        "xlsx::tests::insert_and_delete_rows_preserve_non_canonical_xfs_fold_cf_and_keep_next_bold_on_delta",
+        "xlsx::tests::cf_dv_and_note_only_edits_use_single_pass_delta_and_preserve_clean_shell",
+        "xlsx::tests::encrypted_delta_with_table_and_chart_stays_in_memory_and_cross_vol_stream_hashes",
+        "xlsx::tests::adopt_document_reconciles_large_cleared_and_style_edits_with_concurrent_edits",
+        "xlsx::tests::layout_and_note_edit_with_table_deletion_commits_stage_without_dangling_table_parts")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -1154,7 +1163,18 @@ try {
         "doc_io::save::p2_sched_tests::check_save_host_skips_probes_for_active_host_caches_stale_dead_and_blocks_external_takeover",
         "session_lock::tests::pending_write_path_key_normalizes_separators_case_and_verbatim_prefixes",
         "document_tests::autosave_stress_tests::wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges",
-        "document_tests::autosave_stress_tests::five_shared_tabs_continuous_edits_fair_autosave_drain_and_audit_mode")
+        "document_tests::autosave_stress_tests::five_shared_tabs_continuous_edits_fair_autosave_drain_and_audit_mode",
+        "collab_session::tests::shared_record_metadata_and_axis_styles_keep_granular_unsynced_isolation",
+        "collaboration::events::ux_safety_collab_tests::guest_remote_style_axis_merge_filter_note_visibility_and_styled_sort_clear_dirty_on_host_save",
+        "collaboration::events::ux_safety_collab_tests::guest_local_delegated_style_axis_merge_painter_and_mixed_batch_clear_dirty_after_host_save_while_local_only_stays_dirty",
+        "backup_center::stagger_tests::tick_timed_backups_skips_unedited_loaded_tabs_and_autosave_cooldown_covered_tabs",
+        "recovery::panel::stagger_tests::tick_recovery_skips_healthy_autosave_saved_tabs_and_protects_fallback_cases",
+        "document_tasks::partial_calc_tests::autosave_insave_recalc_and_audit_hash_run_below_normal_while_manual_save_runs_full_speed",
+        "document_tasks::partial_calc_tests::first_save_receipt_with_empty_retired_baselines_is_offloaded_to_disposal_worker",
+        "recalc_sched::tests::post_recalc_save_io_phase_unblocks_bg_recalc_adoption_for_both_clean_and_concurrent_edits",
+        "audit_ui::tests::audit_save_completion_detaches_large_dirty_cell_authors_in_o1_avoids_ui_clone_and_strips_baseline",
+        "audit_ui::tests::audit_sync_verifier_shares_single_process_worker_and_collects_heap_across_multiple_tabs",
+        "net::integrity_tests::host_audit_sync_senders_share_single_process_worker_and_collect_heap_across_rooms")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
