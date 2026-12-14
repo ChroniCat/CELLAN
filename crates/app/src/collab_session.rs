@@ -689,12 +689,15 @@ pub(crate) fn workbook_mutation_fingerprint(
         u64::from(wb.dirty)
             | (u64::from(wb.precision_as_displayed) << 1)
             | (u64::from(wb.calc_iterate) << 2)
-            | (u64::from(wb.calc_manual) << 3),
+            | (u64::from(wb.calc_manual) << 3)
+            | (u64::from(wb.date_system.is_1904()) << 4),
     );
     mix(&mut h, peer_clock);
     mix(&mut h, applied_seq);
     mix(&mut h, last_struct_rev as u64);
     mix(&mut h, wb.styles.len() as u64);
+    mix(&mut h, wb.cell_images.len() as u64);
+    mix(&mut h, wb.cell_image_catalog.len() as u64);
     mix(&mut h, wb.biff8_row_ops.len() as u64);
     mix(&mut h, wb.sources.len() as u64);
     mix(&mut h, wb.names.len() as u64);
@@ -739,6 +742,8 @@ pub(crate) fn workbook_mutation_fingerprint(
         mix(&mut h, sh.hyperlinks.len() as u64);
         mix(&mut h, sh.ignored_errors.len() as u64);
         mix(&mut h, sh.dynamic_formula_declarations().len() as u64);
+        mix(&mut h, sh.spilled.len() as u64);
+        mix(&mut h, sh.spill_shapes.len() as u64);
         mix(&mut h, sh.arrays.len() as u64);
         for &(anchor, rect) in &sh.arrays {
             mix(&mut h, (u64::from(anchor.row) << 32) | u64::from(anchor.col));
@@ -771,7 +776,11 @@ pub(crate) fn workbook_mutation_fingerprint(
                 | (u64::from(p.can(ProtOp::InsertRows)) << 1)
                 | (u64::from(p.can(ProtOp::DeleteRows)) << 2)
                 | (u64::from(p.can(ProtOp::InsertColumns)) << 3)
-                | (u64::from(p.can(ProtOp::DeleteColumns)) << 4);
+                | (u64::from(p.can(ProtOp::DeleteColumns)) << 4)
+                | (u64::from(p.can(ProtOp::Sort)) << 5)
+                | (u64::from(p.can(ProtOp::FormatCells)) << 6)
+                | (u64::from(p.can(ProtOp::FormatColumns)) << 7)
+                | (u64::from(p.can(ProtOp::EditObjects)) << 8);
             mix(&mut h, pbits);
         }
         mix(&mut h, sh.cf.blocks.len() as u64);
@@ -824,15 +833,19 @@ pub(crate) fn workbook_mutation_fingerprint(
     h
 }
 
-/// Single-slot Host-local cache for a just-prepared `RoomTxPatch::AxisStructural`,
+/// Single-slot Host-local cache for a just-prepared or just-validated `RoomTxPatch`
+/// (`AxisStructural` Forward/Undo/Redo and `ConditionalPaste` Forward/Undo/Redo),
 /// stored per-document inside `ShiftIntro` (M9 bounded = 1 slot per doc).
 ///
-/// Reused only when the immediate loopback `NetEvent::CheckRoomTx` comes from the same
-/// Host site with the exact same `Arc<RoomTxPatch>` instance, matching `doc_uid`,
-/// `doc_gen`, `coord_epoch`, and `sheet_revs_fingerprint`, and passes live CAS `ap.matches`.
-pub(crate) struct HostPreparedAxisStructuralCache {
+/// Reused only when the immediate loopback `NetEvent::CheckRoomTx` (or inline
+/// `queue_room_paste` self-check) comes from the same site and phase with the exact
+/// same `Arc<RoomTxPatch>` instance and matching `doc_uid`, `doc_gen`, `coord_epoch`,
+/// and `sheet_revs_fingerprint`, proving `wb` is bit-identical to when the patch was
+/// just prepared/validated. Live locks and `deps_pending` are ALWAYS re-checked.
+pub(crate) struct HostValidatedRoomTxCache {
     pub(crate) tx_id: u64,
     pub(crate) site: u32,
+    pub(crate) phase: sheetcore::sync::CellShiftPhase,
     pub(crate) doc_uid: u64,
     pub(crate) doc_gen: u64,
     pub(crate) coord_epoch: u64,
@@ -840,10 +853,11 @@ pub(crate) struct HostPreparedAxisStructuralCache {
     pub(crate) patch: std::sync::Arc<sheetcore::tx::RoomTxPatch>,
 }
 
-impl HostPreparedAxisStructuralCache {
+impl HostValidatedRoomTxCache {
     pub(crate) fn matches_request(
         &self,
         site: u32,
+        phase: sheetcore::sync::CellShiftPhase,
         doc_uid: u64,
         doc_gen: u64,
         coord_epoch: u64,
@@ -852,11 +866,35 @@ impl HostPreparedAxisStructuralCache {
     ) -> bool {
         self.tx_id != 0
             && self.site == site
+            && self.phase == phase
             && self.doc_uid == doc_uid
             && self.doc_gen == doc_gen
             && self.coord_epoch == coord_epoch
             && self.sheet_revs_fingerprint == sheet_revs_fingerprint
             && std::sync::Arc::ptr_eq(&self.patch, incoming)
+    }
+
+    pub(crate) fn matches_ptr(
+        &self,
+        site: u32,
+        phase: sheetcore::sync::CellShiftPhase,
+        doc_uid: u64,
+        doc_gen: u64,
+        coord_epoch: u64,
+        sheet_revs_fingerprint: u64,
+        incoming: &sheetcore::tx::RoomTxPatch,
+    ) -> bool {
+        self.tx_id != 0
+            && self.site == site
+            && self.phase == phase
+            && self.doc_uid == doc_uid
+            && self.doc_gen == doc_gen
+            && self.coord_epoch == coord_epoch
+            && self.sheet_revs_fingerprint == sheet_revs_fingerprint
+            && std::ptr::eq(
+                std::sync::Arc::as_ptr(&self.patch),
+                incoming as *const sheetcore::tx::RoomTxPatch,
+            )
     }
 }
 

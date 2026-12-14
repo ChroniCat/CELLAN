@@ -1198,16 +1198,17 @@ impl SheetApp {
     ) -> Option<u64> {
         let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) else { return None };
         let sh = self.wb.sheet(sheet);
+        let reader = SortBroadcastReader::new(sh);
         let blank = sheetcore::Cell::default();
         let (hint_lo, _) = cells.size_hint();
         let mut ops = Vec::with_capacity(hint_lo);
         let mut styles = crate::net_sort::SortStyles::new();
         let mut sid_to_palette: Vec<u32> = vec![u32::MAX; self.wb.styles.len().max(1)];
         for (r,c,style) in cells {
-            let cell = sh.authored_input(r, c);
+            let cell = reader.authored_cell(r, c);
             ops.push(peer.local_set_shared(sheet, r, c, cell.as_deref().unwrap_or(&blank)));
             if style {
-                let sid = sh.style_of(r, c);
+                let sid = reader.style_id(r, c);
                 let sid_idx = sid as usize;
                 if sid_idx >= sid_to_palette.len() {
                     sid_to_palette.resize(sid_idx + 1, u32::MAX);
@@ -1583,8 +1584,23 @@ impl SheetApp {
             return;
         }
         let Ok(id) = getrandom::u64() else { self.status = "无法创建协作事务，请重试".into(); return; };
-        self.queue_room_paste(id, CellShiftPhase::Forward,
-            std::sync::Arc::new(RoomTxPatch::ConditionalPaste(patch)), None);
+        let can_precache = self.net.is_some()
+            && !operation.uses_sort_formatting()
+            && self.wb.sheets.iter().all(|s| s.spilled.is_empty())
+            && patch.image_assets().next().is_none();
+        let host_submit_now = self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.hosting && n.is_live() && !self.doc.collab.room_lost)
+            && self.doc.collab.shift_intro.conditional_queue.is_empty();
+        let patch_arc = std::sync::Arc::new(RoomTxPatch::ConditionalPaste(patch));
+        if can_precache {
+            self.precache_fresh_reorder_paste(id, &patch_arc);
+        }
+        let queued = self.queue_room_paste(id, CellShiftPhase::Forward, patch_arc, None);
+        if !(can_precache && queued && host_submit_now) {
+            self.clear_host_validated_room_tx_cache();
+        }
     }
 
     fn finish_reorder(
@@ -1612,28 +1628,30 @@ impl SheetApp {
                 changes.apply(sheet);
             }
             let mut recalc_keys = Vec::new();
-            let mut declaration_changed = false;
+            let mut force_full = false;
             for d in &changes.deltas {
                 if d.dynamic.is_some_and(|(before, after)| before != after) {
-                    declaration_changed = true;
+                    force_full = true;
                     break;
                 }
                 if !d.before.same_input(&d.after) || d.before.value != d.after.value {
+                    if self.wb.precision_as_displayed
+                        || recalc_keys.len() >= crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS
+                    {
+                        force_full = true;
+                        break;
+                    }
                     recalc_keys.push((d.sheet, d.row, d.col));
                 }
             }
-            let recalc = if declaration_changed {
+            let recalc = if force_full {
                 sheetcore::tx::RecalcScope::Full
             } else if recalc_keys.is_empty() {
                 sheetcore::tx::RecalcScope::None
-            } else if !self.wb.precision_as_displayed
-                && recalc_keys.len() <= crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS
-            {
+            } else {
                 recalc_keys.sort_unstable();
                 recalc_keys.dedup();
                 sheetcore::tx::RecalcScope::Cells(recalc_keys)
-            } else {
-                sheetcore::tx::RecalcScope::Full
             };
             self.finish_post_mutation_effects(
                 &recalc,
@@ -1684,6 +1702,48 @@ impl SheetApp {
             self.tasks.last_edit = Some(std::time::Instant::now());
         }
         self.status = message;
+    }
+}
+
+/// Fast per-sheet reader hoisted outside the 1.2M-cell `broadcast_line_permutation` loop
+/// so empty-spill / empty-axis-style sheets skip per-cell `HashSet` and `BTreeMap` probes
+/// while preserving exact `authored_input` / `style_of` semantics.
+struct SortBroadcastReader<'a> {
+    sh: &'a Sheet,
+    has_spilled: bool,
+    has_axis_styles: bool,
+}
+
+impl<'a> SortBroadcastReader<'a> {
+    #[inline]
+    fn new(sh: &'a Sheet) -> Self {
+        Self {
+            sh,
+            has_spilled: !sh.spilled.is_empty(),
+            has_axis_styles: !sh.row_styles.is_empty() || !sh.col_styles.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn authored_cell(&self, r: u32, c: u32) -> Option<std::borrow::Cow<'a, sheetcore::Cell>> {
+        if self.has_spilled {
+            self.sh.authored_input(r, c)
+        } else {
+            self.sh.get(r, c)
+        }
+    }
+
+    #[inline]
+    fn style_id(&self, r: u32, c: u32) -> u16 {
+        if self.has_axis_styles {
+            self.sh.style_of(r, c)
+        } else {
+            self.sh
+                .styles
+                .get(&sheetcore::CellRef::new(r, c))
+                .copied()
+                .unwrap_or(0)
+        }
     }
 }
 

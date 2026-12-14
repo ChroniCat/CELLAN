@@ -234,6 +234,12 @@ pub enum TxIntent {
         patch: Arc<AxisStructuralPatch>,
         forward: bool,
     },
+    /// Apply a host-committed collaborative [`RoomTxPatch::AxisStructural`] atomically through
+    /// `WorkbookTx` without cloning the underlying patch or repeating `can_install`.
+    CommittedRoomAxisStructural {
+        patch: Arc<RoomTxPatch>,
+        forward: bool,
+    },
     /// Offline Data Subtotal create / replace / nested / remove transaction (1-step undoable).
     Subtotal(SubtotalIntent),
     /// Apply a host-committed collaborative [`SubtotalPatch`] atomically through `WorkbookTx`.
@@ -348,6 +354,10 @@ impl TxIntent {
         Self::AxisStructuralPatch { patch, forward }
     }
 
+    pub fn from_committed_room_axis_structural(patch: Arc<RoomTxPatch>, forward: bool) -> Self {
+        Self::CommittedRoomAxisStructural { patch, forward }
+    }
+
     pub fn from_subtotal(intent: SubtotalIntent) -> Self {
         Self::Subtotal(intent)
     }
@@ -422,6 +432,7 @@ impl TxIntent {
             Self::DeleteRowIntervals { .. } => "批量删除行".into(),
             Self::ApplyDeleteRowIntervalsPatch { patch } => patch.label().into(),
             Self::AxisStructuralPatch { patch, .. } => patch.label().into(),
+            Self::CommittedRoomAxisStructural { patch, .. } => patch.label().into(),
             Self::Subtotal(intent) => intent.default_label().into(),
             Self::ApplySubtotalPatch { patch, .. } => patch.label().into(),
         }
@@ -933,6 +944,7 @@ impl TxPatch {
             TxIntent::AxisStructuralPatch { patch, .. } => {
                 Some(Self::AxisStructural((**patch).clone()))
             }
+            TxIntent::CommittedRoomAxisStructural { patch, .. } => Some(patch.to_tx_patch()),
             TxIntent::Subtotal(intent) => SubtotalPatch::prepare(wb, intent)
                 .ok()
                 .map(Self::Subtotal),
@@ -1782,7 +1794,10 @@ impl TxCommit {
 
     /// Returns `true` when this commit produced no actual data, style, metadata, or undoable change.
     pub fn is_noop(&self) -> bool {
-        self.delta.is_empty() && self.changes.is_empty() && self.collab_sync.is_empty()
+        self.delta.is_empty()
+            && self.changes.is_empty()
+            && self.collab_sync.is_empty()
+            && !self.effects.structural
     }
 
     /// Returns `true` when this commit should be pushed onto the local user's [`UndoStack`].
@@ -1968,24 +1983,6 @@ impl Workbook {
             return (0, Vec::new(), Vec::new());
         }
 
-        // Pre-intern only palette styles actually referenced by `style_entries`, once per unique style.
-        let mut palette_sids: Vec<Option<u16>> = vec![None; style_palette.len()];
-        let mut resolved_styles: Vec<(u32, u32, u16)> = Vec::with_capacity(style_entries.len());
-        for &(r, c, pidx) in style_entries {
-            let Some(slot) = palette_sids.get_mut(pidx as usize) else {
-                continue;
-            };
-            let sid = match *slot {
-                Some(id) => id,
-                None => {
-                    let id = self.styles.intern((*style_palette[pidx as usize]).clone());
-                    *slot = Some(id);
-                    id
-                }
-            };
-            resolved_styles.push((r, c, sid));
-        }
-
         let sh = &mut self.sheets[sheet];
         let mut changes = 0usize;
         let mut sample = Vec::with_capacity(max_sample.min(ops.len()));
@@ -2026,9 +2023,22 @@ impl Workbook {
                 changes += 1;
             }
         } else {
+            // Single pass over `ops`: gather revision sample, recalc seeds, row bounds, and
+            // per-column buckets with inline monotonic-row tracking (avoids 2 extra full scans
+            // over `ops` and avoids scanning sorted columns with `windows(2)`).
             let mut sample_seen: std::collections::HashMap<(u32, u32), usize> =
                 std::collections::HashMap::new();
-            for op in ops {
+            let mut min_row = u32::MAX;
+            let mut max_row = 0u32;
+            let mut valid_count = 0usize;
+            const DIRECT_COLS: usize = 1_024;
+            let mut direct_slot = [u16::MAX; DIRECT_COLS];
+            let mut col_buckets: Vec<(u32, Vec<(u32, usize)>, u32, bool)> = Vec::new();
+            let mut high_cols: std::collections::BTreeMap<u32, usize> =
+                std::collections::BTreeMap::new();
+            let init_cap = if ops.len() >= 8_192 { 256 } else { 0 };
+
+            for (idx, op) in ops.iter().enumerate() {
                 if sample.len() < max_sample {
                     let cell = Cell {
                         value: (&op.value).into(),
@@ -2044,7 +2054,7 @@ impl Workbook {
                         crate::revision::Snap::from_cell(&old)
                     };
                     let after = crate::revision::Snap::from_cell(&cell);
-                    let idx = sample.len();
+                    let sidx = sample.len();
                     sample.push(crate::revision::Change {
                         r: op.row,
                         c: op.col,
@@ -2054,58 +2064,49 @@ impl Workbook {
                         after_style: None,
                     });
                     if op.row < MAX_ROWS && op.col < MAX_COLS {
-                        sample_seen.insert((op.row, op.col), idx);
+                        sample_seen.insert((op.row, op.col), sidx);
                     }
                 }
                 if changes < max_seeds {
                     seeds.push((sheet, op.row, op.col));
                 }
                 changes += 1;
-            }
 
-            let mut min_row = u32::MAX;
-            let mut max_row = 0u32;
-            let mut min_col = u32::MAX;
-            let mut max_col = 0u32;
-            let mut valid_count = 0usize;
-            for op in ops {
                 if op.row < MAX_ROWS && op.col < MAX_COLS {
                     min_row = min_row.min(op.row);
                     max_row = max_row.max(op.row);
-                    min_col = min_col.min(op.col);
-                    max_col = max_col.max(op.col);
                     valid_count += 1;
+                    let c = op.col as usize;
+                    let slot = if c < DIRECT_COLS {
+                        let existing = direct_slot[c];
+                        if existing != u16::MAX {
+                            existing as usize
+                        } else {
+                            let s = col_buckets.len();
+                            direct_slot[c] = s as u16;
+                            col_buckets.push((op.col, Vec::with_capacity(init_cap), 0, true));
+                            s
+                        }
+                    } else {
+                        *high_cols.entry(op.col).or_insert_with(|| {
+                            let s = col_buckets.len();
+                            col_buckets.push((op.col, Vec::with_capacity(init_cap), 0, true));
+                            s
+                        })
+                    };
+                    let bucket = &mut col_buckets[slot];
+                    if op.row < bucket.2 {
+                        bucket.3 = false;
+                    }
+                    bucket.2 = op.row;
+                    bucket.1.push((op.row, idx));
                 }
             }
 
             if valid_count > 0 {
-                let mut col_buckets: Vec<(u32, Vec<(u32, usize)>)> =
-                    if (max_col - min_col) < 1_024 {
-                        let width = (max_col - min_col + 1) as usize;
-                        let mut dense: Vec<Vec<(u32, usize)>> = vec![Vec::new(); width];
-                        for (idx, op) in ops.iter().enumerate() {
-                            if op.row < MAX_ROWS && op.col < MAX_COLS {
-                                dense[(op.col - min_col) as usize].push((op.row, idx));
-                            }
-                        }
-                        dense
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(i, v)| (!v.is_empty()).then_some((min_col + i as u32, v)))
-                            .collect()
-                    } else {
-                        let mut map: std::collections::BTreeMap<u32, Vec<(u32, usize)>> =
-                            std::collections::BTreeMap::new();
-                        for (idx, op) in ops.iter().enumerate() {
-                            if op.row < MAX_ROWS && op.col < MAX_COLS {
-                                map.entry(op.col).or_default().push((op.row, idx));
-                            }
-                        }
-                        map.into_iter().collect()
-                    };
-
-                for (_, entries) in &mut col_buckets {
-                    if !entries.windows(2).all(|w| w[0].0 <= w[1].0) {
+                col_buckets.sort_unstable_by_key(|b| b.0);
+                for (_, entries, _, is_sorted) in &mut col_buckets {
+                    if !*is_sorted {
                         entries.sort_by_key(|&(r, _)| r);
                     }
                 }
@@ -2426,7 +2427,7 @@ impl Workbook {
                             if i >= col_buckets.len() {
                                 break;
                             }
-                            let (col, ref entries) = col_buckets[i];
+                            let (col, ref entries, _, _) = col_buckets[i];
                             let res = build_col(col, entries);
                             *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                         });
@@ -2437,7 +2438,7 @@ impl Workbook {
                     } else {
                         col_buckets
                             .iter()
-                            .map(|(col, entries)| build_col(*col, entries))
+                            .map(|(col, entries, _, _)| build_col(*col, entries))
                             .collect()
                     };
 
@@ -2459,178 +2460,210 @@ impl Workbook {
             }
         }
 
-        // Apply styles: small batches go through `set_style`, large batches install column pages
-        // in parallel with a single `display_style_revision` bump.
-        if resolved_styles.len() <= 256 {
-            for &(r, c, sid) in &resolved_styles {
-                sh.set_style(r, c, sid);
-            }
-        } else {
-            let mut min_col = u32::MAX;
-            let mut max_col = 0u32;
-            let mut valid_styles = 0usize;
-            for &(r, c, _) in &resolved_styles {
-                if r < MAX_ROWS && c < MAX_COLS {
-                    min_col = min_col.min(c);
-                    max_col = max_col.max(c);
-                    valid_styles += 1;
-                }
-            }
-
-            if valid_styles > 0 {
-                let mut style_buckets: Vec<(u32, Vec<(u32, u16)>)> =
-                    if (max_col - min_col) < 1_024 {
-                        let width = (max_col - min_col + 1) as usize;
-                        let mut dense: Vec<Vec<(u32, u16)>> = vec![Vec::new(); width];
-                        for &(r, c, sid) in &resolved_styles {
-                            if r < MAX_ROWS && c < MAX_COLS {
-                                dense[(c - min_col) as usize].push((r, sid));
-                            }
-                        }
-                        dense
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(i, v)| (!v.is_empty()).then_some((min_col + i as u32, v)))
-                            .collect()
-                    } else {
-                        let mut map: std::collections::BTreeMap<u32, Vec<(u32, u16)>> =
-                            std::collections::BTreeMap::new();
-                        for &(r, c, sid) in &resolved_styles {
-                            if r < MAX_ROWS && c < MAX_COLS {
-                                map.entry(c).or_default().push((r, sid));
-                            }
-                        }
-                        map.into_iter().collect()
+        // Apply styles: resolve palette -> style_id lazily in a single pass directly into
+        // `set_style` (small batches) or per-column buckets (large batches, avoiding an
+        // intermediate `resolved_styles` Vec and 3 extra scans).
+        if !style_entries.is_empty() {
+            let mut palette_sids: Vec<Option<u16>> = vec![None; style_palette.len()];
+            let styles_table = &mut self.styles;
+            let sh = &mut self.sheets[sheet];
+            if style_entries.len() <= 256 {
+                for &(r, c, pidx) in style_entries {
+                    let Some(slot) = palette_sids.get_mut(pidx as usize) else {
+                        continue;
                     };
+                    let sid = match *slot {
+                        Some(id) => id,
+                        None => {
+                            let id = styles_table.intern((*style_palette[pidx as usize]).clone());
+                            *slot = Some(id);
+                            id
+                        }
+                    };
+                    sh.set_style(r, c, sid);
+                }
+            } else {
+                const DIRECT_COLS: usize = 1_024;
+                let mut direct_slot = [u16::MAX; DIRECT_COLS];
+                let mut style_buckets: Vec<(u32, Vec<(u32, u16)>, u32, bool)> = Vec::new();
+                let mut high_cols: std::collections::BTreeMap<u32, usize> =
+                    std::collections::BTreeMap::new();
+                let mut valid_styles = 0usize;
+                let init_cap = if style_entries.len() >= 8_192 { 256 } else { 0 };
 
-                for (_, entries) in &mut style_buckets {
-                    if !entries.windows(2).all(|w| w[0].0 <= w[1].0) {
-                        entries.sort_by_key(|&(r, _)| r);
+                for &(r, c, pidx) in style_entries {
+                    if r >= MAX_ROWS || c >= MAX_COLS {
+                        continue;
                     }
+                    let Some(slot) = palette_sids.get_mut(pidx as usize) else {
+                        continue;
+                    };
+                    let sid = match *slot {
+                        Some(id) => id,
+                        None => {
+                            let id = styles_table.intern((*style_palette[pidx as usize]).clone());
+                            *slot = Some(id);
+                            id
+                        }
+                    };
+                    valid_styles += 1;
+                    let cu = c as usize;
+                    let bslot = if cu < DIRECT_COLS {
+                        let existing = direct_slot[cu];
+                        if existing != u16::MAX {
+                            existing as usize
+                        } else {
+                            let s = style_buckets.len();
+                            direct_slot[cu] = s as u16;
+                            style_buckets.push((c, Vec::with_capacity(init_cap), 0, true));
+                            s
+                        }
+                    } else {
+                        *high_cols.entry(c).or_insert_with(|| {
+                            let s = style_buckets.len();
+                            style_buckets.push((c, Vec::with_capacity(init_cap), 0, true));
+                            s
+                        })
+                    };
+                    let bucket = &mut style_buckets[bslot];
+                    if r < bucket.2 {
+                        bucket.3 = false;
+                    }
+                    bucket.2 = r;
+                    bucket.1.push((r, sid));
                 }
 
-                let styles_ref = &sh.styles;
-                let row_styles_ref = &sh.row_styles;
-                let col_styles_ref = &sh.col_styles;
-                let has_row_styles = !row_styles_ref.is_empty();
-
-                type StyleColBuild = (
-                    u32,
-                    u32,
-                    Vec<Option<Arc<StyleColumn>>>,
-                    Vec<(u32, [u64; 4])>,
-                    bool,
-                );
-
-                let build_style_col = |col: u32, entries: &[(u32, u16)]| -> StyleColBuild {
-                    let p_lo = entries[0].0 / PAGE_ROWS;
-                    let p_hi = entries[entries.len() - 1].0 / PAGE_ROWS;
-                    let n_pages = (p_hi - p_lo + 1) as usize;
-                    let has_col_style = col_styles_ref.contains_key(&col);
-                    let mut slabs = Vec::with_capacity(n_pages);
-                    let mut edits = Vec::new();
-                    let mut col_changed = false;
-                    let mut cur = 0usize;
-
-                    for page_idx in 0..n_pages {
-                        let pi = p_lo + page_idx as u32;
-                        let start = cur;
-                        while cur < entries.len() && entries[cur].0 / PAGE_ROWS == pi {
-                            cur += 1;
+                if valid_styles > 0 {
+                    style_buckets.sort_unstable_by_key(|b| b.0);
+                    for (_, entries, _, is_sorted) in &mut style_buckets {
+                        if !*is_sorted {
+                            entries.sort_by_key(|&(r, _)| r);
                         }
-                        let page_entries = &entries[start..cur];
-                        let old_sc = styles_ref.page_col(pi, col);
-                        if page_entries.is_empty() {
-                            slabs.push(old_sc.cloned());
-                            continue;
-                        }
+                    }
 
-                        let mut dense = [None::<u16>; PAGE_ROWS as usize];
-                        if let Some(osc) = old_sc {
-                            if osc.is_uniform() {
-                                dense.fill(osc.get(0).copied());
-                            } else {
-                                let mask = osc.row_mask();
-                                for w in 0..4 {
-                                    let mut bits = mask[w];
-                                    while bits != 0 {
-                                        let tz = bits.trailing_zeros() as usize;
-                                        bits &= bits - 1;
-                                        let r = w * 64 + tz;
-                                        dense[r] = osc.get(r as u32).copied();
+                    let styles_ref = &sh.styles;
+                    let row_styles_ref = &sh.row_styles;
+                    let col_styles_ref = &sh.col_styles;
+                    let has_row_styles = !row_styles_ref.is_empty();
+
+                    type StyleColBuild = (
+                        u32,
+                        u32,
+                        Vec<Option<Arc<StyleColumn>>>,
+                        Vec<(u32, [u64; 4])>,
+                        bool,
+                    );
+
+                    let build_style_col = |col: u32, entries: &[(u32, u16)]| -> StyleColBuild {
+                        let p_lo = entries[0].0 / PAGE_ROWS;
+                        let p_hi = entries[entries.len() - 1].0 / PAGE_ROWS;
+                        let n_pages = (p_hi - p_lo + 1) as usize;
+                        let has_col_style = col_styles_ref.contains_key(&col);
+                        let mut slabs = Vec::with_capacity(n_pages);
+                        let mut edits = Vec::new();
+                        let mut col_changed = false;
+                        let mut cur = 0usize;
+
+                        for page_idx in 0..n_pages {
+                            let pi = p_lo + page_idx as u32;
+                            let start = cur;
+                            while cur < entries.len() && entries[cur].0 / PAGE_ROWS == pi {
+                                cur += 1;
+                            }
+                            let page_entries = &entries[start..cur];
+                            let old_sc = styles_ref.page_col(pi, col);
+                            if page_entries.is_empty() {
+                                slabs.push(old_sc.cloned());
+                                continue;
+                            }
+
+                            let mut dense = [None::<u16>; PAGE_ROWS as usize];
+                            if let Some(osc) = old_sc {
+                                if osc.is_uniform() {
+                                    dense.fill(osc.get(0).copied());
+                                } else {
+                                    let mask = osc.row_mask();
+                                    for w in 0..4 {
+                                        let mut bits = mask[w];
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            let r = w * 64 + tz;
+                                            dense[r] = osc.get(r as u32).copied();
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        let mut edit_mask = [0u64; 4];
-                        let mut page_changed = false;
-                        for &(row, sid) in page_entries {
-                            let r_off = (row % PAGE_ROWS) as usize;
-                            let explicit = (sid != 0
-                                || has_col_style
-                                || (has_row_styles && row_styles_ref.contains_key(&row)))
-                            .then_some(sid);
-                            if dense[r_off] != explicit {
-                                dense[r_off] = explicit;
-                                edit_mask[r_off / 64] |= 1u64 << (r_off % 64);
-                                page_changed = true;
+                            let mut edit_mask = [0u64; 4];
+                            let mut page_changed = false;
+                            for &(row, sid) in page_entries {
+                                let r_off = (row % PAGE_ROWS) as usize;
+                                let explicit = (sid != 0
+                                    || has_col_style
+                                    || (has_row_styles && row_styles_ref.contains_key(&row)))
+                                .then_some(sid);
+                                if dense[r_off] != explicit {
+                                    dense[r_off] = explicit;
+                                    edit_mask[r_off / 64] |= 1u64 << (r_off % 64);
+                                    page_changed = true;
+                                }
+                            }
+
+                            if page_changed {
+                                col_changed = true;
+                                slabs.push(StyleColumn::from_dense(&dense));
+                                edits.push((pi, edit_mask));
+                            } else {
+                                slabs.push(old_sc.cloned());
                             }
                         }
 
-                        if page_changed {
-                            col_changed = true;
-                            slabs.push(StyleColumn::from_dense(&dense));
-                            edits.push((pi, edit_mask));
-                        } else {
-                            slabs.push(old_sc.cloned());
-                        }
-                    }
-
-                    (col, p_lo, slabs, edits, col_changed)
-                };
-
-                let style_results: Vec<StyleColBuild> =
-                    if valid_styles >= 4_096 && style_buckets.len() >= 2 {
-                        let n_threads = data_pool::max_workers().min(style_buckets.len());
-                        let slots: Vec<Mutex<Option<StyleColBuild>>> =
-                            (0..style_buckets.len()).map(|_| Mutex::new(None)).collect();
-                        let next_i = AtomicUsize::new(0);
-                        data_pool::run_parallel(n_threads, |_| loop {
-                            let i = next_i.fetch_add(1, AtomicOrdering::Relaxed);
-                            if i >= style_buckets.len() {
-                                break;
-                            }
-                            let (col, ref entries) = style_buckets[i];
-                            let res = build_style_col(col, entries);
-                            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-                        });
-                        slots
-                            .into_iter()
-                            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap())
-                            .collect()
-                    } else {
-                        style_buckets
-                            .iter()
-                            .map(|(col, entries)| build_style_col(*col, entries))
-                            .collect()
+                        (col, p_lo, slabs, edits, col_changed)
                     };
 
-                let mut any_style_changed = false;
-                for (col, p_lo, slabs, edits, changed) in style_results {
-                    if changed {
-                        sh.styles.install_col_pages(col, p_lo, slabs);
-                        for (pi, mask) in edits {
-                            sh.style_edits.or_page_mask(pi, col, mask);
+                    let style_results: Vec<StyleColBuild> =
+                        if valid_styles >= 4_096 && style_buckets.len() >= 2 {
+                            let n_threads = data_pool::max_workers().min(style_buckets.len());
+                            let slots: Vec<Mutex<Option<StyleColBuild>>> =
+                                (0..style_buckets.len()).map(|_| Mutex::new(None)).collect();
+                            let next_i = AtomicUsize::new(0);
+                            data_pool::run_parallel(n_threads, |_| loop {
+                                let i = next_i.fetch_add(1, AtomicOrdering::Relaxed);
+                                if i >= style_buckets.len() {
+                                    break;
+                                }
+                                let (col, ref entries, _, _) = style_buckets[i];
+                                let res = build_style_col(col, entries);
+                                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            });
+                            slots
+                                .into_iter()
+                                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap())
+                                .collect()
+                        } else {
+                            style_buckets
+                                .iter()
+                                .map(|(col, entries, _, _)| build_style_col(*col, entries))
+                                .collect()
+                        };
+
+                    let mut any_style_changed = false;
+                    for (col, p_lo, slabs, edits, changed) in style_results {
+                        if changed {
+                            sh.styles.install_col_pages(col, p_lo, slabs);
+                            for (pi, mask) in edits {
+                                sh.style_edits.or_page_mask(pi, col, mask);
+                            }
+                            any_style_changed = true;
                         }
-                        any_style_changed = true;
                     }
-                }
-                if any_style_changed {
-                    sh.bump_display_style_revision();
-                    if !sh.loading {
-                        sh.edited = true;
-                        sh.styles_dirty = true;
+                    if any_style_changed {
+                        sh.bump_display_style_revision();
+                        if !sh.loading {
+                            sh.edited = true;
+                            sh.styles_dirty = true;
+                        }
                     }
                 }
             }
@@ -2885,6 +2918,12 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::CommittedRoomAxisStructural { patch, .. } => {
+                if !matches!(&**patch, RoomTxPatch::AxisStructural(_)) {
+                    return Err(TxError::CollabRejected);
+                }
+                Ok(())
+            }
             TxIntent::Subtotal(intent) => Self::preflight_subtotal_intent(wb, intent),
             TxIntent::ApplySubtotalPatch { patch, .. } => {
                 if !patch.can_install(wb) {
@@ -3068,6 +3107,9 @@ impl WorkbookTx {
             TxIntent::AxisStructuralPatch { patch, forward } => {
                 Self::execute_axis_structural_patch(wb, patch, forward, label, focus)
             }
+            TxIntent::CommittedRoomAxisStructural { patch, forward } => {
+                Self::execute_committed_room_axis_structural_patch(wb, patch, forward, label, focus)
+            }
             TxIntent::Subtotal(intent) => {
                 Self::execute_subtotal(wb, intent, Some(label), focus).map(|(c, _, _)| c)
             }
@@ -3115,6 +3157,68 @@ impl WorkbookTx {
                 patch: Arc::new(TxPatch::AxisStructural((*patch).clone())),
                 sheet_ids,
                 ownership_conflict: false,
+            },
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: if needs_recalc {
+                    RecalcScope::Full
+                } else {
+                    RecalcScope::None
+                },
+                invalidate_deps: needs_recalc,
+                invalidate_render_caches: true,
+                coord_changed: true,
+                structural: true,
+                detached_sources: false,
+                revision_deltas: Default::default(),
+                touched_sheets,
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::RemoteApplied,
+            by_site: 0,
+        })
+    }
+
+    fn execute_committed_room_axis_structural_patch(
+        wb: &mut Workbook,
+        patch: Arc<RoomTxPatch>,
+        forward: bool,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let RoomTxPatch::AxisStructural(ap) = &*patch else {
+            return Err(TxError::CollabRejected);
+        };
+        let touched_sheets = ap.referenced_sheets();
+        let has_calc_before = !wb.pivots.is_empty()
+            || wb.sheets.iter().any(|s| {
+                s.has_formulas()
+                    || !s.arrays.is_empty()
+                    || !s.spilled.is_empty()
+                    || !s.spill_shapes.is_empty()
+            });
+        // `apply_committed` checks `can_install(wb)` before mutating any state, so a
+        // rejected commit leaves `wb` untouched without duplicating the `can_install` scan.
+        if !ap.apply_committed(wb, forward) {
+            return Err(TxError::CollabRejected);
+        }
+        let has_calc_after = !wb.pivots.is_empty()
+            || wb.sheets.iter().any(|s| {
+                s.has_formulas()
+                    || !s.arrays.is_empty()
+                    || !s.spilled.is_empty()
+                    || !s.spill_shapes.is_empty()
+            });
+        let needs_recalc = has_calc_before || has_calc_after;
+        Ok(TxCommit {
+            label,
+            focus,
+            // RemoteApplied commits never push local undo history (history is recorded once
+            // by the room transaction commit handler), avoiding a full `AxisStructuralPatch` clone.
+            delta: TxDelta::DefinedNames {
+                before: Vec::new(),
+                after: Vec::new(),
             },
             changes: TxChangeSet::default(),
             collab_sync: TxCollabSync::default(),
