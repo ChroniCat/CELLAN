@@ -1994,13 +1994,30 @@ mod stagger_tests {
         let ctx = egui::Context::default();
         let mut host = Box::new(SheetApp::new_with_context(&ctx, None));
         let mut guest = Box::new(SheetApp::new_with_context(&ctx, None));
+        host.app.my_name = "host".into();
+        guest.app.my_name = "guest".into();
         for p in [&mut host, &mut guest] {
             p.app.prefs.autorecover = true;
             p.app.prefs.autorecover_secs = 10;
             p.app.autosave = true;
             p.app.prefs.autosave = true;
-            p.open_path(shared_path.clone());
         }
+        host.open_path(shared_path.clone());
+        let host_dl = Instant::now() + Duration::from_secs(20);
+        loop {
+            host.poll_open();
+            host.poll_net();
+            host.drain_collab_outbox_frame();
+            if host.tasks.open_rx.is_none() && host.net.as_ref().is_some_and(|n| n.hosting) {
+                break;
+            }
+            assert!(
+                Instant::now() < host_dl,
+                "host failed to open and claim shared lock"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        guest.open_path(shared_path.clone());
         let join_dl = Instant::now() + Duration::from_secs(20);
         loop {
             for p in [&mut host, &mut guest] {
