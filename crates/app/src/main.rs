@@ -18583,6 +18583,7 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::ClipCopy { cut } => self.clip_copy(cut, ctx),
             Op::ClipPaste => self.clip_paste(false, None),
             Op::PasteSpecialApply => self.paste_special_apply(ctx),
+            Op::PasteValuesVisible => self.paste_values_visible(ctx),
             Op::PasteAsPicture => self.paste_as_picture(ctx),
             Op::Structural(s) => self.structural(s),
             Op::ShiftCells { insert, shift_left } => self.shift_cells(insert, shift_left),

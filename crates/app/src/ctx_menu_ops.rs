@@ -23,6 +23,7 @@ pub(crate) enum CtxAct {
     Paste,
     PasteSpecial,
     PasteValues,
+    PasteValuesVisible,
     PasteFormulas,
     PasteFormats,
     PasteTranspose,
@@ -574,6 +575,7 @@ pub(crate) fn build_cell_ctx_menu_rows(
                 CtxAct::Cut
                     | CtxAct::Paste
                     | CtxAct::PasteValues
+                    | CtxAct::PasteValuesVisible
                     | CtxAct::PasteFormulas
                     | CtxAct::PasteFormats
                     | CtxAct::PasteTranspose
@@ -617,6 +619,7 @@ pub(crate) fn build_cell_ctx_menu_rows(
             CtxAct::Copy => true,
             CtxAct::Paste
             | CtxAct::PasteValues
+            | CtxAct::PasteValuesVisible
             | CtxAct::PasteFormulas
             | CtxAct::PasteFormats
             | CtxAct::PasteTranspose
@@ -738,7 +741,7 @@ pub(crate) fn build_head_ctx_menu_rows(input: &HeadCtxMenuInput) -> Vec<CtxRow> 
     let apply_act = |act: CtxAct| -> bool {
         match act {
             CtxAct::Copy => true,
-            CtxAct::Paste | CtxAct::PasteSpecial => input.paste_ok,
+            CtxAct::Paste | CtxAct::PasteValuesVisible | CtxAct::PasteSpecial => input.paste_ok,
             CtxAct::HideCols | CtxAct::HideRows => input.can_hide,
             CtxAct::UnhideCols | CtxAct::UnhideRows => input.can_unhide,
             CtxAct::ClearComments => input.del_note_ok,
@@ -834,6 +837,7 @@ pub(crate) enum CtxHostOp {
     ClipCopy { cut: bool },
     ClipPaste,
     PasteSpecialApply,
+    PasteValuesVisible,
     PasteAsPicture,
     Structural(sheetcore::structural::Structural),
     ShiftCells { insert: bool, shift_left: bool },
@@ -927,6 +931,7 @@ pub(crate) fn run_ctx_menu_action(
             }
             host.exec_op(CtxHostOp::PasteSpecialApply, ctx);
         }
+        CtxAct::PasteValuesVisible => host.exec_op(CtxHostOp::PasteValuesVisible, ctx),
         CtxAct::PasteFormulas => {
             {
                 let c = host.ctx_mut();
@@ -1514,6 +1519,9 @@ mod tests {
         assert_eq!(host.cell_sheet.ps_kind, 0);
         assert!(host.cell_sheet.ps_transpose);
         assert_eq!(host.ops.last(), Some(&CtxHostOp::PasteSpecialApply));
+
+        run_ctx_menu_action(&mut host, CtxAct::PasteValuesVisible, 0, &ctx);
+        assert_eq!(host.ops.last(), Some(&CtxHostOp::PasteValuesVisible));
 
         run_ctx_menu_action(&mut host, CtxAct::InsertRows, 0, &ctx);
         assert_eq!(

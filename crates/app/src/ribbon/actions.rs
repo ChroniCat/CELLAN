@@ -70,7 +70,8 @@ impl SheetApp {
             // 按钮的可用性与快捷键共用命令表里的同一个谓词
             // 剪贴板空着时「粘贴」系列灰掉（Excel 行为）；剪切/复制对空单元格也有效，保持可用
             "Paste" | "PasteMenu" | "PasteSpecial" | "PasteSplit" | "PasteDirectItem"
-            | "PasteValuesItem" | "PasteFormulasItem" | "PasteTransposeItem"
+            | "PasteValuesItem" | "PasteValuesVisibleItem" | "PasteValuesVisible"
+            | "PasteFormulasItem" | "PasteTransposeItem"
             | "PasteFormatsItem" | "PasteNoBordersItem" | "PasteColWidthsItem"
             | "PasteLinkItem" | "PasteAsPicItem" => {
                 st.enabled = self.clipboard.clip.is_some()
@@ -832,6 +833,9 @@ impl SheetApp {
             // ---------------------------------------------------- 开始
             "Paste" => self.clip_paste(false, None),
             "PasteValues" => self.paste_mode_exec(crate::wps_menus::PasteMode::Values, ctx),
+            "PasteValuesVisible" => {
+                self.paste_mode_exec(crate::wps_menus::PasteMode::ValuesVisible, ctx)
+            }
             "PasteValuesNumFmt" => self.paste_mode_exec(crate::wps_menus::PasteMode::ValuesNumFmt, ctx),
             "PasteValuesSourceFmt" => self.paste_mode_exec(crate::wps_menus::PasteMode::ValuesSourceFmt, ctx),
             "PasteFormulas" => self.paste_mode_exec(crate::wps_menus::PasteMode::Formulas, ctx),

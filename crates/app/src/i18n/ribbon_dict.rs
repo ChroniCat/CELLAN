@@ -117,6 +117,7 @@ pub(super) const RIBBON_TEXT_EN: &[(&str, &str)] = &[
     ("剪贴板", "Clipboard"),
     ("粘贴", "Paste"),
     ("粘贴为数值", "Paste Values"),
+    ("粘贴值到可见单元格", "Paste Values to Visible Cells"),
     ("仅粘贴公式", "Paste Formulas"),
     ("转置粘贴", "Transpose"),
     ("仅粘贴格式", "Paste Formatting"),

@@ -121,6 +121,8 @@ try {
         "tx::tests::compound_batches_validate_before_writing_and_sort_spill_ownership",
         "tx::tests::dense_literal_batch_shares_audit_until_partial_undo",
         "tx::tests::dense_batch_threshold_and_sparse_changes_keep_history_compact",
+        "tx::tests::execute_cell_batch_strip_rich_clears_same_text_runs_with_undo_and_redo",
+        "transfer::tests::resolve_visible_paste_target_skips_filter_user_rows_and_hidden_cols",
         "flashfill::planning::tests::flash_fill_sparse_remote_sources_exclude_sibling_targets",
         "flashfill::planning::tests::flash_fill_repeated_headers_and_bold_data",
         "flashfill::planning::tests::flash_fill_previews_and_financial_ambiguity",
@@ -1100,7 +1102,12 @@ try {
         "data_reorder::sort_link_tests::sort_preserves_dynamic_formulas_and_outside_changes_across_worker_paths",
         "data_reorder::sort_link_tests::room_sort_rejects_unrepresentable_dynamic_changes_but_allows_independent_sort",
         "data_reorder::sort_link_tests::room_cut_and_drag_keep_source_when_a_dynamic_dependent_cannot_be_rewritten",
-        "document_tests::save_and_exit_waits_for_bg_deps_or_unwinding_deps_instead_of_full_recalc")
+        "document_tests::save_and_exit_waits_for_bg_deps_or_unwinding_deps_instead_of_full_recalc",
+        "clipboard::regression_tests::paste_values_visible_skips_filter_manual_rows_hidden_cols_preserves_styles_and_roundtrips",
+        "clipboard::regression_tests::paste_values_visible_rejections_noop_and_protection_preserve_redo_and_skip_hidden_locks",
+        "clipboard::regression_tests::paste_values_visible_tcp_collab_convergence_and_hidden_vs_visible_leases",
+        "clipboard::regression_tests::paste_values_visible_threshold_boundaries_cow_and_sync_recalc",
+        "clipboard::regression_tests::paste_values_visible_context_menu_strip_and_ribbon_entries_work_with_raw_input")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

@@ -5,7 +5,7 @@ use super::Icon;
 pub(super) const MONO_COLS: u32 = 15;
 pub(super) const MONO_ROWS: u32 = 12;
 pub(super) const ACCENT_COLS: u32 = 12;
-pub(super) const ACCENT_ROWS: u32 = 18;
+pub(super) const ACCENT_ROWS: u32 = 19;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColorRole {
@@ -203,6 +203,7 @@ pub(super) const fn icon_index(icon: Icon) -> usize {
         Icon::NoBorder => 163,
         Icon::ColWidth => 164,
         Icon::Settings => 165,
+        Icon::PasteValuesVisible => 166,
     }
 }
 
@@ -303,6 +304,7 @@ pub(super) const fn color_spec(icon: Icon) -> Option<ColorSpec> {
         Icon::PastePic => Some(ColorSpec { replace_base: true, layers: &[AccentLayer { cell: 207, role: ColorRole::WarnSoft }, AccentLayer { cell: 208, role: ColorRole::Text }, AccentLayer { cell: 209, role: ColorRole::Warn }, AccentLayer { cell: 210, role: ColorRole::Info }] }),
         Icon::NoBorder => Some(ColorSpec { replace_base: true, layers: &[AccentLayer { cell: 211, role: ColorRole::Text }, AccentLayer { cell: 212, role: ColorRole::Err }] }),
         Icon::ColWidth => Some(ColorSpec { replace_base: true, layers: &[AccentLayer { cell: 213, role: ColorRole::InfoSoft }, AccentLayer { cell: 214, role: ColorRole::Info }, AccentLayer { cell: 215, role: ColorRole::Warn }] }),
+        Icon::PasteValuesVisible => Some(ColorSpec { replace_base: true, layers: &[AccentLayer { cell: 216, role: ColorRole::WarnSoft }, AccentLayer { cell: 217, role: ColorRole::AccentSoft }, AccentLayer { cell: 218, role: ColorRole::Text }, AccentLayer { cell: 219, role: ColorRole::Accent }] }),
         _ => None,
     }
 }

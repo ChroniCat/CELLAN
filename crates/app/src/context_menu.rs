@@ -197,6 +197,11 @@ fn paste_strip(ui: &mut egui::Ui, rect: Rect, enabled: bool) -> Option<CtxAct> {
             Icon::PasteValues123,
             crate::i18n::pick("仅粘贴数值 (123)", "Paste Values (123)"),
         ),
+        (
+            CtxAct::PasteValuesVisible,
+            Icon::PasteValuesVisible,
+            crate::i18n::pick("粘贴值到可见单元格", "Paste Values to Visible Cells"),
+        ),
         (CtxAct::PasteFormulas, Icon::Fx, crate::i18n::pick("仅粘贴公式", "Formulas Only")),
         (
             CtxAct::PasteTranspose,

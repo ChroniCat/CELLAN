@@ -3115,7 +3115,7 @@ fn measure_menu_width(app: &SheetApp, ui: &egui::Ui, m: &Menu, min_w: f32) -> f3
     let gutter = menu_has_gutter(m);
     let left_pad = if gutter { 30.0 } else { 10.0 };
     let mut max_w = if m.ctl.id == "PasteMenu" {
-        min_w.max(216.0)
+        min_w.max(240.0)
     } else {
         min_w
     };
@@ -3286,11 +3286,12 @@ fn paste_visual_grid(
         );
     });
     ui.add_space(3.0);
-    let rows: [[(Icon, &str, &str); 5]; 2] = if crate::i18n::is_en() {
+    let rows: [[(Icon, &str, &str); 6]; 2] = if crate::i18n::is_en() {
         [
             [
                 (Icon::Paste, "Paste", "Paste (Ctrl+V)"),
                 (Icon::PasteValues123, "PasteValues", "Paste Values (Ctrl+Shift+V)"),
+                (Icon::PasteValuesVisible, "PasteValuesVisible", "Paste Values to Visible Cells"),
                 (Icon::Fx, "PasteFormulas", "Formulas Only"),
                 (Icon::Transpose, "PasteTranspose", "Transpose (Swap Rows/Columns)"),
                 (Icon::Brush, "PasteFormats", "Formatting Only"),
@@ -3301,6 +3302,7 @@ fn paste_visual_grid(
                 (Icon::NoBorder, "PasteNoBorders", "No Borders"),
                 (Icon::ColWidth, "PasteColWidths", "Keep Source Column Widths"),
                 (Icon::PasteLink, "PasteLink", "Paste Link"),
+                (Icon::PastePic, "PasteAsPicture", "Paste as Picture"),
             ],
         ]
     } else {
@@ -3308,6 +3310,7 @@ fn paste_visual_grid(
             [
                 (Icon::Paste, "Paste", "粘贴 (Ctrl+V)"),
                 (Icon::PasteValues123, "PasteValues", "粘贴为数值 (Ctrl+Shift+V)"),
+                (Icon::PasteValuesVisible, "PasteValuesVisible", "粘贴值到可见单元格"),
                 (Icon::Fx, "PasteFormulas", "仅粘贴公式"),
                 (Icon::Transpose, "PasteTranspose", "转置粘贴 (行列互换)"),
                 (Icon::Brush, "PasteFormats", "仅粘贴格式"),
@@ -3318,6 +3321,7 @@ fn paste_visual_grid(
                 (Icon::NoBorder, "PasteNoBorders", "无边框粘贴"),
                 (Icon::ColWidth, "PasteColWidths", "保留源列宽"),
                 (Icon::PasteLink, "PasteLink", "粘贴链接"),
+                (Icon::PastePic, "PasteAsPicture", "粘贴为图片"),
             ],
         ]
     };
@@ -3327,7 +3331,7 @@ fn paste_visual_grid(
             ui.spacing_mut().item_spacing.x = 4.0;
             for (ic, act, tip) in row {
                 let (tr, resp) = ui.allocate_exact_size(
-                    Vec2::new(((row_w - 22.0) / 5.0).clamp(1.0, 38.0), 32.0),
+                    Vec2::new(((row_w - 28.0) / 6.0).clamp(1.0, 36.0), 32.0),
                     if paste_on { Sense::click() } else { Sense::hover() },
                 );
                 let pal = crate::theme::palette();
@@ -3592,7 +3596,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                 "FormatAsTable" => measure_menu_width(app, ui, m, 224.0).max(224.0),
                 _ => {
                     let min_w = if m.ctl.id == "PasteMenu" {
-                        216.0
+                        240.0
                     } else if menu_has_gutter(m) {
                         192.0
                     } else {
@@ -4557,6 +4561,7 @@ pub fn icon_of(name: &str) -> Option<Icon> {
         "SparkLoss" => Icon::SparkLoss,
         "TextBox" => Icon::TextBox,
         "PasteValues123" => Icon::PasteValues123,
+        "PasteValuesVisible" => Icon::PasteValuesVisible,
         "StrikeThrough" => Icon::StrikeThrough,
         "Spotlight" => Icon::Spotlight,
         "SplitPanes" => Icon::SplitPanes,

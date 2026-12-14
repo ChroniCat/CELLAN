@@ -209,6 +209,9 @@ pub enum TxIntent {
     SheetTab(SheetTabIntent),
     DefinedNames(DefinedNameIntent),
     CellBatch(CellBatchIntent),
+    /// Single-sheet value batch that explicitly strips target character-level rich text runs
+    /// (`Sheet::rich`) even when plain text is unchanged (e.g. Paste Values to Visible Cells).
+    CellBatchStripRich(CellBatchIntent),
     /// Apply a host-committed or locally prepared collaborative canvas objects patch
     /// through `WorkbookTx` (shapes/textboxes, charts, pictures, picture-to-cell embed).
     CanvasObjects {
@@ -413,7 +416,7 @@ impl TxIntent {
                 DefinedNameIntent::Remove { .. } => "删除名称".into(),
                 DefinedNameIntent::ReplaceAll { .. } => "更新名称".into(),
             },
-            Self::CellBatch(_) => "批量写入".into(),
+            Self::CellBatch(_) | Self::CellBatchStripRich(_) => "批量写入".into(),
             Self::CanvasObjects { patch, .. } => patch.label().into(),
             Self::Table(table) => table.default_label(),
             Self::DeleteRowIntervals { .. } => "批量删除行".into(),
@@ -934,7 +937,7 @@ impl TxPatch {
                 .ok()
                 .map(Self::Subtotal),
             TxIntent::ApplySubtotalPatch { patch, .. } => Some(Self::Subtotal((**patch).clone())),
-            TxIntent::CellBatch(_) => None,
+            TxIntent::CellBatch(_) | TxIntent::CellBatchStripRich(_) => None,
         }
     }
 
@@ -2119,7 +2122,7 @@ impl WorkbookTx {
                     Ok(())
                 }
             },
-            TxIntent::CellBatch(batch) => {
+            TxIntent::CellBatch(batch) | TxIntent::CellBatchStripRich(batch) => {
                 if wb.sheets.get(batch.sheet).is_none() {
                     return Err(TxError::InvalidSheet);
                 }
@@ -2350,6 +2353,9 @@ impl WorkbookTx {
             TxIntent::SheetTab(tab) => Self::execute_sheet_tab(wb, tab, label, focus),
             TxIntent::DefinedNames(names) => Self::execute_defined_names(wb, names, label, focus),
             TxIntent::CellBatch(batch) => Self::execute_cell_batch(wb, batch, label, focus),
+            TxIntent::CellBatchStripRich(batch) => {
+                Self::execute_cell_batch_impl(wb, batch, label, focus, true)
+            }
             TxIntent::CanvasObjects { patch, forward } => {
                 Self::execute_canvas_objects(wb, patch, forward, label, focus)
             }
@@ -3562,11 +3568,36 @@ impl WorkbookTx {
         Ok(commit)
     }
 
+    /// Execute a single-sheet value batch while explicitly stripping character-level
+    /// rich text runs (`Sheet::rich`) on written cells even when the plain text string
+    /// is unchanged (matching `TransferOpKind::PasteValues` semantics).
+    pub fn execute_cell_batch_strip_rich(
+        wb: &mut Workbook,
+        batch: CellBatchIntent,
+        label: impl Into<String>,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let tx = TxIntent::CellBatch(batch);
+        Self::preflight(wb, &tx)?;
+        let TxIntent::CellBatch(batch) = tx else { unreachable!() };
+        Self::execute_cell_batch_impl(wb, batch, label.into(), focus, true)
+    }
+
     fn execute_cell_batch(
         wb: &mut Workbook,
         batch: CellBatchIntent,
         label: String,
         focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        Self::execute_cell_batch_impl(wb, batch, label, focus, false)
+    }
+
+    fn execute_cell_batch_impl(
+        wb: &mut Workbook,
+        batch: CellBatchIntent,
+        label: String,
+        focus: (usize, u32, u32),
+        strip_rich: bool,
     ) -> Result<TxCommit, TxError> {
         let sheet_idx = batch.sheet;
         // Flash fill produces one strictly increasing run per column. A
@@ -3673,6 +3704,13 @@ impl WorkbookTx {
                         };
                         if changed || is_spilled {
                             sh.set(w.row, w.col, cell);
+                        }
+                        if strip_rich
+                            && !sh.rich.is_empty()
+                            && sh.rich.remove(&(w.row, w.col)).is_some()
+                        {
+                            sh.rich_dirty = true;
+                            sh.bump_display_style_revision();
                         }
                     }
                 }
@@ -4787,5 +4825,58 @@ mod tests {
         assert!(!remote_meta.should_record_undo());
         assert!(!remote_meta.should_broadcast());
         assert!(remote_meta.collab_sync.is_empty());
+    }
+
+    #[test]
+    fn execute_cell_batch_strip_rich_clears_same_text_runs_with_undo_and_redo() {
+        let mut wb = Workbook::new_blank();
+        let runs = vec![
+            crate::richtext::RichRun {
+                bold: true,
+                ..crate::richtext::RichRun::plain("Hel")
+            },
+            crate::richtext::RichRun::plain("lo"),
+        ];
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("Hello".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[0].rich.insert((0, 0), runs.clone());
+        wb.dirty = false;
+
+        let commit = WorkbookTx::execute_cell_batch_strip_rich(
+            &mut wb,
+            CellBatchIntent::new(
+                0,
+                vec![CellWrite::cell(
+                    0,
+                    0,
+                    Cell {
+                        value: Value::Text("Hello".into()),
+                        formula: None,
+                    },
+                )],
+            ),
+            "粘贴值到可见单元格",
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert!(!commit.is_noop());
+        assert!(wb.dirty);
+        assert!(!wb.sheets[0].rich.contains_key(&(0, 0)));
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Text("Hello".into()));
+        assert_eq!(commit.collab_sync.rich.len(), 1);
+        assert!(commit.collab_sync.stripped_rich_covered_by_cells());
+
+        let mut undo = crate::undo::UndoStack::new();
+        undo.push_tx(commit);
+        assert_eq!(undo.undo_workbook(&mut wb, |_, _, _, _| true).unwrap().skipped, 0);
+        assert_eq!(wb.sheets[0].rich.get(&(0, 0)), Some(&runs));
+        assert_eq!(undo.redo_workbook(&mut wb, |_, _, _, _| true).unwrap().skipped, 0);
+        assert!(!wb.sheets[0].rich.contains_key(&(0, 0)));
     }
 }

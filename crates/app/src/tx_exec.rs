@@ -72,6 +72,7 @@ impl CommitGuard {
 pub(crate) struct PreparedEdit {
     guard: CommitGuard,
     intent: CellBatchIntent,
+    strip_rich: bool,
 }
 
 /// Multi-sheet anti-drift guard captured when a Find & Replace scan begins
@@ -245,6 +246,14 @@ pub(crate) struct TxBatchOutcome {
     pub deferred_recalc_cells: Vec<(usize, u32, u32)>,
     #[allow(dead_code)]
     pub collab_sync: TxCollabSync,
+}
+
+/// Outcome of a values-only cell batch edit that strips target character-level rich text.
+#[derive(Debug)]
+pub(crate) enum ValuesBatchOutcome {
+    Committed(TxBatchOutcome),
+    QueuedInRoom,
+    NoOp,
 }
 
 impl SheetApp {
@@ -1507,6 +1516,16 @@ impl SheetApp {
         label: &str,
         planned_tabs: Option<&sheetcore::Workbook>,
     ) -> Result<PreparedEdit, TxError> {
+        self.prepare_cell_batch_tx_with_options(intent, label, planned_tabs, false)
+    }
+
+    fn prepare_cell_batch_tx_with_options(
+        &mut self,
+        intent: CellBatchIntent,
+        label: &str,
+        planned_tabs: Option<&sheetcore::Workbook>,
+        strip_rich: bool,
+    ) -> Result<PreparedEdit, TxError> {
         let sheet = intent.sheet;
         let tx = TxIntent::CellBatch(intent);
         let existing_sheet = sheet < self.wb.sheets.len();
@@ -1528,10 +1547,20 @@ impl SheetApp {
         };
         let TxIntent::CellBatch(intent) = tx else { unreachable!() };
         if existing_sheet {
-            let req = AccessRequirements::from_cell_batch(&intent);
+            let mut req = AccessRequirements::from_cell_batch(&intent);
+            if strip_rich
+                && !self.wb.sheet(sheet).rich.is_empty()
+                && intent
+                    .writes
+                    .iter()
+                    .any(|w| w.cell.is_some() && self.wb.sheet(sheet).rich.contains_key(&(w.row, w.col)))
+                && self.needs_format_cells_permission(sheet, |_, _| true)
+            {
+                req = req.with_format_cells();
+            }
             self.preflight_access(&req, label)?;
         }
-        Ok(PreparedEdit { guard, intent })
+        Ok(PreparedEdit { guard, intent, strip_rich })
     }
 
     /// Prepare a single-sheet [`CellBatchIntent`] against live workbook permissions and locks,
@@ -1704,6 +1733,50 @@ impl SheetApp {
     ) -> Result<TxBatchOutcome, TxError> {
         let prepared = self.prepare_cell_batch_edit(intent, label)?;
         self.commit_prepared_edit(prepared, Some(label.into()), focus, false, true)
+    }
+
+    /// High-level single-sheet values-only batch edit that strips target character-level
+    /// rich text runs (`Sheet::rich`) even when plain text is unchanged, checks `FormatCells`
+    /// protection when stripping rich text, and routes room-mode rich stripping through
+    /// `ConditionalPastePatch` so remote peers converge identically.
+    pub(crate) fn execute_cell_batch_values_edit(
+        &mut self,
+        intent: CellBatchIntent,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<ValuesBatchOutcome, TxError> {
+        let sheet = intent.sheet;
+        let clears_target_rich = sheet < self.wb.sheets.len()
+            && !self.wb.sheet(sheet).rich.is_empty()
+            && intent
+                .writes
+                .iter()
+                .any(|w| w.cell.is_some() && self.wb.sheet(sheet).rich.contains_key(&(w.row, w.col)));
+        let prepared = self.prepare_cell_batch_tx_with_options(intent, label, None, true)?;
+        if clears_target_rich && (self.net.is_some() || self.doc.collab.room_lost) {
+            prepared.guard.verify(self)?;
+            let mut draft = self.wb.clone();
+            let commit = WorkbookTx::execute_with_label(
+                &mut draft,
+                TxIntent::CellBatchStripRich(prepared.intent),
+                Some(label.into()),
+                focus,
+            )?;
+            if commit.is_noop() {
+                return Ok(ValuesBatchOutcome::NoOp);
+            }
+            return if self.submit_room_paste_draft(draft, false, false) {
+                Ok(ValuesBatchOutcome::QueuedInRoom)
+            } else {
+                Err(TxError::CollabRejected)
+            };
+        }
+        let outcome = self.commit_prepared_edit(prepared, Some(label.into()), focus, false, true)?;
+        if outcome.entry_id == 0 {
+            Ok(ValuesBatchOutcome::NoOp)
+        } else {
+            Ok(ValuesBatchOutcome::Committed(outcome))
+        }
     }
 
     /// High-level sparse authored-cell value transform over an inclusive rectangle
@@ -1892,7 +1965,11 @@ impl SheetApp {
         broadcast_touched: bool,
     ) -> Result<TxBatchOutcome, TxError> {
         batch.guard.verify(self)?;
-        let tx_intent = TxIntent::CellBatch(batch.intent);
+        let tx_intent = if batch.strip_rich {
+            TxIntent::CellBatchStripRich(batch.intent)
+        } else {
+            TxIntent::CellBatch(batch.intent)
+        };
         // Sample before execution marks the workbook dirty. Never let one
         // shared edit cover earlier local-only changes on a delegated guest.
         let prior_seq = (broadcast_touched && !defer_recalc

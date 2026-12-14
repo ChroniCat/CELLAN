@@ -4592,3 +4592,666 @@ fn copy_and_cut_status_uses_excel_a1_notation() {
     app.clip_copy(true, &ctx);
     assert_eq!(app.status, "已剪切 B2（1 行 × 1 列）");
 }
+
+#[test]
+fn paste_values_visible_skips_filter_manual_rows_hidden_cols_preserves_styles_and_roundtrips() {
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    use sheetcore::notes::Note;
+    use sheetcore::richtext::RichRun;
+    use sheetcore::style::CellStyle;
+
+    let env = TestEnv::new("paste-values-visible-full");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    let styled_id = app.wb.styles.intern(CellStyle {
+        bold: true,
+        fill: Some([220, 245, 225]),
+        format: "#,##0.00".into(),
+        ..Default::default()
+    });
+    let rich_runs = vec![
+        RichRun { bold: true, ..RichRun::plain("Val") },
+        RichRun::plain("ue"),
+    ];
+    let hidden_rich_runs = vec![
+        RichRun { bold: true, ..RichRun::plain("Keep") },
+        RichRun::plain("Hidden"),
+    ];
+
+    {
+        let sh = app.wb.sheet_mut(0);
+        // Source formulas on cols A (0) and B (1), rows 0..=4:
+        // Row 1 is AutoFilter-hidden; Row 3 is manually hidden; Col 4 (E) is hidden in target!
+        for r in 0..5u32 {
+            let a = (r + 1) as f64 * 10.0;
+            sh.set(r, 0, formula(&format!("={a}+1")));
+            sh.set(r, 1, formula(&format!("={a}+2")));
+        }
+        // Target area cols D (3), E (4 - HIDDEN), F (5), rows 0..=4:
+        for r in 0..5u32 {
+            for c in 3..=5u32 {
+                sh.set(r, c, formula(&format!("=900+{r}*10+{c}")));
+                sh.set_style(r, c, styled_id);
+            }
+        }
+        // Put character-level rich text on visible cell D1 (0, 3) and hidden cell D2 (1, 3),
+        // plus a note and DV rule on D1 to prove metadata/style are preserved while rich runs strip.
+        sh.set(0, 3, Cell { value: Value::Text("Value".into()), formula: None });
+        sh.rich.insert((0, 3), rich_runs.clone());
+        sh.set(1, 3, Cell { value: Value::Text("KeepHidden".into()), formula: None });
+        sh.rich.insert((1, 3), hidden_rich_runs.clone());
+        sh.notes.insert(
+            sheetcore::model::CellRef::new(0, 3),
+            Note { r: 0, c: 3, author: "A".into(), text: "KeepNote".into() },
+        );
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 3, 4, 5)],
+            kind: DvKind::Whole,
+            f1: "0".into(),
+            f2: "9999".into(),
+            ..Default::default()
+        });
+        sh.hidden_rows.insert(1);
+        sh.hidden_rows_user.insert(3);
+        sh.hidden_cols.insert(4);
+    }
+    sheetcore::formula::recalc_all(&mut app.wb);
+
+    // 1) Copy filtered A1:B5 -> copies 3 visible rows (0, 2, 4) x 2 cols = [[11,12],[31,32],[51,52]].
+    app.sel = (0, 0);
+    app.sel_end = (4, 1);
+    app.clip_copy(false, &ctx);
+
+    // Select D1:F5 (visible rows [0, 2, 4] x visible cols [3, 5]) and invoke via real Ribbon action!
+    app.sel = (0, 3);
+    app.sel_end = (4, 5);
+    app.ribbon_action("PasteValuesVisible", &ctx);
+
+    let verify_pasted = |wb: &sheetcore::Workbook, tag: &str| {
+        let sh = wb.sheet(0);
+        // Visible target cells received evaluated plain values, formulas stripped, styles/metadata kept!
+        for &(r, c, expected) in &[
+            (0, 3, 11.0),
+            (0, 5, 12.0),
+            (2, 3, 31.0),
+            (2, 5, 32.0),
+            (4, 3, 51.0),
+            (4, 5, 52.0),
+        ] {
+            assert_eq!(sh.value(r, c), Value::Number(expected), "{tag} ({r},{c}) value");
+            assert!(sh.formula_of(r, c).is_none(), "{tag} ({r},{c}) formula must be stripped");
+            assert_eq!(wb.styles.get(sh.style_of(r, c)).format, "#,##0.00", "{tag} ({r},{c}) format kept");
+            assert!(wb.styles.get(sh.style_of(r, c)).bold, "{tag} ({r},{c}) bold kept");
+        }
+        assert!(!sh.rich.contains_key(&(0, 3)), "{tag} visible rich runs must be stripped");
+        assert!(sh.notes.contains_key(&sheetcore::model::CellRef::new(0, 3)), "{tag} note kept");
+        assert!(dv::find(&sh.dv, 0, 3).is_some(), "{tag} DV kept");
+
+        // AutoFilter-hidden row 1, manually hidden row 3, AND hidden column 4 must be 100% untouched!
+        assert_eq!(sh.value(1, 3), Value::Text("KeepHidden".into()), "{tag} hidden row 1 D2");
+        assert_eq!(sh.rich.get(&(1, 3)), Some(&hidden_rich_runs), "{tag} hidden row 1 rich runs kept");
+        assert_eq!(sh.formula_of(1, 5), Some("=900+1*10+5"), "{tag} hidden row 1 F2 formula");
+        assert_eq!(sh.formula_of(3, 3), Some("=900+3*10+3"), "{tag} manual hidden row 3 D4 formula");
+        assert_eq!(sh.formula_of(3, 5), Some("=900+3*10+5"), "{tag} manual hidden row 3 F4 formula");
+        for r in 0..5u32 {
+            assert_eq!(
+                sh.formula_of(r, 4),
+                Some(format!("=900+{r}*10+4").as_str()),
+                "{tag} hidden col E row {r} formula"
+            );
+        }
+    };
+    verify_pasted(&app.wb, "after-paste");
+
+    // 2) Single-step Undo restores exact original formulas & rich text; Redo re-applies.
+    assert!(app.apply_undo(false), "undo must succeed");
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("Value".into()));
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 3)), Some(&rich_runs));
+    assert_eq!(app.wb.sheet(0).formula_of(2, 3), Some("=900+2*10+3"));
+    assert_eq!(app.wb.sheet(0).formula_of(4, 5), Some("=900+4*10+5"));
+    assert!(app.apply_undo(true), "redo must succeed");
+    verify_pasted(&app.wb, "after-redo");
+
+    // 3) Save & reopen XLSX roundtrip preserves visible values and hidden formulas.
+    let path = env.path("paste-values-visible.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    verify_pasted(&reopened, "after-reopen");
+
+    // 4) Same-text rich stripping: paste plain "KeepText" over rich "KeepText" via CtxAct::PasteValuesVisible.
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 7, Cell { value: Value::Text("Value".into()), formula: None });
+        sh.set(0, 8, Cell { value: Value::Text("Value".into()), formula: None });
+        sh.rich.insert((0, 8), rich_runs.clone());
+    }
+    app.sel = (0, 7);
+    app.sel_end = (0, 7);
+    app.clip_copy(false, &ctx);
+    app.sel = (0, 8);
+    app.sel_end = (0, 8);
+    app.ctx_menu_run(crate::CtxAct::PasteValuesVisible, 0, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 8), Value::Text("Value".into()));
+    assert!(!app.wb.sheet(0).rich.contains_key(&(0, 8)), "same-text rich runs must be cleared");
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 8)), Some(&rich_runs), "undo must restore same-text rich runs");
+
+    // 5) Manual-only hidden row (NO AutoFilter!) + 1x1 tiling + Alt+; Cartesian multi-selection + external TSV/XMLSS.
+    let mut manual_app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+    {
+        let sh = manual_app.wb.sheet_mut(0);
+        sh.set(0, 0, number(77.0));
+        for r in 0..5u32 {
+            for c in 1..=3u32 {
+                sh.set(r, c, number((r * 10 + c) as f64));
+            }
+        }
+        sh.hidden_rows_user.insert(1); // ONLY manual hidden row (sh.hidden_rows is empty!)
+        sh.hidden_cols.insert(2); // Col C hidden
+    }
+    manual_app.sel = (0, 0);
+    manual_app.sel_end = (0, 0);
+    manual_app.clip_copy(false, &ctx);
+    manual_app.sel = (0, 1);
+    manual_app.sel_end = (3, 3);
+    manual_app.paste_values_visible(&ctx);
+    for &(r, c) in &[(0, 1), (0, 3), (2, 1), (2, 3), (3, 1), (3, 3)] {
+        assert_eq!(manual_app.wb.sheet(0).value(r, c), Value::Number(77.0), "tiled ({r},{c})");
+    }
+    assert_eq!(manual_app.wb.sheet(0).value(1, 1), Value::Number(11.0), "manual hidden row 1 untouched");
+    assert_eq!(manual_app.wb.sheet(0).value(1, 3), Value::Number(13.0), "manual hidden row 1 untouched");
+    assert_eq!(manual_app.wb.sheet(0).value(0, 2), Value::Number(2.0), "hidden col 2 untouched");
+    assert_eq!(manual_app.wb.sheet(0).value(2, 2), Value::Number(22.0), "hidden col 2 untouched");
+
+    // Alt+; SelectVisibleCells produces Cartesian extra_sel -> external TSV 3x2 pastes cleanly!
+    manual_app.sel = (0, 1);
+    manual_app.sel_end = (3, 3);
+    manual_app.ribbon_action("SelectVisibleCells", &ctx);
+    assert!(!manual_app.doc.view.extra_sel.is_empty(), "Alt+; should create multi-area selection");
+    manual_app.paste_values_visible_ext(Some("101\t102\n201\t202\n301\t302".into()), None);
+    assert_eq!(manual_app.wb.sheet(0).value(0, 1), Value::Number(101.0));
+    assert_eq!(manual_app.wb.sheet(0).value(0, 3), Value::Number(102.0));
+    assert_eq!(manual_app.wb.sheet(0).value(2, 1), Value::Number(201.0));
+    assert_eq!(manual_app.wb.sheet(0).value(2, 3), Value::Number(202.0));
+    assert_eq!(manual_app.wb.sheet(0).value(3, 1), Value::Number(301.0));
+    assert_eq!(manual_app.wb.sheet(0).value(3, 3), Value::Number(302.0));
+    assert_eq!(manual_app.wb.sheet(0).value(1, 1), Value::Number(11.0));
+    assert_eq!(manual_app.wb.sheet(0).value(2, 2), Value::Number(22.0));
+
+    // Anchor-only external XMLSS paste starting at single visible cell skips hidden row 1 & hidden col 2!
+    manual_app.doc.view.extra_sel.clear();
+    manual_app.doc.view.bump_extra_sel_rev();
+    manual_app.sel = (0, 1);
+    manual_app.sel_end = (0, 1);
+    let xml = r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+        <Worksheet><Table>
+            <Row><Cell ss:Formula="=1+1"><Data ss:Type="Number">501</Data></Cell><Cell><Data ss:Type="Number">502</Data></Cell></Row>
+            <Row><Cell><Data ss:Type="Number">601</Data></Cell><Cell><Data ss:Type="Number">602</Data></Cell></Row>
+        </Table></Worksheet></Workbook>"#;
+    let sparse = sheetcore::clipboard_xmlss::parse_sparse_ext(xml, true).unwrap();
+    manual_app.paste_values_visible_ext(None, Some(crate::office_clipboard::RichClipboard::Sparse(sparse)));
+    assert_eq!(manual_app.wb.sheet(0).value(0, 1), Value::Number(501.0));
+    assert!(manual_app.wb.sheet(0).formula_of(0, 1).is_none());
+    assert_eq!(manual_app.wb.sheet(0).value(0, 3), Value::Number(502.0));
+    assert_eq!(manual_app.wb.sheet(0).value(2, 1), Value::Number(601.0));
+    assert_eq!(manual_app.wb.sheet(0).value(2, 3), Value::Number(602.0));
+    assert_eq!(manual_app.wb.sheet(0).value(1, 1), Value::Number(11.0));
+    assert_eq!(manual_app.wb.sheet(0).value(0, 2), Value::Number(2.0));
+
+    // Arbitrary non-Cartesian multi-selection with 1x1 scalar writes all unique visible cells only.
+    manual_app.sel = (0, 1);
+    manual_app.sel_end = (0, 1);
+    manual_app.doc.view.extra_sel = vec![(0, 1, 2, 1), (3, 2, 3, 3)];
+    manual_app.doc.view.bump_extra_sel_rev();
+    manual_app.paste_values_visible_ext(Some("999".into()), None);
+    assert_eq!(manual_app.wb.sheet(0).value(0, 1), Value::Number(999.0));
+    assert_eq!(manual_app.wb.sheet(0).value(2, 1), Value::Number(999.0));
+    assert_eq!(manual_app.wb.sheet(0).value(3, 3), Value::Number(999.0));
+    assert_eq!(manual_app.wb.sheet(0).value(1, 1), Value::Number(11.0), "hidden row skipped in scattered");
+    assert_eq!(manual_app.wb.sheet(0).value(3, 2), Value::Number(32.0), "hidden col skipped in scattered");
+}
+
+#[test]
+fn paste_values_visible_rejections_noop_and_protection_preserve_redo_and_skip_hidden_locks() {
+    use sheetcore::protection::SheetProtection;
+    use sheetcore::richtext::RichRun;
+    use sheetcore::style::CellStyle;
+
+    let _env = TestEnv::new("paste-values-visible-guards");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    let unlocked_sid = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    let locked_sid = app.wb.styles.intern(CellStyle { locked: true, ..Default::default() });
+
+    // Create an undo + redo branch (depth = (1, 1)) that rejections and no-ops MUST preserve!
+    app.execute_cell_batch_edit(
+        sheetcore::tx::CellBatchIntent::new(0, vec![sheetcore::tx::CellWrite::cell(10, 0, number(1.0))]),
+        "seed-1",
+        (0, 10, 0),
+    )
+    .unwrap();
+    app.execute_cell_batch_edit(
+        sheetcore::tx::CellBatchIntent::new(0, vec![sheetcore::tx::CellWrite::cell(10, 0, number(2.0))]),
+        "seed-2",
+        (0, 10, 0),
+    )
+    .unwrap();
+    assert!(app.apply_undo(false));
+    assert_eq!(app.undo.depth(), (1, 1));
+
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(10.0));
+        sh.set(2, 0, number(20.0));
+        // Row 1 is hidden and LOCKED; rows 0 & 2 are visible and UNLOCKED; row 4 is visible and LOCKED.
+        sh.set_style(0, 0, unlocked_sid);
+        sh.set_style(1, 0, locked_sid);
+        sh.set_style(2, 0, unlocked_sid);
+        sh.set_style(4, 0, locked_sid);
+        sh.set(1, 0, number(999.0));
+        sh.set(4, 0, number(888.0));
+        sh.hidden_rows_user.insert(1);
+    }
+
+    let assert_preserved = |app: &SheetApp, gen0: u64, tag: &str| {
+        assert_eq!(app.undo.depth(), (1, 1), "{tag}: redo branch must be preserved");
+        assert!(!app.wb.dirty, "{tag}: dirty must remain false");
+        assert_eq!(app.doc_gen, gen0, "{tag}: doc_gen must not advance");
+    };
+
+    // A) Empty clipboard -> rejected cleanly
+    app.wb.dirty = false;
+    let gen0 = app.doc_gen;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.paste_values_visible_ext(None, None);
+    assert!(app.status.contains("空"), "{}", app.status);
+    assert_preserved(&app, gen0, "empty-clip");
+
+    // B) Strict no-op (same plain values, no formulas, no rich text) -> preserves redo!
+    app.sel = (0, 0);
+    app.sel_end = (2, 0);
+    app.paste_values_visible_ext(Some("10\n20".into()), None);
+    assert_preserved(&app, gen0, "strict-noop");
+
+    // C) Zero visible cells selected -> rejected cleanly
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    app.paste_values_visible_ext(Some("55".into()), None);
+    assert!(app.status.contains("没有可粘贴的可见单元格"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(999.0));
+    assert_preserved(&app, gen0, "no-visible");
+
+    // D) Non-Cartesian multi-selection with multi-cell clipboard -> rejected cleanly
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel = vec![(2, 1, 2, 2)];
+    app.doc.view.bump_extra_sel_rev();
+    app.paste_values_visible_ext(Some("1\n2".into()), None);
+    assert!(app.status.contains("不匹配"), "{}", app.status);
+    assert_preserved(&app, gen0, "incompatible-multi");
+    app.doc.view.extra_sel.clear();
+    app.doc.view.bump_extra_sel_rev();
+
+    // E) Protected sheet: visible locked cell rejects entire batch atomically (even though row 0 is unlocked!)
+    app.wb.sheet_mut(0).protection = Some(SheetProtection::default());
+    app.wb.dirty = false;
+    let gen0 = app.doc_gen;
+    app.sel = (0, 0);
+    app.sel_end = (4, 0);
+    app.paste_values_visible_ext(Some("111\n222\n333\n444".into()), None);
+    assert!(app.status.contains("受保护"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0), "atomic reject: row 0 untouched");
+    assert_eq!(app.wb.sheet(0).value(4, 0), Value::Number(888.0), "locked row 4 untouched");
+    assert_preserved(&app, gen0, "protected-visible-locked");
+
+    // F) Protected sheet with format_cells=false: unlocked visible cell WITH rich text rejects!
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("Rich".into()), formula: None });
+        sh.rich.insert((0, 0), vec![RichRun { bold: true, ..RichRun::plain("Rich") }]);
+    }
+    app.wb.dirty = false;
+    let gen0 = app.doc_gen;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.paste_values_visible_ext(Some("Rich".into()), None);
+    assert!(app.status.contains("受保护"), "{}", app.status);
+    assert!(app.wb.sheet(0).rich.contains_key(&(0, 0)), "rich text preserved on denial");
+    assert_preserved(&app, gen0, "protected-rich-format");
+
+    // G) Pivot overlap on visible cell rejects cleanly!
+    app.wb.sheet_mut(0).rich.remove(&(0, 0));
+    app.wb.sheet_mut(0).protection = None;
+    let sid = app.wb.sheet(0).identity;
+    app.wb.external_pivots.push(
+        sheetcore::pivot_parse::external::ExternalPivot::stub_for_test(
+            sid,
+            "Pivot1".into(),
+            "xl/pivotTables/pivotTable1.xml".into(),
+            (0, 2, 2, 2),
+        ),
+    );
+    app.wb.dirty = false;
+    let gen0 = app.doc_gen;
+    app.sel = (0, 2);
+    app.sel_end = (2, 2);
+    app.paste_values_visible_ext(Some("77".into()), None);
+    assert!(app.status.contains("透视表"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
+    assert_preserved(&app, gen0, "pivot-overlap");
+    app.wb.external_pivots.clear();
+
+    // H) Protected sheet: hidden LOCKED row 1 between unlocked visible rows 0 & 2 MUST SUCCEED!
+    app.wb.sheet_mut(0).protection = Some(SheetProtection::default());
+    app.sel = (0, 0);
+    app.sel_end = (2, 0);
+    app.paste_values_visible_ext(Some("100\n200".into()), None);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(100.0));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(200.0));
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(999.0), "hidden locked row 1 untouched");
+}
+
+#[test]
+fn paste_values_visible_tcp_collab_convergence_and_hidden_vs_visible_leases() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use sheetcore::richtext::RichRun;
+
+    let env = TestEnv::new("paste-values-visible-tcp");
+    let ctx = egui::Context::default();
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+
+    {
+        let sh = host.wb.sheet_mut(0);
+        // Use clean columns E (4), F (5 - HIDDEN), G (6) across rows 0..=3:
+        // Row 1 manually hidden, Row 2 filter hidden.
+        for r in 0..4u32 {
+            for c in 4..=6u32 {
+                sh.set(r, c, formula(&format!("=100+{r}*10+{c}")));
+            }
+        }
+        sh.hidden_rows_user.insert(1);
+        sh.hidden_rows.insert(2);
+        sh.hidden_cols.insert(5);
+    }
+    let seeded: Vec<(usize, u32, u32)> = (0..4u32)
+        .flat_map(|r| (4..=6u32).map(move |c| (0, r, c)))
+        .collect();
+    host.recalc_and_broadcast(&seeded);
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(3, 6) == Value::Number(136.0)
+    });
+
+    // 1) Guest locks HIDDEN cell (1, 4) -> Host pastes values to visible cells in E1:G4 -> SUCCEEDS!
+    guest.editor.edit_sel = Some((1, 4));
+    guest.doc.collab.pending_edit = Some("edit".into());
+    guest.net.as_ref().unwrap().request_lock(0, 1, 4, "G");
+    until(&mut host, &mut guest, |h, g| {
+        h.lock_holder_on(0, 1, 4).is_some() && g.doc.collab.my_lock == Some((0, 1, 4))
+    });
+
+    host.sel = (0, 4);
+    host.sel_end = (3, 6);
+    host.paste_values_visible_ext(Some("501\t502\n601\t602".into()), None);
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(0, 4) == Value::Number(501.0)
+            && g.wb.sheet(0).value(0, 6) == Value::Number(502.0)
+            && g.wb.sheet(0).value(3, 4) == Value::Number(601.0)
+            && g.wb.sheet(0).value(3, 6) == Value::Number(602.0)
+    });
+    for peer in [&host, &guest] {
+        let sh = peer.wb.sheet(0);
+        assert!(sh.formula_of(0, 4).is_none());
+        assert!(sh.formula_of(3, 6).is_none());
+        assert_eq!(sh.formula_of(1, 4), Some("=100+1*10+4"), "hidden row 1 preserved on peer");
+        assert_eq!(sh.formula_of(2, 6), Some("=100+2*10+6"), "filtered row 2 preserved on peer");
+        assert_eq!(sh.formula_of(0, 5), Some("=100+0*10+5"), "hidden col 5 preserved on peer");
+    }
+
+    guest.net.as_ref().unwrap().release_lock(0, 1, 4);
+    guest.doc.collab.my_lock = None;
+    until(&mut host, &mut guest, |h, _| h.lock_holder_on(0, 1, 4).is_none());
+
+    // 2) Guest locks VISIBLE cell (3, 4) -> Host pastes values to visible cells in E1:G4 -> REJECTED atomically!
+    guest.editor.edit_sel = Some((3, 4));
+    guest.doc.collab.pending_edit = Some("edit".into());
+    guest.net.as_ref().unwrap().request_lock(0, 3, 4, "G");
+    until(&mut host, &mut guest, |h, g| {
+        h.lock_holder_on(0, 3, 4).is_some() && g.doc.collab.my_lock == Some((0, 3, 4))
+    });
+
+    let undo_before = host.undo.depth();
+    host.sel = (0, 4);
+    host.sel_end = (3, 6);
+    host.paste_values_visible_ext(Some("901\t902\n903\t904".into()), None);
+    assert!(host.status.contains("G"), "{}", host.status);
+    assert_eq!(host.undo.depth(), undo_before);
+    assert_eq!(host.wb.sheet(0).value(0, 4), Value::Number(501.0), "atomic reject: E1 unchanged");
+    assert_eq!(guest.wb.sheet(0).value(0, 4), Value::Number(501.0));
+
+    guest.net.as_ref().unwrap().release_lock(0, 3, 4);
+    guest.doc.collab.my_lock = None;
+    until(&mut host, &mut guest, |h, _| h.lock_holder_on(0, 3, 4).is_none());
+
+    // 3) Undo & Redo converge across TCP peers.
+    assert!(host.apply_undo(false));
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).formula_of(0, 4) == Some("=100+0*10+4")
+            && g.wb.sheet(0).formula_of(3, 6) == Some("=100+3*10+6")
+    });
+    assert!(host.apply_undo(true));
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(0, 4) == Value::Number(501.0)
+            && g.wb.sheet(0).value(3, 6) == Value::Number(602.0)
+    });
+
+    // 4) Same-text rich stripping in a live collab room converges via ConditionalPastePatch!
+    let runs = vec![RichRun { bold: true, ..RichRun::plain("Hi") }];
+    host.wb.sheet_mut(0).set(0, 8, Cell { value: Value::Text("Hi".into()), formula: None });
+    host.wb.sheet_mut(0).rich.insert((0, 8), runs.clone());
+    guest.wb.sheet_mut(0).set(0, 8, Cell { value: Value::Text("Hi".into()), formula: None });
+    guest.wb.sheet_mut(0).rich.insert((0, 8), runs.clone());
+    host.sel = (0, 8);
+    host.sel_end = (0, 8);
+    host.paste_values_visible_ext(Some("Hi".into()), None);
+    until(&mut host, &mut guest, |h, g| {
+        !h.wb.sheet(0).rich.contains_key(&(0, 8)) && !g.wb.sheet(0).rich.contains_key(&(0, 8))
+    });
+    assert_eq!(guest.wb.sheet(0).value(0, 8), Value::Text("Hi".into()));
+    let _ = ctx;
+}
+
+#[test]
+fn paste_values_visible_threshold_boundaries_cow_and_sync_recalc() {
+    use crate::recalc_sched::SYNC_RECALC_CELL_THRESHOLD;
+    use sheetcore::undo::COW_BATCH_THRESHOLD;
+
+    let _env = TestEnv::new("paste-values-visible-thresholds");
+    let ctx = egui::Context::default();
+    let mut thresholds = vec![
+        COW_BATCH_THRESHOLD - 1,
+        COW_BATCH_THRESHOLD,
+        COW_BATCH_THRESHOLD + 1,
+    ];
+    for boundary in [
+        SYNC_RECALC_CELL_THRESHOLD.saturating_sub(1),
+        SYNC_RECALC_CELL_THRESHOLD,
+        SYNC_RECALC_CELL_THRESHOLD + 1,
+    ] {
+        if !thresholds.contains(&boundary) {
+            thresholds.push(boundary);
+        }
+    }
+
+    for visible_count in thresholds {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::clear_test_clipboard();
+        // Put 2 hidden rows (1 manual + 1 filter) inside the span so physical rows = visible_count + 2.
+        let total_rows = visible_count as u32 + 2;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.hidden_rows.insert(1);
+            sh.hidden_rows_user.insert(3);
+            sh.set(1, 0, number(777.0));
+            sh.set(3, 0, number(888.0));
+            // Dependent formula summing column A's first and last visible rows.
+            sh.set(0, 2, formula(&format!("=A1+A{total_rows}")));
+        }
+        let await_recalc = |app: &mut SheetApp| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !app.doc.calc.deps_built
+                || app.doc.calc.bg_recalc_rx.is_some()
+                || app.tasks.needs_full
+            {
+                app.start_silent_recalc(&ctx);
+                app.poll_silent_recalc();
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "重算超时 count={visible_count} status={}",
+                    app.status
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        app.recalc_all_and_deps_adaptive();
+        await_recalc(&mut app);
+
+        app.sel = (0, 0);
+        app.sel_end = (total_rows - 1, 0);
+        app.paste_values_visible_ext(Some("5".into()), None);
+
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(5.0), "count={visible_count}");
+        assert_eq!(app.wb.sheet(0).value(total_rows - 1, 0), Value::Number(5.0), "count={visible_count}");
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(777.0), "filter hidden untouched");
+        assert_eq!(app.wb.sheet(0).value(3, 0), Value::Number(888.0), "manual hidden untouched");
+        await_recalc(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(10.0), "dependent recalc count={visible_count}");
+
+        assert!(app.apply_undo(false), "undo count={visible_count}");
+        await_recalc(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(total_rows - 1, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(777.0));
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(0.0), "undo recalc count={visible_count}");
+        assert!(app.apply_undo(true), "redo count={visible_count}");
+        await_recalc(&mut app);
+        assert_eq!(app.wb.sheet(0).value(total_rows - 1, 0), Value::Number(5.0));
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(10.0), "redo recalc count={visible_count}");
+    }
+}
+
+#[test]
+fn paste_values_visible_context_menu_strip_and_ribbon_entries_work_with_raw_input() {
+    let _env = TestEnv::new("paste-values-visible-ui");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+
+    // Verify Ribbon PasteMenu registers PasteValuesVisibleItem and ctl_state tracks clipboard.
+    assert!(!app.ctl_state("PasteValuesVisibleItem").enabled, "disabled when clipboard is empty");
+    let paste_menu = app
+        .chrome
+        .ribbon
+        .find_menu("PasteMenu")
+        .expect("PasteMenu must exist in customUI.xml");
+    assert!(
+        paste_menu.items.iter().any(|item| matches!(
+            item,
+            crate::ribbon::MenuNode::Button(b) if b.id == "PasteValuesVisibleItem" && b.action() == "PasteValuesVisible"
+        )),
+        "PasteValuesVisibleItem must be registered in Ribbon PasteMenu"
+    );
+
+    // Seed sheet: formula in A1:A4 with row 1 manually hidden.
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, formula("=10+1"));
+        sh.set(1, 0, formula("=20+2"));
+        sh.set(2, 0, formula("=30+3"));
+        sh.set(0, 2, formula("=100+1"));
+        sh.set(1, 2, formula("=200+2"));
+        sh.set(2, 2, formula("=300+3"));
+        sh.hidden_rows_user.insert(1);
+    }
+    sheetcore::formula::recalc_all(&mut app.wb);
+
+    // Copy A1:A3 via Alt+; (visible cells [0, 2] -> [11, 33]).
+    app.sel = (0, 0);
+    app.sel_end = (2, 0);
+    app.ribbon_action("SelectVisibleCells", &ctx);
+    app.clip_copy(false, &ctx);
+    assert!(app.ctl_state("PasteValuesVisibleItem").enabled, "enabled once clipboard is populated");
+
+    // Select C1:C3 (visible rows 0 and 2, hidden row 1), open cell context menu, and click the
+    // 3rd icon in the 7-slot paste_strip (PasteValuesVisible) via real egui RawInput!
+    app.doc.view.extra_sel.clear();
+    app.doc.view.bump_extra_sel_rev();
+    app.sel = (0, 2);
+    app.sel_end = (2, 2);
+    app.interaction.ctx_menu = Some(crate::CtxMenuState {
+        pos: egui::pos2(80.0, 60.0),
+        frame: 0,
+        sub: None,
+        kind: crate::CtxKind::Cell,
+        idx: 0,
+        key: 0,
+        sub_key: 0,
+    });
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+    let mut now = 0.0_f64;
+    let mut run_frame = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        now += 0.2;
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(now),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |c| app.ctx_menu_window(c));
+    };
+    run_frame(&mut app, vec![]);
+    run_frame(&mut app, vec![]);
+    let panel = *app.interaction.ctx_rects.first().expect("context menu panel rect");
+    let rows = app.cell_ctx_menu_rows();
+    let strip_idx = rows.iter().position(|r| r.strip).expect("paste strip row");
+    let strip_top = crate::ctx_menu_ops::ctx_row_top(&rows, strip_idx, panel.top() + 4.0);
+    let strip_left = panel.left() + 1.0 + 6.0;
+    let strip_w = (panel.width() - 2.0) - 12.0;
+    let slot_w = strip_w / 7.0;
+    let click_pos = egui::pos2(
+        strip_left + slot_w * 2.5,
+        strip_top + 18.0 + 14.0,
+    );
+    run_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    run_frame(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.interaction.ctx_menu.is_none(), "clicking PasteValuesVisible should execute and close menu");
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(11.0));
+    assert!(app.wb.sheet(0).formula_of(0, 2).is_none());
+    assert_eq!(app.wb.sheet(0).value(2, 2), Value::Number(33.0));
+    assert!(app.wb.sheet(0).formula_of(2, 2).is_none());
+    assert_eq!(app.wb.sheet(0).formula_of(1, 2), Some("=200+2"), "hidden row 1 must remain untouched");
+}

@@ -4,36 +4,36 @@
   "mono_grid": {
     "cols": 15,
     "rows": 12,
-    "count": 166
+    "count": 167
   },
   "accent_grid": {
     "cols": 12,
-    "rows": 18,
-    "count": 216
+    "rows": 19,
+    "count": 220
   },
   "files": {
     "atlas_64.png": {
-      "bytes": 133847,
+      "bytes": 135077,
       "cell_px": 64,
       "stroke_width": 1.7
     },
     "atlas_32.png": {
-      "bytes": 60468,
+      "bytes": 60928,
       "cell_px": 32,
       "stroke_width": 1.95
     },
     "accent_64.png": {
-      "bytes": 83739,
+      "bytes": 85375,
       "cell_px": 64,
       "stroke_width": 1.7
     },
     "accent_32.png": {
-      "bytes": 41545,
+      "bytes": 42266,
       "cell_px": 32,
       "stroke_width": 1.95
     }
   },
-  "total_png_bytes": 319599,
+  "total_png_bytes": 323646,
   "icons": [
     {
       "index": 0,
@@ -1030,6 +1030,12 @@
       "name": "Settings",
       "source": "lucide:settings",
       "has_color": false
+    },
+    {
+      "index": 166,
+      "name": "PasteValuesVisible",
+      "source": "custom:PasteValuesVisible",
+      "has_color": true
     }
   ]
 }

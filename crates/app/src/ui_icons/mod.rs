@@ -232,9 +232,11 @@ pub enum Icon {
     ColWidth,
     /// 通用设置 / 选项（标准 Lucide 齿轮）
     Settings,
+    /// 粘贴值到可见单元格（剪贴板 + 2×2 可见单元格网格）
+    PasteValuesVisible,
 }
 
-/// 全部图标（保持既有 163 项公开清单兼容；图集覆盖全部 166 个枚举变体）
+/// 全部图标（保持既有 163 项公开清单兼容；图集覆盖全部 167 个枚举变体）
 pub const ALL_ICONS: [Icon; 163] = [
     Icon::Open, Icon::Save, Icon::SaveAs, Icon::Print, Icon::Undo, Icon::Redo,
     Icon::Paste, Icon::Cut, Icon::Copy, Icon::Brush, Icon::Fill, Icon::FontColor,
@@ -1044,7 +1046,7 @@ pub(crate) fn draw_control(ui: &egui::Ui, rect: Rect, icon: Icon, color: Color32
 mod tests {
     use super::*;
 
-    const ALL_ENUM_ICONS: [Icon; 166] = [
+    const ALL_ENUM_ICONS: [Icon; 167] = [
         Icon::Open, Icon::Save, Icon::SaveAs, Icon::Print, Icon::Undo, Icon::Redo,
         Icon::Paste, Icon::Cut, Icon::Copy, Icon::Brush, Icon::Fill, Icon::FontColor,
         Icon::AlignL, Icon::AlignC, Icon::AlignR, Icon::Top, Icon::Middle, Icon::Bottom,
@@ -1075,7 +1077,7 @@ mod tests {
         Icon::Spotlight, Icon::SplitPanes, Icon::HighlightDup, Icon::RejectDup, Icon::MergeSame,
         Icon::AiSparkle, Icon::InsertCell, Icon::DeleteCell, Icon::CellStyle, Icon::FnBook,
         Icon::Transpose, Icon::PasteLink, Icon::PastePic, Icon::NoBorder, Icon::ColWidth,
-        Icon::Settings,
+        Icon::Settings, Icon::PasteValuesVisible,
     ];
 
     #[test]
@@ -1083,10 +1085,10 @@ mod tests {
         assert_eq!(ALL_ICONS.len(), 163);
         assert_eq!(SHEET_ICONS.len(), 46);
         assert_eq!(RIBBON_COMMANDS, "cellan_ribbon_commands");
-        let mut seen = [false; 166];
+        let mut seen = [false; 167];
         for icon in ALL_ENUM_ICONS {
             let idx = icon_index(icon);
-            assert!(idx < 166, "{icon:?} index out of range: {idx}");
+            assert!(idx < 167, "{icon:?} index out of range: {idx}");
             assert!(!seen[idx], "duplicate atlas index {idx} for {icon:?}");
             seen[idx] = true;
         }

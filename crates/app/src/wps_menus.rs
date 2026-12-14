@@ -21,6 +21,7 @@ use crate::{col_label, ui_kit, Clip, LastPasteState, SheetApp};
 pub(crate) enum PasteMode {
     All,
     Values,
+    ValuesVisible,
     ValuesNumFmt,
     ValuesSourceFmt,
     Formulas,
@@ -1755,6 +1756,7 @@ impl SheetApp {
         match mode {
             PasteMode::All => self.clip_paste(false, None),
             PasteMode::Values => self.apply_wps_paste_variant(ctx, PasteMode::Values),
+            PasteMode::ValuesVisible => self.paste_values_visible(ctx),
             PasteMode::ValuesNumFmt => self.apply_wps_paste_variant(ctx, PasteMode::ValuesNumFmt),
             PasteMode::ValuesSourceFmt => self.apply_wps_paste_variant(ctx, PasteMode::ValuesSourceFmt),
             PasteMode::Formulas => self.apply_wps_paste_variant(ctx, PasteMode::Formulas),

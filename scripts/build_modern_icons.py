@@ -47,7 +47,7 @@ MONO_COLS = 15
 MONO_ROWS = 12
 ACCENT_COLS = 12
 
-# Exact declaration order of `pub enum Icon` in crates/app/src/ui_icons/mod.rs (166 variants).
+# Exact declaration order of `pub enum Icon` in crates/app/src/ui_icons/mod.rs (167 variants).
 ICON_ORDER: list[str] = [
     "Open", "Save", "SaveAs", "Print", "Undo", "Redo",
     "Paste", "Cut", "Copy", "Brush", "Fill", "FontColor",
@@ -79,8 +79,9 @@ ICON_ORDER: list[str] = [
     "Spotlight", "SplitPanes", "HighlightDup", "RejectDup", "MergeSame",
     "AiSparkle", "InsertCell", "DeleteCell", "CellStyle", "FnBook",
     "Transpose", "PasteLink", "PastePic", "NoBorder", "ColWidth", "Settings",
+    "PasteValuesVisible",
 ]
-assert len(ICON_ORDER) == 166, f"Expected 166 icons, got {len(ICON_ORDER)}"
+assert len(ICON_ORDER) == 167, f"Expected 167 icons, got {len(ICON_ORDER)}"
 
 # Direct Lucide 1.82.0 icon mappings (ISC / Feather MIT).
 # Icons not in this dict are custom Lucide-matched 24x24 spreadsheet SVGs below.
@@ -1221,6 +1222,23 @@ def build_custom_svgs() -> dict[str, dict[str, Any]]:
                 ("InfoSoft", '<rect x="9.1" y="4.1" width="5.8" height="15.8" rx="1" fill="currentColor" stroke="none" />'),
                 ("Info", '<rect x="8.5" y="3.5" width="7" height="17" rx="1.6" /><path d="M8.5 9h7" /><path d="M8.5 15h7" />'),
                 ("Warn", '<path d="M2.5 12h3.5" /><path d="m4.5 9.8-2.2 2.2 2.2 2.2" /><path d="M21.5 12H18" /><path d="m19.5 9.8 2.2 2.2-2.2 2.2" />'),
+            ],
+        },
+        # PasteValuesVisible: clipboard + crisp 2x2 visible-cells grid badge in bottom-right
+        "PasteValuesVisible": {
+            "mono": (
+                '<rect x="7.5" y="2.5" width="6" height="3.2" rx="1" />'
+                '<path d="M9 19.5H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2.5" />'
+                '<path d="M13.5 4H16a2 2 0 0 1 2 2v3" />'
+                '<rect x="11.5" y="11" width="9.5" height="9.5" rx="1.6" />'
+                '<path d="M11.5 15.75h9.5" />'
+                '<path d="M16.25 11v9.5" />'
+            ),
+            "layers": [
+                ("WarnSoft", '<path d="M5 4h11a2 2 0 0 1 2 2v3H11.5v10.5H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" fill="currentColor" stroke="none" />'),
+                ("AccentSoft", '<rect x="12.1" y="11.6" width="8.3" height="8.3" rx="1" fill="currentColor" stroke="none" />'),
+                ("Text", '<rect x="7.5" y="2.5" width="6" height="3.2" rx="1" /><path d="M9 19.5H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2.5" /><path d="M13.5 4H16a2 2 0 0 1 2 2v3" />'),
+                ("Accent", '<rect x="11.5" y="11" width="9.5" height="9.5" rx="1.6" /><path d="M11.5 15.75h9.5" /><path d="M16.25 11v9.5" />'),
             ],
         },
     }

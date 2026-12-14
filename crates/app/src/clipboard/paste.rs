@@ -5,7 +5,8 @@ use crate::{SheetApp, office_clipboard};
 use sheetcore::Cell;
 use sheetcore::transfer::{
     CellTransferPlan, CellTransferPolicy, MappedRows, SourceAxis, TilingOutcome,
-    TransferExecutionStrategy, TransferOpKind, resolve_tiling,
+    TransferExecutionStrategy, TransferOpKind, VisiblePasteOutcome, VisiblePasteTarget,
+    resolve_tiling, resolve_visible_paste_target,
 };
 
 /// Matches `sheetcore::cell_shift_patch::MAX_ENTRIES`.
@@ -1482,6 +1483,279 @@ impl SheetApp {
         }
         self.editor.last_paste = badge;
         self.status = format!("已粘贴 {h} 行 × {w} 列");
+    }
+
+    /// 粘贴值到可见单元格：剥离公式与字符级富文本，严格跳过所有筛选隐藏行、手动隐藏行与隐藏列，
+    /// 保留目标单元格样式与元数据，并统一经 `execute_cell_batch_values_edit` 提交。
+    pub(crate) fn paste_values_visible(&mut self, _ctx: &eframe::egui::Context) {
+        let ext_text = self.system_paste_text();
+        self.paste_values_visible_impl(ext_text, None, true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paste_values_visible_ext(
+        &mut self,
+        ext_text: Option<String>,
+        ext_rich: Option<office_clipboard::RichClipboard>,
+    ) {
+        self.paste_values_visible_impl(ext_text, ext_rich, false);
+    }
+
+    fn paste_values_visible_impl(
+        &mut self,
+        ext_text: Option<String>,
+        ext_rich: Option<office_clipboard::RichClipboard>,
+        allow_os_rich: bool,
+    ) {
+        // Check document-wide gates early without rejecting locked hidden rows inside the
+        // selection bounding box; visible target cell locks are verified atomically by
+        // `execute_cell_batch_values_edit` -> `preflight_access`.
+        if self.waiting_for_shared_snapshot() {
+            return;
+        }
+        if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
+            self.status = "正在等待宿主确认插删操作".into();
+            return;
+        }
+        if self.doc.calc.deps_pending {
+            self.status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
+            return;
+        }
+        let in_room = self.net.is_some() || self.doc.collab.room_lost;
+        let max_cells = if in_room {
+            MAX_ROOM_PASTE_ENTRIES
+        } else {
+            sheetcore::undo::MAX_DENSE_RECT_KEYS
+        };
+        let oversized_msg = if in_room {
+            "粘贴内容过大（单次最多支持 20 万个单元格）"
+        } else {
+            "粘贴内容过大（单次最多支持 50 万个单元格）"
+        };
+
+        let os_seq_changed =
+            allow_os_rich && self.clipboard_seq_changed_now(current_os_clipboard_seq());
+        let use_internal = ext_rich.is_none()
+            && !os_seq_changed
+            && self.internal_clip_for(ext_text.as_deref(), true).is_some();
+        if use_internal && !self.refresh_cut_sheet() {
+            return;
+        }
+        let values: Vec<Vec<sheetcore::Value>> = if use_internal {
+            let Some(clip) = self.clipboard.clip.as_ref() else {
+                self.status = "剪贴板是空的".into();
+                return;
+            };
+            if office_clipboard::delayed::is_full_columns(clip.rect) {
+                self.status = "整列源区域超出可见单元格粘贴上限，请先选中具体数据区域后再复制".into();
+                return;
+            }
+            if let Some(range) = &clip.deferred {
+                let (h, w) = range.dimensions();
+                if h == 0 || w == 0 {
+                    self.status = "剪贴板是空的".into();
+                    return;
+                }
+                if u64::from(h).saturating_mul(u64::from(w)) > max_cells as u64 {
+                    self.status = oversized_msg.into();
+                    return;
+                }
+            }
+            clip.cells()
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|(cell, _)| cell.value.without_character_formatting())
+                        .collect()
+                })
+                .collect()
+        } else if let Some(rich) = ext_rich.or_else(|| {
+            (allow_os_rich && !cfg!(test) && office_clipboard::has_rich_table_format())
+                .then(|| office_clipboard::read_rich_table_ext(true))
+                .flatten()
+        }) {
+            if let office_clipboard::RichClipboard::Sparse(ref sparse) = rich
+                && u64::from(sparse.rows).saturating_mul(u64::from(sparse.cols)) > max_cells as u64
+            {
+                self.status = oversized_msg.into();
+                return;
+            }
+            let mut tmp_styles = self.wb.styles.clone();
+            let Some(grid) = self.materialize_rich_clipboard_matrix(rich, &mut tmp_styles) else {
+                return;
+            };
+            grid.into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|(cell, _)| cell.value.without_character_formatting())
+                        .collect()
+                })
+                .collect()
+        } else if let Some(t) = ext_text.filter(|s| !s.is_empty()) {
+            Self::parse_clip_text(&t)
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|(cell, _)| cell.value.without_character_formatting())
+                        .collect()
+                })
+                .collect()
+        } else {
+            self.status = "剪贴板是空的".into();
+            return;
+        };
+
+        let base_h = values.len() as u32;
+        let base_w = values.iter().map(Vec::len).max().unwrap_or(0) as u32;
+        if base_h == 0 || base_w == 0 {
+            self.status = "剪贴板是空的".into();
+            return;
+        }
+        if u64::from(base_h).saturating_mul(u64::from(base_w)) > max_cells as u64 {
+            self.status = oversized_msg.into();
+            return;
+        }
+
+        let si = self.sheet_idx;
+        let sel_rects = self.sel_rects();
+        let target = match resolve_visible_paste_target(
+            self.wb.sheet(si),
+            base_h,
+            base_w,
+            &sel_rects,
+            max_cells,
+        ) {
+            VisiblePasteOutcome::Target(t) => t,
+            VisiblePasteOutcome::NoVisibleCells => {
+                self.status = "所选区域内没有可粘贴的可见单元格".into();
+                return;
+            }
+            VisiblePasteOutcome::OutOfBounds => {
+                self.status = "粘贴区域超出工作表行列边界".into();
+                return;
+            }
+            VisiblePasteOutcome::Oversized { .. } => {
+                self.status = oversized_msg.into();
+                return;
+            }
+            VisiblePasteOutcome::IncompatibleMultiSelection => {
+                self.status = "多重选区与剪贴板尺寸不匹配，无法粘贴值到可见单元格".into();
+                return;
+            }
+        };
+
+        if target
+            .physical_rects()
+            .into_iter()
+            .any(|rect| self.rect_overlaps_any_pivot(si, rect))
+        {
+            self.status = "不能粘贴覆盖数据透视表区域".into();
+            return;
+        }
+
+        let Some((first_pos, last_pos)) = target.bounds() else {
+            self.status = "所选区域内没有可粘贴的可见单元格".into();
+            return;
+        };
+
+        let mut writes = Vec::with_capacity(target.cell_count() as usize);
+        match &target {
+            VisiblePasteTarget::Grid { rows, cols, .. } => {
+                for r_run in rows.runs() {
+                    for rr in r_run.phys_start..=r_run.phys_end {
+                        let li = r_run.logical_start + (rr - r_run.phys_start);
+                        let src_row = &values[(li % base_h) as usize];
+                        for c_run in cols.runs() {
+                            for cc in c_run.phys_start..=c_run.phys_end {
+                                let lj = c_run.logical_start + (cc - c_run.phys_start);
+                                let val = src_row
+                                    .get((lj % base_w) as usize)
+                                    .cloned()
+                                    .unwrap_or(sheetcore::Value::Empty);
+                                writes.push(sheetcore::tx::CellWrite::cell(
+                                    rr,
+                                    cc,
+                                    Cell {
+                                        value: val,
+                                        formula: None,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            VisiblePasteTarget::ScatteredScalar { rects, .. } => {
+                let val = values[0]
+                    .first()
+                    .cloned()
+                    .unwrap_or(sheetcore::Value::Empty);
+                let mut coords = Vec::with_capacity(target.cell_count() as usize);
+                for &(r1, c1, r2, c2) in rects {
+                    for rr in r1..=r2 {
+                        for cc in c1..=c2 {
+                            coords.push((rr, cc));
+                        }
+                    }
+                }
+                coords.sort_unstable();
+                coords.dedup();
+                for (rr, cc) in coords {
+                    writes.push(sheetcore::tx::CellWrite::cell(
+                        rr,
+                        cc,
+                        Cell {
+                            value: val.clone(),
+                            formula: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        let en = crate::i18n::is_en();
+        let label = crate::i18n::pick("粘贴值到可见单元格", "Paste Values to Visible Cells");
+        let intent = sheetcore::tx::CellBatchIntent::new(si, writes);
+        match self.execute_cell_batch_values_edit(intent, label, (si, first_pos.0, first_pos.1)) {
+            Ok(
+                crate::tx_exec::ValuesBatchOutcome::Committed(_)
+                | crate::tx_exec::ValuesBatchOutcome::QueuedInRoom,
+            ) => {
+                self.editor.last_paste = None;
+                if self.doc.view.extra_sel.is_empty() {
+                    self.sel = first_pos;
+                    self.sel_end = last_pos;
+                }
+                self.status = match &target {
+                    VisiblePasteTarget::Grid { rows, cols, .. } => {
+                        if en {
+                            format!(
+                                "Pasted values to visible cells ({} rows × {} cols)",
+                                rows.len(),
+                                cols.len()
+                            )
+                        } else {
+                            format!("已粘贴值到可见单元格（{} 行 × {} 列）", rows.len(), cols.len())
+                        }
+                    }
+                    VisiblePasteTarget::ScatteredScalar { cell_count, .. } => {
+                        if en {
+                            format!("Pasted values to {cell_count} visible cells")
+                        } else {
+                            format!("已粘贴值到 {cell_count} 个可见单元格")
+                        }
+                    }
+                };
+            }
+            Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {
+                self.editor.last_paste = None;
+                self.status = crate::i18n::pick("可见单元格内容无变化", "Visible cells unchanged").into();
+            }
+            Err(sheetcore::tx::TxError::WriteBlocked | sheetcore::tx::TxError::CollabRejected) => {}
+            Err(err) => {
+                self.status = err.message().into();
+            }
+        }
     }
 
     pub(super) fn paste_merge_edit(

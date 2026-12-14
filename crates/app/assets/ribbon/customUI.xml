@@ -69,6 +69,7 @@
             <menu id="PasteMenu">
               <button id="PasteDirectItem" label="粘贴" imageMso="Paste" onAction="Paste"/>
               <button id="PasteValuesItem" label="粘贴为数值" imageMso="PasteValues123" onAction="PasteValues"/>
+              <button id="PasteValuesVisibleItem" label="粘贴值到可见单元格" imageMso="PasteValuesVisible" onAction="PasteValuesVisible"/>
               <button id="PasteFormulasItem" label="仅粘贴公式" imageMso="Fx" onAction="PasteFormulas"/>
               <button id="PasteTransposeItem" label="转置粘贴" imageMso="Transpose" onAction="PasteTranspose"/>
               <button id="PasteFormatsItem" label="仅粘贴格式" imageMso="Brush" onAction="PasteFormats"/>

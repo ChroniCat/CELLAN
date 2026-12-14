@@ -842,6 +842,9 @@ pub enum RowFilterMode {
     /// When `Sheet::hidden_rows` intersects the range, exclude both
     /// `Sheet::hidden_rows` and `Sheet::hidden_rows_user` (Excel/CELLAN paste semantics).
     FilterAndUserWhenFiltered,
+    /// Always exclude both `Sheet::hidden_rows` and `Sheet::hidden_rows_user`,
+    /// regardless of whether an AutoFilter is active ("Paste Values to Visible Cells").
+    AllHidden,
 }
 
 /// One contiguous run mapping logical offsets
@@ -939,6 +942,55 @@ impl MappedRows {
         None
     }
 
+    /// Map `height` destination rows starting at `start`, ALWAYS skipping both
+    /// filter/outline hidden rows (`sh.hidden_rows`) and manually hidden rows
+    /// (`sh.hidden_rows_user`).
+    pub fn from_sheet_anchor_visible(sh: &Sheet, start: u32, height: u32) -> Option<Self> {
+        let end = start.checked_add(height.checked_sub(1)?)?;
+        if end >= MAX_ROWS {
+            return None;
+        }
+        if !sh.hidden_rows.intersects_range(start, end)
+            && !sh.hidden_rows_user.intersects_range(start, end)
+        {
+            return Some(Self {
+                runs: vec![RowRun {
+                    logical_start: 0,
+                    phys_start: start,
+                    phys_end: end,
+                }],
+                total_rows: height,
+                filtered: false,
+            });
+        }
+        let hidden = HiddenIndices::from_intervals(
+            sh.hidden_rows
+                .intervals()
+                .iter()
+                .chain(sh.hidden_rows_user.intervals())
+                .copied(),
+        );
+        let mut runs = Vec::new();
+        let mut used = 0u32;
+        for (first, last) in hidden.complement_in(start, MAX_ROWS - 1) {
+            let take = (last - first + 1).min(height - used);
+            runs.push(RowRun {
+                logical_start: used,
+                phys_start: first,
+                phys_end: first + take - 1,
+            });
+            used += take;
+            if used == height {
+                return Some(Self {
+                    runs,
+                    total_rows: height,
+                    filtered: true,
+                });
+            }
+        }
+        None
+    }
+
     /// Collect all visible physical row intervals within `[r1, r2]` according to `mode`.
     pub fn visible_in_range(sh: &Sheet, r1: u32, r2: u32, mode: RowFilterMode) -> Self {
         if r1 > r2 || r1 >= MAX_ROWS {
@@ -984,6 +1036,34 @@ impl MappedRows {
                 }
                 let filter_vis = sh.hidden_rows.complement_in(r1, r2);
                 if sh.hidden_rows_user.is_empty() {
+                    return Self::from_intervals_marked(&filter_vis, true);
+                }
+                let mut combined = Vec::with_capacity(filter_vis.len());
+                for (a, b) in filter_vis {
+                    combined.extend(sh.hidden_rows_user.complement_in(a, b));
+                }
+                Self::from_intervals_marked(&combined, true)
+            }
+            RowFilterMode::AllHidden => {
+                let has_filter = sh.hidden_rows.intersects_range(r1, r2);
+                let has_user = sh.hidden_rows_user.intersects_range(r1, r2);
+                if !has_filter && !has_user {
+                    return Self {
+                        runs: vec![RowRun {
+                            logical_start: 0,
+                            phys_start: r1,
+                            phys_end: r2,
+                        }],
+                        total_rows: r2 - r1 + 1,
+                        filtered: false,
+                    };
+                }
+                let filter_vis = if has_filter {
+                    sh.hidden_rows.complement_in(r1, r2)
+                } else {
+                    vec![(r1, r2)]
+                };
+                if !has_user {
                     return Self::from_intervals_marked(&filter_vis, true);
                 }
                 let mut combined = Vec::with_capacity(filter_vis.len());
@@ -1182,6 +1262,456 @@ impl MappedRows {
         }
         Some(rows)
     }
+}
+
+/// Compact `O(hidden_intervals)` mapping between logical columns `0..len` and
+/// physical sheet columns, symmetric to [`MappedRows`] for `Sheet::hidden_cols`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MappedCols {
+    runs: Vec<RowRun>,
+    total_cols: u32,
+    filtered: bool,
+}
+
+impl MappedCols {
+    /// Collect all visible physical column intervals within `[c1, c2]`, excluding `sh.hidden_cols`.
+    pub fn visible_in_range(sh: &Sheet, c1: u32, c2: u32) -> Self {
+        if c1 > c2 || c1 >= MAX_COLS {
+            return Self::default();
+        }
+        let c2 = c2.min(MAX_COLS - 1);
+        if !sh.hidden_cols.intersects_range(c1, c2) {
+            return Self {
+                runs: vec![RowRun {
+                    logical_start: 0,
+                    phys_start: c1,
+                    phys_end: c2,
+                }],
+                total_cols: c2 - c1 + 1,
+                filtered: false,
+            };
+        }
+        let intervals = sh.hidden_cols.complement_in(c1, c2);
+        Self::from_intervals_marked(&intervals, true)
+    }
+
+    /// Map `width` visible destination columns starting at `start`, skipping `sh.hidden_cols`.
+    pub fn from_sheet_anchor_visible(sh: &Sheet, start: u32, width: u32) -> Option<Self> {
+        let end = start.checked_add(width.checked_sub(1)?)?;
+        if end >= MAX_COLS {
+            return None;
+        }
+        if !sh.hidden_cols.intersects_range(start, end) {
+            return Some(Self {
+                runs: vec![RowRun {
+                    logical_start: 0,
+                    phys_start: start,
+                    phys_end: end,
+                }],
+                total_cols: width,
+                filtered: false,
+            });
+        }
+        let mut runs = Vec::new();
+        let mut used = 0u32;
+        for (first, last) in sh.hidden_cols.complement_in(start, MAX_COLS - 1) {
+            let take = (last - first + 1).min(width - used);
+            runs.push(RowRun {
+                logical_start: used,
+                phys_start: first,
+                phys_end: first + take - 1,
+            });
+            used += take;
+            if used == width {
+                return Some(Self {
+                    runs,
+                    total_cols: width,
+                    filtered: true,
+                });
+            }
+        }
+        None
+    }
+
+    /// Build from ordered disjoint inclusive physical column intervals `[(left, right)]`.
+    pub fn from_intervals(intervals: &[(u32, u32)]) -> Self {
+        Self::from_intervals_marked(intervals, intervals.len() > 1)
+    }
+
+    fn from_intervals_marked(intervals: &[(u32, u32)], filtered: bool) -> Self {
+        let mut offset = 0u32;
+        let mut runs = Vec::with_capacity(intervals.len());
+        for &(left, right) in intervals {
+            if left > right {
+                continue;
+            }
+            runs.push(RowRun {
+                logical_start: offset,
+                phys_start: left,
+                phys_end: right,
+            });
+            offset = offset.saturating_add(right - left + 1);
+        }
+        Self {
+            runs,
+            total_cols: offset,
+            filtered,
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> u32 {
+        self.total_cols
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.total_cols == 0
+    }
+
+    #[inline]
+    pub const fn is_filtered(&self) -> bool {
+        self.filtered
+    }
+
+    #[inline]
+    pub fn runs(&self) -> &[RowRun] {
+        &self.runs
+    }
+
+    pub fn intervals(&self) -> Vec<(u32, u32)> {
+        self.runs
+            .iter()
+            .map(|r| (r.phys_start, r.phys_end))
+            .collect()
+    }
+
+    #[inline]
+    pub fn first_col(&self) -> Option<u32> {
+        self.runs.first().map(|r| r.phys_start)
+    }
+
+    #[inline]
+    pub fn last_col(&self) -> Option<u32> {
+        self.runs.last().map(|r| r.phys_end)
+    }
+
+    /// Map a logical column offset `0..self.len()` to its physical sheet column in `O(log runs)`.
+    #[inline]
+    pub fn at(&self, offset: u32) -> u32 {
+        let i = self
+            .runs
+            .partition_point(|r| r.logical_start <= offset)
+            .saturating_sub(1);
+        let run = self.runs[i];
+        run.phys_start + (offset - run.logical_start)
+    }
+
+    /// Materialize physical column indices only when `self.len() <= max_len`.
+    pub fn to_dense_cols(&self, max_len: usize) -> Option<Vec<u32>> {
+        if self.total_cols as usize > max_len {
+            return None;
+        }
+        let mut cols = Vec::with_capacity(self.total_cols as usize);
+        for run in &self.runs {
+            cols.extend(run.phys_start..=run.phys_end);
+        }
+        Some(cols)
+    }
+}
+
+/// Resolved destination geometry for "Paste Values to Visible Cells" (`粘贴值到可见单元格`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisiblePasteTarget {
+    /// Cartesian grid of visible rows × visible columns (single-rect exact, single-rect
+    /// tiled, single-rect anchor expansion, or Cartesian multi-area such as `Alt+;`).
+    Grid {
+        rows: MappedRows,
+        cols: MappedCols,
+        repeat_rows: u32,
+        repeat_cols: u32,
+        tiled: bool,
+    },
+    /// Arbitrary non-Cartesian multi-selection when clipboard is 1×1: visible rectangles
+    /// clipped against all hidden rows and hidden columns (may overlap; callers deduplicate).
+    ScatteredScalar {
+        rects: Vec<Rect>,
+        cell_count: u64,
+    },
+}
+
+impl VisiblePasteTarget {
+    /// Total number of unique visible destination cells written by this target.
+    pub fn cell_count(&self) -> u64 {
+        match self {
+            Self::Grid { rows, cols, .. } => u64::from(rows.len()).saturating_mul(u64::from(cols.len())),
+            Self::ScatteredScalar { cell_count, .. } => *cell_count,
+        }
+    }
+
+    /// Compact physical rectangles covering every destination cell without hidden rows/cols.
+    pub fn physical_rects(&self) -> Vec<Rect> {
+        match self {
+            Self::Grid { rows, cols, .. } => {
+                let mut out = Vec::with_capacity(rows.runs().len().saturating_mul(cols.runs().len()));
+                for r in rows.runs() {
+                    for c in cols.runs() {
+                        out.push((r.phys_start, c.phys_start, r.phys_end, c.phys_end));
+                    }
+                }
+                out
+            }
+            Self::ScatteredScalar { rects, .. } => rects.clone(),
+        }
+    }
+
+    /// Top-left and bottom-right visible physical coordinates of this target.
+    pub fn bounds(&self) -> Option<((u32, u32), (u32, u32))> {
+        match self {
+            Self::Grid { rows, cols, .. } => {
+                let r1 = rows.first_row()?;
+                let r2 = rows.last_row()?;
+                let c1 = cols.first_col()?;
+                let c2 = cols.last_col()?;
+                Some(((r1, c1), (r2, c2)))
+            }
+            Self::ScatteredScalar { rects, .. } => {
+                let &(r1, c1, r2, c2) = rects.first()?;
+                let mut min_r = r1;
+                let mut min_c = c1;
+                let mut max_r = r2;
+                let mut max_c = c2;
+                for &(a, b, c, d) in &rects[1..] {
+                    min_r = min_r.min(a);
+                    min_c = min_c.min(b);
+                    max_r = max_r.max(c);
+                    max_c = max_c.max(d);
+                }
+                Some(((min_r, min_c), (max_r, max_c)))
+            }
+        }
+    }
+}
+
+/// Pure resolution outcome for "Paste Values to Visible Cells".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisiblePasteOutcome {
+    Target(VisiblePasteTarget),
+    NoVisibleCells,
+    OutOfBounds,
+    Oversized { cell_count: u64 },
+    IncompatibleMultiSelection,
+}
+
+/// Resolve destination visible cells for "Paste Values to Visible Cells".
+///
+/// Strictly skips ALL hidden rows (`Sheet::hidden_rows` and `Sheet::hidden_rows_user`)
+/// and hidden columns (`Sheet::hidden_cols`), supporting:
+/// - Single-rectangle exact match, integer-multiple tiling, and anchor expansion
+///   starting from the top-left visible cell of the selection.
+/// - Multi-area selections (`sel_rects()`, e.g. `Alt+;` "Select Visible Cells"):
+///   Cartesian visible grids support exact match and tiling; arbitrary multi-selections
+///   are supported for 1×1 scalar clipboards (deduplicating overlapping cells).
+pub fn resolve_visible_paste_target(
+    sh: &Sheet,
+    base_h: u32,
+    base_w: u32,
+    selection_rects: &[Rect],
+    max_cells: usize,
+) -> VisiblePasteOutcome {
+    if base_h == 0 || base_w == 0 || selection_rects.is_empty() {
+        return VisiblePasteOutcome::NoVisibleCells;
+    }
+    let max_u64 = max_cells as u64;
+    let mut norm = Vec::with_capacity(selection_rects.len());
+    for &(a, b, c, d) in selection_rects {
+        let (r1, r2) = (a.min(c), a.max(c));
+        let (c1, c2) = (b.min(d), b.max(d));
+        if r2 >= MAX_ROWS || c2 >= MAX_COLS {
+            return VisiblePasteOutcome::OutOfBounds;
+        }
+        norm.push((r1, c1, r2, c2));
+    }
+
+    if norm.len() == 1 {
+        let (r1, c1, r2, c2) = norm[0];
+        let vis_rows = MappedRows::visible_in_range(sh, r1, r2, RowFilterMode::AllHidden);
+        let vis_cols = MappedCols::visible_in_range(sh, c1, c2);
+        if vis_rows.is_empty() || vis_cols.is_empty() {
+            return VisiblePasteOutcome::NoVisibleCells;
+        }
+        let vh = vis_rows.len();
+        let vw = vis_cols.len();
+        if vh == base_h && vw == base_w {
+            let area = u64::from(vh).saturating_mul(u64::from(vw));
+            if area > max_u64 {
+                return VisiblePasteOutcome::Oversized { cell_count: area };
+            }
+            return VisiblePasteOutcome::Target(VisiblePasteTarget::Grid {
+                rows: vis_rows,
+                cols: vis_cols,
+                repeat_rows: 1,
+                repeat_cols: 1,
+                tiled: false,
+            });
+        }
+        if (vh > base_h || vw > base_w) && vh % base_h == 0 && vw % base_w == 0 {
+            let area = u64::from(vh).saturating_mul(u64::from(vw));
+            if area > max_u64 {
+                return VisiblePasteOutcome::Oversized { cell_count: area };
+            }
+            return VisiblePasteOutcome::Target(VisiblePasteTarget::Grid {
+                rows: vis_rows,
+                cols: vis_cols,
+                repeat_rows: vh / base_h,
+                repeat_cols: vw / base_w,
+                tiled: true,
+            });
+        }
+        let area = u64::from(base_h).saturating_mul(u64::from(base_w));
+        if area > max_u64 {
+            return VisiblePasteOutcome::Oversized { cell_count: area };
+        }
+        let start_r = vis_rows.first_row().unwrap();
+        let start_c = vis_cols.first_col().unwrap();
+        let Some(dst_rows) = MappedRows::from_sheet_anchor_visible(sh, start_r, base_h) else {
+            return VisiblePasteOutcome::OutOfBounds;
+        };
+        let Some(dst_cols) = MappedCols::from_sheet_anchor_visible(sh, start_c, base_w) else {
+            return VisiblePasteOutcome::OutOfBounds;
+        };
+        return VisiblePasteOutcome::Target(VisiblePasteTarget::Grid {
+            rows: dst_rows,
+            cols: dst_cols,
+            repeat_rows: 1,
+            repeat_cols: 1,
+            tiled: false,
+        });
+    }
+
+    // Multi-area selection: clip each selected rectangle to strictly visible rows & cols.
+    let mut vis_rects: Vec<Rect> = Vec::new();
+    for &(r1, c1, r2, c2) in &norm {
+        let vr = MappedRows::visible_in_range(sh, r1, r2, RowFilterMode::AllHidden);
+        let vc = MappedCols::visible_in_range(sh, c1, c2);
+        if vr.is_empty() || vc.is_empty() {
+            continue;
+        }
+        for r_run in vr.runs() {
+            for c_run in vc.runs() {
+                vis_rects.push((r_run.phys_start, c_run.phys_start, r_run.phys_end, c_run.phys_end));
+            }
+        }
+    }
+    if vis_rects.is_empty() {
+        return VisiblePasteOutcome::NoVisibleCells;
+    }
+    vis_rects.sort_unstable();
+    vis_rects.dedup();
+
+    let mut row_bands: Vec<(u32, u32)> = vis_rects.iter().map(|r| (r.0, r.2)).collect();
+    row_bands.sort_unstable();
+    row_bands.dedup();
+    let mut col_bands: Vec<(u32, u32)> = vis_rects.iter().map(|r| (r.1, r.3)).collect();
+    col_bands.sort_unstable();
+    col_bands.dedup();
+    let rows_disjoint = row_bands.windows(2).all(|w| w[0].1 < w[1].0);
+    let cols_disjoint = col_bands.windows(2).all(|w| w[0].1 < w[1].0);
+    let is_cartesian = rows_disjoint
+        && cols_disjoint
+        && vis_rects.len() == row_bands.len().saturating_mul(col_bands.len())
+        && row_bands.iter().all(|&(ra, rb)| {
+            col_bands
+                .iter()
+                .all(|&(ca, cb)| vis_rects.binary_search(&(ra, ca, rb, cb)).is_ok())
+        });
+
+    if is_cartesian {
+        let vis_rows = MappedRows::from_intervals(&row_bands);
+        let vis_cols = MappedCols::from_intervals(&col_bands);
+        let vh = vis_rows.len();
+        let vw = vis_cols.len();
+        if vh == base_h && vw == base_w {
+            let area = u64::from(vh).saturating_mul(u64::from(vw));
+            if area > max_u64 {
+                return VisiblePasteOutcome::Oversized { cell_count: area };
+            }
+            return VisiblePasteOutcome::Target(VisiblePasteTarget::Grid {
+                rows: vis_rows,
+                cols: vis_cols,
+                repeat_rows: 1,
+                repeat_cols: 1,
+                tiled: false,
+            });
+        }
+        if (vh > base_h || vw > base_w) && vh % base_h == 0 && vw % base_w == 0 {
+            let area = u64::from(vh).saturating_mul(u64::from(vw));
+            if area > max_u64 {
+                return VisiblePasteOutcome::Oversized { cell_count: area };
+            }
+            return VisiblePasteOutcome::Target(VisiblePasteTarget::Grid {
+                rows: vis_rows,
+                cols: vis_cols,
+                repeat_rows: vh / base_h,
+                repeat_cols: vw / base_w,
+                tiled: true,
+            });
+        }
+        return VisiblePasteOutcome::IncompatibleMultiSelection;
+    }
+
+    if base_h == 1 && base_w == 1 {
+        // Count unique visible cells across arbitrary (possibly overlapping) rects without
+        // exceeding `max_cells` or doing O(N^2) checks on large fragmented selections.
+        let disjoint = if vis_rects.len() <= 256 {
+            (0..vis_rects.len()).all(|i| {
+                let (a1, b1, a2, b2) = vis_rects[i];
+                vis_rects[i + 1..].iter().all(|&(x1, y1, x2, y2)| {
+                    a2 < x1 || x2 < a1 || b2 < y1 || y2 < b1
+                })
+            })
+        } else {
+            vis_rects.windows(2).all(|w| {
+                w[0].2 < w[1].0 || (w[0].0 == w[1].0 && w[0].2 == w[1].2 && w[0].3 < w[1].1)
+            })
+        };
+        let cell_count = if disjoint {
+            let mut sum = 0u64;
+            for &(r1, c1, r2, c2) in &vis_rects {
+                let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+                sum = sum.saturating_add(area);
+                if sum > max_u64 {
+                    return VisiblePasteOutcome::Oversized { cell_count: sum };
+                }
+            }
+            sum
+        } else {
+            let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+            for &(r1, c1, r2, c2) in &vis_rects {
+                let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+                if area > max_u64 {
+                    return VisiblePasteOutcome::Oversized { cell_count: area };
+                }
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        seen.insert((r, c));
+                        if seen.len() as u64 > max_u64 {
+                            return VisiblePasteOutcome::Oversized {
+                                cell_count: seen.len() as u64,
+                            };
+                        }
+                    }
+                }
+            }
+            seen.len() as u64
+        };
+        return VisiblePasteOutcome::Target(VisiblePasteTarget::ScatteredScalar {
+            rects: vis_rects,
+            cell_count,
+        });
+    }
+
+    VisiblePasteOutcome::IncompatibleMultiSelection
 }
 
 /// Source coordinate axis: contiguous `[start, start + len - 1]` or compact explicit indices.
@@ -2637,5 +3167,110 @@ mod tests {
         let clear = CellTransferPolicy::for_op(TransferOpKind::ClearContents);
         let c_clr = clear.transform_cell(&src, |_| unreachable!()).unwrap();
         assert!(c_clr.is_blank());
+    }
+
+    #[test]
+    fn resolve_visible_paste_target_skips_filter_user_rows_and_hidden_cols() {
+        let mut sh = Sheet::new("VisPaste");
+        // Filter-hidden row 1, manually hidden row 3 (no filter needed), hidden col 2.
+        sh.hidden_rows.insert(1);
+        sh.hidden_rows_user.insert(3);
+        sh.hidden_cols.insert(2);
+
+        // 1) Exact match on single rect with both hidden rows and hidden cols:
+        // Rows 0..=4 -> visible [0, 2, 4] (3 rows); Cols 1..=3 -> visible [1, 3] (2 cols).
+        let exact = resolve_visible_paste_target(&sh, 3, 2, &[(0, 1, 4, 3)], 1000);
+        let VisiblePasteOutcome::Target(VisiblePasteTarget::Grid {
+            rows,
+            cols,
+            repeat_rows,
+            repeat_cols,
+            tiled,
+        }) = exact
+        else {
+            panic!("expected exact grid, got {exact:?}");
+        };
+        assert_eq!((repeat_rows, repeat_cols, tiled), (1, 1, false));
+        assert_eq!(rows.to_dense_rows(16).unwrap(), vec![0, 2, 4]);
+        assert_eq!(cols.to_dense_cols(16).unwrap(), vec![1, 3]);
+
+        // 2) Tiled 1x1 into 3x2 visible range (even when ONLY manual hidden rows/cols exist):
+        let mut manual = Sheet::new("ManualOnly");
+        manual.hidden_rows_user.insert(1);
+        manual.hidden_cols.insert(2);
+        let tiled_out = resolve_visible_paste_target(&manual, 1, 1, &[(0, 1, 3, 3)], 1000);
+        let VisiblePasteOutcome::Target(VisiblePasteTarget::Grid {
+            rows: m_rows,
+            cols: m_cols,
+            repeat_rows: mr,
+            repeat_cols: mc,
+            tiled: mt,
+        }) = tiled_out
+        else {
+            panic!("expected tiled grid, got {tiled_out:?}");
+        };
+        assert_eq!((mr, mc, mt), (3, 2, true));
+        assert_eq!(m_rows.to_dense_rows(16).unwrap(), vec![0, 2, 3]);
+        assert_eq!(m_cols.to_dense_cols(16).unwrap(), vec![1, 3]);
+
+        // 3) Anchor-only expansion from single visible cell skips manual hidden rows & hidden cols:
+        let anchor = resolve_visible_paste_target(&manual, 3, 2, &[(0, 1, 0, 1)], 1000);
+        let VisiblePasteOutcome::Target(VisiblePasteTarget::Grid { rows: a_rows, cols: a_cols, .. }) = anchor else {
+            panic!("expected anchor grid, got {anchor:?}");
+        };
+        assert_eq!(a_rows.to_dense_rows(16).unwrap(), vec![0, 2, 3]);
+        assert_eq!(a_cols.to_dense_cols(16).unwrap(), vec![1, 3]);
+
+        // 4) Cartesian multi-selection (as produced by Alt+; Select Visible Cells):
+        let alt_semi = resolve_visible_paste_target(
+            &sh,
+            3,
+            2,
+            &[(0, 1, 0, 1), (0, 3, 0, 3), (2, 1, 2, 1), (2, 3, 2, 3), (4, 1, 4, 1), (4, 3, 4, 3)],
+            1000,
+        );
+        let VisiblePasteOutcome::Target(VisiblePasteTarget::Grid { rows: c_rows, cols: c_cols, .. }) = alt_semi else {
+            panic!("expected cartesian grid, got {alt_semi:?}");
+        };
+        assert_eq!(c_rows.to_dense_rows(16).unwrap(), vec![0, 2, 4]);
+        assert_eq!(c_cols.to_dense_cols(16).unwrap(), vec![1, 3]);
+
+        // 5) Arbitrary non-Cartesian multi-selection: 1x1 succeeds (clipping hidden cells), 2x1 rejects.
+        let scattered = resolve_visible_paste_target(
+            &sh,
+            1,
+            1,
+            &[(0, 0, 2, 0), (4, 2, 4, 3)],
+            1000,
+        );
+        let VisiblePasteOutcome::Target(VisiblePasteTarget::ScatteredScalar { rects, cell_count }) = scattered else {
+            panic!("expected scattered scalar, got {scattered:?}");
+        };
+        assert_eq!(rects, vec![(0, 0, 0, 0), (2, 0, 2, 0), (4, 3, 4, 3)]);
+        assert_eq!(cell_count, 3);
+        assert_eq!(
+            resolve_visible_paste_target(&sh, 2, 1, &[(0, 0, 2, 0), (4, 2, 4, 3)], 1000),
+            VisiblePasteOutcome::IncompatibleMultiSelection
+        );
+
+        // 6) Completely hidden selection -> NoVisibleCells; oversized -> Oversized; OOB -> OutOfBounds.
+        assert_eq!(
+            resolve_visible_paste_target(&sh, 1, 1, &[(1, 1, 1, 3)], 1000),
+            VisiblePasteOutcome::NoVisibleCells
+        );
+        assert_eq!(
+            resolve_visible_paste_target(&sh, 1, 1, &[(0, 2, 4, 2)], 1000),
+            VisiblePasteOutcome::NoVisibleCells
+        );
+        assert_eq!(
+            resolve_visible_paste_target(&sh, 1, 1, &[(0, 0, MAX_ROWS - 1, 0)], 500_000),
+            VisiblePasteOutcome::Oversized {
+                cell_count: (MAX_ROWS - 2) as u64,
+            }
+        );
+        assert_eq!(
+            resolve_visible_paste_target(&sh, 3, 1, &[(MAX_ROWS - 2, 0, MAX_ROWS - 2, 0)], 1000),
+            VisiblePasteOutcome::OutOfBounds
+        );
     }
 }

@@ -82,6 +82,26 @@ impl SheetApp {
         cut_targets: impl IntoIterator<Item = (u32, u32)>,
     ) -> bool {
         let draft = std::mem::replace(&mut self.wb, original);
+        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, badge, cut_targets)
+    }
+
+    pub(crate) fn submit_room_paste_draft(
+        &mut self,
+        draft: Workbook,
+        cut: bool,
+        rich_edit: bool,
+    ) -> bool {
+        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, None, [])
+    }
+
+    fn submit_room_paste_draft_to_cells(
+        &mut self,
+        draft: Workbook,
+        cut: bool,
+        rich_edit: bool,
+        badge: Option<LastPasteState>,
+        cut_targets: impl IntoIterator<Item = (u32, u32)>,
+    ) -> bool {
         let Some(net) = &self.net else {
             self.status = "协作会话已关闭，已保留输入".into();
             return false;
