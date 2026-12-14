@@ -4110,10 +4110,21 @@ const BASELINE_PENDING_STRUCTURAL_CAP: usize = 32;
 struct RowDeleteIntervals {
     intervals: Vec<(u32, u32)>,
     prefix_deleted: Vec<u32>,
+    /// True when fused from sequential `Structural::DeleteRows` steps (canonicalizes non-canonical
+    /// spellings below `min_at` identically to `BaselineBook::shift_structural`); false when
+    /// constructed from `DeleteRowIntervalsPatch` (matching `structural::RowDeleteMap`).
+    canonicalize_below_min: bool,
 }
 
 impl RowDeleteIntervals {
     fn from_intervals(raw: &[(u32, u32)]) -> Option<Self> {
+        Self::from_intervals_with_canonicalize(raw, false)
+    }
+
+    fn from_intervals_with_canonicalize(
+        raw: &[(u32, u32)],
+        canonicalize_below_min: bool,
+    ) -> Option<Self> {
         let mut sorted: Vec<(u32, u32)> = raw
             .iter()
             .copied()
@@ -4144,6 +4155,7 @@ impl RowDeleteIntervals {
         Some(Self {
             intervals,
             prefix_deleted,
+            canonicalize_below_min,
         })
     }
 
@@ -4238,14 +4250,9 @@ impl RowDeleteIntervals {
             return None;
         }
         let mentioned = extract_mentioned_rows(formula);
-        if mentioned.is_empty() {
-            return None;
-        }
-        let max_r = *mentioned.last().unwrap();
-        let end_idx = self.intervals.partition_point(|&(lo, _)| lo <= max_r);
-        if end_idx == 0 {
-            return None;
-        }
+        let end_idx = mentioned
+            .last()
+            .map_or(0, |&max_r| self.intervals.partition_point(|&(lo, _)| lo <= max_r));
         let mut steps: Vec<(u32, u32)> = Vec::with_capacity(mentioned.len() * 2 + 1);
         let mut cur_idx = 0usize;
         for &r in &mentioned {
@@ -4273,7 +4280,13 @@ impl RowDeleteIntervals {
             steps.push((at, n));
         }
         if steps.is_empty() {
-            return None;
+            if !self.canonicalize_below_min {
+                return None;
+            }
+            // Non-canonical spelling below `min_at` (e.g., `=sum(a1:a2)`, `=A001`, `=SUM(A3:A1)`,
+            // `=sum(a:a)`) passed `formula_may_be_affected_from`; run one no-move pass at `min_at`
+            // so compacted `DeleteRows` canonicalizes identically to sequential `shift_structural`.
+            steps.push((self.min_at(), 1));
         }
         let mut cur = std::borrow::Cow::Borrowed(formula);
         let mut sh = crate::refs::Shift {
@@ -4439,14 +4452,9 @@ impl InsertRowRuns {
             return None;
         }
         let mentioned = extract_mentioned_rows(formula);
-        if mentioned.is_empty() {
-            return None;
-        }
-        let max_r = *mentioned.last().unwrap();
-        let end_idx = self.runs.partition_point(|&(at, _)| at <= max_r);
-        if end_idx == 0 {
-            return None;
-        }
+        let end_idx = mentioned
+            .last()
+            .map_or(0, |&max_r| self.runs.partition_point(|&(at, _)| at <= max_r));
         let mut steps: Vec<(u32, u32)> = Vec::with_capacity(mentioned.len() + 1);
         let mut cur_idx = 0usize;
         for &r in &mentioned {
@@ -4462,7 +4470,10 @@ impl InsertRowRuns {
             }
         }
         if steps.is_empty() {
-            return None;
+            // Non-canonical spelling below `min_at` (e.g., `=sum(a1:a2)`, `=A001`, `=SUM(A3:A1)`,
+            // `=sum(a:a)`) passed `formula_may_be_affected_from`; run one no-move pass at `min_at`
+            // so compacted `InsertRows` canonicalizes identically to sequential `shift_structural`.
+            steps.push((self.min_at(), 1));
         }
         let mut cur = std::borrow::Cow::Borrowed(formula);
         let mut sh = crate::refs::Shift {
@@ -4850,7 +4861,7 @@ fn compact_structural_steps(steps: &[crate::structural::Structural]) -> Vec<Batc
                             _ => None,
                         })
                         .collect();
-                    if let Some(del) = RowDeleteIntervals::from_intervals(&raw) {
+                    if let Some(del) = RowDeleteIntervals::from_intervals_with_canonicalize(&raw, true) {
                         out.push(BatchSheetOp::DeleteRowIntervals(del));
                     }
                     i = j;
@@ -5119,20 +5130,25 @@ fn compact_pending_baseline_ops(pending: &mut Vec<PendingBaselineOp>) {
             }
             if j - i >= 2 {
                 let mut raw: Vec<(u32, u32)> = Vec::new();
+                let mut canonicalize_below_min = false;
                 for item in &old[i..j] {
                     match &item.op {
                         BatchSheetOp::Structural(S::DeleteRows { at, n })
                             if *n > 0 && *at < MAX_ROWS =>
                         {
                             raw.push((*at, at.saturating_add(*n - 1).min(MAX_ROWS - 1)));
+                            canonicalize_below_min = true;
                         }
                         BatchSheetOp::DeleteRowIntervals(d) => {
                             raw.extend_from_slice(&d.intervals);
+                            canonicalize_below_min |= d.canonicalize_below_min;
                         }
                         _ => {}
                     }
                 }
-                if let Some(del) = RowDeleteIntervals::from_intervals(&raw) {
+                if let Some(del) =
+                    RowDeleteIntervals::from_intervals_with_canonicalize(&raw, canonicalize_below_min)
+                {
                     out.push(PendingBaselineOp {
                         sheet,
                         op: BatchSheetOp::DeleteRowIntervals(del),
@@ -8589,6 +8605,92 @@ mod tests {
         assert_eq!(locks_batch.iter().count(), locks_seq.iter().count());
         for (k, h) in locks_seq.iter() {
             assert_eq!(locks_batch.holder(k.0, k.1, k.2).map(|x| x.site), Some(h.site));
+        }
+
+        // 4. Non-canonical spellings strictly below `min_at` (`min_at > 3`):
+        // compacted descending `DeleteRows` & `InsertRows` must canonicalize identically to
+        // sequential `shift_structural`, while `delete_row_intervals` matches `RowDeleteMap`.
+        let mut canon_wb = crate::model::Workbook::new_blank();
+        canon_wb.sheets[0].name = "Data".into();
+        for (col, f) in [
+            (0u32, "=sum(a1:a2)"),
+            (1, "=A001"),
+            (2, "=SUM(A3:A1)"),
+            (3, "=SUM(3:1)"),
+            (4, "=sum(a:a)"),
+        ] {
+            canon_wb.sheets[0].set(
+                0,
+                col,
+                Cell {
+                    value: Value::Number(0.0),
+                    formula: Some(Arc::from(f)),
+                },
+            );
+        }
+        let desc_dels: Vec<S> = (0..40u32)
+            .rev()
+            .map(|k| S::DeleteRows { at: 6 + k * 2, n: 1 })
+            .collect();
+        let desc_ins: Vec<S> = (0..40u32)
+            .rev()
+            .map(|k| S::InsertRows { at: 6 + k * 2, n: 1 })
+            .collect();
+        for (tag, steps) in [("compacted-dels", &desc_dels), ("compacted-ins", &desc_ins)] {
+            let mut l_batch = BaselineBook::from_workbook(1, &canon_wb);
+            let mut l_loop = BaselineBook::from_workbook(1, &canon_wb);
+            let mut e_seq = BaselineBook::from_workbook(1, &canon_wb);
+            l_batch.shift_structural_steps(0, steps);
+            assert_eq!(l_batch.pending_structural_len(), 1);
+            for st in steps {
+                l_loop.shift_structural(0, st);
+                e_seq.shift_structural(0, st);
+                e_seq.materialize();
+            }
+            assert!(l_loop.has_pending_structural());
+            assert_baseline_parity(&l_batch, &e_seq, 4, 5, &[], &format!("{tag}-batch-lazy"));
+            assert_baseline_parity(&l_loop, &e_seq, 4, 5, &[], &format!("{tag}-loop-lazy"));
+            assert_eq!(l_batch.cell_op(0, 0, 0).unwrap().formula.as_deref(), Some("=sum(A1:A2)"));
+            assert_eq!(l_batch.cell_op(0, 0, 1).unwrap().formula.as_deref(), Some("=A1"));
+            assert_eq!(l_batch.cell_op(0, 0, 2).unwrap().formula.as_deref(), Some("=SUM(A1:A3)"));
+            assert_eq!(l_batch.cell_op(0, 0, 3).unwrap().formula.as_deref(), Some("=SUM(1:3)"));
+            assert_eq!(l_batch.cell_op(0, 0, 4).unwrap().formula.as_deref(), Some("=sum(a:a)"));
+            l_batch.materialize();
+            l_loop.materialize();
+            assert_baseline_parity(&l_batch, &e_seq, 4, 5, &[], &format!("{tag}-batch-mat"));
+            assert_baseline_parity(&l_loop, &e_seq, 4, 5, &[], &format!("{tag}-loop-mat"));
+        }
+        // Direct `delete_row_intervals` preserves `structural::RowDeleteMap` semantics (`canonicalize_below_min == false`).
+        let mut del_iv_base = BaselineBook::from_workbook(1, &canon_wb);
+        let raw_ivs: Vec<(u32, u32)> = (0..5u32).map(|k| (6 + k * 2, 6 + k * 2)).collect();
+        del_iv_base.delete_row_intervals(0, &raw_ivs);
+        let rdm = crate::structural::RowDeleteMap::from_intervals(&raw_ivs).unwrap();
+        for (col, orig) in [
+            (0u32, "=sum(a1:a2)"),
+            (1, "=A001"),
+            (2, "=SUM(A3:A1)"),
+            (3, "=SUM(3:1)"),
+            (4, "=sum(a:a)"),
+        ] {
+            let expected = rdm.rewrite_formula_for_source(orig, "Data", "Data", false);
+            assert_eq!(
+                del_iv_base.cell_op(0, 0, col).unwrap().formula.as_deref(),
+                Some(expected.as_str())
+            );
+        }
+        del_iv_base.materialize();
+        for (col, orig) in [
+            (0u32, "=sum(a1:a2)"),
+            (1, "=A001"),
+            (2, "=SUM(A3:A1)"),
+            (3, "=SUM(3:1)"),
+            (4, "=sum(a:a)"),
+        ] {
+            let expected = rdm.rewrite_formula_for_source(orig, "Data", "Data", false);
+            assert_eq!(
+                del_iv_base.cell_op(0, 0, col).unwrap().formula.as_deref(),
+                Some(expected.as_str())
+            );
         }
     }
 
