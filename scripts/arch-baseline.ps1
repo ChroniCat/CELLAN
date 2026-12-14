@@ -11,6 +11,8 @@ param(
     [double]$PerfMinMs = 1.0,
     [switch]$SkipAppPerf,
     [switch]$FailOnRegression,
+    # Use [profile.release] fat LTO for perf benchmarks & regressions (default uses lto=off/codegen-32 to match test-performance.ps1).
+    [switch]$FatLtoPerf,
     # Reuse an optimized test harness for targeted performance work.
     [ValidateSet("test", "bench")]
     [string]$FastProfile = "test"
@@ -858,9 +860,27 @@ function Run-GateSuites {
 function Run-PerfBaseline {
     param(
         [string]$RepoRoot,
-        [bool]$SkipApp
+        [bool]$SkipApp,
+        [bool]$FatLto = $false
     )
 
+    $perfEnvPrior = @{}
+    $appliedFastPerfProfile = $false
+    if (-not $FatLto -and [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("CARGO_PROFILE_RELEASE_LTO", "Process")) -and
+        [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "Process"))) {
+        $perfOverrides = @{
+            CARGO_PROFILE_RELEASE_LTO           = "off"
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "32"
+        }
+        foreach ($key in $perfOverrides.Keys) {
+            $perfEnvPrior[$key] = [Environment]::GetEnvironmentVariable($key, "Process")
+            [Environment]::SetEnvironmentVariable($key, $perfOverrides[$key], "Process")
+        }
+        $appliedFastPerfProfile = $true
+        Write-Host "==> [Perf] Using release/lto-off/codegen-32 for benchmarks & regressions (pass -FatLtoPerf for fat LTO)" -ForegroundColor Cyan
+    }
+
+    try {
     return Invoke-IsolatedRun -RepoRoot $RepoRoot -Body {
         $swAll = [System.Diagnostics.Stopwatch]::StartNew()
         . (Join-Path $PSScriptRoot "performance-inventory.ps1")
@@ -895,7 +915,7 @@ function Run-PerfBaseline {
             throw "perf_wave_bench (core) emitted 0 PERF_WAVE_JSON records"
         }
 
-        # 2. Core release perf regression assertions
+        # 2. Core release perf regression assertions (pre-compile all 5 targets in one parallel cargo invocation)
         $perfRegTargets = @(
             "perf_calc_regressions",
             "perf_formula_regressions",
@@ -903,6 +923,15 @@ function Run-PerfBaseline {
             "perf_storage_regressions",
             "perf_data_ops_regressions"
         )
+        $buildPerfRegArgs = New-Object System.Collections.Generic.List[string]
+        foreach ($a in @("test", "--release", "--locked", "--offline", "-p", "sheetcore", "--no-run")) {
+            $buildPerfRegArgs.Add($a)
+        }
+        foreach ($t in $perfRegTargets) {
+            $buildPerfRegArgs.Add("--test")
+            $buildPerfRegArgs.Add($t)
+        }
+        [void](Invoke-CargoTestSuite -Name "sheetcore::release (compile perf regressions)" -CargoArgs $buildPerfRegArgs.ToArray() -BuildOnly)
         foreach ($t in $perfRegTargets) {
             $perfRegressionSuites.Add((Invoke-CargoTestSuite -Name ("sheetcore::release::{0}" -f $t) -CargoArgs @(
                 "test", "--release", "--locked", "--offline", "-p", "sheetcore", "--test", $t
@@ -948,6 +977,17 @@ function Run-PerfBaseline {
         }
         Assert-CellanPerformanceInventory -Performance $result -SkipApp:$SkipApp
         return $result
+    }
+    } finally {
+        if ($appliedFastPerfProfile) {
+            foreach ($key in $perfEnvPrior.Keys) {
+                if ($null -eq $perfEnvPrior[$key]) {
+                    Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+                } else {
+                    [Environment]::SetEnvironmentVariable($key, $perfEnvPrior[$key], "Process")
+                }
+            }
+        }
     }
 }
 
@@ -1278,7 +1318,7 @@ if ($runGate -or $Mode -eq "Fast") {
     }
 }
 if ($runPerf) {
-    $report["perf"] = Run-PerfBaseline -RepoRoot $WorktreePath -SkipApp ([bool]$SkipAppPerf)
+    $report["perf"] = Run-PerfBaseline -RepoRoot $WorktreePath -SkipApp ([bool]$SkipAppPerf) -FatLto ([bool]$FatLtoPerf)
 }
 
 $comparison = $null

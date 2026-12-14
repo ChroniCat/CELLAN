@@ -13,7 +13,7 @@
   - 本仓库使用 **Windows 原生 MSVC Rust 工具链**（位于 Windows 侧 `%USERPROFILE%\.cargo\bin\cargo.exe`）。
   - **若当前 Agent 运行在 WSL / Linux Bash 环境**：必须通过 `powershell.exe` 调用 Windows 侧的 `cargo` 与脚本，并始终附带 `-NoProfile -NonInteractive -InputFormat None` 及 `< /dev/null` 防止标准输入挂起。
   - 优先追加 `--offline` 使用本地依赖缓存构建与测试。
-  - **目录收敛约束**：所有开发、测试与发布 worktree 统一创建在本仓库根目录的 `.worktrees/` 下（已在 `.gitignore` 中忽略），**严禁**在仓库外部（如 `../LANCell-*` 或 `F:\` 等盘符根目录）散落临时目录。常规开发测试如需跨 worktree 复用编译缓存可按需设置 `CARGO_TARGET_DIR`；正式发版由 `scripts/publish.ps1` 自动使用发布 worktree 自身的 `target`。
+  - **目录收敛约束**：所有开发、测试与发布 worktree 统一创建在本仓库根目录的 `.worktrees/` 下（已在 `.gitignore` 中忽略），**严禁**在仓库外部（如 `../LANCell-*` 或 `F:\` 等盘符根目录）散落临时目录。常规开发测试如需跨 worktree 复用编译缓存可按需设置 `CARGO_TARGET_DIR`；正式发版由 `scripts/publish.ps1` 自动将验证缓存（`.worktrees/.release-cache/verify-target`）与正式 `fat LTO` 产物缓存（`.worktrees/.release-cache/dist-target`）隔离收敛在仓库 `.worktrees/` 内（传 `-CleanTarget` 可回退到发布 worktree 自身的冷 `target/`），既避免重复冷编第三方依赖又防止性能测试 `lto=off` 与正式 `fat LTO` 产物互踩缓存。
 
 ### 每个任务使用独立 worktree
 
@@ -78,11 +78,11 @@
      powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Gate
      ```
      （自动校验结构指标防反弹、`arch_guard_tests` 严格棘轮、M1–M3 核心事务/属性传递/协作协议代际测试、已落盘的 M4 BIFF8/OOXML 契约与跨功能不变量套件，以及 `scripts/test-data-integrity.ps1`。）
-   - **正式发版前必跑（全量 Go/No-Go 验收档位）**：
+   - **独立全量 Go/No-Go 预检档位（按需干跑，发版时已由 `scripts/publish.ps1` 单遍内置覆盖）**：
      ```powershell
      powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Release -CompareJson .\docs\architecture-baseline-m0.json
      ```
-     （顺序执行 `Metrics` 基线对比 + `Gate` 严格棘轮全量门禁 + `Perf` 核心 19 项 / 5 组核心回归 / App 5 项基准并输出 Go/No-Go 验收汇总表；配合 `scripts/publish.ps1` 内嵌的 `scripts/test-data-integrity.ps1` 构成正式发版双保险。）
+     （顺序执行 `Metrics` 基线对比 + `Gate` 严格棘轮全量门禁 + `Perf` 核心 19 项 / 5 组核心回归 / App 5 项基准并输出 Go/No-Go 验收汇总表；其中测试与基准二进制默认使用与 `test-performance.ps1` 一致的 `lto=off/codegen-32`，需显式测 fat LTO 基准时追加 `-FatLtoPerf`。正式发版直接运行 `scripts/publish.ps1` 即可单遍完成全部 `Metrics` + `Gate` + 性能成绩单与最终 `fat LTO` 打包，无需再手工前置重复跑一轮 `-Mode Release`。）
    - **架构债务零回流红线**：禁止新增 `Sheet::get_mut()` 生产调用、绕过 `tx_exec.rs` 的裸 `.undo.push*`/`wb.dirty = true`、绕过统一事务广播的 AI 批量写入、随意向 `SheetApp` 顶层堆叠新业务状态字段或回流 `ParkedDoc`，以及在 `Msg::Hello` 未登记代际归属的情况下新增临时布尔能力开关。
 
 ---
@@ -91,13 +91,13 @@
 
 当用户要求 **“发版”、“发布新版本”、“打包更新”、“打个新包”**，或在改完需求/Bug 后要求直接发布给同事时，**必须且只能通过 `scripts/publish.ps1` 完成**。
 
-正式打包前，`scripts/publish.ps1` 依次运行 `scripts/test-data-integrity.ps1` 和 `scripts/test-performance.ps1`。发版前仍需独立通过 `Release`。工作簿与导出目标冲突、整笔协作移动、保存重开后的财务公式及附件对应关系均须通过。新增同类写入或记录移动入口时，把该入口的回归加入脚本。任一必跑用例失败、改名或缺失都会中止发布。可单独运行该脚本验证当前提交。
+正式打包前，`scripts/publish.ps1` 在独立发布目录中单遍依次执行：`arch-baseline.ps1 -Mode Metrics -FailOnRegression`、`arch-baseline.ps1 -Mode Gate`（开启严格棘轮，涵盖全部 30 个架构/M1–M6 套件及 `scripts/test-data-integrity.ps1` 全部必跑用例，并按 `HEAD^` 校验增量与清单防删）以及 `scripts/test-performance.ps1`（完整性能成绩单，含 19 项核心基准、5 组核心性能回归、5 项客户端基准与 60 秒双端共享表实测），通过后再切至专用 `dist-target` 以完整 `fat LTO` 编译签名正式 `CELLAN.exe`。工作簿与导出目标冲突、整笔协作移动、保存重开后的财务公式及附件对应关系均须通过。新增同类写入或记录移动入口时，把该入口的回归加入脚本。任一必跑用例失败、改名或缺失都会中止发布。可单独运行 `scripts/test-data-integrity.ps1` 或 `arch-baseline.ps1 -Mode Release` 预检当前提交。
 
 ### 发布前选定 main 提交
 
 1. 先将本次要交付的代码、发版脚本和“关于”版本号和 Git 短提交号显示合入远端 `main`，通过相关测试。构建时从 Git 取得提交号并嵌入程序，正式发布时校验其与选定的提交一致，无法取得时停止发布。
 2. 在主仓库目录运行 `git fetch origin main` 和 `git rev-parse origin/main`，记录完整提交号。用 `git worktree add --detach .worktrees/release-<短提交号> <完整提交号>` 在项目内部创建专用发布目录（不要建在仓库外的 `F:\` 根目录）。进入该目录，核对 `git rev-parse HEAD` 与记录一致，且 `git status --porcelain` 输出为空。
-3. 在 `.worktrees/release-<短提交号>` 根目录调用下文的脚本，使用该目录自己的 `target` 和 `dist`。脚本会在编译前同步版本号及签名公钥；正式发布应先将目标版本、对应公钥和依赖锁文件的必要变更合入 `main`，再显式传入相同版本，确保实际编译的源码与记录的提交一致。私钥始终留在仓库外。
+3. 在 `.worktrees/release-<短提交号>` 根目录调用下文的脚本，将签名产物输出至该目录自己的 `dist/`（构建缓存默认收敛于仓库 `.worktrees/.release-cache/` 下分桶的 `verify-target` 与 `dist-target`，如需完全冷编可追加 `-CleanTarget`）。脚本会在编译前同步版本号及签名公钥；正式发布应先将目标版本、对应公钥和依赖锁文件的必要变更合入 `main`，再显式传入相同版本，确保实际编译的源码与记录的提交一致。私钥始终留在仓库外。
 
 ### 严禁手工裸拷 `target/release/app.exe`
 **不要**只跑 `cargo build --release` 然后手动复制 `target/release/app.exe` 到 `dist/CELLAN/CELLAN.exe`！原因：

@@ -9,7 +9,8 @@
     [string]$PgoProfdata = "",
     [switch]$NoPgo,
     [switch]$NoServe,
-    [switch]$PrepareOnly
+    [switch]$PrepareOnly,
+    [switch]$CleanTarget
 )
 
 $ErrorActionPreference = "Stop"
@@ -260,32 +261,106 @@ if ($unsyncedFiles.Count -gt 0) {
     throw ("Release version/public key files are not synchronized in HEAD (" + ($unsyncedFiles -join ", ") + "). Run with -PrepareOnly, review, and commit before building.")
 }
 
-$env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
+. (Join-Path $PSScriptRoot 'performance-report.ps1')
+
+# Separate verification cache (debug + lto=off release/bench) from the official fat-LTO release binary cache
+# so test/perf runs never invalidate the +crt-static x86-64-v3 fat-LTO dependency tree.
+if ($CleanTarget) {
+    $verifyTargetDir = Join-Path $repoRoot "target\verify"
+    $distTargetDir = Join-Path $repoRoot "target\dist"
+} else {
+    $cacheRoot = Join-Path (Get-CellanPerformanceRoot $repoRoot) ".worktrees\.release-cache"
+    $verifyTargetDir = Join-Path $cacheRoot "verify-target"
+    $distTargetDir = Join-Path $cacheRoot "dist-target"
+}
+[void][IO.Directory]::CreateDirectory($verifyTargetDir)
+[void][IO.Directory]::CreateDirectory($distTargetDir)
+Write-Host "[cache] Verify target : $verifyTargetDir" -ForegroundColor DarkGray
+Write-Host "[cache] Dist target   : $distTargetDir" -ForegroundColor DarkGray
+
+$prevCargoTargetDir = $env:CARGO_TARGET_DIR
 $prevArchDiffBase = $env:CELLAN_ARCH_DIFF_BASE
-try {
-    if ([string]::IsNullOrWhiteSpace($env:CELLAN_ARCH_DIFF_BASE)) {
-        # Align clean release checkout admission base with arch-baseline.ps1 (HEAD^),
-        # enabling incremental M6 checks and required data-integrity inventory verification.
-        $releaseDiffBase = git rev-parse --verify --end-of-options 'HEAD^^{commit}'
-        if ($LASTEXITCODE -ne 0 -or $releaseDiffBase -notmatch '^[0-9a-f]{40}$') {
-            throw "Cannot resolve parent commit (HEAD^) for release data-integrity admission."
-        }
-        $env:CELLAN_ARCH_DIFF_BASE = $releaseDiffBase
+$prevReleaseLto = $env:CARGO_PROFILE_RELEASE_LTO
+$prevReleaseCgu = $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+$prevRustFlags = $env:RUSTFLAGS
+
+$releaseDiffBase = $env:CELLAN_ARCH_DIFF_BASE
+if ([string]::IsNullOrWhiteSpace($releaseDiffBase)) {
+    # Align clean release checkout admission base with arch-baseline.ps1 (HEAD^),
+    # enabling incremental M6 checks and required data-integrity inventory verification.
+    $releaseDiffBase = git rev-parse --verify --end-of-options 'HEAD^^{commit}'
+    if ($LASTEXITCODE -ne 0 -or $releaseDiffBase -notmatch '^[0-9a-f]{40}$') {
+        throw "Cannot resolve parent commit (HEAD^) for release admission."
     }
-    & (Join-Path $PSScriptRoot "test-data-integrity.ps1")
+} elseif ($releaseDiffBase -notmatch '^[0-9a-f]{40}$') {
+    throw "Invalid CELLAN_ARCH_DIFF_BASE: $releaseDiffBase"
+}
+
+# 3b. Run unified single-pass release admission (Metrics + strict-ratchet 30-suite Gate incl. test-data-integrity.ps1 + Performance Scorecard)
+$gateReportDir = Join-Path $repoRoot ('target\release-gate\' + $releaseCommit + '\' + [guid]::NewGuid().ToString('N'))
+$metricsJson = Join-Path $gateReportDir 'metrics.json'
+$gateJson = Join-Path $gateReportDir 'gate.json'
+$archBaselineScript = Join-Path $PSScriptRoot 'arch-baseline.ps1'
+$baselineM0 = Join-Path $repoRoot 'docs\architecture-baseline-m0.json'
+$perfDirectory = Join-Path $repoRoot ('target\performance\' + $releaseCommit + '\' + [guid]::NewGuid().ToString('N'))
+
+try {
+    $env:CARGO_TARGET_DIR = $verifyTargetDir
+    Remove-Item -LiteralPath "Env:RUSTFLAGS" -ErrorAction SilentlyContinue
+
+    Write-Host "[gate] Running release Metrics check (-FailOnRegression)..." -ForegroundColor Cyan
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
+        -Mode Metrics -CompareJson $baselineM0 -FailOnRegression -OutJson $metricsJson
+    if ($LASTEXITCODE -ne 0) {
+        throw "Release Metrics gate failed ($LASTEXITCODE)"
+    }
+
+    Write-Host "[gate] Running release strict-ratchet Gate (30 suites + data-integrity)..." -ForegroundColor Cyan
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
+        -Mode Gate -DiffBase $releaseDiffBase -OutJson $gateJson
+    if ($LASTEXITCODE -ne 0) {
+        throw "Release Gate failed ($LASTEXITCODE)"
+    }
+
+    $gateReport = Get-Content -LiteralPath $gateJson -Raw -Encoding UTF8 | ConvertFrom-Json
+    $metricsSnapshot = Get-Content -LiteralPath $metricsJson -Raw -Encoding UTF8 | ConvertFrom-Json
+    $g = $gateReport.gate
+    if ($metricsSnapshot.commit -cne $releaseCommit -or $gateReport.commit -cne $releaseCommit -or
+        $gateReport.diff_base -cne $releaseDiffBase -or !$g.strict_ratchet -or
+        $g.total_suites_passed -lt 30 -or $g.total_ignored -gt 4) {
+        throw "Invalid or incomplete release admission report in $gateReportDir"
+    }
+    $requiredSuites = @{ 'app::arch_guard_tests' = 27; 'app::m6_' = 21; 'scripts/test-data-integrity.ps1' = 207 }
+    foreach ($suiteKey in $requiredSuites.Keys) {
+        $matched = @($g.suites | Where-Object suite -eq $suiteKey)
+        if ($matched.Count -ne 1 -or $matched[0].status -ne 'PASS' -or
+            $matched[0].passed -lt $requiredSuites[$suiteKey] -or
+            $matched[0].failed -ne 0 -or $matched[0].ignored -ne 0) {
+            throw "Missing or incomplete required release suite: $suiteKey"
+        }
+    }
+    Write-Host ("[gate] Release admission passed: {0} suites, {1} checks (strict ratchet active)." -f $g.total_suites_passed, $g.total_passed) -ForegroundColor Green
+
+    # Measure the clean release candidate before building or distributing the signed package.
+    $perfVerdict = Invoke-CellanPerformanceAdmission $releaseCommit $perfDirectory
+    Write-Host "[performance] $perfVerdict $perfDirectory"
 } finally {
     if ($null -eq $prevArchDiffBase) {
         Remove-Item -LiteralPath "Env:CELLAN_ARCH_DIFF_BASE" -ErrorAction SilentlyContinue
     } else {
         $env:CELLAN_ARCH_DIFF_BASE = $prevArchDiffBase
     }
+    if ($null -eq $prevCargoTargetDir) {
+        Remove-Item -LiteralPath "Env:CARGO_TARGET_DIR" -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_TARGET_DIR = $prevCargoTargetDir
+    }
+    if ($null -eq $prevRustFlags) {
+        Remove-Item -LiteralPath "Env:RUSTFLAGS" -ErrorAction SilentlyContinue
+    } else {
+        $env:RUSTFLAGS = $prevRustFlags
+    }
 }
-
-# Measure the clean release candidate before building or distributing the signed package.
-. (Join-Path $PSScriptRoot 'performance-report.ps1')
-$perfDirectory = Join-Path $repoRoot ('target\performance\' + $releaseCommit + '\' + [guid]::NewGuid().ToString('N'))
-$perfVerdict = Invoke-CellanPerformanceAdmission $releaseCommit $perfDirectory
-Write-Host "[performance] $perfVerdict $perfDirectory"
 
 # 4. Build static single-file release executable with embedded update endpoint (x86-64-v3 + optional/auto PGO)
 function Test-ValidLlvmProfdata([string]$Candidate) {
@@ -370,25 +445,54 @@ if (-not $NoPgo) {
     }
 }
 
+$builtExe = Join-Path $distTargetDir "release\app.exe"
+$env:CARGO_TARGET_DIR = $distTargetDir
+# Guarantee the official release binary always uses [profile.release] fat LTO (lto="fat", codegen-units=1).
+Remove-Item -LiteralPath "Env:CARGO_PROFILE_RELEASE_LTO" -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath "Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS" -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $builtExe -Force -ErrorAction SilentlyContinue
+
 $env:RUSTFLAGS = $rustFlags
 $env:CELLAN_DEFAULT_UPDATE_URL = $UpdateUrl
 $env:CELLAN_UPDATE_PUBKEY = $pubHex
 
-Write-Host "[build] Building static release CELLAN.exe (wgpu + glow, x86-64-v3)..." -ForegroundColor Yellow
+Write-Host "[build] Building static release CELLAN.exe (wgpu + glow, x86-64-v3, fat LTO)..." -ForegroundColor Yellow
 $allowOnline = (-not $NoServe)
-if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
-    if ($autoDetectedPgo) {
-        Write-Warning "[pgo] Build with auto-detected .profdata failed (possibly stale toolchain version); falling back to standard x86-64-v3 build..."
-        $env:RUSTFLAGS = $baseRustFlags
-        if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
+try {
+    if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
+        if ($autoDetectedPgo) {
+            Write-Warning "[pgo] Build with auto-detected .profdata failed (possibly stale toolchain version); falling back to standard x86-64-v3 build..."
+            $env:RUSTFLAGS = $baseRustFlags
+            if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
+                throw "cargo build failed with exit code $LASTEXITCODE"
+            }
+        } else {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
+    }
+} finally {
+    if ($null -eq $prevCargoTargetDir) {
+        Remove-Item -LiteralPath "Env:CARGO_TARGET_DIR" -ErrorAction SilentlyContinue
     } else {
-        throw "cargo build failed with exit code $LASTEXITCODE"
+        $env:CARGO_TARGET_DIR = $prevCargoTargetDir
+    }
+    if ($null -eq $prevReleaseLto) {
+        Remove-Item -LiteralPath "Env:CARGO_PROFILE_RELEASE_LTO" -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_PROFILE_RELEASE_LTO = $prevReleaseLto
+    }
+    if ($null -eq $prevReleaseCgu) {
+        Remove-Item -LiteralPath "Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS" -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $prevReleaseCgu
+    }
+    if ($null -eq $prevRustFlags) {
+        Remove-Item -LiteralPath "Env:RUSTFLAGS" -ErrorAction SilentlyContinue
+    } else {
+        $env:RUSTFLAGS = $prevRustFlags
     }
 }
 
-$builtExe = Join-Path $repoRoot "target\release\app.exe"
 if (-not (Test-Path $builtExe)) {
     throw "Release binary not found at $builtExe"
 }

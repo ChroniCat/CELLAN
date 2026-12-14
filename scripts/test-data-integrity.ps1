@@ -62,6 +62,31 @@ try {
         }
     }
 
+    # Pre-compile all required sheetcore targets in one parallel cargo invocation before running serial batches.
+    $corePrebuildArgs = @(
+        'test', '--locked', '--offline', '-p', 'sheetcore', '--no-run', '--lib',
+        '--test', 'room_cell_shift',
+        '--test', 'audit_extra_dist',
+        '--test', 'save_failure_injection',
+        '--test', 'release_192_fixes',
+        '--test', 'workbook_save_conflicts',
+        '--test', 'signed_save_as',
+        '--test', 'excel_multiselect_export',
+        '--test', 'gap4_data_tools',
+        '--test', 'format_contracts',
+        '--test', 'biff8_cfb_wps_compat',
+        '--test', 'biff8_cf12_structural',
+        '--test', 'biff8_incremental_patch',
+        '--test', 'm41_integrity',
+        '--test', 'm4_cross_invariants',
+        '--test', 'm5_input_semantics',
+        '--test', 'pivot_filter_conditions',
+        '--test', 'perf_pivot_budget_tests',
+        '--test', 'perf_core_io_budget_tests'
+    )
+    & $cargo @corePrebuildArgs
+    if ($LASTEXITCODE -ne 0) { throw "Failed to pre-compile sheetcore data integrity targets ($LASTEXITCODE)" }
+
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
         "xlsx::tests::autosave_serializes_sheet_work_and_restores_budget",
         "xlsx::tests::autosave_multisheet_roundtrip_preserves_target_guard",
