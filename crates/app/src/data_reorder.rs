@@ -1153,52 +1153,31 @@ impl SheetApp {
             && self.only_shared_cell_edits()
             && self.net.as_ref().is_some_and(|n| !n.hosting);
         let Some(peer) = self.doc.collab.peer.as_mut() else { return };
-        let Some(sh) = self.wb.sheets.get_mut(sheet) else { return };
-        let mut changes = 0;
-        let mut sample = Vec::new();
-        let mut seeds = Vec::new();
-        for op in &batch.ops {
-            if !peer.apply_shared(op.clone()) { continue; }
-            let cell = sheetcore::Cell { value: (&op.value).into(), formula: op.formula.as_deref().map(Into::into) };
-            // A blank wire input is already satisfied by a live generated tail.
-            // Keep its cache even in manual calculation; styles replay below.
-            if sh.is_redundant_spill_clear(op.row, op.col, &cell) {
-                continue;
+        if sheet >= self.wb.sheets.len() { return; }
+        let mut all_accepted = true;
+        let mut accepted_ops = Vec::new();
+        for (idx, op) in batch.ops.iter().enumerate() {
+            if peer.apply_shared(op.clone()) {
+                if !all_accepted {
+                    accepted_ops.push(op.clone());
+                }
+            } else if all_accepted {
+                all_accepted = false;
+                accepted_ops.reserve(batch.ops.len().saturating_sub(1));
+                accepted_ops.extend(batch.ops[..idx].iter().cloned());
             }
-            if sample.len() < sheetcore::revision::MAX_CELLS {
-                let old = sh.get(op.row,op.col).map(|c| c.into_owned()).unwrap_or_default();
-                sample.push(sheetcore::revision::Change { r: op.row, c: op.col,
-                    before: sheetcore::revision::Snap::from_cell(&old), after: sheetcore::revision::Snap::from_cell(&cell),
-                    before_style: None, after_style: None });
-            }
-            sh.set(op.row,op.col,cell);
-            if changes < 2_000 { seeds.push((sheet,op.row,op.col)); }
-            changes += 1;
         }
-        let mut style_intern_cache: std::collections::HashMap<
-            u64,
-            Vec<(sheetcore::style::CellStyle, u16)>,
-        > = std::collections::HashMap::new();
-        for (r, c, style) in &batch.styles {
-            let h = sheetcore::sync::cell_style_hash(style);
-            let id = if let Some(found) = style_intern_cache
-                .get(&h)
-                .and_then(|b| b.iter().find(|(s, _)| s == style))
-                .map(|(_, id)| *id)
-            {
-                found
-            } else {
-                let id = self.wb.styles.intern(style.clone());
-                style_intern_cache
-                    .entry(h)
-                    .or_default()
-                    .push((style.clone(), id));
-                id
-            };
-            sh.set_style(*r, *c, id);
-        }
+        let applied_ops = if all_accepted { &batch.ops[..] } else { &accepted_ops[..] };
+        let (changes, sample, seeds) = self.wb.apply_remote_sort_batch(
+            sheet,
+            applied_ops,
+            batch.styles.palette(),
+            batch.styles.entries(),
+            sheetcore::revision::MAX_CELLS,
+            2_000,
+        );
         if changes == 0 && batch.styles.is_empty() { return; }
-        let name = sh.name.clone();
+        let name = self.wb.sheet(sheet).name.clone();
         if changes > 2_000 { self.recalc_all_and_deps_adaptive(); } else { self.fast_recalc_cells(&seeds); }
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -1220,20 +1199,27 @@ impl SheetApp {
         let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) else { return None };
         let sh = self.wb.sheet(sheet);
         let blank = sheetcore::Cell::default();
-        let mut ops = Vec::new();
-        let mut styles = Vec::new();
-        let mut style_cache: std::collections::HashMap<u16, sheetcore::style::CellStyle> =
-            std::collections::HashMap::new();
+        let (hint_lo, _) = cells.size_hint();
+        let mut ops = Vec::with_capacity(hint_lo);
+        let mut styles = crate::net_sort::SortStyles::new();
+        let mut sid_to_palette: Vec<u32> = vec![u32::MAX; self.wb.styles.len().max(1)];
         for (r,c,style) in cells {
             let cell = sh.authored_input(r, c);
             ops.push(peer.local_set_shared(sheet, r, c, cell.as_deref().unwrap_or(&blank)));
             if style {
                 let sid = sh.style_of(r, c);
-                let st = style_cache
-                    .entry(sid)
-                    .or_insert_with(|| self.wb.styles.get(sid).clone())
-                    .clone();
-                styles.push((r, c, st));
+                let sid_idx = sid as usize;
+                if sid_idx >= sid_to_palette.len() {
+                    sid_to_palette.resize(sid_idx + 1, u32::MAX);
+                }
+                let pidx = if sid_to_palette[sid_idx] != u32::MAX {
+                    sid_to_palette[sid_idx]
+                } else {
+                    let idx = styles.intern_style(self.wb.styles.get(sid).clone());
+                    sid_to_palette[sid_idx] = idx;
+                    idx
+                };
+                styles.push_indexed(r, c, pidx);
             }
         }
         let Some(first) = ops.first() else { return None };
@@ -1704,3 +1690,113 @@ impl SheetApp {
 #[cfg(test)]
 #[path = "sort_link_tests.rs"]
 mod sort_link_tests;
+
+#[cfg(test)]
+mod track_d_sort_tests {
+    use super::{Operation, sort_apps_with_baseline, until};
+    use sheetcore::style::CellStyle;
+    use sheetcore::{Cell, Value};
+
+    #[test]
+    fn styled_sort_broadcast_and_remote_apply_preserves_cells_styles_and_guest_receipt() {
+        let env = crate::test_env::TestEnv::new("track-d-styled-sort-batch");
+        let s_bold = CellStyle {
+            bold: true,
+            ..Default::default()
+        };
+        let s_accent = CellStyle {
+            fill: Some([0xE6, 0xF4, 0xEA]),
+            format: "#,##0.0".into(),
+            ..Default::default()
+        };
+        let s_warn = CellStyle {
+            italic: true,
+            color: [0xC0, 0x20, 0x20],
+            ..Default::default()
+        };
+
+        let base_row = 2u32;
+        let n_rows = 550u32;
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            let sid_bold = wb.styles.intern(s_bold.clone());
+            let sid_accent = wb.styles.intern(s_accent.clone());
+            let sid_warn = wb.styles.intern(s_warn.clone());
+            let sids = [0u16, sid_bold, sid_accent, sid_warn];
+            let sh = wb.sheet_mut(0);
+            sh.set(base_row, 0, Cell { value: Value::Text("Key".into()), formula: None });
+            sh.set(base_row, 1, Cell { value: Value::Text("Name".into()), formula: None });
+            sh.set(base_row, 2, Cell { value: Value::Text("Formula".into()), formula: None });
+            for i in 1..=n_rows {
+                let r = base_row + i;
+                let key_val = (n_rows + 1 - i) as f64;
+                sh.set(r, 0, Cell { value: Value::Number(key_val), formula: None });
+                sh.set(
+                    r,
+                    1,
+                    Cell {
+                        value: Value::Text(format!("item-{i}").into()),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    2,
+                    Cell {
+                        value: Value::Number(key_val * 2.0),
+                        formula: Some(format!("=A{}*2", r + 1).into()),
+                    },
+                );
+                let sid = sids[(i as usize) % sids.len()];
+                if sid != 0 {
+                    sh.set_style(r, 0, sid);
+                    sh.set_style(r, 1, sid);
+                }
+            }
+        });
+
+        // Precondition: guest starts clean / receipt-covered before Host's remote styled sort.
+        assert!(guest.only_shared_cell_edits());
+        let guest_gen_before = guest.doc_gen;
+
+        let rect = (base_row, 0, base_row + n_rows, 2);
+        let op = Operation::Rows {
+            col: 0,
+            asc: true,
+            detect_header: true,
+        };
+        let changes = op.plan(host.wb.sheet(0), 0, rect);
+        host.finish_reorder(&op, changes, None, (0, 0, 0));
+
+        // Drive live SortPermutation replication to Guest (uses SortStyles palette + batch apply_remote_sort).
+        until(&mut host, &mut guest, |_, g| {
+            g.wb.sheet(0).value(base_row + 1, 0) == Value::Number(1.0)
+                && g.wb.sheet(0).value(base_row + n_rows, 0) == Value::Number(n_rows as f64)
+        });
+
+        assert!(guest.wb.dirty);
+        assert!(guest.doc_gen > guest_gen_before);
+        assert_eq!(
+            guest.doc.collab.shared_cell_generation,
+            Some((guest.doc_uid, guest.doc_gen)),
+            "remote styled sort on a receipt-covered guest must preserve shared_cell_generation"
+        );
+
+        // Bit-for-bit cell, formula, and style parity across all 550 rows × 3 cols.
+        let h_sh = host.wb.sheet(0);
+        let g_sh = guest.wb.sheet(0);
+        for r in base_row..=(base_row + n_rows) {
+            for c in 0..=2u32 {
+                assert_eq!(
+                    g_sh.get(r, c).map(|v| v.into_owned()),
+                    h_sh.get(r, c).map(|v| v.into_owned()),
+                    "cell mismatch at ({r}, {c})"
+                );
+                assert_eq!(
+                    guest.wb.styles.get(g_sh.style_of(r, c)),
+                    host.wb.styles.get(h_sh.style_of(r, c)),
+                    "style mismatch at ({r}, {c})"
+                );
+            }
+        }
+    }
+}

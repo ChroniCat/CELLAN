@@ -660,6 +660,206 @@ pub(crate) fn doc_save_host_info(
     })
 }
 
+/// Compute a fast `O(sheets + names + pivots)` mutation fingerprint across all workbook
+/// revisions and coordinate-participant counters so Host's single-slot `CheckRoomTx`
+/// prepare cache detects ANY intervening local or remote edit before reusing a prepared
+/// `AxisStructuralPatch`.
+pub(crate) fn workbook_mutation_fingerprint(
+    wb: &Workbook,
+    peer_clock: u64,
+    applied_seq: u64,
+    last_struct_rev: usize,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+        mix(h, bytes.len() as u64);
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            mix(h, u64::from_le_bytes(buf));
+        }
+    };
+    mix(&mut h, wb.coord_epoch());
+    mix(
+        &mut h,
+        u64::from(wb.dirty)
+            | (u64::from(wb.precision_as_displayed) << 1)
+            | (u64::from(wb.calc_iterate) << 2)
+            | (u64::from(wb.calc_manual) << 3),
+    );
+    mix(&mut h, peer_clock);
+    mix(&mut h, applied_seq);
+    mix(&mut h, last_struct_rev as u64);
+    mix(&mut h, wb.styles.len() as u64);
+    mix(&mut h, wb.biff8_row_ops.len() as u64);
+    mix(&mut h, wb.sources.len() as u64);
+    mix(&mut h, wb.names.len() as u64);
+    for (name, scope, formula) in &wb.names {
+        mix_bytes(&mut h, name.as_bytes());
+        mix(&mut h, scope.map_or(u64::MAX, |i| i as u64));
+        mix_bytes(&mut h, formula.as_bytes());
+    }
+    mix(&mut h, wb.pivots.len() as u64);
+    for p in &wb.pivots {
+        mix(&mut h, p.target_sheet as u64);
+        mix(&mut h, (u64::from(p.rect.0) << 32) | u64::from(p.rect.1));
+        mix(&mut h, (u64::from(p.rect.2) << 32) | u64::from(p.rect.3));
+    }
+    mix(&mut h, wb.external_pivots.len() as u64);
+    for ep in &wb.external_pivots {
+        mix(&mut h, ep.sheet_id);
+        mix(&mut h, (u64::from(ep.rect.0) << 32) | u64::from(ep.rect.1));
+        mix(&mut h, (u64::from(ep.rect.2) << 32) | u64::from(ep.rect.3));
+    }
+    mix(&mut h, wb.sheets.len() as u64);
+    for sh in &wb.sheets {
+        mix(&mut h, sh.identity);
+        mix_bytes(&mut h, sh.name.as_bytes());
+        mix(&mut h, sh.cell_revision());
+        mix(&mut h, sh.formula_revision());
+        mix(&mut h, sh.display_style_revision());
+        mix(&mut h, sh.coordinate_revision());
+        mix(&mut h, sh.merges_revision());
+        mix(&mut h, sh.cols.revision());
+        mix(&mut h, sh.rows.revision());
+        mix(&mut h, sh.hidden_rows.revision());
+        mix(&mut h, sh.hidden_rows_user.revision());
+        mix(&mut h, sh.hidden_cols.revision());
+        mix(&mut h, sh.row_styles.len() as u64);
+        mix(&mut h, sh.col_styles.len() as u64);
+        mix(&mut h, sh.row_levels.len() as u64);
+        mix(&mut h, sh.col_levels.len() as u64);
+        mix(&mut h, sh.notes.len() as u64);
+        mix(&mut h, sh.threads.len() as u64);
+        mix(&mut h, sh.rich.len() as u64);
+        mix(&mut h, sh.hyperlinks.len() as u64);
+        mix(&mut h, sh.ignored_errors.len() as u64);
+        mix(&mut h, sh.dynamic_formula_declarations().len() as u64);
+        mix(&mut h, sh.arrays.len() as u64);
+        for &(anchor, rect) in &sh.arrays {
+            mix(&mut h, (u64::from(anchor.row) << 32) | u64::from(anchor.col));
+            mix(&mut h, (u64::from(rect.0) << 32) | u64::from(rect.1));
+            mix(&mut h, (u64::from(rect.2) << 32) | u64::from(rect.3));
+        }
+        mix(&mut h, sh.tables.len() as u64);
+        for t in &sh.tables {
+            mix(&mut h, (u64::from(t.range.0) << 32) | u64::from(t.range.1));
+            mix(&mut h, (u64::from(t.range.2) << 32) | u64::from(t.range.3));
+            mix(
+                &mut h,
+                u64::from(t.header_row) | (u64::from(t.totals_row) << 1),
+            );
+        }
+        if let Some(f) = &sh.filter {
+            mix(&mut h, (u64::from(f.range.0) << 32) | u64::from(f.range.1));
+            mix(&mut h, (u64::from(f.range.2) << 32) | u64::from(f.range.3));
+            mix(
+                &mut h,
+                (f.allows.len() as u64)
+                    ^ ((f.criteria.len() as u64) << 16)
+                    ^ ((f.date_groups.len() as u64) << 32)
+                    ^ ((f.color_filters.len() as u64) << 48),
+            );
+        }
+        if let Some(p) = &sh.protection {
+            use sheetcore::protection::ProtOp;
+            let pbits: u64 = u64::from(p.sheet)
+                | (u64::from(p.can(ProtOp::InsertRows)) << 1)
+                | (u64::from(p.can(ProtOp::DeleteRows)) << 2)
+                | (u64::from(p.can(ProtOp::InsertColumns)) << 3)
+                | (u64::from(p.can(ProtOp::DeleteColumns)) << 4);
+            mix(&mut h, pbits);
+        }
+        mix(&mut h, sh.cf.blocks.len() as u64);
+        mix(&mut h, sh.dv.len() as u64);
+        mix(&mut h, sh.charts.len() as u64);
+        mix(&mut h, sh.pictures.len() as u64);
+        mix(&mut h, sh.textboxes.len() as u64);
+        mix(&mut h, sh.sparklines.len() as u64);
+        mix(&mut h, sh.foreign_anchors.len() as u64);
+        mix(&mut h, sh.display_shapes.len() as u64);
+        mix(&mut h, sh.scenarios.len() as u64);
+        mix(&mut h, sh.protected_ranges.len() as u64);
+        if let Some((fr, fc)) = sh.freeze {
+            mix(&mut h, (1u64 << 63) | (u64::from(fr) << 32) | u64::from(fc));
+        } else {
+            mix(&mut h, 0);
+        }
+        let flags: u64 = u64::from(sh.edited)
+            | (u64::from(sh.styles_dirty) << 1)
+            | (u64::from(sh.col_styles_dirty) << 2)
+            | (u64::from(sh.row_styles_dirty) << 3)
+            | (u64::from(sh.merges_dirty) << 4)
+            | (u64::from(sh.cf_dirty) << 5)
+            | (u64::from(sh.dv_dirty) << 6)
+            | (u64::from(sh.notes_dirty) << 7)
+            | (u64::from(sh.threads_dirty) << 8)
+            | (u64::from(sh.rich_dirty) << 9)
+            | (u64::from(sh.hyperlinks_dirty) << 10)
+            | (u64::from(sh.layout_dirty) << 11)
+            | (u64::from(sh.filter_dirty) << 12)
+            | (u64::from(sh.filter.is_some()) << 13)
+            | (u64::from(sh.protection.is_some()) << 14)
+            | (u64::from(sh.protect_dirty) << 15)
+            | (u64::from(sh.protected_ranges_dirty) << 16)
+            | (u64::from(sh.tables_dirty) << 17)
+            | (u64::from(sh.charts_dirty) << 18)
+            | (u64::from(sh.pictures_dirty) << 19)
+            | (u64::from(sh.textboxes_dirty) << 20)
+            | (u64::from(sh.sparklines_dirty) << 21)
+            | (u64::from(sh.foreign_anchors_dirty) << 22)
+            | (u64::from(sh.scenarios_dirty) << 23)
+            | (u64::from(sh.page_dirty) << 24)
+            | (u64::from(sh.freeze_dirty) << 25)
+            | (u64::from(sh.ignored_errors_dirty) << 26)
+            | (u64::from(sh.outline_summary_below) << 27)
+            | (u64::from(sh.outline_summary_right) << 28)
+            | (u64::from(sh.outline_pr_dirty) << 29);
+        mix(&mut h, flags);
+    }
+    h
+}
+
+/// Single-slot Host-local cache for a just-prepared `RoomTxPatch::AxisStructural`,
+/// stored per-document inside `ShiftIntro` (M9 bounded = 1 slot per doc).
+///
+/// Reused only when the immediate loopback `NetEvent::CheckRoomTx` comes from the same
+/// Host site with the exact same `Arc<RoomTxPatch>` instance, matching `doc_uid`,
+/// `doc_gen`, `coord_epoch`, and `sheet_revs_fingerprint`, and passes live CAS `ap.matches`.
+pub(crate) struct HostPreparedAxisStructuralCache {
+    pub(crate) tx_id: u64,
+    pub(crate) site: u32,
+    pub(crate) doc_uid: u64,
+    pub(crate) doc_gen: u64,
+    pub(crate) coord_epoch: u64,
+    pub(crate) sheet_revs_fingerprint: u64,
+    pub(crate) patch: std::sync::Arc<sheetcore::tx::RoomTxPatch>,
+}
+
+impl HostPreparedAxisStructuralCache {
+    pub(crate) fn matches_request(
+        &self,
+        site: u32,
+        doc_uid: u64,
+        doc_gen: u64,
+        coord_epoch: u64,
+        sheet_revs_fingerprint: u64,
+        incoming: &std::sync::Arc<sheetcore::tx::RoomTxPatch>,
+    ) -> bool {
+        self.tx_id != 0
+            && self.site == site
+            && self.doc_uid == doc_uid
+            && self.doc_gen == doc_gen
+            && self.coord_epoch == coord_epoch
+            && self.sheet_revs_fingerprint == sheet_revs_fingerprint
+            && std::sync::Arc::ptr_eq(&self.patch, incoming)
+    }
+}
+
 /// 启动独立的 CELLAN 进程窗口（不带文件参数时 `single_instance` 自动进入 `Role::Standalone`，
 /// 方便用户双窗并排对照或同时打开不同工作区）。
 pub(crate) fn spawn_new_window() -> Result<(), String> {
