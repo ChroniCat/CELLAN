@@ -1153,8 +1153,8 @@ try {
         "doc_io::save::p2_sched_tests::autosave_pace_round_robin_fairness_and_no_starvation_under_continuous_edits",
         "doc_io::save::p2_sched_tests::check_save_host_skips_probes_for_active_host_caches_stale_dead_and_blocks_external_takeover",
         "session_lock::tests::pending_write_path_key_normalizes_separators_case_and_verbatim_prefixes",
-        "shared_perf_tests::wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges",
-        "shared_perf_tests::five_shared_tabs_continuous_edits_fair_autosave_drain_and_audit_mode")
+        "document_tests::autosave_stress_tests::wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges",
+        "document_tests::autosave_stress_tests::five_shared_tabs_continuous_edits_fair_autosave_drain_and_audit_mode")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
