@@ -2144,6 +2144,39 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
     frame_start
 }
 
+#[inline]
+fn tab_has_competing_bg_work(
+    tasks: &DocumentTasks,
+    calc: &crate::doc_session::DocCalcState,
+) -> bool {
+    tasks.large_autosave_running
+        || tasks.save_recalculating
+        || tasks.recalc_cancel.is_some()
+        || calc.bg_recalc_rx.is_some()
+        || calc.bg_deps_rx.is_some()
+}
+
+/// Decide whether the UI thread should hold above-normal priority during this frame:
+/// activates whenever the window is focused and any open tab (active or parked,
+/// single-tab or multi-tab, local or collaborative) has an in-flight large autosave
+/// or background recalculation / dependency build.
+pub(crate) fn should_prioritize_window(
+    active_tasks: &DocumentTasks,
+    active_calc: &crate::doc_session::DocCalcState,
+    tabs: &[TabSlot],
+    window_focused: bool,
+) -> bool {
+    window_focused
+        && (tab_has_competing_bg_work(active_tasks, active_calc)
+            || tabs.iter().any(|tab| {
+                matches!(
+                    tab,
+                    TabSlot::Parked(doc)
+                        if tab_has_competing_bg_work(&doc.core.tasks, &doc.state.calc)
+                )
+            }))
+}
+
 fn poll_background_tasks(
     host: &mut impl FramePipelineHost,
     ctx: &egui::Context,
@@ -2151,17 +2184,21 @@ fn poll_background_tasks(
 ) {
     host.run_phase1_async_polls(ctx, times);
     // Check after polling so the final receipt (including failure) immediately
-    // releases the priority hint. The active save also schedules a 100ms wake.
-    let competing_save = {
+    // releases the priority hint. Active saves and background recalcs wake the UI
+    // on completion or on the 100ms timer below.
+    let competing_bg_work = {
         let st = host.ctx();
-        st.workspace.tabs.len() > 1
-            && st.net.as_ref().is_some_and(|net| net.hosting)
-            && (st.tasks.large_autosave_running || st.workspace.tabs.iter().any(|tab| {
-                matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.large_autosave_running)
-            }))
-            && ctx.input(|i| i.focused)
+        should_prioritize_window(
+            st.tasks,
+            &st.doc.calc,
+            &st.workspace.tabs,
+            ctx.input(|i| i.focused),
+        )
     };
-    host.ctx_mut().workspace.autosave_pace.prioritize_window(competing_save);
+    host.ctx_mut()
+        .workspace
+        .autosave_pace
+        .prioritize_window(competing_bg_work);
     host.tick_backup_center(ctx);
     {
         let r = host.ctx();
@@ -2169,7 +2206,7 @@ fn poll_background_tasks(
         if debug_flags::dump() && r.probes.dump_once {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        // 网络事件主动唤醒界面；仅轮询没有完成通知的后台工作（含后台加载/保存中的标签页）。
+        // 网络事件主动唤醒界面；仅轮询没有完成通知的后台工作（含后台加载/保存/重算中的标签页）。
         let parked_busy = r.workspace.tabs.iter().any(|tab| {
             matches!(
                 tab,
@@ -2178,6 +2215,9 @@ fn poll_background_tasks(
                         || doc.core.tasks.csv_export.is_some()
                         || doc.core.tasks.open_rx.is_some()
                         || doc.core.tasks.busy
+                        || doc.core.tasks.recalc_cancel.is_some()
+                        || doc.state.calc.bg_recalc_rx.is_some()
+                        || doc.state.calc.bg_deps_rx.is_some()
             )
         });
         if r.tasks.busy
@@ -6637,5 +6677,82 @@ mod tests {
             &mk(Key::ArrowDown, true, egui::Modifiers::NONE),
             true
         ));
+    }
+
+    #[test]
+    fn should_prioritize_window_activates_for_any_tab_autosave_or_bg_recalc() {
+        let mut active_tasks = DocumentTasks::default();
+        let mut active_calc = crate::doc_session::DocCalcState::new_blank();
+        let mut tabs = vec![TabSlot::Active];
+
+        // Idle single tab never requests priority boost.
+        assert!(!should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
+        assert!(!should_prioritize_window(&active_tasks, &active_calc, &tabs, false));
+
+        // Single-tab non-collab large autosave activates priority only when focused.
+        active_tasks.large_autosave_running = true;
+        assert!(should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
+        assert!(!should_prioritize_window(&active_tasks, &active_calc, &tabs, false));
+        active_tasks.large_autosave_running = false;
+
+        // Active tab background recalc channels activate priority without collab hosting.
+        let (_recalc_tx, recalc_rx) = std::sync::mpsc::channel();
+        active_calc.bg_recalc_rx = Some(recalc_rx);
+        assert!(should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
+        assert!(!should_prioritize_window(&active_tasks, &active_calc, &tabs, false));
+        active_calc.bg_recalc_rx = None;
+
+        active_tasks.recalc_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        assert!(should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
+        active_tasks.recalc_cancel = None;
+
+        active_tasks.save_recalculating = true;
+        assert!(should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
+        active_tasks.save_recalculating = false;
+
+        // Parked tab with large autosave or background recalc activates priority even when
+        // the active tab is idle and non-collaborative.
+        let wb = sheetcore::Workbook::new_blank();
+        let mut parked = Box::new(crate::doc_session::DocSession {
+            title: "Parked.xlsx".into(),
+            core: crate::doc_session::DocCore {
+                wb: wb.clone(),
+                undo: sheetcore::undo::UndoStack::default(),
+                sheet_idx: 0,
+                sel: (0, 0),
+                sel_end: (0, 0),
+                doc_gen: 0,
+                doc_uid: 2,
+                tasks: DocumentTasks::default(),
+                net: None,
+            },
+            state: DocState::new_for_blank(&wb),
+        });
+        parked.core.tasks.large_autosave_running = true;
+        tabs.push(TabSlot::Parked(parked));
+        assert!(should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
+        assert!(!should_prioritize_window(&active_tasks, &active_calc, &tabs, false));
+
+        if let TabSlot::Parked(doc) = &mut tabs[1] {
+            doc.core.tasks.large_autosave_running = false;
+        }
+        assert!(!should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        if let TabSlot::Parked(doc) = &mut tabs[1] {
+            doc.state.calc.bg_recalc_rx = Some(rx);
+        }
+        assert!(should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
+
+        if let TabSlot::Parked(doc) = &mut tabs[1] {
+            doc.state.calc.bg_recalc_rx = None;
+            doc.core.tasks.save_recalculating = true;
+        }
+        assert!(should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
+
+        if let TabSlot::Parked(doc) = &mut tabs[1] {
+            doc.core.tasks.save_recalculating = false;
+        }
+        assert!(!should_prioritize_window(&active_tasks, &active_calc, &tabs, true));
     }
 }

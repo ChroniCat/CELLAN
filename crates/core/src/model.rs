@@ -767,6 +767,29 @@ impl CellJournal {
         self.len = 0;
     }
 
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.pages, &other.pages)
+    }
+
+    /// Page-wise bitwise difference: removes all entries present in `other` without per-cell decoding.
+    pub fn subtract(&mut self, other: &Self) {
+        if self.is_empty() || other.is_empty() {
+            return;
+        }
+        if self.ptr_eq(other) {
+            self.clear();
+            return;
+        }
+        self.retain_page_masks(|p, col, bits| {
+            if let Some(other_bits) = other.pages.get(&(p, col)) {
+                for w in 0..4 {
+                    bits[w] &= !other_bits[w];
+                }
+            }
+        });
+    }
+
     pub(crate) fn remove_if_present(&mut self, key: &CellRef) {
         let _ = self.remove(key);
     }
@@ -3013,6 +3036,26 @@ struct AsyncBaseWrite {
     cancelled: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(test)]
+pub(crate) struct BlockedRetainWrite {
+    signal: std::sync::Arc<AsyncBaseWrite>,
+}
+
+#[cfg(test)]
+impl BlockedRetainWrite {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.signal
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn finish(self, ok: bool) {
+        let mut guard = self.signal.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = (true, ok);
+        self.signal.cvar.notify_all();
+    }
+}
+
 #[derive(Debug)]
 pub struct BasePackage {
     pub path: PathBuf,
@@ -3097,6 +3140,23 @@ impl BasePackage {
 
     pub fn borrowed(path: PathBuf) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self { path, owned_temp: false, pending_write: None })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_temp_blocked_for_test(
+        path: PathBuf,
+    ) -> (std::sync::Arc<Self>, BlockedRetainWrite) {
+        let signal = std::sync::Arc::new(AsyncBaseWrite {
+            state: std::sync::Mutex::new((false, false)),
+            cvar: std::sync::Condvar::new(),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        });
+        let pkg = std::sync::Arc::new(Self {
+            path,
+            owned_temp: true,
+            pending_write: Some(std::sync::Arc::clone(&signal)),
+        });
+        (pkg, BlockedRetainWrite { signal })
     }
 
     #[inline]
@@ -3208,13 +3268,25 @@ impl Clone for PackageRevision {
 }
 
 impl PackageRevision {
-    pub(crate) fn set(&mut self, source: Option<PackageSource>) {
-        self.template = source.as_ref().filter(|source| source.ooxml_template).cloned();
-        self.advance(source);
+    pub(crate) fn replace(
+        &mut self,
+        source: Option<PackageSource>,
+    ) -> (Option<PackageSource>, Option<PackageSource>) {
+        let old_template = std::mem::replace(
+            &mut self.template,
+            source.as_ref().filter(|source| source.ooxml_template).cloned(),
+        );
+        let old_current = self.advance(source);
+        (old_template, old_current)
     }
 
-    pub(crate) fn advance(&self, source: Option<PackageSource>) {
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = source;
+    pub(crate) fn set(&mut self, source: Option<PackageSource>) {
+        let _ = self.replace(source);
+    }
+
+    pub(crate) fn advance(&self, source: Option<PackageSource>) -> Option<PackageSource> {
+        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, source)
     }
 
     pub(crate) fn template(&self, path: Option<&std::path::Path>) -> Option<&PackageSource> {
