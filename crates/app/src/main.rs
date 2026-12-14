@@ -3509,17 +3509,50 @@ impl SheetApp {
         old_path: Option<PathBuf>,
         new_path: PathBuf,
     ) {
-        self.app.backup_center.on_doc_saved(
+        let (is_autosave, local_source, saved_fp) = if self.doc_uid == doc_uid {
+            let is_auto = self.tasks.take_last_save_was_autosave();
+            let local =
+                sheetcore::backup::vault::local_package_source_for_path(&self.wb, &new_path);
+            let fp = (!self.wb.dirty && self.wb.path.as_deref() == Some(new_path.as_path()))
+                .then(|| sheetcore::backup::vault::workbook_fingerprint(&self.wb));
+            (is_auto, local, fp)
+        } else if let Some(TabSlot::Parked(doc)) = self
+            .workspace
+            .tabs
+            .iter_mut()
+            .find(|t| matches!(t, TabSlot::Parked(d) if d.core.doc_uid == doc_uid))
+        {
+            let is_auto = doc.core.tasks.take_last_save_was_autosave();
+            let local =
+                sheetcore::backup::vault::local_package_source_for_path(&doc.core.wb, &new_path);
+            let fp = (!doc.core.wb.dirty
+                && doc.core.wb.path.as_deref() == Some(new_path.as_path()))
+            .then(|| sheetcore::backup::vault::workbook_fingerprint(&doc.core.wb));
+            (is_auto, local, fp)
+        } else {
+            (false, None, None)
+        };
+        self.app.backup_center.on_doc_saved_with_options(
             None,
             doc_uid,
             old_path,
             new_path,
             &self.app.prefs,
+            is_autosave,
+            local_source,
+            saved_fp,
         );
     }
 
     /// 每帧定时增量备份调度与后台备份结果轮询。
     pub(crate) fn tick_backup_center(&mut self, ctx: &egui::Context) {
+        let is_live_collab_guest =
+            |doc_uid: u64, wb_path: Option<&PathBuf>, net: Option<&net::Net>, collab: &doc_session::DocCollabState| {
+                crate::collab_session::is_doc_delegated_collab_client(doc_uid, wb_path, net, collab)
+                    || (net.is_some_and(|n| !n.hosting && n.is_live())
+                        && !collab.room_lost
+                        && collab.joined_doc)
+            };
         let typing_active = self.editing.is_some()
             || self
                 .app
@@ -3544,16 +3577,30 @@ impl SheetApp {
             || self.interaction.pic_drag.is_some();
 
         if self.app.prefs.backup_enabled && self.workspace.has_open_workbook {
-            let active_title = self.tab_title(self.workspace.active_tab);
             let mut candidates = Vec::with_capacity(self.workspace.tabs.len().max(1));
-            candidates.push(backup_center::TimedBackupCandidate {
-                doc_uid: self.doc_uid,
-                title: active_title,
-                wb: &self.wb,
-                opening_or_saving: self.tasks.has_io(),
-            });
+            if !is_live_collab_guest(
+                self.doc_uid,
+                self.wb.path.as_ref(),
+                self.net.as_ref(),
+                &self.doc.collab,
+            ) {
+                let active_title = self.tab_title(self.workspace.active_tab);
+                candidates.push(backup_center::TimedBackupCandidate {
+                    doc_uid: self.doc_uid,
+                    title: active_title,
+                    wb: &self.wb,
+                    opening_or_saving: self.tasks.has_io(),
+                });
+            }
             for tab in &self.workspace.tabs {
-                if let TabSlot::Parked(doc) = tab {
+                if let TabSlot::Parked(doc) = tab
+                    && !is_live_collab_guest(
+                        doc.core.doc_uid,
+                        doc.core.wb.path.as_ref(),
+                        doc.core.net.as_ref(),
+                        &doc.state.collab,
+                    )
+                {
                     candidates.push(backup_center::TimedBackupCandidate {
                         doc_uid: doc.core.doc_uid,
                         title: doc.title.clone(),

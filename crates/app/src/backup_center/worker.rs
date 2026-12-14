@@ -6,25 +6,47 @@
 //! - 支持快照内联 6×5 表格预览（经 `format_cell_display` 预格式化）、新标签副本加载、恢复前强制保护快照与原地替换、另存导出、收藏/删除、配额清理与索引校验重建；
 //! - 只读桥接旧版 `%LOCALAPPDATA%\CELLAN\versions\*.clv` 历史版本，确保升级后旧版本仍可预览、打开与导出。
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use sheetcore::Workbook;
 use sheetcore::backup::timeline;
 use sheetcore::backup::vault::{
     BackupTrigger, CaptureFileRequest, CaptureOutcome, CaptureWorkbookRequest, DocCatalogEntry,
-    DocKey, RetentionPolicy, RetentionReport, SnapshotMeta, SnapshotPreview, Vault, VaultError,
-    VaultStats,
+    DocKey, LocalPackageSource, RetentionPolicy, RetentionReport, SnapshotMeta, SnapshotPreview,
+    Vault, VaultError, VaultStats,
 };
 
 use super::types::{
     BackupDocItem, BackupSnapshotItem, PreviewGridData, SnapshotTriggerKind, VaultUsageView,
 };
+
+/// Coalesced background autosave `PostSave` payload (at most 1 pending per `doc_id`).
+pub(crate) struct AutosavePostSaveJob {
+    pub(crate) doc_uid: u64,
+    pub(crate) doc_id: String,
+    pub(crate) old_path: Option<PathBuf>,
+    pub(crate) new_path: PathBuf,
+    pub(crate) title: String,
+    pub(crate) capture_on_save: bool,
+    pub(crate) local_source: Option<LocalPackageSource>,
+    pub(crate) saved_fingerprint: Option<u64>,
+    pub(crate) policy: RetentionPolicy,
+}
+
+/// Result of enqueueing a coalesced autosave `PostSave` onto [`BackupWorker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoalesceEnqueue {
+    Enqueued,
+    Coalesced,
+    Disconnected,
+}
 
 /// 后台线程接收的工作指令。
 pub(crate) enum BackupWorkerCmd {
@@ -38,10 +60,14 @@ pub(crate) enum BackupWorkerCmd {
     },
     RekeyAndCaptureSaved {
         untitled_uid: u64,
+        doc_id: String,
         old_path: Option<PathBuf>,
         new_path: PathBuf,
         title: String,
         capture_on_save: bool,
+        is_autosave: bool,
+        local_source: Option<LocalPackageSource>,
+        saved_fingerprint: Option<u64>,
         policy: RetentionPolicy,
     },
     RekeyPath {
@@ -142,6 +168,9 @@ pub(crate) enum BackupWorkerResult {
         outcome: Result<CaptureOutcome, String>,
     },
     SavedDocCaptured {
+        doc_uid: u64,
+        doc_id: String,
+        saved_fingerprint: Option<u64>,
         rekeyed_doc_id: Option<String>,
         outcome: Result<Option<CaptureOutcome>, String>,
     },
@@ -194,32 +223,142 @@ pub(crate) enum BackupWorkerResult {
     },
     WorkerPanicked {
         capture_doc_uid: Option<u64>,
+        post_save_doc_id: Option<String>,
         message: String,
     },
 }
 
+struct QueueInner {
+    cmds: VecDeque<BackupWorkerCmd>,
+    coalesced_autosaves: HashMap<String, AutosavePostSaveJob>,
+    coalesced_order: VecDeque<String>,
+    /// Superseded autosave jobs moved here so `LocalPackageSource` (`Arc<BasePackage>`) drops on
+    /// `cellan-backup` rather than blocking the UI thread.
+    retired: Vec<AutosavePostSaveJob>,
+    closed: bool,
+    #[cfg(test)]
+    paused: bool,
+}
+
+struct SharedQueue {
+    inner: Mutex<QueueInner>,
+    wake: Condvar,
+}
+
+/// Automatic retention GC throttle inside `BackupWorker` so hitting `max_versions_per_doc`
+/// or storage quota never rescans tens of thousands of `.chk` files on every single autosave.
+pub(crate) struct AutoRetentionTracker {
+    last_retention_at: Option<Instant>,
+    last_age_check_at: Instant,
+    writes_since_retention: usize,
+    added_bytes_since_retention: u64,
+}
+
+impl AutoRetentionTracker {
+    pub(crate) const MIN_COOLDOWN: Duration = Duration::from_secs(300);
+    pub(crate) const SEVERE_COOLDOWN: Duration = Duration::from_secs(60);
+    pub(crate) const WRITE_THRESHOLD: usize = 5;
+    pub(crate) const ADDED_BYTES_THRESHOLD: u64 = 32 * 1024 * 1024;
+    pub(crate) const AGE_INTERVAL: Duration = Duration::from_secs(600);
+
+    pub(crate) fn new_at(now: Instant) -> Self {
+        Self {
+            last_retention_at: None,
+            last_age_check_at: now,
+            writes_since_retention: 0,
+            added_bytes_since_retention: 0,
+        }
+    }
+
+    pub(crate) fn record_capture(&mut self, added_bytes: u64) {
+        self.writes_since_retention = self.writes_since_retention.saturating_add(1);
+        self.added_bytes_since_retention =
+            self.added_bytes_since_retention.saturating_add(added_bytes);
+    }
+
+    pub(crate) fn age_check_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_age_check_at) >= Self::AGE_INTERVAL
+    }
+
+    pub(crate) fn should_run_at(
+        &self,
+        now: Instant,
+        needs_retention: bool,
+        policy: &RetentionPolicy,
+    ) -> bool {
+        if !needs_retention {
+            return false;
+        }
+        let Some(last) = self.last_retention_at else {
+            return true;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        let severe_bytes = if policy.max_total_bytes > 0 {
+            (policy.max_total_bytes / 4).max(Self::ADDED_BYTES_THRESHOLD)
+        } else {
+            u64::MAX
+        };
+        if self.added_bytes_since_retention >= severe_bytes {
+            return elapsed >= Self::SEVERE_COOLDOWN;
+        }
+        elapsed >= Self::MIN_COOLDOWN
+            && (self.writes_since_retention >= Self::WRITE_THRESHOLD
+                || self.added_bytes_since_retention >= Self::ADDED_BYTES_THRESHOLD
+                || self.age_check_due(now))
+    }
+
+    pub(crate) fn record_ran(&mut self, now: Instant) {
+        self.last_retention_at = Some(now);
+        self.last_age_check_at = now;
+        self.writes_since_retention = 0;
+        self.added_bytes_since_retention = 0;
+    }
+}
+
 /// 本地备份中心后台工作线程句柄。
 pub(crate) struct BackupWorker {
-    tx: Sender<BackupWorkerCmd>,
+    queue: Arc<SharedQueue>,
     rx: Receiver<BackupWorkerResult>,
     wake_slot: Arc<Mutex<Option<egui::Context>>>,
 }
 
+impl Drop for BackupWorker {
+    fn drop(&mut self) {
+        let mut q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        self.queue.wake.notify_all();
+    }
+}
+
 impl BackupWorker {
     pub(crate) fn spawn(root: PathBuf, wake: Option<egui::Context>) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<BackupWorkerCmd>();
+        let queue = Arc::new(SharedQueue {
+            inner: Mutex::new(QueueInner {
+                cmds: VecDeque::new(),
+                coalesced_autosaves: HashMap::new(),
+                coalesced_order: VecDeque::new(),
+                retired: Vec::new(),
+                closed: false,
+                #[cfg(test)]
+                paused: false,
+            }),
+            wake: Condvar::new(),
+        });
         let (res_tx, res_rx) = mpsc::channel::<BackupWorkerResult>();
         let wake_slot = Arc::new(Mutex::new(wake));
         let wake_bg = wake_slot.clone();
+        let queue_bg = Arc::clone(&queue);
         let builder = std::thread::Builder::new().name("cellan-backup".into());
         let spawned = builder.spawn(move || {
-            worker_loop(root, cmd_rx, res_tx, wake_bg);
+            worker_loop(root, queue_bg, res_tx, wake_bg);
         });
         if let Err(err) = spawned {
             eprintln!("[backup_center] failed to spawn worker thread: {err}");
+            let mut q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
         }
         Self {
-            tx: cmd_tx,
+            queue,
             rx: res_rx,
             wake_slot,
         }
@@ -234,7 +373,63 @@ impl BackupWorker {
     }
 
     pub(crate) fn send(&self, cmd: BackupWorkerCmd) -> bool {
-        self.tx.send(cmd).is_ok()
+        let mut q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return false;
+        }
+        q.cmds.push_back(cmd);
+        self.queue.wake.notify_one();
+        true
+    }
+
+    /// Enqueue an immediate manual save command, cancelling any superseded coalesced autosave
+    /// for the same `doc_id` (and returning `Some(true)` when one was cancelled so the caller
+    /// keeps `pending_jobs` exact).
+    pub(crate) fn send_manual_save(&self, cmd: BackupWorkerCmd, doc_id: &str) -> Option<bool> {
+        let mut q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return None;
+        }
+        let replaced = if let Some(old) = q.coalesced_autosaves.remove(doc_id) {
+            q.coalesced_order.retain(|id| id != doc_id);
+            q.retired.push(old);
+            true
+        } else {
+            false
+        };
+        q.cmds.push_back(cmd);
+        self.queue.wake.notify_one();
+        Some(replaced)
+    }
+
+    /// Enqueue a coalesced autosave `PostSave`, keeping only the newest snapshot per `doc_id`.
+    pub(crate) fn send_autosave_post_save(&self, job: AutosavePostSaveJob) -> CoalesceEnqueue {
+        let mut q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return CoalesceEnqueue::Disconnected;
+        }
+        let doc_id = job.doc_id.clone();
+        if let Some(old) = q.coalesced_autosaves.insert(doc_id.clone(), job) {
+            q.retired.push(old);
+            self.queue.wake.notify_one();
+            CoalesceEnqueue::Coalesced
+        } else {
+            q.coalesced_order.push_back(doc_id);
+            self.queue.wake.notify_one();
+            CoalesceEnqueue::Enqueued
+        }
+    }
+
+    pub(crate) fn has_coalesced_autosave(&self, doc_id: &str) -> bool {
+        let q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !q.closed && q.coalesced_autosaves.contains_key(doc_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_paused_for_test(&self, paused: bool) {
+        let mut q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.paused = paused;
+        self.queue.wake.notify_all();
     }
 
     pub(crate) fn drain_results(&self) -> Vec<BackupWorkerResult> {
@@ -248,20 +443,70 @@ impl BackupWorker {
 
 fn worker_loop(
     root: PathBuf,
-    cmd_rx: Receiver<BackupWorkerCmd>,
+    queue: Arc<SharedQueue>,
     res_tx: Sender<BackupWorkerResult>,
     wake_slot: Arc<Mutex<Option<egui::Context>>>,
 ) {
-    let mut last_age_retention: Option<std::time::Instant> = None;
-    while let Ok(cmd) = cmd_rx.recv() {
+    let mut cached_vault: Option<Vault> = None;
+    let mut retention = AutoRetentionTracker::new_at(Instant::now());
+    loop {
+        let cmd = {
+            let mut q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if !q.retired.is_empty() {
+                    let retired = std::mem::take(&mut q.retired);
+                    drop(q);
+                    drop(retired);
+                    q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                #[cfg(test)]
+                if q.paused && !q.closed {
+                    q = queue.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                if let Some(cmd) = q.cmds.pop_front() {
+                    break cmd;
+                }
+                if let Some(doc_id) = q.coalesced_order.pop_front() {
+                    if let Some(job) = q.coalesced_autosaves.remove(&doc_id) {
+                        break BackupWorkerCmd::RekeyAndCaptureSaved {
+                            untitled_uid: job.doc_uid,
+                            doc_id: job.doc_id,
+                            old_path: job.old_path,
+                            new_path: job.new_path,
+                            title: job.title,
+                            capture_on_save: job.capture_on_save,
+                            is_autosave: true,
+                            local_source: job.local_source,
+                            saved_fingerprint: job.saved_fingerprint,
+                            policy: job.policy,
+                        };
+                    }
+                    continue;
+                }
+                if q.closed {
+                    return;
+                }
+                q = queue.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
         let capture_doc_uid = match &cmd {
             BackupWorkerCmd::CaptureWorkbook { doc_uid, .. } => Some(*doc_uid),
+            _ => None,
+        };
+        let post_save_doc_id = match &cmd {
+            BackupWorkerCmd::RekeyAndCaptureSaved { doc_id, .. } => Some(doc_id.clone()),
             _ => None,
         };
         let automatic = matches!(
             &cmd,
             BackupWorkerCmd::CaptureWorkbook { manual: false, .. }
-                | BackupWorkerCmd::RekeyAndCaptureSaved { capture_on_save: true, .. }
+                | BackupWorkerCmd::RekeyAndCaptureSaved {
+                    capture_on_save: true,
+                    is_autosave: true,
+                    ..
+                }
         );
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _priority = if automatic {
@@ -269,14 +514,18 @@ fn worker_loop(
             } else {
                 None
             };
-            handle_cmd(&root, cmd, &mut last_age_retention)
+            handle_cmd(&root, cmd, &mut cached_vault, &mut retention)
         }));
         let msg = match res {
             Ok(out) => out,
-            Err(_) => BackupWorkerResult::WorkerPanicked {
-                capture_doc_uid,
-                message: "本地备份后台任务异常中断，请重试".into(),
-            },
+            Err(_) => {
+                cached_vault = None;
+                BackupWorkerResult::WorkerPanicked {
+                    capture_doc_uid,
+                    post_save_doc_id,
+                    message: "本地备份后台任务异常中断，请重试".into(),
+                }
+            }
         };
         let _ = res_tx.send(msg);
         crate::recalc_sched::collect_current_thread_heap_light();
@@ -288,12 +537,40 @@ fn worker_loop(
     }
 }
 
+fn open_or_reuse_vault<'a>(
+    root: &Path,
+    cached_vault: &'a mut Option<Vault>,
+) -> Result<&'a Vault, VaultError> {
+    if cached_vault.is_none() {
+        *cached_vault = Some(Vault::open(root.to_path_buf())?);
+    }
+    Ok(cached_vault.as_ref().expect("cached vault initialized"))
+}
+
+fn maybe_run_auto_retention(
+    vault: &Vault,
+    doc_id: &str,
+    added_bytes: u64,
+    policy: &RetentionPolicy,
+    retention: &mut AutoRetentionTracker,
+) {
+    retention.record_capture(added_bytes);
+    let now = Instant::now();
+    let check_age = retention.age_check_due(now);
+    let needed = vault.needs_retention(doc_id, policy, check_age);
+    if retention.should_run_at(now, needed, policy) {
+        if vault.enforce_retention(policy).is_ok() {
+            retention.record_ran(now);
+        }
+    }
+}
+
 fn handle_cmd(
     root: &Path,
     cmd: BackupWorkerCmd,
-    last_age_retention: &mut Option<std::time::Instant>,
+    cached_vault: &mut Option<Vault>,
+    retention: &mut AutoRetentionTracker,
 ) -> BackupWorkerResult {
-    const AGE_RETENTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
     match cmd {
         BackupWorkerCmd::CaptureWorkbook {
             doc_uid,
@@ -304,22 +581,26 @@ fn handle_cmd(
             manual,
         } => {
             let outcome = (|| -> Result<CaptureOutcome, String> {
-                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                 let out = vault
-                    .capture_workbook(&book, req)
+                    .capture_workbook_owned(*book, req, !manual)
                     .map_err(|e| e.to_string())?;
                 if out.is_created()
                     && let Some(pol) = policy.as_ref()
                 {
-                    let check_age = last_age_retention
-                        .is_none_or(|t| t.elapsed() >= AGE_RETENTION_INTERVAL);
-                    if vault.needs_retention(&out.meta().doc_id, pol, check_age) {
-                        let _ = vault.enforce_retention(pol);
-                        *last_age_retention = Some(std::time::Instant::now());
-                    }
+                    maybe_run_auto_retention(
+                        vault,
+                        &out.meta().doc_id,
+                        out.meta().added_bytes,
+                        pol,
+                        retention,
+                    );
                 }
                 Ok(out)
             })();
+            if outcome.is_err() {
+                *cached_vault = None;
+            }
             BackupWorkerResult::CapturedWorkbook {
                 doc_uid,
                 fingerprint,
@@ -329,15 +610,19 @@ fn handle_cmd(
         }
         BackupWorkerCmd::RekeyAndCaptureSaved {
             untitled_uid,
+            doc_id,
             old_path,
             new_path,
             title,
             capture_on_save,
+            is_autosave,
+            local_source,
+            saved_fingerprint,
             policy,
         } => {
             let mut rekeyed_doc_id = None;
             let outcome = (|| -> Result<Option<CaptureOutcome>, String> {
-                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                 if old_path.is_none() {
                     if let Ok(Some(new_id)) =
                         vault.rekey_untitled(&untitled_uid.to_string(), &new_path, &title)
@@ -345,7 +630,8 @@ fn handle_cmd(
                         rekeyed_doc_id = Some(new_id);
                     }
                 }
-                if !capture_on_save || !new_path.is_file() {
+                if !capture_on_save || (local_source.is_none() && !new_path.is_file()) {
+                    drop(local_source);
                     return Ok(None);
                 }
                 let ext = new_path
@@ -365,18 +651,28 @@ fn handle_cmd(
                     load_incomplete: false,
                     sheet_names: Vec::new(),
                 };
-                let out = vault.capture_file(req).map_err(|e| e.to_string())?;
+                let out = vault
+                    .capture_post_save(req, local_source.as_ref(), is_autosave)
+                    .map_err(|e| e.to_string())?;
+                drop(local_source);
                 if out.is_created() {
-                    let check_age = last_age_retention
-                        .is_none_or(|t| t.elapsed() >= AGE_RETENTION_INTERVAL);
-                    if vault.needs_retention(&out.meta().doc_id, &policy, check_age) {
-                        let _ = vault.enforce_retention(&policy);
-                        *last_age_retention = Some(std::time::Instant::now());
-                    }
+                    maybe_run_auto_retention(
+                        vault,
+                        &out.meta().doc_id,
+                        out.meta().added_bytes,
+                        &policy,
+                        retention,
+                    );
                 }
                 Ok(Some(out))
             })();
+            if outcome.is_err() {
+                *cached_vault = None;
+            }
             BackupWorkerResult::SavedDocCaptured {
+                doc_uid: untitled_uid,
+                doc_id,
+                saved_fingerprint,
                 rekeyed_doc_id,
                 outcome,
             }
@@ -386,15 +682,22 @@ fn handle_cmd(
             new_path,
             title,
         } => {
+            let doc_id = sheetcore::backup::vault::doc_id_for_path(&new_path);
             let mut rekeyed_doc_id = None;
             let outcome = (|| -> Result<Option<CaptureOutcome>, String> {
-                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                 if let Ok(Some(new_id)) = vault.rekey_path(&old_path, &new_path, &title) {
                     rekeyed_doc_id = Some(new_id);
                 }
                 Ok(None)
             })();
+            if outcome.is_err() {
+                *cached_vault = None;
+            }
             BackupWorkerResult::SavedDocCaptured {
+                doc_uid: 0,
+                doc_id,
+                saved_fingerprint: None,
                 rekeyed_doc_id,
                 outcome,
             }
@@ -406,9 +709,10 @@ fn handle_cmd(
             policy,
         } => {
             let backup_dir_display = root.display().to_string();
-            let vault = match Vault::open(root.to_path_buf()) {
+            let vault = match open_or_reuse_vault(root, cached_vault) {
                 Ok(v) => v,
                 Err(err) => {
+                    *cached_vault = None;
                     return BackupWorkerResult::CatalogLoaded {
                         docs: Vec::new(),
                         current_doc_id: active_doc_id,
@@ -454,7 +758,7 @@ fn handle_cmd(
 
             let (current_snaps, current_legacy) = match active_doc_id.as_deref() {
                 Some(doc_id) => {
-                    load_doc_snaps_with_legacy(&vault, doc_id, active_path.as_deref())
+                    load_doc_snaps_with_legacy(vault, doc_id, active_path.as_deref())
                 }
                 None => (Vec::new(), Vec::new()),
             };
@@ -473,7 +777,7 @@ fn handle_cmd(
                         .find(|d| d.doc_id == doc_id)
                         .and_then(|d| d.original_path.as_deref())
                         .map(PathBuf::from);
-                    load_doc_snaps_with_legacy(&vault, doc_id, orig.as_deref())
+                    load_doc_snaps_with_legacy(vault, doc_id, orig.as_deref())
                 }
                 None => (Vec::new(), Vec::new()),
             };
@@ -494,10 +798,10 @@ fn handle_cmd(
         BackupWorkerCmd::LoadDocSnapshots {
             doc_id,
             original_path,
-        } => match Vault::open(root.to_path_buf()) {
+        } => match open_or_reuse_vault(root, cached_vault) {
             Ok(vault) => {
                 let (snaps, legacy) =
-                    load_doc_snaps_with_legacy(&vault, &doc_id, original_path.as_deref());
+                    load_doc_snaps_with_legacy(vault, &doc_id, original_path.as_deref());
                 BackupWorkerResult::DocSnapshotsLoaded {
                     doc_id,
                     snaps,
@@ -505,12 +809,15 @@ fn handle_cmd(
                     error: None,
                 }
             }
-            Err(err) => BackupWorkerResult::DocSnapshotsLoaded {
-                doc_id,
-                snaps: Vec::new(),
-                legacy: Vec::new(),
-                error: Some(err.to_string()),
-            },
+            Err(err) => {
+                *cached_vault = None;
+                BackupWorkerResult::DocSnapshotsLoaded {
+                    doc_id,
+                    snaps: Vec::new(),
+                    legacy: Vec::new(),
+                    error: Some(err.to_string()),
+                }
+            }
         },
         BackupWorkerCmd::PreviewSnapshot {
             doc_id,
@@ -527,7 +834,7 @@ fn handle_cmd(
                     password.as_deref(),
                 ));
             }
-            let preview = match Vault::open(root.to_path_buf()) {
+            let preview = match open_or_reuse_vault(root, cached_vault) {
                 Ok(vault) => match vault.preview_snapshot(&doc_id, &snap_id, password.as_deref(), 6, 5) {
                     Ok(sp) => map_snapshot_preview(sp),
                     Err(VaultError::NeedsPassword) => PreviewGridData {
@@ -550,12 +857,15 @@ fn handle_cmd(
                         ..Default::default()
                     },
                 },
-                Err(err) => PreviewGridData {
-                    doc_id,
-                    snap_id,
-                    error: Some(err.to_string()),
-                    ..Default::default()
-                },
+                Err(err) => {
+                    *cached_vault = None;
+                    PreviewGridData {
+                        doc_id,
+                        snap_id,
+                        error: Some(err.to_string()),
+                        ..Default::default()
+                    }
+                }
             };
             BackupWorkerResult::PreviewLoaded(preview)
         }
@@ -570,7 +880,7 @@ fn handle_cmd(
                 load_legacy_detached(&original, &version, password.as_deref())
             } else {
                 (|| -> Result<Box<Workbook>, LoadSnapError> {
-                    let vault = Vault::open(root.to_path_buf())
+                    let vault = open_or_reuse_vault(root, cached_vault)
                         .map_err(|e| LoadSnapError::Other(e.to_string()))?;
                     let mat = vault
                         .materialize_to_temp(&doc_id, &snap_id)
@@ -598,7 +908,7 @@ fn handle_cmd(
             let doc_id_out = target_doc_id.clone();
             let snap_id_out = target_snap_id.clone();
             let result = (|| -> Result<RestorePayload, LoadSnapError> {
-                let vault = Vault::open(root.to_path_buf())
+                let vault = open_or_reuse_vault(root, cached_vault)
                     .map_err(|e| LoadSnapError::Other(e.to_string()))?;
                 // 先校验目标快照可物化并能正常解密/读取（避免因缺密码白白产生无意义的恢复前快照）
                 let mat = vault
@@ -677,7 +987,8 @@ fn handle_cmd(
                 version.export_new(&dest).map_err(|e| format!("{e:#}"))
             } else {
                 (|| -> Result<(), String> {
-                    let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                    let vault =
+                        open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                     vault
                         .export_snapshot(&doc_id, &snap_id, &dest)
                         .map_err(|e| e.to_string())
@@ -695,7 +1006,7 @@ fn handle_cmd(
             pinned,
         } => {
             let result = (|| -> Result<SnapshotMeta, String> {
-                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                 vault
                     .set_pinned(&doc_id, &snap_id, pinned)
                     .map_err(|e| e.to_string())
@@ -704,7 +1015,7 @@ fn handle_cmd(
         }
         BackupWorkerCmd::DeleteSnapshot { doc_id, snap_id } => {
             let result = (|| -> Result<(), String> {
-                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                 vault
                     .delete_snapshot(&doc_id, &snap_id)
                     .map_err(|e| e.to_string())?;
@@ -719,18 +1030,19 @@ fn handle_cmd(
         }
         BackupWorkerCmd::CleanupExpired { policy } => {
             let result = (|| -> Result<RetentionReport, String> {
-                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                 let report = vault
                     .enforce_retention(&policy)
                     .map_err(|e| e.to_string())?;
-                *last_age_retention = Some(std::time::Instant::now());
+                retention.record_ran(Instant::now());
                 Ok(report)
             })();
             BackupWorkerResult::CleanupDone { result }
         }
         BackupWorkerCmd::VerifyAndRebuildCatalog => {
+            *cached_vault = None;
             let result = (|| -> Result<(VaultStats, usize, usize), String> {
-                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                 let stats = vault.rebuild_catalog().map_err(|e| e.to_string())?;
                 let docs = vault.list_docs().map_err(|e| e.to_string())?;
                 let mut checked = 0usize;

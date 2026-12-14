@@ -280,6 +280,107 @@ impl PendingRestore {
     }
 }
 
+fn is_live_collab_guest_synced_base(
+    doc_uid: u64,
+    wb: &Workbook,
+    net: Option<&net::Net>,
+    collab: &crate::doc_session::DocCollabState,
+) -> bool {
+    let live_guest = crate::collab_session::is_doc_delegated_collab_client(
+        doc_uid,
+        wb.path.as_ref(),
+        net,
+        collab,
+    ) || (net.is_some_and(|n| !n.hosting && n.is_live())
+        && !collab.room_lost
+        && collab.joined_doc);
+    if !live_guest {
+        return false;
+    }
+    let Some(net) = net else {
+        return false;
+    };
+    net.is_live()
+        && !collab.in_snapshot
+        && !net.has_unconfirmed_guest_edits()
+        && collab.outbox.is_empty()
+        && collab.rejoin_outbox.is_none()
+        && collab.rejoin_style_outbox.is_empty()
+        && collab.rejoin_merge_outbox.is_empty()
+        && collab.rejoin_pivot_outbox.is_empty()
+}
+
+/// Fast O(sheets) per-frame check (zero allocations, zero digest hashing) for whether a live
+/// collaboration Guest's state is already synced with the Host so AutoRecover skips it.
+fn is_synced_collab_guest_fast(
+    doc_uid: u64,
+    doc_gen: u64,
+    wb: &Workbook,
+    net: Option<&net::Net>,
+    collab: &crate::doc_session::DocCollabState,
+) -> bool {
+    if !is_live_collab_guest_synced_base(doc_uid, wb, net, collab) {
+        return false;
+    }
+    if !crate::collab_session::doc_only_shared_cell_edits(doc_uid, doc_gen, wb, collab) {
+        return false;
+    }
+    if wb.names_dirty
+        || wb.protection_dirty
+        || !wb.chart_edits.is_empty()
+        || !wb.pivots.is_empty()
+        || !wb.pivots_removed_parts.is_empty()
+        || !wb.pivot_calc_fields.is_empty()
+        || !wb.pivot_shifts.is_empty()
+        || wb.links_removed
+        || wb.links.iter().any(|l| l.refreshed)
+        || wb.encryption.as_ref().map(|e| (&e.password, e.spin))
+            != wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
+    {
+        return false;
+    }
+    wb.sheets.iter().all(|sh| {
+        !sh.layout_dirty
+            && !sh.tables_dirty
+            && !sh.filter_dirty
+            && !sh.dv_dirty
+            && !sh.cf_dirty
+            && !sh.notes_dirty
+            && !sh.rich_dirty
+            && !sh.hyperlinks_dirty
+            && !sh.row_styles_dirty
+            && !sh.col_styles_dirty
+            && !sh.freeze_dirty
+            && !sh.page_dirty
+            && !sh.ignored_errors_dirty
+            && !sh.charts_dirty
+            && !sh.sparklines_dirty
+            && !sh.pictures_dirty
+            && !sh.textboxes_dirty
+            && !sh.foreign_anchors_dirty
+            && !sh.hidden_dirty
+            && !sh.tab_color_dirty
+            && !sh.protect_dirty
+            && !sh.protected_ranges_dirty
+            && !sh.scenarios_dirty
+            && !sh.view_dirty
+            && !sh.outline_pr_dirty
+    })
+}
+
+/// Full coverage check (only invoked after the recovery interval elapses, right before
+/// cloning) so synced collaboration Guests with metadata/pivot edits also skip local snapshots.
+fn is_synced_collab_guest_full(
+    doc_uid: u64,
+    doc_gen: u64,
+    wb: &Workbook,
+    net: Option<&net::Net>,
+    collab: &crate::doc_session::DocCollabState,
+) -> bool {
+    is_live_collab_guest_synced_base(doc_uid, wb, net, collab)
+        && crate::collab_session::doc_host_receipt_covers_workbook(doc_uid, doc_gen, wb, collab)
+}
+
 impl SheetApp {
     pub(crate) fn tick_recovery(&mut self, ctx: &egui::Context) {
         self.poll_restore();
@@ -337,30 +438,27 @@ impl SheetApp {
         };
         // Compute cell volume across ONLY the tabs that actually need a recovery snapshot so a
         // clean 30MB active tab never throttles a small dirty parked tab (and vice versa),
-        // while selecting at most one oldest-due tab to clone per frame.
+        // while skipping synced live collaboration Guests and selecting at most one oldest-due
+        // tab to clone per frame.
         let mut dirty_cells: usize = 0;
         let mut dirty_tab_opening_or_saving = false;
-        let mut eligible_count: usize = 0;
-        let mut chosen: Option<RecoveryCandidate> = None;
-        let mut consider = |cand: RecoveryCandidate| {
-            eligible_count += 1;
-            if chosen
-                .as_ref()
-                .is_none_or(|best| candidate_key(&cand) < candidate_key(best))
-            {
-                chosen = Some(cand);
-            }
-        };
+        let mut eligible: Vec<RecoveryCandidate> = Vec::new();
         if needs_snapshot(
             self.doc_uid,
             self.doc_gen,
             self.wb.dirty,
             self.tasks.open_rx.is_some(),
+        ) && !is_synced_collab_guest_fast(
+            self.doc_uid,
+            self.doc_gen,
+            &self.wb,
+            self.net.as_ref(),
+            &self.doc.collab,
         ) {
             let cells = self.wb.sheets.iter().map(|s| s.len()).sum::<usize>();
             dirty_cells = dirty_cells.saturating_add(cells);
             dirty_tab_opening_or_saving |= self.tasks.saving.is_some() || self.tasks.open_rx.is_some();
-            consider(RecoveryCandidate {
+            eligible.push(RecoveryCandidate {
                 pick: RecoveryPick::Active,
                 uid: self.doc_uid,
                 cells,
@@ -375,12 +473,18 @@ impl SheetApp {
                 doc.core.doc_gen,
                 doc.core.wb.dirty,
                 doc.core.tasks.open_rx.is_some(),
+            ) && !is_synced_collab_guest_fast(
+                doc.core.doc_uid,
+                doc.core.doc_gen,
+                &doc.core.wb,
+                doc.core.net.as_ref(),
+                &doc.state.collab,
             ) {
                 let cells = doc.core.wb.sheets.iter().map(|s| s.len()).sum::<usize>();
                 dirty_cells = dirty_cells.saturating_add(cells);
                 dirty_tab_opening_or_saving |=
                     doc.core.tasks.saving.is_some() || doc.core.tasks.open_rx.is_some();
-                consider(RecoveryCandidate {
+                eligible.push(RecoveryCandidate {
                     pick: RecoveryPick::Parked(idx),
                     uid: doc.core.doc_uid,
                     cells,
@@ -393,9 +497,9 @@ impl SheetApp {
                 });
             }
         }
-        let Some(chosen) = chosen else {
+        if eligible.is_empty() {
             return;
-        };
+        }
         let base_interval =
             std::time::Duration::from_secs(u64::from(self.app.prefs.autorecover_secs.clamp(10, 3600)));
         let interval = if dirty_cells >= 100_000 {
@@ -444,9 +548,39 @@ impl SheetApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(1500));
             return;
         }
+        // Perform the full Host-coverage check only once the interval expires (never per-frame)
+        // so synced collaboration Guests with metadata/pivot edits also avoid cloning.
+        eligible.retain(|cand| match cand.pick {
+            RecoveryPick::Active => !is_synced_collab_guest_full(
+                self.doc_uid,
+                self.doc_gen,
+                &self.wb,
+                self.net.as_ref(),
+                &self.doc.collab,
+            ),
+            RecoveryPick::Parked(idx) => match &self.workspace.tabs[idx] {
+                TabSlot::Parked(doc) => !is_synced_collab_guest_full(
+                    doc.core.doc_uid,
+                    doc.core.doc_gen,
+                    &doc.core.wb,
+                    doc.core.net.as_ref(),
+                    &doc.state.collab,
+                ),
+                TabSlot::Active => false,
+            },
+        });
+        let now = std::time::Instant::now();
+        if eligible.is_empty() {
+            self.app.recovery_last_tick = now;
+            return;
+        }
+        let eligible_count = eligible.len();
+        let chosen = eligible
+            .into_iter()
+            .min_by_key(|c| candidate_key(c))
+            .expect("non-empty eligible");
         // Mirror `tick_autosave`: clone and enqueue at most 1 dirty tab per frame so multi-tab
         // sessions never spike frame time or pin N full workbook snapshots on the worker queue.
-        let now = std::time::Instant::now();
         const RECOVERY_STAGGER_GAP: std::time::Duration = std::time::Duration::from_millis(250);
         if eligible_count > 1 {
             let remaining_cells = dirty_cells.saturating_sub(chosen.cells);
@@ -1261,5 +1395,208 @@ mod stagger_tests {
                 "expected recovery snapshot file on disk for tab uid {uid}"
             );
         }
+    }
+
+    #[test]
+    fn delegated_collab_guest_skips_timed_backup_and_synced_recovery_while_host_and_local_run() {
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+
+        let env = crate::test_env::TestEnv::new("collab-guest-skip-backup-recovery");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let path = env.path("room/shared.xlsx");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut initial = Workbook::new_blank();
+        initial.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(10.0),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&path, &initial).unwrap();
+        session_lock::set_dir_marked_shared(&path, true).unwrap();
+
+        let ctx = egui::Context::default();
+        let open_peer = |name: &str| {
+            let mut p = SheetApp::new_with_context(&ctx, None);
+            p.app.my_name = name.into();
+            p.workspace.has_open_workbook = true;
+            p.workspace.show_start = false;
+            p.app.autosave = false;
+            p.app.prefs.backup_enabled = true;
+            p.app.prefs.backup_interval_secs = 60;
+            p.app.prefs.autorecover = true;
+            p.app.prefs.autorecover_secs = 10;
+            p.wb = sheetcore::xlsx::load(&path).unwrap();
+            p.doc.calc.deps = sheetcore::formula::deps::Deps::build(&p.wb).into();
+            p.doc.calc.deps_built = true;
+            p.try_auto_join();
+            p
+        };
+
+        let mut host = open_peer("host");
+        let mut guest = open_peer("guest");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            for p in [&mut host, &mut guest] {
+                p.poll_net();
+                p.drain_collab_outbox_frame();
+                p.sync_history();
+            }
+            if host.net.as_ref().is_some_and(|n| n.hosting && n.host_peer_count() == Some(2))
+                && guest.is_delegated_collab_client()
+                && !guest.doc.collab.in_snapshot
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host+guest failed to join");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Apply a replicated edit from Host so both Host and Guest are dirty and fully synced.
+        let intent = CellBatchIntent::new(
+            0,
+            vec![CellWrite::cell(
+                0,
+                1,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(42.0),
+                    formula: None,
+                },
+            )],
+        );
+        host.execute_cell_batch_edit(intent, "host input", (0, 0, 1))
+            .unwrap();
+        let sync_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            for p in [&mut host, &mut guest] {
+                p.poll_net();
+                p.drain_collab_outbox_frame();
+                p.sync_history();
+            }
+            if guest.wb.sheet(0).value(0, 1) == sheetcore::Value::Number(42.0)
+                && guest.wb.dirty
+                && guest.doc.collab.outbox.is_empty()
+                && !guest.net.as_ref().unwrap().has_unconfirmed_guest_edits()
+            {
+                break;
+            }
+            assert!(Instant::now() < sync_deadline, "guest failed to sync host edit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Rewind edit/tick timestamps so interactive-deferral windows do not mask scheduling.
+        let stale = Some(Instant::now() - Duration::from_secs(30));
+        for p in [&mut host, &mut guest] {
+            p.tasks.last_edit = stale;
+            p.tasks.autosave_dirty_since = stale;
+            p.app.backup_center.rewind_timed_tick_for_test(Duration::from_secs(120));
+            p.app.recovery_last_tick = Instant::now() - Duration::from_secs(30);
+        }
+
+        // 1. Live synced delegated Guest must skip BOTH timed backup and AutoRecover.
+        guest.tick_backup_center(&ctx);
+        assert!(
+            !guest.app.backup_center.is_busy(),
+            "delegated collab Guest must not run periodic local timed backups"
+        );
+        guest.tick_recovery(&ctx);
+        assert!(
+            guest.app.recovery_inflight_gen.is_empty(),
+            "synced delegated collab Guest must not clone/write local AutoRecover snapshots"
+        );
+
+        // 2. Host still runs BOTH timed backup and AutoRecover normally.
+        host.tick_backup_center(&ctx);
+        assert!(
+            host.app.backup_center.is_busy(),
+            "collab Host must still run periodic timed backups"
+        );
+        host.tick_recovery(&ctx);
+        assert!(
+            !host.app.recovery_inflight_gen.is_empty(),
+            "collab Host must still run AutoRecover snapshots"
+        );
+        let host_drain = Instant::now() + Duration::from_secs(20);
+        while host.app.backup_center.is_busy() || !host.app.recovery_inflight_gen.is_empty() {
+            host.tick_backup_center(&ctx);
+            host.tick_recovery(&ctx);
+            assert!(Instant::now() < host_drain, "host backup/recovery timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 3. A local unshared tab open on the Guest still runs BOTH timed backup and AutoRecover
+        //    while the parked delegated collab tab remains skipped.
+        let shared_tab = guest.workspace.active_tab;
+        let shared_uid = guest.doc_uid;
+        guest.open_in_new_tab(PathBuf::new());
+        let local_uid = guest.doc_uid;
+        guest.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("local-only-draft".into()),
+                formula: None,
+            },
+        );
+        guest.wb.dirty = true;
+        guest.doc_gen = guest.doc_gen.wrapping_add(1);
+        guest.tasks.last_edit = stale;
+        guest.tasks.autosave_dirty_since = stale;
+        guest
+            .app
+            .backup_center
+            .rewind_timed_tick_for_test(Duration::from_secs(120));
+        guest.app.recovery_last_tick = Instant::now() - Duration::from_secs(30);
+
+        guest.tick_backup_center(&ctx);
+        assert!(
+            guest.app.backup_center.is_busy(),
+            "local workbook tab on Guest must still run timed backup"
+        );
+        guest.tick_recovery(&ctx);
+        assert_eq!(
+            guest.app.recovery_inflight_gen.keys().copied().collect::<Vec<_>>(),
+            vec![local_uid],
+            "only the local tab should be recovered while the parked collab Guest tab is skipped"
+        );
+        let guest_local_drain = Instant::now() + Duration::from_secs(20);
+        while guest.app.backup_center.is_busy() || !guest.app.recovery_inflight_gen.is_empty() {
+            guest.tick_backup_center(&ctx);
+            guest.tick_recovery(&ctx);
+            assert!(Instant::now() < guest_local_drain, "guest local tab drain timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!guest.app.recovery_saved_gen.contains_key(&shared_uid));
+
+        // 4. Once Guest disconnects (`room_lost = true`) with dirty edits, AutoRecover protects it!
+        guest.switch_tab(shared_tab);
+        guest.net.as_ref().unwrap().disconnect_socket_for_test();
+        let disc_deadline = Instant::now() + Duration::from_secs(15);
+        while !guest.doc.collab.room_lost {
+            guest.poll_net();
+            assert!(Instant::now() < disc_deadline, "guest did not observe disconnect");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(guest.wb.dirty);
+        guest.tasks.last_edit = stale;
+        guest.tasks.autosave_dirty_since = stale;
+        guest.app.recovery_last_tick = Instant::now() - Duration::from_secs(30);
+        guest.tick_recovery(&ctx);
+        assert!(
+            guest.app.recovery_inflight_gen.contains_key(&shared_uid),
+            "disconnected dirty collab Guest must resume AutoRecover protection"
+        );
+        let disc_drain = Instant::now() + Duration::from_secs(20);
+        while !guest.app.recovery_inflight_gen.is_empty() {
+            guest.tick_recovery(&ctx);
+            assert!(Instant::now() < disc_drain, "disconnected guest recovery timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(guest.app.recovery_saved_gen.contains_key(&shared_uid));
+
+        guest.leave_session();
+        host.leave_session();
     }
 }

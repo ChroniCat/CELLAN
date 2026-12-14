@@ -21,8 +21,8 @@ use eframe::egui;
 use sheetcore::Workbook;
 use sheetcore::backup::timeline;
 use sheetcore::backup::vault::{
-    BackupTrigger, CaptureWorkbookRequest, DocKey, RetentionPolicy, doc_id_for_path,
-    doc_id_for_untitled, normalize_doc_path, workbook_fingerprint,
+    BackupTrigger, CaptureWorkbookRequest, DocKey, LocalPackageSource, RetentionPolicy,
+    doc_id_for_path, doc_id_for_untitled, normalize_doc_path, workbook_fingerprint,
 };
 
 use crate::recovery::RecoveryEntry;
@@ -181,6 +181,8 @@ pub(crate) struct BackupCenterState {
     last_timed_tick: Instant,
     /// 各文档上次已成功入库的工作簿指纹（空闲跳过避免无效写入）。
     last_captured_fp: HashMap<u64, u64>,
+    /// 各文档最近一次保存后快照（PostSave）的派发/完成时间（按 `doc_id` 节流连续自动保存备份）。
+    last_post_save_at: HashMap<String, Instant>,
     /// 正在后台写入增量快照的文档集合（防止并发重复排队）。
     inflight_capture_uids: HashSet<u64>,
     /// 各文档最近一次定时备份调度时间（用于多标签错峰轮询/最久未备份优先，避免饥饿）。
@@ -221,6 +223,7 @@ impl Default for BackupCenterState {
             pending_jobs: 0,
             last_timed_tick: Instant::now(),
             last_captured_fp: HashMap::new(),
+            last_post_save_at: HashMap::new(),
             inflight_capture_uids: HashSet::new(),
             last_timed_attempt_at: HashMap::new(),
             stagger_wave_active: false,
@@ -337,6 +340,29 @@ impl BackupCenterState {
         self.pending_jobs
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_worker_paused_for_test(&mut self, ctx: Option<&egui::Context>, paused: bool) {
+        if let Some(worker) = self.ensure_worker(ctx) {
+            worker.set_paused_for_test(paused);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rewind_post_save_cooldown_for_test(&mut self, doc_id: &str, ago: Duration) {
+        if let Some(t) = Instant::now().checked_sub(ago) {
+            self.last_post_save_at.insert(doc_id.to_owned(), t);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_captured_fp_for_test(&self, doc_uid: u64) -> Option<u64> {
+        self.last_captured_fp.get(&doc_uid).copied()
+    }
+
+    fn autosave_post_save_cooldown(&self, prefs: &UiPrefs) -> Duration {
+        Duration::from_secs(u64::from(prefs.backup_interval_secs.clamp(60, 3600)))
+    }
+
     /// 确保后台线程已按当前 `storage_root()` 启动（切换测试目录时自动重建，并始终绑定 `egui::Context` 唤醒句柄）。
     fn ensure_worker(&mut self, ctx: Option<&egui::Context>) -> Option<&BackupWorker> {
         if let Some(c) = ctx {
@@ -440,7 +466,8 @@ impl BackupCenterState {
         ok
     }
 
-    /// 文档保存成功回调：未命名文档首次保存自动迁移谱系（`rekey_untitled`），并按设置记录保存后快照。
+    /// 文档保存成功回调（单测便捷入口，转发至 `on_doc_saved_with_options`）。
+    #[cfg(test)]
     pub(crate) fn on_doc_saved(
         &mut self,
         ctx: Option<&egui::Context>,
@@ -449,25 +476,123 @@ impl BackupCenterState {
         new_path: PathBuf,
         prefs: &UiPrefs,
     ) {
+        self.on_doc_saved_with_options(ctx, doc_uid, old_path, new_path, prefs, false, None, None);
+    }
+
+    /// 区分手动保存与自动保存的文档保存回调：
+    /// - 手动保存（`is_autosave == false`）始终立即入库，并取代同文档队列中尚未执行的自动保存快照；
+    /// - 自动保存（`is_autosave == true`）按 `doc_id` 合并排队并施加冷却节流（会话内首次自动保存立即可受保护），
+    ///   且优先读取本机 `%TEMP%` 暂存副本避免经 SMB 重复回读大文件，并在完成后同步 `last_captured_fp`。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_doc_saved_with_options(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        doc_uid: u64,
+        old_path: Option<PathBuf>,
+        new_path: PathBuf,
+        prefs: &UiPrefs,
+        is_autosave: bool,
+        local_source: Option<LocalPackageSource>,
+        saved_fingerprint: Option<u64>,
+    ) {
         if !prefs.backup_on_save && old_path.is_some() {
+            if let Some(src) = local_source {
+                crate::recalc_sched::dispose_large_value(src);
+            }
             return;
         }
+        let doc_id = doc_id_for_path(&new_path);
         let title = new_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "工作簿".into());
         let policy = retention_policy_from_prefs(prefs);
-        self.dispatch(
-            ctx,
-            BackupWorkerCmd::RekeyAndCaptureSaved {
-                untitled_uid: doc_uid,
+
+        if is_autosave && old_path.is_some() {
+            let already_queued = self
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.has_coalesced_autosave(&doc_id));
+            let cooldown = self.autosave_post_save_cooldown(prefs);
+            if !already_queued
+                && !cooldown.is_zero()
+                && self
+                    .last_post_save_at
+                    .get(&doc_id)
+                    .is_some_and(|t| t.elapsed() < cooldown)
+            {
+                if let Some(src) = local_source {
+                    crate::recalc_sched::dispose_large_value(src);
+                }
+                return;
+            }
+            let Some(worker) = self.ensure_worker(ctx) else {
+                if let Some(src) = local_source {
+                    crate::recalc_sched::dispose_large_value(src);
+                }
+                return;
+            };
+            let job = worker::AutosavePostSaveJob {
+                doc_uid,
+                doc_id: doc_id.clone(),
                 old_path,
                 new_path,
                 title,
                 capture_on_save: prefs.backup_on_save,
+                local_source,
+                saved_fingerprint,
                 policy,
-            },
-        );
+            };
+            match worker.send_autosave_post_save(job) {
+                worker::CoalesceEnqueue::Enqueued => {
+                    self.pending_jobs = self.pending_jobs.saturating_add(1);
+                    self.last_post_save_at.insert(doc_id, Instant::now());
+                }
+                worker::CoalesceEnqueue::Coalesced => {
+                    self.last_post_save_at.insert(doc_id, Instant::now());
+                }
+                worker::CoalesceEnqueue::Disconnected => {
+                    self.worker = None;
+                    self.worker_root = None;
+                    self.set_feedback("本地备份后台线程已断开，请重试", true);
+                }
+            }
+            return;
+        }
+
+        let Some(worker) = self.ensure_worker(ctx) else {
+            if let Some(src) = local_source {
+                crate::recalc_sched::dispose_large_value(src);
+            }
+            return;
+        };
+        let cmd = BackupWorkerCmd::RekeyAndCaptureSaved {
+            untitled_uid: doc_uid,
+            doc_id: doc_id.clone(),
+            old_path,
+            new_path,
+            title,
+            capture_on_save: prefs.backup_on_save,
+            is_autosave: false,
+            local_source,
+            saved_fingerprint,
+            policy,
+        };
+        match worker.send_manual_save(cmd, &doc_id) {
+            Some(replaced_coalesced) => {
+                if !replaced_coalesced {
+                    self.pending_jobs = self.pending_jobs.saturating_add(1);
+                }
+                if prefs.backup_on_save {
+                    self.last_post_save_at.insert(doc_id, Instant::now());
+                }
+            }
+            None => {
+                self.worker = None;
+                self.worker_root = None;
+                self.set_feedback("本地备份后台线程已断开，请重试", true);
+            }
+        }
     }
 
     /// 文档同目录重命名回调：异步迁移本地备份库中的历史快照谱系至新路径。
@@ -775,10 +900,16 @@ impl BackupCenterState {
                     }
                 }
                 BackupWorkerResult::SavedDocCaptured {
+                    doc_uid,
+                    doc_id,
+                    saved_fingerprint,
                     rekeyed_doc_id,
                     outcome,
                 } => match outcome {
                     Ok(Some(out)) => {
+                        if let Some(fp) = saved_fingerprint {
+                            self.last_captured_fp.insert(doc_uid, fp);
+                        }
                         self.last_backup_error = None;
                         let hhmm = format_unix_ms_hhmm(out.meta().created_unix_ms);
                         if !hhmm.is_empty() {
@@ -794,6 +925,7 @@ impl BackupCenterState {
                         }
                     }
                     Err(err) => {
+                        self.last_post_save_at.remove(&doc_id);
                         self.last_backup_error = Some(err);
                     }
                 },
@@ -1047,10 +1179,14 @@ impl BackupCenterState {
                 },
                 BackupWorkerResult::WorkerPanicked {
                     capture_doc_uid,
+                    post_save_doc_id,
                     message,
                 } => {
                     if let Some(uid) = capture_doc_uid {
                         self.inflight_capture_uids.remove(&uid);
+                    }
+                    if let Some(doc_id) = post_save_doc_id {
+                        self.last_post_save_at.remove(&doc_id);
                     }
                     self.last_backup_error = Some(message.clone());
                     self.set_feedback(message.clone(), true);
@@ -1524,5 +1660,283 @@ mod stagger_tests {
             let doc_id = doc_id_for_untitled(&uid.to_string());
             assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn autosave_post_save_coalesces_burst_throttles_cooldown_and_manual_bypasses() {
+        let env = crate::test_env::TestEnv::new("bc-autosave-coalesce-throttle");
+        let ctx = egui::Context::default();
+        let mut prefs = UiPrefs::default();
+        prefs.backup_enabled = true;
+        prefs.backup_on_save = true;
+        prefs.backup_interval_secs = 300;
+
+        let path = env.path("burst.xlsx");
+        let doc_id = doc_id_for_path(&path);
+        let doc_uid = 501u64;
+
+        let mut state = BackupCenterState::default();
+        state.set_worker_paused_for_test(Some(&ctx), true);
+
+        // 1. Burst of 5 rapid autosaves collapses into 1 single pending job per doc_id (keeping v5).
+        let mut fp5 = 0u64;
+        let mut wb5_saved: Option<Workbook> = None;
+        for v in 1..=5u32 {
+            let mut wb = make_book(4, &format!("autosave-v{v}"));
+            let receipt = sheetcore::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+            receipt.adopt_document(&mut wb, &path, true);
+            let local_src = sheetcore::backup::vault::local_package_source_for_path(&wb, &path);
+            let fp = workbook_fingerprint(&wb);
+            fp5 = fp;
+            state.on_doc_saved_with_options(
+                Some(&ctx),
+                doc_uid,
+                Some(path.clone()),
+                path.clone(),
+                &prefs,
+                true,
+                local_src,
+                Some(fp),
+            );
+            if v == 5 {
+                wb5_saved = Some(wb);
+            }
+        }
+        let wb5_saved = wb5_saved.expect("v5 workbook captured");
+        assert_eq!(
+            state.pending_job_count_for_test(),
+            1,
+            "burst of 5 rapid autosaves must coalesce into exactly 1 pending job"
+        );
+        state.set_worker_paused_for_test(Some(&ctx), false);
+        wait_idle(&mut state, &ctx, &prefs);
+        assert!(!state.is_busy());
+
+        let vault = Vault::open(storage_root().unwrap()).unwrap();
+        let snaps = vault.list_snapshots(&doc_id).unwrap();
+        assert_eq!(snaps.len(), 1, "coalesced burst must produce exactly 1 snapshot");
+        let mat = vault.materialize_to_temp(&doc_id, &snaps[0].snap_id).unwrap();
+        let loaded = sheetcore::xlsx::load(mat.path()).unwrap();
+        assert_eq!(
+            loaded.sheets[0].value(0, 0),
+            Value::Text("autosave-v5".into()),
+            "coalesced snapshot must capture the latest autosave version"
+        );
+        assert_eq!(
+            state.last_captured_fp_for_test(doc_uid),
+            Some(fp5),
+            "PostSave completion must sync last_captured_fp"
+        );
+
+        // 2. Timed backup for the already-captured v5 workbook must idle-skip (zero redundant clone/write).
+        assert_eq!(workbook_fingerprint(&wb5_saved), fp5);
+        state.rewind_timed_tick_for_test(Duration::from_secs(600));
+        let cands = vec![TimedBackupCandidate {
+            doc_uid,
+            title: "burst.xlsx".into(),
+            wb: &wb5_saved,
+            opening_or_saving: false,
+        }];
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &cands);
+        assert!(
+            !state.is_busy(),
+            "tick_timed_backups must idle-skip workbook whose PostSave already synced last_captured_fp"
+        );
+
+        // 3. Another autosave within cooldown is throttled (0 jobs, is_busy remains false).
+        let mut wb6 = make_book(4, "autosave-v6");
+        let r6 = sheetcore::xlsx::save_atomic_with_receipt(&path, &wb6).unwrap();
+        r6.adopt_document(&mut wb6, &path, true);
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            doc_uid,
+            Some(path.clone()),
+            path.clone(),
+            &prefs,
+            true,
+            sheetcore::backup::vault::local_package_source_for_path(&wb6, &path),
+            Some(workbook_fingerprint(&wb6)),
+        );
+        assert_eq!(state.pending_job_count_for_test(), 0);
+        assert!(!state.is_busy(), "throttled autosave must not keep backup_center busy");
+        assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 1);
+
+        // 4. Manual save (Ctrl+S) bypasses cooldown and captures immediately!
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            doc_uid,
+            Some(path.clone()),
+            path.clone(),
+            &prefs,
+            false,
+            sheetcore::backup::vault::local_package_source_for_path(&wb6, &path),
+            Some(workbook_fingerprint(&wb6)),
+        );
+        assert_eq!(state.pending_job_count_for_test(), 1);
+        wait_idle(&mut state, &ctx, &prefs);
+        assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 2);
+
+        // 5. Manual save supersedes an already-queued coalesced autosave without leaking pending_jobs.
+        state.rewind_post_save_cooldown_for_test(&doc_id, Duration::from_secs(600));
+        state.set_worker_paused_for_test(Some(&ctx), true);
+        let mut wb7 = make_book(4, "autosave-v7");
+        let r7 = sheetcore::xlsx::save_atomic_with_receipt(&path, &wb7).unwrap();
+        r7.adopt_document(&mut wb7, &path, true);
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            doc_uid,
+            Some(path.clone()),
+            path.clone(),
+            &prefs,
+            true,
+            sheetcore::backup::vault::local_package_source_for_path(&wb7, &path),
+            Some(workbook_fingerprint(&wb7)),
+        );
+        assert_eq!(state.pending_job_count_for_test(), 1);
+
+        let mut wb8 = make_book(4, "manual-v8");
+        let r8 = sheetcore::xlsx::save_atomic_with_receipt(&path, &wb8).unwrap();
+        r8.adopt_document(&mut wb8, &path, true);
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            doc_uid,
+            Some(path.clone()),
+            path.clone(),
+            &prefs,
+            false,
+            sheetcore::backup::vault::local_package_source_for_path(&wb8, &path),
+            Some(workbook_fingerprint(&wb8)),
+        );
+        assert_eq!(
+            state.pending_job_count_for_test(),
+            1,
+            "manual save must replace pending coalesced autosave for the same doc_id"
+        );
+        state.set_worker_paused_for_test(Some(&ctx), false);
+        wait_idle(&mut state, &ctx, &prefs);
+        let snaps_after = vault.list_snapshots(&doc_id).unwrap();
+        assert_eq!(snaps_after.len(), 3);
+        let mat8 = vault.materialize_to_temp(&doc_id, &snaps_after[0].snap_id).unwrap();
+        assert_eq!(
+            sheetcore::xlsx::load(mat8.path()).unwrap().sheets[0].value(0, 0),
+            Value::Text("manual-v8".into())
+        );
+
+        // 6. After cooldown expires, autosave captures again.
+        state.rewind_post_save_cooldown_for_test(&doc_id, Duration::from_secs(600));
+        let mut wb9 = make_book(4, "autosave-v9");
+        let r9 = sheetcore::xlsx::save_atomic_with_receipt(&path, &wb9).unwrap();
+        r9.adopt_document(&mut wb9, &path, true);
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            doc_uid,
+            Some(path.clone()),
+            path.clone(),
+            &prefs,
+            true,
+            sheetcore::backup::vault::local_package_source_for_path(&wb9, &path),
+            Some(workbook_fingerprint(&wb9)),
+        );
+        assert_eq!(state.pending_job_count_for_test(), 1);
+        wait_idle(&mut state, &ctx, &prefs);
+        assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn post_save_worker_reads_local_retained_copy_without_touching_saved_path() {
+        let env = crate::test_env::TestEnv::new("bc-post-save-local-copy");
+        let ctx = egui::Context::default();
+        let prefs = UiPrefs::default();
+
+        let real_path = env.path("remote_share_ledger.xlsx");
+        let doc_uid = 612u64;
+        let mut wb = make_book(5, "LocalCopyContent");
+        let receipt = sheetcore::xlsx::save_atomic_with_receipt(&real_path, &wb).unwrap();
+        receipt.adopt_document(&mut wb, &real_path, true);
+        let local_src = sheetcore::backup::vault::local_package_source_for_path(&wb, &real_path)
+            .expect("saved workbook must provide local retained copy");
+        let fp = workbook_fingerprint(&wb);
+
+        // Remove `real_path` before dispatching PostSave so any attempt to re-read `real_path` fails.
+        std::fs::remove_file(&real_path).unwrap();
+
+        let mut state = BackupCenterState::default();
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            doc_uid,
+            Some(real_path.clone()),
+            real_path.clone(),
+            &prefs,
+            true,
+            Some(local_src),
+            Some(fp),
+        );
+        assert_eq!(state.pending_job_count_for_test(), 1);
+        wait_idle(&mut state, &ctx, &prefs);
+        assert!(
+            state.last_backup_error.is_none(),
+            "PostSave from local retained copy failed: {:?}",
+            state.last_backup_error
+        );
+        assert_eq!(state.last_captured_fp_for_test(doc_uid), Some(fp));
+
+        let vault = Vault::open(storage_root().unwrap()).unwrap();
+        let doc_id = doc_id_for_path(&real_path);
+        let snaps = vault.list_snapshots(&doc_id).unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(
+            snaps[0].original_path.as_deref(),
+            Some(real_path.to_string_lossy().as_ref())
+        );
+        let mat = vault.materialize_to_temp(&doc_id, &snaps[0].snap_id).unwrap();
+        assert_eq!(
+            sheetcore::xlsx::load(mat.path()).unwrap().sheets[0].value(0, 0),
+            Value::Text("LocalCopyContent".into())
+        );
+    }
+
+    #[test]
+    fn auto_retention_tracker_throttles_frequent_gc_sweeps() {
+        let t0 = Instant::now();
+        let policy = RetentionPolicy {
+            max_versions_per_doc: 50,
+            max_age_days: 30,
+            max_total_bytes: 512 * 1024 * 1024,
+        };
+        let mut tracker = worker::AutoRetentionTracker::new_at(t0);
+
+        // Startup must not immediately trigger age-only retention on first save.
+        assert!(!tracker.age_check_due(t0));
+        assert!(!tracker.should_run_at(t0, false, &policy));
+
+        // First real policy breach triggers once.
+        tracker.record_capture(1024);
+        assert!(tracker.should_run_at(t0, true, &policy));
+        tracker.record_ran(t0);
+
+        // Repeated autosaves inside cooldown are throttled.
+        for i in 1..=10 {
+            tracker.record_capture(1024 * 1024);
+            let now = t0 + Duration::from_secs(i * 10);
+            assert!(
+                !tracker.should_run_at(now, true, &policy),
+                "auto retention must throttle within MIN_COOLDOWN at +{}s",
+                i * 10
+            );
+        }
+
+        // After MIN_COOLDOWN with >= WRITE_THRESHOLD writes, retention runs again.
+        let t_due = t0 + worker::AutoRetentionTracker::MIN_COOLDOWN;
+        assert!(tracker.should_run_at(t_due, true, &policy));
+        tracker.record_ran(t_due);
+
+        // Severe byte growth (>= max_total_bytes / 4) uses SEVERE_COOLDOWN (60s), still not per-save.
+        tracker.record_capture(150 * 1024 * 1024);
+        assert!(!tracker.should_run_at(t_due + Duration::from_secs(30), true, &policy));
+        assert!(tracker.should_run_at(
+            t_due + worker::AutoRetentionTracker::SEVERE_COOLDOWN,
+            true,
+            &policy
+        ));
     }
 }

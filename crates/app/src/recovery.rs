@@ -203,7 +203,8 @@ fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 同步写入一份恢复草稿（供后台线程与单测调用）。
+/// 同步写入一份恢复草稿（供单测调用；后台线程使用 `write_recovery_snapshot_owned`）。
+#[cfg(test)]
 pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::Result<()> {
     let dir = recovery_dir();
     sheetcore::backup::timeline::protect_directory(&dir)?;
@@ -232,6 +233,40 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
         }
     } else {
         sheetcore::xlsx::save_atomic(&snap, wb)?;
+    }
+    publish_metadata(&entry)
+}
+
+/// 后台自动恢复线程专用写盘入口：持有工作簿所有权并在 `save_autosave_snapshot_to_target`
+/// 低核预算（单核压缩）下写出恢复草稿，避免定时恢复抢占 8–16 核影响前台交互。
+fn write_recovery_snapshot_owned(entry: &RecoveryEntry, wb: Workbook) -> anyhow::Result<()> {
+    let dir = recovery_dir();
+    sheetcore::backup::timeline::protect_directory(&dir)?;
+    let mut entry = entry.clone();
+    if entry.original_path.is_none()
+        && let Ok(text) = std::fs::read_to_string(entry.meta_path())
+        && let Some(previous) = RecoveryEntry::decode_meta(&text)
+        && previous.token == entry.token
+    {
+        entry.original_path = previous.original_path;
+        entry.title = previous.title;
+        if previous.ext == "xlsm" {
+            entry.ext = previous.ext;
+        }
+    }
+    let snap = entry.snapshot_path();
+    if wb.document_signature_source.is_some() {
+        let nonce = getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", entry.token, entry.ext));
+        let target = sheetcore::xlsx::SaveTarget::for_workbook(&wb, &draft)?;
+        let (_receipt, _wb) = sheetcore::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
+        if let Err(error) = replace_file_atomic(&draft, &snap) {
+            let _ = std::fs::remove_file(draft);
+            return Err(error.into());
+        }
+    } else {
+        let target = sheetcore::xlsx::SaveTarget::for_workbook(&wb, &snap)?;
+        let (_receipt, _wb) = sheetcore::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
     }
     publish_metadata(&entry)
 }
@@ -397,10 +432,9 @@ impl RecoveryWorker {
                             let doc_uid = entry.doc_uid;
                             let _prio = crate::recalc_sched::ThreadPriorityGuard::automatic_backup();
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                write_recovery_snapshot(&entry, &wb)
+                                write_recovery_snapshot_owned(&entry, wb)
                             }));
                             drop(_prio);
-                            drop(wb);
                             crate::recalc_sched::collect_current_thread_heap();
                             let err = match res {
                                 Ok(Ok(())) => None,

@@ -615,6 +615,7 @@ pub(crate) fn save_committed<H: DocIoHost>(
         c.doc.audit.rev.len(),
     );
     c.tasks.revision_barrier = revision_barrier;
+    c.tasks.save_backup_prefs = Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
     let started = start_document_save_to(
         c.wb,
         c.tasks,
@@ -1693,6 +1694,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             *a.audit_keypair = kp_cache;
         }
         tasks.revision_barrier = revision_barrier;
+        tasks.save_backup_prefs = Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
         tasks.automatic_history_save = !tasks.manual_save_queued;
         let save_result = start_document_save(
             wb,
@@ -2209,6 +2211,8 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     c.doc.audit.rev.len(),
                 );
                 c.tasks.revision_barrier = revision_barrier;
+                c.tasks.save_backup_prefs =
+                    Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
                 start_document_save(
                     c.wb,
                     c.tasks,
@@ -2232,6 +2236,8 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 );
                 let parked_deps = fresh_parked_deps(doc);
                 doc.core.tasks.revision_barrier = revision_barrier;
+                doc.core.tasks.save_backup_prefs =
+                    Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
                 start_document_save(
                     &mut doc.core.wb,
                     &mut doc.core.tasks,

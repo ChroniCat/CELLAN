@@ -278,6 +278,25 @@ pub(crate) struct PendingCsvExport {
     pub rx: Receiver<Result<(), String>>,
 }
 
+/// UI-thread snapshot of backup/history preferences passed into background save workers so
+/// saves never re-read `ui.ini` from disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SaveBackupPrefs {
+    pub local_history: bool,
+    pub backup_enabled: bool,
+    pub backup_on_save: bool,
+}
+
+impl SaveBackupPrefs {
+    pub(crate) fn from_prefs(prefs: &crate::ui_prefs::UiPrefs) -> Self {
+        Self {
+            local_history: prefs.local_history,
+            backup_enabled: prefs.backup_enabled,
+            backup_on_save: prefs.backup_on_save,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub(crate) schedule: crate::recalc_sched::BookSchedule,
@@ -359,6 +378,14 @@ pub(crate) struct DocumentTasks {
     /// Set only by a user-document save, never for temporary exports or recovery snapshots.
     pub history_root: Option<PathBuf>,
     pub automatic_history_save: bool,
+    /// UI-thread snapshot of `local_history` / `backup_enabled` / `backup_on_save` for the next save.
+    pub(crate) save_backup_prefs: Option<SaveBackupPrefs>,
+    /// Whether the currently in-flight `saving` job was dispatched as an automatic save.
+    save_inflight_is_autosave: bool,
+    /// Whether the most recently completed `poll_save` was an automatic save (consumed by `on_backup_doc_saved`).
+    last_save_was_autosave: bool,
+    /// `(target_path, package_digest)` from this document's most recent successful save in this session.
+    last_saved_target_digest: Option<(PathBuf, [u8; 32])>,
     /// Quiet manual, delegated and close saves are not automatic saves.
     pub(crate) large_autosave_running: bool,
     pub history_warning: Option<Receiver<String>>,
@@ -1388,6 +1415,56 @@ impl DocumentTasks {
     pub(crate) fn has_pending_calculation(&self, deps_pending: bool) -> bool {
         deps_pending || self.checking_open_formulas || self.needs_full || !self.dirty_recalc_seeds.is_empty()
     }
+
+    pub(crate) fn take_last_save_was_autosave(&mut self) -> bool {
+        std::mem::take(&mut self.last_save_was_autosave)
+    }
+}
+
+/// Reuse the opened `Vault` across background `PreSave` calls while verifying `vault.key`
+/// metadata so key changes/deletions or `TestEnv` root switches re-open cleanly without
+/// repeating `SetFileSecurityW` / `key.lock` / DPAPI decrypt on every autosave.
+fn open_presave_vault_cached(
+    vault_root: &Path,
+) -> Result<sheetcore::backup::vault::Vault, sheetcore::backup::vault::VaultError> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::UNIX_EPOCH;
+    type VaultCacheEntry = (PathBuf, u64, u128, sheetcore::backup::vault::Vault);
+    static CACHE: OnceLock<Mutex<Option<VaultCacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let key_stamp = std::fs::metadata(vault_root.join("vault.key"))
+        .ok()
+        .and_then(|m| {
+            let mtime = m
+                .modified()
+                .ok()?
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            (mtime != 0).then_some((m.len(), mtime))
+        });
+    if let Some((len, mtime)) = key_stamp
+        && let Ok(guard) = cache.lock()
+        && let Some((cached_root, cached_len, cached_mtime, cached_vault)) = guard.as_ref()
+        && cached_root == vault_root
+        && *cached_len == len
+        && *cached_mtime == mtime
+    {
+        return Ok(cached_vault.clone());
+    }
+    let vault = sheetcore::backup::vault::Vault::open(vault_root.to_path_buf())?;
+    if let Ok(m) = std::fs::metadata(vault_root.join("vault.key"))
+        && let Ok(t) = m.modified()
+        && let Ok(d) = t.duration_since(UNIX_EPOCH)
+    {
+        let mtime = d.as_nanos();
+        if mtime != 0
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = Some((vault_root.to_path_buf(), m.len(), mtime, vault.clone()));
+        }
+    }
+    Ok(vault)
 }
 
 #[inline]
@@ -1518,6 +1595,10 @@ impl DocumentTasks {
         let history_root = self.history_root.take();
         let revision_barrier = std::mem::take(&mut self.revision_barrier);
         let automatic_history_save = self.automatic_history_save;
+        self.save_inflight_is_autosave = automatic_history_save;
+        self.last_save_was_autosave = false;
+        let save_backup_prefs = self.save_backup_prefs.take();
+        let prior_saved_digest = self.last_saved_target_digest.clone();
         let (history_tx, history_rx) = mpsc::channel();
         self.history_warning = Some(history_rx);
         let audit_base_tx = if audit_ctx.is_some() {
@@ -1812,10 +1893,34 @@ impl DocumentTasks {
                 return;
             }
             let preparation_time = started.elapsed();
+            let backup_root = crate::backup_center::storage_root();
+            let backup_prefs = save_backup_prefs.unwrap_or_else(|| {
+                let ini_dir = history_root
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .or_else(|| backup_root.as_deref().and_then(Path::parent));
+                ini_dir
+                    .map(|dir| {
+                        SaveBackupPrefs::from_prefs(&crate::ui_prefs::UiPrefs::load_from(
+                            &dir.join("ui.ini"),
+                        ))
+                    })
+                    .unwrap_or(SaveBackupPrefs {
+                        local_history: true,
+                        backup_enabled: true,
+                        backup_on_save: true,
+                    })
+            });
+            // Skip redundant full-file DPAPI legacy `timeline` encryption on automatic saves when
+            // BackupCenter is already capturing incremental snapshots on save.
+            let skip_legacy_timeline_for_autosave = automatic_history_save
+                && backup_prefs.backup_enabled
+                && backup_prefs.backup_on_save;
             let history_root = history_root.filter(|root| {
-                root.parent().is_some_and(|dir|
-                    crate::ui_prefs::UiPrefs::load_from(&dir.join("ui.ini")).local_history)
-                    && (!automatic_history_save || sheetcore::backup::timeline::autosave_due(root, &target).unwrap_or(true))
+                backup_prefs.local_history
+                    && !skip_legacy_timeline_for_autosave
+                    && (!automatic_history_save
+                        || sheetcore::backup::timeline::autosave_due(root, &target).unwrap_or(true))
             });
             if let Some(root) = &history_root {
                 let initial = (|| -> anyhow::Result<()> {
@@ -1828,14 +1933,10 @@ impl DocumentTasks {
                     let _ = history_tx.send(format!("保存前的本地版本历史提示：{error:#}"));
                 }
             }
-            let backup_root_for_presave = crate::backup_center::storage_root().filter(|root| {
-                root.parent().is_some_and(|dir| {
-                    crate::ui_prefs::UiPrefs::load_from(&dir.join("ui.ini")).backup_on_save
-                })
-            });
+            let backup_root_for_presave = backup_root.filter(|_| backup_prefs.backup_on_save);
             if let Some(vault_root) = &backup_root_for_presave {
                 if target.try_exists().unwrap_or(false) {
-                    if let Ok(vault) = sheetcore::backup::vault::Vault::open(vault_root.clone()) {
+                    if let Ok(vault) = open_presave_vault_cached(vault_root) {
                         let norm = sheetcore::backup::vault::normalize_doc_path(&target);
                         let title = target
                             .file_name()
@@ -1863,12 +1964,26 @@ impl DocumentTasks {
                         } else {
                             None
                         };
-                        let captured = if large_auto && signing_certificate.is_none() {
-                            vault.capture_before_large_autosave(request, expected)
+                        let own_prior_save = automatic_history_save
+                            && signing_certificate.is_none()
+                            && expected.is_some_and(|exp| {
+                                prior_saved_digest
+                                    .as_ref()
+                                    .is_some_and(|(p, d)| p == &target && *d == exp)
+                            });
+                        let captured = if automatic_history_save && signing_certificate.is_none() {
+                            vault.capture_before_autosave_if_needed(
+                                request,
+                                expected,
+                                large_auto,
+                                own_prior_save,
+                            )
                         } else {
                             vault.capture_before_save(request, expected)
                         };
-                        if let Err(error) = captured {
+                        if let Err(error) = captured
+                            && !matches!(error, sheetcore::backup::vault::VaultError::Busy)
+                        {
                             let _ = history_tx.send(format!("保存前的本地备份提示：{error:#}"));
                         }
                     }
@@ -1978,6 +2093,7 @@ impl DocumentTasks {
         };
         let pending = self.saving.take().unwrap();
         self.large_autosave_running = false;
+        let was_autosave = std::mem::take(&mut self.save_inflight_is_autosave);
         let save_start_gen = self.save_start_generation.take();
         self.clean_save_generations = None;
         let audit_rx = self.audit_baseline_rx.take();
@@ -2093,6 +2209,10 @@ impl DocumentTasks {
                     !calculated_on_save || applied,
                 );
                 self.last_ooxml_chart_save_receipt = receipt.ooxml_chart_save_receipt(wb);
+                self.last_save_was_autosave = was_autosave;
+                self.last_saved_target_digest = wb
+                    .package_digest_for_current_path()
+                    .map(|d| (pending.target.clone(), d));
                 if !retired.is_empty() {
                     crate::recalc_sched::dispose_large_value((retired, receipt));
                 } else {
@@ -3323,6 +3443,160 @@ mod partial_calc_tests {
             std::fs::read(&path).unwrap(),
             expected_bytes,
             "externally modified file must never be clobbered"
+        );
+    }
+
+    #[test]
+    fn autosave_skips_redundant_legacy_timeline_when_backup_center_enabled_but_keeps_manual_and_fallback() {
+        let env = crate::test_env::TestEnv::new("autosave-skip-legacy-timeline");
+        let path = env.path("ledger.xlsx");
+        let versions_root = crate::version_history::storage_root().expect("TestEnv versions root");
+        let vault_root = crate::backup_center::storage_root().expect("TestEnv backup root");
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(1.0),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        wb = sheetcore::xlsx::load(&path).unwrap();
+
+        let wait_one_save = |tasks: &mut DocumentTasks, wb: &mut Workbook| {
+            let started = Instant::now();
+            loop {
+                if let Some(res) = tasks.poll_save(wb) {
+                    res.unwrap();
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "save timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Autosave with backup_enabled + backup_on_save skips redundant legacy timeline DPAPI write,
+        //    while creating the initial PreSave snapshot in Vault.
+        let mut tasks = DocumentTasks::default();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(2.0),
+                formula: None,
+            },
+        );
+        wb.dirty = true;
+        tasks.history_root = Some(versions_root.clone());
+        tasks.automatic_history_save = true;
+        tasks.save_backup_prefs = Some(SaveBackupPrefs {
+            local_history: true,
+            backup_enabled: true,
+            backup_on_save: true,
+        });
+        tasks.start_save(&mut wb, path.clone());
+        tasks.automatic_history_save = false;
+        wait_one_save(&mut tasks, &mut wb);
+        assert!(tasks.take_last_save_was_autosave());
+        assert!(
+            sheetcore::backup::timeline::list(&versions_root, &path)
+                .unwrap()
+                .is_empty(),
+            "autosave must skip redundant legacy timeline when BackupCenter backup_on_save is active"
+        );
+        let vault = sheetcore::backup::vault::Vault::open(vault_root.clone()).unwrap();
+        let doc_id = sheetcore::backup::vault::doc_id_for_path(&path);
+        assert_eq!(
+            vault.list_snapshots(&doc_id).unwrap().len(),
+            1,
+            "first autosave must still capture initial PreSave baseline"
+        );
+
+        // 2. Second autosave in same session (`own_prior_save`) skips redundant synchronous PreSave.
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(3.0),
+                formula: None,
+            },
+        );
+        wb.dirty = true;
+        tasks.history_root = Some(versions_root.clone());
+        tasks.automatic_history_save = true;
+        tasks.save_backup_prefs = Some(SaveBackupPrefs {
+            local_history: true,
+            backup_enabled: true,
+            backup_on_save: true,
+        });
+        tasks.start_save(&mut wb, path.clone());
+        tasks.automatic_history_save = false;
+        wait_one_save(&mut tasks, &mut wb);
+        assert!(tasks.take_last_save_was_autosave());
+        assert_eq!(
+            vault.list_snapshots(&doc_id).unwrap().len(),
+            1,
+            "subsequent autosave matching own prior save must skip redundant synchronous PreSave"
+        );
+
+        // 3. Autosave when BackupCenter is disabled still writes legacy timeline (fallback).
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(4.0),
+                formula: None,
+            },
+        );
+        wb.dirty = true;
+        tasks.history_root = Some(versions_root.clone());
+        tasks.automatic_history_save = true;
+        tasks.save_backup_prefs = Some(SaveBackupPrefs {
+            local_history: true,
+            backup_enabled: false,
+            backup_on_save: false,
+        });
+        tasks.start_save(&mut wb, path.clone());
+        tasks.automatic_history_save = false;
+        wait_one_save(&mut tasks, &mut wb);
+        assert!(
+            !sheetcore::backup::timeline::list(&versions_root, &path)
+                .unwrap()
+                .is_empty(),
+            "autosave must keep legacy timeline working when BackupCenter is turned off"
+        );
+
+        // 4. Manual save (`automatic_history_save = false`) still records legacy timeline when local_history=true.
+        let before_manual = sheetcore::backup::timeline::list(&versions_root, &path)
+            .unwrap()
+            .len();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(5.0),
+                formula: None,
+            },
+        );
+        wb.dirty = true;
+        tasks.history_root = Some(versions_root.clone());
+        tasks.automatic_history_save = false;
+        tasks.save_backup_prefs = Some(SaveBackupPrefs {
+            local_history: true,
+            backup_enabled: true,
+            backup_on_save: true,
+        });
+        tasks.start_save(&mut wb, path.clone());
+        wait_one_save(&mut tasks, &mut wb);
+        assert!(!tasks.take_last_save_was_autosave());
+        assert!(
+            sheetcore::backup::timeline::list(&versions_root, &path)
+                .unwrap()
+                .len()
+                > before_manual,
+            "manual save must still capture legacy timeline when local_history is enabled"
         );
     }
 }
