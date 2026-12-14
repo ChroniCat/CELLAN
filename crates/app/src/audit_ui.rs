@@ -401,6 +401,453 @@ pub(crate) struct UnifiedAuditPanelCache {
     pub(crate) last_visible_rows: usize,
 }
 
+const AUDIT_SYNC_VERIFY_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Process-wide serialization gate around heavy full-workbook `AuditSync` verification so
+/// multiple open shared tabs autosaving together never stampede 8-core `workbook_state_hash`.
+static AUDIT_SYNC_VERIFY_GATE: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+fn set_audit_worker_below_normal_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[inline]
+fn audit_payload_digest(payload_b64: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(payload_b64.as_bytes()).into()
+}
+
+#[derive(Clone, Debug)]
+struct PendingAuditSync {
+    payload_b64: String,
+    payload_digest: [u8; 32],
+    my_pk: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InFlightAuditSyncMeta {
+    doc_uid: u64,
+    doc_gen: u64,
+    payload_digest: [u8; 32],
+}
+
+struct AuditSyncVerifyJob {
+    doc_uid: u64,
+    doc_gen: u64,
+    event_seq: u64,
+    dispatch_gen: u64,
+    payload_b64: String,
+    wb_snap: Workbook,
+    path: Option<PathBuf>,
+    my_pk: Option<String>,
+    tx: std::sync::mpsc::Sender<crate::document_tasks::AuditSyncAsyncResult>,
+    wake: Option<egui::Context>,
+}
+
+#[derive(Default)]
+struct AuditSyncVerifyWorkerState {
+    job: Option<AuditSyncVerifyJob>,
+    worker_armed: bool,
+    stopped: bool,
+    latest_dispatch_gen: u64,
+    #[cfg(test)]
+    in_flight: usize,
+    #[cfg(test)]
+    max_in_flight: usize,
+    #[cfg(test)]
+    executed_runs: usize,
+    #[cfg(test)]
+    worker_spawns: usize,
+    #[cfg(test)]
+    before_verify_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+}
+
+/// Bounded single-slot, single-worker coalescing verifier for guest `AuditSync` payloads:
+/// - At most 1 verification in flight per document (and serialized across tabs via `AUDIT_SYNC_VERIFY_GATE`).
+/// - Superseding `AuditSync` arrivals overwrite `pending` in O(1) without cloning `Workbook`,
+///   decoding Base64, or spawning extra threads.
+/// - Deferring `wb.clone()` until dispatch guarantees at most one cloned snapshot per document.
+/// - Dropping `DocAuditState` on tab close/replace marks `stopped = true` so the worker exits
+///   cleanly and never persists stale watermarks (M9).
+pub(crate) struct AuditSyncVerifier {
+    pending: Option<PendingAuditSync>,
+    in_flight: Option<InFlightAuditSyncMeta>,
+    last_verified: Option<(u64, [u8; 32])>,
+    next_dispatch_gen: u64,
+    worker: Arc<(std::sync::Mutex<AuditSyncVerifyWorkerState>, std::sync::Condvar)>,
+    #[cfg(test)]
+    wb_clones: usize,
+    #[cfg(test)]
+    coalesced_overwrites: usize,
+    #[cfg(test)]
+    stale_discards: usize,
+}
+
+impl Default for AuditSyncVerifier {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            in_flight: None,
+            last_verified: None,
+            next_dispatch_gen: 0,
+            worker: Arc::new((
+                std::sync::Mutex::new(AuditSyncVerifyWorkerState::default()),
+                std::sync::Condvar::new(),
+            )),
+            #[cfg(test)]
+            wb_clones: 0,
+            #[cfg(test)]
+            coalesced_overwrites: 0,
+            #[cfg(test)]
+            stale_discards: 0,
+        }
+    }
+}
+
+impl Clone for AuditSyncVerifier {
+    fn clone(&self) -> Self {
+        // Never alias a live background verification worker across cloned `DocAuditState` snapshots.
+        Self::default()
+    }
+}
+
+impl Drop for AuditSyncVerifier {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
+
+impl AuditSyncVerifier {
+    pub(crate) fn stop_worker(&mut self) {
+        self.pending = None;
+        self.in_flight = None;
+        let (lock, cvar) = &*self.worker;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.stopped = true;
+        if let Some(job) = g.job.take() {
+            crate::recalc_sched::dispose_large_value(job.wb_snap);
+        }
+        cvar.notify_all();
+    }
+
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_already_verified(&self, doc_gen: u64, digest: [u8; 32]) -> bool {
+        self.last_verified == Some((doc_gen, digest))
+    }
+
+    #[inline]
+    pub(crate) fn is_in_flight_same(&self, doc_uid: u64, doc_gen: u64, digest: [u8; 32]) -> bool {
+        self.in_flight.is_some_and(|m| {
+            m.doc_uid == doc_uid && m.doc_gen == doc_gen && m.payload_digest == digest
+        })
+    }
+
+    #[inline]
+    pub(crate) fn note_verified(&mut self, doc_gen: u64, digest: [u8; 32]) {
+        self.last_verified = Some((doc_gen, digest));
+    }
+
+    pub(crate) fn queue_pending(
+        &mut self,
+        payload_b64: String,
+        payload_digest: [u8; 32],
+        my_pk: Option<String>,
+    ) {
+        self.next_dispatch_gen = self.next_dispatch_gen.saturating_add(1);
+        let latest = self.next_dispatch_gen;
+        if self
+            .pending
+            .replace(PendingAuditSync {
+                payload_b64,
+                payload_digest,
+                my_pk,
+            })
+            .is_some()
+        {
+            #[cfg(test)]
+            {
+                self.coalesced_overwrites += 1;
+            }
+        }
+        let (lock, _) = &*self.worker;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.latest_dispatch_gen = latest;
+    }
+
+    pub(crate) fn take_pending(&mut self) -> Option<(String, [u8; 32], Option<String>)> {
+        self.pending
+            .take()
+            .map(|p| (p.payload_b64, p.payload_digest, p.my_pk))
+    }
+
+    /// Validates a completed async result from `tasks.audit_sync_rx`.
+    /// Returns `Some(payload_digest)` only when the result belongs to the current document,
+    /// matches our tracked in-flight dispatch, and has NOT been superseded by a newer pending payload.
+    pub(crate) fn finish_in_flight(
+        &mut self,
+        res_doc_uid: u64,
+        live_doc_uid: u64,
+    ) -> Option<[u8; 32]> {
+        let meta = self.in_flight.take();
+        if res_doc_uid != live_doc_uid || self.pending.is_some() {
+            #[cfg(test)]
+            {
+                self.stale_discards += 1;
+            }
+            return None;
+        }
+        match meta {
+            Some(m) if m.doc_uid == live_doc_uid => Some(m.payload_digest),
+            _ => {
+                #[cfg(test)]
+                {
+                    self.stale_discards += 1;
+                }
+                None
+            }
+        }
+    }
+
+    pub(crate) fn clear_in_flight(&mut self) {
+        self.in_flight = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch(
+        &mut self,
+        wb: &Workbook,
+        doc_uid: u64,
+        doc_gen: u64,
+        event_seq: u64,
+        payload_b64: String,
+        payload_digest: [u8; 32],
+        my_pk: Option<String>,
+        wake: Option<egui::Context>,
+    ) -> Option<std::sync::mpsc::Receiver<crate::document_tasks::AuditSyncAsyncResult>> {
+        self.next_dispatch_gen = self.next_dispatch_gen.saturating_add(1);
+        let dispatch_gen = self.next_dispatch_gen;
+        #[cfg(test)]
+        {
+            self.wb_clones += 1;
+        }
+        let wb_snap = wb.clone();
+        let path = wb.path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = AuditSyncVerifyJob {
+            doc_uid,
+            doc_gen,
+            event_seq,
+            dispatch_gen,
+            payload_b64,
+            wb_snap,
+            path,
+            my_pk,
+            tx,
+            wake,
+        };
+        let (lock, cvar) = &*self.worker;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stopped {
+            crate::recalc_sched::dispose_large_value(job.wb_snap);
+            return None;
+        }
+        g.latest_dispatch_gen = dispatch_gen;
+        if let Some(old_job) = g.job.replace(job) {
+            crate::recalc_sched::dispose_large_value(old_job.wb_snap);
+        }
+        self.in_flight = Some(InFlightAuditSyncMeta {
+            doc_uid,
+            doc_gen,
+            payload_digest,
+        });
+        if g.worker_armed {
+            cvar.notify_one();
+            return Some(rx);
+        }
+        g.worker_armed = true;
+        #[cfg(test)]
+        {
+            g.worker_spawns += 1;
+        }
+        let runner = Arc::clone(&self.worker);
+        let spawned = std::thread::Builder::new()
+            .name("cellan-audit-verify".into())
+            .spawn(move || {
+                set_audit_worker_below_normal_priority();
+                let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+                let (lock, cvar) = &*runner;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if g.stopped {
+                        if let Some(leftover) = g.job.take() {
+                            drop(g);
+                            crate::recalc_sched::drop_large_workbook_and_collect(leftover.wb_snap);
+                            g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        }
+                        g.worker_armed = false;
+                        return;
+                    }
+                    let Some(job) = g.job.take() else {
+                        let (g2, wait_res) = cvar
+                            .wait_timeout(g, AUDIT_SYNC_VERIFY_IDLE_TTL)
+                            .unwrap_or_else(|e| e.into_inner());
+                        g = g2;
+                        if g.stopped {
+                            g.worker_armed = false;
+                            return;
+                        }
+                        if g.job.is_none() && wait_res.timed_out() {
+                            g.worker_armed = false;
+                            return;
+                        }
+                        continue;
+                    };
+                    #[cfg(test)]
+                    let hook = g.before_verify_hook.clone();
+                    #[cfg(test)]
+                    {
+                        g.in_flight += 1;
+                        if g.in_flight > g.max_in_flight {
+                            g.max_in_flight = g.in_flight;
+                        }
+                        g.executed_runs += 1;
+                    }
+                    let cancelled_early = g.latest_dispatch_gen != job.dispatch_gen;
+                    drop(g);
+
+                    #[cfg(test)]
+                    if let Some(cb) = hook {
+                        cb(job.dispatch_gen);
+                    }
+
+                    let is_cancelled = || -> bool {
+                        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.stopped || st.latest_dispatch_gen != job.dispatch_gen
+                    };
+
+                    let AuditSyncVerifyJob {
+                        doc_uid,
+                        doc_gen,
+                        event_seq,
+                        dispatch_gen: _,
+                        payload_b64,
+                        mut wb_snap,
+                        path,
+                        my_pk,
+                        tx,
+                        wake,
+                    } = job;
+
+                    if cancelled_early || is_cancelled() {
+                        crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                    } else if let Ok(log) = AuditLog::decode_base64(&payload_b64) {
+                        let arc = Arc::new(log);
+                        if is_cancelled() {
+                            crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                        } else {
+                            // Register with `parallel_budget` and serialize heavy cross-tab
+                            // full-workbook hashing so frequent autosaves never starve UI frames.
+                            let _budget_job = sheetcore::parallel_budget::workbook_job();
+                            let _serial = AUDIT_SYNC_VERIFY_GATE
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if is_cancelled() {
+                                drop(_serial);
+                                drop(_budget_job);
+                                crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                            } else {
+                                let core_check = arc.verify_against_workbook(&wb_snap);
+                                let chain_ok = !core_check.issues.iter().any(|i| {
+                                    matches!(
+                                        i.kind,
+                                        sheetcore::audit::AuditIssueKind::BrokenHashChain
+                                            | sheetcore::audit::AuditIssueKind::InvalidCommitSignature
+                                            | sheetcore::audit::AuditIssueKind::InvalidRollupSignature
+                                    )
+                                });
+                                if !chain_ok {
+                                    drop(_serial);
+                                    drop(_budget_job);
+                                    if !is_cancelled() {
+                                        let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
+                                            doc_uid,
+                                            doc_gen,
+                                            event_seq,
+                                            verified: None,
+                                        });
+                                    }
+                                    crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                                } else if is_cancelled() {
+                                    drop(_serial);
+                                    drop(_budget_job);
+                                    crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                                } else {
+                                    arc.bind_workbook_sheets(&mut wb_snap);
+                                    wb_snap.audit.log = Some(arc.clone());
+                                    wb_snap.audit.stripped_marker = None;
+                                    wb_snap.audit.parse_error = None;
+                                    audit_store::record_verified_watermark(path.as_deref(), &arc);
+                                    let ver = audit_store::verify_workbook_full(
+                                        path.as_deref(),
+                                        &wb_snap,
+                                        my_pk.as_deref(),
+                                    );
+                                    drop(_serial);
+                                    drop(_budget_job);
+                                    if is_cancelled() {
+                                        crate::recalc_sched::drop_large_workbook_and_collect(
+                                            wb_snap,
+                                        );
+                                    } else {
+                                        let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
+                                            doc_uid,
+                                            doc_gen,
+                                            event_seq,
+                                            verified: Some((arc, ver, Arc::new(wb_snap))),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                    }
+
+                    if let Some(ctx) = wake {
+                        ctx.request_repaint();
+                    }
+
+                    g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    #[cfg(test)]
+                    {
+                        g.in_flight = g.in_flight.saturating_sub(1);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            g.worker_armed = false;
+            if let Some(failed) = g.job.take() {
+                crate::recalc_sched::dispose_large_value(failed.wb_snap);
+            }
+            self.in_flight = None;
+            return None;
+        }
+        Some(rx)
+    }
+}
+
 /// 单份文档标签页专属的审计运行态（与 `ParkedDoc` 一同停放/恢复）
 #[derive(Clone, Default)]
 pub(crate) struct DocAuditState {
@@ -447,6 +894,8 @@ pub(crate) struct DocAuditState {
     pub guest_attest_last_dirty: Option<std::time::Instant>,
     /// 统一编辑与审计记录面板行/用户汇总/筛选结果缓存（避免 60fps 每帧全量重建与 lowercase）
     pub(crate) panel_cache: UnifiedAuditPanelCache,
+    /// 访客接收 `AuditSync` 的有界单槽/单工作线程防风暴验签器
+    pub(crate) audit_sync_verifier: AuditSyncVerifier,
 }
 
 pub(crate) fn is_ooxml_audit_unsupported_path(path: Option<&Path>) -> bool {
@@ -1047,7 +1496,13 @@ impl SheetApp {
             match rx.try_recv() {
                 Ok(res) => {
                     self.tasks.audit_sync_rx = None;
-                    if res.doc_uid == self.doc_uid {
+                    if let Some(accepted_digest) = self
+                        .doc
+                        .audit
+                        .audit_state
+                        .audit_sync_verifier
+                        .finish_in_flight(res.doc_uid, self.doc_uid)
+                    {
                         match res.verified {
                             Some((arc, ver, verified_base)) => {
                                 let had_concurrent = res.doc_gen != self.doc_gen || self.wb.dirty;
@@ -1063,6 +1518,13 @@ impl SheetApp {
                                     res.event_seq,
                                     had_concurrent,
                                 );
+                                if !had_concurrent {
+                                    self.doc
+                                        .audit
+                                        .audit_state
+                                        .audit_sync_verifier
+                                        .note_verified(self.doc_gen, accepted_digest);
+                                }
                             }
                             None => {
                                 self.status = "收到异常审计同步包（哈希链或签名校验失败），已拒绝".into();
@@ -1071,12 +1533,21 @@ impl SheetApp {
                     } else if let Some((_, _, base)) = res.verified {
                         drop_audit_baseline_arc(base);
                     }
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.tasks.audit_sync_rx = None;
+                    self.doc.audit.audit_state.audit_sync_verifier.clear_in_flight();
                 }
             }
+        }
+        if self.tasks.audit_sync_rx.is_none()
+            && self.doc.audit.audit_state.audit_sync_verifier.has_pending()
+        {
+            self.dispatch_pending_audit_sync(ctx);
         }
         if let Some(rx) = &self.tasks.audit_recovery_rx {
             match rx.try_recv() {
@@ -1175,7 +1646,13 @@ impl SheetApp {
                 match rx.try_recv() {
                     Ok(res) => {
                         doc.core.tasks.audit_sync_rx = None;
-                        if res.doc_uid == doc.core.doc_uid {
+                        if let Some(accepted_digest) = doc
+                            .state
+                            .audit
+                            .audit_state
+                            .audit_sync_verifier
+                            .finish_in_flight(res.doc_uid, doc.core.doc_uid)
+                        {
                             if let Some((arc, ver, verified_base)) = res.verified {
                                 let had_concurrent = res.doc_gen != doc.core.doc_gen || doc.core.wb.dirty;
                                 Self::apply_verified_audit_sync_for(
@@ -1190,6 +1667,13 @@ impl SheetApp {
                                     res.event_seq,
                                     had_concurrent,
                                 );
+                                if !had_concurrent {
+                                    doc.state
+                                        .audit
+                                        .audit_state
+                                        .audit_sync_verifier
+                                        .note_verified(doc.core.doc_gen, accepted_digest);
+                                }
                             }
                         } else if let Some((_, _, base)) = res.verified {
                             drop_audit_baseline_arc(base);
@@ -1198,8 +1682,26 @@ impl SheetApp {
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         doc.core.tasks.audit_sync_rx = None;
+                        doc.state
+                            .audit
+                            .audit_state
+                            .audit_sync_verifier
+                            .clear_in_flight();
                     }
                 }
+            }
+            if doc.core.tasks.audit_sync_rx.is_none()
+                && doc.state.audit.audit_state.audit_sync_verifier.has_pending()
+            {
+                Self::dispatch_pending_audit_sync_for(
+                    &doc.core.wb,
+                    &mut doc.state.audit.audit_state,
+                    &mut doc.core.tasks,
+                    doc.core.doc_uid,
+                    doc.core.doc_gen,
+                    cached_kp.as_ref().map(|k| k.pubkey_hex.clone()),
+                    ctx,
+                );
             }
             if let Some(rx) = &doc.core.tasks.audit_recovery_rx {
                 match rx.try_recv() {
@@ -1785,7 +2287,7 @@ impl SheetApp {
                 self.doc.audit.audit_state.pending_external_gap = None;
                 self.doc.audit.audit_state.verification = Some(arc.verify_against_workbook(&self.wb));
                 if let Some(net) = self.net.as_ref().filter(|n| n.hosting) {
-                    net.broadcast_audit_sync(&arc);
+                    net.publish_audit_sync_arc(Arc::clone(&arc));
                 }
                 self.status = "已开启编辑审计记录（创世基线 #1 已生成，请按 Ctrl+S 保存生效）".into();
                 self.dialogs.review.rev_open = true;
@@ -2439,7 +2941,7 @@ impl SheetApp {
                 }
             }
             if let Some(n) = net.filter(|n| n.hosting) {
-                n.broadcast_audit_sync(log);
+                n.publish_audit_sync_arc(Arc::clone(log));
             }
             if let Some(arch) = log.last_compacted.as_ref() {
                 extra_note = Some(format!(
@@ -2451,95 +2953,107 @@ impl SheetApp {
         (extra_note, false)
     }
 
-    /// 收到宿主广播的 `AuditSync`：访客更新本地可见审计链、基线，并刷新本机防回滚水印（P2P 见证！）
+    /// 收到宿主广播的 `AuditSync`：访客通过单槽/单工作线程合并验签器异步更新本地可见审计链、
+    /// 基线并刷新本机防回滚水印（绝不在 UI 线程解包/全簿哈希，突发连发只保留并执行最新一版）。
     pub(crate) fn on_receive_audit_sync(&mut self, payload_b64: &str) {
-        let Ok(log) = AuditLog::decode_base64(payload_b64) else {
+        if payload_b64.is_empty() {
+            return;
+        }
+        let payload_digest = audit_payload_digest(payload_b64);
+        let verifier = &self.doc.audit.audit_state.audit_sync_verifier;
+        if self.tasks.audit_sync_rx.is_none()
+            && !verifier.has_pending()
+            && !self.wb.dirty
+            && self.wb.audit.log.is_some()
+            && verifier.is_already_verified(self.doc_gen, payload_digest)
+        {
+            return;
+        }
+        if self.tasks.audit_sync_rx.is_some()
+            && !verifier.has_pending()
+            && !self.wb.dirty
+            && verifier.is_in_flight_same(self.doc_uid, self.doc_gen, payload_digest)
+        {
+            return;
+        }
+        let my_pk = self.ensure_audit_keypair().ok().map(|k| k.pubkey_hex);
+        if self.tasks.audit_sync_rx.is_some() {
+            // 已有验签任务在飞行：O(1) 覆写单槽待验载荷，延迟 wb.clone() 至真正派发且不新开线程
+            self.doc
+                .audit
+                .audit_state
+                .audit_sync_verifier
+                .queue_pending(payload_b64.to_owned(), payload_digest, my_pk);
+            return;
+        }
+        let event_seq = self.doc.audit.audit_state.next_event_seq;
+        let rx = self.doc.audit.audit_state.audit_sync_verifier.dispatch(
+            &self.wb,
+            self.doc_uid,
+            self.doc_gen,
+            event_seq,
+            payload_b64.to_owned(),
+            payload_digest,
+            my_pk,
+            None,
+        );
+        self.tasks.audit_sync_rx = rx;
+    }
+
+    fn dispatch_pending_audit_sync(&mut self, ctx: Option<&egui::Context>) {
+        let fallback_pk = self.ensure_audit_keypair().ok().map(|k| k.pubkey_hex);
+        Self::dispatch_pending_audit_sync_for(
+            &self.wb,
+            &mut self.doc.audit.audit_state,
+            &mut self.tasks,
+            self.doc_uid,
+            self.doc_gen,
+            fallback_pk,
+            ctx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_pending_audit_sync_for(
+        wb: &Workbook,
+        audit_state: &mut DocAuditState,
+        tasks: &mut DocumentTasks,
+        doc_uid: u64,
+        doc_gen: u64,
+        fallback_pk: Option<String>,
+        ctx: Option<&egui::Context>,
+    ) {
+        if tasks.audit_sync_rx.is_some() {
+            return;
+        }
+        let Some((payload_b64, payload_digest, pending_pk)) =
+            audit_state.audit_sync_verifier.take_pending()
+        else {
             return;
         };
-        let arc = Arc::new(log);
-        let my_pk = self.ensure_audit_keypair().ok().map(|k| k.pubkey_hex);
-        let total_cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
-        if total_cells > 4_096 {
-            let mut wb_snap = self.wb.clone();
-            let path = self.wb.path.clone();
-            let doc_uid = self.doc_uid;
-            let doc_gen = self.doc_gen;
-            let event_seq = self.doc.audit.audit_state.next_event_seq;
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.tasks.audit_sync_rx = Some(rx);
-            std::thread::spawn(move || {
-                let core_check = arc.verify_against_workbook(&wb_snap);
-                let chain_ok = !core_check.issues.iter().any(|i| {
-                    matches!(
-                        i.kind,
-                        sheetcore::audit::AuditIssueKind::BrokenHashChain
-                            | sheetcore::audit::AuditIssueKind::InvalidCommitSignature
-                            | sheetcore::audit::AuditIssueKind::InvalidRollupSignature
-                    )
-                });
-                if !chain_ok {
-                    let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
-                        doc_uid,
-                        doc_gen,
-                        event_seq,
-                        verified: None,
-                    });
-                    drop(wb_snap);
-                    return;
-                }
-                arc.bind_workbook_sheets(&mut wb_snap);
-                wb_snap.audit.log = Some(arc.clone());
-                wb_snap.audit.stripped_marker = None;
-                wb_snap.audit.parse_error = None;
-                audit_store::record_verified_watermark(path.as_deref(), &arc);
-                let ver = audit_store::verify_workbook_full(
-                    path.as_deref(),
-                    &wb_snap,
-                    my_pk.as_deref(),
-                );
-                let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
-                    doc_uid,
-                    doc_gen,
-                    event_seq,
-                    verified: Some((arc, ver, Arc::new(wb_snap))),
-                });
-            });
+        if !wb.dirty
+            && wb.audit.log.is_some()
+            && audit_state
+                .audit_sync_verifier
+                .is_already_verified(doc_gen, payload_digest)
+        {
             return;
         }
-        let core_check = arc.verify_against_workbook(&self.wb);
-        // 只要密码学哈希链与签名本身有效（即使访客本地公式重算略滞后），即同步展示并推进水印
-        let chain_ok = !core_check.issues.iter().any(|i| {
-            matches!(
-                i.kind,
-                sheetcore::audit::AuditIssueKind::BrokenHashChain
-                    | sheetcore::audit::AuditIssueKind::InvalidCommitSignature
-                    | sheetcore::audit::AuditIssueKind::InvalidRollupSignature
-            )
-        });
-        if !chain_ok {
-            self.status = "收到异常审计同步包（哈希链或签名校验失败），已拒绝".into();
-            return;
-        }
-        arc.bind_workbook_sheets(&mut self.wb);
-        self.wb.audit.log = Some(arc.clone());
-        self.wb.audit.stripped_marker = None;
-        self.wb.audit.parse_error = None;
-        audit_store::record_verified_watermark(self.wb.path.as_deref(), &arc);
-        let ver = audit_store::verify_workbook_full(self.wb.path.as_deref(), &self.wb, my_pk.as_deref());
-        let verified_base = Arc::new(self.wb.clone());
-        let seq = self.doc.audit.audit_state.next_event_seq;
-        Self::apply_verified_audit_sync_for(
-            &mut self.wb,
-            &mut self.doc.audit.audit_state,
-            &mut self.doc.load.notice,
-            self.doc_uid,
-            self.doc.audit.rev.len(),
-            arc,
-            ver,
-            verified_base,
-            seq,
-            false,
+        let event_seq = audit_state.next_event_seq;
+        let rx = audit_state.audit_sync_verifier.dispatch(
+            wb,
+            doc_uid,
+            doc_gen,
+            event_seq,
+            payload_b64,
+            payload_digest,
+            pending_pk.or(fallback_pk),
+            ctx.cloned(),
         );
+        tasks.audit_sync_rx = rx;
+        if let Some(c) = ctx {
+            c.request_repaint();
+        }
     }
 
     /// 导出不含任何审计日志与标记的「干净副本」`.xlsx`（用于安全发给外部客户/甲方/供应商）
@@ -6382,6 +6896,241 @@ mod tests {
             a2_blame.author.display_name,
             "宿主张三",
             "插行并保存后 A2 必须精确归属宿主张三"
+        );
+    }
+
+    #[test]
+    fn guest_audit_sync_burst_coalesces_to_latest_discards_stale_and_detects_tampering() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let _env = crate::test_env::TestEnv::new("audit-sync-guest-coalesce");
+        let host_kp = generate_keypair().unwrap();
+        let host_author = audit_store::current_author("宿主", &host_kp);
+
+        // Build a 5-commit valid audit chain (#1..=#5) plus one cryptographically tampered chain.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: None,
+            },
+        );
+        let mut log = AuditLog::enable(&wb, host_author.clone(), &host_kp, 1_700_000_000_000)
+            .expect("enable audit");
+        let mut payloads: Vec<String> = Vec::with_capacity(5);
+        payloads.push(log.encode_base64().unwrap());
+
+        for seq in 2..=5u64 {
+            wb.sheets[0].set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(seq as f64),
+                    formula: None,
+                },
+            );
+            let delta = sheetcore::audit::PendingAuditDelta::default();
+            log.append_commit(
+                &wb,
+                host_author.clone(),
+                &host_kp,
+                "自动保存",
+                &delta,
+                &[],
+                None,
+                1_700_000_000_000 + seq * 1000,
+            )
+            .expect("append commit");
+            payloads.push(log.encode_base64().unwrap());
+        }
+
+        let mut tampered_log = log.clone();
+        tampered_log.commits.last_mut().unwrap().sig_hex = "00".repeat(64);
+        let tampered_payload = tampered_log.encode_base64().unwrap();
+
+        // Prepare guest SheetApp aligned to latest workbook state #5.
+        let mut guest = SheetApp::new_with_context(&egui::Context::default(), None);
+        guest.wb = wb.clone();
+        guest.wb.dirty = false;
+        guest.doc_gen = 7;
+
+        // Deterministic gate: pause worker #1 inside before_verify_hook until payloads #2..#5 arrive.
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_cb = Arc::clone(&gate);
+        let armed_once = Arc::new(AtomicBool::new(false));
+        let armed_cb = Arc::clone(&armed_once);
+        {
+            let (lock, _) = &*guest.doc.audit.audit_state.audit_sync_verifier.worker;
+            lock.lock().unwrap().before_verify_hook = Some(Arc::new(move |_gen| {
+                if !armed_cb.swap(true, Ordering::SeqCst) {
+                    let (m, cv) = &*gate_cb;
+                    let mut st = m.lock().unwrap();
+                    st.0 = true; // worker #1 has entered
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+            }));
+        }
+
+        // 1. Dispatch payload #1 -> enters single worker and blocks at gate.
+        guest.on_receive_audit_sync(&payloads[0]);
+        assert!(guest.tasks.audit_sync_rx.is_some());
+        {
+            let (m, cv) = &*gate;
+            let mut st = m.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !st.0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "worker #1 must start promptly");
+                let (next, _) = cv.wait_timeout(st, rem).unwrap();
+                st = next;
+            }
+        }
+
+        // 2. Burst payloads #2, #3, #4, #5 while worker #1 is busy:
+        //    must NOT clone workbook or spawn extra workers; intermediate #2..#4 overwrite single pending slot.
+        for payload in &payloads[1..] {
+            guest.on_receive_audit_sync(payload);
+        }
+        assert_eq!(
+            guest.doc.audit.audit_state.audit_sync_verifier.wb_clones, 1,
+            "burst while busy must defer wb.clone() until single worker is free"
+        );
+        assert_eq!(
+            guest
+                .doc
+                .audit
+                .audit_state
+                .audit_sync_verifier
+                .coalesced_overwrites,
+            3,
+            "#3, #4, #5 must overwrite intermediate pending payloads (#2, #3, #4)"
+        );
+
+        // Release worker #1 and poll until the coalesced #5 finishes.
+        {
+            let (m, cv) = &*gate;
+            let mut st = m.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            guest.poll_audit_async();
+            if guest.tasks.audit_sync_rx.is_none()
+                && !guest
+                    .doc
+                    .audit
+                    .audit_state
+                    .audit_sync_verifier
+                    .has_pending()
+                && guest
+                    .wb
+                    .audit
+                    .log
+                    .as_ref()
+                    .is_some_and(|l| l.head_seq() == 5)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let applied = guest
+            .wb
+            .audit
+            .log
+            .as_ref()
+            .expect("coalesced latest AuditSync #5 must be applied");
+        assert_eq!(applied.head_seq(), 5);
+        assert_eq!(
+            guest
+                .doc
+                .audit
+                .audit_state
+                .verification
+                .as_ref()
+                .map(|v| v.severity),
+            Some(AuditSeverity::Verified)
+        );
+        assert_eq!(
+            guest.doc.audit.audit_state.audit_sync_verifier.wb_clones, 2,
+            "only #1 (initial) and #5 (coalesced latest) may clone Workbook"
+        );
+        {
+            let (lock, _) = &*guest.doc.audit.audit_state.audit_sync_verifier.worker;
+            let st = lock.lock().unwrap();
+            assert_eq!(st.max_in_flight, 1, "at most 1 verification in flight at any time");
+            assert_eq!(st.worker_spawns, 1, "must reuse the single bounded worker thread");
+            assert_eq!(
+                st.executed_runs, 2,
+                "intermediate #2..#4 must be dropped without ever running verification"
+            );
+        }
+
+        // 3. Duplicate #5 on clean unchanged workbook is suppressed in O(1) with zero extra clones/runs.
+        guest.on_receive_audit_sync(&payloads[4]);
+        assert!(guest.tasks.audit_sync_rx.is_none());
+        assert_eq!(guest.doc.audit.audit_state.audit_sync_verifier.wb_clones, 2);
+
+        // 4. Tampered AuditSync MUST still be verified and rejected without overwriting valid log #5.
+        guest.status.clear();
+        guest.on_receive_audit_sync(&tampered_payload);
+        assert!(guest.tasks.audit_sync_rx.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while guest.tasks.audit_sync_rx.is_some() && Instant::now() < deadline {
+            guest.poll_audit_async();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guest.tasks.audit_sync_rx.is_none(),
+            "tampered verification must finish promptly"
+        );
+        assert!(
+            guest.status.contains("已拒绝"),
+            "tampered AuditSync must report rejection status, got: {}",
+            guest.status
+        );
+        assert_eq!(
+            guest.wb.audit.log.as_ref().map(|l| l.head_seq()),
+            Some(5),
+            "tampered AuditSync must not clobber previously verified log"
+        );
+
+        // 5. Stale result from a superseded doc_uid (closed/replaced tab) MUST be discarded cleanly.
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        guest.tasks.audit_sync_rx = Some(stale_rx);
+        let stale_doc_uid = guest.doc_uid + 999;
+        let stale_log = Arc::new(AuditLog::decode_base64(&payloads[0]).unwrap());
+        let stale_wb = Arc::new(wb.clone());
+        stale_tx
+            .send(crate::document_tasks::AuditSyncAsyncResult {
+                doc_uid: stale_doc_uid,
+                doc_gen: guest.doc_gen,
+                event_seq: 0,
+                verified: Some((stale_log, None, stale_wb)),
+            })
+            .unwrap();
+        guest.poll_audit_async();
+        assert!(guest.tasks.audit_sync_rx.is_none());
+        assert_eq!(
+            guest.wb.audit.log.as_ref().map(|l| l.head_seq()),
+            Some(5),
+            "stale AuditSync result from another doc_uid must be discarded"
+        );
+        assert!(
+            guest
+                .doc
+                .audit
+                .audit_state
+                .audit_sync_verifier
+                .stale_discards
+                >= 1
         );
     }
 }

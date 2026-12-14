@@ -3104,6 +3104,12 @@ pub(crate) struct GuestTakeover {
     // change of room before the UI sees Welcome. Remember local authorship
     // separately until a save receipt covers this document.
     pub(crate) local_metadata: AtomicBool,
+    #[cfg(test)]
+    pub(crate) saved_rebuilds: usize,
+    #[cfg(test)]
+    pub(crate) saved_meta_updates: usize,
+    #[cfg(test)]
+    pub(crate) saved_reuses: usize,
 }
 
 impl GuestTakeover {
@@ -3115,6 +3121,12 @@ impl GuestTakeover {
             replacing_connection: true,
             local_metadata: AtomicBool::new(*self.local_metadata.get_mut()),
             intro: Vec::new(),
+            #[cfg(test)]
+            saved_rebuilds: self.saved_rebuilds,
+            #[cfg(test)]
+            saved_meta_updates: self.saved_meta_updates,
+            #[cfg(test)]
+            saved_reuses: self.saved_reuses,
         }
     }
 }
@@ -3209,7 +3221,8 @@ pub struct Net {
     host_file_path: Option<Arc<Mutex<Option<std::path::PathBuf>>>>,
     conn_nonce: Arc<AtomicU64>,
     host_audit_identities: Option<Arc<Mutex<HashMap<u32, sheetcore::audit::AuditAuthor>>>>,
-    host_audit_sync: Option<Arc<Mutex<Option<(String, u64, String)>>>>,
+    host_audit_sync: Option<Arc<Mutex<Option<HostAuditSyncEntry>>>>,
+    audit_sync_sender: AuditSyncSender,
     // An explicitly unavailable cursor must survive until completion too.
     staged_save_cursor: Mutex<Option<(u64, Option<(u64, usize)>)>>,
     peer_update_dl: Arc<Mutex<Option<ActivePeerDownload>>>,
@@ -3343,6 +3356,273 @@ impl CursorSendThrottle {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuditSyncKey {
+    doc_id: String,
+    head_seq: u64,
+    head_hash: String,
+    commits_len: usize,
+    rollups_len: usize,
+    blame_len: usize,
+    authors_len: usize,
+    strict: bool,
+}
+
+impl AuditSyncKey {
+    fn from_log(log: &sheetcore::audit::AuditLog) -> Self {
+        Self {
+            doc_id: log.doc_id.clone(),
+            head_seq: log.head_seq(),
+            head_hash: log.head_hash().to_owned(),
+            commits_len: log.commits.len(),
+            rollups_len: log.rollups.len(),
+            blame_len: log.blame.len(),
+            authors_len: log.author_dict.len(),
+            strict: log.is_strict_tamper_alert(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum HostAuditSyncEntry {
+    Pending {
+        key: AuditSyncKey,
+        log: Arc<sheetcore::audit::AuditLog>,
+    },
+    Encoded {
+        key: AuditSyncKey,
+        doc_id: String,
+        head_seq: u64,
+        payload_b64: String,
+    },
+}
+
+impl HostAuditSyncEntry {
+    fn key(&self) -> &AuditSyncKey {
+        match self {
+            Self::Pending { key, .. } | Self::Encoded { key, .. } => key,
+        }
+    }
+}
+
+const AUDIT_SYNC_WORKER_IDLE_TTL: Duration = Duration::from_secs(10);
+
+fn set_bg_thread_below_normal_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[derive(Default)]
+struct AuditSyncSendState {
+    last_submitted: Option<AuditSyncKey>,
+    pending: Option<(AuditSyncKey, Arc<sheetcore::audit::AuditLog>)>,
+    worker_armed: bool,
+    stopped: bool,
+    #[cfg(test)]
+    before_encode_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+}
+
+/// Bounded single-worker host `AuditSync` encoder & deduplicator:
+/// - UI thread never compresses/Base64/JSON-encodes the audit chain on autosave.
+/// - Identical audit log states (`AuditSyncKey`) are skipped in O(1) without cloning or re-sending.
+/// - Superseding updates while busy coalesce in a single slot so only the latest chain is sent.
+#[derive(Clone, Default)]
+struct AuditSyncSender {
+    inner: Arc<(Mutex<AuditSyncSendState>, std::sync::Condvar)>,
+    #[cfg(test)]
+    spawns: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    encodes: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    dedup_skips: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    coalesced_skips: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AuditSyncSender {
+    fn is_duplicate(&self, key: &AuditSyncKey) -> bool {
+        let (lock, _) = &*self.inner;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.stopped || g.last_submitted.as_ref() == Some(key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue(
+        &self,
+        key: AuditSyncKey,
+        log: Arc<sheetcore::audit::AuditLog>,
+        slot: Option<Arc<Mutex<Option<HostAuditSyncEntry>>>>,
+        roster: Option<Arc<Mutex<RoomRoster>>>,
+        room_order: Option<Arc<Mutex<()>>>,
+        cmd: &Sender<Cmd>,
+        alive: &Arc<AtomicBool>,
+    ) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stopped || !alive.load(Ordering::Acquire) {
+            return;
+        }
+        if g.last_submitted.as_ref() == Some(&key) {
+            #[cfg(test)]
+            self.dedup_skips.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        g.last_submitted = Some(key.clone());
+        if let Some(ref host_slot) = slot {
+            *lock_unpoison(host_slot) = Some(HostAuditSyncEntry::Pending {
+                key: key.clone(),
+                log: Arc::clone(&log),
+            });
+        }
+        if g.pending.replace((key, log)).is_some() {
+            #[cfg(test)]
+            self.coalesced_skips.fetch_add(1, Ordering::Relaxed);
+        }
+        if g.worker_armed {
+            cvar.notify_one();
+            return;
+        }
+        g.worker_armed = true;
+        #[cfg(test)]
+        self.spawns.fetch_add(1, Ordering::Relaxed);
+        let runner = Arc::clone(&self.inner);
+        let cmd = cmd.clone();
+        let alive = Arc::clone(alive);
+        #[cfg(test)]
+        let encodes = Arc::clone(&self.encodes);
+        #[cfg(test)]
+        let coalesced_skips = Arc::clone(&self.coalesced_skips);
+        let spawned = spawn_named_collecting_thread("cellan-audit-sync-tx", move || {
+            set_bg_thread_below_normal_priority();
+            let (lock, cvar) = &*runner;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if g.stopped || !alive.load(Ordering::Acquire) {
+                    g.pending = None;
+                    g.worker_armed = false;
+                    return;
+                }
+                let Some((key, log)) = g.pending.take() else {
+                    let (g2, wait_res) = cvar
+                        .wait_timeout(g, AUDIT_SYNC_WORKER_IDLE_TTL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = g2;
+                    if g.stopped || !alive.load(Ordering::Acquire) {
+                        g.pending = None;
+                        g.worker_armed = false;
+                        return;
+                    }
+                    if g.pending.is_none() && wait_res.timed_out() {
+                        g.worker_armed = false;
+                        return;
+                    }
+                    continue;
+                };
+                #[cfg(test)]
+                let hook = g.before_encode_hook.clone();
+                drop(g);
+
+                #[cfg(test)]
+                if let Some(cb) = hook {
+                    cb(key.head_seq);
+                }
+
+                // When no peers are connected (checked under `room_order` so any guest admitted
+                // before our `host_audit_sync` update is visible in `roster`), skip encoding now;
+                // future joining guests encode directly from `HostAuditSyncEntry::Pending`.
+                let has_peers = match (&roster, &room_order) {
+                    (Some(r), Some(ro)) => {
+                        let _order = lock_unpoison(ro);
+                        !lock_unpoison(r).all_senders().is_empty()
+                    }
+                    _ => true,
+                };
+
+                if has_peers && alive.load(Ordering::Acquire) {
+                    let reused = slot.as_ref().and_then(|s| match lock_unpoison(s).as_ref() {
+                        Some(HostAuditSyncEntry::Encoded {
+                            key: cur_key,
+                            doc_id,
+                            head_seq,
+                            payload_b64,
+                        }) if cur_key == &key => {
+                            Some((doc_id.clone(), *head_seq, payload_b64.clone()))
+                        }
+                        _ => None,
+                    });
+                    let encoded = match reused {
+                        Some(hit) => Some(hit),
+                        None => {
+                            #[cfg(test)]
+                            encodes.fetch_add(1, Ordering::Relaxed);
+                            log.encode_base64()
+                                .ok()
+                                .map(|b64| (log.doc_id.clone(), log.head_seq(), b64))
+                        }
+                    };
+                    if let Some((doc_id, head_seq, payload_b64)) = encoded {
+                        let wire_msg = Msg::AuditSync {
+                            doc_id: doc_id.clone(),
+                            head_seq,
+                            payload_b64: payload_b64.clone(),
+                        };
+                        let wire_line = serde_json::to_string(&wire_msg).ok();
+                        g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.stopped || !alive.load(Ordering::Acquire) {
+                            g.pending = None;
+                            g.worker_armed = false;
+                            return;
+                        }
+                        if g.pending.is_some() {
+                            // A newer audit log arrived while encoding; drop this stale frame.
+                            #[cfg(test)]
+                            coalesced_skips.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        drop(g);
+                        if let Some(ref host_slot) = slot {
+                            let mut cur = lock_unpoison(host_slot);
+                            if cur.as_ref().is_some_and(|e| e.key() == &key) {
+                                *cur = Some(HostAuditSyncEntry::Encoded {
+                                    key,
+                                    doc_id,
+                                    head_seq,
+                                    payload_b64,
+                                });
+                            }
+                        }
+                        if let Some(line) = wire_line
+                            && cmd.send(Cmd::Broadcast(line)).is_err()
+                        {
+                            let mut g_err = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            g_err.pending = None;
+                            g_err.worker_armed = false;
+                            return;
+                        }
+                    }
+                }
+                g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        });
+        if spawned.is_err() {
+            g.worker_armed = false;
+        }
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.stopped = true;
+        g.pending = None;
+        cvar.notify_all();
+    }
+}
+
 impl Drop for Net {
     fn drop(&mut self) {
         self.shutdown();
@@ -3388,6 +3668,9 @@ impl Drop for Net {
         }
         if let Some(sh) = self.shift_host.take() {
             sh.clear_for_drop();
+        }
+        if let Some(slot) = self.host_audit_sync.take() {
+            *lock_unpoison(&slot) = None;
         }
         while self.events.try_recv().is_ok() {}
         crate::recalc_sched::collect_current_thread_heap();
@@ -7163,27 +7446,10 @@ impl Net {
         }
     }
 
-    /// 宿主广播最新防篡改审计日志给全体在线成员（新入房成员亦自动补发）
+    /// 宿主广播最新防篡改审计日志给全体在线成员（新入房成员亦自动补发）。
+    /// 编码与序列化全部在单线程后台工作器中异步完成并自动去重/合并，绝不阻塞 UI 线程。
     pub fn broadcast_audit_sync(&self, log: &sheetcore::audit::AuditLog) {
-        if !self.hosting {
-            return;
-        }
-        let Ok(payload_b64) = log.encode_base64() else {
-            return;
-        };
-        let doc_id = log.doc_id.clone();
-        let head_seq = log.head_seq();
-        if let Some(slot) = &self.host_audit_sync {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((doc_id.clone(), head_seq, payload_b64.clone()));
-        }
-        let msg = Msg::AuditSync {
-            doc_id,
-            head_seq,
-            payload_b64,
-        };
-        if let Ok(s) = serde_json::to_string(&msg) {
-            let _ = self.cmd.send(Cmd::Broadcast(s));
-        }
+        self.publish_audit_sync(log);
     }
 
     /// 宿主发布已签发的防篡改审计日志给全体在线成员（新入房成员亦自动补发）。
@@ -7191,23 +7457,40 @@ impl Net {
         if !self.hosting {
             return;
         }
-        let Ok(payload_b64) = log.encode_base64() else {
+        let key = AuditSyncKey::from_log(log);
+        if self.audit_sync_sender.is_duplicate(&key) {
+            #[cfg(test)]
+            self.audit_sync_sender
+                .dedup_skips
+                .fetch_add(1, Ordering::Relaxed);
             return;
-        };
-        let doc_id = log.doc_id.clone();
-        let head_seq = log.head_seq();
-        if let Some(slot) = &self.host_audit_sync {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((doc_id.clone(), head_seq, payload_b64.clone()));
         }
-        let msg = Msg::AuditSync {
-            doc_id,
-            head_seq,
-            payload_b64,
-        };
-        if let Ok(s) = serde_json::to_string(&msg) {
-            let _ = self.cmd.send(Cmd::Broadcast(s));
+        self.audit_sync_sender.enqueue(
+            key,
+            Arc::new(log.clone()),
+            self.host_audit_sync.clone(),
+            self.host_roster.clone(),
+            self.room_order.clone(),
+            &self.cmd,
+            &self.alive,
+        );
+    }
+
+    /// 宿主以 `Arc<AuditLog>` 零拷贝发布最新防篡改审计日志（异步去重编码，O(1) 返回 UI 线程）。
+    pub(crate) fn publish_audit_sync_arc(&self, log: Arc<sheetcore::audit::AuditLog>) {
+        if !self.hosting {
+            return;
         }
+        let key = AuditSyncKey::from_log(&log);
+        self.audit_sync_sender.enqueue(
+            key,
+            log,
+            self.host_audit_sync.clone(),
+            self.host_roster.clone(),
+            self.room_order.clone(),
+            &self.cmd,
+            &self.alive,
+        );
     }
 
     /// 在发起后台保存（拍摄 `Workbook` 快照）的同一时刻捕获权威房间水位 `(wm_seq, struct_rev)`，
@@ -8548,6 +8831,7 @@ impl Net {
         }
         self.seeder_queue.shutdown();
         self.cursor_throttle.shutdown();
+        self.audit_sync_sender.shutdown();
         self.finish_structure();
         self.pending_sorts.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let _ = self.cmd.send(Cmd::Stop);
@@ -8974,7 +9258,7 @@ fn host_initialized(
     let host_audit_identities: Arc<Mutex<HashMap<u32, sheetcore::audit::AuditAuthor>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let host_audit_identities_for_self = host_audit_identities.clone();
-    let host_audit_sync: Arc<Mutex<Option<(String, u64, String)>>> = Arc::new(Mutex::new(None));
+    let host_audit_sync: Arc<Mutex<Option<HostAuditSyncEntry>>> = Arc::new(Mutex::new(None));
     let host_audit_sync_for_self = host_audit_sync.clone();
     let host_protocol_negotiation: Arc<Mutex<Option<sheetcore::sync::ProtocolNegotiation>>> =
         Arc::new(Mutex::new(None));
@@ -10102,14 +10386,43 @@ fn host_initialized(
                                             let _ = tx.send(IntroFrame::Line(line));
                                         }
                                     }
-                                    if let Some((doc_id, head_seq, payload_b64)) = audit_sync_snap {
-                                        let sync_msg = Msg::AuditSync {
-                                            doc_id,
-                                            head_seq,
-                                            payload_b64,
+                                    if let Some(entry) = audit_sync_snap {
+                                        let resolved = match entry {
+                                            HostAuditSyncEntry::Encoded {
+                                                doc_id,
+                                                head_seq,
+                                                payload_b64,
+                                                ..
+                                            } => Some((doc_id, head_seq, payload_b64)),
+                                            HostAuditSyncEntry::Pending { key, log } => {
+                                                log.encode_base64().ok().map(|payload_b64| {
+                                                    let doc_id = log.doc_id.clone();
+                                                    let head_seq = log.head_seq();
+                                                    let mut slot = lock_unpoison(&audit_sync);
+                                                    if slot
+                                                        .as_ref()
+                                                        .is_some_and(|cur| cur.key() == &key)
+                                                    {
+                                                        *slot = Some(HostAuditSyncEntry::Encoded {
+                                                            key,
+                                                            doc_id: doc_id.clone(),
+                                                            head_seq,
+                                                            payload_b64: payload_b64.clone(),
+                                                        });
+                                                    }
+                                                    (doc_id, head_seq, payload_b64)
+                                                })
+                                            }
                                         };
-                                        if let Ok(line) = serde_json::to_string(&sync_msg) {
-                                            let _ = tx.send(IntroFrame::Line(line));
+                                        if let Some((doc_id, head_seq, payload_b64)) = resolved {
+                                            let sync_msg = Msg::AuditSync {
+                                                doc_id,
+                                                head_seq,
+                                                payload_b64,
+                                            };
+                                            if let Ok(line) = serde_json::to_string(&sync_msg) {
+                                                let _ = tx.send(IntroFrame::Line(line));
+                                            }
                                         }
                                     }
                                 }
@@ -11534,6 +11847,7 @@ fn host_initialized(
         conn_nonce: Arc::new(AtomicU64::new(0)),
         host_audit_identities: Some(host_audit_identities_for_self),
         host_audit_sync: Some(host_audit_sync_for_self),
+        audit_sync_sender: AuditSyncSender::default(),
         staged_save_cursor: Mutex::new(None),
         peer_update_dl: host_update_dl_for_self,
         update_seed_override: host_seed_override_for_self,
@@ -13504,6 +13818,7 @@ fn join_session(
         conn_nonce: guest_conn_nonce_for_net,
         host_audit_identities: None,
         host_audit_sync: None,
+        audit_sync_sender: AuditSyncSender::default(),
         staged_save_cursor: Mutex::new(None),
         peer_update_dl: client_update_dl_for_net,
         update_seed_override: client_seed_override_for_net,
@@ -18039,6 +18354,227 @@ mod integrity_tests {
             "host state and delta_ops must share one CoW Grid<Op> when seeded with empty overlay"
         );
         assert_eq!(st.get(&(0, 0, 0)).map(|o| &o.value), Some(&sheetcore::sync::ValueWire::Number(42.0)));
+    }
+
+    #[test]
+    fn host_audit_sync_sender_deduplicates_coalesces_and_preserves_wire_parity() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Condvar;
+
+        let _env = crate::test_env::TestEnv::new("host-audit-sync-sender");
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let author = sheetcore::audit::AuditAuthor {
+            display_name: "Host".into(),
+            os_user: "tester".into(),
+            machine: "box".into(),
+            pubkey_hex: kp.pubkey_hex.clone(),
+        };
+
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(10.0),
+                formula: None,
+            },
+        );
+        let mut log = sheetcore::audit::AuditLog::enable(&wb, author.clone(), &kp, 1_700_000_000_000)
+            .unwrap();
+        let log1 = Arc::new(log.clone());
+        let expected_b64_1 = log1.encode_base64().unwrap();
+
+        let mut logs = vec![Arc::clone(&log1)];
+        for seq in 2..=4u64 {
+            wb.sheets[0].set(
+                0,
+                0,
+                sheetcore::model::Cell {
+                    value: sheetcore::model::Value::Number(seq as f64 * 10.0),
+                    formula: None,
+                },
+            );
+            let delta = sheetcore::audit::PendingAuditDelta::default();
+            log.append_commit(
+                &wb,
+                author.clone(),
+                &kp,
+                "autosave",
+                &delta,
+                &[],
+                None,
+                1_700_000_000_000 + seq * 1000,
+            )
+            .unwrap();
+            logs.push(Arc::new(log.clone()));
+        }
+        let expected_b64_4 = logs[3].encode_base64().unwrap();
+
+        // 1. Unit-test AuditSyncSender: deduplication, burst coalescing, single worker reuse, exact wire JSON.
+        let sender = AuditSyncSender::default();
+        let (cmd_tx, cmd_rx) = channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let slot: Arc<Mutex<Option<HostAuditSyncEntry>>> = Arc::new(Mutex::new(None));
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_cb = Arc::clone(&gate);
+        {
+            let (lock, _) = &*sender.inner;
+            lock.lock().unwrap().before_encode_hook = Some(Arc::new(move |seq| {
+                if seq == 1 {
+                    let (m, cv) = &*gate_cb;
+                    let mut st = m.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+            }));
+        }
+
+        // Enqueue #1 twice -> second is deduplicated immediately.
+        sender.enqueue(
+            AuditSyncKey::from_log(&logs[0]),
+            Arc::clone(&logs[0]),
+            Some(Arc::clone(&slot)),
+            None,
+            None,
+            &cmd_tx,
+            &alive,
+        );
+        sender.enqueue(
+            AuditSyncKey::from_log(&logs[0]),
+            Arc::clone(&logs[0]),
+            Some(Arc::clone(&slot)),
+            None,
+            None,
+            &cmd_tx,
+            &alive,
+        );
+        assert_eq!(sender.dedup_skips.load(Ordering::Relaxed), 1);
+
+        // Wait until worker is paused inside #1, then enqueue #2, #3, #4 (burst).
+        {
+            let (m, cv) = &*gate;
+            let mut st = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !st.0 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "audit sync worker must start promptly");
+                let (next, _) = cv.wait_timeout(st, rem).unwrap();
+                st = next;
+            }
+        }
+        for l in &logs[1..] {
+            sender.enqueue(
+                AuditSyncKey::from_log(l),
+                Arc::clone(l),
+                Some(Arc::clone(&slot)),
+                None,
+                None,
+                &cmd_tx,
+                &alive,
+            );
+        }
+        // Release worker: stale #1 is skipped after seeing pending #4; only #4 is broadcast!
+        {
+            let (m, cv) = &*gate;
+            let mut st = m.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        let wire = match cmd_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Cmd::Broadcast(s)) => s,
+            Ok(_) => panic!("expected Cmd::Broadcast with AuditSync wire frame"),
+            Err(err) => panic!("timed out waiting for Cmd::Broadcast AuditSync frame: {err}"),
+        };
+        assert!(
+            cmd_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "superseded intermediate AuditSync frames must not be broadcast"
+        );
+        let decoded_msg: Msg = serde_json::from_str(&wire).expect("valid Msg JSON");
+        match decoded_msg {
+            Msg::AuditSync {
+                doc_id,
+                head_seq,
+                payload_b64,
+            } => {
+                assert_eq!(doc_id, logs[3].doc_id);
+                assert_eq!(head_seq, 4);
+                assert_eq!(
+                    payload_b64, expected_b64_4,
+                    "async encoded AuditSync payload must match exact wire format"
+                );
+                let parsed = sheetcore::audit::AuditLog::decode_base64(&payload_b64).unwrap();
+                let ver = parsed.verify_against_workbook(&wb);
+                assert_eq!(ver.severity, sheetcore::audit::AuditSeverity::Verified);
+            }
+            other => panic!("expected Msg::AuditSync, got {other:?}"),
+        }
+        assert_eq!(sender.spawns.load(Ordering::Relaxed), 1, "must reuse single worker thread");
+        assert!(sender.coalesced_skips.load(Ordering::Relaxed) >= 2);
+        sender.shutdown();
+
+        // 2. End-to-end loopback TCP host -> guest parity (including late joiner seeing Pending slot & dedup).
+        let (host, _) = host_for_test(1, "Host", "AuditDoc", "pw");
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                sheet: 0,
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        // Publish #1 before any guest connects (solo host skips worker encode, stores Pending slot).
+        host.publish_audit_sync_arc(Arc::clone(&log1));
+        // Duplicate #1 is ignored in O(1).
+        host.publish_audit_sync_arc(Arc::clone(&log1));
+        assert_eq!(host.audit_sync_sender.dedup_skips.load(Ordering::Relaxed), 1);
+
+        let addr = format!("127.0.0.1:{}", host.port);
+        let guest = join(2, "Guest".into(), "AuditDoc".into(), &addr, "pw".into()).unwrap();
+        let sync1 = wait_event(&guest, 5000, |e| {
+            matches!(e, NetEvent::AuditSync { head_seq: 1, .. })
+        });
+        match sync1 {
+            Some(NetEvent::AuditSync { payload_b64, .. }) => {
+                assert_eq!(payload_b64, expected_b64_1);
+            }
+            other => panic!("late joiner must receive Pending AuditSync #1, got {other:?}"),
+        }
+
+        // Now publish #4 while guest is connected -> async background encode delivers exact wire payload.
+        host.publish_audit_sync_arc(Arc::clone(&logs[3]));
+        let sync4 = wait_event(&guest, 5000, |e| {
+            matches!(e, NetEvent::AuditSync { head_seq: 4, .. })
+        });
+        match sync4 {
+            Some(NetEvent::AuditSync { payload_b64, .. }) => {
+                assert_eq!(payload_b64, expected_b64_4);
+                let parsed = sheetcore::audit::AuditLog::decode_base64(&payload_b64).unwrap();
+                let ver = parsed.verify_against_workbook(&wb);
+                assert_eq!(ver.severity, sheetcore::audit::AuditSeverity::Verified);
+            }
+            other => panic!("online guest must receive async AuditSync #4, got {other:?}"),
+        }
+
+        // Re-publishing identical #4 produces zero redundant network traffic.
+        host.publish_audit_sync_arc(Arc::clone(&logs[3]));
+        assert!(
+            wait_event(&guest, 200, |e| matches!(e, NetEvent::AuditSync { .. })).is_none(),
+            "identical AuditLog state must not re-broadcast AuditSync"
+        );
+        guest.shutdown();
+        host.shutdown();
     }
 }
 

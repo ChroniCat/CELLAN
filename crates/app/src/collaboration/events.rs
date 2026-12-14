@@ -32,22 +32,237 @@ impl NetFrameBudget<'_> {
     }
 }
 
+#[inline]
+fn cell_meta_unchanged<K, V>(
+    cached: &sheetcore::model::CellMetadata<K, V>,
+    live: &sheetcore::model::CellMetadata<K, V>,
+) -> bool {
+    cached.ptr_eq(live) || (cached.is_empty() && live.is_empty())
+}
+
+#[inline]
+fn cell_set_unchanged<T>(
+    cached: &sheetcore::model::CellSet<T>,
+    live: &sheetcore::model::CellSet<T>,
+) -> bool {
+    cached.ptr_eq(live) || (cached.is_empty() && live.is_empty())
+}
+
+fn capture_saved_sheet_inputs(sheet: &sheetcore::Sheet) -> sheetcore::Sheet {
+    let mut inputs = sheet.search_snapshot();
+    inputs.spilled = sheet.spilled.clone();
+    inputs.cleared = sheet.cleared.clone();
+    inputs.style_edits = sheet.style_edits.clone();
+    inputs.notes = sheet.notes.clone();
+    inputs.rich = sheet.rich.clone();
+    inputs.hyperlinks = sheet.hyperlinks.clone();
+    inputs
+}
+
+fn saved_sheet_core_unchanged(cached: &sheetcore::Sheet, live: &sheetcore::Sheet) -> bool {
+    cached.identity == live.identity
+        && cached.cell_version() == live.cell_version()
+        && cached.styles.version() == live.styles.version()
+        && cached.coordinate_revision() == live.coordinate_revision()
+        && cached.display_style_revision() == live.display_style_revision()
+        && cached.formula_revision() == live.formula_revision()
+        && cell_set_unchanged(
+            cached.dynamic_formula_declarations(),
+            live.dynamic_formula_declarations(),
+        )
+}
+
+fn saved_sheet_meta_unchanged(cached: &sheetcore::Sheet, live: &sheetcore::Sheet) -> bool {
+    cached.name == live.name
+        && cell_meta_unchanged(&cached.row_styles, &live.row_styles)
+        && cell_meta_unchanged(&cached.col_styles, &live.col_styles)
+        && cell_set_unchanged(&cached.spilled, &live.spilled)
+        && cached.cleared == live.cleared
+        && cached.style_edits == live.style_edits
+        && cell_meta_unchanged(&cached.notes, &live.notes)
+        && cell_meta_unchanged(&cached.rich, &live.rich)
+        && cell_meta_unchanged(&cached.hyperlinks, &live.hyperlinks)
+}
+
 impl net::Net {
-    fn remember_saved_inputs(&mut self, wb: &sheetcore::Workbook) {
+    pub(crate) fn remember_saved_inputs(&mut self, wb: &sheetcore::Workbook) {
         *self.takeover.local_metadata.get_mut() = false;
-        let saved = wb.sheets.iter().map(|sheet| {
-            let mut inputs = sheet.search_snapshot();
-            inputs.spilled = sheet.spilled.clone();
-            inputs.cleared = sheet.cleared.clone();
-            inputs.style_edits = sheet.style_edits.clone();
-            inputs.notes = sheet.notes.clone();
-            inputs.rich = sheet.rich.clone();
-            inputs.hyperlinks = sheet.hyperlinks.clone();
-            inputs
-        }).collect();
-        let old = std::mem::replace(&mut self.takeover.saved, saved);
-        if !old.is_empty() {
-            crate::recalc_sched::dispose_large_value(old);
+        let mut disposed: Vec<sheetcore::Sheet> = Vec::new();
+        let same_topology = self.takeover.saved.len() == wb.sheets.len()
+            && self
+                .takeover
+                .saved
+                .iter()
+                .zip(&wb.sheets)
+                .all(|(cached, live)| cached.identity == live.identity);
+        if same_topology {
+            for (cached, sheet) in self.takeover.saved.iter_mut().zip(&wb.sheets) {
+                if saved_sheet_core_unchanged(cached, sheet) {
+                    if saved_sheet_meta_unchanged(cached, sheet) {
+                        #[cfg(test)]
+                        {
+                            self.takeover.saved_reuses += 1;
+                        }
+                    } else {
+                        if cached.name != sheet.name {
+                            cached.name = sheet.name.clone();
+                        }
+                        if !cell_meta_unchanged(&cached.row_styles, &sheet.row_styles) {
+                            let old = std::mem::replace(&mut cached.row_styles, sheet.row_styles.clone());
+                            if old.len() > 1024 {
+                                crate::recalc_sched::dispose_large_value(old);
+                            }
+                        }
+                        if !cell_meta_unchanged(&cached.col_styles, &sheet.col_styles) {
+                            let old = std::mem::replace(&mut cached.col_styles, sheet.col_styles.clone());
+                            if old.len() > 1024 {
+                                crate::recalc_sched::dispose_large_value(old);
+                            }
+                        }
+                        if !cell_set_unchanged(&cached.spilled, &sheet.spilled) {
+                            let old = std::mem::replace(&mut cached.spilled, sheet.spilled.clone());
+                            if old.len() > 1024 {
+                                crate::recalc_sched::dispose_large_value(old);
+                            }
+                        }
+                        if cached.cleared != sheet.cleared {
+                            let old = std::mem::replace(&mut cached.cleared, sheet.cleared.clone());
+                            if old.len() > 1024 {
+                                crate::recalc_sched::dispose_large_value(old);
+                            }
+                        }
+                        if cached.style_edits != sheet.style_edits {
+                            let old = std::mem::replace(&mut cached.style_edits, sheet.style_edits.clone());
+                            if old.len() > 1024 {
+                                crate::recalc_sched::dispose_large_value(old);
+                            }
+                        }
+                        if !cell_meta_unchanged(&cached.notes, &sheet.notes) {
+                            let old = std::mem::replace(&mut cached.notes, sheet.notes.clone());
+                            if old.len() > 1024 {
+                                crate::recalc_sched::dispose_large_value(old);
+                            }
+                        }
+                        if !cell_meta_unchanged(&cached.rich, &sheet.rich) {
+                            let old = std::mem::replace(&mut cached.rich, sheet.rich.clone());
+                            if old.len() > 1024 {
+                                crate::recalc_sched::dispose_large_value(old);
+                            }
+                        }
+                        if !cell_meta_unchanged(&cached.hyperlinks, &sheet.hyperlinks) {
+                            let old = std::mem::replace(&mut cached.hyperlinks, sheet.hyperlinks.clone());
+                            if old.len() > 1024 {
+                                crate::recalc_sched::dispose_large_value(old);
+                            }
+                        }
+                        #[cfg(test)]
+                        {
+                            self.takeover.saved_meta_updates += 1;
+                        }
+                    }
+                } else {
+                    let old = std::mem::replace(cached, capture_saved_sheet_inputs(sheet));
+                    disposed.push(old);
+                    #[cfg(test)]
+                    {
+                        self.takeover.saved_rebuilds += 1;
+                    }
+                }
+            }
+        } else {
+            let old_saved = std::mem::take(&mut self.takeover.saved);
+            let mut old_by_id: std::collections::HashMap<u64, sheetcore::Sheet> = old_saved
+                .into_iter()
+                .map(|s| (s.identity, s))
+                .collect();
+            let mut next_saved = Vec::with_capacity(wb.sheets.len());
+            for sheet in &wb.sheets {
+                if let Some(mut cached) = old_by_id.remove(&sheet.identity) {
+                    if saved_sheet_core_unchanged(&cached, sheet) {
+                        if saved_sheet_meta_unchanged(&cached, sheet) {
+                            #[cfg(test)]
+                            {
+                                self.takeover.saved_reuses += 1;
+                            }
+                        } else {
+                            if cached.name != sheet.name {
+                                cached.name = sheet.name.clone();
+                            }
+                            if !cell_meta_unchanged(&cached.row_styles, &sheet.row_styles) {
+                                let old = std::mem::replace(&mut cached.row_styles, sheet.row_styles.clone());
+                                if old.len() > 1024 {
+                                    crate::recalc_sched::dispose_large_value(old);
+                                }
+                            }
+                            if !cell_meta_unchanged(&cached.col_styles, &sheet.col_styles) {
+                                let old = std::mem::replace(&mut cached.col_styles, sheet.col_styles.clone());
+                                if old.len() > 1024 {
+                                    crate::recalc_sched::dispose_large_value(old);
+                                }
+                            }
+                            if !cell_set_unchanged(&cached.spilled, &sheet.spilled) {
+                                let old = std::mem::replace(&mut cached.spilled, sheet.spilled.clone());
+                                if old.len() > 1024 {
+                                    crate::recalc_sched::dispose_large_value(old);
+                                }
+                            }
+                            if cached.cleared != sheet.cleared {
+                                let old = std::mem::replace(&mut cached.cleared, sheet.cleared.clone());
+                                if old.len() > 1024 {
+                                    crate::recalc_sched::dispose_large_value(old);
+                                }
+                            }
+                            if cached.style_edits != sheet.style_edits {
+                                let old = std::mem::replace(&mut cached.style_edits, sheet.style_edits.clone());
+                                if old.len() > 1024 {
+                                    crate::recalc_sched::dispose_large_value(old);
+                                }
+                            }
+                            if !cell_meta_unchanged(&cached.notes, &sheet.notes) {
+                                let old = std::mem::replace(&mut cached.notes, sheet.notes.clone());
+                                if old.len() > 1024 {
+                                    crate::recalc_sched::dispose_large_value(old);
+                                }
+                            }
+                            if !cell_meta_unchanged(&cached.rich, &sheet.rich) {
+                                let old = std::mem::replace(&mut cached.rich, sheet.rich.clone());
+                                if old.len() > 1024 {
+                                    crate::recalc_sched::dispose_large_value(old);
+                                }
+                            }
+                            if !cell_meta_unchanged(&cached.hyperlinks, &sheet.hyperlinks) {
+                                let old = std::mem::replace(&mut cached.hyperlinks, sheet.hyperlinks.clone());
+                                if old.len() > 1024 {
+                                    crate::recalc_sched::dispose_large_value(old);
+                                }
+                            }
+                            #[cfg(test)]
+                            {
+                                self.takeover.saved_meta_updates += 1;
+                            }
+                        }
+                        next_saved.push(cached);
+                    } else {
+                        disposed.push(cached);
+                        next_saved.push(capture_saved_sheet_inputs(sheet));
+                        #[cfg(test)]
+                        {
+                            self.takeover.saved_rebuilds += 1;
+                        }
+                    }
+                } else {
+                    next_saved.push(capture_saved_sheet_inputs(sheet));
+                    #[cfg(test)]
+                    {
+                        self.takeover.saved_rebuilds += 1;
+                    }
+                }
+            }
+            disposed.extend(old_by_id.into_values());
+            self.takeover.saved = next_saved;
+        }
+        if !disposed.is_empty() {
+            crate::recalc_sched::dispose_large_value(disposed);
         }
     }
 
@@ -835,6 +1050,22 @@ impl SheetApp {
                     net::NetEvent::ConfirmedStyles(more),
                 ) => {
                     prev.extend(more);
+                }
+                (
+                    Some(net::NetEvent::AuditSync {
+                        doc_id: prev_doc,
+                        head_seq: prev_seq,
+                        payload_b64: prev_payload,
+                    }),
+                    net::NetEvent::AuditSync {
+                        doc_id,
+                        head_seq,
+                        payload_b64,
+                    },
+                ) if !doc_id.is_empty() && head_seq > 0 => {
+                    *prev_doc = doc_id;
+                    *prev_seq = head_seq;
+                    *prev_payload = payload_b64;
                 }
                 (_, other) => events.push(other),
             }
@@ -3071,7 +3302,7 @@ impl SheetApp {
                         match self.handle_guest_audit_mode_request(&name, strict) {
                             Ok(log) => {
                                 if let Some(net) = self.net.as_ref() {
-                                    net.publish_audit_sync(&log);
+                                    net.publish_audit_sync_arc(log);
                                 }
                             }
                             Err(reason) => {
@@ -4538,5 +4769,224 @@ mod ux_safety_collab_tests {
 
         g_plain.leave_session();
         host.leave_session();
+    }
+
+    #[test]
+    fn incremental_remember_saved_inputs_reuses_unchanged_sheets_and_matches_full_snapshot() {
+        let _env = crate::test_env::TestEnv::new("incremental-remember-saved-inputs");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "S1".into();
+        wb.sheets.push(sheetcore::Sheet::new("S2"));
+        wb.sheets.push(sheetcore::Sheet::new("S3"));
+        wb.sheets.push(sheetcore::Sheet::new("S4"));
+
+        for (si, sh) in wb.sheets.iter_mut().enumerate() {
+            sh.set(
+                0,
+                0,
+                sheetcore::model::Cell {
+                    value: Value::Number((si + 1) as f64 * 100.0),
+                    formula: None,
+                },
+            );
+            let sid = wb.styles.intern(sheetcore::style::CellStyle {
+                bold: si % 2 == 0,
+                ..Default::default()
+            });
+            sh.set_style(0, 0, sid);
+            sh.notes.insert(
+                sheetcore::model::CellRef::new(0, 0),
+                sheetcore::notes::Note {
+                    r: 0,
+                    c: 0,
+                    author: "A".into(),
+                    text: format!("note-{si}"),
+                },
+            );
+            sh.hyperlinks.insert(
+                (0, 0),
+                sheetcore::hyperlinks::Hyperlink {
+                    target: format!("https://example.invalid/{si}"),
+                    external: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let (host_net, _) = net::host_for_test(1, "Host", "SavedCache", "pw");
+        let addr = format!("127.0.0.1:{}", host_net.port);
+        let mut guest_net =
+            net::join(2, "Guest".into(), "SavedCache".into(), &addr, "pw".into()).unwrap();
+
+        // 1. Initial checkpoint builds all 4 sheets.
+        guest_net.remember_saved_inputs(&wb);
+        assert_eq!(guest_net.takeover.saved.len(), 4);
+        assert_eq!(guest_net.takeover.saved_rebuilds, 4);
+        assert_eq!(guest_net.takeover.saved_reuses, 0);
+        assert_eq!(guest_net.takeover.saved_meta_updates, 0);
+
+        // 2. Repeated checkpoint with zero changes reuses all 4 sheets with 0 rebuilds.
+        let s2_cell_ver = guest_net.takeover.saved[1].cell_version().clone();
+        let s3_cell_ver = guest_net.takeover.saved[2].cell_version().clone();
+        guest_net.remember_saved_inputs(&wb);
+        assert_eq!(guest_net.takeover.saved_rebuilds, 4);
+        assert_eq!(guest_net.takeover.saved_reuses, 4);
+        assert_eq!(guest_net.takeover.saved_meta_updates, 0);
+        assert_eq!(guest_net.takeover.saved[1].cell_version(), &s2_cell_ver);
+        assert_eq!(guest_net.takeover.saved[2].cell_version(), &s3_cell_ver);
+
+        // 3. Edit ONLY S1's cell value -> ONLY S1 rebuilds; S2..S4 are reused untouched.
+        wb.sheets[0].set(
+            1,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Number(123.0),
+                formula: None,
+            },
+        );
+        guest_net.remember_saved_inputs(&wb);
+        assert_eq!(
+            guest_net.takeover.saved_rebuilds, 5,
+            "only modified sheet S1 should rebuild"
+        );
+        assert_eq!(
+            guest_net.takeover.saved_reuses, 7,
+            "3 untouched sheets (S2..S4) must be reused"
+        );
+        assert_eq!(guest_net.takeover.saved_meta_updates, 0);
+        assert_eq!(guest_net.takeover.saved[0].value(1, 0), Value::Number(123.0));
+
+        // 4. Edit ONLY S2's note + hyperlink + row style + sheet name (no cell/style-page mutation)
+        //    -> S2 updates metadata in place without rebuilding Store/CellStyles; S1, S3, S4 reuse.
+        wb.sheets[1].name = "S2_Renamed".into();
+        wb.sheets[1].notes.insert(
+            sheetcore::model::CellRef::new(0, 1),
+            sheetcore::notes::Note {
+                r: 0,
+                c: 1,
+                author: "B".into(),
+                text: "updated-note".into(),
+            },
+        );
+        wb.sheets[1].hyperlinks.insert(
+            (0, 1),
+            sheetcore::hyperlinks::Hyperlink {
+                target: "https://example.invalid/new".into(),
+                external: true,
+                ..Default::default()
+            },
+        );
+        let italic_sid = wb.styles.intern(sheetcore::style::CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        wb.sheets[1].row_styles.insert(2, italic_sid);
+        guest_net.remember_saved_inputs(&wb);
+        assert_eq!(
+            guest_net.takeover.saved_rebuilds, 5,
+            "metadata-only edit must not trigger Store/CellStyles rebuild"
+        );
+        assert_eq!(guest_net.takeover.saved_meta_updates, 1);
+        assert_eq!(guest_net.takeover.saved_reuses, 10);
+        assert_eq!(guest_net.takeover.saved[1].name, "S2_Renamed");
+        assert!(guest_net.takeover.saved[1]
+            .notes
+            .contains_key(&sheetcore::model::CellRef::new(0, 1)));
+        assert!(guest_net.takeover.saved[1].hyperlinks.contains_key(&(0, 1)));
+        assert_eq!(guest_net.takeover.saved[1].row_styles.get(&2), Some(&italic_sid));
+
+        // 5. Sheet topology change: delete S1, swap S3/S4, add S5.
+        //    Unchanged surviving sheets (S2_Renamed, S4, S3) must reuse by identity; only S5 rebuilds.
+        let _removed = wb.sheets.remove(0);
+        wb.sheets.swap(1, 2); // now [S2_Renamed, S4, S3]
+        let mut s5 = sheetcore::Sheet::new("S5");
+        s5.set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Number(500.0),
+                formula: None,
+            },
+        );
+        wb.sheets.push(s5);
+        guest_net.remember_saved_inputs(&wb);
+        assert_eq!(
+            guest_net.takeover.saved_rebuilds, 6,
+            "only newly added S5 should rebuild after reorder/delete/add"
+        );
+        assert_eq!(
+            guest_net.takeover.saved_reuses, 13,
+            "surviving unchanged sheets must be reused by identity across reorder/delete/add"
+        );
+        assert_eq!(
+            guest_net
+                .takeover
+                .saved
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["S2_Renamed", "S4", "S3", "S5"]
+        );
+
+        // 6. Parity with full snapshot for takeover/reconnect `covers_pending_edits`:
+        //    capture an independent full baseline at the exact same checkpoint, then apply local
+        //    unsaved edits across cells, cleared cells, styles, and notes.
+        let full_baseline: Vec<sheetcore::Sheet> =
+            wb.sheets.iter().map(capture_saved_sheet_inputs).collect();
+        let lagging_wb = wb.clone();
+
+        wb.sheets[0].set(
+            2,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Number(777.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].notes.insert(
+            sheetcore::model::CellRef::new(2, 0),
+            sheetcore::notes::Note {
+                r: 2,
+                c: 0,
+                author: "G".into(),
+                text: "unsaved-note".into(),
+            },
+        );
+        wb.sheets[0].notes_dirty = true;
+        wb.sheets[1].remove(0, 0);
+        wb.sheets[1].cleared.insert(sheetcore::model::CellRef::new(0, 0));
+        let style2 = wb.styles.intern(sheetcore::style::CellStyle {
+            underline: true,
+            ..Default::default()
+        });
+        wb.sheets[2].set_style(0, 0, style2);
+        wb.sheets[2].style_edits.insert(sheetcore::model::CellRef::new(0, 0));
+        wb.sheets[2].styles_dirty = true;
+        wb.dirty = true;
+
+        let covering_overlay = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&wb);
+        let lagging_overlay = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&lagging_wb);
+
+        assert_eq!(
+            covering_overlay.covers_pending_edits(&wb, &wb.sheets, &guest_net.takeover.saved),
+            covering_overlay.covers_pending_edits(&wb, &wb.sheets, &full_baseline),
+            "incremental saved cache must match full snapshot when successor covers all edits"
+        );
+        assert!(
+            covering_overlay.covers_pending_edits(&wb, &wb.sheets, &guest_net.takeover.saved),
+            "covering successor must be accepted"
+        );
+        assert_eq!(
+            lagging_overlay.covers_pending_edits(&wb, &lagging_wb.sheets, &guest_net.takeover.saved),
+            lagging_overlay.covers_pending_edits(&wb, &lagging_wb.sheets, &full_baseline),
+            "incremental saved cache must match full snapshot when successor misses edits"
+        );
+        assert!(
+            !lagging_overlay.covers_pending_edits(&wb, &lagging_wb.sheets, &guest_net.takeover.saved),
+            "lagging successor missing unsaved edits must be rejected"
+        );
+
+        guest_net.shutdown();
+        host_net.shutdown();
     }
 }
