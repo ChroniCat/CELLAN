@@ -1660,7 +1660,7 @@ fn skip_non_ref_span(b: &[u8], i: usize, saw_colon: bool) -> Option<usize> {
         while j < b.len() && is_formula_ident_byte(b[j]) {
             j += 1;
         }
-        if b.get(j) == Some(&b'!') || (!saw_colon && b.get(j) == Some(&b'(')) {
+        if !saw_colon && matches!(b.get(j), Some(b'!' | b'(')) {
             return Some(j + 1);
         }
     }
@@ -1714,6 +1714,9 @@ pub(crate) fn formula_may_be_affected_from(formula: &str, axis: Axis, min_at: u3
                     }
                     prev_num = Some(val);
                     continue;
+                }
+                if !ch.is_ascii_uppercase() && ch != b'$' {
+                    saw_colon = false;
                 }
                 i += 1;
             }
@@ -1773,6 +1776,9 @@ pub(crate) fn formula_may_be_affected_from(formula: &str, axis: Axis, min_at: u3
                         prev_col = Some(c0);
                     }
                     continue;
+                }
+                if ch != b'$' {
+                    saw_colon = false;
                 }
                 i += 1;
             }
@@ -2013,8 +2019,11 @@ mod prefilter_tests {
         assert!(!formula_may_be_affected_from("=sum(A1:B5)", Axis::Col, 2));
         assert!(!formula_may_be_affected_from("=IF(A1=\"a\"\"b\",'My Sheet'!B2,[1]Sheet1!A3)", Axis::Row, 10));
         assert!(!formula_may_be_affected_from("=SUM(销售表!A1:B5)", Axis::Row, 10));
+        assert!(!formula_may_be_affected_from("=SUM(A:B)+Sheet1!A1", Axis::Row, 10));
+        assert!(!formula_may_be_affected_from("=SUM(1:2)+Sheet1!A1", Axis::Col, 2));
 
-        // Must return true on lowercase cell refs, leading zeros, reversed ranges, or coords >= min_at
+        // Must return true on lowercase cell refs, leading zeros, reversed ranges, coords >= min_at,
+        // and range-RHS tokens followed by `!` (`A1:B10!C1`, etc., which `parse_ref` parses as ranges).
         assert!(formula_may_be_affected_from("=sum(a5)", Axis::Row, 100));
         assert!(formula_may_be_affected_from("=sum(a5)", Axis::Col, 50));
         assert!(formula_may_be_affected_from("=SUM(Sheet1!a1:a5)", Axis::Row, 100));
@@ -2024,6 +2033,11 @@ mod prefilter_tests {
         assert!(formula_may_be_affected_from("=SUM(Sheet1!A1:A10)", Axis::Row, 5));
         assert!(formula_may_be_affected_from("=SUM(Sheet1!A1:C10)", Axis::Col, 2));
         assert!(formula_may_be_affected_from("=$a1!B1", Axis::Row, 100));
+        assert!(formula_may_be_affected_from("=A1:B10!C1", Axis::Row, 5));
+        assert!(formula_may_be_affected_from("=A1:D1!A1", Axis::Col, 2));
+        assert!(formula_may_be_affected_from("=A1:b2!C1", Axis::Row, 100));
+        assert!(formula_may_be_affected_from("=A5:B2!C1", Axis::Row, 100));
+        assert!(formula_may_be_affected_from("=A1:B002!C1", Axis::Row, 100));
 
         // Differential zero-false-negative check across all axes, ops, and BIFF8
         let corpus = [
@@ -2050,6 +2064,13 @@ mod prefilter_tests {
             "=Table1[ColA]+A1",
             "=SUM(销售表!A1:B2)",
             "=$a1+B2",
+            "=A1:B10!C1",
+            "=A1:D1!A1",
+            "=A1:b2!C1",
+            "=A5:B2!C1",
+            "=A1:B002!C1",
+            "=SUM(A:B)+Sheet1!A1",
+            "=SUM(1:2)+Sheet1!A1",
         ];
         for axis in [Axis::Row, Axis::Col] {
             for delete in [false, true] {
