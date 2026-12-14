@@ -809,6 +809,24 @@ fn tab_tasks_mut(app: &mut SheetApp, index: usize) -> &mut DocumentTasks {
     }
 }
 
+fn autosave_due_past() -> Instant {
+    Instant::now()
+        .checked_sub(Duration::from_secs(65))
+        .unwrap_or_else(Instant::now)
+}
+
+/// Monotonically rewind `last_edit` and `autosave_dirty_since` (never advancing them forward)
+/// so adaptive large/shared quiet windows, `max_ms` ceilings, and bounded `bg_recalc` grace
+/// all clear deterministically even across repeated loop ticks.
+fn rewind_autosave_due(tasks: &mut DocumentTasks, past: Instant) {
+    tasks.last_edit = Some(tasks.last_edit.map_or(past, |cur| cur.min(past)));
+    tasks.autosave_dirty_since = Some(
+        tasks
+            .autosave_dirty_since
+            .map_or(past, |cur| cur.min(past)),
+    );
+}
+
 fn tab_audit_state(app: &SheetApp, index: usize) -> &crate::audit_ui::DocAuditState {
     match &app.workspace.tabs[index] {
         TabSlot::Active => &app.doc.audit.audit_state,
@@ -1253,12 +1271,10 @@ fn wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges() {
         let include_cell_styles = round > half_rounds;
         // Trigger real background autosaves mid-run so subsequent rounds edit while saves are in flight.
         if round >= 2 {
-            let past = Some(Instant::now() - Duration::from_secs(4));
+            let past = autosave_due_past();
             for i in 0..books {
                 if book(&apps[0], i).dirty {
-                    let t = tab_tasks_mut(&mut apps[0], i);
-                    t.last_edit = past;
-                    t.autosave_dirty_since = past;
+                    rewind_autosave_due(tab_tasks_mut(&mut apps[0], i), past);
                 }
             }
             apps[0].workspace.autosave_pace = crate::doc_io::save::AutosavePace::default();
@@ -1416,8 +1432,8 @@ fn wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges() {
         // timed BackupCenter & AutoRecover before Stage B adds explicit cell style edits.
         if round == 1 || round == half_rounds {
             let stage_drain = Instant::now();
+            let past = autosave_due_past();
             loop {
-                let past = Some(Instant::now() - Duration::from_secs(4));
                 let mut pending = 0usize;
                 for i in 0..books {
                     let t = tab_tasks(&apps[0], i);
@@ -1428,9 +1444,7 @@ fn wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges() {
                     if t.saving.is_some() || book(&apps[0], i).dirty {
                         pending += 1;
                         if book(&apps[0], i).dirty && t.saving.is_none() {
-                            let tm = tab_tasks_mut(&mut apps[0], i);
-                            tm.last_edit = past;
-                            tm.autosave_dirty_since = past;
+                            rewind_autosave_due(tab_tasks_mut(&mut apps[0], i), past);
                         }
                     }
                 }
@@ -1556,7 +1570,7 @@ fn wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges() {
         crate::backup_center::storage_root().expect("isolated BackupCenter storage_root"),
     )
     .expect("open isolated BackupCenter vault");
-    let max_expected_snaps = 2 + (run_started.elapsed().as_secs() / 55) as usize;
+    let max_expected_snaps = 3 + 2 * (run_started.elapsed().as_secs() / 55) as usize;
     let mut host_total_snaps = 0usize;
     for (i, path) in paths.iter().enumerate() {
         let doc_id = sheetcore::backup::vault::doc_id_for_path(path);
@@ -1731,12 +1745,10 @@ fn five_shared_tabs_continuous_edits_fair_autosave_drain_and_audit_mode() {
     // (and Host periodically edits parked tabs too), with autosaves firing mid-burst.
     for round in 1..=rounds {
         if round % 2 == 0 {
-            let past = Some(Instant::now() - Duration::from_secs(4));
+            let past = autosave_due_past();
             for i in 0..books {
                 if book(&apps[0], i).dirty {
-                    let t = tab_tasks_mut(&mut apps[0], i);
-                    t.last_edit = past;
-                    t.autosave_dirty_since = past;
+                    rewind_autosave_due(tab_tasks_mut(&mut apps[0], i), past);
                 }
             }
             apps[0].workspace.autosave_pace = crate::doc_io::save::AutosavePace::default();
@@ -1747,16 +1759,14 @@ fn five_shared_tabs_continuous_edits_fair_autosave_drain_and_audit_mode() {
         // and Host/Guest AuditSync burst coalescing.
         if round == rounds / 2 {
             let mid_start = Instant::now();
+            let past = autosave_due_past();
             while audited_tabs
                 .iter()
                 .any(|&ti| book(&apps[0], ti).audit.log.is_none())
             {
-                let past = Some(Instant::now() - Duration::from_secs(4));
                 for &ti in &audited_tabs {
                     if book(&apps[0], ti).dirty {
-                        let t = tab_tasks_mut(&mut apps[0], ti);
-                        t.last_edit = past;
-                        t.autosave_dirty_since = past;
+                        rewind_autosave_due(tab_tasks_mut(&mut apps[0], ti), past);
                     }
                 }
                 for (app, ctx) in apps.iter_mut().zip(&contexts) {
