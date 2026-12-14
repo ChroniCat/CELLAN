@@ -5153,21 +5153,43 @@ fn write_band_rows_streaming(
             .flatten()
             .context("直接样式表缺少单元格样式")
     };
-    let has_row_or_col_styles = !sheet.row_styles.is_empty() || !sheet.col_styles.is_empty();
+    let has_col_styles = !sheet.col_styles.is_empty();
+    let col_style_lut: Vec<Option<u16>> = if has_col_styles {
+        let max_col = sheet
+            .col_styles
+            .keys()
+            .copied()
+            .filter(|&c| c < 16_384)
+            .max()
+            .map_or(0, |c| (c as usize) + 1);
+        let mut lut = vec![None; max_col];
+        for (&c, &sid) in &sheet.col_styles {
+            if let Some(slot) = lut.get_mut(c as usize) {
+                *slot = Some(sid);
+            }
+        }
+        lut
+    } else {
+        Vec::new()
+    };
+    let col_style_of = |col: u32| -> Option<u16> {
+        if !has_col_styles {
+            None
+        } else if let Some(&sid) = col_style_lut.get(col as usize) {
+            sid
+        } else if col >= 16_384 {
+            sheet.col_styles.get(&col).copied()
+        } else {
+            None
+        }
+    };
     let xf_for = |key: CellRef,
                   explicit: Option<u16>,
+                  row_style: Option<u16>,
                   base_page: Option<&std::sync::Arc<crate::store::StylePage>>,
                   nc_page: Option<&std::sync::Arc<crate::store::StylePage>>|
      -> Result<Option<u16>> {
-        let inherited = if !has_row_or_col_styles {
-            None
-        } else {
-            sheet
-                .row_styles
-                .get(&key.row)
-                .or_else(|| sheet.col_styles.get(&key.col))
-                .copied()
-        };
+        let inherited = row_style.or_else(|| col_style_of(key.col));
         if let Some(ctx) = orig_xf {
             if let Some(overrides) = ctx.xf_overrides
                 && let Some(&ov) = overrides.get(&key)
@@ -5217,7 +5239,6 @@ fn write_band_rows_streaming(
         && sheet.hidden_rows.is_empty()
         && sheet.hidden_rows_user.is_empty();
     if plain_grid {
-        let has_col_styles = !sheet.col_styles.is_empty();
         let mut open_row: Option<u32> = None;
         for (key, cell) in sheet.cells().iter_rect_views((r1, 0, r2, u32::MAX)) {
             if open_row != Some(key.row) {
@@ -5239,15 +5260,7 @@ fn write_band_rows_streaming(
                 buf.extend_from_slice(b"\">");
                 open_row = Some(key.row);
             }
-            let xf = if has_col_styles {
-                sheet
-                    .col_styles
-                    .get(&key.col)
-                    .map(|&id| lookup_xf(id))
-                    .transpose()?
-            } else {
-                None
-            };
+            let xf = col_style_of(key.col).map(lookup_xf).transpose()?;
             write_value_buf(buf, sheet, arrays, sst, key, cell, xf, prefix, cm_index, shared, formula_names, None)?;
         }
         if open_row.is_some() {
@@ -5260,6 +5273,7 @@ fn write_band_rows_streaming(
 
     let mut meta = RowMetaCursor::new(sheet, row_xfs, row_levels, r1, r2);
     let has_cell_styles = !sheet.styles.is_empty();
+    let has_row_styles = !sheet.row_styles.is_empty();
     let p1 = r1 / crate::store::PAGE_ROWS;
     let p2 = r2 / crate::store::PAGE_ROWS;
     let mut page_styles: Vec<(CellRef, u16)> = Vec::new();
@@ -5291,6 +5305,11 @@ fn write_band_rows_streaming(
                 break;
             }
             let (ht, hidden, row_xf, row_lv) = meta.take_at(r);
+            let row_style = if has_row_styles {
+                sheet.row_styles.get(&r).copied()
+            } else {
+                None
+            };
             row_entries_buf.clear();
             while cell_it.peek().is_some_and(|(k, _)| k.row == r)
                 || page_styles.get(style_idx).is_some_and(|&(k, _)| k.row == r)
@@ -5338,9 +5357,7 @@ fn write_band_rows_streaming(
                 if cell_opt.is_some()
                     || keep_raw_blank
                     || explicit.is_some_and(|id| {
-                        id != 0
-                            || sheet.row_styles.contains_key(&r)
-                            || sheet.col_styles.contains_key(&col)
+                        id != 0 || row_style.is_some() || col_style_of(col).is_some()
                     })
                 {
                     row_entries_buf.push((key, cell_opt, explicit));
@@ -5355,10 +5372,10 @@ fn write_band_rows_streaming(
                 write_row_open_tag(buf, prefix, r, ht, hidden, row_xf, row_lv, false);
                 for (key, cell_opt, explicit) in row_entries_buf.drain(..) {
                     if let Some(cell) = cell_opt {
-                        let xf = xf_for(key, explicit, base_page, nc_page)?;
+                        let xf = xf_for(key, explicit, row_style, base_page, nc_page)?;
                         write_value_buf(buf, sheet, arrays, sst, key, cell, xf, prefix, cm_index, shared, formula_names, None)?;
                     } else if let Some(id) = explicit {
-                        if let Some(xf) = xf_for(key, Some(id), base_page, nc_page)? {
+                        if let Some(xf) = xf_for(key, Some(id), row_style, base_page, nc_page)? {
                             write_styled_blank_buf(buf, key, xf, prefix);
                         }
                     }
@@ -7140,7 +7157,13 @@ fn row_tag_has_non_r_attrs(open_tag: &str) -> bool {
     false
 }
 
-fn patch_footer_with(
+pub(super) fn verify_xml_document(bytes: &[u8], expected_root: Option<&str>) -> bool {
+    let mut check = XmlCheckState::new_document();
+    check.feed(bytes);
+    check.finish_document(expected_root)
+}
+
+pub(super) fn patch_footer_with(
     root_open_tag: &str,
     footer: &str,
     prefix: &str,
