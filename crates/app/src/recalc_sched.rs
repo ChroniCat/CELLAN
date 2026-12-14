@@ -1010,6 +1010,8 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
     let followup = {
         let ctx = host.ctx_mut();
         let doc_gen_before = *ctx.doc_gen;
+        let was_shared_gen_covered =
+            *ctx.shared_cell_generation == Some((ctx.doc_uid, doc_gen_before));
         let today_serial = ctx.calc.bg_recalc_today_serial.take();
         let follow = match outcome {
             ApplyOutcome::FullySynced => {
@@ -1163,6 +1165,9 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 follow
             }
         };
+        if *ctx.doc_gen != doc_gen_before && was_shared_gen_covered && !ctx.room_lost {
+            *ctx.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
         if post_recalc_save_inflight {
             let gen_bumped = u64::from(*ctx.doc_gen != doc_gen_before);
             if clean_pre_save_match && !ctx.wb.dirty {
@@ -3788,6 +3793,212 @@ mod tests {
             let reopened = sheetcore::xlsx::load(&path).unwrap();
             assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(10.0));
             assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(30.0));
+        }
+    }
+
+    #[test]
+    fn poll_silent_recalc_preserves_guest_shared_cell_generation_and_guards_unconfirmed_local_edits() {
+        // 1. FullySynced arm: Guest with covered `shared_cell_generation` keeps coverage across
+        //    `poll_silent_recalc`'s `doc_gen` bump (fixes Guest InsertRows/formula poisoning).
+        {
+            let mut host = MockRecalcHost::new();
+            host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            host.wb.sheet_mut(0).set(
+                0,
+                1,
+                Cell { value: Value::Number(0.0), formula: Some("=A1*2".into()) },
+            );
+            host.wb.dirty = true;
+            host.doc_gen = 7;
+            host.shared_cell_generation = Some((host.doc_uid, 7));
+
+            let mut calc_wb = host.wb.clone();
+            sheetcore::formula::recalc_all(&mut calc_wb);
+            let revs = vec![host.wb.sheet(0).cell_revision()];
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((
+                host.doc_uid,
+                host.wb_epoch,
+                host.doc_gen,
+                CalculatedSnapshot { revisions: revs, workbook: Box::new(calc_wb) },
+                None,
+            ))
+            .unwrap();
+            host.calc.bg_recalc_rx = Some(rx);
+            host.tasks.needs_full = true;
+
+            poll_silent_recalc(&mut host);
+            assert_eq!(host.doc_gen, 8);
+            assert_eq!(
+                host.shared_cell_generation,
+                Some((host.doc_uid, 8)),
+                "FullySynced poll_silent_recalc must preserve covered Guest shared_cell_generation"
+            );
+            assert_eq!(host.wb.sheet(0).value(0, 1), Value::Number(20.0));
+        }
+
+        // 2. PartialUntaintedAdopted arm: concurrent shared edit during bg_recalc preserves coverage.
+        {
+            let mut host = MockRecalcHost::new();
+            host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+            host.wb.sheet_mut(0).set(
+                0,
+                1,
+                Cell { value: Value::Number(0.0), formula: Some("=A1*2".into()) },
+            );
+            host.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(3.0), formula: None });
+            host.wb.sheet_mut(0).set(
+                1,
+                1,
+                Cell { value: Value::Number(0.0), formula: Some("=A2*3".into()) },
+            );
+            host.calc.deps = Arc::new(sheetcore::formula::deps::Deps::build(&host.wb));
+            host.calc.deps_built = true;
+
+            let revs = vec![host.wb.sheet(0).cell_revision()];
+            let mut calc_wb = host.wb.clone();
+            sheetcore::formula::recalc_all(&mut calc_wb);
+            let gen_at = host.doc_gen;
+
+            // Simulate a concurrent replicated edit on A2 while bg_recalc was in flight.
+            host.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(4.0), formula: None });
+            host.wb.dirty = true;
+            host.doc_gen = 10;
+            host.shared_cell_generation = Some((host.doc_uid, 10));
+            host.calc.bg_recalc_concurrent_edits.push((0, 1, 0));
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((
+                host.doc_uid,
+                host.wb_epoch,
+                gen_at,
+                CalculatedSnapshot { revisions: revs, workbook: Box::new(calc_wb) },
+                None,
+            ))
+            .unwrap();
+            host.calc.bg_recalc_rx = Some(rx);
+
+            poll_silent_recalc(&mut host);
+            assert_eq!(host.doc_gen, 11);
+            assert_eq!(
+                host.shared_cell_generation,
+                Some((host.doc_uid, 11)),
+                "PartialUntaintedAdopted poll_silent_recalc must preserve covered shared_cell_generation"
+            );
+            assert_eq!(host.wb.sheet(0).value(0, 1), Value::Number(10.0));
+            assert_eq!(host.wb.sheet(0).value(1, 1), Value::Number(12.0));
+        }
+
+        // 3. Fallback `_ =>` arm (NeedsFullRecalc on structural/name mismatch): still preserves
+        //    covered shared_cell_generation when it bumps `doc_gen`.
+        {
+            let mut host = MockRecalcHost::new();
+            host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+            let mut calc_wb = host.wb.clone();
+            // Force workbook_invariants_match() == false -> ApplyOutcome::NeedsFullRecalc.
+            calc_wb.date_system = sheetcore::DateSystem::D1904;
+            host.wb.dirty = true;
+            host.doc_gen = 15;
+            host.shared_cell_generation = Some((host.doc_uid, 15));
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((
+                host.doc_uid,
+                host.wb_epoch,
+                14,
+                CalculatedSnapshot {
+                    revisions: vec![host.wb.sheet(0).cell_revision()],
+                    workbook: Box::new(calc_wb),
+                },
+                None,
+            ))
+            .unwrap();
+            host.calc.bg_recalc_rx = Some(rx);
+
+            poll_silent_recalc(&mut host);
+            assert_eq!(host.doc_gen, 16);
+            assert_eq!(
+                host.shared_cell_generation,
+                Some((host.doc_uid, 16)),
+                "fallback poll_silent_recalc must preserve covered shared_cell_generation"
+            );
+        }
+
+        // 4. M10 negative guard: unconfirmed/unshared local edit (shared_cell_generation stale or
+        //    None) MUST NEVER be promoted to covered by `poll_silent_recalc`!
+        for stale_shared in [None, Some((1u64, 19u64))] {
+            let mut host = MockRecalcHost::new();
+            host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(9.0), formula: None });
+            host.wb.sheet_mut(0).set(
+                0,
+                1,
+                Cell { value: Value::Number(0.0), formula: Some("=A1+1".into()) },
+            );
+            host.wb.dirty = true;
+            host.doc_gen = 20;
+            host.shared_cell_generation = stale_shared;
+
+            let mut calc_wb = host.wb.clone();
+            sheetcore::formula::recalc_all(&mut calc_wb);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((
+                host.doc_uid,
+                host.wb_epoch,
+                host.doc_gen,
+                CalculatedSnapshot {
+                    revisions: vec![host.wb.sheet(0).cell_revision()],
+                    workbook: Box::new(calc_wb),
+                },
+                None,
+            ))
+            .unwrap();
+            host.calc.bg_recalc_rx = Some(rx);
+
+            poll_silent_recalc(&mut host);
+            assert_eq!(host.doc_gen, 21);
+            assert_eq!(
+                host.shared_cell_generation, stale_shared,
+                "unshared/unconfirmed local edit must NEVER gain shared_cell_generation via poll_silent_recalc"
+            );
+        }
+
+        // 5. Room-lost negative guard: disconnected Guest must never extend shared_cell_generation.
+        {
+            let mut host = MockRecalcHost::new();
+            host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+            host.wb.sheet_mut(0).set(
+                0,
+                1,
+                Cell { value: Value::Number(0.0), formula: Some("=A1+1".into()) },
+            );
+            host.wb.dirty = true;
+            host.room_lost = true;
+            host.doc_gen = 25;
+            host.shared_cell_generation = Some((host.doc_uid, 25));
+
+            let mut calc_wb = host.wb.clone();
+            sheetcore::formula::recalc_all(&mut calc_wb);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((
+                host.doc_uid,
+                host.wb_epoch,
+                host.doc_gen,
+                CalculatedSnapshot {
+                    revisions: vec![host.wb.sheet(0).cell_revision()],
+                    workbook: Box::new(calc_wb),
+                },
+                None,
+            ))
+            .unwrap();
+            host.calc.bg_recalc_rx = Some(rx);
+
+            poll_silent_recalc(&mut host);
+            assert_eq!(host.doc_gen, 26);
+            assert_eq!(
+                host.shared_cell_generation,
+                Some((host.doc_uid, 25)),
+                "disconnected room_lost Guest must never advance shared_cell_generation"
+            );
         }
     }
 }

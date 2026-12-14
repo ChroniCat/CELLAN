@@ -5,9 +5,45 @@
 use sheetcore::Workbook;
 mod panel;
 pub(crate) use panel::PendingRestore;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Process-local index of `(recovery_dir, doc_uid)` pairs for which this process has
+/// written, queued, or adopted a recovery draft. Lets `retire(None, uid)` skip 5
+/// synchronous `std::fs::remove_file` syscalls on the UI thread on every clean save
+/// when no recovery draft was ever written for `uid` (eliminating 5–13ms NTFS spikes
+/// inside `poll_save` when healthy autosave keeps `recovery_worker == None`).
+static ANY_WRITTEN_RECOVERY_DOC: AtomicBool = AtomicBool::new(false);
+static WRITTEN_RECOVERY_DOCS: LazyLock<Mutex<HashSet<(PathBuf, u64)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+pub(crate) static RETIRE_DISK_REMOVALS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn note_written_recovery_doc(dir: PathBuf, pid: u32, doc_uid: u64) {
+    if pid != std::process::id() {
+        return;
+    }
+    WRITTEN_RECOVERY_DOCS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((dir, doc_uid));
+    ANY_WRITTEN_RECOVERY_DOC.store(true, Ordering::Release);
+}
+
+fn take_written_recovery_doc(dir: &Path, doc_uid: u64) -> bool {
+    if !ANY_WRITTEN_RECOVERY_DOC.load(Ordering::Acquire) {
+        return false;
+    }
+    WRITTEN_RECOVERY_DOCS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(dir.to_path_buf(), doc_uid))
+}
 
 /// 恢复区里的一条可恢复工作簿元数据。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,6 +243,7 @@ fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::Result<()> {
     let dir = recovery_dir();
+    note_written_recovery_doc(dir.clone(), entry.pid, entry.doc_uid);
     sheetcore::backup::timeline::protect_directory(&dir)?;
     let mut entry = entry.clone();
     if entry.original_path.is_none()
@@ -292,7 +329,9 @@ pub fn adopt_draft(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::Re
 }
 
 fn publish_successor(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::Result<()> {
-    sheetcore::backup::timeline::protect_directory(&recovery_dir())?;
+    let dir = recovery_dir();
+    note_written_recovery_doc(dir.clone(), pid, doc_uid);
+    sheetcore::backup::timeline::protect_directory(&dir)?;
     let adopted = RecoveryEntry {
         token: make_token(pid, doc_uid), pid, doc_uid, ..source.clone()
     };
@@ -332,14 +371,26 @@ pub fn remove_recovery(token: &str) {
 
 pub fn remove_for_doc(doc_uid: u64) {
     remove_recovery(&make_token(std::process::id(), doc_uid));
+    let _ = take_written_recovery_doc(&recovery_dir(), doc_uid);
 }
 
 pub fn retire(worker: Option<&RecoveryWorker>, uid: u64) {
-    if let Some(worker) = worker {
-        worker.enqueue_remove(make_token(std::process::id(), uid));
-    } else {
-        remove_for_doc(uid);
+    if !ANY_WRITTEN_RECOVERY_DOC.load(Ordering::Acquire) {
+        return;
     }
+    let dir = recovery_dir();
+    if !take_written_recovery_doc(&dir, uid) {
+        return;
+    }
+    let token = make_token(std::process::id(), uid);
+    if let Some(worker) = worker
+        && worker.enqueue_remove(token.clone())
+    {
+        return;
+    }
+    #[cfg(test)]
+    RETIRE_DISK_REMOVALS.fetch_add(1, Ordering::Relaxed);
+    remove_recovery(&token);
 }
 
 pub fn remove_entry(entry: &RecoveryEntry) {
@@ -458,7 +509,13 @@ impl RecoveryWorker {
     }
 
     pub fn enqueue_save(&self, entry: RecoveryEntry, wb: Workbook, doc_gen: u64) -> bool {
-        self.tx.send(WorkerCmd::Save(entry, wb, doc_gen)).is_ok()
+        let pid = entry.pid;
+        let uid = entry.doc_uid;
+        let sent = self.tx.send(WorkerCmd::Save(entry, wb, doc_gen)).is_ok();
+        if sent {
+            note_written_recovery_doc(recovery_dir(), pid, uid);
+        }
+        sent
     }
 
     pub fn poll_results(&self) -> Vec<RecoveryResult> {
@@ -469,8 +526,8 @@ impl RecoveryWorker {
         out
     }
 
-    pub fn enqueue_remove(&self, token: String) {
-        let _ = self.tx.send(WorkerCmd::Remove(token));
+    pub fn enqueue_remove(&self, token: String) -> bool {
+        self.tx.send(WorkerCmd::Remove(token)).is_ok()
     }
 }
 
@@ -642,5 +699,107 @@ mod tests {
 
         remove_recovery(&entry.token);
         assert!(scan_orphaned_entries().is_empty());
+    }
+
+    #[test]
+    fn retire_skips_disk_syscalls_for_never_written_docs_and_cleans_written_or_adopted_drafts() {
+        use std::time::{Duration, Instant};
+
+        let _env = TestEnv::new("recovery-retire-skip-unwritten");
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            },
+        );
+
+        // 1. Retiring a doc_uid that never wrote or adopted a recovery draft must do ZERO
+        //    synchronous disk removals even when `worker` is `None`.
+        let before = RETIRE_DISK_REMOVALS.load(Ordering::Relaxed);
+        retire(None, 50_001);
+        assert_eq!(
+            RETIRE_DISK_REMOVALS.load(Ordering::Relaxed),
+            before,
+            "never-written doc_uid must skip synchronous fs::remove_file syscalls in retire(None)"
+        );
+
+        // 2. Writing a draft for sibling doc_uid 50_002 still leaves 50_001 syscall-free,
+        //    while retiring 50_002 cleans up its files and resets tracking for subsequent saves.
+        let entry2 = build_entry(50_002, "draft2.xlsx", None, false);
+        write_recovery_snapshot(&entry2, &wb).unwrap();
+        assert!(entry2.snapshot_path().exists() && entry2.meta_path().exists());
+
+        let before2 = RETIRE_DISK_REMOVALS.load(Ordering::Relaxed);
+        retire(None, 50_001);
+        assert_eq!(
+            RETIRE_DISK_REMOVALS.load(Ordering::Relaxed),
+            before2,
+            "unrelated sibling draft must not cause synchronous removal syscalls for doc 50_001"
+        );
+        assert!(entry2.snapshot_path().exists());
+
+        retire(None, 50_002);
+        assert_eq!(RETIRE_DISK_REMOVALS.load(Ordering::Relaxed), before2 + 1);
+        assert!(!entry2.snapshot_path().exists() && !entry2.meta_path().exists());
+
+        // Subsequent clean autosave on 50_002 must again skip disk syscalls.
+        retire(None, 50_002);
+        assert_eq!(RETIRE_DISK_REMOVALS.load(Ordering::Relaxed), before2 + 1);
+
+        // 3. Adopting an orphaned crash draft (`publish_successor` with current pid) into
+        //    doc_uid 50_003 must track it so `retire(None, 50_003)` deletes it cleanly on save.
+        let orphan = RecoveryEntry {
+            token: "rec-0-50003".into(),
+            title: "orphan.xlsx".into(),
+            original_path: None,
+            saved_unix_secs: 1_700_000_000,
+            pid: 0,
+            doc_uid: 50_003,
+            ext: "xlsx".into(),
+        };
+        write_recovery_snapshot(&orphan, &wb).unwrap();
+        adopt_draft(&orphan, std::process::id(), 50_003).unwrap();
+        let adopted_entry = build_entry(50_003, "orphan.xlsx", None, false);
+        assert!(adopted_entry.snapshot_path().exists() && adopted_entry.meta_path().exists());
+
+        let before3 = RETIRE_DISK_REMOVALS.load(Ordering::Relaxed);
+        retire(None, 50_003);
+        assert_eq!(RETIRE_DISK_REMOVALS.load(Ordering::Relaxed), before3 + 1);
+        assert!(!adopted_entry.snapshot_path().exists() && !adopted_entry.meta_path().exists());
+
+        // 4. Draft written via `RecoveryWorker::enqueue_save` is removed both via `retire(Some)`
+        //    and via `retire(None)` fallback if the worker was later dropped/restarted.
+        let worker = RecoveryWorker::new(None);
+        let entry4 = build_entry(50_004, "worker.xlsx", None, false);
+        assert!(worker.enqueue_save(entry4.clone(), wb.clone(), 1));
+        let dl = Instant::now() + Duration::from_secs(10);
+        while worker.poll_results().is_empty() {
+            assert!(Instant::now() < dl, "worker save timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entry4.snapshot_path().exists());
+        retire(Some(&worker), 50_004);
+        let dl2 = Instant::now() + Duration::from_secs(10);
+        while entry4.snapshot_path().exists() {
+            assert!(Instant::now() < dl2, "async worker retire did not remove draft");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Write again via worker, then simulate worker drop -> `retire(None)` must still delete!
+        assert!(worker.enqueue_save(entry4.clone(), wb, 2));
+        let dl3 = Instant::now() + Duration::from_secs(10);
+        while worker.poll_results().is_empty() {
+            assert!(Instant::now() < dl3, "second worker save timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(worker);
+        assert!(entry4.snapshot_path().exists());
+        let before4 = RETIRE_DISK_REMOVALS.load(Ordering::Relaxed);
+        retire(None, 50_004);
+        assert_eq!(RETIRE_DISK_REMOVALS.load(Ordering::Relaxed), before4 + 1);
+        assert!(!entry4.snapshot_path().exists() && !entry4.meta_path().exists());
     }
 }
