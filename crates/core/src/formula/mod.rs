@@ -1424,6 +1424,101 @@ struct XLookupExprConcatSource {
     hash: lookup_cache::Index,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoolPredOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl BoolPredOp {
+    #[inline]
+    fn from_binop(op: BinOp) -> Option<Self> {
+        match op {
+            BinOp::Eq => Some(Self::Eq),
+            BinOp::Ne => Some(Self::Ne),
+            BinOp::Lt => Some(Self::Lt),
+            BinOp::Le => Some(Self::Le),
+            BinOp::Gt => Some(Self::Gt),
+            BinOp::Ge => Some(Self::Ge),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn flip(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
+
+    #[inline]
+    fn eval_cell(self, cell: &FValue, rhs: &FValue) -> Result<bool, ErrKind> {
+        if let FValue::Error(e) = cell {
+            return Err(*e);
+        }
+        if let FValue::Error(e) = rhs {
+            return Err(*e);
+        }
+        let ord = cell.compare(rhs)?;
+        Ok(match self {
+            Self::Eq => ord == std::cmp::Ordering::Equal,
+            Self::Ne => ord != std::cmp::Ordering::Equal,
+            Self::Lt => ord == std::cmp::Ordering::Less,
+            Self::Le => ord != std::cmp::Ordering::Greater,
+            Self::Gt => ord == std::cmp::Ordering::Greater,
+            Self::Ge => ord != std::cmp::Ordering::Less,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct BoolColPred {
+    si: usize,
+    r1: i64,
+    col: i64,
+    op: BoolPredOp,
+    val: FValue,
+}
+
+struct XLookupBoolMulSource {
+    orig_len: usize,
+    eff_len: usize,
+    is_numeric_01: bool,
+    all_error: bool,
+    blank_tail_matches: bool,
+    preds: Vec<BoolColPred>,
+}
+
+enum XLookupBinRetSide {
+    Col(usize, i64, i64, i64),
+    Cell(usize, u32, u32),
+    Lit(FValue),
+}
+
+struct XLookupBinRetSpec {
+    op: BinOp,
+    left: XLookupBinRetSide,
+    right: XLookupBinRetSide,
+}
+
+#[inline]
+fn bool_mul_key_kind(key: &FValue) -> Option<bool> {
+    match key {
+        FValue::Number(n) if *n == 1.0 => Some(true),
+        FValue::Bool(true) => Some(false),
+        _ => None,
+    }
+}
+
 enum LookupInput<'n> {
     Reference(ResolvedRange<'n>),
     Value(Arg),
@@ -1433,6 +1528,7 @@ enum XLookupSource<'n> {
     Range(XLookupRangeSource<'n>),
     Block(XLookupBlockSource),
     ExprConcat(XLookupExprConcatSource),
+    BoolMul(XLookupBoolMulSource),
 }
 
 impl XLookupSource<'_> {
@@ -1442,6 +1538,7 @@ impl XLookupSource<'_> {
             Self::Range(r) => (r.raw_rows, r.raw_cols),
             Self::Block(b) => (b.rows, b.cols),
             Self::ExprConcat(e) => (e.orig_len, 1),
+            Self::BoolMul(bm) => (bm.orig_len, 1),
         }
     }
 
@@ -1450,7 +1547,7 @@ impl XLookupSource<'_> {
         match self {
             Self::Range(r) => r.vertical,
             Self::Block(b) => b.vertical,
-            Self::ExprConcat(_) => true,
+            Self::ExprConcat(_) | Self::BoolMul(_) => true,
         }
     }
 }
@@ -1741,9 +1838,101 @@ impl SheetNameIndex {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ColTransformOp {
+    Trim,
+    Clean,
+    Upper,
+    Lower,
+    Value,
+    Text(String),
+    Left(usize),
+    Right(usize),
+    Mid(usize, usize),
+}
+
+impl ColTransformOp {
+    #[inline]
+    fn apply(&self, ctx: functions::EvalCtx, v: &FValue) -> FValue {
+        match self {
+            Self::Trim => {
+                if let FValue::Text(s) = v {
+                    let bytes = s.as_bytes();
+                    if s.is_ascii()
+                        && bytes.first() != Some(&b' ')
+                        && bytes.last() != Some(&b' ')
+                        && !bytes.windows(2).any(|w| w == b"  ")
+                    {
+                        return v.clone();
+                    }
+                }
+                functions::call_id_in(ctx, FuncId::Trim, "TRIM", &[Arg::Val(v.clone())])
+            }
+            Self::Clean => {
+                if let FValue::Text(s) = v
+                    && !s
+                        .chars()
+                        .any(|c| matches!(c, '\u{0000}'..='\u{001F}' | '\u{0080}'..='\u{009F}'))
+                {
+                    return v.clone();
+                }
+                functions::call_id_in(ctx, FuncId::Other, "CLEAN", &[Arg::Val(v.clone())])
+            }
+            Self::Upper => {
+                functions::call_id_in(ctx, FuncId::Upper, "UPPER", &[Arg::Val(v.clone())])
+            }
+            Self::Lower => {
+                functions::call_id_in(ctx, FuncId::Lower, "LOWER", &[Arg::Val(v.clone())])
+            }
+            Self::Value => {
+                functions::call_id_in(ctx, FuncId::Value, "VALUE", &[Arg::Val(v.clone())])
+            }
+            Self::Text(fmt) => functions::call_id_in(
+                ctx,
+                FuncId::Text,
+                "TEXT",
+                &[Arg::Val(v.clone()), Arg::Val(FValue::Text(fmt.as_str().into()))],
+            ),
+            Self::Left(n) => functions::call_id_in(
+                ctx,
+                FuncId::Left,
+                "LEFT",
+                &[Arg::Val(v.clone()), Arg::Val(FValue::number(*n as f64))],
+            ),
+            Self::Right(n) => functions::call_id_in(
+                ctx,
+                FuncId::Right,
+                "RIGHT",
+                &[Arg::Val(v.clone()), Arg::Val(FValue::number(*n as f64))],
+            ),
+            Self::Mid(start, len) => functions::call_id_in(
+                ctx,
+                FuncId::Mid,
+                "MID",
+                &[
+                    Arg::Val(v.clone()),
+                    Arg::Val(FValue::number(*start as f64)),
+                    Arg::Val(FValue::number(*len as f64)),
+                ],
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ExprColTerm {
     Col(RangeKey),
+    Transformed(ColTransformOp, RangeKey),
     Lit(String),
+}
+
+impl ExprColTerm {
+    #[inline]
+    fn range_key(&self) -> Option<RangeKey> {
+        match self {
+            Self::Col(rk) | Self::Transformed(_, rk) => Some(*rk),
+            Self::Lit(_) => None,
+        }
+    }
 }
 
 type ExprLookupKey = Vec<ExprColTerm>;
@@ -2174,7 +2363,7 @@ impl SharedCalcCaches {
                 g.wildcard_hits.retain(|(rk, _, _), _| !touches_range(rk));
                 g.expr_lookups.retain(|terms, _| {
                     !terms.iter().any(|t| match t {
-                        ExprColTerm::Col(rk) => touches_range(rk),
+                        ExprColTerm::Col(rk) | ExprColTerm::Transformed(_, rk) => touches_range(rk),
                         ExprColTerm::Lit(_) => false,
                     })
                 });
@@ -2641,6 +2830,9 @@ pub struct Calc<'a> {
     /// formula-readiness cache, and per-key running prefix-sum cache.
     expanding_cond_ends: FxHashMap<(usize, i64, i64), Option<i64>>,
     expanding_cond_ready: FxHashMap<(usize, i64, i64, i64), bool>,
+    /// Expanding/sliding exact lookup (`=XLOOKUP(A2,$A$1:A1,...)`, `=VLOOKUP(A2,$A$1:B1,2,0)`,
+    /// `=MATCH(A2,$A$1:A1,0)`) column tracker: `Some((r1, r2))` after first span, `None` once confirmed varying.
+    expanding_lookup_ranges: FxHashMap<(usize, i64), Option<(i64, i64)>>,
     expanding_sumif_prefixes: FxHashMap<(RangeKey, RangeKey, CritCacheKey), Vec<f64>>,
     expanding_sumif_floats: usize,
     /// Per-recalc cached pivot source column scans for `GETPIVOTDATA`.
@@ -2900,6 +3092,7 @@ impl<'a> Calc<'a> {
             prefix_values: 0,
             expanding_cond_ends: FxHashMap::default(),
             expanding_cond_ready: FxHashMap::default(),
+            expanding_lookup_ranges: FxHashMap::default(),
             expanding_sumif_prefixes: FxHashMap::default(),
             expanding_sumif_floats: 0,
             pivot_src_col_scans: FxHashMap::default(),
@@ -6747,11 +6940,17 @@ impl<'a> Calc<'a> {
                     {
                         return v;
                     }
-                    if id == FuncId::Match
-                        && let Some(v) =
+                    if id == FuncId::Match {
+                        if let Some(v) =
                             self.try_eval_match_expr_concat(&key_val, &nodes[1], nodes, si)
-                    {
-                        return v;
+                        {
+                            return v;
+                        }
+                        if let Some(v) =
+                            self.try_eval_match_bool_mul(&key_val, &nodes[1], nodes, si)
+                        {
+                            return v;
+                        }
                     }
                     return self.call_generic_id(id, name.as_str(), nodes, si);
                 };
@@ -7997,15 +8196,32 @@ impl<'a> Calc<'a> {
                         }
                     }
                 } else {
-                    if exact_hash.is_none() {
-                        let built = if let Some((li, slot)) = ext_target {
-                            this.ext_lookup_hash_coords(li, slot, sr1, sc1, sr2, sc2, vertical)
-                        } else {
-                            this.lookup_hash_coords(idx, sr1, sc1, sr2, sc2, vertical)
-                        };
-                        exact_hash = Some(built);
+                    if vertical
+                        && ext_target.is_none()
+                        && sc1 == sc2
+                        && exact_hash.is_none()
+                        && let Some(hit) = this.try_expanding_exact_lookup(
+                            idx,
+                            sr1,
+                            sc1,
+                            sr2,
+                            eff_key.as_ref(),
+                            true,
+                            false,
+                        )
+                    {
+                        hit
+                    } else {
+                        if exact_hash.is_none() {
+                            let built = if let Some((li, slot)) = ext_target {
+                                this.ext_lookup_hash_coords(li, slot, sr1, sc1, sr2, sc2, vertical)
+                            } else {
+                                this.lookup_hash_coords(idx, sr1, sc1, sr2, sc2, vertical)
+                            };
+                            exact_hash = Some(built);
+                        }
+                        exact_hash.as_ref().unwrap().get_first_legacy(eff_key.as_ref())
                     }
-                    exact_hash.as_ref().unwrap().get_first_legacy(eff_key.as_ref())
                 };
                 match best {
                     Some(i) => {
@@ -8147,6 +8363,24 @@ impl<'a> Calc<'a> {
             let has_wildcard =
                 matches!(eff_key.as_ref(), FValue::Text(t) if functions::is_wildcard(t));
             if mode == 0.0 && !has_wildcard {
+                if vertical
+                    && ext_target.is_none()
+                    && lc1 == eff_lc2
+                    && exact_hash.is_none()
+                    && let Some(hit) = this.try_expanding_exact_lookup(
+                        idx,
+                        lr1,
+                        lc1,
+                        eff_lr2,
+                        eff_key.as_ref(),
+                        true,
+                        false,
+                    )
+                {
+                    return hit
+                        .map(|i| FValue::number((i + 1) as f64))
+                        .unwrap_or(FValue::Error(ErrKind::Na));
+                }
                 if exact_hash.is_none() {
                     let built = if let Some((li, slot)) = ext_target {
                         this.ext_lookup_hash_coords(li, slot, lr1, lc1, lr2, lc2, vertical)
@@ -8367,6 +8601,7 @@ impl<'a> Calc<'a> {
         has_empty_key: bool,
         match_mode: i64,
         search_mode: i64,
+        bool_mul_key: Option<bool>,
     ) -> Result<XLookupSource<'n>, ErrKind> {
         if is_3d_ref_node(node) {
             return Err(ErrKind::Value);
@@ -8376,6 +8611,9 @@ impl<'a> Calc<'a> {
             && matches!(node, Node::Binary(BinOp::Concat, ..) | Node::Func(..))
             && let Some((terms, orig_len, eff_len)) = self.try_extract_concat_lookup_terms(node, si)
         {
+            if self.requested.is_some() {
+                return Err(ErrKind::Ref);
+            }
             let hash = self.build_expr_concat_lookup_index(&terms, eff_len);
             if self.requested.is_some() {
                 return Err(ErrKind::Ref);
@@ -8385,6 +8623,24 @@ impl<'a> Calc<'a> {
                 eff_len,
                 hash,
             }));
+        }
+        if self.requested.is_some() {
+            return Err(ErrKind::Ref);
+        }
+        if match_mode == 0
+            && (search_mode == 1 || search_mode == -1)
+            && let Some(want_numeric_01) = bool_mul_key
+            && let Some(bm) = self.try_extract_bool_mul_preds(node, si)
+        {
+            if self.requested.is_some() {
+                return Err(ErrKind::Ref);
+            }
+            if bm.is_numeric_01 == want_numeric_01 {
+                return Ok(XLookupSource::BoolMul(bm));
+            }
+        }
+        if self.requested.is_some() {
+            return Err(ErrKind::Ref);
         }
         let input = self.lookup_input(node, si)?;
         if let LookupInput::Reference(lr) = input {
@@ -8550,6 +8806,22 @@ impl<'a> Calc<'a> {
                 }
 
                 if match_mode == 0 && (search_mode == 1 || search_mode == -1) {
+                    if r.vertical
+                        && r.ext_target.is_none()
+                        && r.lc1 == r.eff_lc2
+                        && r.hash.is_none()
+                        && let Some(hit) = self.try_expanding_exact_lookup(
+                            r.idx,
+                            r.lr1,
+                            r.lc1,
+                            r.eff_lr2,
+                            key,
+                            false,
+                            search_mode == -1,
+                        )
+                    {
+                        return Ok(hit);
+                    }
                     if r.hash.is_none() {
                         let built = if let Some((li, slot)) = r.ext_target {
                             self.ext_lookup_hash_coords(
@@ -8615,9 +8887,7 @@ impl<'a> Calc<'a> {
                                         r.idx, r.lr1, r.lc1, r.eff_lr2, r.eff_lc2, r.vertical,
                                     ));
                                 }
-                                if let Some(ref ix) = r.hash
-                                    && ix.text_key_count().saturating_mul(2) <= r.eff_len
-                                {
+                                if let Some(ref ix) = r.hash {
                                     let hit = ix.find_wildcard(pat, reverse);
                                     if let Some(shared) = self.shared {
                                         shared.put_wildcard_hit(wkey, hit);
@@ -8666,7 +8936,9 @@ impl<'a> Calc<'a> {
                             &sc.data,
                             sc.len,
                             1,
-                            pos.as_deref().map(Vec::as_slice),
+                            functions::XLookupPositions::from_precomputed(
+                                pos.as_deref().map(Vec::as_slice),
+                            ),
                             key,
                             0,
                             2,
@@ -8679,7 +8951,9 @@ impl<'a> Calc<'a> {
                             &sc.data,
                             sc.len,
                             1,
-                            pos.as_deref().map(Vec::as_slice),
+                            functions::XLookupPositions::from_precomputed(
+                                pos.as_deref().map(Vec::as_slice),
+                            ),
                             key,
                             match_mode,
                             search_mode,
@@ -8738,8 +9012,8 @@ impl<'a> Calc<'a> {
                 }
                 let n = if r.vertical { rows } else { cols };
                 let stride = if r.vertical { cols } else { 1 };
-                let pos = if search_mode.abs() == 2 {
-                    if let Some(ref cached) = r.approx_pos {
+                let pos_arc = if search_mode.abs() == 2 {
+                    let cached_pos = if let Some(ref cached) = r.approx_pos {
                         cached.0.clone()
                     } else {
                         let built = if r.ext_target.is_none() {
@@ -8758,9 +9032,16 @@ impl<'a> Calc<'a> {
                         let p = built.0.clone();
                         r.approx_pos = Some(built);
                         p
-                    }
+                    };
+                    Some(cached_pos)
                 } else {
                     None
+                };
+                let x_pos = match &pos_arc {
+                    Some(p) => functions::XLookupPositions::from_precomputed(
+                        p.as_deref().map(Vec::as_slice),
+                    ),
+                    None => functions::XLookupPositions::Uncomputed,
                 };
 
                 if cropped && matches!(key, FValue::Empty) && search_mode == 2 {
@@ -8768,7 +9049,7 @@ impl<'a> Calc<'a> {
                         &data,
                         n,
                         stride,
-                        pos.as_deref().map(Vec::as_slice),
+                        x_pos,
                         key,
                         0,
                         2,
@@ -8799,7 +9080,7 @@ impl<'a> Calc<'a> {
                         &data,
                         n,
                         stride,
-                        pos.as_deref().map(Vec::as_slice),
+                        x_pos,
                         key,
                         match_mode,
                         search_mode,
@@ -8841,15 +9122,17 @@ impl<'a> Calc<'a> {
                         ix.get_first_fvalue(key)
                     });
                 }
-                let pos = if search_mode.abs() == 2 {
+                let x_pos = if search_mode.abs() == 2 {
                     if b.approx_pos.is_none() {
                         b.approx_pos = Some(functions::LookupKind::AnyNonError.positions(&b.data, n, 1));
                     }
-                    b.approx_pos.as_ref().and_then(|p| p.as_deref())
+                    functions::XLookupPositions::from_precomputed(
+                        b.approx_pos.as_ref().and_then(|p| p.as_deref()),
+                    )
                 } else {
-                    None
+                    functions::XLookupPositions::Uncomputed
                 };
-                functions::xlookup_search(&b.data, n, 1, pos, key, match_mode, search_mode)
+                functions::xlookup_search(&b.data, n, 1, x_pos, key, match_mode, search_mode)
             }
             XLookupSource::ExprConcat(e) => {
                 let reverse = search_mode == -1;
@@ -8884,6 +9167,7 @@ impl<'a> Calc<'a> {
                 }
                 Ok(hit)
             }
+            XLookupSource::BoolMul(bm) => self.eval_bool_mul_find(bm, search_mode == -1),
         }
     }
 
@@ -8957,6 +9241,7 @@ impl<'a> Calc<'a> {
                 has_empty_key,
                 prep_mm,
                 prep_sm,
+                None,
             ) {
                 Ok(s) => s,
                 Err(e) => return FValue::Error(e),
@@ -9015,6 +9300,7 @@ impl<'a> Calc<'a> {
             has_empty_key,
             match_mode,
             search_mode,
+            bool_mul_key_kind(&key),
         ) {
             Ok(s) => s,
             Err(e) => return FValue::Error(e),
@@ -9056,7 +9342,14 @@ impl<'a> Calc<'a> {
             None => matches!(scalar_key, Some(FValue::Empty)),
         };
 
-        let mut src = match self.prepare_xlookup_source(&nodes[1], si, has_empty_key, match_mode, search_mode) {
+        let mut src = match self.prepare_xlookup_source(
+            &nodes[1],
+            si,
+            has_empty_key,
+            match_mode,
+            search_mode,
+            scalar_key.as_ref().and_then(bool_mul_key_kind),
+        ) {
             Ok(s) => s,
             Err(e) => return FValue::Error(e),
         };
@@ -9070,6 +9363,26 @@ impl<'a> Calc<'a> {
             || (l_rows == 1
                 && matches!(src, XLookupSource::Block(_))
                 && self.node_has_full_axis(&nodes[1], false));
+
+        if key_arr.is_none()
+            && reference.is_none()
+            && vertical
+            && let Some(spec) =
+                self.try_xlookup_binary_return_spec(&nodes[2], si, l_rows, lookup_full_col)
+        {
+            let key = scalar_key.unwrap();
+            let hit = match self.xlookup_find_one(&mut src, &key, match_mode, search_mode, false) {
+                Ok(h) => h,
+                Err(e) => return FValue::Error(e),
+            };
+            let Some(i) = hit else {
+                return match nodes.get(3) {
+                    Some(n) if !matches!(n, Node::Empty) => self.eval_return_node(n, si, None),
+                    _ => FValue::Error(ErrKind::Na),
+                };
+            };
+            return self.eval_xlookup_binary_return_row(&spec, i);
+        }
 
         let check_ret_dims = |ret_rows: usize, ret_cols: usize| -> Result<bool, ErrKind> {
             let dims_ok = if l_rows == 1 && l_cols == 1 {
@@ -9254,6 +9567,19 @@ impl<'a> Calc<'a> {
                     };
                     return self.cell_value(ridx, tr as u32, rc1 as u32).scalar();
                 }
+                if !ret_ext && (rc2 - rc1) <= 32 {
+                    let ridx = match self.sheet_index(ret_r.sheet.as_deref(), si) {
+                        Ok(s) => s,
+                        Err(e) => return FValue::Error(e),
+                    };
+                    let cols = (rc2 - rc1 + 1) as usize;
+                    let mut vals = Vec::with_capacity(cols);
+                    for col in rc1..=rc2 {
+                        vals.push(self.cell_value(ridx, tr as u32, col as u32).scalar());
+                    }
+                    self.range_reads += cols;
+                    return FValue::Array(std::sync::Arc::new(value::Array::new(1, cols, vals)));
+                }
                 let res = if ret_ext {
                     self.link_range_coords(ret_r.book.as_deref(), ret_r.sheet.as_deref(), tr, rc1, tr, rc2)
                 } else {
@@ -9289,6 +9615,19 @@ impl<'a> Calc<'a> {
                         Err(e) => return FValue::Error(e),
                     };
                     return self.cell_value(ridx, rr1 as u32, tc as u32).scalar();
+                }
+                if !ret_ext && (rr2 - rr1) <= 32 {
+                    let ridx = match self.sheet_index(ret_r.sheet.as_deref(), si) {
+                        Ok(s) => s,
+                        Err(e) => return FValue::Error(e),
+                    };
+                    let rows = (rr2 - rr1 + 1) as usize;
+                    let mut vals = Vec::with_capacity(rows);
+                    for row in rr1..=rr2 {
+                        vals.push(self.cell_value(ridx, row as u32, tc as u32).scalar());
+                    }
+                    self.range_reads += rows;
+                    return FValue::Array(std::sync::Arc::new(value::Array::new(rows, 1, vals)));
                 }
                 let res = if ret_ext {
                     self.link_range_coords(ret_r.book.as_deref(), ret_r.sheet.as_deref(), rr1, tc, rr2, tc)
@@ -9404,8 +9743,14 @@ impl<'a> Calc<'a> {
             return Err(e);
         }
         let has_empty_key = matches!(key, FValue::Empty);
-        let mut src =
-            self.prepare_xlookup_source(&fargs[1], si, has_empty_key, match_mode, search_mode)?;
+        let mut src = self.prepare_xlookup_source(
+            &fargs[1],
+            si,
+            has_empty_key,
+            match_mode,
+            search_mode,
+            bool_mul_key_kind(&key),
+        )?;
         let (l_rows, l_cols) = src.dims();
         let vertical = src.vertical();
         let lookup_full_col = (l_rows == 1_048_576 && l_cols == 1)
@@ -11422,22 +11767,148 @@ impl<'a> Calc<'a> {
         ready
     }
 
-    /// Extract concat terms & effective row height for `A:A&B:B` / `A1:A100&"-"&B1:B100`
-    /// lookup expressions used by `XLOOKUP`, `XMATCH`, and `MATCH(..., 0)`.
+    /// Fast O(log k) subrange exact lookup for expanding/sliding vertical lookups such as
+    /// `=XLOOKUP(A2, $A$1:A1, $B$1:B1, "NEW", 0, -1)`, `=VLOOKUP(A2, $A$1:B1, 2, FALSE)`,
+    /// and `=MATCH(A2, $A$1:A1, 0)`.
+    ///
+    /// After observing two distinct `(r1, r2)` spans on the same `(si, col)`, promotes to a single
+    /// shared full-column `LookupMap` over `0..=col_max_row` (when all formulas in the column are
+    /// ready, avoiding cycles) and answers every subrange query via binary search on `Positions`.
+    fn try_expanding_exact_lookup(
+        &mut self,
+        si: usize,
+        r1: i64,
+        col: i64,
+        r2: i64,
+        key: &FValue,
+        legacy: bool,
+        reverse: bool,
+    ) -> Option<Option<usize>> {
+        if r1 < 0 || col < 0 || r2 < r1 || r2 > 1_048_575 {
+            return None;
+        }
+        let col_key = (si, col);
+        match self.expanding_lookup_ranges.get(&col_key).copied() {
+            Some(None) => {}
+            Some(Some(prev)) if prev != (r1, r2) => {
+                self.expanding_lookup_ranges.insert(col_key, None);
+            }
+            Some(Some(_)) => return None,
+            None => {
+                if self.expanding_lookup_ranges.len() >= 1024 {
+                    self.expanding_lookup_ranges.clear();
+                }
+                self.expanding_lookup_ranges.insert(col_key, Some((r1, r2)));
+                return None;
+            }
+        }
+        let cm = self.col_max_row(si, col as u32) as i64;
+        if cm < 64 {
+            return None;
+        }
+        let full_r2 = cm.min(1_048_575);
+        if !self.col_range_ready_for_expanding_cond(si, 0, full_r2, col) {
+            return None;
+        }
+        let ix = self.lookup_hash_coords(si, 0, col, full_r2, col, true);
+        if self.requested.is_some() || self.aborted {
+            return None;
+        }
+        if r1 > full_r2 {
+            if !legacy && matches!(key, FValue::Empty) {
+                return Some(Some(if reverse { (r2 - r1) as usize } else { 0 }));
+            }
+            return Some(None);
+        }
+        let min_pos = r1 as u32;
+        let max_pos = r2.min(full_r2) as u32;
+        if legacy {
+            return Some(
+                ix.get_legacy_in_range(key, min_pos, max_pos, reverse)
+                    .map(|abs| abs - r1 as usize),
+            );
+        }
+        if matches!(key, FValue::Empty) {
+            if reverse && r2 > full_r2 {
+                return Some(Some((r2 - r1) as usize));
+            }
+            let Some((first_b, last_b)) = ix.get_empty_bounds() else {
+                // Zero blank cells inside `0..=full_r2`
+                if !reverse && r2 > full_r2 {
+                    return Some(Some((full_r2 + 1 - r1) as usize));
+                }
+                return Some(None);
+            };
+            let fb = first_b as u32;
+            let lb = last_b as u32;
+            if max_pos < fb || min_pos > lb {
+                if !reverse && r2 > full_r2 {
+                    return Some(Some((full_r2 + 1 - r1) as usize));
+                }
+                return Some(None);
+            }
+            if !reverse && fb >= min_pos && fb <= max_pos {
+                return Some(Some((fb - min_pos) as usize));
+            }
+            if reverse && lb >= min_pos && lb <= max_pos {
+                return Some(Some((lb - min_pos) as usize));
+            }
+            let sh = &self.wb.sheets[si];
+            let lo = min_pos.max(fb);
+            let hi = max_pos.min(lb);
+            if reverse {
+                for row in (lo..=hi).rev() {
+                    let blank = match sh.get_view(row, col as u32) {
+                        None => true,
+                        Some(cv) => !cv.has_formula() && matches!(cv.value().as_ref(), crate::Value::Empty),
+                    };
+                    if blank {
+                        return Some(Some((row - min_pos) as usize));
+                    }
+                }
+                return Some(None);
+            } else {
+                for row in lo..=hi {
+                    let blank = match sh.get_view(row, col as u32) {
+                        None => true,
+                        Some(cv) => !cv.has_formula() && matches!(cv.value().as_ref(), crate::Value::Empty),
+                    };
+                    if blank {
+                        return Some(Some((row - min_pos) as usize));
+                    }
+                }
+                if r2 > full_r2 {
+                    return Some(Some((full_r2 + 1 - r1) as usize));
+                }
+                return Some(None);
+            }
+        }
+        ix.get_modern_in_range(key, min_pos, max_pos, reverse)
+            .map(|hit| hit.map(|abs| abs - r1 as usize))
+    }
+
+    /// Extract concat or single-column transform terms & effective row height for
+    /// `A:A&B:B`, `A1:A100&"-"&B1:B100`, `TRIM(A:A)`, `UPPER(A:A)&"-"&LEFT(B:B,3)`, etc.
+    /// used by `XLOOKUP`, `XMATCH`, and `MATCH(..., 0)`.
     fn try_extract_concat_lookup_terms(
         &mut self,
         node: &Node,
         si: usize,
     ) -> Option<(Vec<ExprColTerm>, usize, usize)> {
         let mut terms = Vec::new();
-        if !self.collect_concat_terms(node, si, &mut terms) || terms.len() < 2 {
+        if !self.collect_concat_terms(node, si, &mut terms) {
+            return None;
+        }
+        let ok_shape = terms.len() >= 2
+            || (terms.len() == 1 && matches!(terms[0], ExprColTerm::Transformed(..)));
+        if !ok_shape {
             return None;
         }
         let mut orig_len = 1usize;
         let mut has_multi_row = false;
         for t in &terms {
-            if let ExprColTerm::Col((_, r1, _, r2, _)) = t {
-                let th = (*r2 - *r1 + 1) as usize;
+            if let Some((_, r1, _, r2, _)) = t.range_key() {
+                let th = (r2 - r1 + 1) as usize;
                 if th > 1 {
                     if has_multi_row && orig_len != th {
                         return None;
@@ -11452,18 +11923,491 @@ impl<'a> Calc<'a> {
         }
         let mut max_off: usize = 0;
         for t in &terms {
-            if let ExprColTerm::Col((t_si, r1, c1, r2, _)) = t
-                && *r2 > *r1
+            if let Some((t_si, r1, c1, r2, _)) = t.range_key()
+                && r2 > r1
             {
-                let cm = self.col_max_row(*t_si, *c1 as u32) as i64;
-                if cm >= *r1 {
-                    max_off = max_off.max((cm.min(*r2) - *r1) as usize);
+                let cm = self.col_max_row(t_si, c1 as u32) as i64;
+                if cm >= r1 {
+                    max_off = max_off.max((cm.min(r2) - r1) as usize);
                 }
             }
         }
-        // Keep 1 prototype blank row past `max_off` so blank-row keys (`""`, `"-"`) still match.
+        // Keep 1 prototype blank row past `max_off` so blank-row keys (`""`, `"-"`, `0`) still match.
         let eff_len = (max_off + 2).min(orig_len).max(1);
         Some((terms, orig_len, eff_len))
+    }
+
+    /// Structural extraction (zero speculative eval before shape validation) for boolean
+    /// multiplication lookup predicates: `(A:A=x)*(B:B=y)`, `--(A:A=x)`, `(A:A=x)*(B:B>10)`,
+    /// and single comparisons `A:A=x` (used by `XLOOKUP`, `XMATCH`, `MATCH(...,0)`, `LOOKUP(1,0/...)`).
+    fn try_extract_bool_mul_preds(
+        &mut self,
+        node: &Node,
+        si: usize,
+    ) -> Option<XLookupBoolMulSource> {
+        struct RawPred<'n> {
+            si: usize,
+            r1: i64,
+            r2: i64,
+            col: i64,
+            op: BoolPredOp,
+            rhs: &'n Node,
+        }
+
+        fn resolve_local_1col(calc: &Calc<'_>, node: &Node, si: usize) -> Option<(usize, i64, i64, i64)> {
+            let rr = calc.resolve_range_node(node, si)?;
+            if rr.is_ext() || rr.sheet2.is_some() {
+                return None;
+            }
+            let t_si = calc.sheet_index(rr.sheet.as_deref(), si).ok()?;
+            let (r1, c1, r2, c2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+            if r1 < 0 || c1 < 0 || c1 != c2 || r2 <= r1 {
+                return None;
+            }
+            Some((t_si, r1, r2, c1))
+        }
+
+        fn is_multi_cell_ref(calc: &Calc<'_>, node: &Node, si: usize) -> bool {
+            if let Some(rr) = calc.resolve_range_node(node, si) {
+                rr.r2() > rr.r1() || rr.c2() > rr.c1()
+            } else {
+                false
+            }
+        }
+
+        fn collect_raw<'n>(
+            calc: &Calc<'_>,
+            node: &'n Node,
+            si: usize,
+            out: &mut Vec<RawPred<'n>>,
+            numeric_01: &mut bool,
+        ) -> bool {
+            match node {
+                Node::Unary(true, inner) => {
+                    if let Node::Unary(true, inner2) = inner.as_ref() {
+                        *numeric_01 = true;
+                        collect_raw(calc, inner2, si, out, numeric_01)
+                    } else {
+                        false
+                    }
+                }
+                Node::Binary(BinOp::Mul, l, r) => {
+                    *numeric_01 = true;
+                    collect_raw(calc, l, si, out, numeric_01)
+                        && collect_raw(calc, r, si, out, numeric_01)
+                }
+                Node::Func(f, items)
+                    if f.id() == FuncId::InternalBinChain
+                        && items.len() >= 3
+                        && items.len() % 2 == 1 =>
+                {
+                    *numeric_01 = true;
+                    if !collect_raw(calc, &items[0], si, out, numeric_01) {
+                        return false;
+                    }
+                    let mut i = 1usize;
+                    while i + 1 < items.len() {
+                        if binop_from_node(&items[i]) != Some(BinOp::Mul) {
+                            return false;
+                        }
+                        if !collect_raw(calc, &items[i + 1], si, out, numeric_01) {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    true
+                }
+                Node::Binary(op, l, r) => {
+                    let Some(pred_op) = BoolPredOp::from_binop(*op) else {
+                        return false;
+                    };
+                    if let Some((t_si, r1, r2, col)) = resolve_local_1col(calc, l, si) {
+                        if is_multi_cell_ref(calc, r, si) {
+                            return false;
+                        }
+                        out.push(RawPred {
+                            si: t_si,
+                            r1,
+                            r2,
+                            col,
+                            op: pred_op,
+                            rhs: r,
+                        });
+                        true
+                    } else if let Some((t_si, r1, r2, col)) = resolve_local_1col(calc, r, si) {
+                        if is_multi_cell_ref(calc, l, si) {
+                            return false;
+                        }
+                        out.push(RawPred {
+                            si: t_si,
+                            r1,
+                            r2,
+                            col,
+                            op: pred_op.flip(),
+                            rhs: l,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+
+        let mut raw = Vec::new();
+        let mut is_numeric_01 = false;
+        if !collect_raw(self, node, si, &mut raw, &mut is_numeric_01) || raw.is_empty() {
+            return None;
+        }
+        let orig_len = (raw[0].r2 - raw[0].r1 + 1) as usize;
+        if orig_len < 32 {
+            return None;
+        }
+        for rp in &raw[1..] {
+            if (rp.r2 - rp.r1 + 1) as usize != orig_len {
+                return None;
+            }
+        }
+
+        let mut preds = Vec::with_capacity(raw.len());
+        let mut all_error = false;
+        let mut blank_tail_matches = true;
+        let mut max_off: usize = 0;
+        for rp in raw {
+            let rv = self.eval_node(rp.rhs, si);
+            if self.requested.is_some() {
+                return None;
+            }
+            if matches!(rv, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+                return None;
+            }
+            let val = rv.scalar();
+            if matches!(val, FValue::Error(_)) {
+                all_error = true;
+                blank_tail_matches = false;
+            } else if blank_tail_matches
+                && !matches!(rp.op.eval_cell(&FValue::Empty, &val), Ok(true))
+            {
+                blank_tail_matches = false;
+            }
+            let cm = self.col_max_row(rp.si, rp.col as u32) as i64;
+            if cm >= rp.r1 {
+                max_off = max_off.max((cm.min(rp.r2) - rp.r1) as usize);
+            }
+            preds.push(BoolColPred {
+                si: rp.si,
+                r1: rp.r1,
+                col: rp.col,
+                op: rp.op,
+                val,
+            });
+        }
+        let eff_len = (max_off + 1).max(256).min(orig_len);
+        Some(XLookupBoolMulSource {
+            orig_len,
+            eff_len,
+            is_numeric_01,
+            all_error,
+            blank_tail_matches,
+            preds,
+        })
+    }
+
+    /// Execute indexed multi-criteria boolean-multiplication lookup (`XLOOKUP`/`XMATCH`/`MATCH`/`LOOKUP`):
+    /// selects the most selective non-empty `Eq` predicate as the hash-index driver, verifies remaining
+    /// predicates directly on candidate rows, and falls back to a zero-alloc short-circuit row scan
+    /// when no non-empty `Eq` driver is available.
+    fn eval_bool_mul_find(
+        &mut self,
+        bm: &XLookupBoolMulSource,
+        reverse: bool,
+    ) -> Result<Option<usize>, ErrKind> {
+        if bm.all_error || bm.orig_len == 0 {
+            return Ok(None);
+        }
+        if reverse && bm.eff_len < bm.orig_len && bm.blank_tail_matches {
+            return Ok(Some(bm.orig_len - 1));
+        }
+
+        // 1. Choose the most selective non-empty `Eq` predicate as candidate driver.
+        let mut best_driver: Option<(usize, lookup_cache::Index, usize)> = None;
+        for (idx, p) in bm.preds.iter().enumerate() {
+            if p.op != BoolPredOp::Eq {
+                continue;
+            }
+            let eff_r2 = p.r1 + bm.eff_len as i64 - 1;
+            if self.grid_key_coords(p.si, p.r1, p.col, eff_r2, p.col).is_none() {
+                continue;
+            }
+            let ix = self.lookup_hash_coords(p.si, p.r1, p.col, eff_r2, p.col, true);
+            if self.requested.is_some() {
+                return Err(ErrKind::Ref);
+            }
+            let mut buckets = Vec::new();
+            let mut matches_empty = false;
+            if !ix.collect_eq_positions(&p.val, &mut buckets, &mut matches_empty) || matches_empty {
+                continue;
+            }
+            let cnt: usize = buckets.iter().map(|b| b.len()).sum();
+            if cnt == 0 {
+                // This predicate never matches in `0..bm.eff_len` and never matches blank tail.
+                return Ok(None);
+            }
+            let better = best_driver.as_ref().is_none_or(|&(_, _, best_cnt)| cnt < best_cnt);
+            if better {
+                best_driver = Some((idx, ix, cnt));
+                if cnt <= 4 {
+                    break;
+                }
+            }
+        }
+
+        // 2. Verify candidates from the chosen `Eq` driver (zero heap allocation in the common 1-bucket case).
+        if let Some((driver_idx, driver_ix, _)) = best_driver {
+            let mut buckets = Vec::new();
+            let mut matches_empty = false;
+            let ok = driver_ix.collect_eq_positions(
+                &bm.preds[driver_idx].val,
+                &mut buckets,
+                &mut matches_empty,
+            );
+            debug_assert!(ok && !matches_empty);
+            let verify_row = |this: &mut Self, off: usize| -> Result<bool, ErrKind> {
+                for (j, pj) in bm.preds.iter().enumerate() {
+                    if j == driver_idx {
+                        continue;
+                    }
+                    let cv = this
+                        .cell_value(pj.si, (pj.r1 + off as i64) as u32, pj.col as u32)
+                        .scalar();
+                    if this.requested.is_some() {
+                        return Err(ErrKind::Ref);
+                    }
+                    if !matches!(pj.op.eval_cell(&cv, &pj.val), Ok(true)) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
+
+            if buckets.len() == 1 {
+                let mut one = [0u32; 1];
+                let slice = buckets[0].as_slice_or_one(&mut one);
+                if reverse {
+                    for (step, &off_u32) in slice.iter().rev().enumerate() {
+                        if (step & 4095) == 4095 && self.check_abort() {
+                            return Err(ErrKind::Ref);
+                        }
+                        let off = off_u32 as usize;
+                        if verify_row(self, off)? {
+                            return Ok(Some(off));
+                        }
+                    }
+                } else {
+                    for (step, &off_u32) in slice.iter().enumerate() {
+                        if (step & 4095) == 4095 && self.check_abort() {
+                            return Err(ErrKind::Ref);
+                        }
+                        let off = off_u32 as usize;
+                        if verify_row(self, off)? {
+                            return Ok(Some(off));
+                        }
+                    }
+                }
+            } else {
+                let total: usize = buckets.iter().map(|b| b.len()).sum();
+                let mut cands = Vec::with_capacity(total);
+                let mut one = [0u32; 1];
+                for b in buckets {
+                    cands.extend_from_slice(b.as_slice_or_one(&mut one));
+                }
+                cands.sort_unstable();
+                if reverse {
+                    for (step, &off_u32) in cands.iter().rev().enumerate() {
+                        if (step & 4095) == 4095 && self.check_abort() {
+                            return Err(ErrKind::Ref);
+                        }
+                        let off = off_u32 as usize;
+                        if verify_row(self, off)? {
+                            return Ok(Some(off));
+                        }
+                    }
+                } else {
+                    for (step, &off_u32) in cands.iter().enumerate() {
+                        if (step & 4095) == 4095 && self.check_abort() {
+                            return Err(ErrKind::Ref);
+                        }
+                        let off = off_u32 as usize;
+                        if verify_row(self, off)? {
+                            return Ok(Some(off));
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        // 3. No non-empty `Eq` driver (e.g., all inequalities or matching `0`/`""`/`FALSE`):
+        // zero-allocation streaming row scan with short-circuiting.
+        for step in 0..bm.eff_len {
+            if (step & 4095) == 4095 && self.check_abort() {
+                return Err(ErrKind::Ref);
+            }
+            let off = if reverse { bm.eff_len - 1 - step } else { step };
+            let mut ok = true;
+            for p in &bm.preds {
+                let cv = self
+                    .cell_value(p.si, (p.r1 + off as i64) as u32, p.col as u32)
+                    .scalar();
+                if self.requested.is_some() {
+                    return Err(ErrKind::Ref);
+                }
+                if !matches!(p.op.eval_cell(&cv, &p.val), Ok(true)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Ok(Some(off));
+            }
+        }
+        if !reverse && bm.eff_len < bm.orig_len && bm.blank_tail_matches {
+            return Ok(Some(bm.eff_len));
+        }
+        Ok(None)
+    }
+
+    /// Fast path for `MATCH(1, (A:A=x)*(B:B=y), 0)` and `MATCH(TRUE, A:A=x, 0)`.
+    fn try_eval_match_bool_mul(
+        &mut self,
+        key_val: &FValue,
+        lookup_node: &Node,
+        nodes: &[Node],
+        si: usize,
+    ) -> Option<FValue> {
+        if nodes.len() != 3 {
+            return None;
+        }
+        if matches!(key_val, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+            return None;
+        }
+        let key = key_val.scalar();
+        let want_numeric_01 = bool_mul_key_kind(&key)?;
+        let mode_val = self.eval_node(&nodes[2], si);
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if matches!(mode_val, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+            return None;
+        }
+        let mode_scalar = mode_val.scalar();
+        if let FValue::Error(e) = mode_scalar {
+            return Some(FValue::Error(e));
+        }
+        let Ok(mode_num) = mode_scalar.to_number() else {
+            return None;
+        };
+        if mode_num != 0.0 {
+            return None;
+        }
+        let bm = self.try_extract_bool_mul_preds(lookup_node, si)?;
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if bm.is_numeric_01 != want_numeric_01 {
+            return None;
+        }
+        match self.eval_bool_mul_find(&bm, false) {
+            Ok(Some(i)) => Some(FValue::number((i + 1) as f64)),
+            Ok(None) => Some(FValue::Error(ErrKind::Na)),
+            Err(e) => Some(FValue::Error(e)),
+        }
+    }
+
+    /// Structural matcher for `XLOOKUP(..., ..., Src!B:B + Src!C:C)` elementwise binary `return_array`:
+    /// validates dimensions without materializing either column so only the matched row is read in O(1).
+    fn try_xlookup_binary_return_spec(
+        &self,
+        node: &Node,
+        si: usize,
+        l_rows: usize,
+        lookup_full_col: bool,
+    ) -> Option<XLookupBinRetSpec> {
+        if l_rows <= 1 {
+            return None;
+        }
+        let Node::Binary(op, l_node, r_node) = node else {
+            return None;
+        };
+        let classify = |n: &Node| -> Option<(XLookupBinRetSide, bool)> {
+            match n {
+                Node::Number(v) => Some((XLookupBinRetSide::Lit(FValue::number(*v)), false)),
+                Node::Text(s) => Some((XLookupBinRetSide::Lit(FValue::Text(s.clone().into())), false)),
+                Node::Bool(b) => Some((XLookupBinRetSide::Lit(FValue::Bool(*b)), false)),
+                Node::Err(e) => Some((XLookupBinRetSide::Lit(FValue::Error(*e)), false)),
+                _ => {
+                    let rr = self.resolve_range_node(n, si)?;
+                    if rr.is_ext() || rr.sheet2.is_some() {
+                        return None;
+                    }
+                    let t_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+                    let (r1, c1, r2, c2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                    if r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 || c1 != c2 {
+                        return None;
+                    }
+                    let rows = (r2 - r1 + 1) as usize;
+                    if rows == 1 {
+                        Some((XLookupBinRetSide::Cell(t_si, r1 as u32, c1 as u32), false))
+                    } else if rows == l_rows || (lookup_full_col && r1 == 0 && r2 == 1_048_575) {
+                        Some((XLookupBinRetSide::Col(t_si, r1, c1, r2), true))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        let (left, l_col) = classify(l_node)?;
+        let (right, r_col) = classify(r_node)?;
+        if !l_col && !r_col {
+            return None;
+        }
+        Some(XLookupBinRetSpec {
+            op: *op,
+            left,
+            right,
+        })
+    }
+
+    fn eval_xlookup_binary_return_row(&mut self, spec: &XLookupBinRetSpec, i: usize) -> FValue {
+        let read_side = |this: &mut Self, side: &XLookupBinRetSide| -> Result<FValue, ErrKind> {
+            match side {
+                XLookupBinRetSide::Col(t_si, r1, c1, r2) => {
+                    let tr = *r1 + i as i64;
+                    if tr > *r2 {
+                        return Err(ErrKind::Ref);
+                    }
+                    Ok(this.cell_value(*t_si, tr as u32, *c1 as u32).scalar())
+                }
+                XLookupBinRetSide::Cell(t_si, r, c) => Ok(this.cell_value(*t_si, *r, *c).scalar()),
+                XLookupBinRetSide::Lit(v) => Ok(v.clone()),
+            }
+        };
+        let lv = match read_side(self, &spec.left) {
+            Ok(v) => v,
+            Err(e) => return FValue::Error(e),
+        };
+        if self.requested.is_some() {
+            return FValue::Error(ErrKind::Ref);
+        }
+        let rv = match read_side(self, &spec.right) {
+            Ok(v) => v,
+            Err(e) => return FValue::Error(e),
+        };
+        if self.requested.is_some() {
+            return FValue::Error(ErrKind::Ref);
+        }
+        bin_scalar(spec.op, &lv, &rv)
     }
 
     /// Fast path for `MATCH(k, A:A&B:B, 0)` (including array-broadcast keys and wildcards),
@@ -11495,7 +12439,12 @@ impl<'a> Calc<'a> {
         if mode_num != 0.0 {
             return None;
         }
-        let (terms, _orig_len, eff_len) = self.try_extract_concat_lookup_terms(lookup_node, si)?;
+        let Some((terms, _orig_len, eff_len)) = self.try_extract_concat_lookup_terms(lookup_node, si) else {
+            return self.requested.is_some().then_some(FValue::Error(ErrKind::Ref));
+        };
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
         let ix = self.build_expr_concat_lookup_index(&terms, eff_len);
         if self.requested.is_some() {
             return Some(FValue::Error(ErrKind::Ref));
@@ -14193,13 +15142,11 @@ impl<'a> Calc<'a> {
         } else {
             (sc2 - sc1 + 1).max(0) as usize
         };
-        if ext_target.is_none() && span >= 256 && self.grid_key_coords(idx, sr1, sc1, sr2, sc2).is_some() {
+        if ext_target.is_none() && span >= 64 && self.grid_key_coords(idx, sr1, sc1, sr2, sc2).is_some() {
             if exact_hash.is_none() {
                 *exact_hash = Some(self.lookup_hash_coords(idx, sr1, sc1, sr2, sc2, vertical));
             }
-            if let Some(ix) = exact_hash.as_ref()
-                && ix.text_key_count().saturating_mul(2) <= span
-            {
+            if let Some(ix) = exact_hash.as_ref() {
                 let hit = ix.find_wildcard(pat, reverse);
                 if let Some(ck) = cache_key
                     && let Some(shared) = self.shared
@@ -14255,9 +15202,10 @@ impl<'a> Calc<'a> {
         Ok(hit)
     }
 
-    /// Extract a flat sequence of concat terms from `A:A&B:B` / `A1:A100&"-"&B1:B100`
+    /// Extract a flat sequence of concat / single-column transform terms from `A:A&B:B`,
+    /// `A1:A100&"-"&B1:B100`, `TRIM(A:A)`, `UPPER(A:A)&"-"&LEFT(B:B,3)`, etc.
     /// (including parser-flattened `InternalBinChain` of `BinOp::Concat`).
-    fn collect_concat_terms<'n>(&self, node: &'n Node, si: usize, out: &mut Vec<ExprColTerm>) -> bool {
+    fn collect_concat_terms<'n>(&mut self, node: &'n Node, si: usize, out: &mut Vec<ExprColTerm>) -> bool {
         match node {
             Node::Binary(BinOp::Concat, l, r) => {
                 self.collect_concat_terms(l, si, out) && self.collect_concat_terms(r, si, out)
@@ -14276,6 +15224,96 @@ impl<'a> Calc<'a> {
                     }
                     i += 2;
                 }
+                true
+            }
+            Node::Func(f, items) if !items.is_empty() => {
+                if self.env_stack.iter().any(|env| env.contains_key(f.as_str())) {
+                    return false;
+                }
+                let Some(rr) = self.resolve_range_node(&items[0], si) else {
+                    return false;
+                };
+                if rr.is_ext() || rr.sheet2.is_some() {
+                    return false;
+                }
+                let Ok(t_si) = self.sheet_index(rr.sheet.as_deref(), si) else {
+                    return false;
+                };
+                let (r1, c1, r2, c2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                if r1 < 0 || c1 < 0 || r2 < r1 || c1 != c2 {
+                    return false;
+                }
+                let rk = (t_si, r1, c1, r2, c2);
+                let op = match (f.id(), f.as_str(), items.len()) {
+                    (FuncId::Trim, _, 1) => ColTransformOp::Trim,
+                    (FuncId::Other, "CLEAN", 1) => ColTransformOp::Clean,
+                    (FuncId::Upper, _, 1) => ColTransformOp::Upper,
+                    (FuncId::Lower, _, 1) => ColTransformOp::Lower,
+                    (FuncId::Value, _, 1) => ColTransformOp::Value,
+                    (FuncId::Text, _, 2) => {
+                        let fv = self.eval_node(&items[1], si);
+                        if self.requested.is_some()
+                            || matches!(fv, FValue::Array(ref a) if a.rows > 1 || a.cols > 1)
+                        {
+                            return false;
+                        }
+                        let Ok(fmt) = fv.scalar().to_text() else {
+                            return false;
+                        };
+                        ColTransformOp::Text(fmt)
+                    }
+                    (FuncId::Left, _, 1) => ColTransformOp::Left(1),
+                    (FuncId::Right, _, 1) => ColTransformOp::Right(1),
+                    (FuncId::Left | FuncId::Right, _, 2) => {
+                        let nv = self.eval_node(&items[1], si);
+                        if self.requested.is_some()
+                            || matches!(nv, FValue::Array(ref a) if a.rows > 1 || a.cols > 1)
+                        {
+                            return false;
+                        }
+                        let Ok(nf) = nv.scalar().to_number() else {
+                            return false;
+                        };
+                        if !nf.is_finite() || nf < 0.0 || nf > 1_000_000.0 {
+                            return false;
+                        }
+                        let n = nf as usize;
+                        if f.id() == FuncId::Left {
+                            ColTransformOp::Left(n)
+                        } else {
+                            ColTransformOp::Right(n)
+                        }
+                    }
+                    (FuncId::Mid, _, 3) => {
+                        let sv = self.eval_node(&items[1], si);
+                        if self.requested.is_some()
+                            || matches!(sv, FValue::Array(ref a) if a.rows > 1 || a.cols > 1)
+                        {
+                            return false;
+                        }
+                        let Ok(sf) = sv.scalar().to_number() else {
+                            return false;
+                        };
+                        if !sf.is_finite() || sf < 1.0 || sf > 1_000_000.0 {
+                            return false;
+                        }
+                        let nv = self.eval_node(&items[2], si);
+                        if self.requested.is_some()
+                            || matches!(nv, FValue::Array(ref a) if a.rows > 1 || a.cols > 1)
+                        {
+                            return false;
+                        }
+                        let Ok(nf) = nv.scalar().to_number() else {
+                            return false;
+                        };
+                        if !nf.is_finite() || nf < 0.0 || nf > 1_000_000.0 {
+                            return false;
+                        }
+                        ColTransformOp::Mid(sf as usize, nf as usize)
+                    }
+                    _ => return false,
+                };
+                out.push(ExprColTerm::Transformed(op, rk));
                 true
             }
             Node::Text(s) => {
@@ -14329,6 +15367,15 @@ impl<'a> Calc<'a> {
                     };
                     key.push(ExprColTerm::Col((*t_si, *r1, *c1, er2, *c2)));
                 }
+                ExprColTerm::Transformed(op, (t_si, r1, c1, r2, c2)) => {
+                    let h = (*r2 - *r1 + 1) as usize;
+                    let er2 = if h == 1 {
+                        *r1
+                    } else {
+                        (*r1 + eff_rows as i64 - 1).min(*r2)
+                    };
+                    key.push(ExprColTerm::Transformed(op.clone(), (*t_si, *r1, *c1, er2, *c2)));
+                }
             }
         }
         if let Some(ix) = self.expr_lookup_index.get(&key) {
@@ -14355,10 +15402,48 @@ impl<'a> Calc<'a> {
             }
             return ix;
         }
+
+        // Single-term wrapped column (e.g. `TRIM(A:A)`, `VALUE(A:A)`, `LEFT(A:A,3)`):
+        // preserve native `FValue` type directly in `LookupMap` (so `VALUE(...)` matches numbers!).
+        if key.len() == 1
+            && let ExprColTerm::Transformed(op, (t_si, r1, c1, er2, _)) = &key[0]
+        {
+            let (_, _, data) = self.cached_grid_coords(*t_si, *r1, *c1, *er2, *c1);
+            if self.requested.is_some() {
+                return lookup_cache::Index::default();
+            }
+            let (num_cap, text_cap) = if matches!(op, ColTransformOp::Value) {
+                (eff_rows, 0)
+            } else {
+                (0, eff_rows)
+            };
+            let mut map = lookup_cache::LookupMap::with_typed_capacity(num_cap, text_cap);
+            for i in 0..eff_rows {
+                if (i & 4095) == 4095 && self.check_abort() {
+                    return lookup_cache::Index::default();
+                }
+                let v = data.get(i).unwrap_or(&FValue::Empty);
+                let tv = op.apply(self.ctx, v);
+                map.insert_next(lookup_cache::LookupKey::from_fvalue(&tv), i as u32);
+            }
+            let index = std::sync::Arc::new(map);
+            if self.requested.is_none() && !self.aborted {
+                if let Some(shared) = self.shared {
+                    shared.put_expr_lookup(key.clone(), &index);
+                }
+                if self.expr_lookup_index.len() >= 64 {
+                    self.expr_lookup_index.clear();
+                }
+                self.expr_lookup_index.insert(key, index.clone());
+            }
+            return index;
+        }
+
         enum LoadedTerm {
             Lit(String),
             Scalar(Result<String, ErrKind>),
             Col(std::sync::Arc<Vec<FValue>>),
+            TransformedCol(ColTransformOp, std::sync::Arc<Vec<FValue>>),
         }
         let mut loaded = Vec::with_capacity(key.len());
         for t in &key {
@@ -14375,7 +15460,22 @@ impl<'a> Calc<'a> {
                         loaded.push(LoadedTerm::Col(data));
                     }
                 }
+                ExprColTerm::Transformed(op, (t_si, r1, c1, er2, _)) => {
+                    if *er2 == *r1 {
+                        let v = self.cell_value(*t_si, *r1 as u32, *c1 as u32).scalar();
+                        let tv = op.apply(self.ctx, &v);
+                        loaded.push(LoadedTerm::Scalar(
+                            concat_operand_text(&tv).map(|ct| ct.as_ref().to_owned()),
+                        ));
+                    } else {
+                        let (_, _, data) = self.cached_grid_coords(*t_si, *r1, *c1, *er2, *c1);
+                        loaded.push(LoadedTerm::TransformedCol(op.clone(), data));
+                    }
+                }
             }
+        }
+        if self.requested.is_some() {
+            return lookup_cache::Index::default();
         }
         let mut map = lookup_cache::LookupMap::with_typed_capacity(0, eff_rows);
         let mut buf = String::with_capacity(32);
@@ -14396,6 +15496,17 @@ impl<'a> Calc<'a> {
                     LoadedTerm::Col(data) => {
                         let v = data.get(i).unwrap_or(&FValue::Empty);
                         match concat_operand_text(v) {
+                            Ok(ct) => buf.push_str(ct.as_ref()),
+                            Err(e) => {
+                                row_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    LoadedTerm::TransformedCol(op, data) => {
+                        let v = data.get(i).unwrap_or(&FValue::Empty);
+                        let tv = op.apply(self.ctx, v);
+                        match concat_operand_text(&tv) {
                             Ok(ct) => buf.push_str(ct.as_ref()),
                             Err(e) => {
                                 row_err = Some(e);
@@ -14508,7 +15619,7 @@ impl<'a> Calc<'a> {
                         // Allow a 1-col concat expression in HSTACK too.
                         let mut probe = Vec::new();
                         if self.collect_concat_terms(arg, si, &mut probe)
-                            && probe.iter().any(|t| matches!(t, ExprColTerm::Col(_)))
+                            && probe.iter().any(|t| t.range_key().is_some())
                         {
                             col_nodes.push((arg, 0));
                         } else {
@@ -14558,9 +15669,9 @@ impl<'a> Calc<'a> {
                 let mut h = 1usize;
                 let mut has_col = false;
                 for t in &terms {
-                    if let ExprColTerm::Col((_, r1, _, r2, _)) = t {
+                    if let Some((_, r1, _, r2, _)) = t.range_key() {
                         has_col = true;
-                        let th = (*r2 - *r1 + 1) as usize;
+                        let th = (r2 - r1 + 1) as usize;
                         if h > 1 && th > 1 && h != th {
                             return None;
                         }
@@ -14660,12 +15771,12 @@ impl<'a> Calc<'a> {
                 let eff_rows = *concat_eff_rows.get_or_insert_with(|| {
                     let mut max_off: usize = 0;
                     for t in terms {
-                        if let ExprColTerm::Col((t_si, r1, c1, r2, _)) = t
-                            && *r2 > *r1
+                        if let Some((t_si, r1, c1, r2, _)) = t.range_key()
+                            && r2 > r1
                         {
-                            let cm = this.col_max_row(*t_si, *c1 as u32) as i64;
-                            if cm >= *r1 {
-                                max_off = max_off.max((cm.min(*r2) - *r1) as usize);
+                            let cm = this.col_max_row(t_si, c1 as u32) as i64;
+                            if cm >= r1 {
+                                max_off = max_off.max((cm.min(r2) - r1) as usize);
                             }
                         }
                     }
@@ -14828,6 +15939,90 @@ impl<'a> Calc<'a> {
         ))))
     }
 
+    /// Fast path for `LOOKUP(1, 0/((A:A=x)*(B:B=y)), C:C)` and `LOOKUP(2, 1/((A:A=x)*(B:B=y)), C:C)`:
+    /// returns the LAST matching row using the indexed boolean-multiplication lookup engine without
+    /// materializing the division error vector per formula.
+    fn try_eval_lookup_div_bool_mul(
+        &mut self,
+        nodes: &[Node],
+        num_node: &Node,
+        den_node: &Node,
+        si: usize,
+    ) -> Option<FValue> {
+        let rr = self.resolve_range_node(&nodes[2], si)?;
+        if rr.is_ext() || rr.sheet2.is_some() {
+            return None;
+        }
+        let r_si = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
+        let (rr1, rc1, rr2, rc2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+        if rr1 < 0 || rc1 < 0 || rr2 < rr1 || rc2 < rc1 {
+            return None;
+        }
+        let r_rows = (rr2 - rr1 + 1) as usize;
+        let r_cols = (rc2 - rc1 + 1) as usize;
+        if r_rows > 1 && r_cols > 1 {
+            return None;
+        }
+        let r_vert = !(r_rows == 1 && r_cols > 1);
+        let r_len = if r_vert { r_rows } else { r_cols };
+
+        let bm = self.try_extract_bool_mul_preds(den_node, si)?;
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+
+        let num_val = self.eval_node(num_node, si);
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if matches!(num_val, FValue::Array(ref a) if a.rows > 1 || a.cols > 1) {
+            return None;
+        }
+        let Ok(num) = num_val.scalar().to_number() else {
+            return None;
+        };
+        if !num.is_finite() {
+            return None;
+        }
+
+        let key_val = self.eval_node(&nodes[0], si);
+        if self.requested.is_some() {
+            return Some(FValue::Error(ErrKind::Ref));
+        }
+        if matches!(&key_val, FValue::Array(a) if a.rows > 1 || a.cols > 1) {
+            return None;
+        }
+        let key = key_val.scalar();
+        if let FValue::Error(e) = key {
+            return Some(FValue::Error(e));
+        }
+        let FValue::Number(kv) = key else {
+            return None;
+        };
+        if !kv.is_finite() {
+            return None;
+        }
+        if kv < num {
+            return Some(FValue::Error(ErrKind::Na));
+        }
+        let hit = match self.eval_bool_mul_find(&bm, true) {
+            Ok(h) => h,
+            Err(e) => return Some(FValue::Error(e)),
+        };
+        let Some(i) = hit else {
+            return Some(FValue::Error(ErrKind::Na));
+        };
+        if i >= r_len {
+            return Some(FValue::Error(ErrKind::Na));
+        }
+        let (tr, tc) = if r_vert {
+            (rr1 + i as i64, rc1)
+        } else {
+            (rr1, rc1 + i as i64)
+        };
+        Some(self.cell_value(r_si, tr as u32, tc as u32).scalar())
+    }
+
     /// Fast path for `LOOKUP(key, lookup_range [, result_range])` avoiding 2D matrix materialization
     /// and reusing persistent `SharedApproxCol` across recalc passes!
     fn try_eval_lookup_vec_fast(&mut self, nodes: &[Node], si: usize) -> Option<FValue> {
@@ -14836,6 +16031,12 @@ impl<'a> Calc<'a> {
         }
         if nodes.len() == 3 && is_3d_ref_node(&nodes[2]) {
             return None;
+        }
+        if nodes.len() == 3
+            && let Node::Binary(BinOp::Div, num_node, den_node) = &nodes[1]
+            && let Some(v) = self.try_eval_lookup_div_bool_mul(nodes, num_node, den_node, si)
+        {
+            return Some(v);
         }
         let lr = self.resolve_range_node(&nodes[1], si)?;
         if lr.is_ext() || lr.sheet2.is_some() {
@@ -17826,11 +19027,7 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
     let r2 = r + a.rows as u32 - 1;
     let c2 = c + a.cols as u32 - 1;
     // 动态数组溢出不能与合并单元格或 Excel Table 区域相交（`DA-26`）
-    if sheet
-        .merges
-        .iter()
-        .any(|&(mr1, mc1, mr2, mc2)| r <= mr2 && mr1 <= r2 && c <= mc2 && mc1 <= c2)
-    {
+    if sheet.merges.any_overlapping_rect(r, c, r2, c2) {
         return true;
     }
     if sheet
@@ -17841,18 +19038,60 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
         return true;
     }
     let anchor = CellRef::new(r, c);
-    if !ignore_old_spills
-        && sheet
+    let area = a.rows.saturating_mul(a.cols);
+    // Small spill footprints (e.g. 1x5 XLOOKUP rows): probe directly without allocating
+    // `iter_rect` vectors or scanning the entire `sheet.spilled` set (avoids O(A^2) on batch spills).
+    if area <= 64 {
+        let has_spilled = !sheet.spilled.is_empty();
+        for rr in r..=r2 {
+            for cc in c..=c2 {
+                let key = CellRef::new(rr, cc);
+                if key == anchor {
+                    continue;
+                }
+                let is_spilled = has_spilled && sheet.spilled.contains(&key);
+                if !ignore_old_spills && is_spilled {
+                    return true;
+                }
+                if ignore_old_spills && is_spilled {
+                    continue;
+                }
+                if let Some(cv) = sheet.get_view(rr, cc)
+                    && (cv.has_formula() || !cv.value().as_ref().is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if !ignore_old_spills && !sheet.spilled.is_empty() {
+        if area <= sheet.spilled.len() {
+            for rr in r..=r2 {
+                for cc in c..=c2 {
+                    let key = CellRef::new(rr, cc);
+                    if key != anchor && sheet.spilled.contains(&key) {
+                        return true;
+                    }
+                }
+            }
+        } else if sheet
             .spilled
             .iter()
             .any(|k| *k != anchor && k.row >= r && k.row <= r2 && k.col >= c && k.col <= c2)
-    {
-        return true;
+        {
+            return true;
+        }
     }
-    sheet.iter_rect((r, c, r2, c2)).any(|(key, cell)| {
-        key != anchor
-            && (!cell.is_blank() || sheet.spilled.contains(&key))
-            && !(ignore_old_spills && sheet.spilled.contains(&key))
+    sheet.iter_rect_views((r, c, r2, c2)).any(|(key, cv)| {
+        if key == anchor {
+            return false;
+        }
+        let is_spilled = !sheet.spilled.is_empty() && sheet.spilled.contains(&key);
+        if ignore_old_spills && is_spilled {
+            return false;
+        }
+        is_spilled || cv.has_formula() || !cv.value().as_ref().is_empty()
     })
 }
 
@@ -17898,11 +19137,11 @@ fn set_formula_cache_if_changed(sheet: &mut crate::model::Sheet, r: u32, c: u32,
 }
 
 #[inline]
-fn set_spill_tail_if_changed(
+fn set_spill_tail_if_changed_ret(
     sheet: &mut crate::model::Sheet,
     key: CellRef,
     fv: &FValue,
-) {
+) -> bool {
     let unchanged = sheet.spilled.contains(&key)
         && !sheet.cleared.contains(&key)
         && sheet.get_view(key.row, key.col).is_some_and(|cv| {
@@ -17912,7 +19151,19 @@ fn set_spill_tail_if_changed(
         let val = store_formula_fvalue(fv);
         sheet.set(key.row, key.col, Cell { value: val, formula: None });
         sheet.spilled.insert(key);
+        true
+    } else {
+        false
     }
+}
+
+#[inline]
+fn set_spill_tail_if_changed(
+    sheet: &mut crate::model::Sheet,
+    key: CellRef,
+    fv: &FValue,
+) {
+    let _ = set_spill_tail_if_changed_ret(sheet, key, fv);
 }
 
 /// 把求值结果写回工作表（处理旧式 CSE 固定数组区域、动态数组溢出、`Empty -> 0` 落盘与 `#SPILL!`）
@@ -18234,8 +19485,91 @@ fn apply_dirty_results_local(
             }
         }
     }
-    if write_dirty_results(wb, results.clone()) {
-        return Ok(Vec::new());
+    // Fast path: when every anchor keeps its exact existing spill shape (and tail ownership
+    // remains intact with no merge/table overlap), update anchors and tails in-place without
+    // cloning `results`, tearing down `spill_shapes`/`spilled`, or building `before_cells`.
+    let all_shapes_stable = results.iter().all(|(si, r, c, v)| {
+        let sh = &wb.sheets[*si];
+        let anchor = CellRef::new(*r, *c);
+        let old = sh.spill_shapes.get(&anchor).copied();
+        match v {
+            FValue::Array(a) => {
+                if a.rows == 0 || a.cols == 0 {
+                    return false;
+                }
+                if old != Some((a.rows as u32, a.cols as u32)) {
+                    return false;
+                }
+                if a.rows == 1 && a.cols == 1 {
+                    return true;
+                }
+                if *r as u64 + a.rows as u64 > 1_048_576 || *c as u64 + a.cols as u64 > 16_384 {
+                    return false;
+                }
+                let r2 = *r + a.rows as u32 - 1;
+                let c2 = *c + a.cols as u32 - 1;
+                if sh.merges.any_overlapping_rect(*r, *c, r2, c2) {
+                    return false;
+                }
+                if sh
+                    .tables
+                    .iter()
+                    .any(|t| *r <= t.range.2 && t.range.0 <= r2 && *c <= t.range.3 && t.range.1 <= c2)
+                {
+                    return false;
+                }
+                for dy in 0..a.rows as u32 {
+                    for dx in 0..a.cols as u32 {
+                        if dy == 0 && dx == 0 {
+                            continue;
+                        }
+                        let tail = CellRef::new(*r + dy, *c + dx);
+                        if !sh.spilled.contains(&tail)
+                            || sh.get_view(tail.row, tail.col).is_some_and(|cv| cv.has_formula())
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            other => old.is_none() && !matches!(other, FValue::Error(ErrKind::Spill)),
+        }
+    });
+    if all_shapes_stable {
+        let edited_before: Vec<bool> = wb.sheets.iter().map(|s| s.edited).collect();
+        let mut changed: Vec<deps::CellKey> = Vec::new();
+        for (si, r, c, v) in results {
+            let sh = &mut wb.sheets[si];
+            match v {
+                FValue::Array(a) => {
+                    for i in 0..a.rows {
+                        for j in 0..a.cols {
+                            let elem = a.get(i, j);
+                            if i == 0 && j == 0 {
+                                set_formula_cache_if_changed(sh, r, c, &elem);
+                            } else {
+                                let key = CellRef::new(r + i as u32, c + j as u32);
+                                if set_spill_tail_if_changed_ret(sh, key, &elem) {
+                                    changed.push((si, key.row, key.col));
+                                }
+                            }
+                        }
+                    }
+                }
+                other => {
+                    set_formula_cache_if_changed(sh, r, c, &other);
+                }
+            }
+        }
+        for (sheet, was) in wb.sheets.iter_mut().zip(&edited_before) {
+            sheet.edited = *was;
+        }
+        if !changed.is_empty() {
+            changed.sort_unstable();
+            changed.dedup();
+        }
+        return Ok(changed);
     }
 
     let edited_before: Vec<bool> = wb.sheets.iter().map(|s| s.edited).collect();

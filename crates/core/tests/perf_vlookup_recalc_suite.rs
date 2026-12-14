@@ -675,3 +675,299 @@ fn bench_10_vlookup_approx_wildcard_desc_match_and_sliding() {
         }),
     );
 }
+
+/// 11. All 6 v2.6 lookup speed fixes: binary search, expanding range, bool-mul + wrapped + computed return,
+/// multi-column spilling XLOOKUP, high-cardinality wildcards, and static COLUMN/COLUMNS narrowing.
+#[test]
+fn bench_11_v26_lookup_all_6_fixes() {
+    // --- Fix 1: XLOOKUP binary search (search_mode = 2) at 100k x 100k ---
+    {
+        let n = 100_000u32;
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Report".into();
+        let mut src = Sheet::new("Src");
+        for r in 0..n {
+            src.set(r, 0, num((r * 10) as f64));
+            src.set(r, 1, num((r * 100 + 3) as f64));
+        }
+        wb.sheets.push(src);
+        for r in 0..n {
+            wb.sheets[0].set(r, 0, num((((r * 7) % n) * 10) as f64));
+            set_formula(
+                &mut wb.sheets[0],
+                r,
+                1,
+                &format!("=XLOOKUP(A{},Src!$A$1:$A${n},Src!$B$1:$B${n},0,0,2)", r + 1),
+                FValue::Empty,
+            );
+        }
+        let t0 = Instant::now();
+        formula::recalc_all_force(&mut wb);
+        let full_ms = ms(t0.elapsed());
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(3.0));
+        let deps = Deps::build_after_recalc(&wb);
+
+        wb.sheets[1].set(0, 1, num(999_999.0));
+        let t1 = Instant::now();
+        let _ = formula::recalc_dirty(&mut wb, &deps, &[(1, 0, 1)]);
+        let edit_ret_ms = ms(t1.elapsed());
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(999_999.0));
+
+        wb.sheets[1].set(n - 1, 0, num((n * 10) as f64));
+        let t2 = Instant::now();
+        let _ = formula::recalc_dirty(&mut wb, &deps, &[(1, n - 1, 0)]);
+        let edit_keycol_ms = ms(t2.elapsed());
+
+        emit(
+            "fix1_xlookup_binary_100k",
+            serde_json::json!({
+                "full_ms": r2(full_ms),
+                "edit_1_ret_ms": r2(edit_ret_ms),
+                "edit_1_keycol_ms": r2(edit_keycol_ms),
+            }),
+        );
+    }
+
+    // --- Fix 2: Expanding/sliding exact lookups (XLOOKUP rev 2k/5k, VLOOKUP 5k, MATCH 5k) ---
+    for (label, rows, kind) in [
+        ("xlookup_expanding_rev_2000", 2_000u32, "xl"),
+        ("xlookup_expanding_rev_5000", 5_000u32, "xl"),
+        ("vlookup_expanding_5000", 5_000u32, "vl"),
+        ("match_expanding_5000", 5_000u32, "m"),
+    ] {
+        let mut wb = Workbook::new_blank();
+        for r in 0..rows {
+            wb.sheets[0].set(r, 0, txt(&format!("ACC-{:04}", r % 500)));
+            wb.sheets[0].set(r, 1, num((r + 1) as f64));
+            if r >= 1 {
+                let row_num = r + 1;
+                let prev = r;
+                let f = match kind {
+                    "xl" => format!("=XLOOKUP(A{row_num},$A$1:A{prev},$B$1:B{prev},\"NEW\",0,-1)"),
+                    "vl" => format!("=IFERROR(VLOOKUP(A{row_num},$A$1:B{prev},2,FALSE),\"NEW\")"),
+                    _ => format!("=IFERROR(MATCH(A{row_num},$A$1:A{prev},0),0)"),
+                };
+                set_formula(&mut wb.sheets[0], r, 2, &f, FValue::Empty);
+            }
+        }
+        let t0 = Instant::now();
+        formula::recalc_all_force(&mut wb);
+        let full_ms = ms(t0.elapsed());
+        let deps = Deps::build_after_recalc(&wb);
+
+        wb.sheets[0].set(10, 1, num(888_888.0));
+        let t1 = Instant::now();
+        let _ = formula::recalc_dirty(&mut wb, &deps, &[(0, 10, 1)]);
+        let edit_ms = ms(t1.elapsed());
+
+        emit(
+            &format!("fix2_{label}"),
+            serde_json::json!({
+                "rows": rows,
+                "full_ms": r2(full_ms),
+                "edit_row10_ms": r2(edit_ms),
+            }),
+        );
+    }
+
+    // --- Fix 3: Bool-mul, TRIM-wrapped lookup_array, and computed binary return_array (10k x 1k) ---
+    {
+        let src_rows = 10_000u32;
+        let q_rows = 1_000u32;
+        let build_src = |wb: &mut Workbook| {
+            wb.sheets[0].name = "Report".into();
+            let mut src = Sheet::new("Src");
+            for r in 0..src_rows {
+                src.set(r, 0, txt(&format!("DEPT-{:02}", r % 20)));
+                src.set(r, 1, txt(&format!("SKU-{:04}", r % 500)));
+                src.set(r, 2, num((r * 10 + 1) as f64));
+                src.set(r, 3, num((r * 2) as f64));
+                src.set(r, 4, txt(&format!("  SKU-{r:05}  ")));
+            }
+            wb.sheets.push(src);
+        };
+        for (label, formula_fn) in [
+            (
+                "xlookup_bool_mul_10kx1k",
+                (|r: u32| format!("=XLOOKUP(1,(Src!A:A=A{r})*(Src!B:B=B{r}),Src!C:C,0)")) as fn(u32) -> String,
+            ),
+            (
+                "lookup_0div_bool_10kx1k",
+                |r: u32| format!("=LOOKUP(1,0/((Src!A:A=A{r})*(Src!B:B=B{r})),Src!C:C)"),
+            ),
+            (
+                "index_match_bool_mul_10kx1k",
+                |r: u32| format!("=INDEX(Src!C:C,MATCH(1,(Src!A:A=A{r})*(Src!B:B=B{r}),0))"),
+            ),
+            (
+                "xlookup_trim_lookup_array_10kx1k",
+                |r: u32| format!("=XLOOKUP(C{r},TRIM(Src!E:E),Src!C:C,0)"),
+            ),
+            (
+                "xlookup_computed_return_array_10kx1k",
+                |r: u32| format!("=XLOOKUP(B{r},Src!B:B,Src!C:C+Src!D:D,0)"),
+            ),
+        ] {
+            let mut wb = Workbook::new_blank();
+            build_src(&mut wb);
+            for r in 0..q_rows {
+                let target = (r * 9 + 3) % src_rows;
+                wb.sheets[0].set(r, 0, txt(&format!("DEPT-{:02}", target % 20)));
+                wb.sheets[0].set(r, 1, txt(&format!("SKU-{:04}", target % 500)));
+                wb.sheets[0].set(r, 2, txt(&format!("SKU-{target:05}")));
+                set_formula(&mut wb.sheets[0], r, 3, &formula_fn(r + 1), FValue::Empty);
+            }
+            let t0 = Instant::now();
+            formula::recalc_all_force(&mut wb);
+            let full_ms = ms(t0.elapsed());
+            let deps = Deps::build_after_recalc(&wb);
+            wb.sheets[1].set(3, 2, num(777_777.0));
+            let t1 = Instant::now();
+            let _ = formula::recalc_dirty(&mut wb, &deps, &[(1, 3, 2)]);
+            let edit_ms = ms(t1.elapsed());
+
+            emit(
+                &format!("fix3_{label}"),
+                serde_json::json!({
+                    "full_ms": r2(full_ms),
+                    "edit_1_src_ms": r2(edit_ms),
+                }),
+            );
+        }
+    }
+
+    // --- Fix 4: Multi-column spilling XLOOKUP (10k rows x 5 cols) ---
+    {
+        let n = 10_000u32;
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Report".into();
+        let mut src = Sheet::new("Src");
+        for r in 0..n {
+            src.set(r, 0, txt(&format!("KEY-{r:05}")));
+            for c in 1..=5u32 {
+                src.set(r, c, num((r * 10 + c) as f64));
+            }
+        }
+        wb.sheets.push(src);
+        for r in 0..n {
+            let k = (r * 7) % n;
+            wb.sheets[0].set(r, 0, txt(&format!("KEY-{k:05}")));
+            set_formula(
+                &mut wb.sheets[0],
+                r,
+                1,
+                &format!("=XLOOKUP(A{},Src!$A$1:$A${n},Src!$B$1:$F${n})", r + 1),
+                FValue::Empty,
+            );
+        }
+        let t0 = Instant::now();
+        formula::recalc_all_force(&mut wb);
+        let full_ms = ms(t0.elapsed());
+        assert_eq!(wb.sheets[0].value(0, 5), Value::Number(5.0));
+        let deps = Deps::build_after_recalc(&wb);
+
+        wb.sheets[1].set(0, 5, num(99_999.0));
+        let t1 = Instant::now();
+        let _ = formula::recalc_dirty(&mut wb, &deps, &[(1, 0, 5)]);
+        let edit_src_ms = ms(t1.elapsed());
+        assert_eq!(wb.sheets[0].value(0, 5), Value::Number(99_999.0));
+
+        wb.sheets[0].set(0, 0, txt("KEY-00010"));
+        let t2 = Instant::now();
+        let _ = formula::recalc_dirty(&mut wb, &deps, &[(0, 0, 0)]);
+        let edit_key_ms = ms(t2.elapsed());
+        assert_eq!(wb.sheets[0].value(0, 5), Value::Number(105.0));
+
+        emit(
+            "fix4_xlookup_multicol_spill_10kx5",
+            serde_json::json!({
+                "full_ms": r2(full_ms),
+                "edit_1_src_ms": r2(edit_src_ms),
+                "edit_1_key_ms": r2(edit_key_ms),
+            }),
+        );
+    }
+
+    // --- Fix 5: High-cardinality unique-key wildcards (20k x 2k) ---
+    {
+        let src_rows = 20_000u32;
+        let q_rows = 2_000u32;
+        for (label, mk_key, mk_formula) in [
+            (
+                "vlookup_wildcard_prefix_20kx2k",
+                (|t: u32| format!("ACC-{t:05}*")) as fn(u32) -> String,
+                (|r: u32| format!("=VLOOKUP(A{r},Src!$A$1:$B$20000,2,FALSE)")) as fn(u32) -> String,
+            ),
+            (
+                "xlookup_wildcard_prefix_20kx2k",
+                |t: u32| format!("ACC-{t:05}*"),
+                |r: u32| format!("=XLOOKUP(A{r},Src!$A$1:$A$20000,Src!$B$1:$B$20000,0,2)"),
+            ),
+            (
+                "xlookup_wildcard_contains_20kx2k",
+                |t: u32| format!("*-{t:05}-*"),
+                |r: u32| format!("=XLOOKUP(A{r},Src!$A$1:$A$20000,Src!$B$1:$B$20000,0,2)"),
+            ),
+        ] {
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].name = "Report".into();
+            let mut src = Sheet::new("Src");
+            for r in 0..src_rows {
+                src.set(r, 0, txt(&format!("ACC-{r:05}-SUFFIX")));
+                src.set(r, 1, num((r + 1) as f64));
+            }
+            wb.sheets.push(src);
+            for r in 0..q_rows {
+                let target = (r * 9 + 5) % src_rows;
+                wb.sheets[0].set(r, 0, txt(&mk_key(target)));
+                set_formula(&mut wb.sheets[0], r, 1, &mk_formula(r + 1), FValue::Empty);
+            }
+            let t0 = Instant::now();
+            formula::recalc_all_force(&mut wb);
+            let full_ms = ms(t0.elapsed());
+            assert_eq!(wb.sheets[0].value(0, 1), Value::Number(6.0));
+            emit(
+                &format!("fix5_{label}"),
+                serde_json::json!({ "full_ms": r2(full_ms) }),
+            );
+        }
+    }
+
+    // --- Fix 6: Static COLUMN/COLUMNS index narrowing in VLOOKUP (20k x 20k) ---
+    {
+        let n = 20_000u32;
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Report".into();
+        let mut src = Sheet::new("Src");
+        for r in 0..n {
+            src.set(r, 0, txt(&format!("ID-{r:05}")));
+            src.set(r, 2, num((r * 5) as f64));
+            src.set(r, 10, num((r * 100) as f64)); // unrelated col K
+        }
+        wb.sheets.push(src);
+        for r in 0..n {
+            wb.sheets[0].set(r, 0, txt(&format!("ID-{:05}", (r * 3) % n)));
+            set_formula(
+                &mut wb.sheets[0],
+                r,
+                1,
+                &format!("=VLOOKUP(A{},Src!$A:$Z,COLUMN(C1),FALSE)", r + 1),
+                FValue::Empty,
+            );
+        }
+        formula::recalc_all_force(&mut wb);
+        let deps = Deps::build_after_recalc(&wb);
+        wb.sheets[1].set(100, 10, num(555.0)); // unrelated col K
+        let t0 = Instant::now();
+        let evals = formula::recalc_dirty(&mut wb, &deps, &[(1, 100, 10)]);
+        let unrelated_ms = ms(t0.elapsed());
+        assert_eq!(evals, 0, "COLUMN(C1) narrowed VLOOKUP must skip unrelated col K edits");
+        emit(
+            "fix6_vlookup_column_narrowing_20k",
+            serde_json::json!({
+                "unrelated_col_k_evals": evals,
+                "unrelated_col_k_ms": r2(unrelated_ms),
+            }),
+        );
+    }
+}

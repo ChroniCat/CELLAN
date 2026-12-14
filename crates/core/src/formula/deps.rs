@@ -2132,15 +2132,27 @@ impl Walker<'_> {
                             | FuncId::MakeArray
                     );
                 let narrow = if self.narrow_lookups {
-                    super::compiled::lookup_narrowing(id, args)
+                    if self.bound.is_empty() {
+                        super::compiled::lookup_narrowing_at(id, args, self.row, self.col, dr, dc)
+                    } else if matches!(args.get(2), Some(Node::Number(_))) {
+                        super::compiled::lookup_narrowing(id, args)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
+                if narrow.as_ref().is_some_and(|n| n.uses_pos_fn) {
+                    self.result.structural_sensitive = true;
+                }
                 for (i, a) in args.iter().enumerate() {
                     if i == 1
                         && let Some(narrow) = &narrow
                     {
                         self.push_lookup_narrowing(narrow, si, dr, dc);
+                    } else if i == 2 && narrow.is_some() {
+                        // Statically folded index (`Number`, `+/-`, `COLUMN`/`COLUMNS`/`ROW`/`ROWS`)
+                        // has no cell-value dependencies; structural sensitivity is already recorded above.
                     } else if i == 2
                         && let Some(rect) = sumif_rect
                     {
@@ -5986,5 +5998,92 @@ mod batch_and_lookup_tests {
         formula(&mut wb, 0, 5, 2, "=SUM(A6:B7)");
         deps.update_cell(&wb, (0, 5, 2));
         assert_eq!(deps.edit_closure(&[(0, 6, 1)]), HashSet::from([(0, 5, 2)]));
+    }
+
+    #[test]
+    fn vlookup_static_column_and_columns_expressions_narrow_per_cell() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Prices"));
+        for r in 0..20u32 {
+            for c in 0..6u32 {
+                number(&mut wb, 1, r, c, f64::from(r * 10 + c));
+            }
+        }
+        number(&mut wb, 0, 0, 0, 20.0);
+        // Dragged across cols B, C, D with relative COLUMN / COLUMNS / COLUMN()-based indices:
+        // B1 (col 1): COLUMN(C1) = 3 -> Prices col C (idx 2)
+        // C1 (col 2): COLUMN(D1) = 4 -> Prices col D (idx 3)
+        // D1 (col 3): COLUMNS($A$1:E1) = 5 -> Prices col E (idx 4)
+        // E1 (col 4): COLUMN()-2 = 3 -> Prices col C (idx 2)
+        // F1 (col 5): COLUMN($D$1) = 4 (shift-invariant template) -> Prices col D (idx 3)
+        formula(&mut wb, 0, 0, 1, "=VLOOKUP($A1,Prices!$A:$F,COLUMN(C1),FALSE)");
+        formula(&mut wb, 0, 0, 2, "=VLOOKUP($A1,Prices!$A:$F,COLUMN(D1),FALSE)");
+        formula(&mut wb, 0, 0, 3, "=VLOOKUP($A1,Prices!$A:$F,COLUMNS($A$1:E1),FALSE)");
+        formula(&mut wb, 0, 0, 4, "=VLOOKUP($A1,Prices!$A:$F,COLUMN()-2,FALSE)");
+        formula(&mut wb, 0, 0, 5, "=VLOOKUP($A1,Prices!$A:$F,COLUMN($D$1),FALSE)");
+        // Multi-column array index COLUMN(B1:D1) must NOT narrow to a single column!
+        formula(&mut wb, 0, 2, 1, "=VLOOKUP($A1,Prices!$A:$F,COLUMN(B1:D1),FALSE)");
+        // HLOOKUP with ROW(A4) = 4 -> narrows to row 0 (key) and row 3 (result).
+        formula(&mut wb, 0, 4, 1, "=HLOOKUP(2,Prices!$A$1:$F$20,ROW(A4),FALSE)");
+
+        formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(22.0));
+        assert_eq!(wb.sheets[0].value(0, 2), Value::Number(23.0));
+        assert_eq!(wb.sheets[0].value(0, 3), Value::Number(24.0));
+        assert_eq!(wb.sheets[0].value(0, 4), Value::Number(22.0));
+        assert_eq!(wb.sheets[0].value(0, 5), Value::Number(23.0));
+        assert_eq!(wb.sheets[0].value(4, 1), Value::Number(32.0));
+
+        let deps = Deps::build_after_recalc(&wb);
+        let hit = |seed: CellKey| deps.edit_closure(&[seed]);
+
+        // Unrelated Prices col F (col 5) must NOT dirty any of B1..F1!
+        let f_hits = hit((1, 5, 5));
+        for c in 1..=5u32 {
+            assert!(!f_hits.contains(&(0, 0, c)), "unrelated col F should not dirty col {c}");
+        }
+        // Multi-col spilling COLUMN(B1:D1) keeps conservative whole-table dep (including col F).
+        assert!(f_hits.contains(&(0, 2, 1)));
+
+        // Editing Prices col C (idx 2) dirties B1 & E1, NOT C1/D1/F1.
+        let c_hits = hit((1, 5, 2));
+        assert!(c_hits.contains(&(0, 0, 1)));
+        assert!(c_hits.contains(&(0, 0, 4)));
+        assert!(!c_hits.contains(&(0, 0, 2)));
+        assert!(!c_hits.contains(&(0, 0, 3)));
+        assert!(!c_hits.contains(&(0, 0, 5)));
+
+        // Editing Prices col D (idx 3) dirties C1 & F1, NOT B1/D1/E1.
+        let d_hits = hit((1, 5, 3));
+        assert!(d_hits.contains(&(0, 0, 2)));
+        assert!(d_hits.contains(&(0, 0, 5)));
+        assert!(!d_hits.contains(&(0, 0, 1)));
+        assert!(!d_hits.contains(&(0, 0, 3)));
+        assert!(!d_hits.contains(&(0, 0, 4)));
+
+        // Editing Prices col E (idx 4) dirties D1 only.
+        let e_hits = hit((1, 5, 4));
+        assert!(e_hits.contains(&(0, 0, 3)));
+        assert!(!e_hits.contains(&(0, 0, 1)));
+        assert!(!e_hits.contains(&(0, 0, 2)));
+
+        // HLOOKUP row 3 (idx 3) is tracked, unrelated row 10 is NOT.
+        assert!(hit((1, 3, 2)).contains(&(0, 4, 1)));
+        assert!(!hit((1, 10, 2)).contains(&(0, 4, 1)));
+
+        // Self-table VLOOKUP with COLUMN(E2) inside col C (idx 2) must NOT be a self-reference!
+        let mut self_wb = Workbook::new_blank();
+        for r in 0..10u32 {
+            number(&mut self_wb, 0, r, 0, f64::from(r + 1));
+            number(&mut self_wb, 0, r, 4, f64::from((r + 1) * 100));
+            formula(&mut self_wb, 0, r, 2, &format!("=VLOOKUP(A{},$A:$F,COLUMN(E{}),FALSE)", r + 1, r + 1));
+        }
+        formula::recalc_all_force(&mut self_wb);
+        assert_eq!(self_wb.sheets[0].value(4, 2), Value::Number(500.0));
+        let self_deps = Deps::build_after_recalc(&self_wb);
+        assert!(
+            !self_deps.edit_closure(&[(0, 4, 2)]).contains(&(0, 4, 2)),
+            "COLUMN(E5)-narrowed VLOOKUP inside table col C must not self-reference"
+        );
     }
 }
