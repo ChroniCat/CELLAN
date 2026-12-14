@@ -29,6 +29,7 @@ pub(crate) struct BackstageShareInfo {
 pub(crate) struct BackstageCtx {
     pub(crate) page: u8,
     pub(crate) wb_path: Option<PathBuf>,
+    pub(crate) wb_title: Option<String>,
     pub(crate) sheet_count: usize,
     pub(crate) cell_count: usize,
     pub(crate) link_count: usize,
@@ -267,6 +268,13 @@ pub(crate) fn show_backstage(
                         .as_ref()
                         .and_then(|p| p.file_name())
                         .map(|s| s.to_string_lossy().to_string())
+                        .or_else(|| {
+                            bs.wb_title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
                         .unwrap_or_else(|| pick("未命名.xlsx", "Untitled.xlsx").into());
                     match bs.page {
                         0 => {
@@ -1693,6 +1701,7 @@ mod tests {
         let bs = BackstageCtx {
             page: 0,
             wb_path: None,
+            wb_title: None,
             sheet_count: 1,
             cell_count: 0,
             link_count: 0,
@@ -1809,6 +1818,7 @@ mod tests {
         let bs = BackstageCtx {
             page: 0,
             wb_path: None,
+            wb_title: None,
             sheet_count: 1,
             cell_count: 0,
             link_count: 0,

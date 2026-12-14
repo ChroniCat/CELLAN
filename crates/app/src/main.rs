@@ -2587,6 +2587,7 @@ impl SheetApp {
                 split_grids: HashMap::new(),
                 polling_parked_collab: false,
                 autosave_pace: Default::default(),
+                doc_tab_rename: None,
             },
             app: AppRuntimeState {
                 prefs: loaded_prefs,
@@ -7491,6 +7492,14 @@ impl SheetApp {
                     .filter(|n| !n.hosting)
                     .and_then(|n| n.connected_doc_title())
             })
+            .or_else(|| {
+                self.wb
+                    .draft_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| "未命名".into())
     }
 
@@ -7509,6 +7518,14 @@ impl SheetApp {
                         .or(doc.core.tasks.open_path.as_ref())
                         .and_then(|p| p.file_name())
                         .map(|s| s.to_string_lossy().to_string())
+                        .or_else(|| {
+                            doc.core.wb
+                                .draft_title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
                         .unwrap_or_else(|| doc.title.clone()),
                 );
             }
@@ -11942,9 +11959,17 @@ impl SheetApp {
         } else {
             None
         };
+        let wb_title = self
+            .wb
+            .draft_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|_| self.wb.title());
         let bs = backstage_ui::BackstageCtx {
             page,
             wb_path,
+            wb_title,
             sheet_count: self.wb.sheets.len(),
             cell_count: self.wb.sheet(self.sheet_idx).len(),
             link_count: self.wb.links.len(),
@@ -14005,6 +14030,19 @@ fn elide(s: &str, max_chars: usize) -> String {
     fn switch_tab(&mut self, idx: usize) { doc_io::tabs::switch_tab(self, idx); }
     fn tab_title(&self, idx: usize) -> String { doc_io::tabs::tab_title(self, idx) }
     pub(crate) fn tab_uid(&self, idx: usize) -> Option<u64> { doc_io::tabs::tab_uid(self, idx) }
+    pub(crate) fn can_rename_doc_tab(&self, uid: u64) -> Result<(), String> {
+        doc_io::tabs::can_rename_tab(self, uid)
+    }
+    pub(crate) fn initial_tab_rename_draft(&self, uid: u64) -> Option<String> {
+        doc_io::tabs::initial_tab_rename_draft(self, uid)
+    }
+    pub(crate) fn rename_doc_tab_by_uid(
+        &mut self,
+        uid: u64,
+        raw_input: &str,
+    ) -> Result<doc_io::tabs::TabRenameOutcome, String> {
+        doc_io::tabs::rename_tab_by_uid(self, uid, raw_input)
+    }
     pub(crate) fn move_tab(&mut self, from: usize, to: usize) -> bool { doc_io::tabs::move_tab(self, from, to) }
     fn open_in_new_tab(&mut self, path: PathBuf) { doc_io::tabs::open_in_new_tab(self, path); }
     fn find_tab_by_uid(&self, uid: u64) -> Option<usize> { doc_io::tabs::find_tab_by_uid(self, uid) }
@@ -17878,6 +17916,46 @@ impl doc_io::DocIoHost for SheetApp {
     fn backup_busy(&self) -> bool { self.app.backup_center.is_busy() }
     fn on_backup_doc_saved(&mut self, doc_uid: u64, old_path: Option<PathBuf>, new_path: PathBuf) {
         SheetApp::on_backup_doc_saved(self, doc_uid, old_path, new_path);
+    }
+    fn on_doc_renamed(&mut self, doc_uid: u64, old_path: PathBuf, new_path: PathBuf) {
+        self.app
+            .backup_center
+            .on_doc_renamed(None, old_path, new_path.clone());
+        if self.doc_uid == doc_uid {
+            let is_open =
+                self.app.non_ai_sidebar() == Some(app_state::RightSidebarSlot::VersionHistory);
+            self.app
+                .version_history
+                .sync_source_path(is_open, Some(new_path.as_path()));
+            if let Some(log) = self.wb.audit.log.as_ref()
+                && self
+                    .doc
+                    .audit
+                    .audit_state
+                    .verification
+                    .as_ref()
+                    .is_none_or(|v| v.severity != sheetcore::audit::AuditSeverity::Tampered)
+            {
+                audit_store::record_verified_watermark(Some(new_path.as_path()), log);
+            }
+        } else if let Some(TabSlot::Parked(doc)) = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| matches!(t, TabSlot::Parked(d) if d.core.doc_uid == doc_uid))
+        {
+            if let Some(log) = doc.core.wb.audit.log.as_ref()
+                && doc
+                    .state
+                    .audit
+                    .audit_state
+                    .verification
+                    .as_ref()
+                    .is_none_or(|v| v.severity != sheetcore::audit::AuditSeverity::Tampered)
+            {
+                audit_store::record_verified_watermark(Some(new_path.as_path()), log);
+            }
+        }
     }
     fn poll_reorder(&mut self) { SheetApp::poll_reorder(self); }
     fn set_workbook_open_password(&mut self, password: String) { SheetApp::set_workbook_open_password(self, password); }

@@ -814,12 +814,7 @@ pub(crate) fn pick_save_path(
             .add_filter("CSV（当前工作表，UTF-8）", &["csv"])
             .add_filter("TSV（当前工作表，UTF-8）", &["tsv"]);
     }
-    let stem = wb
-        .path
-        .as_deref()
-        .and_then(|p| p.file_stem())
-        .and_then(|s| s.to_str())
-        .unwrap_or("未命名");
+    let stem = wb.save_file_stem();
     let suffix = if wb.document_signature_source.is_some() {
         dialog = dialog.set_title("另存未签名副本，请使用新文件名");
         "-未签名副本"

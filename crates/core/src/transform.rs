@@ -295,6 +295,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         pivot_calc_fields,
         styles,
         path,
+        draft_title,
         base_package,
         decrypted,
         date_system,
@@ -350,6 +351,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(pivot_calc_fields, FieldCoordPolicy::CoordFree);
     assert_field_policy(styles, FieldCoordPolicy::CoordFree);
     assert_field_policy(path, FieldCoordPolicy::CoordFree);
+    assert_field_policy(draft_title, FieldCoordPolicy::CoordFree);
     assert_field_policy(base_package, FieldCoordPolicy::CoordFree);
     assert_field_policy(decrypted, FieldCoordPolicy::CoordFree);
     assert_field_policy(date_system, FieldCoordPolicy::CoordFree);

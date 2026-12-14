@@ -44,6 +44,13 @@ pub(crate) fn update_window_title(host: &mut impl DocIoHost, ctx: &egui::Context
                 .and_then(|n| n.connected_doc_title())
                 .filter(|t| t != "未命名" && t != "Untitled")
         })
+        .or_else(|| {
+            c.wb.draft_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|_| c.wb.title())
+        })
         .unwrap_or_else(|| crate::i18n::pick("未命名.xlsx", "Untitled.xlsx").into());
     let mut title = name;
     if c.wb.dirty || c.tasks.saving.is_some() {
@@ -269,6 +276,7 @@ pub(crate) fn create_from_template(host: &mut impl DocIoHost, k: usize) {
             let (c, _) = host.io_ref();
             c.workspace.tabs.len() == 1
                 && c.wb.path.is_none()
+                && c.wb.draft_title.is_none()
                 && !c.wb.dirty
                 && !is_editing
                 && c.net.is_none()
@@ -834,6 +842,7 @@ fn retire_discarded_workbook(
 /// 用全新空白文档状态替换活动工作簿，保留跨标签全局通知（`target_doc_uid == None`）。
 pub(crate) fn install_blank_doc_state(host: &mut impl DocIoHost, wb: Workbook) {
     let (c, _) = host.io_mut();
+    c.workspace.doc_tab_rename = None;
     let carry_global_notice = c
         .doc
         .load
@@ -873,6 +882,7 @@ pub(crate) fn open_detached_workbook_in_new_tab(
             let (c, _) = host.io_ref();
             c.workspace.tabs.len() == 1
                 && c.wb.path.is_none()
+                && c.wb.draft_title.is_none()
                 && !c.wb.dirty
                 && !is_editing
                 && c.net.is_none()
@@ -976,6 +986,7 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
         deps_built_before
     };
     let (c, _) = host.io_mut();
+    c.workspace.doc_tab_rename = None;
     let title = crate::collab_session::doc_title_with_remote(
         c.wb,
         c.tasks.open_path.as_ref(),
@@ -1220,6 +1231,7 @@ pub(crate) fn switch_tab(host: &mut impl DocIoHost, idx: usize) {
     host.release_lock();
     host.drop_merge_confirmation();
     host.cancel_bg_recalc_on_switch();
+    host.io_mut().0.workspace.doc_tab_rename = None;
     let parked = park_current(host);
     let target = {
         let (c, _) = host.io_mut();
@@ -1254,44 +1266,30 @@ pub(crate) fn switch_tab(host: &mut impl DocIoHost, idx: usize) {
 
 pub(crate) fn tab_title(host: &impl DocIoHost, idx: usize) -> String {
     let (c, _) = host.io_ref();
+    let en = crate::i18n::is_en();
     match c.workspace.tabs.get(idx) {
-        Some(TabSlot::Active) => c
-            .wb
-            .path
-            .as_ref()
-            .or(c.tasks.open_path.as_ref())
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
-            .or_else(|| {
-                c.net
-                    .as_ref()
-                    .filter(|n| !n.hosting)
-                    .and_then(|n| n.connected_doc_title())
-                    .filter(|t| t != "未命名" && t != "Untitled")
-                    .map(|t| {
-                        if crate::i18n::is_en() {
-                            format!("{t} (Shared)")
-                        } else {
-                            format!("{t}（共享）")
-                        }
-                    })
-            })
-            .unwrap_or_else(|| crate::i18n::pick("未命名", "Untitled").into()),
+        Some(TabSlot::Active) => crate::collab_session::doc_title_with_remote(
+            c.wb,
+            c.tasks.open_path.as_ref(),
+            c.net.as_ref(),
+            en,
+        ),
         Some(TabSlot::Parked(p)) => {
-            if p.core.wb.path.is_none()
-                && p.core.tasks.open_path.is_none()
-                && p.core
+            let has_authoritative = p.core.wb.path.is_some()
+                || p.core.tasks.open_path.is_some()
+                || p.core.wb.draft_title.is_some()
+                || p.core
                     .net
                     .as_ref()
-                    .is_some_and(|n| !n.hosting && n.connected_doc_title().is_some())
-            {
+                    .is_some_and(|n| !n.hosting && n.connected_doc_title().is_some());
+            if has_authoritative {
                 crate::collab_session::doc_title_with_remote(
                     &p.core.wb,
                     p.core.tasks.open_path.as_ref(),
                     p.core.net.as_ref(),
-                    crate::i18n::is_en(),
+                    en,
                 )
-            } else if p.title == "未命名" && crate::i18n::is_en() {
+            } else if p.title == "未命名" && en {
                 "Untitled".into()
             } else {
                 p.title.clone()
@@ -1299,6 +1297,489 @@ pub(crate) fn tab_title(host: &impl DocIoHost, idx: usize) -> String {
         }
         None => String::new(),
     }
+}
+
+/// 顶部文档标签页双击重命名提交结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TabRenameOutcome {
+    Unchanged,
+    RenamedDraft(String),
+    RenamedFile {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        file_name: String,
+    },
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// 校验工作簿标签页名称（同时适用于未命名草稿名与已保存文件主干名，确保跨保存与 Windows 磁盘命名一致合法）。
+pub(crate) fn validate_workbook_tab_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(crate::i18n::pick(
+            "工作簿名称不能为空",
+            "Workbook name cannot be empty",
+        ));
+    }
+    if trimmed.encode_utf16().count() > 180 {
+        return Err(crate::i18n::pick(
+            "工作簿名称过长（最多 180 个字符）",
+            "Workbook name is too long (max 180 characters)",
+        ));
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Err(crate::i18n::pick(
+            "文件名不能包含 \\ / : * ? \" < > | 或控制字符",
+            "File name cannot contain \\ / : * ? \" < > | or control characters",
+        ));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.ends_with('.') {
+        return Err(crate::i18n::pick(
+            "文件名不能以小数点结尾",
+            "File name cannot end with a period",
+        ));
+    }
+    if is_windows_reserved_device_name(trimmed) {
+        return Err(crate::i18n::pick(
+            "不能使用系统保留文件名（如 CON、PRN、AUX、NUL）",
+            "Reserved Windows device names (CON, PRN, AUX, NUL, etc.) are not allowed",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_saved_file_name(old_path: &std::path::Path, raw_input: &str) -> Result<String, &'static str> {
+    let validated = validate_workbook_tab_name(raw_input)?;
+    let orig_ext = old_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    let final_name = if let Some(ext) = orig_ext {
+        let suffix = format!(".{ext}");
+        let cut = validated.len().saturating_sub(suffix.len());
+        if validated.len() >= suffix.len()
+            && validated.is_char_boundary(cut)
+            && validated[cut..].eq_ignore_ascii_case(&suffix)
+        {
+            let stem_raw = &validated[..cut];
+            let stem = validate_workbook_tab_name(stem_raw)?;
+            format!("{stem}.{ext}")
+        } else {
+            format!("{validated}.{ext}")
+        }
+    } else {
+        validated
+    };
+    if final_name.encode_utf16().count() > 200 {
+        return Err(crate::i18n::pick(
+            "文件名过长（最多 200 个字符）",
+            "File name is too long (max 200 characters)",
+        ));
+    }
+    Ok(final_name)
+}
+
+#[cfg(windows)]
+fn rename_file_no_overwrite(
+    old_path: &std::path::Path,
+    new_path: &std::path::Path,
+    same_file_case_only: bool,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    if !same_file_case_only && new_path.try_exists().unwrap_or(false) {
+        let name = new_path
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        return Err(if crate::i18n::is_en() {
+            format!("A file named \"{name}\" already exists in this folder")
+        } else {
+            format!("同目录下已存在同名文件：{name}")
+        });
+    }
+    let src_w: Vec<u16> = old_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = new_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Flags = 0: atomic same-volume rename that NEVER overwrites an existing distinct file.
+    // Case-only renames (`a.xlsx` -> `A.xlsx`) also succeed on NTFS with flags = 0.
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    let name = new_path
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let msg = match err.raw_os_error() {
+        Some(80 | 183) => {
+            if crate::i18n::is_en() {
+                format!("A file named \"{name}\" already exists in this folder")
+            } else {
+                format!("同目录下已存在同名文件：{name}")
+            }
+        }
+        Some(2 | 3) => crate::i18n::pick(
+            "重命名失败：原文件已不存在或被移走",
+            "Rename failed: original file no longer exists",
+        )
+        .into(),
+        Some(5 | 32 | 33) => crate::i18n::pick(
+            "重命名失败：文件正被其他程序占用或没有写入权限",
+            "Rename failed: file is in use by another program or access denied",
+        )
+        .into(),
+        _ => {
+            if crate::i18n::is_en() {
+                format!("Rename failed: {err}")
+            } else {
+                format!("重命名失败：{err}")
+            }
+        }
+    };
+    Err(msg)
+}
+
+#[cfg(not(windows))]
+fn rename_file_no_overwrite(
+    old_path: &std::path::Path,
+    new_path: &std::path::Path,
+    same_file_case_only: bool,
+) -> Result<(), String> {
+    if !same_file_case_only && new_path.try_exists().unwrap_or(false) {
+        let name = new_path
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        return Err(if crate::i18n::is_en() {
+            format!("A file named \"{name}\" already exists in this folder")
+        } else {
+            format!("同目录下已存在同名文件：{name}")
+        });
+    }
+    std::fs::rename(old_path, new_path).map_err(|err| {
+        if crate::i18n::is_en() {
+            format!("Rename failed: {err}")
+        } else {
+            format!("重命名失败：{err}")
+        }
+    })
+}
+
+/// 检查指定 `doc_uid` 的标签页当前是否允许重命名（入口与提交两阶段共用，杜绝协作/保存/加载中误改）。
+pub(crate) fn can_rename_tab(host: &impl DocIoHost, uid: u64) -> Result<(), String> {
+    let Some(idx) = find_tab_by_uid(host, uid) else {
+        return Err(crate::i18n::pick("目标标签页已关闭", "Target tab is already closed").into());
+    };
+    if host.workbook_draft_window(Some(uid)).is_some() {
+        return Err(crate::i18n::pick(
+            "请先在独立窗口确认或取消正在编辑的单元格",
+            "Finish or cancel cell editing in the detached window first",
+        )
+        .into());
+    }
+    let pivot_running = host.pivot_bg_running();
+    let ai_busy = host.ai_is_busy();
+    let (c, _) = host.io_ref();
+    if c.workspace.tab_close_confirm == Some(uid) || c.workspace.pending_tab_closes.contains(&uid) {
+        return Err(crate::i18n::pick(
+            "该标签页正在关闭，暂不支持重命名",
+            "Cannot rename a tab that is closing",
+        )
+        .into());
+    }
+    let (is_active, wb, tasks, net, collab, parked_pivot) = match &c.workspace.tabs[idx] {
+        TabSlot::Active => (true, c.wb, c.tasks, c.net.as_ref(), &c.doc.collab, false),
+        TabSlot::Parked(doc) => (
+            false,
+            &doc.core.wb,
+            &doc.core.tasks,
+            doc.core.net.as_ref(),
+            &doc.state.collab,
+            doc.state.calc.parked_pivot.is_some(),
+        ),
+    };
+    if net.is_some()
+        || collab.room_lost
+        || collab.joined_doc
+        || collab.pending_host_start.is_some()
+        || collab.ready_host_start.is_some()
+        || collab.delegated_save_pending.is_some()
+        || !collab.outbox.is_empty()
+    {
+        if wb.path.is_none() && (net.is_some_and(|n| !n.hosting) || collab.joined_doc) {
+            return Err(crate::i18n::pick(
+                "协作访客暂不支持重命名共享工作簿",
+                "Guests cannot rename a shared workbook",
+            )
+            .into());
+        }
+        return Err(crate::i18n::pick(
+            "协作中的工作簿暂不支持直接重命名，请先停止共享或离开协作",
+            "Cannot rename while collaborating; stop sharing or leave the session first",
+        )
+        .into());
+    }
+    if tasks.saving.is_some() || tasks.save_after_recalc {
+        return Err(crate::i18n::pick(
+            "正在保存，完成后再重命名",
+            "Cannot rename while saving is in progress",
+        )
+        .into());
+    }
+    if tasks.open_rx.is_some() || tasks.open_path.is_some() {
+        return Err(crate::i18n::pick(
+            "正在加载或重算，完成后再重命名",
+            "Cannot rename while loading or recalculating",
+        )
+        .into());
+    }
+    if tasks.csv_export.is_some() {
+        return Err(crate::i18n::pick(
+            "正在导出 CSV，完成后再重命名",
+            "Cannot rename while exporting CSV",
+        )
+        .into());
+    }
+    if tasks.reorder.is_some() || (is_active && pivot_running) || parked_pivot {
+        return Err(crate::i18n::pick(
+            "正在处理后台任务，完成后再重命名",
+            "Cannot rename while a background task is running",
+        )
+        .into());
+    }
+    if is_active && ai_busy {
+        return Err(crate::i18n::pick(
+            "AI 助手正在处理此工作簿，完成后再重命名",
+            "Cannot rename while the AI assistant is modifying this workbook",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// 生成双击顶部文档标签页时的初始编辑文本：
+/// - 已保存文件预填不含扩展名的主干名（自动保留原扩展名）；
+/// - 未命名工作簿预填当前草稿名或「未命名」。
+pub(crate) fn initial_tab_rename_draft(host: &impl DocIoHost, uid: u64) -> Option<String> {
+    let idx = find_tab_by_uid(host, uid)?;
+    let (c, _) = host.io_ref();
+    let wb = match c.workspace.tabs.get(idx)? {
+        TabSlot::Active => c.wb,
+        TabSlot::Parked(doc) => &doc.core.wb,
+    };
+    if let Some(path) = wb.path.as_deref() {
+        let stem = path
+            .file_stem()
+            .or_else(|| path.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(stem)
+    } else {
+        Some(
+            wb.draft_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::i18n::pick("未命名", "Untitled").into()),
+        )
+    }
+}
+
+/// 提交顶部文档标签页重命名：
+/// - 未命名工作簿更新待保存草稿名（`Ctrl+S` 默认带入）；
+/// - 已保存工作簿原子重命名同目录磁盘文件（不覆盖同名文件、保留原扩展名），并同步重绑路径、基准修订、最近文件与外链。
+pub(crate) fn rename_tab_by_uid<H: DocIoHost>(
+    host: &mut H,
+    uid: u64,
+    raw_input: &str,
+) -> Result<TabRenameOutcome, String> {
+    can_rename_tab(host, uid)?;
+    let Some(idx) = find_tab_by_uid(host, uid) else {
+        return Err(crate::i18n::pick("目标标签页已关闭", "Target tab is already closed").into());
+    };
+    let (is_active, old_path_opt) = {
+        let (c, _) = host.io_ref();
+        match &c.workspace.tabs[idx] {
+            TabSlot::Active => (true, c.wb.path.clone()),
+            TabSlot::Parked(doc) => (false, doc.core.wb.path.clone()),
+        }
+    };
+
+    let Some(old_path) = old_path_opt else {
+        let validated = validate_workbook_tab_name(raw_input).map_err(str::to_owned)?;
+        let desired = if validated == "未命名" || validated.eq_ignore_ascii_case("Untitled") {
+            None
+        } else {
+            Some(validated)
+        };
+        let (c, a) = host.io_mut();
+        let current_draft = match &c.workspace.tabs[idx] {
+            TabSlot::Active => c.wb.draft_title.clone(),
+            TabSlot::Parked(doc) => doc.core.wb.draft_title.clone(),
+        };
+        if current_draft == desired {
+            return Ok(TabRenameOutcome::Unchanged);
+        }
+        match &mut c.workspace.tabs[idx] {
+            TabSlot::Active => {
+                c.wb.draft_title = desired.clone();
+            }
+            TabSlot::Parked(doc) => {
+                doc.core.wb.draft_title = desired.clone();
+                doc.title = desired.clone().unwrap_or_else(|| "未命名".into());
+            }
+        }
+        a.recovery_saved_gen.remove(&uid);
+        let display = desired
+            .clone()
+            .unwrap_or_else(|| crate::i18n::pick("未命名", "Untitled").into());
+        *c.status = if desired.is_some() {
+            if crate::i18n::is_en() {
+                format!("Renamed workbook to {display}")
+            } else {
+                format!("已将工作簿命名为 {display}")
+            }
+        } else {
+            crate::i18n::pick("已恢复为未命名工作簿", "Reset workbook name to Untitled").into()
+        };
+        return Ok(TabRenameOutcome::RenamedDraft(display));
+    };
+
+    let final_name = resolve_saved_file_name(&old_path, raw_input).map_err(str::to_owned)?;
+    let old_name = old_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if final_name == old_name {
+        return Ok(TabRenameOutcome::Unchanged);
+    }
+    let new_path = old_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(&final_name))
+        .unwrap_or_else(|| PathBuf::from(&final_name));
+
+    let probe = single_instance::PathComparison::new(&new_path);
+    let conflict = {
+        let (c, _) = host.io_ref();
+        c.workspace.tabs.iter().any(|tab| {
+            let (other_uid, wb, tasks) = match tab {
+                TabSlot::Active => (c.doc_uid, c.wb, c.tasks),
+                TabSlot::Parked(doc) => (doc.core.doc_uid, &doc.core.wb, &doc.core.tasks),
+            };
+            if other_uid == uid {
+                return false;
+            }
+            wb.path.as_deref().is_some_and(|p| probe.matches(p))
+                || tasks.open_path.as_deref().is_some_and(|p| probe.matches(p))
+                || tasks.saving.as_ref().is_some_and(|s| probe.matches(&s.target))
+                || tasks.csv_export.as_ref().is_some_and(|j| probe.matches(&j.target))
+        })
+    };
+    if conflict {
+        return Err(if crate::i18n::is_en() {
+            format!("\"{final_name}\" is already open or saving in another tab")
+        } else {
+            format!("{final_name} 已由其他标签页打开或正在保存，请换一个名称")
+        });
+    }
+
+    let same_file_case_only = old_name.eq_ignore_ascii_case(&final_name)
+        && sheetcore::xlsx::same_file(&old_path, &new_path);
+    rename_file_no_overwrite(&old_path, &new_path, same_file_case_only)?;
+
+    {
+        let (c, a) = host.io_mut();
+        match &mut c.workspace.tabs[idx] {
+            TabSlot::Active => {
+                c.wb.rebind_renamed_path(&old_path, &new_path);
+                c.tasks.base_hash_rx = None;
+                c.doc.collab.wb_base_hash.clear();
+                c.doc.collab.collab_ui_cache = None;
+                if !c.wb.calc_manual
+                    && !c.doc.calc.manual_calc
+                    && crate::document_tasks::workbook_has_env_formula(c.wb)
+                {
+                    c.tasks.needs_full = true;
+                }
+            }
+            TabSlot::Parked(doc) => {
+                doc.core.wb.rebind_renamed_path(&old_path, &new_path);
+                doc.core.tasks.base_hash_rx = None;
+                doc.state.collab.wb_base_hash.clear();
+                doc.state.collab.collab_ui_cache = None;
+                doc.title = final_name.clone();
+                if !doc.core.wb.calc_manual
+                    && !doc.state.calc.manual_calc
+                    && crate::document_tasks::workbook_has_env_formula(&doc.core.wb)
+                {
+                    doc.core.tasks.needs_full = true;
+                }
+            }
+        }
+        recent::rename(&old_path, &new_path);
+        *a.recent_cache = None;
+        a.recovery_saved_gen.remove(&uid);
+        *a.xlink_last_check = None;
+        *c.status = if crate::i18n::is_en() {
+            format!("Renamed file to {final_name}")
+        } else {
+            format!("已将文件重命名为 {final_name}")
+        };
+    }
+    host.tree_set_recent(recent::load());
+    if is_active {
+        host.tree_locate_current(new_path.clone());
+    }
+    host.on_doc_renamed(uid, old_path.clone(), new_path.clone());
+    let _ = xlinks::sync_xlinks_from_open_tabs(host, None);
+    Ok(TabRenameOutcome::RenamedFile {
+        old_path,
+        new_path,
+        file_name: final_name,
+    })
 }
 
 pub(crate) fn tab_uid(host: &impl DocIoHost, idx: usize) -> Option<u64> {
@@ -1315,6 +1796,7 @@ pub(crate) fn move_tab(host: &mut impl DocIoHost, from: usize, to: usize) -> boo
     if from == to || from >= c.workspace.tabs.len() || to >= c.workspace.tabs.len() {
         return false;
     }
+    c.workspace.doc_tab_rename = None;
     let slot = c.workspace.tabs.remove(from);
     c.workspace.tabs.insert(to, slot);
     if c.workspace.active_tab == from {
@@ -1344,6 +1826,7 @@ pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathB
     host.cancel_bg_recalc_on_switch();
     let has_open = {
         let (c, _) = host.io_mut();
+        c.workspace.doc_tab_rename = None;
         c.workspace.show_start = false;
         c.workspace.has_open_workbook
     };
@@ -1540,6 +2023,16 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
     let Some(closing_uid) = tab_uid(host, idx) else {
         return;
     };
+    {
+        let (c, _) = host.io_mut();
+        if c.workspace
+            .doc_tab_rename
+            .as_ref()
+            .is_some_and(|r| r.doc_uid == closing_uid)
+        {
+            c.workspace.doc_tab_rename = None;
+        }
+    }
     if host.workbook_draft_window(Some(closing_uid)).is_some() {
         *host.io_mut().0.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
         return;

@@ -344,6 +344,7 @@ pub(crate) fn open_any(host: &mut impl DocIoHost, path: PathBuf) {
         !c.workspace.has_open_workbook
             || (c.workspace.tabs.len() == 1
                 && c.wb.path.is_none()
+                && c.wb.draft_title.is_none()
                 && c.tasks.open_path.is_none()
                 && c.tasks.open_rx.is_none()
                 && c.tasks.saving.is_none()

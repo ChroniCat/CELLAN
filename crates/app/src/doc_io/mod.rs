@@ -246,6 +246,7 @@ pub(crate) trait DocIoHost {
     fn poll_history_warnings(&mut self);
     fn backup_busy(&self) -> bool;
     fn on_backup_doc_saved(&mut self, doc_uid: u64, old_path: Option<PathBuf>, new_path: PathBuf);
+    fn on_doc_renamed(&mut self, _doc_uid: u64, _old_path: PathBuf, _new_path: PathBuf) {}
     fn poll_reorder(&mut self);
     fn set_workbook_open_password(&mut self, password: String);
 
@@ -395,6 +396,7 @@ mod tests {
                     split_grids: HashMap::new(),
                     polling_parked_collab: false,
                     autosave_pace: Default::default(),
+                    doc_tab_rename: None,
                 },
                 t0: Instant::now(),
                 prefs: ui_prefs::UiPrefs::default(),

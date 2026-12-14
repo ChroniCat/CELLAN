@@ -118,6 +118,8 @@ try {
         "flashfill::planning::tests::flash_fill_parallel_order_sparse_retry_and_cancellation",
         "flashfill::planning::tests::flash_fill_display_text_and_unrelated_column_survive_fast_path",
         "tx::tests::ordered_and_repeated_cell_batches_preserve_first_touch_and_history",
+        "model::tests::workbook_draft_title_save_stem_and_rebind_renamed_path_roundtrip",
+        "backup::vault::perf_w3_tests::rekey_path_migrates_snapshots_and_handles_case_only_rename",
         "tx::tests::compound_batches_validate_before_writing_and_sort_spill_ownership",
         "tx::tests::dense_literal_batch_shares_audit_until_partial_undo",
         "tx::tests::dense_batch_threshold_and_sparse_changes_keep_history_compact",
@@ -1100,7 +1102,9 @@ try {
         "data_reorder::sort_link_tests::sort_preserves_dynamic_formulas_and_outside_changes_across_worker_paths",
         "data_reorder::sort_link_tests::room_sort_rejects_unrepresentable_dynamic_changes_but_allows_independent_sort",
         "data_reorder::sort_link_tests::room_cut_and_drag_keep_source_when_a_dynamic_dependent_cannot_be_rewritten",
-        "document_tests::save_and_exit_waits_for_bg_deps_or_unwinding_deps_instead_of_full_recalc")
+        "document_tests::save_and_exit_waits_for_bg_deps_or_unwinding_deps_instead_of_full_recalc",
+        "wps_chrome::sheet_tab_tests::doc_tab_double_click_inline_renames_untitled_and_respects_ime_escape_and_blur",
+        "wps_chrome::sheet_tab_tests::doc_tab_double_click_renames_saved_file_on_disk_and_blocks_conflicts_and_collab")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

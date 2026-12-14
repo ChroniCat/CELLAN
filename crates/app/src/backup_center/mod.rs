@@ -470,6 +470,28 @@ impl BackupCenterState {
         );
     }
 
+    /// 文档同目录重命名回调：异步迁移本地备份库中的历史快照谱系至新路径。
+    pub(crate) fn on_doc_renamed(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        old_path: PathBuf,
+        new_path: PathBuf,
+    ) {
+        let title = new_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "工作簿".into());
+        self.dispatch(
+            ctx,
+            BackupWorkerCmd::RekeyPath {
+                old_path,
+                new_path,
+                title,
+            },
+        );
+        self.mark_needs_refresh();
+    }
+
     /// 启动「恢复至当前文档」后台流程（先强制生成恢复前保护快照，失败立即中止）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dispatch_restore_to_current(
