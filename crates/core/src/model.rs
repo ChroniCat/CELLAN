@@ -964,9 +964,9 @@ pub(crate) struct RemappedRows {
 
 impl RemappedRows {
     pub(crate) fn apply(self, sheet: &mut Sheet) {
-        sheet.cells = self.cells;
+        let old_cells = std::mem::replace(&mut sheet.cells, self.cells);
         sheet.cleared = self.cleared;
-        sheet.finish_axis_remap(self.styles);
+        sheet.finish_axis_remap_with_old_cells(self.styles, Some(old_cells));
     }
 }
 
@@ -1680,6 +1680,37 @@ impl Sheet {
         changed
     }
 
+    /// Parallel qualified-formula rewrite on this sheet (skips pages without `!` in O(1)).
+    /// When `collect` is `true`, returns `(CellRef, old_formula, new_formula)` for every changed cell.
+    pub(crate) fn rewrite_qualified_formulas_parallel<F>(
+        &mut self,
+        foreign_sheet: &str,
+        collect: bool,
+        rewrite_one: F,
+    ) -> Vec<(CellRef, std::sync::Arc<str>, std::sync::Arc<str>)>
+    where
+        F: Fn(&str) -> Option<std::sync::Arc<str>> + Sync,
+    {
+        let (changed, log) = if collect {
+            let log = self
+                .cells
+                .rewrite_formulas_parallel_collect(Some(foreign_sheet), rewrite_one);
+            (!log.is_empty(), log)
+        } else {
+            let changed = self
+                .cells
+                .rewrite_formulas_parallel(Some(foreign_sheet), rewrite_one);
+            (changed, Vec::new())
+        };
+        if changed {
+            self.bump_formula_revision();
+            if !self.loading {
+                self.edited = true;
+            }
+        }
+        log
+    }
+
     /// Strip formulas (keeping cached values and auto-demoting `Mixed` -> `Numbers`/`Values` slabs)
     /// across rectangle `[r1..=r2, c1..=c2]`. Returns count of cells whose formula was cleared.
     #[allow(dead_code)]
@@ -1856,7 +1887,10 @@ impl Sheet {
 
     pub(crate) fn replace_cell_store(&mut self, cells: Store) {
         self.bump_formula_revision();
-        self.cells = cells;
+        let old = std::mem::replace(&mut self.cells, cells);
+        if old.len() >= crate::store::LARGE_STORE_DISPOSAL_CELLS {
+            crate::store::offload_large_drop(old);
+        }
     }
 
     pub fn formula_cells(&self) -> impl Iterator<Item = (CellRef, &Cell)> {
@@ -1893,10 +1927,29 @@ impl Sheet {
         self.finish_axis_remap(styles);
     }
 
+    /// Fast axis remap for internal projections / `BaselineBook` materialization that
+    /// never track save-time `cleared` or `style_edits` journals.
+    #[allow(dead_code)]
+    pub(crate) fn remap_cell_axis_no_journal(
+        &mut self,
+        rows: bool,
+        at: u32,
+        map: impl Fn(u32) -> Option<u32> + Copy,
+    ) {
+        self.cells.remap_axis_no_journal(rows, at, map);
+        self.styles.remap_axis(rows, at, map);
+        self.bump_formula_revision();
+        self.edited = true;
+    }
+
     fn finish_axis_remap(&mut self, styles: CellStyles) {
+        self.finish_axis_remap_with_old_cells(styles, None);
+    }
+
+    fn finish_axis_remap_with_old_cells(&mut self, styles: CellStyles, old_cells: Option<Store>) {
         self.bump_formula_revision();
         self.styles.diff_into_journal(&styles, &mut self.style_edits);
-        self.styles = styles;
+        let old_styles = std::mem::replace(&mut self.styles, styles);
         // Removing an old cell on disk also removes its format. Reapply any
         // explicitly styled blank which now occupies that same position.
         self.styles.intersect_journal_into(&self.cleared, &mut self.style_edits);
@@ -1905,6 +1958,16 @@ impl Sheet {
             self.display_style_revision = next_sheet_identity();
         }
         self.edited = true;
+        let offload_cells = old_cells
+            .as_ref()
+            .is_some_and(|c| c.len() >= crate::store::LARGE_STORE_DISPOSAL_CELLS);
+        let offload_styles = old_styles.len() >= crate::store::LARGE_STORE_DISPOSAL_CELLS;
+        if offload_cells || offload_styles {
+            crate::store::offload_large_drop((
+                offload_cells.then_some(old_cells).flatten(),
+                offload_styles.then_some(old_styles),
+            ));
+        }
     }
 
     pub(crate) fn permute_cell_band(&mut self, rows: bool, lo: u32, hi: u32, map: impl Fn(u32) -> u32 + Copy) {
@@ -1922,6 +1985,9 @@ impl Sheet {
             self.display_style_revision = next_sheet_identity();
         }
         self.edited = true;
+        if old_styles.len() >= crate::store::LARGE_STORE_DISPOSAL_CELLS {
+            crate::store::offload_large_drop(old_styles);
+        }
     }
 
     pub(crate) fn changed_cells(&self, other: &Sheet) -> impl Iterator<Item = CellRef> {

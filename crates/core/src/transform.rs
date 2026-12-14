@@ -1047,23 +1047,35 @@ impl CoordTransform {
             } => {
                 let (axis, from, n, at) = (*axis, *from, *n, *at);
                 let min_at = from.min(at);
+                let hi = (from + n).max(at + n);
+                let sh = Shift {
+                    axis,
+                    at: min_at,
+                    n: hi - min_at,
+                    delete: false,
+                    target_sheet: target_sheet.to_string(),
+                    own_sheet: own_name.clone(),
+                    ..Default::default()
+                };
                 sheet
                     .cells_mut()
-                    .rewrite_formulas_parallel(foreign_sheet, |old| {
-                        if !formula_may_be_affected_from(old, axis, min_at) {
-                            return None;
-                        }
-                        let new = crate::refs::permute_axis(
-                            old,
-                            axis,
-                            from,
-                            n,
-                            at,
-                            target_sheet,
-                            &own_name,
-                        );
-                        (new != old).then(|| new.into())
-                    })
+                    .rewrite_formulas_parallel_with(
+                        foreign_sheet,
+                        || Vec::<u8>::with_capacity(128),
+                        |scratch, old| {
+                            if !formula_may_be_affected_from(old, axis, min_at) {
+                                return None;
+                            }
+                            crate::refs::permute_axis_with_shift_into(
+                                old, &sh, from, n, at, scratch,
+                            )
+                            .then(|| {
+                                std::sync::Arc::from(
+                                    std::str::from_utf8(scratch).expect("valid UTF-8"),
+                                )
+                            })
+                        },
+                    )
             }
             Self::AxisShift { .. } | Self::MultiInsert { .. } => {
                 let (shift, insertions) = self.make_shift(target_sheet, &own_name);
@@ -1079,13 +1091,23 @@ impl CoordTransform {
                 let axis = shift.axis;
                 sheet
                     .cells_mut()
-                    .rewrite_formulas_parallel(foreign_sheet, |old| {
-                        if !formula_may_be_affected_from(old, axis, min_at) {
-                            return None;
-                        }
-                        let new = crate::refs::rewrite_mapped_cell_for_source(old, &ms, biff8);
-                        (new != old).then(|| new.into())
-                    })
+                    .rewrite_formulas_parallel_with(
+                        foreign_sheet,
+                        || Vec::<u8>::with_capacity(128),
+                        |scratch, old| {
+                            if !formula_may_be_affected_from(old, axis, min_at) {
+                                return None;
+                            }
+                            crate::refs::rewrite_mapped_cell_for_source_into(
+                                old, &ms, biff8, scratch,
+                            )
+                            .then(|| {
+                                std::sync::Arc::from(
+                                    std::str::from_utf8(scratch).expect("valid UTF-8"),
+                                )
+                            })
+                        },
+                    )
             }
         };
         sheet.edited |= changed;
@@ -1570,6 +1592,81 @@ pub(crate) fn permute_axis_range_split(
     merged
 }
 
+#[inline]
+fn is_formula_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80
+}
+
+/// Skip non-reference syntactic spans that `refs::rewrite_with` always copies
+/// verbatim: string literals (`"..."`), single-quoted qualifiers (`'...'` +
+/// optional `!`), balanced bracketed segments (`[...]`), bare sheet qualifiers
+/// (`Sheet1!`), and (outside a range RHS) function calls (`sum(`).
+#[inline]
+fn skip_non_ref_span(b: &[u8], i: usize, saw_colon: bool) -> Option<usize> {
+    let ch = b[i];
+    if ch == b'"' {
+        let mut j = i + 1;
+        while j < b.len() {
+            if b[j] == b'"' {
+                if b.get(j + 1) == Some(&b'"') {
+                    j += 2;
+                    continue;
+                }
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        return Some(j);
+    }
+    if ch == b'\'' {
+        let mut j = i + 1;
+        while j < b.len() {
+            if b[j] == b'\'' {
+                if b.get(j + 1) == Some(&b'\'') {
+                    j += 2;
+                    continue;
+                }
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        if b.get(j) == Some(&b'!') {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if ch == b'[' {
+        let mut j = i;
+        let mut depth = 0usize;
+        while j < b.len() {
+            match b[j] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        return Some(j);
+    }
+    if (ch.is_ascii_alphabetic() || ch >= 0x80)
+        && (i == 0 || (b[i - 1] != b'$' && !is_formula_ident_byte(b[i - 1])))
+    {
+        let mut j = i + 1;
+        while j < b.len() && is_formula_ident_byte(b[j]) {
+            j += 1;
+        }
+        if b.get(j) == Some(&b'!') || (!saw_colon && b.get(j) == Some(&b'(')) {
+            return Some(j + 1);
+        }
+    }
+    None
+}
+
 /// Conservative O(|formula|) pre-filter: returns `false` ONLY when no token
 /// along `axis` can possibly be rewritten when coordinates `< min_at` stay fixed.
 pub(crate) fn formula_may_be_affected_from(formula: &str, axis: Axis, min_at: u32) -> bool {
@@ -1581,6 +1678,12 @@ pub(crate) fn formula_may_be_affected_from(formula: &str, axis: Axis, min_at: u3
             let mut saw_colon = false;
             let mut prev_num: Option<u64> = None;
             while i < b.len() {
+                if let Some(next) = skip_non_ref_span(b, i, saw_colon) {
+                    saw_colon = false;
+                    prev_num = None;
+                    i = next;
+                    continue;
+                }
                 let ch = b[i];
                 if ch.is_ascii_lowercase() {
                     return true;
@@ -1621,6 +1724,12 @@ pub(crate) fn formula_may_be_affected_from(formula: &str, axis: Axis, min_at: u3
             let mut saw_colon = false;
             let mut prev_col: Option<u32> = None;
             while i < b.len() {
+                if let Some(next) = skip_non_ref_span(b, i, saw_colon) {
+                    saw_colon = false;
+                    prev_col = None;
+                    i = next;
+                    continue;
+                }
                 let ch = b[i];
                 if ch.is_ascii_lowercase() {
                     return true;
@@ -1883,5 +1992,92 @@ fn rewrite_hyperlink_locations_for_target(
             }
         }
         sheet.hyperlinks_dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod prefilter_tests {
+    use super::*;
+
+    #[test]
+    fn formula_may_be_affected_from_ignores_strings_and_qualifiers_with_zero_false_negatives() {
+        // Must skip string literals, bare & quoted sheet qualifiers, brackets, and function names
+        assert!(!formula_may_be_affected_from("=IF(A1=\"yes\",B1,\"no 999\")", Axis::Row, 5));
+        assert!(!formula_may_be_affected_from("=IF(A1=\"yes\",B1,\"no Z99\")", Axis::Col, 2));
+        assert!(!formula_may_be_affected_from("=SUM(Sheet1!A1:A10)", Axis::Row, 20));
+        assert!(!formula_may_be_affected_from("=SUM(Sheet1!A1:B10)", Axis::Col, 2));
+        assert!(!formula_may_be_affected_from("=SUM('Sheet 99'!A1:B10)", Axis::Row, 20));
+        assert!(!formula_may_be_affected_from("=SUM('Sheet 99'!A1:B10)", Axis::Col, 2));
+        assert!(!formula_may_be_affected_from("=SUM('O''Brien 50'!A1:B2)", Axis::Row, 10));
+        assert!(!formula_may_be_affected_from("=sum(A1:B5)", Axis::Row, 10));
+        assert!(!formula_may_be_affected_from("=sum(A1:B5)", Axis::Col, 2));
+        assert!(!formula_may_be_affected_from("=IF(A1=\"a\"\"b\",'My Sheet'!B2,[1]Sheet1!A3)", Axis::Row, 10));
+        assert!(!formula_may_be_affected_from("=SUM(销售表!A1:B5)", Axis::Row, 10));
+
+        // Must return true on lowercase cell refs, leading zeros, reversed ranges, or coords >= min_at
+        assert!(formula_may_be_affected_from("=sum(a5)", Axis::Row, 100));
+        assert!(formula_may_be_affected_from("=sum(a5)", Axis::Col, 50));
+        assert!(formula_may_be_affected_from("=SUM(Sheet1!a1:a5)", Axis::Row, 100));
+        assert!(formula_may_be_affected_from("=SUM('Sheet 1'!A001:A5)", Axis::Row, 100));
+        assert!(formula_may_be_affected_from("=SUM(A10:A5)", Axis::Row, 100));
+        assert!(formula_may_be_affected_from("=SUM(B1:A5)", Axis::Col, 50));
+        assert!(formula_may_be_affected_from("=SUM(Sheet1!A1:A10)", Axis::Row, 5));
+        assert!(formula_may_be_affected_from("=SUM(Sheet1!A1:C10)", Axis::Col, 2));
+        assert!(formula_may_be_affected_from("=$a1!B1", Axis::Row, 100));
+
+        // Differential zero-false-negative check across all axes, ops, and BIFF8
+        let corpus = [
+            "=SUM(A1:B5)",
+            "=IF(A1=\"yes\",B2,\"A99\")",
+            "=SUM(Sheet1!A1:B10)",
+            "=SUM('Sheet 99'!A1:B10)",
+            "=SUM('O''Brien'!$A$1:$B$5)",
+            "=sum(a1:b5)",
+            "=sum(A1:B5)",
+            "=A001+B2",
+            "=SUM(A5:A1)",
+            "=SUM(B1:A5)",
+            "=SUM(1:5)",
+            "=SUM(5:1)",
+            "=SUM(A:B)",
+            "=SUM(B:A)",
+            "=SUM(A1:A65536)",
+            "=SUM(A1:A1048576)",
+            "=SUM(Sheet1!A1:C10)",
+            "=IF(A1=\"hello\",Sheet1!A12,B1)",
+            "=SUM(Sheet1:Sheet3!A1:A10)",
+            "=[1]Sheet1!A100+A1",
+            "=Table1[ColA]+A1",
+            "=SUM(销售表!A1:B2)",
+            "=$a1+B2",
+        ];
+        for axis in [Axis::Row, Axis::Col] {
+            for delete in [false, true] {
+                for min_at in [0u32, 1, 2, 5, 10, 20] {
+                    for biff8 in [false, true] {
+                        let sh = Shift {
+                            axis,
+                            at: min_at,
+                            n: 3,
+                            delete,
+                            target_sheet: "Sheet1".into(),
+                            own_sheet: "Sheet1".into(),
+                            ..Default::default()
+                        };
+                        let ms = MappedShift { shift: &sh, insertions: &[] };
+                        for &f in &corpus {
+                            if !formula_may_be_affected_from(f, axis, min_at) {
+                                let rewritten =
+                                    crate::refs::rewrite_mapped_cell_for_source(f, &ms, biff8);
+                                assert_eq!(
+                                    rewritten, f,
+                                    "FALSE NEGATIVE in prefilter: f={f} axis={axis:?} delete={delete} min_at={min_at} biff8={biff8}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

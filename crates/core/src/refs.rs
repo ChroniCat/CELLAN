@@ -351,24 +351,124 @@ fn col_index(letters: &[u8]) -> Option<u32> {
     Some(v - 1)
 }
 
+#[inline]
 fn row_index(digits: &[u8]) -> Option<u32> {
-    let s = std::str::from_utf8(digits).ok()?;
-    let v: u32 = s.parse().ok()?;
-    if v == 0 || v > 1_048_576 {
+    if digits.is_empty() {
         return None;
     }
-    Some(v - 1)
+    let mut v: u32 = 0;
+    for &d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((d - b'0') as u32)?;
+        if v > 1_048_576 {
+            return None;
+        }
+    }
+    v.checked_sub(1)
 }
 
-struct Ref {
+/// Stack buffer for formatted cell/range/row/col references (max `$XFD$1048576:$XFD$1048576` = 25 B).
+struct RefBuf {
+    buf: [u8; 32],
+    len: u8,
+}
+
+impl RefBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0; 32],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        let idx = self.len as usize;
+        debug_assert!(idx < self.buf.len());
+        self.buf[idx] = b;
+        self.len = (idx + 1) as u8;
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, s: &[u8]) {
+        let idx = self.len as usize;
+        debug_assert!(idx + s.len() <= self.buf.len());
+        self.buf[idx..idx + s.len()].copy_from_slice(s);
+        self.len = (idx + s.len()) as u8;
+    }
+
+    #[inline]
+    fn push_col(&mut self, col: u32) {
+        let mut n = col + 1;
+        let mut tmp = [0u8; 4];
+        let mut k = 0usize;
+        while n > 0 {
+            n -= 1;
+            tmp[k] = b'A' + (n % 26) as u8;
+            n /= 26;
+            k += 1;
+        }
+        while k > 0 {
+            k -= 1;
+            self.push_byte(tmp[k]);
+        }
+    }
+
+    #[inline]
+    fn push_u32(&mut self, mut v: u32) {
+        let mut tmp = [0u8; 10];
+        let mut idx = 10usize;
+        loop {
+            idx -= 1;
+            tmp[idx] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        self.push_bytes(&tmp[idx..]);
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+}
+
+enum RefChange {
+    Unchanged,
+    Replaced(RefBuf),
+}
+
+struct ParsedRef {
     /// 结束位置（不含）
     end: usize,
-    /// 替换文本
-    text: String,
+    change: RefChange,
 }
 
-fn unchanged_ref(b: &[u8], start: usize, end: usize) -> Ref {
-    Ref { end, text: String::from_utf8_lossy(&b[start..end]).into_owned() }
+impl ParsedRef {
+    #[inline]
+    fn unchanged(end: usize) -> Self {
+        Self {
+            end,
+            change: RefChange::Unchanged,
+        }
+    }
+
+    #[inline]
+    fn from_buf(b: &[u8], start: usize, end: usize, rb: RefBuf) -> Self {
+        if rb.as_bytes() == &b[start..end] {
+            Self::unchanged(end)
+        } else {
+            Self {
+                end,
+                change: RefChange::Replaced(rb),
+            }
+        }
+    }
 }
 
 fn translated_axis(value: u32, offset: i64, absolute: bool, limit: i64) -> Option<u32> {
@@ -377,7 +477,7 @@ fn translated_axis(value: u32, offset: i64, absolute: bool, limit: i64) -> Optio
 }
 
 /// 整行引用也保留每一端自己的锁定标记；列方向偏移不影响它。
-fn parse_row_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified: Option<&str>) -> Option<Ref> {
+fn parse_row_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified: Option<&str>) -> Option<ParsedRef> {
     let mut i = start;
     let abs1 = b.get(i) == Some(&b'$');
     i += usize::from(abs1);
@@ -405,25 +505,33 @@ fn parse_row_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified: Option<&str
             && (sh.axis != Axis::Row
                 || sh.col_filter.is_some_and(|(a, b)| a > 0 || b < crate::sync::MAX_COLS - 1)))
     {
-        return Some(unchanged_ref(b, start, i));
+        return Some(ParsedRef::unchanged(i));
     }
     let mapped = match sh.translate {
         Some((dr, _)) => translated_axis(r1, dr, abs1, 1_048_576)
             .zip(translated_axis(r2, dr, abs2, 1_048_576)),
         None => sh.map_reference_range(r1, r2),
     };
-    let text = match mapped {
-        Some((r1, r2)) => format!(
-            "{}{}:{}{}", if abs1 { "$" } else { "" }, r1 + 1,
-            if abs2 { "$" } else { "" }, r2 + 1,
-        ),
-        None => "#REF!".into(),
-    };
-    Some(Ref { end: i, text })
+    let mut rb = RefBuf::new();
+    match mapped {
+        Some((nr1, nr2)) => {
+            if abs1 {
+                rb.push_byte(b'$');
+            }
+            rb.push_u32(nr1 + 1);
+            rb.push_byte(b':');
+            if abs2 {
+                rb.push_byte(b'$');
+            }
+            rb.push_u32(nr2 + 1);
+        }
+        None => rb.push_bytes(b"#REF!"),
+    }
+    Some(ParsedRef::from_buf(b, start, i, rb))
 }
 
-/// 解析一个单元格引用或区域；识别但不需改动的引用也返回原文，以消费表名限定符。
-fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: Option<&str>) -> Option<Ref> {
+/// 解析一个单元格引用或区域；识别但不需改动的引用也返回 `Unchanged`，以消费表名限定符。
+fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: Option<&str>) -> Option<ParsedRef> {
     let mut i = start;
     let d1 = if b.get(i) == Some(&b'$') {
         i += 1;
@@ -474,21 +582,29 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: Option<&s
                             || sh.row_filter.is_some_and(|(a, b)| a > 0 || b < crate::sync::MAX_ROWS - 1)))
                         || !shift_applies(sh, qualified_sheet)
                     {
-                        return Some(unchanged_ref(b, start, j));
+                        return Some(ParsedRef::unchanged(j));
                     }
                     let mapped = match sh.translate {
                         Some((_, dc)) => translated_axis(c1, dc, d1, 16_384)
                             .zip(translated_axis(c2, dc, d3, 16_384)),
                         None => sh.map_reference_range(c1, c2),
                     };
-                    let text = match mapped {
-                        Some((x, y)) => format!(
-                            "{}{}:{}{}", if d1 { "$" } else { "" }, col_label(x),
-                            if d3 { "$" } else { "" }, col_label(y),
-                        ),
-                        None => "#REF!".to_string(),
-                    };
-                    return Some(Ref { end: j, text });
+                    let mut rb = RefBuf::new();
+                    match mapped {
+                        Some((x, y)) => {
+                            if d1 {
+                                rb.push_byte(b'$');
+                            }
+                            rb.push_col(x);
+                            rb.push_byte(b':');
+                            if d3 {
+                                rb.push_byte(b'$');
+                            }
+                            rb.push_col(y);
+                        }
+                        None => rb.push_bytes(b"#REF!"),
+                    }
+                    return Some(ParsedRef::from_buf(b, start, j, rb));
                 }
             }
         }
@@ -536,11 +652,11 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: Option<&s
                     return None;
                 }
                 if !shift_applies(sh, qualified_sheet) {
-                    return Some(unchanged_ref(b, start, j));
+                    return Some(ParsedRef::unchanged(j));
                 }
                 let none2 = (None::<u32>, None::<u32>);
                 if sh.translate.is_none() && (!allowed(sh, r1, c1) || !allowed(sh, r2, c2)) {
-                    return Some(unchanged_ref(b, start, j));
+                    return Some(ParsedRef::unchanged(j));
                 }
                 let (p1, p2) = if sh.translate.is_some() {
                     (apply(sh, r1, c1, d2, d1), apply(sh, r2, c2, d4, d3))
@@ -558,39 +674,54 @@ fn parse_ref(b: &[u8], start: usize, sh: &AxisMapper, qualified_sheet: Option<&s
                 };
                 let (nr1, nc1) = p1;
                 let (nr2, nc2) = p2;
-                let text = match (nr1, nc1, nr2, nc2) {
-                    (Some(a), Some(b1), Some(c), Some(d)) => format!(
-                        "{}{}{}:{}{}{}",
-                        if d1 { "$" } else { "" },
-                        col_label(b1),
-                        if d2 { format!("${}", a + 1) } else { format!("{}", a + 1) },
-                        if d3 { "$" } else { "" },
-                        col_label(d),
-                        if d4 { format!("${}", c + 1) } else { format!("{}", c + 1) },
-                    ),
-                    _ => "#REF!".to_string(),
-                };
-                return Some(Ref { end: j, text });
+                let mut rb = RefBuf::new();
+                match (nr1, nc1, nr2, nc2) {
+                    (Some(a), Some(b1), Some(c), Some(d)) => {
+                        if d1 {
+                            rb.push_byte(b'$');
+                        }
+                        rb.push_col(b1);
+                        if d2 {
+                            rb.push_byte(b'$');
+                        }
+                        rb.push_u32(a + 1);
+                        rb.push_byte(b':');
+                        if d3 {
+                            rb.push_byte(b'$');
+                        }
+                        rb.push_col(d);
+                        if d4 {
+                            rb.push_byte(b'$');
+                        }
+                        rb.push_u32(c + 1);
+                    }
+                    _ => rb.push_bytes(b"#REF!"),
+                }
+                return Some(ParsedRef::from_buf(b, start, j, rb));
             }
         }
         return None;
     }
 
     if !shift_applies(sh, qualified_sheet) || !allowed(sh, r1, c1) {
-        return Some(unchanged_ref(b, start, i));
+        return Some(ParsedRef::unchanged(i));
     }
     let (nr, nc) = apply(sh, r1, c1, d2, d1);
-    let text = match (nr, nc) {
-        (Some(r), Some(c)) => format!(
-            "{}{}{}{}",
-            if d1 { "$" } else { "" },
-            col_label(c),
-            if d2 { "$" } else { "" },
-            r + 1
-        ),
-        _ => "#REF!".to_string(),
-    };
-    Some(Ref { end: i, text })
+    let mut rb = RefBuf::new();
+    match (nr, nc) {
+        (Some(r), Some(c)) => {
+            if d1 {
+                rb.push_byte(b'$');
+            }
+            rb.push_col(c);
+            if d2 {
+                rb.push_byte(b'$');
+            }
+            rb.push_u32(r + 1);
+        }
+        _ => rb.push_bytes(b"#REF!"),
+    }
+    Some(ParsedRef::from_buf(b, start, i, rb))
 }
 
 /// 平移或结构位移的统一出口
@@ -1771,6 +1902,20 @@ fn relocate_cut_references(
     String::from_utf8_lossy(&out).to_string()
 }
 
+pub(crate) fn permute_axis_with_shift_into(
+    formula: &str,
+    sh: &Shift,
+    from: u32,
+    n: u32,
+    at: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    if n == 0 || from == at {
+        return false;
+    }
+    rewrite_with_into(formula, &AxisMapper::Permute { shift: sh, from, n, at }, out)
+}
+
 /// 改写一条公式（不带前导 `=` 也可以）
 pub fn rewrite(formula: &str, sh: &Shift) -> String {
     rewrite_mapped(formula, &MappedShift { shift: sh, insertions: &[] })
@@ -1794,16 +1939,63 @@ pub(crate) fn rewrite_mapped_cell_for_source(formula: &str, sh: &MappedShift, bi
     }
 }
 
+pub(crate) fn rewrite_mapped_cell_for_source_into(
+    formula: &str,
+    sh: &MappedShift,
+    biff8: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    if biff8 && sh.axis == Axis::Row && !sh.delete && sh.col_filter.is_none()
+        && sh.translate.is_none()
+    {
+        rewrite_with_into(formula, &AxisMapper::Biff8RowInsert(sh), out)
+    } else {
+        rewrite_with_into(formula, &AxisMapper::Mapped(sh), out)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn rewrite_mapped_cell_for_source_opt(
+    formula: &str,
+    sh: &MappedShift,
+    biff8: bool,
+) -> Option<String> {
+    if biff8 && sh.axis == Axis::Row && !sh.delete && sh.col_filter.is_none()
+        && sh.translate.is_none()
+    {
+        rewrite_with_opt(formula, &AxisMapper::Biff8RowInsert(sh))
+    } else {
+        rewrite_with_opt(formula, &AxisMapper::Mapped(sh))
+    }
+}
+
 fn rewrite_with(formula: &str, sh: &AxisMapper) -> String {
+    rewrite_with_opt(formula, sh).unwrap_or_else(|| formula.to_owned())
+}
+
+fn rewrite_with_opt(formula: &str, sh: &AxisMapper) -> Option<String> {
+    let mut out = Vec::new();
+    if !rewrite_with_into(formula, sh, &mut out) {
+        return None;
+    }
+    Some(
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    )
+}
+
+/// Rewrite references in `formula` into `out`, returning `true` iff at least one
+/// reference changed. When returning `false`, `out` is untouched (zero allocations!).
+fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool {
     let b = formula.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(formula.len() + 8);
     let mut i = 0usize;
-    let mut qual: Option<String> = None;
+    let mut qual: Option<std::borrow::Cow<'_, str>> = None;
+    let mut changed = false;
+    let mut copied_until = 0usize;
     while i < b.len() {
         let c = b[i];
         // 字符串字面量：原样搬，内部的 "" 是转义
         if c == b'"' {
-            let start = i;
             i += 1;
             while i < b.len() {
                 if b[i] == b'"' {
@@ -1816,19 +2008,16 @@ fn rewrite_with(formula: &str, sh: &AxisMapper) -> String {
                 }
                 i += 1;
             }
-            out.extend_from_slice(&b[start..i]);
             continue;
         }
         // 带引号的外部限定符：'[1]Sheet1'! / '[1]First:Third'!
         if let Some(after_bang) = consume_quoted_ext_qualifier(b, formula, i) {
-            out.extend_from_slice(&b[i..after_bang]);
-            qual = Some("\0EXT".into());
+            qual = Some(std::borrow::Cow::Borrowed("\0EXT"));
             i = after_bang;
             continue;
         }
         // 带引号的表名：'Sheet 1'!
         if c == b'\'' {
-            let start = i;
             i += 1;
             let ns = i;
             while i < b.len() {
@@ -1845,26 +2034,26 @@ fn rewrite_with(formula: &str, sh: &AxisMapper) -> String {
             if i < b.len() {
                 i += 1; // 收尾引号
             }
-            out.extend_from_slice(&b[start..i]);
             // 后跟 ! 才算表名限定（顺手把这个 ! 吃掉，否则下面会被当成
             // 新的限定符起点，把刚记下的表名清掉）
             if b.get(i) == Some(&b'!') {
-                qual = Some(name.replace("''", "'"));
-                out.push(b'!');
+                qual = Some(if name.contains("''") {
+                    std::borrow::Cow::Owned(name.replace("''", "'"))
+                } else {
+                    std::borrow::Cow::Borrowed(name)
+                });
                 i += 1;
             }
             continue;
         }
         // 外部限定符 `[1]First:Third!` / `[1]Sheet1!`：复制粘贴平移其后的 A1，结构 edits 不动外部引用。
         if let Some(after_bang) = consume_ext_qualifier(b, i) {
-            out.extend_from_slice(&b[i..after_bang]);
-            qual = Some("\0EXT".into());
+            qual = Some(std::borrow::Cow::Borrowed("\0EXT"));
             i = after_bang;
             continue;
         }
         // 表格列名和外部工作簿名中的 A1 等字样不是单元格引用。
         if c == b'[' {
-            let start = i;
             let mut depth = 0usize;
             while i < b.len() {
                 match b[i] {
@@ -1877,7 +2066,6 @@ fn rewrite_with(formula: &str, sh: &AxisMapper) -> String {
                     break;
                 }
             }
-            out.extend_from_slice(&b[start..i]);
             continue;
         }
         // 裸表名：Sheet2!A1 / 数据!A1（表名可以是中文）
@@ -1890,8 +2078,7 @@ fn rewrite_with(formula: &str, sh: &AxisMapper) -> String {
                 j += 1;
             }
             if b.get(j) == Some(&b'!') {
-                out.extend_from_slice(&b[start..=j]);
-                qual = Some(formula[start..j].to_string());
+                qual = Some(std::borrow::Cow::Borrowed(&formula[start..j]));
                 i = j + 1;
                 continue;
             }
@@ -1901,7 +2088,18 @@ fn rewrite_with(formula: &str, sh: &AxisMapper) -> String {
             let boundary = i == 0 || !is_ident_byte(b[i - 1]);
             if boundary {
                 if let Some(r) = parse_ref(b, i, sh, qual.as_deref()) {
-                    out.extend_from_slice(r.text.as_bytes());
+                    if let RefChange::Replaced(rb) = r.change {
+                        if !changed {
+                            changed = true;
+                            out.clear();
+                            if out.capacity() < b.len() + 16 {
+                                out.reserve(b.len() + 16);
+                            }
+                        }
+                        out.extend_from_slice(&b[copied_until..i]);
+                        out.extend_from_slice(rb.as_bytes());
+                        copied_until = r.end;
+                    }
                     i = r.end;
                     qual = None;
                     continue;
@@ -1911,10 +2109,13 @@ fn rewrite_with(formula: &str, sh: &AxisMapper) -> String {
         if matches!(c, b'!' | b'+' | b'-' | b'*' | b'/' | b'^' | b'&' | b',' | b';' | b'(' | b')' | b'=' | b'<' | b'>') {
             qual = None;
         }
-        out.push(c);
         i += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    if !changed {
+        return false;
+    }
+    out.extend_from_slice(&b[copied_until..]);
+    true
 }
 
 /// Rename a local sheet qualifier, or replace a deleted sheet reference with
@@ -2603,5 +2804,120 @@ mod cell_shift_tests {
             t_cell_sheet.render_arc(1, 1, &mut buf).as_ref(),
             "=Q1!B2+A1:B2!D4+A:C!E5+一月:三月!F6"
         );
+    }
+
+    #[test]
+    fn rewrite_with_zero_alloc_noop_and_exact_edge_cases() {
+        let ins_row = Shift {
+            axis: Axis::Row,
+            at: 10,
+            n: 5,
+            delete: false,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        let del_row = Shift {
+            delete: true,
+            ..ins_row.clone()
+        };
+        let ins_col = Shift {
+            axis: Axis::Col,
+            at: 3,
+            n: 2,
+            delete: false,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        let del_col = Shift {
+            delete: true,
+            ..ins_col.clone()
+        };
+
+        // 1) Zero-alloc no-op check: `out` stays at capacity 0 whenever nothing changes.
+        let noop_cases = [
+            ("=SUM(A1:B5)+100", &ins_row),
+            ("=IF(A1=\"yes\",B2,\"A20\")", &ins_row),
+            ("=Sheet2!A20+'Other Sheet'!$B$50+[1]Sheet1!A30", &ins_row),
+            ("=Table1[Amount]+SUM(1:5)", &ins_row),
+            ("=SUM(A:C)+A1+B100+C500", &ins_col),
+            ("=SUM(Sheet1!A1:C100)+IF(A1=\"ok\",B2,C3)", &del_col),
+            ("='O''Brien'!$A$20:$Z$30+SUM(1:5)", &del_row),
+        ];
+        for (formula, sh) in noop_cases {
+            let ms = MappedShift { shift: sh, insertions: &[] };
+            let mut out = Vec::new();
+            let changed = rewrite_mapped_cell_for_source_into(formula, &ms, false, &mut out);
+            assert!(!changed, "expected no-op for {formula}");
+            assert_eq!(out.capacity(), 0, "no-op must not allocate for {formula}");
+            assert_eq!(rewrite_mapped_cell_for_source_opt(formula, &ms, false), None);
+            assert_eq!(rewrite(formula, sh), formula);
+        }
+
+        // 2) Exact rewrite parity across `$A$1`, ranges, whole rows/cols, `#REF!`,
+        //    bottom-clamp, BIFF8, non-canonical spelling, quotes, and 3D refs.
+        assert_eq!(rewrite("=$A$11+$XFD$1048575", &ins_row), "=$A$16+#REF!");
+        assert_eq!(rewrite("=SUM(A1:A1048576)", &ins_row), "=SUM(A1:A1048576)");
+        assert_eq!(rewrite("=SUM(A10:A1048576)", &ins_row), "=SUM(A10:A1048576)");
+        assert_eq!(rewrite("=SUM(A11:A1048576)", &ins_row), "=SUM(A16:A1048576)");
+        assert_eq!(rewrite("=SUM(A11:B15)", &del_row), "=SUM(#REF!)");
+        assert_eq!(rewrite("=SUM(A8:B15)", &del_row), "=SUM(A8:B10)");
+        assert_eq!(rewrite("=SUM($11:$20)+SUM(1:5)", &ins_row), "=SUM($16:$25)+SUM(1:5)");
+        assert_eq!(rewrite("=SUM($D:$F)+SUM(A:C)", &ins_col), "=SUM($F:$H)+SUM(A:C)");
+        assert_eq!(rewrite("=SUM(D1:E10)", &del_col), "=SUM(#REF!)");
+        assert_eq!(rewrite("=SUM(C1:F10)", &del_col), "=SUM(C1:D10)");
+        // Non-canonical spelling canonicalization when shift applies
+        assert_eq!(rewrite("=sum(a1:b5)", &ins_row), "=sum(A1:B5)");
+        assert_eq!(rewrite("=A001+B005", &ins_row), "=A1+B5");
+        assert_eq!(rewrite("=SUM(A5:A1)", &ins_row), "=SUM(A1:A5)");
+        // Quoted sheet with escaped apostrophe
+        let obrien = Shift {
+            target_sheet: "O'Brien".into(),
+            own_sheet: "Summary".into(),
+            ..ins_row.clone()
+        };
+        assert_eq!(
+            rewrite("='O''Brien'!$A$12+'Other'!$A$12", &obrien),
+            "='O''Brien'!$A$17+'Other'!$A$12"
+        );
+        // BIFF8 65536 bottom-pin on row insert
+        let ms_ins = MappedShift { shift: &ins_row, insertions: &[] };
+        assert_eq!(
+            rewrite_mapped_cell_for_source("=SUM(A1:A65536)", &ms_ins, true),
+            "=SUM(A1:A65536)"
+        );
+        assert_eq!(
+            rewrite_mapped_cell_for_source("=SUM(A15:A65536)", &ms_ins, true),
+            "=SUM(A20:A65536)"
+        );
+        assert_eq!(
+            rewrite_mapped_cell_for_source("=SUM(A15:A65536)", &ms_ins, false),
+            "=SUM(A20:A65541)"
+        );
+        // 3D refs: keep 3D qualifier untouched while rewriting cells if target matches endpoint
+        assert_eq!(
+            rewrite("=SUM(Sheet1:Sheet3!A12)+A12", &ins_row),
+            "=SUM(Sheet1:Sheet3!A12)+A17"
+        );
+        // Permute scratch helper matches `permute_axis`
+        let p_sh = Shift {
+            axis: Axis::Row,
+            at: 2,
+            n: 6,
+            delete: false,
+            target_sheet: "Sheet1".into(),
+            own_sheet: "Sheet1".into(),
+            ..Default::default()
+        };
+        let mut scratch = Vec::new();
+        assert!(permute_axis_with_shift_into("=A3+A8+A1", &p_sh, 2, 2, 6, &mut scratch));
+        assert_eq!(
+            std::str::from_utf8(&scratch).unwrap(),
+            permute_axis("=A3+A8+A1", Axis::Row, 2, 2, 6, "Sheet1", "Sheet1")
+        );
+        let mut scratch_noop = Vec::new();
+        assert!(!permute_axis_with_shift_into("=A1+B2", &p_sh, 2, 2, 6, &mut scratch_noop));
+        assert_eq!(scratch_noop.capacity(), 0);
     }
 }

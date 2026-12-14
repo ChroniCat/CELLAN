@@ -52,6 +52,125 @@ fn highest_bit_plus_one(mask: &[u64; 4]) -> usize {
     0
 }
 
+#[inline]
+pub(crate) fn or_shifted_bits(
+    dst: &mut [u64; 4],
+    src: &[u64; 4],
+    src_start: usize,
+    len: usize,
+    dst_off: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    debug_assert!(src_start + len <= PAGE_ROWS as usize);
+    debug_assert!(dst_off + len <= PAGE_ROWS as usize);
+    let m = row_range_mask(src_start as u32, (src_start + len - 1) as u32);
+    let masked = [
+        src[0] & m[0],
+        src[1] & m[1],
+        src[2] & m[2],
+        src[3] & m[3],
+    ];
+    if dst_off == src_start {
+        for w in 0..4 {
+            dst[w] |= masked[w];
+        }
+    } else if dst_off > src_start {
+        let shift = dst_off - src_start;
+        let ws = shift / 64;
+        let bs = shift % 64;
+        if bs == 0 {
+            for w in ws..4 {
+                dst[w] |= masked[w - ws];
+            }
+        } else {
+            let inv = 64 - bs;
+            for w in ws..4 {
+                let sw = w - ws;
+                let lo = masked[sw] << bs;
+                let hi = if sw > 0 { masked[sw - 1] >> inv } else { 0 };
+                dst[w] |= lo | hi;
+            }
+        }
+    } else {
+        let shift = src_start - dst_off;
+        let ws = shift / 64;
+        let bs = shift % 64;
+        if bs == 0 {
+            for w in 0..(4 - ws) {
+                dst[w] |= masked[w + ws];
+            }
+        } else {
+            let inv = 64 - bs;
+            for w in 0..(4 - ws) {
+                let sw = w + ws;
+                let lo = masked[sw] >> bs;
+                let hi = if sw + 1 < 4 { masked[sw + 1] << inv } else { 0 };
+                dst[w] |= lo | hi;
+            }
+        }
+    }
+}
+
+pub(crate) const LARGE_STORE_DISPOSAL_CELLS: usize = 16_384;
+const LARGE_REMAP_SOURCE_PAGES_DISPOSAL: usize = 64;
+
+#[cfg(test)]
+pub(crate) static CORE_DISPOSAL_ENQUEUED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static CORE_DISPOSAL_COMPLETED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn core_disposal_worker() -> &'static std::sync::mpsc::SyncSender<Box<dyn Send + 'static>> {
+    static WORKER: OnceLock<std::sync::mpsc::SyncSender<Box<dyn Send + 'static>>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn Send + 'static>>(32);
+        let _ = std::thread::Builder::new()
+            .name("cellan-core-disposal".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                while let Ok(item) = rx.recv() {
+                    drop(item);
+                    #[cfg(test)]
+                    CORE_DISPOSAL_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    while let Ok(more) = rx.try_recv() {
+                        drop(more);
+                        #[cfg(test)]
+                        CORE_DISPOSAL_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
+                    crate::formula::pool::invoke_worker_idle_hook();
+                    crate::formula::pool::request_worker_heap_collect();
+                }
+            });
+        tx
+    })
+}
+
+/// Offload dropping large displaced `Store` / `CellStyles` / remapped page tables onto
+/// a single bounded background disposal thread so the UI thread avoids multi-millisecond
+/// synchronous deallocation stalls. Falls back to synchronous drop if the bounded queue
+/// is full (never spawns unbounded threads or blocks callers).
+pub(crate) fn offload_large_drop<T: Send + 'static>(value: T) {
+    use std::sync::mpsc::TrySendError;
+    match core_disposal_worker().try_send(Box::new(value)) {
+        Ok(()) => {
+            #[cfg(test)]
+            CORE_DISPOSAL_ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        Err(TrySendError::Full(v) | TrySendError::Disconnected(v)) => {
+            drop(v);
+        }
+    }
+}
+
 /// Build every destination before returning any pages to the row edit.
 fn build_remapped_pages<P: Sync, T: Send>(
     plan: &[P],
@@ -60,8 +179,10 @@ fn build_remapped_pages<P: Sync, T: Send>(
     if plan.len() < 16 {
         return plan.iter().filter_map(build).collect();
     }
-    let workers = crate::formula::pool::max_workers().min(8);
-    let chunks: Vec<&[P]> = plan.chunks(plan.len().div_ceil(workers)).collect();
+    let max_w = crate::formula::pool::max_workers().min(16);
+    let workers = max_w.min(plan.len().div_ceil(8)).max(1);
+    let chunk_len = (plan.len() / (workers * 4)).clamp(1, 32);
+    let chunks: Vec<&[P]> = plan.chunks(chunk_len).collect();
     let next_chunk = std::sync::atomic::AtomicUsize::new(0);
     let slots: Vec<std::sync::Mutex<Option<Vec<T>>>> =
         (0..chunks.len()).map(|_| std::sync::Mutex::new(None)).collect();
@@ -480,6 +601,32 @@ impl<T> PageCols<T> {
                     new_mask != 0
                 });
                 self.maybe_downgrade_sparse_to_dense();
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn for_each_entry_mut(&mut self, mut f: impl FnMut(u32, &mut Arc<T>)) {
+        match self {
+            Self::Dense { slots, .. } => {
+                for (c, slot) in slots.iter_mut().enumerate() {
+                    if let Some(arc) = slot {
+                        f(c as u32, arc);
+                    }
+                }
+            }
+            Self::Sparse { chunks } => {
+                for ch in chunks.iter_mut() {
+                    let base = ch.word as u32 * 64;
+                    let mut bits = ch.mask;
+                    let mut rank = 0usize;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        f(base + tz, &mut ch.slabs[rank]);
+                        rank += 1;
+                    }
+                }
             }
         }
     }
@@ -2293,8 +2440,11 @@ impl CellStyles {
             }
             let mut page_cols = PageCols::default();
             let mut page_total = 0usize;
+            let disjoint_sorted = parts
+                .windows(2)
+                .all(|w| w[0].2 + (w[0].1.end - w[0].1.start) <= w[1].2);
             for col in cols_set {
-                // Fast Uniform preservation if a single full-page source or matching Uniform covers all 256 rows
+                // Fast Uniform/identity preservation if a single full-page source covers all 256 rows
                 if parts.len() == 1
                     && parts[0].1 == (0..PAGE_ROWS)
                     && parts[0].2 == 0
@@ -2302,6 +2452,90 @@ impl CellStyles {
                 {
                     page_total += sc.len();
                     page_cols.set(col, sc.clone());
+                    continue;
+                }
+                if disjoint_sorted {
+                    let mut uniform_arc: Option<(u16, &Arc<StyleColumn>)> = None;
+                    let mut all_uniform_same = true;
+                    let mut covered_rows = 0u32;
+                    let mut dst_rows = [0u64; 4];
+                    for &(src_idx, ref src_range, dst_off) in parts {
+                        let Some(sc) = split_sources[src_idx].1.get_col(col) else {
+                            all_uniform_same = false;
+                            continue;
+                        };
+                        let len = src_range.end - src_range.start;
+                        match sc.as_ref() {
+                            StyleColumn::Uniform(sid) => {
+                                let m = row_range_mask(dst_off, dst_off + len - 1);
+                                for w in 0..4 {
+                                    dst_rows[w] |= m[w];
+                                }
+                                covered_rows += len;
+                                match uniform_arc {
+                                    None => uniform_arc = Some((*sid, sc)),
+                                    Some((prev_sid, _)) if prev_sid == *sid => {}
+                                    _ => all_uniform_same = false,
+                                }
+                            }
+                            StyleColumn::Sparse { rows, .. } => {
+                                all_uniform_same = false;
+                                or_shifted_bits(
+                                    &mut dst_rows,
+                                    rows,
+                                    src_range.start as usize,
+                                    len as usize,
+                                    dst_off as usize,
+                                );
+                            }
+                        }
+                    }
+                    if all_uniform_same
+                        && covered_rows == PAGE_ROWS
+                        && let Some((_, sc_arc)) = uniform_arc
+                    {
+                        page_total += PAGE_ROWS as usize;
+                        page_cols.set(col, Arc::clone(sc_arc));
+                        continue;
+                    }
+                    let total_ids = (dst_rows[0].count_ones()
+                        + dst_rows[1].count_ones()
+                        + dst_rows[2].count_ones()
+                        + dst_rows[3].count_ones()) as usize;
+                    if total_ids == 0 {
+                        continue;
+                    }
+                    let mut dst_ids = Vec::<u16>::with_capacity(total_ids);
+                    for &(src_idx, ref src_range, _) in parts {
+                        let Some(sc) = split_sources[src_idx].1.get_col(col) else {
+                            continue;
+                        };
+                        let len = (src_range.end - src_range.start) as usize;
+                        match sc.as_ref() {
+                            StyleColumn::Uniform(sid) => {
+                                dst_ids.resize(dst_ids.len() + len, *sid);
+                            }
+                            StyleColumn::Sparse { rows, ids } => {
+                                let lo_rank = count_bits_below(rows, src_range.start);
+                                let hi_rank = count_bits_below(rows, src_range.end);
+                                dst_ids.extend_from_slice(&ids[lo_rank..hi_rank]);
+                            }
+                        }
+                    }
+                    debug_assert_eq!(dst_ids.len(), total_ids);
+                    let built = if dst_rows == [u64::MAX; 4]
+                        && let Some(&first) = dst_ids.first()
+                        && dst_ids.iter().all(|&x| x == first)
+                    {
+                        StyleColumn::Uniform(first)
+                    } else {
+                        StyleColumn::Sparse {
+                            rows: dst_rows,
+                            ids: dst_ids,
+                        }
+                    };
+                    page_total += total_ids;
+                    page_cols.set(col, Arc::new(built));
                     continue;
                 }
                 let mut col_sc = StyleColumn::default();
@@ -2352,6 +2586,14 @@ impl CellStyles {
         for (dpi, page_arc, cnt) in built {
             self.insert_page_arc(dpi, page_arc);
             self.len += cnt;
+        }
+        if split_sources.len() >= LARGE_REMAP_SOURCE_PAGES_DISPOSAL
+            && split_sources
+                .iter()
+                .take(4)
+                .any(|(_, p, _)| Arc::strong_count(p) == 1)
+        {
+            offload_large_drop(split_sources);
         }
     }
 
@@ -4273,6 +4515,49 @@ impl<'a> IntoIterator for &'a ValueSlab {
 }
 
 impl ValueSlab {
+    #[inline]
+    pub(crate) fn from_sparse_parts(present: [u64; 4], len: usize, items: Vec<Value>) -> Self {
+        debug_assert_eq!(len, highest_bit_plus_one(&present));
+        Self {
+            present,
+            len: len as u16,
+            repr: ValueSlabRepr::Sparse(items),
+            dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_dict_parts(
+        present: [u64; 4],
+        len: usize,
+        codes: Vec<u8>,
+        dict: Vec<Value>,
+    ) -> Self {
+        debug_assert_eq!(len, highest_bit_plus_one(&present));
+        debug_assert_eq!(codes.len(), len);
+        Self {
+            present,
+            len: len as u16,
+            repr: ValueSlabRepr::Dict { codes, dict },
+            dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_dense_parts(present: [u64; 4], len: usize, vals: Vec<Value>) -> Self {
+        debug_assert_eq!(len, highest_bit_plus_one(&present));
+        debug_assert_eq!(vals.len(), len);
+        Self {
+            present,
+            len: len as u16,
+            repr: ValueSlabRepr::Dense(vals),
+            dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
+        }
+    }
+
     pub fn from_vec(mut vals: Vec<Value>) -> Self {
         while vals.last().is_some_and(Value::is_empty) {
             vals.pop();
@@ -5029,6 +5314,26 @@ impl MixedSlab {
         self
     }
 
+    #[inline]
+    pub(crate) fn from_dense_parts(
+        present: [u64; 4],
+        formula_mask: [u64; 4],
+        len: usize,
+        cells: Vec<Cell>,
+    ) -> Self {
+        debug_assert_eq!(len, highest_bit_plus_one(&present));
+        debug_assert_eq!(cells.len(), len);
+        Self {
+            present,
+            formula_mask,
+            len: len as u16,
+            dirty_mut: false,
+            repr: MixedSlabRepr::Dense(cells),
+            dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
+        }
+    }
+
     pub fn from_vec(mut cells: Vec<Cell>) -> Self {
         while cells.last().is_some_and(Cell::is_blank) {
             cells.pop();
@@ -5541,6 +5846,99 @@ impl MixedSlab {
             }
         }
         (existed, old_f)
+    }
+
+    /// Rewrite formulas in place on a uniquely owned `MixedSlab`, avoiding per-cell
+    /// `dirty_mut`/`present`/rank overhead and invalidating caches at most once.
+    pub(crate) fn rewrite_formulas_in_place<S, F>(
+        &mut self,
+        base: u32,
+        col: u32,
+        scratch: &mut S,
+        matches_foreign: &(impl Fn(&str) -> bool + Sync),
+        rewrite_one: &F,
+        any_qual: &mut bool,
+        mut on_change: Option<&mut Vec<(CellRef, Arc<str>, Arc<str>)>>,
+    ) -> bool
+    where
+        F: Fn(&mut S, &str) -> Option<Arc<str>> + Sync,
+    {
+        if !self.dirty_mut && self.formula_mask == [0; 4] {
+            return false;
+        }
+        if self.dirty_mut {
+            self.refresh_masks_from_dense();
+            if self.formula_mask == [0; 4] {
+                return false;
+            }
+        }
+        let mut changed = false;
+        match &mut self.repr {
+            MixedSlabRepr::Dense(cells) => {
+                for w in 0..4 {
+                    let mut bits = self.formula_mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let ro = w * 64 + tz;
+                        let Some(cell) = cells.get_mut(ro) else {
+                            continue;
+                        };
+                        let Some(old) = cell.formula.as_deref() else {
+                            continue;
+                        };
+                        if !matches_foreign(old) {
+                            continue;
+                        }
+                        if let Some(new_f) = rewrite_one(scratch, old) {
+                            *any_qual |= new_f.contains('!');
+                            if let Some(log) = on_change.as_deref_mut() {
+                                let prev = cell.formula.replace(Arc::clone(&new_f)).unwrap();
+                                log.push((CellRef::new(base + ro as u32, col), prev, new_f));
+                            } else {
+                                cell.formula = Some(new_f);
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            MixedSlabRepr::Sparse(items) => {
+                let mut rank = 0usize;
+                for w in 0..4 {
+                    let mut p_bits = self.present[w];
+                    let f_word = self.formula_mask[w];
+                    while p_bits != 0 {
+                        let tz = p_bits.trailing_zeros();
+                        let bit = 1u64 << tz;
+                        p_bits &= p_bits - 1;
+                        if (f_word & bit) != 0 {
+                            let cell = &mut items[rank];
+                            if let Some(old) = cell.formula.as_deref()
+                                && matches_foreign(old)
+                                && let Some(new_f) = rewrite_one(scratch, old)
+                            {
+                                *any_qual |= new_f.contains('!');
+                                if let Some(log) = on_change.as_deref_mut() {
+                                    let prev = cell.formula.replace(Arc::clone(&new_f)).unwrap();
+                                    let ro = w as u32 * 64 + tz;
+                                    log.push((CellRef::new(base + ro, col), prev, new_f));
+                                } else {
+                                    cell.formula = Some(new_f);
+                                }
+                                changed = true;
+                            }
+                        }
+                        rank += 1;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.dense_cache.take();
+            self.agg_cache.take();
+        }
+        changed
     }
 
     pub fn set_formula_in_place(&mut self, ro: u32, formula: Arc<str>) -> bool {
@@ -8463,10 +8861,32 @@ impl Store {
         map: impl Fn(u32) -> Option<u32>,
         cleared: &mut CellJournal,
     ) {
+        self.remap_axis_inner(rows, at, map, Some(cleared));
+    }
+
+    /// Fast axis remap without tracking vacated coordinates in a `CellJournal`
+    /// (used by baseline materialization and internal projections that never save deltas).
+    pub(crate) fn remap_axis_no_journal(
+        &mut self,
+        rows: bool,
+        at: u32,
+        map: impl Fn(u32) -> Option<u32>,
+    ) {
+        self.remap_axis_inner(rows, at, map, None);
+    }
+
+    fn remap_axis_inner(
+        &mut self,
+        rows: bool,
+        at: u32,
+        map: impl Fn(u32) -> Option<u32>,
+        mut cleared: Option<&mut CellJournal>,
+    ) {
         self.finish_cell_edit();
         if self.len == 0 {
             return;
         }
+        let track_cleared = cleared.is_some();
         let mut occupied = Vec::<(u32, u32, [u64; 4])>::new();
         self.bounds.take();
         self.invalidate_nonzero_formula_count();
@@ -8526,7 +8946,7 @@ impl Store {
                 let old_entries = std::mem::take(&mut page.cols).into_entries();
                 let mut new_cols = PageCols::default();
                 for (c, slab) in old_entries {
-                    if c >= at {
+                    if track_cleared && c >= at {
                         occupied.push((pi, c, slab.row_mask()));
                     }
                     if let Some(nc) = map(c) {
@@ -8541,29 +8961,31 @@ impl Store {
                     self.insert_page_arc(pi, Arc::new(page));
                 }
             }
-            cleared.retain_page_masks(|pi, col, bits| {
-                if col >= at
-                    && let Some(dest) = self.page(pi).and_then(|p| p.cols.get(col))
-                {
-                    let dm = dest.row_mask();
-                    for w in 0..4 {
-                        bits[w] &= !dm[w];
+            if let Some(cleared) = cleared.as_deref_mut() {
+                cleared.retain_page_masks(|pi, col, bits| {
+                    if col >= at
+                        && let Some(dest) = self.page(pi).and_then(|p| p.cols.get(col))
+                    {
+                        let dm = dest.row_mask();
+                        for w in 0..4 {
+                            bits[w] &= !dm[w];
+                        }
                     }
-                }
-            });
-            for (pi, col, words) in occupied {
-                let dm = self
-                    .page(pi)
-                    .and_then(|p| p.cols.get(col))
-                    .map_or([0; 4], |s| s.row_mask());
-                let vac = [
-                    words[0] & !dm[0],
-                    words[1] & !dm[1],
-                    words[2] & !dm[2],
-                    words[3] & !dm[3],
-                ];
-                if vac != [0; 4] {
-                    cleared.or_page_mask(pi, col, vac);
+                });
+                for (pi, col, words) in occupied {
+                    let dm = self
+                        .page(pi)
+                        .and_then(|p| p.cols.get(col))
+                        .map_or([0; 4], |s| s.row_mask());
+                    let vac = [
+                        words[0] & !dm[0],
+                        words[1] & !dm[1],
+                        words[2] & !dm[2],
+                        words[3] & !dm[3],
+                    ];
+                    if vac != [0; 4] {
+                        cleared.or_page_mask(pi, col, vac);
+                    }
                 }
             }
             return;
@@ -8586,8 +9008,10 @@ impl Store {
             {
                 let dest = target0 / PAGE_ROWS;
                 if self.page(dest).is_none() {
-                    for (c, slab) in page_arc.cols.iter_entries() {
-                        occupied.push((pi, c, slab.row_mask()));
+                    if track_cleared {
+                        for (c, slab) in page_arc.cols.iter_entries() {
+                            occupied.push((pi, c, slab.row_mask()));
+                        }
                     }
                     self.insert_page_arc(dest, page_arc);
                     continue;
@@ -8598,7 +9022,9 @@ impl Store {
             let mut page_cells = 0usize;
             for (col, slab) in page_arc.cols.iter_entries() {
                 if !slab.is_empty() {
-                    occupied.push((pi, col, slab.row_mask_from(begin)));
+                    if track_cleared {
+                        occupied.push((pi, col, slab.row_mask_from(begin)));
+                    }
                     page_cells += slab.occupied_count();
                 }
             }
@@ -8709,6 +9135,8 @@ impl Store {
 
                     let mut all_numbers = true;
                     let mut any_mixed_src = false;
+                    let mut all_dict = true;
+                    let mut any_dense_val = false;
                     let mut max_dst_end = 0usize;
                     // The target type, its length and the copy must use the same occupied spans.
                     contributions.clear();
@@ -8719,10 +9147,25 @@ impl Store {
                                 contributions.push((slab.as_ref(), sr.start, end, dst_off));
                                 max_dst_end = max_dst_end.max(dst_off + (end - sr.start));
                                 match slab.as_ref() {
-                                    ColSlab::Numbers(_) => {}
-                                    ColSlab::Values(_) => all_numbers = false,
+                                    ColSlab::Numbers(_) => {
+                                        all_dict = false;
+                                    }
+                                    ColSlab::Values(vs) => {
+                                        all_numbers = false;
+                                        match &vs.repr {
+                                            ValueSlabRepr::Dict { .. } => {}
+                                            ValueSlabRepr::Dense(_) => {
+                                                all_dict = false;
+                                                any_dense_val = true;
+                                            }
+                                            ValueSlabRepr::Sparse(_) => {
+                                                all_dict = false;
+                                            }
+                                        }
+                                    }
                                     ColSlab::Mixed(_) => {
                                         all_numbers = false;
+                                        all_dict = false;
                                         any_mixed_src = true;
                                     }
                                 }
@@ -8732,6 +9175,9 @@ impl Store {
                     if contributions.is_empty() {
                         continue;
                     }
+                    let disjoint_sorted = contributions
+                        .windows(2)
+                        .all(|w| w[0].3 + (w[0].2 - w[0].1) <= w[1].3);
 
                     let built_slab = if all_numbers {
                         let mut values = vec![0.0; max_dst_end];
@@ -8743,19 +9189,285 @@ impl Store {
                             let span = end - start;
                             values[dst_off..dst_off + span]
                                 .copy_from_slice(&ns.values[start..end]);
-                            let m = row_range_mask(start as u32, (end - 1) as u32);
-                            for w in (start / 64)..=((end - 1) / 64) {
-                                let mut bits = ns.present[w] & m[w];
-                                while bits != 0 {
-                                    let tz = bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    let dr = dst_off + (w * 64 + tz - start);
-                                    present[dr / 64] |= 1u64 << (dr % 64);
-                                }
-                            }
+                            or_shifted_bits(&mut present, &ns.present, start, span, dst_off);
                         }
                         values.truncate(highest_bit_plus_one(&present));
                         ColSlab::Numbers(NumberSlab::from_parts(present, values))
+                    } else if !any_mixed_src && disjoint_sorted {
+                        let mut present = [0u64; 4];
+                        for &(slab, start, end, dst_off) in &contributions {
+                            let sm = slab.row_mask();
+                            or_shifted_bits(&mut present, &sm, start, end - start, dst_off);
+                        }
+                        let actual_len = highest_bit_plus_one(&present);
+                        let total_occ = (present[0].count_ones()
+                            + present[1].count_ones()
+                            + present[2].count_ones()
+                            + present[3].count_ones()) as usize;
+
+                        if total_occ <= SPARSE_SLAB_CAP {
+                            let mut items = Vec::with_capacity(total_occ);
+                            let mut all_num = !all_dict;
+                            for &(slab, start, end, _) in &contributions {
+                                match slab {
+                                    ColSlab::Numbers(ns) => {
+                                        let m = row_range_mask(start as u32, (end - 1) as u32);
+                                        for w in (start / 64)..=((end - 1) / 64) {
+                                            let mut bits = ns.present[w] & m[w];
+                                            while bits != 0 {
+                                                let tz = bits.trailing_zeros() as usize;
+                                                bits &= bits - 1;
+                                                items.push(Value::Number(ns.values[w * 64 + tz]));
+                                            }
+                                        }
+                                    }
+                                    ColSlab::Values(vs) => {
+                                        vs.for_each_occupied_in(start, end, |_, v| {
+                                            if all_num && !matches!(v, Value::Number(_)) {
+                                                all_num = false;
+                                            }
+                                            items.push(v.clone());
+                                        });
+                                    }
+                                    ColSlab::Mixed(_) => unreachable!(),
+                                }
+                            }
+                            if all_num {
+                                let mut values = vec![0.0; actual_len];
+                                let mut it = items.into_iter();
+                                for w in 0..4 {
+                                    let mut bits = present[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        if let Some(Value::Number(n)) = it.next() {
+                                            values[w * 64 + tz] = n;
+                                        }
+                                    }
+                                }
+                                ColSlab::Numbers(NumberSlab::from_parts(present, values))
+                            } else {
+                                ColSlab::Values(ValueSlab::from_sparse_parts(
+                                    present, actual_len, items,
+                                ))
+                            }
+                        } else if all_dict {
+                            // Fast Dict text-slab code-LUT merge: zero Arc<CellText> clone per cell,
+                            // zero dict linear scan for contribution 0, O(1) LUT for repeated codes.
+                            let mut out_dict: Vec<Value> = Vec::with_capacity(16);
+                            out_dict.push(Value::Empty);
+                            let mut codes = vec![0u8; actual_len];
+                            let mut dict_ok = true;
+                            for (ci, &(slab, start, end, dst_off)) in
+                                contributions.iter().enumerate()
+                            {
+                                let ColSlab::Values(vs) = slab else { unreachable!() };
+                                let ValueSlabRepr::Dict {
+                                    codes: src_codes,
+                                    dict: src_dict,
+                                } = &vs.repr
+                                else {
+                                    unreachable!()
+                                };
+                                let src_slice = &src_codes[start..end.min(src_codes.len())];
+                                let mut lut = [0u8; 256];
+                                if ci == 0 {
+                                    for (off, &sc) in src_slice.iter().enumerate() {
+                                        if sc == 0 {
+                                            continue;
+                                        }
+                                        let mut mapped = lut[sc as usize];
+                                        if mapped == 0 {
+                                            mapped = out_dict.len() as u8;
+                                            out_dict.push(src_dict[sc as usize].clone());
+                                            lut[sc as usize] = mapped;
+                                        }
+                                        let dr = dst_off + off;
+                                        if dr < actual_len {
+                                            codes[dr] = mapped;
+                                        }
+                                    }
+                                } else {
+                                    for (off, &sc) in src_slice.iter().enumerate() {
+                                        if sc == 0 {
+                                            continue;
+                                        }
+                                        let mut mapped = lut[sc as usize];
+                                        if mapped == 0 {
+                                            if let Value::Text(text) = &src_dict[sc as usize]
+                                                && let Some(nc) =
+                                                    dict_lookup_or_insert(&mut out_dict, text)
+                                            {
+                                                mapped = nc;
+                                                lut[sc as usize] = mapped;
+                                            } else {
+                                                dict_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        let dr = dst_off + off;
+                                        if dr < actual_len {
+                                            codes[dr] = mapped;
+                                        }
+                                    }
+                                    if !dict_ok {
+                                        break;
+                                    }
+                                }
+                            }
+                            if dict_ok {
+                                out_dict.shrink_to_fit();
+                                ColSlab::Values(ValueSlab::from_dict_parts(
+                                    present, actual_len, codes, out_dict,
+                                ))
+                            } else {
+                                // Combined unique strings exceeded DICT_TEXT_MAX_UNIQUE: build Dense directly.
+                                let mut out_vals = vec![Value::Empty; actual_len];
+                                for &(slab, start, end, dst_off) in &contributions {
+                                    let ColSlab::Values(vs) = slab else { unreachable!() };
+                                    let ValueSlabRepr::Dict {
+                                        codes: src_codes,
+                                        dict: src_dict,
+                                    } = &vs.repr
+                                    else {
+                                        unreachable!()
+                                    };
+                                    for (off, &sc) in
+                                        src_codes[start..end.min(src_codes.len())].iter().enumerate()
+                                    {
+                                        if sc != 0 {
+                                            let dr = dst_off + off;
+                                            if dr < actual_len {
+                                                out_vals[dr] = src_dict[sc as usize].clone();
+                                            }
+                                        }
+                                    }
+                                }
+                                ColSlab::Values(ValueSlab::from_dense_parts(
+                                    present, actual_len, out_vals,
+                                ))
+                            }
+                        } else if any_dense_val {
+                            // Dense skip-dict fast path: avoids wasted O(K^2) dict_lookup_or_insert scans
+                            // on high-cardinality text and mixed-type value columns.
+                            let mut out_vals = vec![Value::Empty; actual_len];
+                            let mut all_num = true;
+                            for &(slab, start, end, dst_off) in &contributions {
+                                match slab {
+                                    ColSlab::Numbers(ns) => {
+                                        let m = row_range_mask(start as u32, (end - 1) as u32);
+                                        for w in (start / 64)..=((end - 1) / 64) {
+                                            let mut bits = ns.present[w] & m[w];
+                                            while bits != 0 {
+                                                let tz = bits.trailing_zeros() as usize;
+                                                bits &= bits - 1;
+                                                let r = w * 64 + tz;
+                                                out_vals[dst_off + (r - start)] =
+                                                    Value::Number(ns.values[r]);
+                                            }
+                                        }
+                                    }
+                                    ColSlab::Values(vs) => match &vs.repr {
+                                        ValueSlabRepr::Dense(src_vals) => {
+                                            let copy_len = (end - start)
+                                                .min(actual_len.saturating_sub(dst_off))
+                                                .min(src_vals.len().saturating_sub(start));
+                                            if copy_len > 0 {
+                                                let dst_slice =
+                                                    &mut out_vals[dst_off..dst_off + copy_len];
+                                                dst_slice.clone_from_slice(
+                                                    &src_vals[start..start + copy_len],
+                                                );
+                                                if all_num {
+                                                    for v in dst_slice.iter() {
+                                                        if !v.is_empty()
+                                                            && !matches!(v, Value::Number(_))
+                                                        {
+                                                            all_num = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ValueSlabRepr::Dict {
+                                            codes: src_codes,
+                                            dict: src_dict,
+                                        } => {
+                                            all_num = false;
+                                            for (off, &sc) in src_codes
+                                                [start..end.min(src_codes.len())]
+                                                .iter()
+                                                .enumerate()
+                                            {
+                                                if sc != 0 {
+                                                    let dr = dst_off + off;
+                                                    if dr < actual_len {
+                                                        out_vals[dr] = src_dict[sc as usize].clone();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ValueSlabRepr::Sparse(_) => {
+                                            vs.for_each_occupied_in(start, end, |r, v| {
+                                                if all_num && !matches!(v, Value::Number(_)) {
+                                                    all_num = false;
+                                                }
+                                                out_vals[dst_off + (r - start)] = v.clone();
+                                            });
+                                        }
+                                    },
+                                    ColSlab::Mixed(_) => unreachable!(),
+                                }
+                            }
+                            if all_num {
+                                let mut values = vec![0.0; actual_len];
+                                for w in 0..4 {
+                                    let mut bits = present[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let r = w * 64 + tz;
+                                        if let Value::Number(n) = out_vals[r] {
+                                            values[r] = n;
+                                        }
+                                    }
+                                }
+                                ColSlab::Numbers(NumberSlab::from_parts(present, values))
+                            } else {
+                                ColSlab::Values(ValueSlab::from_dense_parts(
+                                    present, actual_len, out_vals,
+                                ))
+                            }
+                        } else {
+                            let mut out_vals = vec![Value::Empty; actual_len];
+                            for &(slab, start, end, dst_off) in &contributions {
+                                match slab {
+                                    ColSlab::Numbers(ns) => {
+                                        let m = row_range_mask(start as u32, (end - 1) as u32);
+                                        for w in (start / 64)..=((end - 1) / 64) {
+                                            let mut bits = ns.present[w] & m[w];
+                                            while bits != 0 {
+                                                let tz = bits.trailing_zeros() as usize;
+                                                bits &= bits - 1;
+                                                let r = w * 64 + tz;
+                                                out_vals[dst_off + (r - start)] =
+                                                    Value::Number(ns.values[r]);
+                                            }
+                                        }
+                                    }
+                                    ColSlab::Values(vs) => {
+                                        vs.for_each_occupied_in(start, end, |r, v| {
+                                            out_vals[dst_off + (r - start)] = v.clone();
+                                        });
+                                    }
+                                    ColSlab::Mixed(_) => unreachable!(),
+                                }
+                            }
+                            let mut s = ColSlab::Values(ValueSlab::from_vec(out_vals));
+                            s.try_demote();
+                            s
+                        }
                     } else if !any_mixed_src {
                         let mut out_vals = vec![Value::Empty; max_dst_end];
                         for &(slab, start, end, dst_off) in &contributions {
@@ -8775,6 +9487,81 @@ impl Store {
                         let mut s = ColSlab::Values(ValueSlab::from_vec(out_vals));
                         s.try_demote();
                         s
+                    } else if disjoint_sorted {
+                        let mut present = [0u64; 4];
+                        let mut formula_mask = [0u64; 4];
+                        let mut any_dirty = false;
+                        for &(slab, start, end, dst_off) in &contributions {
+                            let sm = slab.row_mask();
+                            or_shifted_bits(&mut present, &sm, start, end - start, dst_off);
+                            if let ColSlab::Mixed(ms) = slab {
+                                if ms.dirty_mut {
+                                    any_dirty = true;
+                                } else {
+                                    or_shifted_bits(
+                                        &mut formula_mask,
+                                        &ms.formula_mask,
+                                        start,
+                                        end - start,
+                                        dst_off,
+                                    );
+                                }
+                            }
+                        }
+                        let actual_len = highest_bit_plus_one(&present);
+                        let total_occ = (present[0].count_ones()
+                            + present[1].count_ones()
+                            + present[2].count_ones()
+                            + present[3].count_ones()) as usize;
+                        let mut out_cells = vec![Cell::default(); actual_len];
+                        for &(slab, start, end, dst_off) in &contributions {
+                            match slab {
+                                ColSlab::Mixed(ms)
+                                    if !ms.dirty_mut
+                                        && matches!(ms.repr, MixedSlabRepr::Dense(_)) =>
+                                {
+                                    let MixedSlabRepr::Dense(src_cells) = &ms.repr else {
+                                        unreachable!()
+                                    };
+                                    let copy_len = (end - start)
+                                        .min(actual_len.saturating_sub(dst_off))
+                                        .min(src_cells.len().saturating_sub(start));
+                                    if copy_len > 0 {
+                                        out_cells[dst_off..dst_off + copy_len].clone_from_slice(
+                                            &src_cells[start..start + copy_len],
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    let sm = slab.row_mask();
+                                    let m = row_range_mask(start as u32, (end - 1) as u32);
+                                    for w in (start / 64)..=((end - 1) / 64) {
+                                        let mut bits = sm[w] & m[w];
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            let r = w * 64 + tz;
+                                            let dr = dst_off + (r - start);
+                                            if let Some(view) = slab.get_view(r as u32) {
+                                                out_cells[dr] = view.to_cell();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !any_dirty && total_occ > SPARSE_SLAB_CAP && formula_mask != [0; 4] {
+                            ColSlab::Mixed(MixedSlab::from_dense_parts(
+                                present,
+                                formula_mask,
+                                actual_len,
+                                out_cells,
+                            ))
+                        } else {
+                            let mut s = ColSlab::Mixed(MixedSlab::from_vec(out_cells));
+                            s.try_demote();
+                            s
+                        }
                     } else {
                         let mut out_cells = vec![Cell::default(); max_dst_end];
                         for &(slab, start, end, dst_off) in &contributions {
@@ -8832,34 +9619,44 @@ impl Store {
                 self.insert_page_arc(dpi, page_arc);
                 self.len += cnt;
             }
+            if split_sources.len() >= LARGE_REMAP_SOURCE_PAGES_DISPOSAL
+                && split_sources
+                    .iter()
+                    .take(4)
+                    .any(|(_, p, _)| Arc::strong_count(p) == 1)
+            {
+                offload_large_drop(split_sources);
+            }
         }
 
-        cleared.retain_page_masks(|pi, col, bits| {
-            let base = pi * PAGE_ROWS;
-            if base + PAGE_ROWS <= at {
-                return;
-            }
-            if let Some(dest) = self.page(pi).and_then(|p| p.cols.get(col)) {
-                let begin = at.saturating_sub(base) as usize;
-                let dm = dest.row_mask_from(begin);
-                for w in 0..4 {
-                    bits[w] &= !dm[w];
+        if let Some(cleared) = cleared {
+            cleared.retain_page_masks(|pi, col, bits| {
+                let base = pi * PAGE_ROWS;
+                if base + PAGE_ROWS <= at {
+                    return;
                 }
-            }
-        });
-        for (pi, col, words) in occupied {
-            let dm = self
-                .page(pi)
-                .and_then(|p| p.cols.get(col))
-                .map_or([0; 4], |s| s.row_mask());
-            let vac = [
-                words[0] & !dm[0],
-                words[1] & !dm[1],
-                words[2] & !dm[2],
-                words[3] & !dm[3],
-            ];
-            if vac != [0; 4] {
-                cleared.or_page_mask(pi, col, vac);
+                if let Some(dest) = self.page(pi).and_then(|p| p.cols.get(col)) {
+                    let begin = at.saturating_sub(base) as usize;
+                    let dm = dest.row_mask_from(begin);
+                    for w in 0..4 {
+                        bits[w] &= !dm[w];
+                    }
+                }
+            });
+            for (pi, col, words) in occupied {
+                let dm = self
+                    .page(pi)
+                    .and_then(|p| p.cols.get(col))
+                    .map_or([0; 4], |s| s.row_mask());
+                let vac = [
+                    words[0] & !dm[0],
+                    words[1] & !dm[1],
+                    words[2] & !dm[2],
+                    words[3] & !dm[3],
+                ];
+                if vac != [0; 4] {
+                    cleared.or_page_mask(pi, col, vac);
+                }
             }
         }
     }
@@ -9581,8 +10378,8 @@ impl Store {
     /// Parallel page-level formula rewrite: visits only `may_have_formula` pages
     /// (and `may_have_qualified_formula` when `foreign_sheet` is `Some`), skips
     /// `ColSlab::Numbers` and `ColSlab::Values` in `O(1)`, clones each modified
-    /// `Mixed` column slab at most once (preserving `Sparse` packing), and uses
-    /// `std::thread::scope` for large sheets.
+    /// `Mixed` column slab at most once (preserving `Sparse` packing), and commits
+    /// all updated pages atomically after all workers succeed (panic-safe).
     pub(crate) fn rewrite_formulas_parallel<F>(
         &mut self,
         foreign_sheet: Option<&str>,
@@ -9591,82 +10388,330 @@ impl Store {
     where
         F: Fn(&str) -> Option<Arc<str>> + Sync,
     {
-        let quoted_foreign = foreign_sheet.map(|name| format!("'{}'", name.replace('\'', "''")));
+        let (changed, _) = self.rewrite_formulas_parallel_core(
+            foreign_sheet,
+            false,
+            false,
+            || (),
+            |_, old| rewrite_one(old),
+        );
+        changed
+    }
+
+    /// Parallel page-level formula rewrite with per-worker reusable scratch state `S`.
+    /// Intended for infallible internal rewriters (`transform.rs`): mutates uniquely owned
+    /// `Page`/`MixedSlab`s directly in place (zero clones & parallel old-formula drops),
+    /// while deferring shared CoW page commits until all workers succeed.
+    pub(crate) fn rewrite_formulas_parallel_with<S, Init, F>(
+        &mut self,
+        foreign_sheet: Option<&str>,
+        init_worker: Init,
+        rewrite_one: F,
+    ) -> bool
+    where
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, &str) -> Option<Arc<str>> + Sync,
+    {
+        let (changed, _) = self.rewrite_formulas_parallel_core(
+            foreign_sheet,
+            false,
+            true,
+            init_worker,
+            rewrite_one,
+        );
+        changed
+    }
+
+    /// Parallel page-level formula rewrite that also returns `(CellRef, old_formula, new_formula)`
+    /// for every rewritten cell (used by `SheetRename` / `SheetDelete` undo journals).
+    pub(crate) fn rewrite_formulas_parallel_collect<F>(
+        &mut self,
+        foreign_sheet: Option<&str>,
+        rewrite_one: F,
+    ) -> Vec<(CellRef, Arc<str>, Arc<str>)>
+    where
+        F: Fn(&str) -> Option<Arc<str>> + Sync,
+    {
+        let (_, changes) = self.rewrite_formulas_parallel_core(
+            foreign_sheet,
+            true,
+            true,
+            || (),
+            |_, old| rewrite_one(old),
+        );
+        changes
+    }
+
+    fn rewrite_formulas_parallel_core<S, Init, F>(
+        &mut self,
+        foreign_sheet: Option<&str>,
+        collect: bool,
+        allow_in_place: bool,
+        init_worker: Init,
+        rewrite_one: F,
+    ) -> (bool, Vec<(CellRef, Arc<str>, Arc<str>)>)
+    where
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, &str) -> Option<Arc<str>> + Sync,
+    {
+        #[inline]
+        fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+            if needle.is_empty() {
+                return true;
+            }
+            if haystack.len() < needle.len() {
+                return false;
+            }
+            let first_lo = needle[0].to_ascii_lowercase();
+            let first_hi = needle[0].to_ascii_uppercase();
+            let limit = haystack.len() - needle.len();
+            let mut i = 0usize;
+            while i <= limit {
+                let b = haystack[i];
+                if (b == first_lo || b == first_hi)
+                    && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+
+        self.finish_cell_edit();
+        let escaped_foreign = foreign_sheet
+            .filter(|name| name.contains('\''))
+            .map(|name| name.replace('\'', "''"));
+        // 3D-safe prefilter: matches `Sheet1!`, `'Sheet 1'!`, `'O''Brien'!`, `Sheet1:Sheet3!`,
+        // and `'Sheet 1:Sheet 3'!` by checking for `sheet_name` (or escaped `''` form) before `!`.
         let matches_foreign = |formula: &str| -> bool {
             let Some(sheet_name) = foreign_sheet else {
                 return true;
             };
-            let quoted = quoted_foreign.as_deref().unwrap();
-            formula.match_indices('!').any(|(end, _)| {
-                [sheet_name.as_bytes(), quoted.as_bytes()]
-                    .iter()
-                    .any(|name| {
-                        end >= name.len()
-                            && formula.as_bytes()[end - name.len()..end].eq_ignore_ascii_case(name)
-                    })
-            })
+            let Some(last_bang) = formula.rfind('!') else {
+                return false;
+            };
+            let prefix = &formula.as_bytes()[..last_bang];
+            contains_ascii_ci(prefix, sheet_name.as_bytes())
+                || escaped_foreign
+                    .as_deref()
+                    .is_some_and(|esc| contains_ascii_ci(prefix, esc.as_bytes()))
         };
 
-        let candidate_pages: Vec<(u32, &Arc<Page>)> = self
-            .iter_pages()
-            .filter(|(_, p)| {
-                p.may_have_formula && (foreign_sheet.is_none() || p.may_have_qualified_formula)
-            })
-            .collect();
-        if candidate_pages.is_empty() {
-            return false;
+        let mut candidates: Vec<(u32, &mut Arc<Page>)> = Vec::new();
+        for (pi, slot) in self.pages.iter_mut().enumerate() {
+            if let Some(page) = slot.as_mut()
+                && page.may_have_formula
+                && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+            {
+                candidates.push((pi as u32, page));
+            }
+        }
+        if let Some(far) = self.far_pages.as_deref_mut() {
+            for (&pi, page) in far.iter_mut() {
+                if page.may_have_formula
+                    && (foreign_sheet.is_none() || page.may_have_qualified_formula)
+                {
+                    candidates.push((pi, page));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return (false, Vec::new());
         }
 
-        let process_page = |pi: u32, page: &Arc<Page>| -> Option<(u32, Arc<Page>)> {
-            let mut updated_cols: Vec<(u32, Arc<ColSlab>)> = Vec::new();
-            let mut any_qual = page.may_have_qualified_formula;
+        // Returns `(mutated_in_place, deferred_replacement_page)`.
+        // Shared pages (`Arc::strong_count > 1`) and calls with `allow_in_place == false`
+        // NEVER overwrite `*page_arc` during worker execution so a worker panic leaves
+        // `self` completely untouched.
+        let process_page = |pi: u32,
+                            page_arc: &mut Arc<Page>,
+                            scratch: &mut S,
+                            local_log: &mut Vec<(CellRef, Arc<str>, Arc<str>)>|
+         -> (bool, Option<(u32, Arc<Page>)>) {
             let base = pi * PAGE_ROWS;
-            for (col, slab) in page.cols.iter_entries() {
-                let ColSlab::Mixed(cs) = slab.as_ref() else {
-                    continue;
-                };
-                if !cs.dirty_mut && cs.formula_mask == [0; 4] {
-                    continue;
+            if allow_in_place && let Some(page) = Arc::get_mut(page_arc) {
+                let mut page_changed = false;
+                let mut any_qual = page.may_have_qualified_formula;
+                page.cols.for_each_entry_mut(|col, slab_arc| {
+                    if !matches!(slab_arc.as_ref(), ColSlab::Mixed(_)) {
+                        return;
+                    }
+                    if let Some(ColSlab::Mixed(ms)) = Arc::get_mut(slab_arc) {
+                        if ms.rewrite_formulas_in_place(
+                            base,
+                            col,
+                            scratch,
+                            &matches_foreign,
+                            &rewrite_one,
+                            &mut any_qual,
+                            if collect { Some(local_log) } else { None },
+                        ) {
+                            page_changed = true;
+                        }
+                    } else if let ColSlab::Mixed(cs) = slab_arc.as_ref() {
+                        if !cs.dirty_mut && cs.formula_mask == [0; 4] {
+                            return;
+                        }
+                        let mut cloned: Option<MixedSlab> = None;
+                        for (cell_ref, cell) in
+                            MixedFormulaIter::new(base, col, slab_arc.as_ref())
+                        {
+                            let Some(old) = cell.formula.as_deref() else {
+                                continue;
+                            };
+                            if !matches_foreign(old) {
+                                continue;
+                            }
+                            if let Some(new_f) = rewrite_one(scratch, old) {
+                                any_qual |= new_f.contains('!');
+                                if collect {
+                                    let prev = cell.formula.as_ref().unwrap().clone();
+                                    local_log.push((cell_ref, prev, Arc::clone(&new_f)));
+                                }
+                                let ms = cloned.get_or_insert_with(|| cs.clone());
+                                ms.set_formula_in_place(cell_ref.row - base, new_f);
+                            }
+                        }
+                        if let Some(ms) = cloned {
+                            *slab_arc = Arc::new(ColSlab::Mixed(ms));
+                            page_changed = true;
+                        }
+                    }
+                });
+                if page_changed {
+                    page.may_have_qualified_formula = any_qual;
                 }
-                let mut cloned: Option<MixedSlab> = None;
-                for (cell_ref, cell) in MixedFormulaIter::new(base, col, slab.as_ref()) {
-                    let Some(old) = cell.formula.as_deref() else {
+                (page_changed, None)
+            } else {
+                let mut updated_cols: Vec<(u32, Arc<ColSlab>)> = Vec::new();
+                let mut any_qual = page_arc.may_have_qualified_formula;
+                for (col, slab) in page_arc.cols.iter_entries() {
+                    let ColSlab::Mixed(cs) = slab.as_ref() else {
                         continue;
                     };
-                    if foreign_sheet.is_some() && (!old.contains('!') || !matches_foreign(old)) {
+                    if !cs.dirty_mut && cs.formula_mask == [0; 4] {
                         continue;
                     }
-                    if let Some(new_f) = rewrite_one(old) {
-                        any_qual |= new_f.contains('!');
-                        let ms = cloned.get_or_insert_with(|| cs.clone());
-                        ms.set_formula_in_place(cell_ref.row - base, new_f);
+                    let mut cloned: Option<MixedSlab> = None;
+                    for (cell_ref, cell) in MixedFormulaIter::new(base, col, slab.as_ref()) {
+                        let Some(old) = cell.formula.as_deref() else {
+                            continue;
+                        };
+                        if !matches_foreign(old) {
+                            continue;
+                        }
+                        if let Some(new_f) = rewrite_one(scratch, old) {
+                            any_qual |= new_f.contains('!');
+                            if collect {
+                                let prev = cell.formula.as_ref().unwrap().clone();
+                                local_log.push((cell_ref, prev, Arc::clone(&new_f)));
+                            }
+                            let ms = cloned.get_or_insert_with(|| cs.clone());
+                            ms.set_formula_in_place(cell_ref.row - base, new_f);
+                        }
+                    }
+                    if let Some(ms) = cloned {
+                        updated_cols.push((col, Arc::new(ColSlab::Mixed(ms))));
                     }
                 }
-                if let Some(ms) = cloned {
-                    updated_cols.push((col, Arc::new(ColSlab::Mixed(ms))));
+                if updated_cols.is_empty() {
+                    return (false, None);
                 }
+                let mut new_page = page_arc.as_ref().clone();
+                new_page.may_have_qualified_formula = any_qual;
+                for (col, slab) in updated_cols {
+                    new_page.cols.set(col, slab);
+                }
+                (false, Some((pi, Arc::new(new_page))))
             }
-            if updated_cols.is_empty() {
-                return None;
-            }
-            let mut new_page = page.as_ref().clone();
-            new_page.may_have_qualified_formula = any_qual;
-            for (col, slab) in updated_cols {
-                new_page.cols.set(col, slab);
-            }
-            Some((pi, Arc::new(new_page)))
         };
 
-        let updates = build_remapped_pages(&candidate_pages, |&(pi, page)| process_page(pi, page));
+        let mut all_changes: Vec<(CellRef, Arc<str>, Arc<str>)> = Vec::new();
+        let mut deferred_updates: Vec<(u32, Arc<Page>)> = Vec::new();
+        let mut in_place_changed = false;
+        if candidates.len() < 8 {
+            let mut scratch = init_worker();
+            for (pi, page_arc) in &mut candidates {
+                let (mutated, deferred) =
+                    process_page(*pi, page_arc, &mut scratch, &mut all_changes);
+                in_place_changed |= mutated;
+                if let Some(upd) = deferred {
+                    deferred_updates.push(upd);
+                }
+            }
+        } else {
+            let max_w = crate::formula::pool::max_workers().min(16);
+            let workers = max_w.min(candidates.len().div_ceil(4)).max(1);
+            let chunk_size = (candidates.len() / (workers * 4)).clamp(1, 16);
+            let any_in_place = std::sync::atomic::AtomicBool::new(false);
+            let work = std::sync::Mutex::new(candidates.chunks_mut(chunk_size));
+            let shared_updates = std::sync::Mutex::new(Vec::<(u32, Arc<Page>)>::new());
+            let shared_changes = std::sync::Mutex::new(Vec::<(CellRef, Arc<str>, Arc<str>)>::new());
+            crate::formula::pool::run_parallel(workers, |_| {
+                let mut scratch = init_worker();
+                let mut local_in_place = false;
+                let mut local_updates = Vec::new();
+                let mut local_log = Vec::new();
+                loop {
+                    let chunk = {
+                        let mut guard = work.lock().unwrap();
+                        guard.next()
+                    };
+                    let Some(chunk) = chunk else {
+                        break;
+                    };
+                    for (pi, page_arc) in chunk.iter_mut() {
+                        let (mutated, deferred) =
+                            process_page(*pi, page_arc, &mut scratch, &mut local_log);
+                        local_in_place |= mutated;
+                        if let Some(upd) = deferred {
+                            local_updates.push(upd);
+                        }
+                    }
+                }
+                if local_in_place {
+                    any_in_place.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if !local_updates.is_empty() {
+                    shared_updates.lock().unwrap().extend(local_updates);
+                }
+                if collect && !local_log.is_empty() {
+                    shared_changes.lock().unwrap().extend(local_log);
+                }
+            });
+            in_place_changed = any_in_place.load(std::sync::atomic::Ordering::Relaxed);
+            deferred_updates = shared_updates.into_inner().unwrap();
+            all_changes = shared_changes.into_inner().unwrap();
+        }
+        drop(candidates);
 
-        if updates.is_empty() {
-            return false;
+        let changed = in_place_changed || !deferred_updates.is_empty();
+        if !deferred_updates.is_empty() {
+            let mut replaced: Vec<Arc<Page>> =
+                if deferred_updates.len() >= LARGE_REMAP_SOURCE_PAGES_DISPOSAL {
+                    Vec::with_capacity(deferred_updates.len())
+                } else {
+                    Vec::new()
+                };
+            for (pi, page) in deferred_updates {
+                if replaced.capacity() > 0
+                    && let Some(prev) = self.page(pi).cloned()
+                {
+                    replaced.push(prev);
+                }
+                self.insert_page_arc(pi, page);
+            }
+            if replaced.len() >= LARGE_REMAP_SOURCE_PAGES_DISPOSAL
+                && replaced.iter().take(4).any(|p| Arc::strong_count(p) == 1)
+            {
+                offload_large_drop(replaced);
+            }
         }
-        for (pi, page) in updates {
-            self.insert_page_arc(pi, page);
+        if changed {
+            self.bump_input_and_version();
         }
-        self.bump_input_and_version();
-        true
+        (changed, all_changes)
     }
 
     /// Extract flat slab pointers for `col` across pages `p_lo..=p_hi` for O(1) parallel gather.
@@ -12710,5 +13755,364 @@ mod wave5_storage_tests {
         assert_eq!(styles.get(&CellRef::new(2, 0)), Some(&8));
         assert_eq!(styles.get(&CellRef::new(255, 2)), Some(&11));
         assert_eq!(styles.get(&CellRef::new(500, 16_383)), Some(&9));
+    }
+
+    #[test]
+    fn or_shifted_bits_matches_bit_by_bit_oracle_across_all_boundaries() {
+        let src: [u64; 4] = [
+            0xA5A5_1234_5678_9ABC,
+            0xF00D_CAFE_BABE_0123,
+            0x0102_0408_1020_4080,
+            0xDEAD_BEEF_7777_8889,
+        ];
+        let starts = [0usize, 1, 17, 63, 64, 65, 127, 128, 191, 192, 205, 255];
+        let lens = [1usize, 2, 19, 50, 63, 64, 65, 128, 206, 256];
+        let dsts = [0usize, 1, 13, 50, 63, 64, 65, 127, 128, 191, 192, 205, 255];
+        for &s in &starts {
+            for &len in &lens {
+                if s + len > 256 {
+                    continue;
+                }
+                for &d in &dsts {
+                    if d + len > 256 {
+                        continue;
+                    }
+                    let init: [u64; 4] = [0x0001_0000_0000_0000, 0, 0x8000_0000_0000_0000, 0];
+                    let mut fast = init;
+                    or_shifted_bits(&mut fast, &src, s, len, d);
+                    let mut oracle = init;
+                    for off in 0..len {
+                        let sr = s + off;
+                        if (src[sr / 64] & (1u64 << (sr % 64))) != 0 {
+                            let dr = d + off;
+                            oracle[dr / 64] |= 1u64 << (dr % 64);
+                        }
+                    }
+                    assert_eq!(fast, oracle, "mismatch for s={s} len={len} d={d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remap_axis_dict_lut_dense_skip_numbers_word_shift_and_styles_match_oracle() {
+        use std::collections::BTreeMap;
+
+        let build_fixture = || -> (Store, CellStyles, BTreeMap<(u32, u32), Cell>, BTreeMap<(u32, u32), u16>) {
+            let mut store = Store::default();
+            let mut styles = CellStyles::default();
+            let mut oracle_cells = BTreeMap::new();
+            let mut oracle_styles = BTreeMap::new();
+            let cats: [Arc<str>; 5] = [
+                "华东".into(),
+                "华南".into(),
+                "华北".into(),
+                "西南".into(),
+                "西北".into(),
+            ];
+            for r in 0..1_200u32 {
+                // Col 0: Numbers with gaps across 64-bit word boundaries
+                if r % 7 != 3 {
+                    let c = Cell {
+                        value: Value::Number(r as f64 * 1.25),
+                        formula: None,
+                    };
+                    store.set(r, 0, c.clone());
+                    oracle_cells.insert((r, 0), c);
+                }
+                // Col 1: Low-cardinality categorical text -> Dict slab (stays Dict after split)
+                if r % 11 != 5 {
+                    let c = Cell {
+                        value: Value::text(cats[(r as usize) % cats.len()].clone()),
+                        formula: None,
+                    };
+                    store.set(r, 1, c.clone());
+                    oracle_cells.insert((r, 1), c);
+                }
+                // Col 2: Two pages with 90 disjoint Dict entries each -> split merges > 128 -> Dense fallback!
+                let page_id = r / PAGE_ROWS;
+                let tag = format!("D{page_id}_{}", (r % 90));
+                let c2 = Cell {
+                    value: Value::Text(tag.into()),
+                    formula: None,
+                };
+                store.set(r, 2, c2.clone());
+                oracle_cells.insert((r, 2), c2);
+                // Col 3: High-cardinality text (> 128 unique per page) -> Dense slab (skip-dict path)
+                let c3 = Cell {
+                    value: Value::Text(format!("INV-{r:06}").into()),
+                    formula: None,
+                };
+                store.set(r, 3, c3.clone());
+                oracle_cells.insert((r, 3), c3);
+                // Col 4: Sparse values (<= 32 per page)
+                if r % 19 == 0 {
+                    let c4 = Cell {
+                        value: if r % 38 == 0 {
+                            Value::Bool(true)
+                        } else {
+                            Value::Text(format!("SP-{r}").into())
+                        },
+                        formula: None,
+                    };
+                    store.set(r, 4, c4.clone());
+                    oracle_cells.insert((r, 4), c4);
+                }
+                // Col 5: Mixed formulas + numbers
+                let c5 = Cell {
+                    value: Value::Number(r as f64),
+                    formula: (r % 3 == 0).then(|| Arc::from(format!("=A{}+1", r + 1))),
+                };
+                store.set(r, 5, c5.clone());
+                oracle_cells.insert((r, 5), c5);
+                // Col 6: Far column XFD (16383)
+                if r % 5 == 0 {
+                    let c6 = Cell {
+                        value: Value::Number((r * 10) as f64),
+                        formula: None,
+                    };
+                    store.set(r, 16_383, c6.clone());
+                    oracle_cells.insert((r, 16_383), c6);
+                }
+
+                // Styles:
+                // Col 0: Uniform(7) across all rows
+                styles.insert(CellRef::new(r, 0), 7);
+                oracle_styles.insert((r, 0), 7);
+                // Col 1: Uniform(11) on page 0..2, Uniform(12) on page 2.. (mixed Uniform across split!)
+                let sid1 = if r < 512 { 11 } else { 12 };
+                styles.insert(CellRef::new(r, 1), sid1);
+                oracle_styles.insert((r, 1), sid1);
+                // Col 2: Sparse styles across page boundaries
+                if r % 4 == 1 || r % 13 == 0 {
+                    let sid2 = ((r % 15) + 20) as u16;
+                    styles.insert(CellRef::new(r, 2), sid2);
+                    oracle_styles.insert((r, 2), sid2);
+                }
+                // Col 3: Uniform(3) with occasional gap at r == 600
+                if r != 600 {
+                    styles.insert(CellRef::new(r, 3), 3);
+                    oracle_styles.insert((r, 3), 3);
+                }
+            }
+            (store, styles, oracle_cells, oracle_styles)
+        };
+
+        let verify_against_oracle = |store: &Store,
+                                     styles: &CellStyles,
+                                     oracle_cells: &BTreeMap<(u32, u32), Cell>,
+                                     oracle_styles: &BTreeMap<(u32, u32), u16>,
+                                     label: &str| {
+            let got_cells: BTreeMap<(u32, u32), Cell> = store
+                .iter()
+                .map(|(k, c)| ((k.row, k.col), c.into_owned()))
+                .collect();
+            assert_eq!(got_cells.len(), oracle_cells.len(), "{label}: cell count mismatch");
+            assert_eq!(store.len(), oracle_cells.len(), "{label}: store.len() mismatch");
+            assert_eq!(got_cells, *oracle_cells, "{label}: cell map mismatch");
+
+            let got_styles: BTreeMap<(u32, u32), u16> = styles
+                .iter()
+                .map(|(k, &sid)| ((k.row, k.col), sid))
+                .collect();
+            assert_eq!(got_styles.len(), oracle_styles.len(), "{label}: style count mismatch");
+            assert_eq!(styles.len(), oracle_styles.len(), "{label}: styles.len() mismatch");
+            assert_eq!(got_styles, *oracle_styles, "{label}: style map mismatch");
+        };
+
+        let (mut store, mut styles, mut o_cells, mut o_styles) = build_fixture();
+        // Verify source slab types before remap
+        assert!(matches!(
+            store.page(1).unwrap().cols.get(1).unwrap().as_ref(),
+            ColSlab::Values(vs) if vs.is_dict_text()
+        ));
+        assert!(matches!(
+            store.page(1).unwrap().cols.get(2).unwrap().as_ref(),
+            ColSlab::Values(vs) if vs.is_dict_text()
+        ));
+        assert!(matches!(
+            store.page(1).unwrap().cols.get(3).unwrap().as_ref(),
+            ColSlab::Values(vs) if !vs.is_dict_text() && !vs.is_sparse()
+        ));
+        assert!(styles.page(1).unwrap().get_col(0).unwrap().is_uniform());
+
+        // 1) Non-256-aligned InsertRows(at=17, n=50)
+        let mut store_no_j = store.clone();
+        let map_ins_r = |r: u32| Some(if r >= 17 { r + 50 } else { r });
+        let mut cleared = CellJournal::default();
+        store.remap_axis(true, 17, map_ins_r, &mut cleared);
+        store_no_j.remap_axis_no_journal(true, 17, map_ins_r);
+        styles.remap_axis(true, 17, map_ins_r);
+        o_cells = o_cells
+            .into_iter()
+            .filter_map(|((r, c), v)| Some(((map_ins_r(r)?, c), v)))
+            .collect();
+        o_styles = o_styles
+            .into_iter()
+            .filter_map(|((r, c), v)| Some(((map_ins_r(r)?, c), v)))
+            .collect();
+        verify_against_oracle(&store, &styles, &o_cells, &o_styles, "InsertRows(17,50)");
+        verify_against_oracle(&store_no_j, &styles, &o_cells, &o_styles, "InsertRows no_journal");
+        // Col 1 Dict stays Dict on full split interior page 2!
+        assert!(matches!(
+            store.page(2).unwrap().cols.get(1).unwrap().as_ref(),
+            ColSlab::Values(vs) if vs.is_dict_text()
+        ));
+        // Col 0 Uniform(7) stays Uniform(7) across non-aligned split on interior page 2!
+        assert!(styles.page(2).unwrap().get_col(0).unwrap().is_uniform());
+
+        // 2) Non-256-aligned DeleteRows(at=200, n=73)
+        let map_del_r = |r: u32| {
+            if r < 200 {
+                Some(r)
+            } else if r < 273 {
+                None
+            } else {
+                Some(r - 73)
+            }
+        };
+        store.remap_axis(true, 200, map_del_r, &mut cleared);
+        store_no_j.remap_axis_no_journal(true, 200, map_del_r);
+        styles.remap_axis(true, 200, map_del_r);
+        o_cells = o_cells
+            .into_iter()
+            .filter_map(|((r, c), v)| Some(((map_del_r(r)?, c), v)))
+            .collect();
+        o_styles = o_styles
+            .into_iter()
+            .filter_map(|((r, c), v)| Some(((map_del_r(r)?, c), v)))
+            .collect();
+        verify_against_oracle(&store, &styles, &o_cells, &o_styles, "DeleteRows(200,73)");
+        verify_against_oracle(&store_no_j, &styles, &o_cells, &o_styles, "DeleteRows no_journal");
+
+        // 3) InsertCols(at=2, n=3) & DeleteCols(at=3, n=2)
+        let map_ins_c = |c: u32| {
+            if c >= 2 {
+                c.checked_add(3).filter(|&nc| nc < crate::sync::MAX_COLS)
+            } else {
+                Some(c)
+            }
+        };
+        store.remap_axis(false, 2, map_ins_c, &mut cleared);
+        store_no_j.remap_axis_no_journal(false, 2, map_ins_c);
+        styles.remap_axis(false, 2, map_ins_c);
+        o_cells = o_cells
+            .into_iter()
+            .filter_map(|((r, c), v)| Some(((r, map_ins_c(c)?), v)))
+            .collect();
+        o_styles = o_styles
+            .into_iter()
+            .filter_map(|((r, c), v)| Some(((r, map_ins_c(c)?), v)))
+            .collect();
+        verify_against_oracle(&store, &styles, &o_cells, &o_styles, "InsertCols(2,3)");
+        verify_against_oracle(&store_no_j, &styles, &o_cells, &o_styles, "InsertCols no_journal");
+
+        let map_del_c = |c: u32| {
+            if c < 3 {
+                Some(c)
+            } else if c < 5 {
+                None
+            } else {
+                Some(c - 2)
+            }
+        };
+        store.remap_axis(false, 3, map_del_c, &mut cleared);
+        store_no_j.remap_axis_no_journal(false, 3, map_del_c);
+        styles.remap_axis(false, 3, map_del_c);
+        o_cells = o_cells
+            .into_iter()
+            .filter_map(|((r, c), v)| Some(((r, map_del_c(c)?), v)))
+            .collect();
+        o_styles = o_styles
+            .into_iter()
+            .filter_map(|((r, c), v)| Some(((r, map_del_c(c)?), v)))
+            .collect();
+        verify_against_oracle(&store, &styles, &o_cells, &o_styles, "DeleteCols(3,2)");
+        verify_against_oracle(&store_no_j, &styles, &o_cells, &o_styles, "DeleteCols no_journal");
+    }
+
+    #[test]
+    fn large_old_store_and_styles_off_thread_drop_releases_without_blocking() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        // 1) Small sheet (< LARGE_STORE_DISPOSAL_CELLS) drops synchronously without enqueueing.
+        let mut small = crate::model::Sheet::new("Small");
+        for r in 0..512u32 {
+            small.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(r as f64),
+                    formula: None,
+                },
+            );
+        }
+        let enq_before_small = CORE_DISPOSAL_ENQUEUED.load(Ordering::Acquire);
+        small.remap_cell_axis(true, 10, |r| Some(if r >= 10 { r + 5 } else { r }));
+        assert_eq!(
+            CORE_DISPOSAL_ENQUEUED.load(Ordering::Acquire),
+            enq_before_small,
+            "small sheet remap should not enqueue background disposal"
+        );
+
+        // 2) Large sheet (>= LARGE_STORE_DISPOSAL_CELLS) offloads displaced old Store & CellStyles
+        //    and releases every old page Arc off-thread without leaking or blocking the caller.
+        let mut large = crate::model::Sheet::new("Large");
+        for r in 0..(LARGE_STORE_DISPOSAL_CELLS as u32 + 512) {
+            large.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(r as f64),
+                    formula: None,
+                },
+            );
+            large.styles.insert(CellRef::new(r, 0), 3);
+        }
+        let weak_old_page = Arc::downgrade(large.cells.page(10).expect("page 10 exists"));
+        let weak_old_style = Arc::downgrade(large.styles.page(10).expect("style page 10 exists"));
+        assert_eq!(weak_old_page.strong_count(), 1);
+        assert_eq!(weak_old_style.strong_count(), 1);
+
+        let enq_before = CORE_DISPOSAL_ENQUEUED.load(Ordering::Acquire);
+        large.remap_cell_axis(true, 5, |r| Some(if r >= 5 { r + 13 } else { r }));
+        assert!(
+            CORE_DISPOSAL_ENQUEUED.load(Ordering::Acquire) > enq_before,
+            "large sheet remap must offload old Store/CellStyles disposal"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (weak_old_page.strong_count() > 0 || weak_old_style.strong_count() > 0)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            weak_old_page.strong_count(),
+            0,
+            "disposal worker must release displaced Store pages"
+        );
+        assert_eq!(
+            weak_old_style.strong_count(),
+            0,
+            "disposal worker must release displaced CellStyles pages"
+        );
+
+        // 3) Burst > channel capacity (32) must never deadlock or leak.
+        let mut weaks = Vec::new();
+        for _ in 0..48 {
+            let sentinel = Arc::new(42u64);
+            weaks.push(Arc::downgrade(&sentinel));
+            offload_large_drop(sentinel);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while weaks.iter().any(|w| w.strong_count() > 0) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            weaks.iter().all(|w| w.strong_count() == 0),
+            "all burst offloaded items must be dropped cleanly"
+        );
     }
 }

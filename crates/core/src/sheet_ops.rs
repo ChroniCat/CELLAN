@@ -281,10 +281,11 @@ pub(crate) fn restore_deleted_sheet(
         .iter()
         .map(|(k, v)| (shift_field(k), v.clone()))
         .collect();
-    visit_references(wb, |field, text| {
-        let (before, after) = remapped.get(&field)?;
-        (text == after).then(|| before.clone())
-    });
+    for (field, (before, after)) in &remapped {
+        if read_reference_field(wb, field) == Some(after.as_str()) {
+            write_reference_field(wb, field, before);
+        }
+    }
 
     // Restore original sheet-scoped names at their exact original positions.
     for (k, (n, _, f)) in local_names.iter().enumerate() {
@@ -745,7 +746,31 @@ fn rewrite_qualifiers(
     three_d_order: Option<&[String]>,
     mut journal: Option<&mut RenameReferences>,
 ) {
-    visit_references(wb, |field, text| {
+    // Route cell-formula rewrites through `Store::rewrite_formulas_parallel` so sheets/pages
+    // without qualified (`!`) formulas skip in O(1) and qualified pages run in parallel.
+    let collect_journal = journal.is_some();
+    for (si, sheet) in wb.sheets.iter_mut().enumerate() {
+        let changes = sheet.rewrite_qualified_formulas_parallel(old, collect_journal, |text| {
+            let rewritten = match three_d_order {
+                Some(order) => rewrite_sheet(
+                    &crate::refs::retarget_3d_endpoint(text, old, order),
+                    old,
+                    new,
+                ),
+                None => rewrite_sheet(text, old, new),
+            };
+            (rewritten != text).then(|| rewritten.into())
+        });
+        if let Some(j) = journal.as_deref_mut() {
+            for (key, before, after) in changes {
+                j.0.insert(
+                    ReferenceField::Formula(si, key),
+                    (before.to_string(), after.to_string()),
+                );
+            }
+        }
+    }
+    visit_metadata_references(wb, |field, text| {
         let rewritten = match field {
             ReferenceField::Pivot(_) if new.is_none() => return None, // delete_sheet removes these
             ReferenceField::SparkSource(..) if text.eq_ignore_ascii_case(old) => new.unwrap_or_default().to_owned(),
@@ -800,20 +825,10 @@ fn rewrite_qualifiers(
     });
 }
 
-// Visit the same reference-bearing fields for ordinary sheet operations and their undo journals.
+// Visit non-cell reference-bearing metadata fields for ordinary sheet operations and their undo journals.
 // An inverse rename must leave pre-existing unresolved references to the new name alone.
-fn visit_references(wb: &mut Workbook, mut update: impl FnMut(ReferenceField, &str) -> Option<String>) {
+fn visit_metadata_references(wb: &mut Workbook, mut update: impl FnMut(ReferenceField, &str) -> Option<String>) {
     for (si, sheet) in wb.sheets.iter_mut().enumerate() {
-        let changes: Vec<_> = sheet
-            .formula_cells()
-            .filter_map(|(key, cell)| {
-                update(ReferenceField::Formula(si, key), cell.formula.as_deref()?)
-                    .map(|text| (key, text))
-            })
-            .collect();
-        for (key, text) in changes {
-            sheet.set_formula_in_place(key.row, key.col, text.into());
-        }
         for (bi, block) in sheet.cf.blocks.iter_mut().enumerate() {
             for (ri, rule) in block.rules.iter_mut().enumerate() {
                 let mut apply = |number, text: &mut String| {
@@ -916,5 +931,124 @@ fn visit_references(wb: &mut Workbook, mut update: impl FnMut(ReferenceField, &s
     }
     for (i, (sheet, ..)) in wb.pivot_shifts.iter_mut().enumerate() {
         if let Some(new) = update(ReferenceField::Pivot(i), sheet) { *sheet = new; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Cell, Value};
+
+    fn formula_cell(f: &str) -> Cell {
+        Cell {
+            value: Value::Empty,
+            formula: Some(f.into()),
+        }
+    }
+
+    #[test]
+    fn parallel_sheet_rename_and_delete_preserve_quoted_escaped_3d_and_skip_unqualified_sheets() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Ledger".into();
+        wb.sheets.push(Sheet::new("O'Brien"));
+        wb.sheets.push(Sheet::new("Q 1"));
+        wb.sheets.push(Sheet::new("Summary"));
+        wb.sheets.push(Sheet::new("Temp"));
+
+        // Populate 16 pages (4,096 rows) of pure local formulas on `Ledger` (no `!`).
+        for r in 0..4_096u32 {
+            wb.sheets[0].set(r, 0, formula_cell(&format!("=B{}+C{}", r + 1, r + 1)));
+        }
+        let ledger_before = wb.sheets[0].cells().clone();
+        let ledger_frev_before = wb.sheets[0].formula_revision();
+
+        // Populate 16 pages (4,096 rows) of cross-sheet formulas on `Summary` so parallel workers engage.
+        for r in 0..4_096u32 {
+            let row1 = r + 1;
+            wb.sheets[3].set(r, 0, formula_cell(&format!("='O''Brien'!A{row1}+'Q 1'!B{row1}")));
+            wb.sheets[3].set(r, 1, formula_cell(&format!("=Ledger!A{row1}+[1]Ledger!A{row1}")));
+            wb.sheets[3].set(r, 2, formula_cell(&format!("=SUM('O''Brien:Q 1'!A{row1})")));
+            wb.sheets[3].set(r, 3, formula_cell(&format!("=IF(A{row1}>0,\"Ledger!A1\",A{row1})")));
+            wb.sheets[3].set(r, 4, formula_cell(&format!("=SUM(Ledger:'Q 1'!B{row1})")));
+        }
+
+        // 1) Rename "O'Brien" -> "O'Connor 2026" (escaped apostrophes + spaces + 3D endpoint)
+        let hist_ob = rename_with_history(&mut wb, 1, "O'Connor 2026").expect("rename O'Brien");
+        // Untouched unqualified sheet `Ledger` kept exact Arc<Page>s and formula_revision!
+        assert_eq!(wb.sheets[0].formula_revision(), ledger_frev_before);
+        for p in 0..16u32 {
+            assert!(wb.sheets[0].cells().same_page(&ledger_before, p));
+        }
+        assert_eq!(
+            wb.sheets[3].formula_of(0, 0),
+            Some("='O''Connor 2026'!A1+'Q 1'!B1")
+        );
+        assert_eq!(
+            wb.sheets[3].formula_of(4_095, 0),
+            Some("='O''Connor 2026'!A4096+'Q 1'!B4096")
+        );
+        assert_eq!(
+            wb.sheets[3].formula_of(0, 2),
+            Some("=SUM('O''Connor 2026:Q 1'!A1)")
+        );
+        assert_eq!(
+            wb.sheets[3].formula_of(4_095, 2),
+            Some("=SUM('O''Connor 2026:Q 1'!A4096)")
+        );
+        // Undo & redo via RenameReferences::restore
+        assert!(hist_ob.restore(&mut wb, 1, "O'Brien", false));
+        assert_eq!(wb.sheets[3].formula_of(0, 0), Some("='O''Brien'!A1+'Q 1'!B1"));
+        assert_eq!(wb.sheets[3].formula_of(0, 2), Some("=SUM('O''Brien:Q 1'!A1)"));
+        assert!(hist_ob.restore(&mut wb, 1, "O'Connor 2026", true));
+        assert_eq!(wb.sheets[3].formula_of(0, 0), Some("='O''Connor 2026'!A1+'Q 1'!B1"));
+
+        // 2) Rename "Ledger" -> "Ledger2026": external `[1]Ledger!A1` & string `"Ledger!A1"` stay untouched
+        let hist_led = rename_with_history(&mut wb, 0, "Ledger2026").expect("rename Ledger");
+        assert_eq!(wb.sheets[0].formula_revision(), ledger_frev_before);
+        assert_eq!(
+            wb.sheets[3].formula_of(0, 1),
+            Some("='Ledger2026'!A1+[1]Ledger!A1")
+        );
+        assert_eq!(
+            wb.sheets[3].formula_of(4_095, 1),
+            Some("='Ledger2026'!A4096+[1]Ledger!A4096")
+        );
+        assert_eq!(
+            wb.sheets[3].formula_of(0, 3),
+            Some("=IF(A1>0,\"Ledger!A1\",A1)")
+        );
+        assert_eq!(
+            wb.sheets[3].formula_of(0, 4),
+            Some("=SUM(Ledger2026:'Q 1'!B1)")
+        );
+        assert!(hist_led.restore(&mut wb, 0, "Ledger", false));
+        assert_eq!(wb.sheets[3].formula_of(0, 1), Some("=Ledger!A1+[1]Ledger!A1"));
+        assert_eq!(wb.sheets[3].formula_of(0, 4), Some("=SUM(Ledger:'Q 1'!B1)"));
+
+        // 3) Delete "O'Connor 2026" -> single-sheet refs become `#REF!`, 3D shrinks to `'Q 1:Q 1'!`,
+        //    unqualified `Ledger` stays completely untouched, and `restore_deleted_sheet` restores all!
+        let rec = delete_with_history(&mut wb, 1).expect("delete O'Connor 2026");
+        assert_eq!(wb.sheets[0].formula_revision(), ledger_frev_before);
+        for p in 0..16u32 {
+            assert!(wb.sheets[0].cells().same_page(&ledger_before, p));
+        }
+        // Summary is now at index 2
+        assert_eq!(wb.sheets[2].formula_of(0, 0), Some("=#REF!+'Q 1'!B1"));
+        assert_eq!(wb.sheets[2].formula_of(4_095, 0), Some("=#REF!+'Q 1'!B4096"));
+        assert_eq!(wb.sheets[2].formula_of(0, 2), Some("=SUM('Q 1:Q 1'!A1)"));
+        assert_eq!(wb.sheets[2].formula_of(4_095, 2), Some("=SUM('Q 1:Q 1'!A4096)"));
+
+        assert!(restore_deleted_sheet(
+            &mut wb,
+            1,
+            rec.sheet,
+            &rec.local_names,
+            &rec.references,
+            &rec.pivots,
+        ));
+        assert_eq!(wb.sheets[3].formula_of(0, 0), Some("='O''Connor 2026'!A1+'Q 1'!B1"));
+        assert_eq!(wb.sheets[3].formula_of(4_095, 0), Some("='O''Connor 2026'!A4096+'Q 1'!B4096"));
+        assert_eq!(wb.sheets[3].formula_of(0, 2), Some("=SUM('O''Connor 2026:Q 1'!A1)"));
+        assert_eq!(wb.sheets[3].formula_of(4_095, 2), Some("=SUM('O''Connor 2026:Q 1'!A4096)"));
     }
 }
