@@ -521,6 +521,9 @@ impl BackupCenterState {
                     .get(&doc_id)
                     .is_some_and(|t| t.elapsed() < cooldown)
             {
+                if let Some(fp) = saved_fingerprint {
+                    self.last_captured_fp.insert(doc_uid, fp);
+                }
                 if let Some(src) = local_source {
                     crate::recalc_sched::dispose_large_value(src);
                 }
@@ -734,8 +737,60 @@ impl BackupCenterState {
                 continue;
             }
             let fp = workbook_fingerprint(cand.wb);
+            // Seed the initial baseline fingerprint for cleanly opened, completely unedited
+            // disk workbooks so read-only open tabs never trigger redundant timed captures at T=5m.
+            let unedited_clean_disk_book = !cand.wb.dirty
+                && cand.wb.path.is_some()
+                && !cand.wb.names_dirty
+                && !cand.wb.protection_dirty
+                && cand.wb.sheets.iter().all(|sh| {
+                    !sh.edited
+                        && !sh.styles_dirty
+                        && !sh.row_styles_dirty
+                        && !sh.col_styles_dirty
+                        && !sh.merges_dirty
+                        && !sh.layout_dirty
+                        && !sh.notes_dirty
+                        && !sh.threads_dirty
+                        && !sh.hyperlinks_dirty
+                        && !sh.rich_dirty
+                        && !sh.filter_dirty
+                        && !sh.tables_dirty
+                        && !sh.cf_dirty
+                        && !sh.dv_dirty
+                        && !sh.freeze_dirty
+                        && !sh.page_dirty
+                        && !sh.hidden_dirty
+                });
+            if unedited_clean_disk_book && !self.last_captured_fp.contains_key(&cand.doc_uid) {
+                self.last_captured_fp.insert(cand.doc_uid, fp);
+                continue;
+            }
             if self.last_captured_fp.get(&cand.doc_uid).copied() == Some(fp) {
                 continue;
+            }
+            // When backup-on-save is active and a PostSave capture is already queued or within
+            // its cooldown window for this persisted path, skip redundant timed full-book clones.
+            if prefs.backup_on_save
+                && let Some(path) = cand.wb.path.as_deref()
+            {
+                let doc_id = doc_id_for_path(path);
+                let post_save_queued = self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|w| w.has_coalesced_autosave(&doc_id));
+                let cooldown = self.autosave_post_save_cooldown(prefs);
+                let in_post_save_cooldown = !cooldown.is_zero()
+                    && self
+                        .last_post_save_at
+                        .get(&doc_id)
+                        .is_some_and(|t| t.elapsed() < cooldown);
+                if post_save_queued || in_post_save_cooldown {
+                    if !cand.wb.dirty {
+                        self.last_captured_fp.insert(cand.doc_uid, fp);
+                    }
+                    continue;
+                }
             }
             let cells = cand.wb.sheets.iter().map(|s| s.len()).sum::<usize>();
             total_cells = total_cells.saturating_add(cells);
@@ -1938,5 +1993,181 @@ mod stagger_tests {
             true,
             &policy
         ));
+    }
+
+    #[test]
+    fn tick_timed_backups_skips_unedited_loaded_tabs_and_autosave_cooldown_covered_tabs() {
+        let env = crate::test_env::TestEnv::new("bc-skip-unedited-and-autosave");
+        let ctx = egui::Context::default();
+        let mut prefs = UiPrefs::default();
+        prefs.backup_enabled = true;
+        prefs.backup_on_save = true;
+        prefs.backup_interval_secs = 300;
+        prefs.autosave = true;
+
+        let path = env.path("opened_clean.xlsx");
+        let doc_id = doc_id_for_path(&path);
+        let seed_wb = make_book(8, "initial-on-disk");
+        sheetcore::xlsx::save_atomic(&path, &seed_wb).unwrap();
+
+        // 1. Completely unedited cleanly loaded workbook must NEVER trigger CaptureWorkbook at T=5m.
+        let mut loaded_wb = sheetcore::xlsx::load(&path).unwrap();
+        assert!(!loaded_wb.dirty && loaded_wb.package_digest_for_current_path().is_some());
+        let mut state = BackupCenterState::default();
+        state.rewind_timed_tick_for_test(Duration::from_secs(600));
+        let clean_cands = vec![TimedBackupCandidate {
+            doc_uid: 701,
+            title: "opened_clean.xlsx".into(),
+            wb: &loaded_wb,
+            opening_or_saving: false,
+        }];
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &clean_cands);
+        assert!(
+            !state.is_busy(),
+            "completely unedited loaded workbook must not fire CaptureWorkbook"
+        );
+        assert!(
+            storage_root()
+                .map(|r| Vault::open(r).unwrap().list_snapshots(&doc_id).unwrap().is_empty())
+                .unwrap_or(true)
+        );
+
+        // 2. Autosave #1 runs PostSave; subsequent throttled autosave #2 + continuous dirty edit
+        //    within cooldown must NOT trigger redundant CaptureWorkbook from tick_timed_backups.
+        loaded_wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("autosave-1".into()),
+                formula: None,
+            },
+        );
+        let r1 = sheetcore::xlsx::save_atomic_with_receipt(&path, &loaded_wb).unwrap();
+        r1.adopt_document(&mut loaded_wb, &path, true);
+        let fp1 = workbook_fingerprint(&loaded_wb);
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            701,
+            Some(path.clone()),
+            path.clone(),
+            &prefs,
+            true,
+            sheetcore::backup::vault::local_package_source_for_path(&loaded_wb, &path),
+            Some(fp1),
+        );
+        wait_idle(&mut state, &ctx, &prefs);
+        let vault = Vault::open(storage_root().unwrap()).unwrap();
+        assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 1);
+
+        // Edit & simulate Autosave #2 throttled by cooldown (with saved_fp=Some(fp2)).
+        loaded_wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("autosave-2".into()),
+                formula: None,
+            },
+        );
+        let r2 = sheetcore::xlsx::save_atomic_with_receipt(&path, &loaded_wb).unwrap();
+        r2.adopt_document(&mut loaded_wb, &path, true);
+        let fp2 = workbook_fingerprint(&loaded_wb);
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            701,
+            Some(path.clone()),
+            path.clone(),
+            &prefs,
+            true,
+            sheetcore::backup::vault::local_package_source_for_path(&loaded_wb, &path),
+            Some(fp2),
+        );
+        assert!(!state.is_busy(), "throttled autosave should enqueue 0 jobs");
+        assert_eq!(
+            state.last_captured_fp_for_test(701),
+            Some(fp2),
+            "throttled clean autosave must sync last_captured_fp"
+        );
+
+        // Even if a newer edit immediately marks dirty during the PostSave cooldown window,
+        // tick_timed_backups must skip redundant CaptureWorkbook while cooldown covers it.
+        let mut editing_wb = loaded_wb.clone();
+        editing_wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("mid-edit-during-cooldown".into()),
+                formula: None,
+            },
+        );
+        editing_wb.dirty = true;
+        state.rewind_timed_tick_for_test(Duration::from_secs(600));
+        let cooldown_cands = vec![TimedBackupCandidate {
+            doc_uid: 701,
+            title: "opened_clean.xlsx".into(),
+            wb: &editing_wb,
+            opening_or_saving: false,
+        }];
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &cooldown_cands);
+        assert!(
+            !state.is_busy(),
+            "tick_timed_backups must skip redundant CaptureWorkbook while PostSave cooldown is active"
+        );
+
+        // After cooldown expires, the clean post-autosave `loaded_wb` STILL skips (fp2 synced)!
+        state.rewind_post_save_cooldown_for_test(&doc_id, Duration::from_secs(600));
+        state.rewind_timed_tick_for_test(Duration::from_secs(600));
+        let post_cooldown_clean = vec![TimedBackupCandidate {
+            doc_uid: 701,
+            title: "opened_clean.xlsx".into(),
+            wb: &loaded_wb,
+            opening_or_saving: false,
+        }];
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &post_cooldown_clean);
+        assert!(
+            !state.is_busy(),
+            "clean post-autosave workbook must not redundantly CaptureWorkbook after cooldown"
+        );
+        assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 1);
+
+        // 3. Still fires normally for: (a) untitled workbooks, (b) backup_on_save == false,
+        //    and (c) edited dirty workbooks once autosave is off / cooldown expired!
+        let untitled = make_book(5, "untitled-draft");
+        state.rewind_timed_tick_for_test(Duration::from_secs(600));
+        let untitled_cands = vec![TimedBackupCandidate {
+            doc_uid: 702,
+            title: "未命名".into(),
+            wb: &untitled,
+            opening_or_saving: false,
+        }];
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &untitled_cands);
+        assert!(
+            state.is_busy(),
+            "untitled workbook must still capture timed backups when autosave is on"
+        );
+        wait_idle(&mut state, &ctx, &prefs);
+        assert_eq!(
+            vault
+                .list_snapshots(&doc_id_for_untitled("702"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mut prefs_no_bos = prefs.clone();
+        prefs_no_bos.backup_on_save = false;
+        state.rewind_timed_tick_for_test(Duration::from_secs(600));
+        let dirty_cands = vec![TimedBackupCandidate {
+            doc_uid: 701,
+            title: "opened_clean.xlsx".into(),
+            wb: &editing_wb,
+            opening_or_saving: false,
+        }];
+        state.tick_timed_backups(&ctx, &prefs_no_bos, true, false, false, &dirty_cands);
+        assert!(
+            state.is_busy(),
+            "tick_timed_backups must fire normally when backup_on_save is false"
+        );
+        wait_idle(&mut state, &ctx, &prefs_no_bos);
+        assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 2);
     }
 }

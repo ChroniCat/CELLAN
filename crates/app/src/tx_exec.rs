@@ -1172,6 +1172,21 @@ impl SheetApp {
             }
             other => other,
         };
+        let axis_delegated = crate::collab_session::take_delegated_axis_style_commit(sheet_idx);
+        let axis_eligible = axis_delegated
+            && self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_cell_edits()
+            && self.doc.collab.outbox.is_empty();
+        let (row_styles_ok_before, col_styles_ok_before) = if axis_eligible {
+            crate::collab_session::sheet_axis_styles_covered(
+                self.doc_uid,
+                before_sheet,
+                &self.doc.collab,
+            )
+        } else {
+            (false, false)
+        };
         let effects = TxEffects {
             invalidate_deps: matches!(recalc, RecalcScope::Full),
             recalc,
@@ -1180,6 +1195,22 @@ impl SheetApp {
             ..TxEffects::default()
         };
         self.apply_tx_effects(&label, &effects);
+        if axis_eligible
+            && let Some(sh) = self.wb.sheets.get(sheet_idx)
+        {
+            crate::collab_session::mark_sheet_axis_styles_synced(
+                self.doc_uid,
+                sh,
+                &mut self.doc.collab,
+                row_styles_ok_before,
+                col_styles_ok_before,
+            );
+            crate::collab_session::preserve_shared_cell_generation(
+                self.doc_uid,
+                self.doc_gen,
+                &mut self.doc.collab,
+            );
+        }
         after_id
     }
 
@@ -1954,6 +1985,15 @@ impl SheetApp {
         Ok((result.entry_id > 0).then_some(result.entry_id))
     }
 
+    fn is_delegated_or_live_remote_guest(&self) -> bool {
+        self.doc.collab.peer.is_some()
+            && crate::collab_session::is_live_collab_guest_session(
+                self.net.as_ref(),
+                &self.doc.collab,
+            )
+            && (self.is_delegated_collab_client() || self.wb.path.is_none())
+    }
+
     /// Consume exactly the writes admitted on this UI turn. Earlier batches may
     /// already have started a background recalc, so do not repeat dynamic gates.
     fn commit_prepared_cell_batch_tx(
@@ -1965,6 +2005,19 @@ impl SheetApp {
         broadcast_touched: bool,
     ) -> Result<TxBatchOutcome, TxError> {
         batch.guard.verify(self)?;
+        let batch_sheet = batch.intent.sheet;
+        let (_, rich_ok_before, _) = self
+            .wb
+            .sheets
+            .get(batch_sheet)
+            .map(|sh| {
+                crate::collab_session::sheet_record_metadata_covered(
+                    self.doc_uid,
+                    sh,
+                    &self.doc.collab,
+                )
+            })
+            .unwrap_or((false, false, false));
         let tx_intent = if batch.strip_rich {
             TxIntent::CellBatchStripRich(batch.intent)
         } else {
@@ -1975,9 +2028,8 @@ impl SheetApp {
         let prior_seq = (broadcast_touched && !defer_recalc
             // A pending local save has provisionally cleared the dirty flag.
             && self.tasks.saving.is_none()
-            && self.is_delegated_collab_client()
-            && self.only_shared_cell_edits()
-            && self.net.as_ref().is_some_and(|net| net.is_live()))
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_cell_edits())
             .then(|| self.doc.collab.outbox.latest_commit_seq());
         let delivery = self.local_tx_delivery_state();
         let commit = WorkbookTx::execute_with_label(&mut self.wb, tx_intent, label, focus)?
@@ -1990,21 +2042,45 @@ impl SheetApp {
                 ..LocalCommitOptions::local_only()
             },
         );
-        // Only pure cell ops can use the cell clock. Mixed edits have their own
-        // coverage rules. The receipt still has to pass clock and watermark checks.
+        // Cell ops require an observed Host ACK; style ops advance the guest's
+        // local watermark in `net.broadcast_style`. Both must pass Host receipts.
+        // Never cover unbroadcast rich-run additions or arbitrary sheet metadata.
         let sync = &outcome.collab_sync;
+        let has_rich_additions = sync.rich.iter().any(|rd| rd.after_runs.is_some());
+        let has_sent_cell_ops = !sync.cells.is_empty()
+            || !sync.overwritten_spills.is_empty()
+            || !sync.rich.is_empty();
+        let has_supported_sync = has_sent_cell_ops || !sync.styles.is_empty();
         if let Some(seq) = prior_seq
-            && !sync.cells.is_empty()
-            && sync.styles.is_empty() && sync.meta.is_empty() && sync.rich.is_empty()
-            && sync.overwritten_spills.is_empty()
+            && has_supported_sync
+            && sync.meta.is_empty()
+            && !has_rich_additions
+            && (!has_sent_cell_ops || self.doc.collab.peer.is_some())
             && self.doc.collab.outbox.latest_commit_seq() > seq
             && self.doc.collab.outbox.is_empty()
-            && let Some(peer) = self.doc.collab.peer.as_ref()
         {
-            // The outbox is empty when the network thread accepts the ops.
-            // Only an ACK observed before Saved proves the host received them.
-            self.doc.collab.outbox.require_batch_ack(peer.clock);
-            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            if !sync.rich.is_empty()
+                && let Some(sh) = self.wb.sheets.get(batch_sheet)
+            {
+                crate::collab_session::mark_sheet_rich_synced(
+                    self.doc_uid,
+                    sh,
+                    &mut self.doc.collab,
+                    rich_ok_before,
+                );
+            }
+            if has_sent_cell_ops
+                && let Some(peer) = self.doc.collab.peer.as_ref()
+            {
+                // The outbox is empty when the network thread accepts the ops.
+                // Only an ACK observed before Saved proves the host received them.
+                self.doc.collab.outbox.require_batch_ack(peer.clock);
+            }
+            crate::collab_session::preserve_shared_cell_generation(
+                self.doc_uid,
+                self.doc_gen,
+                &mut self.doc.collab,
+            );
         }
         Ok(outcome)
     }
@@ -2168,6 +2244,12 @@ impl SheetApp {
             self.undo.push(action);
         }
         let after_id = self.undo.top_undo_id();
+        let pre_broadcast = crate::collab_session::take_delegated_pre_broadcast_cell_action();
+        let delegated_eligible = self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_cell_edits()
+            && self.doc.collab.outbox.is_empty();
+        let prev_shared_gen = self.doc.collab.shared_cell_generation;
         let effects = TxEffects {
             invalidate_deps: matches!(recalc, RecalcScope::Full),
             recalc,
@@ -2176,6 +2258,22 @@ impl SheetApp {
             ..TxEffects::default()
         };
         self.apply_tx_effects(&label, &effects);
+        if pre_broadcast {
+            if delegated_eligible {
+                crate::collab_session::preserve_shared_cell_generation(
+                    self.doc_uid,
+                    self.doc_gen,
+                    &mut self.doc.collab,
+                );
+            }
+        } else {
+            crate::collab_session::arm_delegated_post_commit_sync(
+                delegated_eligible,
+                self.doc_uid,
+                self.doc_gen,
+                prev_shared_gen,
+            );
+        }
         if !broadcast_cells.is_empty() {
             let _ = self.enqueue_collab_cell_ops(broadcast_cells);
         }
@@ -2313,6 +2411,12 @@ impl SheetApp {
         if was_empty && live {
             self.drain_committed_outbox();
         }
+        crate::collab_session::finish_delegated_post_commit_sync_step(
+            self.doc_uid,
+            self.doc_gen,
+            &mut self.doc.collab,
+            true,
+        );
         commit_seq
     }
 
@@ -2344,6 +2448,12 @@ impl SheetApp {
         if was_empty && live {
             self.drain_committed_outbox();
         }
+        crate::collab_session::finish_delegated_post_commit_sync_step(
+            self.doc_uid,
+            self.doc_gen,
+            &mut self.doc.collab,
+            false,
+        );
         commit_seq
     }
 
@@ -2440,6 +2550,12 @@ impl SheetApp {
         if was_empty && live {
             self.drain_committed_outbox();
         }
+        crate::collab_session::finish_delegated_post_commit_sync_step(
+            self.doc_uid,
+            self.doc_gen,
+            &mut self.doc.collab,
+            false,
+        );
         commit_seq
     }
 

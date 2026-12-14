@@ -1506,6 +1506,9 @@ impl SheetApp {
                 ev @ (crate::net::NetEvent::Styles { .. }
                 | crate::net::NetEvent::StylePalette { .. }) => {
                     let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                    let shared_cells_only = !hosting
+                        && self.tasks.saving.is_none()
+                        && self.only_shared_cell_edits();
                     let mut applied_count = 0usize;
                     let mut first_sheet: Option<usize> = None;
                     let mut revert_by_sheet: std::collections::BTreeMap<
@@ -1691,6 +1694,13 @@ impl SheetApp {
                     if snapshot || applied_count > 0 {
                         self.doc_gen = self.doc_gen.wrapping_add(1);
                     }
+                    if (snapshot || applied_count > 0) && shared_cells_only {
+                        crate::collab_session::preserve_shared_cell_generation(
+                            self.doc_uid,
+                            self.doc_gen,
+                            &mut self.doc.collab,
+                        );
+                    }
                 }
                 crate::net::NetEvent::AxisStyles {
                     site,
@@ -1700,6 +1710,15 @@ impl SheetApp {
                 } => {
                     if sheet < self.wb.sheets.len() {
                         let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                        let shared_cells_only = !hosting
+                            && self.tasks.saving.is_none()
+                            && self.only_shared_cell_edits();
+                        let (row_styles_ok_before, col_styles_ok_before) =
+                            crate::collab_session::sheet_axis_styles_covered(
+                                self.doc_uid,
+                                &self.wb.sheets[sheet],
+                                &self.doc.collab,
+                            );
                         let prot = if hosting && !snapshot {
                             self.wb.sheets[sheet]
                                 .protection
@@ -1878,11 +1897,30 @@ impl SheetApp {
                         if snapshot || applied > 0 {
                             self.doc_gen = self.doc_gen.wrapping_add(1);
                         }
+                        if (snapshot || applied > 0) && !hosting {
+                            crate::collab_session::mark_sheet_axis_styles_synced(
+                                self.doc_uid,
+                                &self.wb.sheets[sheet],
+                                &mut self.doc.collab,
+                                row_styles_ok_before,
+                                col_styles_ok_before,
+                            );
+                            if shared_cells_only {
+                                crate::collab_session::preserve_shared_cell_generation(
+                                    self.doc_uid,
+                                    self.doc_gen,
+                                    &mut self.doc.collab,
+                                );
+                            }
+                        }
                     }
                 }
                 crate::net::NetEvent::Merge { site, sheet, rect, on } => {
                     if sheet < self.wb.sheets.len() {
                         let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                        let shared_cells_only = !hosting
+                            && self.tasks.saving.is_none()
+                            && self.only_shared_cell_edits();
                         let blocked = hosting
                             && self.wb.sheets[sheet]
                                 .protection
@@ -1922,6 +1960,13 @@ impl SheetApp {
                             );
                             self.record_remote_note_revision(site, "远端合并变更", sheet, note);
                             self.doc_gen = self.doc_gen.wrapping_add(1);
+                            if shared_cells_only {
+                                crate::collab_session::preserve_shared_cell_generation(
+                                    self.doc_uid,
+                                    self.doc_gen,
+                                    &mut self.doc.collab,
+                                );
+                            }
                         }
                     }
                 }
@@ -1980,6 +2025,16 @@ impl SheetApp {
                             && self.net.as_ref().is_some_and(|n| !n.hosting)
                             && self.wb.sheets.get(sheet).is_some_and(|s| s.protection.as_ref().is_some_and(|p| p.sheet)));
                     if sheet < self.wb.sheets.len() {
+                        let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
+                        let shared_cells_only = !hosting
+                            && self.tasks.saving.is_none()
+                            && self.only_shared_cell_edits();
+                        let (row_styles_ok_before, col_styles_ok_before) =
+                            crate::collab_session::sheet_axis_styles_covered(
+                                self.doc_uid,
+                                &self.wb.sheets[sheet],
+                                &self.doc.collab,
+                            );
                         let mut seeds = Vec::new();
                         for (r, c, auth_op) in revert_ops {
                             if let Some(peer) = self.doc.collab.peer.as_mut() {
@@ -2032,6 +2087,22 @@ impl SheetApp {
                             }
                         }
                         self.doc_gen = self.doc_gen.wrapping_add(1);
+                        if !hosting {
+                            crate::collab_session::mark_sheet_axis_styles_synced(
+                                self.doc_uid,
+                                &self.wb.sheets[sheet],
+                                &mut self.doc.collab,
+                                row_styles_ok_before,
+                                col_styles_ok_before,
+                            );
+                            if shared_cells_only {
+                                crate::collab_session::preserve_shared_cell_generation(
+                                    self.doc_uid,
+                                    self.doc_gen,
+                                    &mut self.doc.collab,
+                                );
+                            }
+                        }
                     }
                     if refresh_shift_styles && let Some(net) = &self.net {
                         net.request_snapshot_resync();
@@ -2980,7 +3051,8 @@ impl SheetApp {
                         self.set_status_warn("该工作表或工作簿设置已变化或受限，已恢复主持人最新状态");
                     }
                     let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
-                    let shared_cells_only = self.only_shared_cell_edits();
+                    let shared_cells_only =
+                        self.tasks.saving.is_none() && self.only_shared_cell_edits();
                     self.handle_remote_sheet_meta(site, sheet, kind, snapshot, hosting, shared_cells_only);
                 }
                 ev @ (net::NetEvent::HostClosing { .. } | net::NetEvent::Disconnected(_)) => {
@@ -4988,5 +5060,468 @@ mod ux_safety_collab_tests {
 
         guest_net.shutdown();
         host_net.shutdown();
+    }
+
+    fn open_shared_pair_for_sync_tests(
+        env: &crate::test_env::TestEnv,
+        ctx: &egui::Context,
+        file_name: &str,
+        two_sheets: bool,
+    ) -> (std::path::PathBuf, SheetApp, SheetApp) {
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let path = env.path(file_name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut initial = Workbook::new_blank();
+        initial.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Text("Header".into()),
+                formula: None,
+            },
+        );
+        for r in 1..=4u32 {
+            initial.sheets[0].set(
+                r,
+                0,
+                sheetcore::model::Cell {
+                    value: Value::Number(f64::from(5 - r)),
+                    formula: None,
+                },
+            );
+            initial.sheets[0].set(
+                r,
+                1,
+                sheetcore::model::Cell {
+                    value: Value::Text(format!("row-{r}").into()),
+                    formula: None,
+                },
+            );
+        }
+        if two_sheets {
+            initial.sheets.push(sheetcore::model::Sheet::new("Sheet2"));
+        }
+        sheetcore::xlsx::save_atomic(&path, &initial).unwrap();
+        session_lock::set_dir_marked_shared(&path, true).unwrap();
+
+        let open_peer = |name: &str| {
+            let mut p = SheetApp::new_with_context(ctx, None);
+            p.app.my_name = name.into();
+            p.workspace.has_open_workbook = true;
+            p.workspace.show_start = false;
+            p.app.autosave = false;
+            p.app.prefs.autosave = false;
+            p.app.prefs.autorecover = true;
+            p.app.prefs.autorecover_secs = 10;
+            p.wb = sheetcore::xlsx::load(&path).unwrap();
+            p.doc.calc.deps = sheetcore::formula::deps::Deps::build(&p.wb).into();
+            p.doc.calc.deps_built = true;
+            p.try_auto_join();
+            p
+        };
+        let mut host = open_peer("host");
+        let mut guest = open_peer("guest");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            for p in [&mut host, &mut guest] {
+                p.poll_net();
+                p.drain_collab_outbox_frame();
+                p.sync_history();
+            }
+            if host
+                .net
+                .as_ref()
+                .is_some_and(|n| n.hosting && n.host_peer_count() == Some(2))
+                && guest.is_delegated_collab_client()
+                && !guest.doc.collab.in_snapshot
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "host+guest failed to join shared room"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (path, host, guest)
+    }
+
+    fn pump_pair_until(
+        host: &mut SheetApp,
+        guest: &mut SheetApp,
+        what: &str,
+        mut done: impl FnMut(&mut SheetApp, &mut SheetApp) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            for p in [&mut *host, &mut *guest] {
+                p.poll_net();
+                p.drain_collab_outbox_frame();
+                p.sync_history();
+                p.poll_save();
+            }
+            if done(host, guest) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn guest_remote_style_axis_merge_filter_note_visibility_and_styled_sort_clear_dirty_on_host_save() {
+        use sheetcore::sync::{SheetMetaKind, SheetTabSync};
+
+        let env = crate::test_env::TestEnv::new("guest-remote-sync-clear-dirty");
+        let ctx = egui::Context::default();
+        let (_path, mut host, mut guest) =
+            open_shared_pair_for_sync_tests(&env, &ctx, "room/remote_sync.xlsx", true);
+
+        // 1. Host cell style (Styles / StylePalette).
+        host.sel = (1, 0);
+        host.sel_end = (2, 1);
+        assert!(host.apply_style_xy(|st, _, _| {
+            st.bold = true;
+            st.fill = Some([255, 240, 200]);
+        }));
+
+        // 2. Host full-column & full-row axis styles (AxisStyles).
+        host.sel = (0, 2);
+        host.sel_end = (sheetcore::sync::MAX_ROWS - 1, 2);
+        assert!(host.apply_style_xy(|st, _, _| st.italic = true));
+        host.sel = (5, 0);
+        host.sel_end = (5, sheetcore::sync::MAX_COLS - 1);
+        assert!(host.apply_style_xy(|st, _, _| st.underline = true));
+
+        // 3. Host merge (Merge).
+        host.sel = (6, 0);
+        host.sel_end = (6, 2);
+        host.toggle_merge(true);
+
+        // 4. Host format painter (Styles + Merge).
+        let bold_fill_sid = host.wb.sheet(0).style_of(1, 0);
+        host.clipboard.format_painter = Some(crate::FormatPainter {
+            rect: (1, 0, 1, 0),
+            styles: vec![vec![bold_fill_sid]],
+            merges: Vec::new(),
+            cf_blocks: Vec::new(),
+            cf_dxfs: Vec::new(),
+            continuous: false,
+            wb_epoch: host.workspace.wb_epoch,
+            sheet: 0,
+        });
+        host.sel = (7, 0);
+        host.sel_end = (7, 0);
+        host.apply_format_painter();
+
+        // 5. Host remote SheetMeta: Note, Hyperlink, AutoFilter, SheetTab(Visibility).
+        assert!(host.send_ordered_sheet_meta(
+            0,
+            SheetMetaKind::Note {
+                row: 1,
+                col: 1,
+                text: Some("reviewed".into()),
+                author: "host".into(),
+            },
+        ));
+        assert!(host.send_ordered_sheet_meta(
+            0,
+            SheetMetaKind::Hyperlink {
+                row: 2,
+                col: 1,
+                target: Some("https://example.com".into()),
+                tooltip: "docs".into(),
+            },
+        ));
+        assert!(host.send_ordered_sheet_meta(
+            0,
+            SheetMetaKind::AutoFilter {
+                range: Some((0, 0, 4, 1)),
+            },
+        ));
+        assert!(host.send_ordered_sheet_meta(
+            0,
+            SheetMetaKind::SheetTab(SheetTabSync::Visibility {
+                name: "Sheet2".into(),
+                hidden: true,
+                very_hidden: false,
+            }),
+        ));
+
+        pump_pair_until(&mut host, &mut guest, "remote style/meta convergence", |_, g| {
+            let s0 = g.wb.sheet(0);
+            g.wb.styles.get(s0.style_of(1, 0)).bold
+                && g.wb.styles.get(s0.style_of(7, 0)).bold
+                && s0.col_styles.contains_key(&2)
+                && s0.row_styles.contains_key(&5)
+                && s0.merges.contains(&(6, 0, 6, 2))
+                && s0.notes.contains_key(&sheetcore::CellRef::new(1, 1))
+                && s0.hyperlinks.contains_key(&(2, 1))
+                && s0.filter.as_ref().is_some_and(|f| f.range == (0, 0, 4, 1))
+                && g.wb.sheet(1).is_hidden()
+        });
+
+        // 6. Styled remote sort via `apply_remote_sort` (non-empty `batch.styles`!).
+        let styled_sort_style = sheetcore::style::CellStyle {
+            bold: true,
+            italic: true,
+            ..Default::default()
+        };
+        let sort_ts = host
+            .doc
+            .collab
+            .peer
+            .as_mut()
+            .map(|p| {
+                p.clock = p.clock.saturating_add(1);
+                p.clock
+            })
+            .unwrap_or(100);
+        let sort_op = std::sync::Arc::new(sheetcore::sync::Op {
+            site: host.net.as_ref().unwrap().site,
+            ts: sort_ts,
+            sheet: 0,
+            row: 1,
+            col: 0,
+            value: sheetcore::sync::ValueWire::Number(1.0),
+            formula: None,
+        });
+        let sort_plan = sheetcore::sync::SortPermutation {
+            structural_revision: 0,
+            sheet: 0,
+            name: host.wb.sheet(0).name.clone(),
+            region: (1, 0, 1, 0),
+            horizontal: false,
+            order: vec![0],
+            first_ts: sort_ts,
+            site: host.net.as_ref().unwrap().site,
+            digest: [0; 32],
+        };
+        let sort_batch = crate::net_sort::SortBatch::new(
+            sort_plan,
+            vec![sort_op],
+            vec![(1, 0, styled_sort_style)],
+        );
+        guest.apply_remote_sort(&sort_batch);
+
+        assert!(guest.wb.dirty, "guest should be dirty before host autosaves");
+        assert!(
+            guest.host_receipt_covers_workbook(),
+            "guest receiving remote styles/axis-styles/merges/notes/hyperlinks/autofilter/visibility/styled-sort must remain covered by host receipt"
+        );
+
+        // Live synced guest must write 0 AutoRecover drafts even when recovery interval elapsed.
+        let stale = Some(std::time::Instant::now() - std::time::Duration::from_secs(30));
+        guest.tasks.last_edit = stale;
+        guest.tasks.autosave_dirty_since = stale;
+        guest.app.recovery_last_tick =
+            std::time::Instant::now() - std::time::Duration::from_secs(30);
+        guest.tick_recovery(&ctx);
+        assert!(
+            guest.app.recovery_inflight_gen.is_empty() && guest.app.recovery_saved_gen.is_empty(),
+            "synced guest must write 0 AutoRecover drafts after style/meta edits"
+        );
+
+        // Host autosaves -> Guest receives Msg::Saved -> Guest clears `wb.dirty == false` and all dirty meta flags!
+        host.app.autosave = true;
+        host.tasks.last_edit = stale;
+        host.tasks.autosave_dirty_since = stale;
+        pump_pair_until(&mut host, &mut guest, "host autosave clears guest dirty", |h, g| {
+            h.tick_autosave(None);
+            !h.wb.dirty && h.tasks.saving.is_none() && !g.wb.dirty
+        });
+        assert!(!guest.wb.dirty);
+        assert!(guest.host_receipt_covers_workbook());
+        let g0 = guest.wb.sheet(0);
+        assert!(!g0.row_styles_dirty && !g0.col_styles_dirty);
+        assert!(!g0.notes_dirty && !g0.hyperlinks_dirty);
+        assert!(!g0.filter_dirty && !g0.layout_dirty);
+        assert!(!guest.wb.sheet(1).hidden_dirty);
+
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn guest_local_delegated_style_axis_merge_painter_and_mixed_batch_clear_dirty_after_host_save_while_local_only_stays_dirty() {
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+
+        let env = crate::test_env::TestEnv::new("guest-local-delegated-sync");
+        let ctx = egui::Context::default();
+        let (_path, mut host, mut guest) =
+            open_shared_pair_for_sync_tests(&env, &ctx, "room/local_delegated.xlsx", false);
+
+        // 1. Guest local cell style (`apply_style_xy`).
+        guest.sel = (1, 0);
+        guest.sel_end = (1, 1);
+        assert!(guest.apply_style_xy(|st, _, _| {
+            st.bold = true;
+            st.fill = Some([220, 235, 255]);
+        }));
+        assert!(guest.host_receipt_covers_workbook());
+
+        // 2. Guest local axis style (`apply_style_xy` full column).
+        guest.sel = (0, 3);
+        guest.sel_end = (sheetcore::sync::MAX_ROWS - 1, 3);
+        assert!(guest.apply_style_xy(|st, _, _| st.italic = true));
+        assert!(guest.host_receipt_covers_workbook());
+
+        // 3. Guest local merge (empty range -> no confirmation prompt) + unmerge_and_fill.
+        guest.sel = (8, 0);
+        guest.sel_end = (8, 1);
+        guest.toggle_merge(true);
+        assert!(guest.wb.sheet(0).merges.contains(&(8, 0, 8, 1)));
+        assert!(guest.host_receipt_covers_workbook());
+        guest.unmerge_and_fill();
+        assert!(!guest.wb.sheet(0).merges.contains(&(8, 0, 8, 1)));
+        assert!(guest.host_receipt_covers_workbook());
+
+        // 4. Guest local format painter.
+        let painted_sid = guest.wb.sheet(0).style_of(1, 0);
+        guest.clipboard.format_painter = Some(crate::FormatPainter {
+            rect: (1, 0, 1, 0),
+            styles: vec![vec![painted_sid]],
+            merges: Vec::new(),
+            cf_blocks: Vec::new(),
+            cf_dxfs: Vec::new(),
+            continuous: false,
+            wb_epoch: guest.workspace.wb_epoch,
+            sheet: 0,
+        });
+        guest.sel = (9, 0);
+        guest.sel_end = (9, 0);
+        guest.apply_format_painter();
+        assert!(guest.host_receipt_covers_workbook());
+
+        // 5. Guest pure style CellBatch (`format_numbers` path) and mixed cell+style CellBatch.
+        let fmt_sid = guest.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "#,##0.00".into(),
+            ..Default::default()
+        });
+        guest
+            .execute_cell_batch_edit(
+                CellBatchIntent::new(0, vec![CellWrite::style(2, 0, fmt_sid)]),
+                "数字格式",
+                (0, 2, 0),
+            )
+            .unwrap();
+        assert!(guest.host_receipt_covers_workbook());
+        guest
+            .execute_cell_batch_edit(
+                CellBatchIntent::new(
+                    0,
+                    vec![CellWrite::cell_and_style(
+                        3,
+                        0,
+                        sheetcore::model::Cell {
+                            value: Value::Number(987.65),
+                            formula: None,
+                        },
+                        fmt_sid,
+                    )],
+                ),
+                "数值+格式",
+                (0, 3, 0),
+            )
+            .unwrap();
+        assert!(guest.host_receipt_covers_workbook());
+
+        // M10 check: a stale older Host receipt (acked=0, wm=Some(0)) MUST NOT clear guest dirty!
+        doc_io::save::receive_host_save_with_receipts(
+            &mut guest,
+            0,
+            u64::MAX,
+            Some(0),
+            None,
+            None,
+        );
+        assert!(
+            guest.wb.dirty,
+            "stale host save receipt must never clear unconfirmed local guest style/cell edits"
+        );
+
+        // Wait for Host to receive all Guest edits, then autosave on Host -> Guest clears dirty!
+        pump_pair_until(&mut host, &mut guest, "host receives guest edits", |h, _| {
+            let s0 = h.wb.sheet(0);
+            h.wb.styles.get(s0.style_of(1, 0)).bold
+                && s0.col_styles.contains_key(&3)
+                && h.wb.styles.get(s0.style_of(9, 0)).bold
+                && s0.value(3, 0) == Value::Number(987.65)
+                && h.wb.styles.get(s0.style_of(3, 0)).format == "#,##0.00"
+        });
+        let stale = Some(std::time::Instant::now() - std::time::Duration::from_secs(30));
+        host.app.autosave = true;
+        host.tasks.last_edit = stale;
+        host.tasks.autosave_dirty_since = stale;
+        pump_pair_until(&mut host, &mut guest, "host autosave clears guest edits", |h, g| {
+            h.tick_autosave(None);
+            !h.wb.dirty && h.tasks.saving.is_none() && !g.wb.dirty
+        });
+        assert!(!guest.wb.dirty);
+        assert!(guest.host_receipt_covers_workbook());
+        assert!(!guest.wb.sheet(0).col_styles_dirty);
+
+        // Guest AutoRecover writes 0 drafts on clean/synced state.
+        guest.app.recovery_last_tick =
+            std::time::Instant::now() - std::time::Duration::from_secs(30);
+        guest.tick_recovery(&ctx);
+        assert!(
+            guest.app.recovery_inflight_gen.is_empty() && guest.app.recovery_saved_gen.is_empty()
+        );
+
+        // M10 negative guard: an unconfirmed local-only edit MUST remain dirty=true even after
+        // subsequent remote style/merge broadcasts and Host Msg::Saved!
+        guest
+            .execute_cell_batch_tx(
+                CellBatchIntent::new(
+                    0,
+                    vec![CellWrite::cell(
+                        12,
+                        0,
+                        sheetcore::model::Cell {
+                            value: Value::Number(555.0),
+                            formula: None,
+                        },
+                    )],
+                ),
+                None,
+                (0, 12, 0),
+            )
+            .unwrap();
+        assert!(guest.wb.dirty && !guest.host_receipt_covers_workbook());
+
+        host.sel = (1, 1);
+        host.sel_end = (1, 1);
+        assert!(host.apply_style_xy(|st, _, _| st.underline = true));
+        pump_pair_until(&mut host, &mut guest, "remote style after local-only edit", |_, g| {
+            g.wb.styles.get(g.wb.sheet(0).style_of(1, 1)).underline
+        });
+        host.tasks.last_edit = stale;
+        host.tasks.autosave_dirty_since = stale;
+        pump_pair_until(&mut host, &mut guest, "host save after local-only edit", |h, _| {
+            h.tick_autosave(None);
+            !h.wb.dirty && h.tasks.saving.is_none()
+        });
+        doc_io::save::receive_host_save_with_receipts(
+            &mut guest,
+            u64::MAX,
+            u64::MAX,
+            Some(u64::MAX),
+            None,
+            None,
+        );
+        assert!(
+            guest.wb.dirty && !guest.host_receipt_covers_workbook(),
+            "unconfirmed local-only edit must stay dirty=true even after subsequent remote style & Host Saved"
+        );
+        assert_eq!(guest.wb.sheet(0).value(12, 0), Value::Number(555.0));
+
+        guest.leave_session();
+        host.leave_session();
     }
 }

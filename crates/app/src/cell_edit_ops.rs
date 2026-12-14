@@ -1767,7 +1767,11 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
         } else {
             "设置格式"
         };
-        let committed = host.commit_cow_batch_tx(label, si, &before_sheet, focus, recalc, false);
+        let committed = {
+            let _delegated_scope = has_net
+                .then(|| crate::collab_session::scoped_delegated_axis_style_commit(si));
+            host.commit_cow_batch_tx(label, si, &before_sheet, focus, recalc, false)
+        };
         if let Some(undo_id) = committed {
             host.audit_note_style_rects("设置整行/整列格式", si, &rects, Some(undo_id));
         }
@@ -1945,14 +1949,18 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
         all_deltas
     };
     if all_deltas.is_empty() { return true; }
-    host.record_deltas("设置格式", all_deltas);
+    {
+        let _delegated_scope = host
+            .has_net()
+            .then(crate::collab_session::scoped_delegated_pre_broadcast_cell_action);
+        host.record_deltas("设置格式", all_deltas);
+    }
     if host.ctx_mut().wb.precision_as_displayed {
         host.recalc_all_and_deps_adaptive();
     }
     {
         let ctx = host.ctx_mut();
         ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
     }
     true
 }
@@ -2069,6 +2077,9 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
             (before_merges, after_merges, single_anchor_merge, focus)
         };
         if before_merges != after_merges {
+            let _delegated_scope = host
+                .has_net()
+                .then(crate::collab_session::scoped_delegated_post_commit_sync);
             host.commit_cell_action_tx(
                 sheetcore::undo::Action {
                     label: "取消合并".into(),
@@ -2220,6 +2231,8 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
         return;
     };
     let changed = before_merges != after_merges || !deltas.is_empty();
+    let _delegated_scope = (changed && host.has_net())
+        .then(crate::collab_session::scoped_delegated_post_commit_sync);
     if changed {
         host.commit_cell_action_tx(
             sheetcore::undo::Action {
@@ -2249,7 +2262,6 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
     {
         let ctx = host.ctx_mut();
         ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
         *ctx.status = "已合并选区".into();
     }
     host.mark_last_edit();
@@ -2389,6 +2401,9 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
     };
     let changed = before_merges != after_merges || !deltas.is_empty();
     if changed {
+        let _delegated_scope = host
+            .has_peer_and_net()
+            .then(crate::collab_session::scoped_delegated_post_commit_sync);
         host.commit_cell_action_tx(
             sheetcore::undo::Action {
                 label: "跨越合并".into(),
@@ -2645,6 +2660,9 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
         (before_merges, after_merges, deltas, changed_cells, focus)
     };
     if before_merges != after_merges || !deltas.is_empty() {
+        let _delegated_scope = host
+            .has_peer_and_net()
+            .then(crate::collab_session::scoped_delegated_post_commit_sync);
         host.commit_cell_action_tx(
             sheetcore::undo::Action {
                 label: "合并内容".into(),
@@ -2773,6 +2791,9 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
         (before_merges, after_merges, deltas, filled_cells, style_wire, focus)
     };
     if before_merges != after_merges || !deltas.is_empty() {
+        let _delegated_scope = host
+            .has_peer_and_net()
+            .then(crate::collab_session::scoped_delegated_post_commit_sync);
         host.commit_cell_action_tx(
             sheetcore::undo::Action {
                 label: "拆分并填充内容".into(),
@@ -2807,7 +2828,6 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
         {
             let ctx = host.ctx_mut();
             ctx.wb.dirty = true;
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
             *ctx.status = format!("已拆分 {} 处合并区域并填充内容", matching_merges.len());
         }
         host.set_repeat_action(RepeatAction::UnmergeFill);
@@ -3310,6 +3330,8 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         }
     }
     if !changes.is_empty() || merge_edit.is_some() {
+        let _delegated_scope = has_net
+            .then(crate::collab_session::scoped_delegated_pre_broadcast_cell_action);
         host.commit_cell_action_tx(
             sheetcore::undo::Action {
                 label: "格式刷".into(),
@@ -3330,7 +3352,6 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
     }
     let ctx = host.ctx_mut();
     ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
     if p.continuous {
         *ctx.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();
     } else {
@@ -3643,6 +3664,8 @@ mod tests {
                 shapes: None,
                 refresh_sizes: None,
             });
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
         }
 
         fn commit_cow_batch_tx(

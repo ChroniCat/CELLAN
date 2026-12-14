@@ -381,6 +381,58 @@ fn is_synced_collab_guest_full(
         && crate::collab_session::doc_host_receipt_covers_workbook(doc_uid, doc_gen, wb, collab)
 }
 
+/// Returns `Some(remaining_until_backstop)` when a dirty tab with a persisted disk path is
+/// actively covered by healthy autosave (so AutoRecover skips redundant full-book `.xlsx`
+/// writes while edits are still within the normal autosave window).
+///
+/// Always returns `None` (keeping AutoRecover 100% active) for:
+/// (a) untitled workbooks (`wb.path.is_none()`) or incomplete loads,
+/// (b) workbooks where autosave is disabled,
+/// (c) failed/retrying or format-paused autosaves,
+/// (d) workbooks that have stayed dirty for `>= tab_interval` without a successful autosave,
+/// (e) disconnected or non-hosting collaboration Guests.
+fn healthy_autosave_backstop_wait(
+    app_autosave: bool,
+    doc_uid: u64,
+    wb: &Workbook,
+    tasks: &crate::document_tasks::DocumentTasks,
+    net: Option<&net::Net>,
+    collab: &crate::doc_session::DocCollabState,
+    tab_interval: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if wb.path.is_none() || wb.load_incomplete {
+        return None;
+    }
+    if collab.room_lost
+        || net.is_some_and(|n| !n.hosting)
+        || crate::collab_session::doc_shared_source_requires_host(
+            doc_uid,
+            wb.path.as_ref(),
+            net,
+            tasks,
+            collab,
+        )
+    {
+        return None;
+    }
+    let enabled = match net {
+        Some(n) if n.hosting => tasks.shared_autosave.unwrap_or(app_autosave),
+        Some(_) => false,
+        None => tasks
+            .autosave_after_detach
+            .unwrap_or_else(|| tasks.shared_autosave.unwrap_or(app_autosave)),
+    };
+    if !enabled
+        || tasks.autosave_retry_at.is_some()
+        || tasks.autosave_paused_for_format.is_some()
+    {
+        return None;
+    }
+    let since = tasks.autosave_dirty_since.or(tasks.last_edit)?;
+    let elapsed = since.elapsed();
+    (elapsed < tab_interval).then(|| tab_interval.saturating_sub(elapsed))
+}
+
 impl SheetApp {
     pub(crate) fn tick_recovery(&mut self, ctx: &egui::Context) {
         self.poll_restore();
@@ -438,11 +490,15 @@ impl SheetApp {
         };
         // Compute cell volume across ONLY the tabs that actually need a recovery snapshot so a
         // clean 30MB active tab never throttles a small dirty parked tab (and vice versa),
-        // while skipping synced live collaboration Guests and selecting at most one oldest-due
-        // tab to clone per frame.
+        // while skipping synced live collaboration Guests and tabs actively covered by healthy
+        // autosave, selecting at most one oldest-due tab to clone per frame.
+        let base_interval =
+            std::time::Duration::from_secs(u64::from(self.app.prefs.autorecover_secs.clamp(10, 3600)));
+        let app_autosave = self.app.autosave || self.app.prefs.autosave;
         let mut dirty_cells: usize = 0;
         let mut dirty_tab_opening_or_saving = false;
         let mut eligible: Vec<RecoveryCandidate> = Vec::new();
+        let mut min_autosave_recheck: Option<std::time::Duration> = None;
         if needs_snapshot(
             self.doc_uid,
             self.doc_gen,
@@ -456,15 +512,34 @@ impl SheetApp {
             &self.doc.collab,
         ) {
             let cells = self.wb.sheets.iter().map(|s| s.len()).sum::<usize>();
-            dirty_cells = dirty_cells.saturating_add(cells);
-            dirty_tab_opening_or_saving |= self.tasks.saving.is_some() || self.tasks.open_rx.is_some();
-            eligible.push(RecoveryCandidate {
-                pick: RecoveryPick::Active,
-                uid: self.doc_uid,
-                cells,
-                never_saved: !self.app.recovery_saved_gen.contains_key(&self.doc_uid),
-                dirty_since: self.tasks.autosave_dirty_since.or(self.tasks.last_edit),
-            });
+            let tab_interval = if cells >= 100_000 {
+                base_interval.max(std::time::Duration::from_secs(180))
+            } else {
+                base_interval
+            };
+            if let Some(wait) = healthy_autosave_backstop_wait(
+                app_autosave,
+                self.doc_uid,
+                &self.wb,
+                &self.tasks,
+                self.net.as_ref(),
+                &self.doc.collab,
+                tab_interval,
+            ) {
+                min_autosave_recheck =
+                    Some(min_autosave_recheck.map_or(wait, |prev| prev.min(wait)));
+            } else {
+                dirty_cells = dirty_cells.saturating_add(cells);
+                dirty_tab_opening_or_saving |=
+                    self.tasks.saving.is_some() || self.tasks.open_rx.is_some();
+                eligible.push(RecoveryCandidate {
+                    pick: RecoveryPick::Active,
+                    uid: self.doc_uid,
+                    cells,
+                    never_saved: !self.app.recovery_saved_gen.contains_key(&self.doc_uid),
+                    dirty_since: self.tasks.autosave_dirty_since.or(self.tasks.last_edit),
+                });
+            }
         }
         for (idx, tab) in self.workspace.tabs.iter().enumerate() {
             let TabSlot::Parked(doc) = tab else { continue };
@@ -481,27 +556,46 @@ impl SheetApp {
                 &doc.state.collab,
             ) {
                 let cells = doc.core.wb.sheets.iter().map(|s| s.len()).sum::<usize>();
-                dirty_cells = dirty_cells.saturating_add(cells);
-                dirty_tab_opening_or_saving |=
-                    doc.core.tasks.saving.is_some() || doc.core.tasks.open_rx.is_some();
-                eligible.push(RecoveryCandidate {
-                    pick: RecoveryPick::Parked(idx),
-                    uid: doc.core.doc_uid,
-                    cells,
-                    never_saved: !self.app.recovery_saved_gen.contains_key(&doc.core.doc_uid),
-                    dirty_since: doc
-                        .core
-                        .tasks
-                        .autosave_dirty_since
-                        .or(doc.core.tasks.last_edit),
-                });
+                let tab_interval = if cells >= 100_000 {
+                    base_interval.max(std::time::Duration::from_secs(180))
+                } else {
+                    base_interval
+                };
+                if let Some(wait) = healthy_autosave_backstop_wait(
+                    app_autosave,
+                    doc.core.doc_uid,
+                    &doc.core.wb,
+                    &doc.core.tasks,
+                    doc.core.net.as_ref(),
+                    &doc.state.collab,
+                    tab_interval,
+                ) {
+                    min_autosave_recheck =
+                        Some(min_autosave_recheck.map_or(wait, |prev| prev.min(wait)));
+                } else {
+                    dirty_cells = dirty_cells.saturating_add(cells);
+                    dirty_tab_opening_or_saving |=
+                        doc.core.tasks.saving.is_some() || doc.core.tasks.open_rx.is_some();
+                    eligible.push(RecoveryCandidate {
+                        pick: RecoveryPick::Parked(idx),
+                        uid: doc.core.doc_uid,
+                        cells,
+                        never_saved: !self.app.recovery_saved_gen.contains_key(&doc.core.doc_uid),
+                        dirty_since: doc
+                            .core
+                            .tasks
+                            .autosave_dirty_since
+                            .or(doc.core.tasks.last_edit),
+                    });
+                }
             }
         }
         if eligible.is_empty() {
+            if let Some(wait) = min_autosave_recheck {
+                ctx.request_repaint_after(wait.min(std::time::Duration::from_secs(60)));
+            }
             return;
         }
-        let base_interval =
-            std::time::Duration::from_secs(u64::from(self.app.prefs.autorecover_secs.clamp(10, 3600)));
         let interval = if dirty_cells >= 100_000 {
             // Large workbooks (e.g. 30MB / 100k+ cells) take multiple seconds to zip and clone
             // heavily; enforce a sensible 3-minute floor so AutoRecover never causes 1-minute stalls.
@@ -1598,5 +1692,127 @@ mod stagger_tests {
 
         guest.leave_session();
         host.leave_session();
+    }
+
+    #[test]
+    fn tick_recovery_skips_healthy_autosave_saved_tabs_and_protects_fallback_cases() {
+        let env = crate::test_env::TestEnv::new("recovery-healthy-autosave-skip");
+        let ctx = egui::Context::default();
+        let saved_path = env.path("ledger.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(1.0),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&saved_path, &seed).unwrap();
+
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.app.prefs.autorecover = true;
+        app.app.prefs.autorecover_secs = 10;
+        app.app.autosave = true;
+        app.app.prefs.autosave = true;
+        app.wb = sheetcore::xlsx::load(&saved_path).unwrap();
+        let saved_uid = app.doc_uid;
+
+        let mark_dirty = |app: &mut SheetApp, v: f64, age: Duration| {
+            app.wb.sheets[0].set(
+                0,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(v),
+                    formula: None,
+                },
+            );
+            app.wb.dirty = true;
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            let ts = Instant::now() - age;
+            app.tasks.last_edit = Some(ts);
+            app.tasks.autosave_dirty_since = Some(ts);
+            app.app.recovery_last_tick = Instant::now() - Duration::from_secs(30);
+        };
+
+        // 1. Saved path + healthy autosave + fresh dirty window (< 10s) -> SKIP redundant write!
+        mark_dirty(&mut app, 2.0, Duration::from_secs(4));
+        app.tasks.autosave_retry_at = None;
+        app.tick_recovery(&ctx);
+        assert!(
+            app.app.recovery_inflight_gen.is_empty(),
+            "saved workbook under healthy active autosave must skip redundant AutoRecover writes"
+        );
+
+        // 2. Failed/retrying autosave (`autosave_retry_at.is_some()`) -> AutoRecover fires IMMEDIATELY!
+        app.tasks.autosave_retry_at = Some(Instant::now() + Duration::from_secs(10));
+        app.app.recovery_last_tick = Instant::now() - Duration::from_secs(30);
+        app.tick_recovery(&ctx);
+        assert_eq!(
+            app.app.recovery_inflight_gen.keys().copied().collect::<Vec<_>>(),
+            vec![saved_uid],
+            "failed/retrying autosave must immediately resume AutoRecover protection"
+        );
+        let dl1 = Instant::now() + Duration::from_secs(15);
+        while !app.app.recovery_inflight_gen.is_empty() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < dl1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.app.recovery_saved_gen.contains_key(&saved_uid));
+        app.tasks.autosave_retry_at = None;
+
+        // 3. Dirty for >= interval without a successful autosave -> AutoRecover steps in as backstop!
+        mark_dirty(&mut app, 3.0, Duration::from_secs(15));
+        app.tick_recovery(&ctx);
+        assert!(
+            app.app.recovery_inflight_gen.contains_key(&saved_uid),
+            "workbook dirty >= recovery interval without autosave must fire AutoRecover backstop"
+        );
+        let dl2 = Instant::now() + Duration::from_secs(15);
+        while !app.app.recovery_inflight_gen.is_empty() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < dl2);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 4. Autosave disabled (`autosave == false`) -> AutoRecover fires normally even when fresh!
+        app.app.autosave = false;
+        app.app.prefs.autosave = false;
+        mark_dirty(&mut app, 4.0, Duration::from_secs(4));
+        app.tick_recovery(&ctx);
+        assert!(
+            app.app.recovery_inflight_gen.contains_key(&saved_uid),
+            "disabled autosave must run AutoRecover normally"
+        );
+        let dl3 = Instant::now() + Duration::from_secs(15);
+        while !app.app.recovery_inflight_gen.is_empty() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < dl3);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 5. Re-enable autosave: parked saved tab is skipped while active untitled tab IS recovered!
+        app.app.autosave = true;
+        app.app.prefs.autosave = true;
+        mark_dirty(&mut app, 5.0, Duration::from_secs(4));
+        app.open_in_new_tab(PathBuf::new());
+        let untitled_uid = app.doc_uid;
+        mark_dirty(&mut app, 99.0, Duration::from_secs(4));
+        app.tick_recovery(&ctx);
+        assert_eq!(
+            app.app.recovery_inflight_gen.keys().copied().collect::<Vec<_>>(),
+            vec![untitled_uid],
+            "untitled tab must still be recovered while parked saved tab under healthy autosave is skipped"
+        );
+        let dl4 = Instant::now() + Duration::from_secs(15);
+        while !app.app.recovery_inflight_gen.is_empty() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < dl4);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.app.recovery_saved_gen.contains_key(&untitled_uid));
     }
 }

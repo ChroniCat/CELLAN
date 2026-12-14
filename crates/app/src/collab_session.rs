@@ -192,6 +192,302 @@ pub(crate) fn is_doc_delegated_collab_client(
     is_doc_shared_client_source(doc_uid, wb_path, collab)
 }
 
+/// Whether `net` and `collab` represent an actively connected, non-hosting collaboration Guest
+/// outside snapshot replay.
+pub(crate) fn is_live_collab_guest_session(
+    net: Option<&net::Net>,
+    collab: &DocCollabState,
+) -> bool {
+    net.is_some_and(|n| !n.hosting && n.is_live())
+        && !collab.room_lost
+        && collab.joined_doc
+        && !collab.in_snapshot
+}
+
+/// Advance `shared_cell_generation` to `(doc_uid, doc_gen)` after a confirmed remote or
+/// broadcast-backed delegated edit when the workbook was previously clean or shared-only.
+pub(crate) fn preserve_shared_cell_generation(
+    doc_uid: u64,
+    doc_gen: u64,
+    collab: &mut DocCollabState,
+) {
+    collab.shared_cell_generation = Some((doc_uid, doc_gen));
+}
+
+/// Snapshot pre-edit axis-style coverage `(row_styles_ok, col_styles_ok)` for `sh`.
+pub(crate) fn sheet_axis_styles_covered(
+    doc_uid: u64,
+    sh: &sheetcore::model::Sheet,
+    collab: &DocCollabState,
+) -> (bool, bool) {
+    let sm = collab.synced_structural_meta.get(&(doc_uid, sh.identity));
+    let row_ok = !sh.row_styles_dirty || sm.is_some_and(|m| m.covers_row_styles(sh));
+    let col_ok = !sh.col_styles_dirty || sm.is_some_and(|m| m.covers_col_styles(sh));
+    (row_ok, col_ok)
+}
+
+/// Record acknowledged axis-style snapshots for `sh` without masking any pre-existing unsynced
+/// local edit on the other axis.
+pub(crate) fn mark_sheet_axis_styles_synced(
+    doc_uid: u64,
+    sh: &sheetcore::model::Sheet,
+    collab: &mut DocCollabState,
+    row_styles_ok_before: bool,
+    col_styles_ok_before: bool,
+) {
+    let need_row = row_styles_ok_before && sh.row_styles_dirty;
+    let need_col = col_styles_ok_before && sh.col_styles_dirty;
+    if !need_row && !need_col {
+        return;
+    }
+    let entry = collab
+        .synced_structural_meta
+        .entry((doc_uid, sh.identity))
+        .or_default();
+    if need_row {
+        entry.row_styles = Some(sh.row_styles.clone());
+    }
+    if need_col {
+        entry.col_styles = Some(sh.col_styles.clone());
+    }
+}
+
+/// Snapshot pre-edit record metadata coverage `(notes_ok, rich_ok, hyperlinks_ok)` for `sh`.
+pub(crate) fn sheet_record_metadata_covered(
+    doc_uid: u64,
+    sh: &sheetcore::model::Sheet,
+    collab: &DocCollabState,
+) -> (bool, bool, bool) {
+    let rec = collab.synced_record_metadata.get(&(doc_uid, sh.identity));
+    let notes_ok = !sh.notes_dirty || rec.is_some_and(|m| m.covers_notes(sh));
+    let rich_ok = !sh.rich_dirty || rec.is_some_and(|m| m.covers_rich(sh));
+    let hyperlinks_ok = !sh.hyperlinks_dirty || rec.is_some_and(|m| m.covers_hyperlinks(sh));
+    (notes_ok, rich_ok, hyperlinks_ok)
+}
+
+/// Record acknowledged note/thread metadata for `sh` without masking unsynced rich/hyperlink edits.
+pub(crate) fn mark_sheet_notes_synced(
+    doc_uid: u64,
+    sh: &sheetcore::model::Sheet,
+    collab: &mut DocCollabState,
+    notes_ok_before: bool,
+) {
+    if notes_ok_before && sh.notes_dirty {
+        collab
+            .synced_record_metadata
+            .entry((doc_uid, sh.identity))
+            .or_default()
+            .sync_notes(sh);
+    }
+}
+
+/// Record acknowledged rich-text metadata for `sh` without masking unsynced note/hyperlink edits.
+pub(crate) fn mark_sheet_rich_synced(
+    doc_uid: u64,
+    sh: &sheetcore::model::Sheet,
+    collab: &mut DocCollabState,
+    rich_ok_before: bool,
+) {
+    if rich_ok_before && sh.rich_dirty {
+        collab
+            .synced_record_metadata
+            .entry((doc_uid, sh.identity))
+            .or_default()
+            .sync_rich(sh);
+    }
+}
+
+/// Record acknowledged hyperlink metadata for `sh` without masking unsynced note/rich edits.
+pub(crate) fn mark_sheet_hyperlinks_synced(
+    doc_uid: u64,
+    sh: &sheetcore::model::Sheet,
+    collab: &mut DocCollabState,
+    hyperlinks_ok_before: bool,
+) {
+    if hyperlinks_ok_before && sh.hyperlinks_dirty {
+        collab
+            .synced_record_metadata
+            .entry((doc_uid, sh.identity))
+            .or_default()
+            .sync_hyperlinks(sh);
+    }
+}
+
+/// Snapshot pre-edit sheet visibility coverage for `sh`.
+pub(crate) fn sheet_visibility_covered(
+    doc_uid: u64,
+    sh: &sheetcore::model::Sheet,
+    collab: &DocCollabState,
+) -> bool {
+    !sh.hidden_dirty
+        || collab
+            .synced_structural_meta
+            .get(&(doc_uid, sh.identity))
+            .is_some_and(|m| m.covers_visibility(sh))
+}
+
+/// Record acknowledged sheet visibility for `sh` without masking unsynced local visibility edits.
+pub(crate) fn mark_sheet_visibility_synced(
+    doc_uid: u64,
+    sh: &sheetcore::model::Sheet,
+    collab: &mut DocCollabState,
+    vis_ok_before: bool,
+) {
+    if vis_ok_before && sh.hidden_dirty {
+        collab
+            .synced_structural_meta
+            .entry((doc_uid, sh.identity))
+            .or_default()
+            .visibility = Some(sh.visibility());
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DelegatedCommitScope {
+    /// `apply_style_xy` axis-style path: axis styles already broadcast via
+    /// `broadcast_local_axis_styles` (+ optional sparse styles via `broadcast_net_style`)
+    /// immediately before `commit_cow_batch_tx`.
+    AxisStyle { sheet_idx: usize },
+    /// `apply_style_xy` cell-style / `apply_format_painter`: styles (and any merges) already
+    /// enqueued & drained before `commit_cell_action_tx` / `record_deltas`.
+    PreBroadcastCellAction,
+    /// `toggle_merge` / `merge_across` / `merge_contents` / `unmerge_and_fill`:
+    /// `commit_cell_action_tx` runs first, then outbound `enqueue_collab_*` calls drain on the
+    /// same synchronous UI turn.
+    PostCommitSync {
+        eligible: bool,
+        armed: bool,
+        doc_uid: u64,
+        expected_gen: u64,
+        prev_shared_gen: Option<(u64, u64)>,
+    },
+}
+
+std::thread_local! {
+    static DELEGATED_COMMIT_SCOPE: std::cell::Cell<Option<DelegatedCommitScope>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Panic-safe RAII scope linking verified broadcast-backed edits in `cell_edit_ops` to their
+/// paired `tx_exec` commit / outbox-drain hooks without widening `CellStyleHost`.
+pub(crate) struct DelegatedCommitGuard {
+    prev: Option<DelegatedCommitScope>,
+}
+
+impl Drop for DelegatedCommitGuard {
+    fn drop(&mut self) {
+        DELEGATED_COMMIT_SCOPE.with(|slot| slot.set(self.prev));
+    }
+}
+
+pub(crate) fn scoped_delegated_axis_style_commit(sheet_idx: usize) -> DelegatedCommitGuard {
+    let prev = DELEGATED_COMMIT_SCOPE
+        .with(|slot| slot.replace(Some(DelegatedCommitScope::AxisStyle { sheet_idx })));
+    DelegatedCommitGuard { prev }
+}
+
+pub(crate) fn scoped_delegated_pre_broadcast_cell_action() -> DelegatedCommitGuard {
+    let prev = DELEGATED_COMMIT_SCOPE
+        .with(|slot| slot.replace(Some(DelegatedCommitScope::PreBroadcastCellAction)));
+    DelegatedCommitGuard { prev }
+}
+
+pub(crate) fn scoped_delegated_post_commit_sync() -> DelegatedCommitGuard {
+    let prev = DELEGATED_COMMIT_SCOPE.with(|slot| {
+        slot.replace(Some(DelegatedCommitScope::PostCommitSync {
+            eligible: false,
+            armed: false,
+            doc_uid: 0,
+            expected_gen: 0,
+            prev_shared_gen: None,
+        }))
+    });
+    DelegatedCommitGuard { prev }
+}
+
+pub(crate) fn take_delegated_axis_style_commit(sheet_idx: usize) -> bool {
+    DELEGATED_COMMIT_SCOPE.with(|slot| match slot.get() {
+        Some(DelegatedCommitScope::AxisStyle { sheet_idx: target }) if target == sheet_idx => {
+            slot.set(None);
+            true
+        }
+        _ => false,
+    })
+}
+
+pub(crate) fn take_delegated_pre_broadcast_cell_action() -> bool {
+    DELEGATED_COMMIT_SCOPE.with(|slot| match slot.get() {
+        Some(DelegatedCommitScope::PreBroadcastCellAction) => {
+            slot.set(None);
+            true
+        }
+        _ => false,
+    })
+}
+
+pub(crate) fn arm_delegated_post_commit_sync(
+    eligible: bool,
+    doc_uid: u64,
+    expected_gen: u64,
+    prev_shared_gen: Option<(u64, u64)>,
+) {
+    DELEGATED_COMMIT_SCOPE.with(|slot| {
+        if matches!(slot.get(), Some(DelegatedCommitScope::PostCommitSync { armed: false, .. })) {
+            slot.set(Some(DelegatedCommitScope::PostCommitSync {
+                eligible,
+                armed: true,
+                doc_uid,
+                expected_gen,
+                prev_shared_gen,
+            }));
+        }
+    });
+}
+
+/// Update `collab.shared_cell_generation` (and `outbox.require_batch_ack` for cell ops) during a
+/// `PostCommitSync` scope. If any chunk overflows the outbox (`!outbox.is_empty()`), roll back
+/// `shared_cell_generation` to its pre-commit value and disable further certification in this scope.
+pub(crate) fn finish_delegated_post_commit_sync_step(
+    doc_uid: u64,
+    doc_gen: u64,
+    collab: &mut DocCollabState,
+    sent_cell_ops: bool,
+) {
+    DELEGATED_COMMIT_SCOPE.with(|slot| {
+        let Some(DelegatedCommitScope::PostCommitSync {
+            eligible,
+            armed: true,
+            doc_uid: scope_uid,
+            expected_gen,
+            prev_shared_gen,
+        }) = slot.get()
+        else {
+            return;
+        };
+        if !eligible || scope_uid != doc_uid || expected_gen != doc_gen {
+            return;
+        }
+        let cell_ack_ready = !sent_cell_ops || collab.peer.is_some();
+        if collab.outbox.is_empty() && cell_ack_ready {
+            if sent_cell_ops
+                && let Some(peer) = collab.peer.as_ref()
+            {
+                collab.outbox.require_batch_ack(peer.clock);
+            }
+            collab.shared_cell_generation = Some((doc_uid, doc_gen));
+        } else {
+            collab.shared_cell_generation = prev_shared_gen;
+            slot.set(Some(DelegatedCommitScope::PostCommitSync {
+                eligible: false,
+                armed: true,
+                doc_uid: scope_uid,
+                expected_gen,
+                prev_shared_gen,
+            }));
+        }
+    });
+}
+
 /// 目标文档是否必须由宿主执行原位保存（禁止访客断线/切标签后直接覆写共享原文件）。
 pub(crate) fn doc_shared_source_requires_host(
     doc_uid: u64,
@@ -430,5 +726,66 @@ mod tests {
             &doc.state.collab,
         ));
         assert!(!parked_tab_needs_failover_monitor(&doc));
+    }
+
+    #[test]
+    fn shared_record_metadata_and_axis_styles_keep_granular_unsynced_isolation() {
+        let mut wb = Workbook::new_blank();
+        wb.dirty = true;
+        let doc_uid = 77u64;
+        let doc_gen = 5u64;
+        let mut collab = DocCollabState::new_blank();
+        preserve_shared_cell_generation(doc_uid, doc_gen, &mut collab);
+
+        // 1. Unsynced local deletion-to-empty of hyperlinks (`hyperlinks_dirty == true`, empty map):
+        //    a subsequent synced remote Note MUST NOT mask the unsynced hyperlink deletion.
+        wb.sheets[0].hyperlinks_dirty = true;
+        let (notes_ok, _, hyperlinks_ok) =
+            sheet_record_metadata_covered(doc_uid, &wb.sheets[0], &collab);
+        assert!(notes_ok);
+        assert!(!hyperlinks_ok);
+
+        wb.sheets[0].notes.insert(
+            sheetcore::CellRef::new(0, 0),
+            sheetcore::notes::Note {
+                r: 0,
+                c: 0,
+                author: "Host".into(),
+                text: "synced-note".into(),
+            },
+        );
+        wb.sheets[0].notes_dirty = true;
+        mark_sheet_notes_synced(doc_uid, &wb.sheets[0], &mut collab, notes_ok);
+        assert!(
+            !doc_host_receipt_covers_workbook(doc_uid, doc_gen, &wb, &collab),
+            "syncing notes must never mask an unsynced local hyperlink deletion"
+        );
+
+        // Once hyperlinks are also synced, coverage succeeds.
+        mark_sheet_hyperlinks_synced(doc_uid, &wb.sheets[0], &mut collab, true);
+        assert!(doc_host_receipt_covers_workbook(doc_uid, doc_gen, &wb, &collab));
+
+        // 2. Unsynced local row style MUST NOT be masked by a subsequent synced column style.
+        let bold = wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let italic = wb.styles.intern(sheetcore::style::CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        wb.sheets[0].set_row_style(2, bold);
+        let (row_ok, col_ok) = sheet_axis_styles_covered(doc_uid, &wb.sheets[0], &collab);
+        assert!(!row_ok);
+        assert!(col_ok);
+
+        wb.sheets[0].set_col_style(1, italic);
+        mark_sheet_axis_styles_synced(doc_uid, &wb.sheets[0], &mut collab, row_ok, col_ok);
+        assert!(
+            !doc_host_receipt_covers_workbook(doc_uid, doc_gen, &wb, &collab),
+            "syncing col_styles must never mask an unsynced local row_styles edit"
+        );
+        mark_sheet_axis_styles_synced(doc_uid, &wb.sheets[0], &mut collab, true, col_ok);
+        assert!(doc_host_receipt_covers_workbook(doc_uid, doc_gen, &wb, &collab));
     }
 }

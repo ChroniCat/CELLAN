@@ -793,7 +793,21 @@ impl SheetApp {
             .sheets
             .get(sheet)
             .is_some_and(|sh| !sh.layout_dirty || self.sheet_layout_is_synced(sh));
+        let (notes_ok_before, _, hyperlinks_ok_before) = self
+            .wb
+            .sheets
+            .get(sheet)
+            .map(|sh| {
+                crate::collab_session::sheet_record_metadata_covered(
+                    self.doc_uid,
+                    sh,
+                    &self.doc.collab,
+                )
+            })
+            .unwrap_or((false, false, false));
         let mut layout_synced = false;
+        let mut notes_synced = false;
+        let mut hyperlinks_synced = false;
         let mut changed = false;
         match kind {
             SheetMetaKind::ColWidths(items) => {
@@ -876,6 +890,9 @@ impl SheetApp {
                     sh.notes_dirty = true;
                     changed = true;
                 }
+                if changed {
+                    notes_synced = true;
+                }
             }
             SheetMetaKind::Thread { row, col, thread } => {
                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
@@ -901,6 +918,9 @@ impl SheetApp {
                     sh.threads_dirty = true;
                     changed = true;
                 }
+                if changed {
+                    notes_synced = true;
+                }
             }
             SheetMetaKind::ThreadChange { row, col, after, legacy_note, .. } => {
                 // The host emits this form to restore a traditional note or remove a thread
@@ -917,6 +937,9 @@ impl SheetApp {
                     sh.notes_dirty = true;
                     sh.threads_dirty = true;
                     changed = true;
+                }
+                if changed {
+                    notes_synced = true;
                 }
             }
             SheetMetaKind::ThreadReply { row, col, seed_root, entry } => {
@@ -952,6 +975,9 @@ impl SheetApp {
                     sh.threads_dirty = true;
                     changed = true;
                 }
+                if changed {
+                    notes_synced = true;
+                }
             }
             SheetMetaKind::ThreadResolve { row, col, seed_root, resolved } => {
                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
@@ -982,6 +1008,9 @@ impl SheetApp {
                         changed = true;
                     }
                 }
+                if changed {
+                    notes_synced = true;
+                }
             }
             SheetMetaKind::Hyperlink { row, col, target, tooltip } => {
                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
@@ -1003,6 +1032,9 @@ impl SheetApp {
                     }
                     sh.hyperlinks_dirty = true;
                     changed = true;
+                }
+                if changed {
+                    hyperlinks_synced = true;
                 }
             }
             SheetMetaKind::TableFilter { name, range, after, .. } => {
@@ -1049,6 +1081,10 @@ impl SheetApp {
                     self.recalc_filter_hidden_on(sheet);
                     changed = true;
                 }
+                if changed {
+                    self.mark_sheet_filter_synced(sheet);
+                    layout_synced = true;
+                }
             }
             SheetMetaKind::SheetTab(tab) => match tab {
                 SheetTabSync::Add { name } => {
@@ -1070,6 +1106,21 @@ impl SheetApp {
                     changed = sheetcore::sheet_ops::reorder_sheet(&mut self.wb, from, to);
                 }
                 SheetTabSync::Visibility { name, hidden, very_hidden } => {
+                    let vis_pre = self
+                        .wb
+                        .sheets
+                        .iter()
+                        .position(|s| s.name == name)
+                        .map(|idx| {
+                            (
+                                idx,
+                                crate::collab_session::sheet_visibility_covered(
+                                    self.doc_uid,
+                                    &self.wb.sheets[idx],
+                                    &self.doc.collab,
+                                ),
+                            )
+                        });
                     if let Some(sh) = self.wb.sheets.iter_mut().find(|s| s.name == name) {
                         let vis = if very_hidden {
                             sheetcore::model::SheetVisibility::VeryHidden
@@ -1080,6 +1131,17 @@ impl SheetApp {
                         };
                         sh.set_visibility(vis);
                         changed = true;
+                    }
+                    if changed
+                        && let Some((idx, vis_ok_before)) = vis_pre
+                        && let Some(sh) = self.wb.sheets.get(idx)
+                    {
+                        crate::collab_session::mark_sheet_visibility_synced(
+                            self.doc_uid,
+                            sh,
+                            &mut self.doc.collab,
+                            vis_ok_before,
+                        );
                     }
                 }
             },
@@ -1154,6 +1216,26 @@ impl SheetApp {
         if changed {
             if layout_synced {
                 self.mark_sheet_layout_synced(sheet, layout_ok_before);
+            }
+            if notes_synced
+                && let Some(sh) = self.wb.sheets.get(sheet)
+            {
+                crate::collab_session::mark_sheet_notes_synced(
+                    self.doc_uid,
+                    sh,
+                    &mut self.doc.collab,
+                    notes_ok_before,
+                );
+            }
+            if hyperlinks_synced
+                && let Some(sh) = self.wb.sheets.get(sheet)
+            {
+                crate::collab_session::mark_sheet_hyperlinks_synced(
+                    self.doc_uid,
+                    sh,
+                    &mut self.doc.collab,
+                    hyperlinks_ok_before,
+                );
             }
             if !snapshot {
                 self.wb.dirty = true;

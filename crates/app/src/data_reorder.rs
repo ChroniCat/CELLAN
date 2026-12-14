@@ -789,21 +789,48 @@ fn phase5_bg_gate_data_reorder_rejects_coord_epoch_advance_and_keeps_ordinary_ed
 
 /// These maps were committed together by the host. Local metadata added after
 /// the transaction must still block a delegated save, even at the same generation.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SharedRecordMetadata {
-    notes: sheetcore::CellMetadata<sheetcore::CellRef, sheetcore::notes::Note>,
-    rich: sheetcore::CellMetadata<(u32,u32), Vec<sheetcore::richtext::RichRun>>,
-    hyperlinks: sheetcore::CellMetadata<(u32,u32), sheetcore::hyperlinks::Hyperlink>,
+    notes: Option<sheetcore::CellMetadata<sheetcore::CellRef, sheetcore::notes::Note>>,
+    rich: Option<sheetcore::CellMetadata<(u32,u32), Vec<sheetcore::richtext::RichRun>>>,
+    hyperlinks: Option<sheetcore::CellMetadata<(u32,u32), sheetcore::hyperlinks::Hyperlink>>,
 }
 
 impl SharedRecordMetadata {
     pub(crate) fn capture(sh: &Sheet) -> Self {
-        Self { notes: sh.notes.clone(), rich: sh.rich.clone(), hyperlinks: sh.hyperlinks.clone() }
+        Self {
+            notes: Some(sh.notes.clone()),
+            rich: Some(sh.rich.clone()),
+            hyperlinks: Some(sh.hyperlinks.clone()),
+        }
+    }
+
+    pub(crate) fn covers_notes(&self, sh: &Sheet) -> bool {
+        !sh.notes_dirty || self.notes.as_ref().is_some_and(|n| *n == sh.notes)
+    }
+
+    pub(crate) fn covers_rich(&self, sh: &Sheet) -> bool {
+        !sh.rich_dirty || self.rich.as_ref().is_some_and(|r| *r == sh.rich)
+    }
+
+    pub(crate) fn covers_hyperlinks(&self, sh: &Sheet) -> bool {
+        !sh.hyperlinks_dirty || self.hyperlinks.as_ref().is_some_and(|h| *h == sh.hyperlinks)
+    }
+
+    pub(crate) fn sync_notes(&mut self, sh: &Sheet) {
+        self.notes = Some(sh.notes.clone());
+    }
+
+    pub(crate) fn sync_rich(&mut self, sh: &Sheet) {
+        self.rich = Some(sh.rich.clone());
+    }
+
+    pub(crate) fn sync_hyperlinks(&mut self, sh: &Sheet) {
+        self.hyperlinks = Some(sh.hyperlinks.clone());
     }
 
     pub(crate) fn covers(&self, sh: &Sheet) -> bool {
-        (!sh.notes_dirty || self.notes == sh.notes)
-            && (!sh.rich_dirty || self.rich == sh.rich)
-            && (!sh.hyperlinks_dirty || self.hyperlinks == sh.hyperlinks)
+        self.covers_notes(sh) && self.covers_rich(sh) && self.covers_hyperlinks(sh)
     }
 }
 
@@ -1059,6 +1086,9 @@ impl SheetApp {
     }
 
     pub(super) fn confirm_own_styles<'a>(&mut self, items: impl Iterator<Item=(usize,u32,u32,&'a sheetcore::style::CellStyle)>) {
+        let shared_cells_only = self.net.as_ref().is_some_and(|n| !n.hosting)
+            && self.tasks.saving.is_none()
+            && self.only_shared_cell_edits();
         let mut changed=false;
         for (index,row,col,style) in items {
             let Some(sheet) = self.wb.sheets.get_mut(index) else { continue };
@@ -1069,9 +1099,19 @@ impl SheetApp {
             }
         }
         if changed { self.doc_gen = self.doc_gen.wrapping_add(1); self.wb.dirty=true; }
+        if changed && shared_cells_only {
+            crate::collab_session::preserve_shared_cell_generation(
+                self.doc_uid,
+                self.doc_gen,
+                &mut self.doc.collab,
+            );
+        }
     }
 
     pub(super) fn repair_rejected_sort(&mut self, sheet: usize, first_ts: u64, items: Vec<sheetcore::sync::SortRepair>) {
+        let shared_cells_only = self.net.as_ref().is_some_and(|n| !n.hosting)
+            && self.tasks.saving.is_none()
+            && self.only_shared_cell_edits();
         self.undo.reject_sort(first_ts);
         let Some(peer) = &mut self.doc.collab.peer else { return };
         if self.wb.sheets.get(sheet).is_none() { return; }
@@ -1096,13 +1136,21 @@ impl SheetApp {
         peer.apply_list_to_workbook(&mut self.wb,&touched);
         if !touched.is_empty() { self.fast_recalc_cells(&touched); }
         if !touched.is_empty() || styles_changed { self.doc_gen = self.doc_gen.wrapping_add(1); }
+        if (!touched.is_empty() || styles_changed) && shared_cells_only {
+            crate::collab_session::preserve_shared_cell_generation(
+                self.doc_uid,
+                self.doc_gen,
+                &mut self.doc.collab,
+            );
+        }
         self.status = "排序区域有协作者正在编辑，本次排序已撤回".into();
     }
 
     pub(super) fn apply_remote_sort(&mut self, batch: &crate::net_sort::SortBatch) {
         let sheet = batch.plan.sheet;
         let site = batch.plan.site;
-        let cells_only = self.only_shared_cell_edits() && batch.styles.is_empty()
+        let cells_only = self.tasks.saving.is_none()
+            && self.only_shared_cell_edits()
             && self.net.as_ref().is_some_and(|n| !n.hosting);
         let Some(peer) = self.doc.collab.peer.as_mut() else { return };
         let Some(sh) = self.wb.sheets.get_mut(sheet) else { return };

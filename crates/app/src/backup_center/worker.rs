@@ -499,6 +499,17 @@ fn worker_loop(
             BackupWorkerCmd::RekeyAndCaptureSaved { doc_id, .. } => Some(doc_id.clone()),
             _ => None,
         };
+        let heavy_heap_cmd = matches!(
+            &cmd,
+            BackupWorkerCmd::CaptureWorkbook { .. }
+                | BackupWorkerCmd::RekeyAndCaptureSaved {
+                    capture_on_save: true,
+                    ..
+                }
+                | BackupWorkerCmd::RestoreToCurrentDoc { .. }
+                | BackupWorkerCmd::CleanupExpired { .. }
+                | BackupWorkerCmd::VerifyAndRebuildCatalog
+        );
         let automatic = matches!(
             &cmd,
             BackupWorkerCmd::CaptureWorkbook { manual: false, .. }
@@ -528,7 +539,11 @@ fn worker_loop(
             }
         };
         let _ = res_tx.send(msg);
-        crate::recalc_sched::collect_current_thread_heap_light();
+        if heavy_heap_cmd {
+            crate::recalc_sched::collect_current_thread_heap();
+        } else {
+            crate::recalc_sched::collect_current_thread_heap_light();
+        }
         if let Ok(guard) = wake_slot.lock() {
             if let Some(ctx) = guard.as_ref() {
                 ctx.request_repaint();
