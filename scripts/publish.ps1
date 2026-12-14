@@ -278,11 +278,30 @@ if ($CleanTarget) {
 Write-Host "[cache] Verify target : $verifyTargetDir" -ForegroundColor DarkGray
 Write-Host "[cache] Dist target   : $distTargetDir" -ForegroundColor DarkGray
 
+function Save-AndClearCargoBuildEnv {
+    $pattern = '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_BUILD_RUSTFLAGS|CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_(RELEASE|BENCH)_.*)$'
+    $saved = [ordered]@{}
+    foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -match $pattern })) {
+        $saved[$item.Name] = $item.Value
+        Remove-Item -LiteralPath "Env:$($item.Name)" -ErrorAction SilentlyContinue
+    }
+    return $saved
+}
+
+function Restore-CargoBuildEnv([System.Collections.IDictionary]$Saved) {
+    $pattern = '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_BUILD_RUSTFLAGS|CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_(RELEASE|BENCH)_.*)$'
+    foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -match $pattern })) {
+        if (-not $Saved.Contains($item.Name)) {
+            Remove-Item -LiteralPath "Env:$($item.Name)" -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($entry in $Saved.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, "Process")
+    }
+}
+
 $prevCargoTargetDir = $env:CARGO_TARGET_DIR
 $prevArchDiffBase = $env:CELLAN_ARCH_DIFF_BASE
-$prevReleaseLto = $env:CARGO_PROFILE_RELEASE_LTO
-$prevReleaseCgu = $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
-$prevRustFlags = $env:RUSTFLAGS
 
 $releaseDiffBase = $env:CELLAN_ARCH_DIFF_BASE
 if ([string]::IsNullOrWhiteSpace($releaseDiffBase)) {
@@ -292,8 +311,21 @@ if ([string]::IsNullOrWhiteSpace($releaseDiffBase)) {
     if ($LASTEXITCODE -ne 0 -or $releaseDiffBase -notmatch '^[0-9a-f]{40}$') {
         throw "Cannot resolve parent commit (HEAD^) for release admission."
     }
-} elseif ($releaseDiffBase -notmatch '^[0-9a-f]{40}$') {
-    throw "Invalid CELLAN_ARCH_DIFF_BASE: $releaseDiffBase"
+} else {
+    if ($releaseDiffBase -notmatch '^[0-9a-f]{40}$') {
+        throw "Invalid CELLAN_ARCH_DIFF_BASE: $releaseDiffBase"
+    }
+    $resolvedDiffBase = git rev-parse --verify --end-of-options "$releaseDiffBase^{commit}"
+    if ($LASTEXITCODE -ne 0 -or $resolvedDiffBase -cne $releaseDiffBase) {
+        throw "CELLAN_ARCH_DIFF_BASE is not a valid commit in this repository: $releaseDiffBase"
+    }
+    if ($releaseDiffBase -ceq $releaseCommit) {
+        throw "CELLAN_ARCH_DIFF_BASE must precede HEAD ($releaseCommit); cannot skip incremental admission."
+    }
+    git merge-base --is-ancestor $releaseDiffBase $releaseCommit
+    if ($LASTEXITCODE -ne 0) {
+        throw "CELLAN_ARCH_DIFF_BASE ($releaseDiffBase) must be a strict ancestor of HEAD ($releaseCommit)."
+    }
 }
 
 # 3b. Run unified single-pass release admission (Metrics + strict-ratchet 30-suite Gate incl. test-data-integrity.ps1 + Performance Scorecard)
@@ -304,9 +336,9 @@ $archBaselineScript = Join-Path $PSScriptRoot 'arch-baseline.ps1'
 $baselineM0 = Join-Path $repoRoot 'docs\architecture-baseline-m0.json'
 $perfDirectory = Join-Path $repoRoot ('target\performance\' + $releaseCommit + '\' + [guid]::NewGuid().ToString('N'))
 
+$savedVerifyCargoEnv = Save-AndClearCargoBuildEnv
 try {
     $env:CARGO_TARGET_DIR = $verifyTargetDir
-    Remove-Item -LiteralPath "Env:RUSTFLAGS" -ErrorAction SilentlyContinue
 
     Write-Host "[gate] Running release Metrics check (-FailOnRegression)..." -ForegroundColor Cyan
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $archBaselineScript `
@@ -355,11 +387,7 @@ try {
     } else {
         $env:CARGO_TARGET_DIR = $prevCargoTargetDir
     }
-    if ($null -eq $prevRustFlags) {
-        Remove-Item -LiteralPath "Env:RUSTFLAGS" -ErrorAction SilentlyContinue
-    } else {
-        $env:RUSTFLAGS = $prevRustFlags
-    }
+    Restore-CargoBuildEnv $savedVerifyCargoEnv
 }
 
 # 4. Build static single-file release executable with embedded update endpoint (x86-64-v3 + optional/auto PGO)
@@ -446,19 +474,19 @@ if (-not $NoPgo) {
 }
 
 $builtExe = Join-Path $distTargetDir "release\app.exe"
-$env:CARGO_TARGET_DIR = $distTargetDir
-# Guarantee the official release binary always uses [profile.release] fat LTO (lto="fat", codegen-units=1).
-Remove-Item -LiteralPath "Env:CARGO_PROFILE_RELEASE_LTO" -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath "Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS" -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $builtExe -Force -ErrorAction SilentlyContinue
-
-$env:RUSTFLAGS = $rustFlags
 $env:CELLAN_DEFAULT_UPDATE_URL = $UpdateUrl
 $env:CELLAN_UPDATE_PUBKEY = $pubHex
 
 Write-Host "[build] Building static release CELLAN.exe (wgpu + glow, x86-64-v3, fat LTO)..." -ForegroundColor Yellow
 $allowOnline = (-not $NoServe)
+$savedDistCargoEnv = Save-AndClearCargoBuildEnv
 try {
+    $env:CARGO_TARGET_DIR = $distTargetDir
+    # Guarantee the official release binary always uses [profile.release] fat LTO (lto="fat", codegen-units=1)
+    # without inheriting caller RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS / CARGO_PROFILE_* overrides.
+    Remove-Item -LiteralPath $builtExe -Force -ErrorAction SilentlyContinue
+    $env:RUSTFLAGS = $rustFlags
+
     if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
         if ($autoDetectedPgo) {
             Write-Warning "[pgo] Build with auto-detected .profdata failed (possibly stale toolchain version); falling back to standard x86-64-v3 build..."
@@ -476,21 +504,7 @@ try {
     } else {
         $env:CARGO_TARGET_DIR = $prevCargoTargetDir
     }
-    if ($null -eq $prevReleaseLto) {
-        Remove-Item -LiteralPath "Env:CARGO_PROFILE_RELEASE_LTO" -ErrorAction SilentlyContinue
-    } else {
-        $env:CARGO_PROFILE_RELEASE_LTO = $prevReleaseLto
-    }
-    if ($null -eq $prevReleaseCgu) {
-        Remove-Item -LiteralPath "Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS" -ErrorAction SilentlyContinue
-    } else {
-        $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $prevReleaseCgu
-    }
-    if ($null -eq $prevRustFlags) {
-        Remove-Item -LiteralPath "Env:RUSTFLAGS" -ErrorAction SilentlyContinue
-    } else {
-        $env:RUSTFLAGS = $prevRustFlags
-    }
+    Restore-CargoBuildEnv $savedDistCargoEnv
 }
 
 if (-not (Test-Path $builtExe)) {

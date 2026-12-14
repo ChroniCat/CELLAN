@@ -13,7 +13,7 @@
   - 本仓库使用 **Windows 原生 MSVC Rust 工具链**（位于 Windows 侧 `%USERPROFILE%\.cargo\bin\cargo.exe`）。
   - **若当前 Agent 运行在 WSL / Linux Bash 环境**：必须通过 `powershell.exe` 调用 Windows 侧的 `cargo` 与脚本，并始终附带 `-NoProfile -NonInteractive -InputFormat None` 及 `< /dev/null` 防止标准输入挂起。
   - 优先追加 `--offline` 使用本地依赖缓存构建与测试。
-  - **目录收敛约束**：所有开发、测试与发布 worktree 统一创建在本仓库根目录的 `.worktrees/` 下（已在 `.gitignore` 中忽略），**严禁**在仓库外部（如 `../LANCell-*` 或 `F:\` 等盘符根目录）散落临时目录。常规开发测试如需跨 worktree 复用编译缓存可按需设置 `CARGO_TARGET_DIR`；正式发版由 `scripts/publish.ps1` 自动将验证缓存（`.worktrees/.release-cache/verify-target`）与正式 `fat LTO` 产物缓存（`.worktrees/.release-cache/dist-target`）隔离收敛在仓库 `.worktrees/` 内（传 `-CleanTarget` 可回退到发布 worktree 自身的冷 `target/`），既避免重复冷编第三方依赖又防止性能测试 `lto=off` 与正式 `fat LTO` 产物互踩缓存。
+  - **目录收敛约束**：所有开发、测试与发布 worktree 统一创建在本仓库根目录的 `.worktrees/` 下（已在 `.gitignore` 中忽略），**严禁**在仓库外部（如 `../LANCell-*` 或 `F:\` 等盘符根目录）散落临时目录。常规开发测试如需跨 worktree 复用编译缓存可按需设置 `CARGO_TARGET_DIR`；正式发版由 `scripts/publish.ps1` 自动将验证缓存（`.worktrees/.release-cache/verify-target`）与正式 `fat LTO` 产物缓存（`.worktrees/.release-cache/dist-target`）隔离收敛在仓库 `.worktrees/` 内（传 `-CleanTarget` 可回退到发布 worktree 自身的冷 `target/`），既避免重复冷编第三方依赖又防止性能测试 `lto=off` 与正式 `fat LTO` 产物互踩缓存。`.worktrees/.release-cache/` 跨发版持久化且不随 `git worktree remove` 自动删除，磁盘空间紧张或升级 Rust 工具链后可安全整目录清理。
 
 ### 每个任务使用独立 worktree
 
@@ -82,7 +82,7 @@
      ```powershell
      powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Release -CompareJson .\docs\architecture-baseline-m0.json
      ```
-     （顺序执行 `Metrics` 基线对比 + `Gate` 严格棘轮全量门禁 + `Perf` 核心 19 项 / 5 组核心回归 / App 5 项基准并输出 Go/No-Go 验收汇总表；其中测试与基准二进制默认使用与 `test-performance.ps1` 一致的 `lto=off/codegen-32`，需显式测 fat LTO 基准时追加 `-FatLtoPerf`。正式发版直接运行 `scripts/publish.ps1` 即可单遍完成全部 `Metrics` + `Gate` + 性能成绩单与最终 `fat LTO` 打包，无需再手工前置重复跑一轮 `-Mode Release`。）
+     （顺序执行 `Metrics` 基线对比 + `Gate` 严格棘轮全量门禁 + `Perf` 核心 19 项 / 5 组核心回归 / App 5 项基准并输出 Go/No-Go 验收汇总表；其中测试与基准二进制默认使用与 `test-performance.ps1` 一致的 `lto=off/codegen-32`，需显式测 fat LTO 基准时追加 `-FatLtoPerf`；`-FailOnRegression` 仅用于 `-Mode Metrics` 结构校验，正式性能准入以 `test-performance.ps1` 同配置固定/稳定基线为准。正式发版直接运行 `scripts/publish.ps1` 即可单遍完成全部 `Metrics` + `Gate` + 性能成绩单与最终 `fat LTO` 打包，无需再手工前置重复跑一轮 `-Mode Release`。）
    - **架构债务零回流红线**：禁止新增 `Sheet::get_mut()` 生产调用、绕过 `tx_exec.rs` 的裸 `.undo.push*`/`wb.dirty = true`、绕过统一事务广播的 AI 批量写入、随意向 `SheetApp` 顶层堆叠新业务状态字段或回流 `ParkedDoc`，以及在 `Msg::Hello` 未登记代际归属的情况下新增临时布尔能力开关。
 
 ---
