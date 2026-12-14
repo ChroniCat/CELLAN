@@ -225,6 +225,59 @@ pub fn forget(path: &Path) {
     }
 }
 
+/// 文件同目录重命名后同步更新最近打开列表（保留原固定状态与排序位置，若不在列表中则登记新路径）。
+pub fn rename(old_path: &Path, new_path: &Path) {
+    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = load_entries_unlocked();
+    let mut updated = false;
+    let mut pinned = false;
+    if let Some(pos) = list.iter().position(|e| same(&e.path, old_path)) {
+        pinned = list[pos].pinned;
+        list[pos].path = new_path.to_path_buf();
+        updated = true;
+    }
+    if updated {
+        let mut seen = false;
+        list.retain(|e| {
+            if same(&e.path, new_path) {
+                if seen {
+                    return false;
+                }
+                seen = true;
+            }
+            true
+        });
+        if pinned {
+            if let Some(entry) = list.iter_mut().find(|e| same(&e.path, new_path)) {
+                entry.pinned = true;
+            }
+        }
+    } else {
+        let was_pinned = list.iter().any(|e| e.pinned && same(&e.path, new_path));
+        list.retain(|e| !same(&e.path, new_path));
+        if was_pinned {
+            list.insert(
+                0,
+                RecentEntry {
+                    path: new_path.to_path_buf(),
+                    pinned: true,
+                },
+            );
+        } else {
+            let first_unpinned = list.iter().position(|e| !e.pinned).unwrap_or(list.len());
+            list.insert(
+                first_unpinned,
+                RecentEntry {
+                    path: new_path.to_path_buf(),
+                    pinned: false,
+                },
+            );
+        }
+    }
+    trim_preserving_pinned(&mut list);
+    save_entries(&list);
+}
+
 fn trim_preserving_pinned(list: &mut Vec<RecentEntry>) {
     let pinned_cnt = list.iter().filter(|e| e.pinned).count();
     let cap = MAX.max(pinned_cnt);

@@ -3160,9 +3160,33 @@ pub(crate) struct DelegatedPackage {
     pub pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
 }
 
+fn same_path_lexically(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+        norm(a) == norm(b)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 impl PackageSource {
     fn expected_digest(&self) -> [u8; 32] {
         self.delegated.as_ref().map_or(self.digest, |d| d.digest)
+    }
+
+    fn rebind_path(&mut self, old_path: &std::path::Path, new_path: &std::path::Path) {
+        if same_path_lexically(&self.path, old_path) {
+            self.path = new_path.to_path_buf();
+        }
+        if !self.preserved.owned_temp && same_path_lexically(&self.preserved.path, old_path) {
+            self.preserved = BasePackage::borrowed(new_path.to_path_buf());
+        }
     }
 }
 
@@ -3206,6 +3230,15 @@ impl PackageRevision {
 
     pub(crate) fn expected(&self, path: &std::path::Path) -> Option<[u8; 32]> {
         self.snapshot(Some(path)).map(|source| source.expected_digest())
+    }
+
+    pub(crate) fn rebind_path(&mut self, old_path: &std::path::Path, new_path: &std::path::Path) {
+        if let Some(template) = self.template.as_mut() {
+            template.rebind_path(old_path, new_path);
+        }
+        if let Some(current) = self.current.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            current.rebind_path(old_path, new_path);
+        }
     }
 }
 
@@ -3393,6 +3426,8 @@ pub struct Workbook {
     pub styles: crate::style::StyleTable,
     pub sheets: Vec<Sheet>,
     pub path: Option<PathBuf>,
+    /// 未保存新工作簿的自定义待保存名称（首次落盘绑定 `path` 后清空）
+    pub draft_title: Option<String>,
     /// 独立于 `path` 的只读 OOXML 保真基准包（如文档恢复打开为未保存副本时保留原 VBA/图表/部件来源）
     pub base_package: Option<std::sync::Arc<BasePackage>>,
     /// 原文件有打开密码时：解密到临时文件的路径（保存时当基准）
@@ -3503,6 +3538,7 @@ impl Workbook {
             pivots_removed_parts: Vec::new(),
             sheets: vec![Sheet::new("Sheet1")],
             path: None,
+            draft_title: None,
             base_package: None,
             decrypted: None,
             encryption: None,
@@ -3755,11 +3791,85 @@ impl Workbook {
     }
 
     pub fn title(&self) -> String {
-        self.path
+        if let Some(name) = self
+            .path
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "未命名.xlsx".to_string())
+        {
+            return name;
+        }
+        if let Some(draft) = self
+            .draft_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lower = draft.to_ascii_lowercase();
+            if lower.ends_with(".xlsx")
+                || lower.ends_with(".xlsm")
+                || lower.ends_with(".xls")
+                || lower.ends_with(".xlsb")
+            {
+                return draft.to_string();
+            }
+            let ext = if self.has_vba { "xlsm" } else { "xlsx" };
+            return format!("{draft}.{ext}");
+        }
+        "未命名.xlsx".to_string()
+    }
+
+    /// 供「保存 / 另存为」默认文件名使用的基础名（不含扩展名）。
+    pub fn save_file_stem(&self) -> &str {
+        if let Some(stem) = self
+            .path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            return stem;
+        }
+        if let Some(draft) = self
+            .draft_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for suffix in [".xlsx", ".xlsm", ".xls", ".xlsb", ".et", ".ett"] {
+                if draft.len() > suffix.len() {
+                    let cut = draft.len() - suffix.len();
+                    if draft.is_char_boundary(cut)
+                        && draft[cut..].eq_ignore_ascii_case(suffix)
+                    {
+                        let stem = &draft[..cut];
+                        if !stem.is_empty() {
+                            return stem;
+                        }
+                    }
+                }
+            }
+            return draft;
+        }
+        "未命名"
+    }
+
+    /// 同目录磁盘重命名成功后，同步重绑工作簿路径、OOXML 增量基准修订和只读借用包路径。
+    pub fn rebind_renamed_path(
+        &mut self,
+        old_path: &std::path::Path,
+        new_path: &std::path::Path,
+    ) {
+        self.path = Some(new_path.to_path_buf());
+        self.draft_title = None;
+        self.package_revision.rebind_path(old_path, new_path);
+        if let Some(base) = self.base_package.as_ref()
+            && !base.owned_temp
+            && same_path_lexically(&base.path, old_path)
+        {
+            self.base_package = Some(BasePackage::borrowed(new_path.to_path_buf()));
+        }
+        crate::xlsx::invalidate_decrypted_cache_for_path(old_path);
     }
 
     /// 标记所有公式缓存与当前单元格修订号一致（重算完成后调用），避免保存时多余写出 `fullCalcOnLoad="1"`。
@@ -4810,6 +4920,58 @@ mod tests {
             sh.blank_rects_in_rect(0, 295, 20, 305),
             brute_force_blank_rects(&sh, 0, 295, 20, 305)
         );
+    }
+
+    #[test]
+    fn workbook_draft_title_save_stem_and_rebind_renamed_path_roundtrip() {
+        let mut wb = Workbook::new_blank();
+        assert_eq!(wb.title(), "未命名.xlsx");
+        assert_eq!(wb.save_file_stem(), "未命名");
+
+        wb.draft_title = Some("2026银行日记账".into());
+        assert_eq!(wb.title(), "2026银行日记账.xlsx");
+        assert_eq!(wb.save_file_stem(), "2026银行日记账");
+
+        wb.draft_title = Some("2026银行日记账.xlsx".into());
+        assert_eq!(wb.title(), "2026银行日记账.xlsx");
+        assert_eq!(wb.save_file_stem(), "2026银行日记账");
+
+        wb.has_vba = true;
+        wb.draft_title = Some("宏台账".into());
+        assert_eq!(wb.title(), "宏台账.xlsm");
+        assert_eq!(wb.save_file_stem(), "宏台账");
+        wb.has_vba = false;
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("orig_book.xlsx");
+        let new_path = dir.path().join("2026.03_renamed.xlsx");
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("初始值".into()), formula: None });
+        crate::xlsx::save_atomic(&old_path, &wb).unwrap();
+
+        let mut loaded = crate::xlsx::load(&old_path).unwrap();
+        let digest_before = loaded
+            .package_digest_for_current_path()
+            .expect("loaded xlsx must track package digest");
+
+        std::fs::rename(&old_path, &new_path).unwrap();
+        loaded.rebind_renamed_path(&old_path, &new_path);
+        assert_eq!(loaded.path.as_deref(), Some(new_path.as_path()));
+        assert_eq!(loaded.draft_title, None);
+        assert_eq!(
+            loaded.package_digest_for_current_path(),
+            Some(digest_before),
+            "rebound path must retain original OOXML digest for subsequent incremental save"
+        );
+
+        loaded
+            .sheet_mut(0)
+            .set(0, 1, Cell { value: Value::Number(888.5), formula: None });
+        let receipt = crate::xlsx::save_atomic_with_receipt(&new_path, &loaded).unwrap();
+        receipt.adopt_document(&mut loaded, &new_path, true);
+
+        let reopened = crate::xlsx::load(&new_path).unwrap();
+        assert_eq!(reopened.sheet(0).value(0, 0), Value::Text("初始值".into()));
+        assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(888.5));
     }
 }
 

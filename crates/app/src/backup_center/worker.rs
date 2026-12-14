@@ -44,6 +44,11 @@ pub(crate) enum BackupWorkerCmd {
         capture_on_save: bool,
         policy: RetentionPolicy,
     },
+    RekeyPath {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        title: String,
+    },
     RefreshCatalog {
         active_doc_id: Option<String>,
         active_path: Option<PathBuf>,
@@ -370,6 +375,24 @@ fn handle_cmd(
                     }
                 }
                 Ok(Some(out))
+            })();
+            BackupWorkerResult::SavedDocCaptured {
+                rekeyed_doc_id,
+                outcome,
+            }
+        }
+        BackupWorkerCmd::RekeyPath {
+            old_path,
+            new_path,
+            title,
+        } => {
+            let mut rekeyed_doc_id = None;
+            let outcome = (|| -> Result<Option<CaptureOutcome>, String> {
+                let vault = Vault::open(root.to_path_buf()).map_err(|e| e.to_string())?;
+                if let Ok(Some(new_id)) = vault.rekey_path(&old_path, &new_path, &title) {
+                    rekeyed_doc_id = Some(new_id);
+                }
+                Ok(None)
             })();
             BackupWorkerResult::SavedDocCaptured {
                 rekeyed_doc_id,

@@ -100,7 +100,7 @@ pub(crate) fn parked_tab_needs_failover_monitor(doc: &DocSession) -> bool {
         && doc.core.net.is_some()
 }
 
-/// 统一计算文档标签标题（兼容无本地路径的邀请码远端访客标签）。
+/// 统一计算文档标签标题（兼容无本地路径的邀请码远端访客标签与未保存自定义草稿名）。
 pub(crate) fn doc_title_with_remote(
     wb: &Workbook,
     open_path: Option<&PathBuf>,
@@ -123,6 +123,13 @@ pub(crate) fn doc_title_with_remote(
                         format!("{t}（共享）")
                     }
                 })
+        })
+        .or_else(|| {
+            wb.draft_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
         })
         .unwrap_or_else(|| if en { "Untitled".into() } else { "未命名".into() })
 }

@@ -1148,6 +1148,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         recalc_cell_revs: Vec::new(),
         sheets: Vec::new(),
         path: Some(path.to_path_buf()),
+        draft_title: None,
         base_package: None,
         decrypted: None,
         encryption: None,
@@ -2636,6 +2637,7 @@ impl SaveReceipt {
     ) -> RetiredSaveBaselines {
         self.apply_to(wb);
         wb.path = Some(target.to_owned());
+        wb.draft_title = None;
         wb.base_package = None;
         if self.cleared_audit {
             wb.audit.log = None;
@@ -4789,6 +4791,10 @@ fn decrypted_cache_invalidate(path: &Path) {
     }
 }
 
+pub(crate) fn invalidate_decrypted_cache_for_path(path: &Path) {
+    decrypted_cache_invalidate(path);
+}
+
 /// 把当前已加载的 OOXML 文件分离为独立的只读保真基准包（用于文档恢复等需要清空 `wb.path` 强制另存为的场景）。
 ///
 /// 复制原始包至私有临时目录 `cellan-workbook-<pid>-...` 并挂载到 `wb.base_package`，随后清空 `wb.path`，
@@ -5280,6 +5286,7 @@ fn try_load_ooxml_from_memory(
         recalc_cell_revs: Vec::new(),
         sheets: Vec::new(),
         path: Some(path.to_path_buf()),
+        draft_title: None,
         base_package: None,
         decrypted: None,
         encryption: None,

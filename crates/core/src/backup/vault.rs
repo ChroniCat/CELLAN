@@ -2025,6 +2025,28 @@ impl Vault {
         new_title: &str,
     ) -> Result<Option<String>, VaultError> {
         let old_doc_id = doc_id_for_untitled(untitled_uid);
+        self.rekey_doc_id(&old_doc_id, saved_path, new_title)
+    }
+
+    /// Migrate local backup snapshots from a renamed disk path to its new path bucket.
+    /// When `old_path` and `new_path` normalize to the same `doc_id` (e.g. case-only rename
+    /// on Windows), updates each snapshot's `title` and `original_path` metadata in place.
+    pub fn rekey_path(
+        &self,
+        old_path: &Path,
+        new_path: &Path,
+        new_title: &str,
+    ) -> Result<Option<String>, VaultError> {
+        let old_doc_id = doc_id_for_path(old_path);
+        self.rekey_doc_id(&old_doc_id, new_path, new_title)
+    }
+
+    fn rekey_doc_id(
+        &self,
+        old_doc_id: &str,
+        saved_path: &Path,
+        new_title: &str,
+    ) -> Result<Option<String>, VaultError> {
         let norm_saved = normalize_doc_path(saved_path);
         let new_doc_id = doc_id_from_normalized_path(&norm_saved);
         let saved_display = saved_path.to_string_lossy().into_owned();
@@ -2034,16 +2056,35 @@ impl Vault {
             .map(sanitize_ext);
 
         let _gc = self.gc_lock_shared()?;
+        if old_doc_id == new_doc_id {
+            let _lock = self.doc_lock(&new_doc_id)?;
+            let manifests = self.load_doc_manifests_unlocked(&new_doc_id)?;
+            if manifests.is_empty() {
+                return Ok(None);
+            }
+            let doc_dir = self.doc_dir(&new_doc_id)?;
+            let mut updated = 0usize;
+            for mut manifest in manifests {
+                let snap_path = self.snap_path(&new_doc_id, &manifest.meta.snap_id)?;
+                manifest.meta.original_path = Some(saved_display.clone());
+                if !new_title.trim().is_empty() {
+                    manifest.meta.title = new_title.to_owned();
+                }
+                write_manifest_replace(&doc_dir, &snap_path, &manifest)?;
+                updated += 1;
+            }
+            self.update_catalog_for_doc(&new_doc_id, Some((0, 0)))?;
+            return Ok((updated > 0).then_some(new_doc_id));
+        }
+
         // Lock the two doc buckets in lexicographical order to guarantee deadlock freedom.
-        let (_lock_a, _lock_b) = if old_doc_id < new_doc_id {
-            (self.doc_lock(&old_doc_id)?, self.doc_lock(&new_doc_id)?)
-        } else if old_doc_id > new_doc_id {
-            (self.doc_lock(&new_doc_id)?, self.doc_lock(&old_doc_id)?)
+        let (_lock_a, _lock_b) = if old_doc_id < new_doc_id.as_str() {
+            (self.doc_lock(old_doc_id)?, self.doc_lock(&new_doc_id)?)
         } else {
-            return Ok(None);
+            (self.doc_lock(&new_doc_id)?, self.doc_lock(old_doc_id)?)
         };
 
-        let old_manifests = self.load_doc_manifests_unlocked(&old_doc_id)?;
+        let old_manifests = self.load_doc_manifests_unlocked(old_doc_id)?;
         if old_manifests.is_empty() {
             return Ok(None);
         }
@@ -2053,7 +2094,7 @@ impl Vault {
 
         let mut migrated = 0usize;
         for mut manifest in old_manifests {
-            let old_snap_path = self.snap_path(&old_doc_id, &manifest.meta.snap_id)?;
+            let old_snap_path = self.snap_path(old_doc_id, &manifest.meta.snap_id)?;
             let mut target_snap_id = manifest.meta.snap_id.clone();
             let mut target_path = self.snap_path(&new_doc_id, &target_snap_id)?;
             if target_path.exists() {
@@ -2089,9 +2130,9 @@ impl Vault {
             migrated += 1;
         }
 
-        self.remove_empty_doc_dir(&old_doc_id);
+        self.remove_empty_doc_dir(old_doc_id);
 
-        self.update_catalog_for_doc(&old_doc_id, Some((0, 0)))?;
+        self.update_catalog_for_doc(old_doc_id, Some((0, 0)))?;
         self.update_catalog_for_doc(&new_doc_id, Some((0, 0)))?;
         Ok((migrated > 0).then_some(new_doc_id))
     }
@@ -3151,6 +3192,57 @@ mod perf_w3_tests {
         assert!(
             vault.capture_before_large_autosave(req2, Some(wrong)).is_err(),
             "mismatched expected digest must enforce full ZIP CRC check and reject corrupted ZIP"
+        );
+    }
+
+    #[test]
+    fn rekey_path_migrates_snapshots_and_handles_case_only_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let old_path = tmp.path().join("ledger_old.xlsx");
+        let new_path = tmp.path().join("ledger_new.xlsx");
+        let case_path = tmp.path().join("Ledger_New.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0)
+            .set(0, 0, Cell { value: Value::Text("备份验证".into()), formula: None });
+        crate::xlsx::save_atomic(&old_path, &wb).unwrap();
+
+        let cap = vault
+            .capture_workbook(
+                &wb,
+                CaptureWorkbookRequest {
+                    doc_key: DocKey::Path(normalize_doc_path(&old_path)),
+                    title: "ledger_old.xlsx".into(),
+                    original_path: Some(old_path.clone()),
+                    ext: Some("xlsx".into()),
+                    trigger: BackupTrigger::Manual,
+                    note: String::new(),
+                },
+            )
+            .unwrap();
+        let old_id = cap.meta().doc_id.clone();
+
+        let migrated_id = vault
+            .rekey_path(&old_path, &new_path, "ledger_new.xlsx")
+            .unwrap()
+            .expect("must migrate snapshot to renamed path");
+        assert_ne!(migrated_id, old_id);
+        assert!(vault.list_snapshots(&old_id).unwrap().is_empty());
+        let snaps = vault.list_snapshots(&migrated_id).unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].title, "ledger_new.xlsx");
+
+        let updated_id = vault
+            .rekey_path(&new_path, &case_path, "Ledger_New.xlsx")
+            .unwrap()
+            .expect("case-only rename must update snapshot metadata in place");
+        let snaps2 = vault.list_snapshots(&updated_id).unwrap();
+        assert_eq!(snaps2.len(), 1);
+        assert_eq!(snaps2[0].title, "Ledger_New.xlsx");
+        assert_eq!(
+            snaps2[0].original_path.as_deref(),
+            Some(case_path.to_string_lossy().as_ref())
         );
     }
 }

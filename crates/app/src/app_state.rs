@@ -55,6 +55,16 @@ use crate::{
     UpdateUiState, ViewAxesCache,
 };
 
+/// 顶部文档标签页双击内联重命名会话（按稳定 `doc_uid` 绑定，避免切页/重排/关闭时误改其他工作簿）。
+#[derive(Clone, Debug)]
+pub(crate) struct DocTabRenameState {
+    pub(crate) doc_uid: u64,
+    pub(crate) draft: String,
+    pub(crate) error: Option<String>,
+    pub(crate) request_focus_and_select_all: bool,
+    pub(crate) opened_pass: u64,
+}
+
 /// 1. 多标签工作区、关闭退出队列、拖放队列与多窗口视图和大表自动保存调度。
 pub(crate) struct AppWorkspaceState {
     /// 标签页：与 active_tab 一一对应，Active 那个的数据在顶层与 `doc` 上
@@ -89,6 +99,8 @@ pub(crate) struct AppWorkspaceState {
     /// 后台挂起标签页协作事件隔离轮询标记（防止后台事件触碰活动标签缓存/弹窗/AI）
     pub(crate) polling_parked_collab: bool,
     pub(crate) autosave_pace: crate::doc_io::save::AutosavePace,
+    /// 顶部文档标签页双击内联重命名会话
+    pub(crate) doc_tab_rename: Option<DocTabRenameState>,
 }
 
 /// 非 AI 侧边栏唯一槽位标识（全应用仅允许「AI 助手」与最多 1 个此类侧边栏同时打开）。

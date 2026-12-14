@@ -858,6 +858,331 @@ mod sheet_tab_tests {
     }
 
     #[test]
+    fn doc_tab_double_click_inline_renames_untitled_and_respects_ime_escape_and_blur() {
+        let _env = crate::test_env::TestEnv::new("doc-tab-inline-rename-untitled");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        let uid = app.tab_uid(0).unwrap();
+
+        let mut time = 0.0_f64;
+        let double_click_tab = |time: &mut f64,
+                                app: &mut SheetApp,
+                                target_uid: u64| {
+            // Separate user gesture outside egui's 0.5s multi-click sequence window.
+            *time += 0.75;
+            let pos = ctx
+                .read_response(egui::Id::new(("wps_doctab", target_uid)))
+                .expect("doc tab response")
+                .rect
+                .center();
+            for events in [
+                button_event(pos, true),
+                button_event(pos, false),
+                button_event(pos, true),
+                button_event(pos, false),
+            ] {
+                *time += 0.05;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        time: Some(*time),
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 680.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.draw_wps_title_bar(ctx),
+                );
+            }
+        };
+        let title_frame = |time: &mut f64, app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            *time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    time: Some(*time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 680.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_wps_title_bar(ctx),
+            )
+        };
+        let key_press = |key: Key| {
+            vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        title_frame(&mut time, &mut app, Vec::new());
+        assert_eq!(app.tab_title(0), "未命名");
+        assert!(app.workspace.doc_tab_rename.is_none());
+
+        // 1. Double-click unnamed tab -> enters inline edit with prefilled "未命名" and focus
+        double_click_tab(&mut time, &mut app, uid);
+        assert!(app.workspace.doc_tab_rename.is_some());
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().unwrap().draft, "未命名");
+        title_frame(&mut time, &mut app, Vec::new());
+        assert!(ctx.wants_keyboard_input());
+
+        // 2. IME Preedit + Enter and IME Commit + Enter must NOT commit prematurely
+        let mut preedit = vec![egui::Event::Ime(egui::ImeEvent::Preedit("yinhang".into()))];
+        preedit.extend(key_press(Key::Enter));
+        title_frame(&mut time, &mut app, preedit);
+        assert!(app.workspace.doc_tab_rename.is_some(), "IME preedit Enter must stay in inline edit");
+        assert_eq!(app.tab_title(0), "未命名");
+
+        let mut commit_ime = vec![egui::Event::Ime(egui::ImeEvent::Commit("银行日记账".into()))];
+        commit_ime.extend(key_press(Key::Enter));
+        title_frame(&mut time, &mut app, commit_ime);
+        assert!(app.workspace.doc_tab_rename.is_some(), "IME commit Enter must stay in inline edit");
+        assert_eq!(app.tab_title(0), "未命名");
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().unwrap().draft, "银行日记账");
+
+        // 3. Plain Enter commits draft title, updates tab/workbook title/save stem, surrenders focus
+        title_frame(&mut time, &mut app, key_press(Key::Enter));
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert_eq!(app.tab_title(0), "银行日记账");
+        assert_eq!(app.wb.title(), "银行日记账.xlsx");
+        assert_eq!(app.wb.save_file_stem(), "银行日记账");
+        assert!(!app.wb.dirty, "renaming an unnamed draft must not mark cells dirty");
+        title_frame(&mut time, &mut app, Vec::new());
+        assert!(!ctx.wants_keyboard_input());
+
+        // 4. Double-click again -> type new draft -> Esc cancels without changing title
+        double_click_tab(&mut time, &mut app, uid);
+        title_frame(&mut time, &mut app, Vec::new());
+        title_frame(&mut time, &mut app, vec![egui::Event::Text("临时废稿".into())]);
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().unwrap().draft, "临时废稿");
+        title_frame(&mut time, &mut app, key_press(Key::Escape));
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert_eq!(app.tab_title(0), "银行日记账");
+
+        // 5. Double-click again -> invalid chars on Enter keeps editor open with error, Esc exits cleanly
+        double_click_tab(&mut time, &mut app, uid);
+        title_frame(&mut time, &mut app, Vec::new());
+        title_frame(&mut time, &mut app, vec![egui::Event::Text("bad/name".into())]);
+        title_frame(&mut time, &mut app, key_press(Key::Enter));
+        assert!(app.workspace.doc_tab_rename.is_some());
+        assert!(app.workspace.doc_tab_rename.as_ref().unwrap().error.is_some());
+        assert_eq!(app.tab_title(0), "银行日记账");
+        title_frame(&mut time, &mut app, key_press(Key::Escape));
+        assert!(app.workspace.doc_tab_rename.is_none());
+
+        // 6. Double-click again -> type new draft -> click outside commits on blur
+        double_click_tab(&mut time, &mut app, uid);
+        title_frame(&mut time, &mut app, Vec::new());
+        title_frame(&mut time, &mut app, vec![egui::Event::Text("3月日记账".into())]);
+        let outside = egui::pos2(600.0, 260.0);
+        title_frame(&mut time, &mut app, button_event(outside, true));
+        title_frame(&mut time, &mut app, button_event(outside, false));
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert_eq!(app.tab_title(0), "3月日记账");
+        assert_eq!(app.wb.save_file_stem(), "3月日记账");
+
+        // 7. Double-clicking an inactive tab switches to it and enters inline edit
+        app.open_in_new_tab(PathBuf::new());
+        let second_uid = app.tab_uid(1).unwrap();
+        assert_eq!(app.workspace.active_tab, 1);
+        title_frame(&mut time, &mut app, Vec::new());
+        double_click_tab(&mut time, &mut app, uid);
+        assert_eq!(app.workspace.active_tab, 0);
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().map(|r| r.doc_uid), Some(uid));
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().unwrap().draft, "3月日记账");
+        title_frame(&mut time, &mut app, Vec::new());
+        title_frame(&mut time, &mut app, vec![egui::Event::Text("4月总账".into())]);
+        title_frame(&mut time, &mut app, key_press(Key::Enter));
+        assert_eq!(app.tab_title(0), "4月总账");
+        assert_eq!(app.tab_title(1), "未命名");
+        assert_eq!(app.tab_uid(1), Some(second_uid));
+    }
+
+    #[test]
+    fn doc_tab_double_click_renames_saved_file_on_disk_and_blocks_conflicts_and_collab() {
+        let env = crate::test_env::TestEnv::new("doc-tab-inline-rename-saved");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let orig_path = env.root().join("orig.xlsx");
+        let existing_path = env.root().join("existing.xlsx");
+
+        let mut wb1 = sheetcore::Workbook::new_blank();
+        wb1.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Text("账套原值".into()),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&orig_path, &wb1).unwrap();
+
+        let mut wb2 = sheetcore::Workbook::new_blank();
+        wb2.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Text("勿覆盖".into()),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&existing_path, &wb2).unwrap();
+        let existing_bytes_before = std::fs::read(&existing_path).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb = sheetcore::xlsx::load(&orig_path).unwrap();
+        // Simulate an unsaved in-memory edit on the open saved workbook
+        app.wb.sheet_mut(0).set(
+            0,
+            1,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(1234.5),
+                formula: None,
+            },
+        );
+        app.wb.dirty = true;
+        crate::recent::touch(&orig_path);
+        let uid = app.tab_uid(0).unwrap();
+
+        let mut time = 0.0_f64;
+        let title_frame = |time: &mut f64, app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            *time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    time: Some(*time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 680.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_wps_title_bar(ctx),
+            )
+        };
+        let double_click_tab = |time: &mut f64,
+                                app: &mut SheetApp,
+                                target_uid: u64| {
+            *time += 0.75;
+            let pos = ctx
+                .read_response(egui::Id::new(("wps_doctab", target_uid)))
+                .expect("doc tab response")
+                .rect
+                .center();
+            for events in [
+                button_event(pos, true),
+                button_event(pos, false),
+                button_event(pos, true),
+                button_event(pos, false),
+            ] {
+                *time += 0.05;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        time: Some(*time),
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 680.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.draw_wps_title_bar(ctx),
+                );
+            }
+        };
+        let enter = || {
+            vec![
+                egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        title_frame(&mut time, &mut app, Vec::new());
+        assert_eq!(app.tab_title(0), "orig.xlsx");
+
+        // 1. Double-click saved tab pre-fills stem without extension
+        double_click_tab(&mut time, &mut app, uid);
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().unwrap().draft, "orig");
+        title_frame(&mut time, &mut app, Vec::new());
+
+        // 2. Trying to rename to existing file MUST fail without overwriting existing.xlsx
+        title_frame(&mut time, &mut app, vec![egui::Event::Text("existing".into())]);
+        title_frame(&mut time, &mut app, enter());
+        assert!(app.workspace.doc_tab_rename.is_some());
+        assert!(app.workspace.doc_tab_rename.as_ref().unwrap().error.is_some());
+        assert!(orig_path.is_file());
+        assert_eq!(std::fs::read(&existing_path).unwrap(), existing_bytes_before);
+        assert_eq!(app.wb.path.as_deref(), Some(orig_path.as_path()));
+
+        // 3. Rename with dot inside finance stem ("2026.03银行台账") preserves .xlsx and moves file on disk
+        app.workspace.doc_tab_rename.as_mut().unwrap().draft = "2026.03银行台账".into();
+        title_frame(&mut time, &mut app, enter());
+        let renamed_path = env.root().join("2026.03银行台账.xlsx");
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert!(!orig_path.exists());
+        assert!(renamed_path.is_file());
+        assert_eq!(app.tab_title(0), "2026.03银行台账.xlsx");
+        assert_eq!(app.wb.path.as_deref(), Some(renamed_path.as_path()));
+        assert!(app.wb.dirty, "unsaved cell edits must stay dirty until explicitly saved");
+        assert!(
+            crate::recent::load().iter().any(|p| p == &renamed_path),
+            "recent list must update to renamed path"
+        );
+
+        // 4. Subsequent incremental save on the renamed path succeeds and preserves edited cell
+        let receipt = sheetcore::xlsx::save_atomic_with_receipt(&renamed_path, &app.wb).unwrap();
+        receipt.adopt_document(&mut app.wb, &renamed_path, true);
+        let reloaded = sheetcore::xlsx::load(&renamed_path).unwrap();
+        assert_eq!(reloaded.sheet(0).value(0, 0), sheetcore::model::Value::Text("账套原值".into()));
+        assert_eq!(reloaded.sheet(0).value(0, 1), sheetcore::model::Value::Number(1234.5));
+
+        // 5. Case-only rename works cleanly on Windows NTFS without self-conflict
+        let r1 = app.rename_doc_tab_by_uid(uid, "Report").unwrap();
+        let report_path = env.root().join("Report.xlsx");
+        assert!(matches!(r1, crate::doc_io::tabs::TabRenameOutcome::RenamedFile { .. }));
+        assert_eq!(app.wb.path.as_deref(), Some(report_path.as_path()));
+        let r2 = app.rename_doc_tab_by_uid(uid, "report").unwrap();
+        let report_lower = env.root().join("report.xlsx");
+        assert!(matches!(r2, crate::doc_io::tabs::TabRenameOutcome::RenamedFile { .. }));
+        assert_eq!(app.wb.path.as_deref(), Some(report_lower.as_path()));
+        assert!(report_lower.is_file());
+
+        // 6. While loading/saving or collaborating, double-click refuses without opening editor
+        app.tasks.open_path = Some(report_lower.clone());
+        title_frame(&mut time, &mut app, Vec::new());
+        double_click_tab(&mut time, &mut app, uid);
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert!(app.status.contains("正在加载或重算"), "unexpected status: {}", app.status);
+        app.tasks.open_path = None;
+
+        app.doc.collab.room_lost = true;
+        title_frame(&mut time, &mut app, Vec::new());
+        double_click_tab(&mut time, &mut app, uid);
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert!(app.status.contains("协作"), "unexpected status: {}", app.status);
+    }
+
+    #[test]
     fn spring_animation_glides_smoothly_and_converges() {
         let mut x = 0.0f32;
         let mut v = 0.0f32;
@@ -1826,6 +2151,21 @@ impl SheetApp {
                 ));
             }
         }
+        if self.workspace.doc_tab_rename.as_ref().is_some_and(|r| {
+            !self.workspace.has_open_workbook
+                || self.workspace.show_start
+                || self.chrome.dialog_modal
+                || self.find_tab_by_uid(r.doc_uid).is_none()
+        }) {
+            self.workspace.doc_tab_rename = None;
+        }
+        enum DocTabRenameAction {
+            Cancel,
+            Commit { keep_open_on_error: bool },
+        }
+        let mut active_rename = self.workspace.doc_tab_rename.take();
+        let mut rename_action: Option<DocTabRenameAction> = None;
+        let mut do_start_rename: Option<(usize, u64)> = None;
         let mut do_switch: Option<usize> = None;
         let mut do_close: Option<usize> = None;
         let mut do_move: Option<(usize, usize)> = None;
@@ -1978,24 +2318,39 @@ impl SheetApp {
                     }
 
                     let mut vis_items: Vec<VisDocTab> = Vec::with_capacity(visible.len());
+                    let renaming_uid = active_rename.as_ref().map(|r| r.doc_uid);
                     for i in visible {
                         let (uid, title, state, active, collab) = &tab_metas[i];
+                        let is_renaming = renaming_uid == Some(*uid);
                         let font = if *active { ui_kit::medium_in(ctx, ui_kit::T_BODY) } else { FontId::proportional(ui_kit::T_BODY) };
                         let tc = if *active { pal.text } else { pal.text_weak };
-                        let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font, tc);
+                        let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font.clone(), tc);
                         let collab_pad = if collab.is_active() { 13.0 } else { 0.0 };
                         // Reserve space for the filename and close button before adding the label.
-                        let state_text = state.map(|label| painter.layout_no_wrap(
-                            label.to_owned(), ui_kit::medium_in(ctx, 11.0), pal.warn_fg,
-                        )).filter(|g| width_limit - collab_pad - g.size().x >= 114.0);
+                        let state_text = if is_renaming {
+                            None
+                        } else {
+                            state.map(|label| painter.layout_no_wrap(
+                                label.to_owned(), ui_kit::medium_in(ctx, 11.0), pal.warn_fg,
+                            )).filter(|g| width_limit - collab_pad - g.size().x >= 114.0)
+                        };
                         let padding = 36.0 + collab_pad + match &state_text {
                             Some(g) => g.size().x + 10.0,
-                            None if state.is_some() => 10.0,
+                            None if !is_renaming && state.is_some() => 10.0,
                             None => 0.0,
                         };
                         job.wrap = egui::text::TextWrapping::truncate_at_width((width_limit - padding).max(20.0));
                         let galley = painter.layout_job(job);
-                        let tw = (galley.size().x + padding).clamp(DOC_TAB_MIN, width_limit);
+                        let tw = if is_renaming {
+                            let draft_w = active_rename
+                                .as_ref()
+                                .map(|r| painter.layout_no_wrap(r.draft.clone(), font, tc).size().x)
+                                .unwrap_or(0.0);
+                            (draft_w + 54.0 + collab_pad)
+                                .clamp(140.0_f32.min(width_limit), width_limit)
+                        } else {
+                            (galley.size().x + padding).clamp(DOC_TAB_MIN, width_limit)
+                        };
                         vis_items.push(VisDocTab {
                             slot_idx: i,
                             uid: *uid,
@@ -2020,7 +2375,11 @@ impl SheetApp {
                         d.get_temp::<DocTabAnimState>(doc_anim_id).unwrap_or_default()
                     });
                     anim.springs.retain(|uid, _| tab_metas.iter().any(|(u, ..)| u == uid));
+                    if active_rename.is_some() {
+                        anim.dragged_uid = None;
+                    }
                     let can_drag = !vis_items.is_empty()
+                        && active_rename.is_none()
                         && !self.can_switch_target_for_formula_ref()
                         && self.editor.wiz_pick.is_none();
                     let (pointer_pos, press_origin, primary_down, esc_pressed) = ctx.input(|i| {
@@ -2050,7 +2409,14 @@ impl SheetApp {
                         let tab_cy = if item.active { tab.center().y + 0.5 } else { inactive_pill.center().y };
                         let close = Rect::from_center_size(egui::pos2(tab.right() - 13.0, tab_cy), Vec2::splat(20.0));
                         let tab_hit = Rect::from_min_max(tab.min, egui::pos2(close.left() - 2.0, tab.bottom()));
-                        let tab_sense = if can_drag { Sense::click_and_drag() } else { Sense::click() };
+                        let is_self_renaming = renaming_uid == Some(item.uid);
+                        let tab_sense = if is_self_renaming {
+                            Sense::hover()
+                        } else if can_drag {
+                            Sense::click_and_drag()
+                        } else {
+                            Sense::click()
+                        };
                         let tr = ui.interact(tab_hit, egui::Id::new(("wps_doctab", item.uid)), tab_sense);
                         let cr = ui.interact(
                             close,
@@ -2263,13 +2629,121 @@ impl SheetApp {
                             }
                             crate::collab_session::TabCollabBadge::None => {}
                         }
-                        let text_pos = egui::pos2(text_left, tab_cy - item.galley.size().y / 2.0);
-                        painter.galley_with_override_text_color(text_pos, item.galley.clone(), text_col);
-                        if let Some(label) = &item.state_text {
-                            let pos = egui::pos2(close.left() - label.size().x - 2.0, tab_cy - label.size().y / 2.0);
-                            painter.galley(pos, label.clone(), pal.warn_fg);
-                        } else if item.state.is_some() {
-                            painter.circle_filled(egui::pos2(close.left() - 6.0, tab_cy), 3.0, pal.warn_fg);
+                        let is_self_renaming = active_rename
+                            .as_ref()
+                            .is_some_and(|r| r.doc_uid == item.uid);
+                        if is_self_renaming {
+                            let edit_left = (text_left - 4.0).max(tab.left() + 6.0);
+                            let edit_right = (close.left() - 4.0).max(edit_left + 32.0);
+                            let edit_rect = Rect::from_center_size(
+                                egui::pos2((edit_left + edit_right) * 0.5, tab_cy),
+                                Vec2::new(edit_right - edit_left, 22.0),
+                            );
+                            if let Some(rename) = active_rename.as_mut() {
+                                let border_col = if rename.error.is_some() {
+                                    pal.err_fg
+                                } else {
+                                    pal.accent
+                                };
+                                painter.rect(
+                                    edit_rect,
+                                    4.0,
+                                    pal.grid_bg,
+                                    Stroke::new(tokens::stroke::FOCUS, border_col),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let edit_id = egui::Id::new(("wps_doctab_rename_input", item.uid));
+                                if rename.request_focus_and_select_all {
+                                    let char_len = rename.draft.chars().count();
+                                    let mut state = egui::text_edit::TextEditState::load(ctx, edit_id)
+                                        .unwrap_or_default();
+                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(char_len),
+                                    )));
+                                    state.store(ctx, edit_id);
+                                    ctx.memory_mut(|m| m.request_focus(edit_id));
+                                    rename.request_focus_and_select_all = false;
+                                    rename.opened_pass = ctx.cumulative_pass_nr();
+                                }
+                                let esc_before = ctx.input(|i| {
+                                    i.key_pressed(Key::Escape) && i.modifiers.is_none()
+                                });
+                                let out = ui
+                                    .scope_builder(
+                                        egui::UiBuilder::new().max_rect(edit_rect),
+                                        |ui| {
+                                            ui_kit::EditField::new(edit_id)
+                                                .sized(edit_rect.size())
+                                                .output(ui, &mut rename.draft, None, |edit| {
+                                                    edit.frame(false)
+                                                        .margin(egui::Margin::symmetric(5, 2))
+                                                        .vertical_align(egui::Align::Center)
+                                                        .font(FontId::proportional(ui_kit::T_BODY))
+                                                        .text_color(pal.text)
+                                                        .hint_text(
+                                                            egui::RichText::new(crate::i18n::pick(
+                                                                "输入工作簿名称",
+                                                                "Workbook name",
+                                                            ))
+                                                            .size(ui_kit::T_BODY)
+                                                            .color(pal.text_weak),
+                                                        )
+                                                })
+                                        },
+                                    )
+                                    .inner;
+                                let _ = ctx.accesskit_node_builder(out.response.id, |node| {
+                                    node.set_label(
+                                        crate::i18n::pick("编辑工作簿名称", "Rename workbook")
+                                            .to_string(),
+                                    );
+                                });
+                                if out.response.changed() {
+                                    rename.error = None;
+                                }
+                                if let Some(err) = rename.error.as_deref() {
+                                    let _ = out.response.clone().on_hover_text(err);
+                                }
+                                let ime_busy = ui_kit::text_edit_ime_busy(ctx, edit_id);
+                                let menu_open = ui_kit::text_edit_context_menu_open(ctx, edit_id)
+                                    || ui_kit::any_text_edit_context_menu_open(ctx);
+                                let enter_commit =
+                                    ui_kit::text_edit_enter_submitted(ui, &out.response);
+                                let esc_cancel = !ime_busy
+                                    && !menu_open
+                                    && (ctx.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                                    }) || (esc_before
+                                        && (out.response.lost_focus() || out.response.has_focus())));
+                                let pass = ctx.cumulative_pass_nr();
+                                let blur_commit = !esc_cancel
+                                    && !enter_commit
+                                    && !ime_busy
+                                    && !menu_open
+                                    && out.response.lost_focus()
+                                    && pass > rename.opened_pass;
+                                if esc_cancel {
+                                    rename_action = Some(DocTabRenameAction::Cancel);
+                                } else if enter_commit {
+                                    rename_action = Some(DocTabRenameAction::Commit {
+                                        keep_open_on_error: true,
+                                    });
+                                } else if blur_commit {
+                                    rename_action = Some(DocTabRenameAction::Commit {
+                                        keep_open_on_error: false,
+                                    });
+                                }
+                            }
+                        } else {
+                            let text_pos = egui::pos2(text_left, tab_cy - item.galley.size().y / 2.0);
+                            painter.galley_with_override_text_color(text_pos, item.galley.clone(), text_col);
+                            if let Some(label) = &item.state_text {
+                                let pos = egui::pos2(close.left() - label.size().x - 2.0, tab_cy - label.size().y / 2.0);
+                                painter.galley(pos, label.clone(), pal.warn_fg);
+                            } else if item.state.is_some() {
+                                painter.circle_filled(egui::pos2(close.left() - 6.0, tab_cy), 3.0, pal.warn_fg);
+                            }
                         }
                         let close_hov = ui_kit::anim_hover(ctx, cr.id.with("hov"), !is_dragging_any && cr.hovered());
                         let close_fill = if !is_dragging_any && cr.is_pointer_button_down_on() {
@@ -2302,7 +2776,9 @@ impl SheetApp {
                             };
                             ui_kit::a11y_name(cr, &close_a11y, true, None);
                         }
-                        ui_kit::focus_ring(ui, tr, if item.active { tab_hit } else { inactive_pill }, 7.0);
+                        if !is_self_renaming {
+                            ui_kit::focus_ring(ui, tr, if item.active { tab_hit } else { inactive_pill }, 7.0);
+                        }
                         ui_kit::focus_ring(ui, cr, close, 9.0);
                         if !is_dragging_any && !was_dragging {
                             if cr
@@ -2310,9 +2786,30 @@ impl SheetApp {
                                 .on_hover_text(crate::i18n::pick("关闭此文档 (Ctrl+W)", "Close workbook (Ctrl+W)"))
                                 .clicked()
                             {
+                                if is_self_renaming {
+                                    rename_action = Some(DocTabRenameAction::Cancel);
+                                }
                                 do_close = Some(item.slot_idx);
-                            } else if tr.clone().on_hover_text(tab_tip).clicked() {
-                                do_switch = Some(item.slot_idx);
+                            } else if !is_self_renaming {
+                                let mut hover_tip = tab_tip;
+                                if !item.collab.is_active()
+                                    && item.state != Some(crate::i18n::pick("保存中", "Saving"))
+                                {
+                                    hover_tip.push_str(crate::i18n::pick(
+                                        " · 双击重命名",
+                                        " · Double-click to rename",
+                                    ));
+                                }
+                                let tr_tip = tr.clone().on_hover_text(hover_tip);
+                                if tr_tip.double_clicked()
+                                    && !self.can_switch_target_for_formula_ref()
+                                    && self.editor.wiz_pick.is_none()
+                                    && !self.chrome.dialog_modal
+                                {
+                                    do_start_rename = Some((item.slot_idx, item.uid));
+                                } else if tr_tip.clicked() {
+                                    do_switch = Some(item.slot_idx);
+                                }
                             }
                         }
                         (!item.active && tab_hov < 0.05 && lift_t < 0.01, lift_t)
@@ -2642,6 +3139,39 @@ impl SheetApp {
                 }
             });
 
+        if let Some(mut rename) = active_rename {
+            let edit_id = egui::Id::new(("wps_doctab_rename_input", rename.doc_uid));
+            match rename_action {
+                Some(DocTabRenameAction::Cancel) => {
+                    ctx.memory_mut(|m| m.surrender_focus(edit_id));
+                    self.workspace.doc_tab_rename = None;
+                }
+                Some(DocTabRenameAction::Commit { keep_open_on_error }) => {
+                    match self.rename_doc_tab_by_uid(rename.doc_uid, &rename.draft) {
+                        Ok(_) => {
+                            ctx.memory_mut(|m| m.surrender_focus(edit_id));
+                            self.workspace.doc_tab_rename = None;
+                        }
+                        Err(err) => {
+                            self.status = err.clone();
+                            if keep_open_on_error {
+                                rename.error = Some(err);
+                                rename.opened_pass = ctx.cumulative_pass_nr();
+                                ctx.memory_mut(|m| m.request_focus(edit_id));
+                                self.workspace.doc_tab_rename = Some(rename);
+                                ctx.request_repaint();
+                            } else {
+                                ctx.memory_mut(|m| m.surrender_focus(edit_id));
+                                self.workspace.doc_tab_rename = None;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    self.workspace.doc_tab_rename = Some(rename);
+                }
+            }
+        }
         if let Some(uid) = tear_out { self.open_workbook_window(uid); }
         if let Some((from, to)) = do_move {
             self.move_tab(from, to);
@@ -2655,6 +3185,42 @@ impl SheetApp {
         }
         if new_tab {
             self.command_exec("NewTab", ctx);
+        }
+        if let Some((slot_idx, uid)) = do_start_rename {
+            if self.editing.is_none() || self.finish_pending_edit() {
+                self.workspace.show_start = false;
+                if slot_idx != self.workspace.active_tab {
+                    self.switch_tab(slot_idx);
+                }
+                match self.can_rename_doc_tab(uid) {
+                    Ok(()) => {
+                        if let Some(initial) = self.initial_tab_rename_draft(uid) {
+                            let edit_id = egui::Id::new(("wps_doctab_rename_input", uid));
+                            let char_len = initial.chars().count();
+                            let mut state = egui::text_edit::TextEditState::load(ctx, edit_id)
+                                .unwrap_or_default();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(char_len),
+                            )));
+                            state.store(ctx, edit_id);
+                            ctx.memory_mut(|m| m.request_focus(edit_id));
+                            self.workspace.doc_tab_rename =
+                                Some(crate::app_state::DocTabRenameState {
+                                    doc_uid: uid,
+                                    draft: initial,
+                                    error: None,
+                                    request_focus_and_select_all: true,
+                                    opened_pass: ctx.cumulative_pass_nr(),
+                                });
+                            ctx.request_repaint();
+                        }
+                    }
+                    Err(reason) => {
+                        self.status = reason;
+                    }
+                }
+            }
         }
     }
 
