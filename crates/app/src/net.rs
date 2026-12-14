@@ -3417,20 +3417,236 @@ fn set_bg_thread_below_normal_priority() {
     }
 }
 
+struct PendingAuditSyncTx {
+    key: AuditSyncKey,
+    log: Arc<sheetcore::audit::AuditLog>,
+    slot: Option<Arc<Mutex<Option<HostAuditSyncEntry>>>>,
+    roster: Option<Arc<Mutex<RoomRoster>>>,
+    room_order: Option<Arc<Mutex<()>>>,
+    cmd: Sender<Cmd>,
+    alive: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct AuditSyncSendState {
     last_submitted: Option<AuditSyncKey>,
-    pending: Option<(AuditSyncKey, Arc<sheetcore::audit::AuditLog>)>,
+    pending: Option<PendingAuditSyncTx>,
+    enqueued: bool,
     worker_armed: bool,
     stopped: bool,
     #[cfg(test)]
     before_encode_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
-/// Bounded single-worker host `AuditSync` encoder & deduplicator:
+struct AuditSyncTxSlot {
+    inner: Arc<(Mutex<AuditSyncSendState>, std::sync::Condvar)>,
+    #[cfg(test)]
+    encodes: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    coalesced_skips: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Default)]
+struct SharedAuditSyncTxQueue {
+    queue: std::collections::VecDeque<AuditSyncTxSlot>,
+    worker_armed: bool,
+    #[cfg(test)]
+    global_worker_spawns: usize,
+    #[cfg(test)]
+    completed_jobs_collected: usize,
+}
+
+/// Process-wide single background worker for all host `AuditSync` encoding/broadcasting across
+/// all hosted rooms (cutting per-room `cellan-audit-sync-tx` threads down to 1) and explicitly
+/// calling `collect_current_thread_heap()` after every job to purge mimalloc pages back to OS.
+static SHARED_AUDIT_SYNC_TX_WORKER: std::sync::LazyLock<(
+    Mutex<SharedAuditSyncTxQueue>,
+    std::sync::Condvar,
+)> = std::sync::LazyLock::new(|| {
+    (
+        Mutex::new(SharedAuditSyncTxQueue::default()),
+        std::sync::Condvar::new(),
+    )
+});
+
+#[cfg(test)]
+fn shared_audit_sync_tx_stats() -> (usize, usize) {
+    let (lock, _) = &*SHARED_AUDIT_SYNC_TX_WORKER;
+    let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    (g.global_worker_spawns, g.completed_jobs_collected)
+}
+
+fn enqueue_shared_audit_sync_tx(slot: AuditSyncTxSlot) -> bool {
+    let (shared_lock, shared_cvar) = &*SHARED_AUDIT_SYNC_TX_WORKER;
+    let mut sg = shared_lock.lock().unwrap_or_else(|e| e.into_inner());
+    sg.queue.push_back(slot);
+    if sg.worker_armed {
+        shared_cvar.notify_one();
+        return true;
+    }
+    sg.worker_armed = true;
+    #[cfg(test)]
+    {
+        sg.global_worker_spawns += 1;
+    }
+    let spawned = spawn_named_collecting_thread("cellan-audit-sync-tx", move || {
+        set_bg_thread_below_normal_priority();
+        let (shared_lock, shared_cvar) = &*SHARED_AUDIT_SYNC_TX_WORKER;
+        loop {
+            let slot = {
+                let mut sg = shared_lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(next_slot) = sg.queue.pop_front() {
+                        break next_slot;
+                    }
+                    let (sg2, wait_res) = shared_cvar
+                        .wait_timeout(sg, AUDIT_SYNC_WORKER_IDLE_TTL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    sg = sg2;
+                    if sg.queue.is_empty() && wait_res.timed_out() {
+                        sg.worker_armed = false;
+                        return;
+                    }
+                }
+            };
+            run_audit_sync_tx_slot(&slot);
+            // Reclaim Base64/JSON/flate2 temporary heap segments promptly after each job
+            // instead of waiting for the 10s idle thread exit TTL.
+            crate::recalc_sched::collect_current_thread_heap();
+            #[cfg(test)]
+            {
+                let mut sg = shared_lock.lock().unwrap_or_else(|e| e.into_inner());
+                sg.completed_jobs_collected += 1;
+            }
+        }
+    });
+    if spawned.is_err() {
+        sg.worker_armed = false;
+        sg.queue.pop_back();
+        return false;
+    }
+    true
+}
+
+fn run_audit_sync_tx_slot(tx_slot: &AuditSyncTxSlot) {
+    let (lock, _) = &*tx_slot.inner;
+    let (pending, hook) = {
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.enqueued = false;
+        if g.stopped {
+            g.pending = None;
+            return;
+        }
+        let Some(job) = g.pending.take() else {
+            return;
+        };
+        #[cfg(test)]
+        let hook = g.before_encode_hook.clone();
+        #[cfg(not(test))]
+        let hook: Option<()> = None;
+        (job, hook)
+    };
+
+    let PendingAuditSyncTx {
+        key,
+        log,
+        slot,
+        roster,
+        room_order,
+        cmd,
+        alive,
+    } = pending;
+
+    if !alive.load(Ordering::Acquire) {
+        return;
+    }
+
+    #[cfg(test)]
+    if let Some(cb) = hook {
+        cb(key.head_seq);
+    }
+    #[cfg(not(test))]
+    let _ = hook;
+
+    // When no peers are connected (checked under `room_order` so any guest admitted
+    // before our `host_audit_sync` update is visible in `roster`), skip encoding now;
+    // future joining guests encode directly from `HostAuditSyncEntry::Pending`.
+    let has_peers = match (&roster, &room_order) {
+        (Some(r), Some(ro)) => {
+            let _order = lock_unpoison(ro);
+            !lock_unpoison(r).all_senders().is_empty()
+        }
+        _ => true,
+    };
+
+    if has_peers && alive.load(Ordering::Acquire) {
+        let reused = slot.as_ref().and_then(|s| match lock_unpoison(s).as_ref() {
+            Some(HostAuditSyncEntry::Encoded {
+                key: cur_key,
+                doc_id,
+                head_seq,
+                payload_b64,
+            }) if cur_key == &key => {
+                Some((doc_id.clone(), *head_seq, payload_b64.clone()))
+            }
+            _ => None,
+        });
+        let encoded = match reused {
+            Some(hit) => Some(hit),
+            None => {
+                #[cfg(test)]
+                tx_slot.encodes.fetch_add(1, Ordering::Relaxed);
+                log.encode_base64()
+                    .ok()
+                    .map(|b64| (log.doc_id.clone(), log.head_seq(), b64))
+            }
+        };
+        if let Some((doc_id, head_seq, payload_b64)) = encoded {
+            let wire_msg = Msg::AuditSync {
+                doc_id: doc_id.clone(),
+                head_seq,
+                payload_b64: payload_b64.clone(),
+            };
+            let wire_line = serde_json::to_string(&wire_msg).ok();
+            {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if g.stopped || !alive.load(Ordering::Acquire) {
+                    g.pending = None;
+                    return;
+                }
+                if g.pending.is_some() {
+                    // A newer audit log arrived while encoding; drop this stale frame.
+                    #[cfg(test)]
+                    tx_slot.coalesced_skips.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+            if let Some(ref host_slot) = slot {
+                let mut cur = lock_unpoison(host_slot);
+                if cur.as_ref().is_some_and(|e| e.key() == &key) {
+                    *cur = Some(HostAuditSyncEntry::Encoded {
+                        key,
+                        doc_id,
+                        head_seq,
+                        payload_b64,
+                    });
+                }
+            }
+            if let Some(line) = wire_line
+                && cmd.send(Cmd::Broadcast(line)).is_err()
+            {
+                let mut g_err = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g_err.pending = None;
+            }
+        }
+    }
+}
+
+/// Bounded shared-worker host `AuditSync` encoder & deduplicator:
 /// - UI thread never compresses/Base64/JSON-encodes the audit chain on autosave.
 /// - Identical audit log states (`AuditSyncKey`) are skipped in O(1) without cloning or re-sending.
 /// - Superseding updates while busy coalesce in a single slot so only the latest chain is sent.
+/// - All rooms share one process-wide `cellan-audit-sync-tx` thread that purges its heap after each job.
 #[derive(Clone, Default)]
 struct AuditSyncSender {
     inner: Arc<(Mutex<AuditSyncSendState>, std::sync::Condvar)>,
@@ -3462,164 +3678,69 @@ impl AuditSyncSender {
         cmd: &Sender<Cmd>,
         alive: &Arc<AtomicBool>,
     ) {
-        let (lock, cvar) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if g.stopped || !alive.load(Ordering::Acquire) {
-            return;
-        }
-        if g.last_submitted.as_ref() == Some(&key) {
-            #[cfg(test)]
-            self.dedup_skips.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        g.last_submitted = Some(key.clone());
-        if let Some(ref host_slot) = slot {
-            *lock_unpoison(host_slot) = Some(HostAuditSyncEntry::Pending {
-                key: key.clone(),
-                log: Arc::clone(&log),
-            });
-        }
-        if g.pending.replace((key, log)).is_some() {
-            #[cfg(test)]
-            self.coalesced_skips.fetch_add(1, Ordering::Relaxed);
-        }
-        if g.worker_armed {
-            cvar.notify_one();
-            return;
-        }
-        g.worker_armed = true;
-        #[cfg(test)]
-        self.spawns.fetch_add(1, Ordering::Relaxed);
-        let runner = Arc::clone(&self.inner);
-        let cmd = cmd.clone();
-        let alive = Arc::clone(alive);
-        #[cfg(test)]
-        let encodes = Arc::clone(&self.encodes);
-        #[cfg(test)]
-        let coalesced_skips = Arc::clone(&self.coalesced_skips);
-        let spawned = spawn_named_collecting_thread("cellan-audit-sync-tx", move || {
-            set_bg_thread_below_normal_priority();
-            let (lock, cvar) = &*runner;
+        let need_enqueue = {
+            let (lock, _) = &*self.inner;
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if g.stopped || !alive.load(Ordering::Acquire) {
-                    g.pending = None;
-                    g.worker_armed = false;
-                    return;
-                }
-                let Some((key, log)) = g.pending.take() else {
-                    let (g2, wait_res) = cvar
-                        .wait_timeout(g, AUDIT_SYNC_WORKER_IDLE_TTL)
-                        .unwrap_or_else(|e| e.into_inner());
-                    g = g2;
-                    if g.stopped || !alive.load(Ordering::Acquire) {
-                        g.pending = None;
-                        g.worker_armed = false;
-                        return;
-                    }
-                    if g.pending.is_none() && wait_res.timed_out() {
-                        g.worker_armed = false;
-                        return;
-                    }
-                    continue;
-                };
-                #[cfg(test)]
-                let hook = g.before_encode_hook.clone();
-                drop(g);
-
-                #[cfg(test)]
-                if let Some(cb) = hook {
-                    cb(key.head_seq);
-                }
-
-                // When no peers are connected (checked under `room_order` so any guest admitted
-                // before our `host_audit_sync` update is visible in `roster`), skip encoding now;
-                // future joining guests encode directly from `HostAuditSyncEntry::Pending`.
-                let has_peers = match (&roster, &room_order) {
-                    (Some(r), Some(ro)) => {
-                        let _order = lock_unpoison(ro);
-                        !lock_unpoison(r).all_senders().is_empty()
-                    }
-                    _ => true,
-                };
-
-                if has_peers && alive.load(Ordering::Acquire) {
-                    let reused = slot.as_ref().and_then(|s| match lock_unpoison(s).as_ref() {
-                        Some(HostAuditSyncEntry::Encoded {
-                            key: cur_key,
-                            doc_id,
-                            head_seq,
-                            payload_b64,
-                        }) if cur_key == &key => {
-                            Some((doc_id.clone(), *head_seq, payload_b64.clone()))
-                        }
-                        _ => None,
-                    });
-                    let encoded = match reused {
-                        Some(hit) => Some(hit),
-                        None => {
-                            #[cfg(test)]
-                            encodes.fetch_add(1, Ordering::Relaxed);
-                            log.encode_base64()
-                                .ok()
-                                .map(|b64| (log.doc_id.clone(), log.head_seq(), b64))
-                        }
-                    };
-                    if let Some((doc_id, head_seq, payload_b64)) = encoded {
-                        let wire_msg = Msg::AuditSync {
-                            doc_id: doc_id.clone(),
-                            head_seq,
-                            payload_b64: payload_b64.clone(),
-                        };
-                        let wire_line = serde_json::to_string(&wire_msg).ok();
-                        g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if g.stopped || !alive.load(Ordering::Acquire) {
-                            g.pending = None;
-                            g.worker_armed = false;
-                            return;
-                        }
-                        if g.pending.is_some() {
-                            // A newer audit log arrived while encoding; drop this stale frame.
-                            #[cfg(test)]
-                            coalesced_skips.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        drop(g);
-                        if let Some(ref host_slot) = slot {
-                            let mut cur = lock_unpoison(host_slot);
-                            if cur.as_ref().is_some_and(|e| e.key() == &key) {
-                                *cur = Some(HostAuditSyncEntry::Encoded {
-                                    key,
-                                    doc_id,
-                                    head_seq,
-                                    payload_b64,
-                                });
-                            }
-                        }
-                        if let Some(line) = wire_line
-                            && cmd.send(Cmd::Broadcast(line)).is_err()
-                        {
-                            let mut g_err = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            g_err.pending = None;
-                            g_err.worker_armed = false;
-                            return;
-                        }
-                    }
-                }
-                g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.stopped || !alive.load(Ordering::Acquire) {
+                return;
             }
-        });
-        if spawned.is_err() {
-            g.worker_armed = false;
+            if g.last_submitted.as_ref() == Some(&key) {
+                #[cfg(test)]
+                self.dedup_skips.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            g.last_submitted = Some(key.clone());
+            if let Some(ref host_slot) = slot {
+                *lock_unpoison(host_slot) = Some(HostAuditSyncEntry::Pending {
+                    key: key.clone(),
+                    log: Arc::clone(&log),
+                });
+            }
+            let job = PendingAuditSyncTx {
+                key,
+                log,
+                slot,
+                roster,
+                room_order,
+                cmd: cmd.clone(),
+                alive: Arc::clone(alive),
+            };
+            if g.pending.replace(job).is_some() {
+                #[cfg(test)]
+                self.coalesced_skips.fetch_add(1, Ordering::Relaxed);
+            }
+            if !g.worker_armed {
+                g.worker_armed = true;
+                #[cfg(test)]
+                self.spawns.fetch_add(1, Ordering::Relaxed);
+            }
+            let was_enqueued = g.enqueued;
+            g.enqueued = true;
+            !was_enqueued
+        };
+        if need_enqueue {
+            let tx_slot = AuditSyncTxSlot {
+                inner: Arc::clone(&self.inner),
+                #[cfg(test)]
+                encodes: Arc::clone(&self.encodes),
+                #[cfg(test)]
+                coalesced_skips: Arc::clone(&self.coalesced_skips),
+            };
+            if !enqueue_shared_audit_sync_tx(tx_slot) {
+                let (lock, _) = &*self.inner;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.enqueued = false;
+                g.worker_armed = false;
+            }
         }
     }
 
     fn shutdown(&self) {
-        let (lock, cvar) = &*self.inner;
+        let (lock, _) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.stopped = true;
+        g.enqueued = false;
         g.pending = None;
-        cvar.notify_all();
     }
 }
 
@@ -18575,6 +18696,86 @@ mod integrity_tests {
         );
         guest.shutdown();
         host.shutdown();
+    }
+
+    #[test]
+    fn host_audit_sync_senders_share_single_process_worker_and_collect_heap_across_rooms() {
+        let _env = crate::test_env::TestEnv::new("host-audit-sync-shared-worker");
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let author = sheetcore::audit::AuditAuthor {
+            display_name: "Host".into(),
+            os_user: "tester".into(),
+            machine: "box".into(),
+            pubkey_hex: kp.pubkey_hex.clone(),
+        };
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(7.0),
+                formula: None,
+            },
+        );
+        let log = Arc::new(
+            sheetcore::audit::AuditLog::enable(&wb, author, &kp, 1_700_000_000_000).unwrap(),
+        );
+        let expected_b64 = log.encode_base64().unwrap();
+        let key = AuditSyncKey::from_log(&log);
+
+        let (spawns_before, collected_before) = shared_audit_sync_tx_stats();
+        let mut senders = Vec::with_capacity(6);
+        let mut rxs = Vec::with_capacity(6);
+        let alive = Arc::new(AtomicBool::new(true));
+        for _ in 0..6 {
+            let sender = AuditSyncSender::default();
+            let (cmd_tx, cmd_rx) = channel();
+            let slot: Arc<Mutex<Option<HostAuditSyncEntry>>> = Arc::new(Mutex::new(None));
+            sender.enqueue(
+                key.clone(),
+                Arc::clone(&log),
+                Some(slot),
+                None,
+                None,
+                &cmd_tx,
+                &alive,
+            );
+            senders.push(sender);
+            rxs.push(cmd_rx);
+        }
+
+        for rx in rxs {
+            let wire = match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Cmd::Broadcast(s)) => s,
+                Ok(_) => panic!("expected Cmd::Broadcast AuditSync frame"),
+                Err(err) => panic!("timed out waiting for Cmd::Broadcast AuditSync frame: {err}"),
+            };
+            let decoded: Msg = serde_json::from_str(&wire).expect("valid Msg JSON");
+            match decoded {
+                Msg::AuditSync { payload_b64, .. } => assert_eq!(payload_b64, expected_b64),
+                other => panic!("expected Msg::AuditSync, got {other:?}"),
+            }
+        }
+        for sender in senders {
+            sender.shutdown();
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while shared_audit_sync_tx_stats().1 < collected_before + 6
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (spawns_after, collected_after) = shared_audit_sync_tx_stats();
+        assert!(
+            spawns_after.saturating_sub(spawns_before) <= 1,
+            "6 rooms must share ONE process-wide cellan-audit-sync-tx worker (spawns delta = {})",
+            spawns_after.saturating_sub(spawns_before)
+        );
+        assert!(
+            collected_after >= collected_before + 6,
+            "shared audit sync tx worker must run per-job heap collection after every job"
+        );
     }
 }
 
