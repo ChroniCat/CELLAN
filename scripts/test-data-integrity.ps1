@@ -299,7 +299,22 @@ try {
         "xlsx::tests::mixed_cell_cf_and_table_add_preserves_table_parts_in_clean_shell_across_next_cf_and_note_save",
         "xlsx::delta::tests::mixed_cell_layout_and_cf_dv_edits_fold_in_single_pass_delta_both_stream_and_parallel",
         "xlsx::delta::tests::note_only_clean_shell_fast_path_raw_copies_unchanged_sheet_and_splices_legacy_drawing",
-        "xlsx::delta::tests::autosave_budget_prefers_pipelined_stream_patch_for_sparse_clean_sheet")
+        "xlsx::delta::tests::autosave_budget_prefers_pipelined_stream_patch_for_sparse_clean_sheet",
+        "axis_structural_sync::tests::stage2_axis_structural_direct_prepare_bit_for_bit_parity_comprehensive",
+        "axis_structural_sync::tests::stage2_axis_structural_parallel_formula_scan_parity",
+        "axis_structural_sync::tests::stage2_axis_structural_early_cap_bailout_delete_rows_and_cols",
+        "axis_structural_sync::tests::stage2_bounded_len_writer_exact_byte_count_parity",
+        "axis_structural_sync::tests::stage2_subtotal_prepare_metadata_diff_matches_reference_clone",
+        "store::wave5_storage_tests::or_shifted_bits_matches_bit_by_bit_oracle_across_all_boundaries",
+        "store::wave5_storage_tests::remap_axis_dict_lut_dense_skip_numbers_word_shift_and_styles_match_oracle",
+        "store::wave5_storage_tests::large_old_store_and_styles_off_thread_drop_releases_without_blocking",
+        "refs::cell_shift_tests::rewrite_with_zero_alloc_noop_and_exact_edge_cases",
+        "transform::prefilter_tests::formula_may_be_affected_from_ignores_strings_and_qualifiers_with_zero_false_negatives",
+        "sheet_ops::tests::parallel_sheet_rename_and_delete_preserve_quoted_escaped_3d_and_skip_unqualified_sheets",
+        "sync::tests::baseline_book_lazy_pending_structural_matches_eager_across_ops_reads_writes_and_sheet_ops",
+        "sync::tests::baseline_book_lazy_delete_row_intervals_and_subtotal_k100_batches_match_sequential",
+        "sync::tests::peer_apply_restores_and_lazy_baseline_lww_semantics",
+        "tx::tests::apply_remote_sort_batch_matches_cell_by_cell_replay_bit_for_bit")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -1181,7 +1196,15 @@ try {
         "net::integrity_tests::host_audit_sync_senders_share_single_process_worker_and_collect_heap_across_rooms",
         "recalc_sched::tests::poll_silent_recalc_preserves_guest_shared_cell_generation_and_guards_unconfirmed_local_edits",
         "recovery::tests::retire_skips_disk_syscalls_for_never_written_docs_and_cleans_written_or_adopted_drafts",
-        "recovery::panel::stagger_tests::tick_recovery_defers_live_guest_inflight_ack_and_inflight_host_autosave_with_fallbacks")
+        "recovery::panel::stagger_tests::tick_recovery_defers_live_guest_inflight_ack_and_inflight_host_autosave_with_fallbacks",
+        "net::cell_shift::shift_journal_tests::bounded_sha256_writer_matches_serde_to_vec_and_enforces_exact_wire_limits",
+        "net::cell_shift::shift_journal_tests::pre_encoded_room_tx_wire_lines_are_bit_identical_to_serde_msg",
+        "net::integrity_tests::host_state_and_delta_ops_share_cow_grid_with_nonempty_baseline_workbook",
+        "net::integrity_tests::host_lazy_baseline_snapshot_stream_and_tail_overflow_match_after_batch_shifts",
+        "cell_shift::track_d_tests::host_check_room_tx_axis_structural_cache_hit_and_invalidation_preserves_cas",
+        "cell_shift::track_d_tests::room_axis_structural_preserves_dep_graph_and_matches_full_recalc_across_formulas",
+        "data_reorder::track_d_sort_tests::styled_sort_broadcast_and_remote_apply_preserves_cells_styles_and_guest_receipt",
+        "net_sort::tests::sort_styles_palette_dedup_matches_flat_digest_and_compat_apis")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

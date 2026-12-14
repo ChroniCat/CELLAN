@@ -5374,10 +5374,7 @@ impl BaselineBook {
                     Some(cur)
                 };
                 let sh = &mut self.sheets[si];
-                let mut dummy_cleared = crate::model::CellJournal::default();
-                sh.cells_mut()
-                    .remap_axis(true, min_row_at, map_row, &mut dummy_cleared);
-                sh.styles.remap_axis(true, min_row_at, map_row);
+                sh.remap_cell_axis_no_journal(true, min_row_at, map_row);
                 if !sh.row_styles.is_empty() {
                     let moved: Vec<_> = sh
                         .row_styles
@@ -5403,10 +5400,7 @@ impl BaselineBook {
                     Some(cur)
                 };
                 let sh = &mut self.sheets[si];
-                let mut dummy_cleared = crate::model::CellJournal::default();
-                sh.cells_mut()
-                    .remap_axis(false, min_col_at, map_col, &mut dummy_cleared);
-                sh.styles.remap_axis(false, min_col_at, map_col);
+                sh.remap_cell_axis_no_journal(false, min_col_at, map_col);
                 if !sh.col_styles.is_empty() {
                     let moved: Vec<_> = sh
                         .col_styles
