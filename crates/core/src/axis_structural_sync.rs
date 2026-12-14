@@ -7,8 +7,10 @@
 //! inverse-shifting the post-op workbook and the pre-op workbook across all 16 `CoordParticipant`s
 //! plus `biff8_row_ops`. On million-row sheets, untouched shifted rows cost O(1) wire bytes.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,11 +28,12 @@ use crate::notes::{Note, ThreadedComment};
 use crate::page::PageSetup;
 use crate::pivot_sync::{MAX_PIVOT_MODELS_PER_BOOK, PortablePivotModel};
 use crate::protection::{ProtOp, ProtectedRange};
-use crate::refs::Axis;
+use crate::refs::{Axis, MappedShift};
 use crate::richtext::RichRun;
 use crate::sparkline::Sparkline;
+use crate::store::{CellView, ColSlab, PAGE_ROWS, StyleColumn};
 use crate::structural::{RowDeleteMap, Structural};
-use crate::style::CellStyle;
+use crate::style::{CellStyle, StyleTable};
 use crate::subtotal::{
     SubFn, SubtotalOpts, SubtotalReport, find_subtotal_summary_rows,
     try_remove_subtotal_workbook_plan, try_subtotal_workbook_opts_plan,
@@ -326,9 +329,49 @@ impl PortablePivotsUndo {
     }
 }
 
+/// Zero-allocation streaming JSON byte counter that aborts immediately once
+/// `limit` bytes are exceeded (avoids transient 6–48 MiB `Vec<u8>` allocations).
+struct BoundedLenWriter {
+    len: usize,
+    limit: usize,
+}
+
+impl BoundedLenWriter {
+    #[inline]
+    fn new(limit: usize) -> Self {
+        Self { len: 0, limit }
+    }
+}
+
+impl std::io::Write for BoundedLenWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.len.saturating_add(buf.len());
+        if next > self.limit {
+            self.len = next;
+            return Err(std::io::Error::other("wire limit exceeded"));
+        }
+        self.len = next;
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[inline]
+fn json_fits_limit<T: Serialize>(value: &T, limit: usize) -> bool {
+    let mut writer = BoundedLenWriter::new(limit);
+    serde_json::to_writer(&mut writer, value).is_ok() && writer.len <= limit
+}
+
 struct StylePaletteBuilder {
     palette: Vec<(CellStyle, StyleExtras)>,
     index: HashMap<(u64, bool), Vec<u16>>,
+    sid_cache_table: Option<*const StyleTable>,
+    sid_cache: HashMap<u16, u16>,
 }
 
 impl StylePaletteBuilder {
@@ -336,10 +379,21 @@ impl StylePaletteBuilder {
         Self {
             palette: Vec::new(),
             index: HashMap::new(),
+            sid_cache_table: None,
+            sid_cache: HashMap::new(),
         }
     }
 
     fn intern(&mut self, wb: &Workbook, sid: u16) -> Option<u16> {
+        let table_ptr = &wb.styles as *const StyleTable;
+        if self.sid_cache_table == Some(table_ptr) {
+            if let Some(&cached) = self.sid_cache.get(&sid) {
+                return Some(cached);
+            }
+        } else {
+            self.sid_cache.clear();
+            self.sid_cache_table = Some(table_ptr);
+        }
         let st = wb.styles.get(sid).clone();
         let ex = StyleExtras::read(wb, sid);
         let key = (crate::sync::cell_style_hash(&st), ex.quote);
@@ -347,6 +401,7 @@ impl StylePaletteBuilder {
             for &id in bucket {
                 let (pst, pex) = &self.palette[id as usize];
                 if *pst == st && *pex == ex {
+                    self.sid_cache.insert(sid, id);
                     return Some(id);
                 }
             }
@@ -354,6 +409,7 @@ impl StylePaletteBuilder {
         let id = u16::try_from(self.palette.len()).ok()?;
         self.palette.push((st, ex));
         self.index.entry(key).or_default().push(id);
+        self.sid_cache.insert(sid, id);
         Some(id)
     }
 
@@ -740,6 +796,18 @@ impl PortableStructuralUndoDelta {
             }
         }
 
+        Self::capture_metadata(sheet, before, reconstructed, palette, too_large_err, &mut out)?;
+        Ok(out)
+    }
+
+    fn capture_metadata(
+        sheet: usize,
+        before: &Workbook,
+        reconstructed: &Workbook,
+        palette: &mut StylePaletteBuilder,
+        too_large_err: &'static str,
+        out: &mut Self,
+    ) -> Result<(), String> {
         let b_sh = &before.sheets[sheet];
         let r_sh = &reconstructed.sheets[sheet];
 
@@ -1010,7 +1078,7 @@ impl PortableStructuralUndoDelta {
             out.biff8_row_ops = Some(before.biff8_row_ops.clone());
         }
 
-        Ok(out)
+        Ok(())
     }
 
     fn wire_valid(&self, sheet_count: usize, palette_len: usize) -> bool {
@@ -1606,12 +1674,836 @@ pub struct AxisStructuralPatch {
     pub undo: PortableStructuralUndoDelta,
 }
 
+#[inline]
+fn page_row_range_mask(lo: u32, hi: u32) -> [u64; 4] {
+    debug_assert!(lo <= hi && hi < PAGE_ROWS);
+    let mut m = [0u64; 4];
+    let sw = (lo / 64) as usize;
+    let ew = (hi / 64) as usize;
+    let lo_mask = !0u64 << (lo % 64);
+    let hb = hi % 64;
+    let hi_mask = if hb == 63 { !0u64 } else { (1u64 << (hb + 1)) - 1 };
+    if sw == ew {
+        m[sw] = lo_mask & hi_mask;
+    } else {
+        m[sw] = lo_mask;
+        for word in &mut m[(sw + 1)..ew] {
+            *word = !0u64;
+        }
+        m[ew] = hi_mask;
+    }
+    m
+}
+
+/// Zero-allocation O(deleted_pages) exact union count of occupied cells and explicit styles
+/// in `drect`, aborting as soon as `cap` is exceeded (eliminates wasted double-remaps on
+/// oversized `DeleteRows`/`DeleteCols` operations).
+fn deleted_slice_union_exceeds_cap(sh: &Sheet, drect: Rect, cap: usize) -> bool {
+    let (r1, c1, r2, c2) = drect;
+    if r1 > r2 || c1 > c2 {
+        return false;
+    }
+    let p1 = r1 / PAGE_ROWS;
+    let p2 = r2 / PAGE_ROWS;
+    let mut c_pages = sh.cells().iter_pages_in(p1, p2).peekable();
+    let mut s_pages = sh.styles.iter_pages_in(p1, p2).peekable();
+    let mut total = 0usize;
+    loop {
+        let (pi, cpage, spage) = match (c_pages.peek().copied(), s_pages.peek().copied()) {
+            (Some((cp, cpg)), Some((sp, spg))) => match cp.cmp(&sp) {
+                std::cmp::Ordering::Less => {
+                    c_pages.next();
+                    (cp, Some(cpg), None)
+                }
+                std::cmp::Ordering::Greater => {
+                    s_pages.next();
+                    (sp, None, Some(spg))
+                }
+                std::cmp::Ordering::Equal => {
+                    c_pages.next();
+                    s_pages.next();
+                    (cp, Some(cpg), Some(spg))
+                }
+            },
+            (Some((cp, cpg)), None) => {
+                c_pages.next();
+                (cp, Some(cpg), None)
+            }
+            (None, Some((sp, spg))) => {
+                s_pages.next();
+                (sp, None, Some(spg))
+            }
+            (None, None) => break,
+        };
+        let base = pi * PAGE_ROWS;
+        let lo = r1.saturating_sub(base);
+        let hi = (r2 - base).min(PAGE_ROWS - 1);
+        let m = page_row_range_mask(lo, hi);
+        let mut c_cols = cpage
+            .map(|p| p.cols.iter_entries_in(c1, c2))
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut s_cols = spage
+            .map(|p| p.cols.iter_entries_in(c1, c2))
+            .into_iter()
+            .flatten()
+            .peekable();
+        loop {
+            let (cm, sm) = match (c_cols.peek().copied(), s_cols.peek().copied()) {
+                (Some((cc, cs)), Some((sc, ss))) => match cc.cmp(&sc) {
+                    std::cmp::Ordering::Less => {
+                        c_cols.next();
+                        (cs.row_mask(), [0; 4])
+                    }
+                    std::cmp::Ordering::Greater => {
+                        s_cols.next();
+                        ([0; 4], ss.row_mask())
+                    }
+                    std::cmp::Ordering::Equal => {
+                        c_cols.next();
+                        s_cols.next();
+                        (cs.row_mask(), ss.row_mask())
+                    }
+                },
+                (Some((_, cs)), None) => {
+                    c_cols.next();
+                    (cs.row_mask(), [0; 4])
+                }
+                (None, Some((_, ss))) => {
+                    s_cols.next();
+                    ([0; 4], ss.row_mask())
+                }
+                (None, None) => break,
+            };
+            let cnt = (((cm[0] | sm[0]) & m[0]).count_ones()
+                + ((cm[1] | sm[1]) & m[1]).count_ones()
+                + ((cm[2] | sm[2]) & m[2]).count_ones()
+                + ((cm[3] | sm[3]) & m[3]).count_ones()) as usize;
+            total = total.saturating_add(cnt);
+            if total > cap {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True only when `apply_structural_wb` (forward or inverse) may invoke cell-reading
+/// filter re-evaluation (`filtered_rows` via `refresh_table_filter_rows` or
+/// `reapply_sheet_filters`), requiring the 2-pass reference fallback for exact `hidden_rows`.
+fn needs_cell_eval_for_filters(sh: &Sheet, op: &Structural) -> bool {
+    if !sh.filters().any(|f| f.has_any_active()) {
+        return false;
+    }
+    if !sh.tables.is_empty() || sh.tables_dirty {
+        return true;
+    }
+    matches!(
+        *op,
+        Structural::DeleteCols { at, n }
+            if sh.ordinary_filter().is_some_and(|f| {
+                (at..at.saturating_add(n).min(MAX_COLS)).any(|col| f.has_col(col))
+            })
+    )
+}
+
+/// Build a tiny cell-less, style-less metadata shell carrying all 15 non-cell
+/// `CoordParticipant` subsystems (plus `biff8_source`/`biff8_row_ops` and `pivot_shifts`)
+/// so forward + inverse structural dry-runs complete in sub-millisecond time with exact parity.
+fn build_metadata_shell_workbook(wb: &Workbook, sheet: usize) -> Workbook {
+    let mut shell = Workbook {
+        names: wb.names.clone(),
+        sources: wb.sources.clone(),
+        pivots: wb.pivots.clone(),
+        external_pivots: wb.external_pivots.clone(),
+        pivots_removed_parts: wb.pivots_removed_parts.clone(),
+        pivot_shifts: wb.pivot_shifts.clone(),
+        pivot_calc_fields: wb.pivot_calc_fields.clone(),
+        biff8_source: wb.biff8_source,
+        biff8_row_ops: wb.biff8_row_ops.clone(),
+        date_system: wb.date_system,
+        sheets: Vec::with_capacity(wb.sheets.len()),
+        ..Default::default()
+    };
+    for (si, src) in wb.sheets.iter().enumerate() {
+        let mut dst = Sheet::new(src.name.clone());
+        dst.identity = src.identity;
+        dst.hyperlinks = src.hyperlinks.clone();
+        dst.cf = src.cf.clone();
+        dst.dv = src.dv.clone();
+        dst.sparklines = src.sparklines.clone();
+        dst.charts = src.charts.clone();
+        dst.tables = src.tables.clone();
+        if si == sheet {
+            dst.notes = src.notes.clone();
+            dst.threads = src.threads.clone();
+            dst.rich = src.rich.clone();
+            dst.ignored_errors = src.ignored_errors.clone();
+            dst.declared_dynamic_formulas = src.declared_dynamic_formulas.clone();
+            dst.spilled = src.spilled.clone();
+            dst.spill_shapes = src.spill_shapes.clone();
+            dst.rows = src.rows.clone();
+            dst.cols = src.cols.clone();
+            dst.row_styles = src.row_styles.clone();
+            dst.col_styles = src.col_styles.clone();
+            dst.hidden_rows = src.hidden_rows.clone();
+            dst.hidden_rows_user = src.hidden_rows_user.clone();
+            dst.hidden_cols = src.hidden_cols.clone();
+            dst.row_levels = src.row_levels.clone();
+            dst.col_levels = src.col_levels.clone();
+            dst.outline_summary_below = src.outline_summary_below;
+            dst.merges = src.merges.clone();
+            dst.filter = src.filter.clone();
+            dst.tables_dirty = src.tables_dirty;
+            dst.filter_dirty = src.filter_dirty;
+            dst.freeze = src.freeze;
+            dst.page = src.page.clone();
+            dst.arrays = src.arrays.clone();
+            dst.scenarios = src.scenarios.clone();
+            dst.scenario_settings = src.scenario_settings.clone();
+            dst.protected_ranges = src.protected_ranges.clone();
+            dst.pictures = src.pictures.clone();
+            dst.textboxes = src.textboxes.clone();
+            dst.foreign_anchors = src.foreign_anchors.clone();
+            dst.display_shapes = src.display_shapes.clone();
+        }
+        shell.sheets.push(dst);
+    }
+    shell
+}
+
+#[inline]
+fn shift_value_from_view(view: Option<CellView<'_>>, is_spilled: bool) -> ShiftValue {
+    if is_spilled {
+        return ShiftValue {
+            value: ValueWire::Empty,
+            formula: None,
+        };
+    }
+    match view {
+        None => ShiftValue {
+            value: ValueWire::Empty,
+            formula: None,
+        },
+        Some(CellView::Number(n)) => ShiftValue {
+            value: ValueWire::Number(n),
+            formula: None,
+        },
+        Some(CellView::Value(v)) => ShiftValue {
+            value: v.into(),
+            formula: None,
+        },
+        Some(CellView::Cell(c)) => {
+            let formula = c.formula.as_deref().map(str::to_owned);
+            let value = if formula.is_some() {
+                ValueWire::Empty
+            } else {
+                (&c.value).into()
+            };
+            ShiftValue { value, formula }
+        }
+    }
+}
+
+#[inline]
+fn is_ref_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80
+}
+
+/// Conservative zero-alloc O(|formula|) pre-filter: returns `false` ONLY when it is
+/// mathematically guaranteed that `rewrite_inv(rewrite_fwd(formula)) == formula` under
+/// `op` and `biff8`. Any non-canonical spelling (lowercase ref, leading-zero digits,
+/// reversed range across `:`), grid overflow/clamp boundary, BIFF8 65536 pin boundary,
+/// deleted-band coordinate, or unclosed quote/bracket returns `true` to run exact `fwd`+`inv`.
+fn formula_may_fail_roundtrip(formula: &str, op: &Structural, biff8: bool) -> bool {
+    let b = formula.as_bytes();
+    let len = b.len();
+    match *op {
+        Structural::InsertRows { .. } | Structural::DeleteRows { .. } => {
+            let (lo_1based, hi_1based, biff8_pin) = match *op {
+                Structural::InsertRows { n, .. } => (
+                    u64::from(MAX_ROWS - n) + 1,
+                    u64::MAX,
+                    biff8.then_some((65_536u64, 65_536u64)),
+                ),
+                Structural::DeleteRows { at, n } => (
+                    u64::from(at) + 1,
+                    u64::from(at) + u64::from(n),
+                    biff8.then_some((65_536u64, 65_536u64 + u64::from(n))),
+                ),
+                _ => unreachable!(),
+            };
+            let mut i = 0usize;
+            let mut saw_colon = false;
+            let mut prev_num: Option<u64> = None;
+            while i < len {
+                let ch = b[i];
+                if ch == b'"' {
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        if b[i] == b'"' {
+                            if b.get(i + 1) == Some(&b'"') {
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return true;
+                    }
+                    continue;
+                }
+                if ch == b'\'' {
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        if b[i] == b'\'' {
+                            if b.get(i + 1) == Some(&b'\'') {
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return true;
+                    }
+                    if b.get(i) == Some(&b'!') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if ch == b'[' {
+                    let mut depth = 0usize;
+                    while i < len {
+                        match b[i] {
+                            b'[' => depth += 1,
+                            b']' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    if depth != 0 {
+                        return true;
+                    }
+                    continue;
+                }
+                if (ch.is_ascii_alphabetic() || ch >= 0x80)
+                    && (i == 0 || !is_ref_ident_byte(b[i - 1]))
+                {
+                    let mut j = i;
+                    while j < len && is_ref_ident_byte(b[j]) {
+                        j += 1;
+                    }
+                    if b.get(j) == Some(&b'!') {
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                if ch.is_ascii_lowercase() {
+                    return true;
+                }
+                if ch == b':' {
+                    saw_colon = true;
+                    i += 1;
+                    continue;
+                }
+                if ch.is_ascii_digit() {
+                    let start = i;
+                    let mut val = 0u64;
+                    while i < len && b[i].is_ascii_digit() {
+                        val = val.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
+                        i += 1;
+                    }
+                    if i - start > 1 && b[start] == b'0' {
+                        return true;
+                    }
+                    if val >= lo_1based && val <= hi_1based {
+                        return true;
+                    }
+                    if let Some((plo, phi)) = biff8_pin
+                        && val >= plo
+                        && val <= phi
+                    {
+                        return true;
+                    }
+                    if saw_colon {
+                        if prev_num.is_some_and(|p| p > val) {
+                            return true;
+                        }
+                        saw_colon = false;
+                    }
+                    prev_num = Some(val);
+                    continue;
+                }
+                i += 1;
+            }
+            false
+        }
+        Structural::InsertCols { .. } | Structural::DeleteCols { .. } => {
+            let (lo_0based, hi_0based) = match *op {
+                Structural::InsertCols { n, .. } => (MAX_COLS - n, u32::MAX),
+                Structural::DeleteCols { at, n } => (at, at.saturating_add(n).saturating_sub(1)),
+                _ => unreachable!(),
+            };
+            let mut i = 0usize;
+            let mut saw_colon = false;
+            let mut prev_col: Option<u32> = None;
+            while i < len {
+                let ch = b[i];
+                if ch == b'"' {
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        if b[i] == b'"' {
+                            if b.get(i + 1) == Some(&b'"') {
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return true;
+                    }
+                    continue;
+                }
+                if ch == b'\'' {
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        if b[i] == b'\'' {
+                            if b.get(i + 1) == Some(&b'\'') {
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return true;
+                    }
+                    if b.get(i) == Some(&b'!') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if ch == b'[' {
+                    let mut depth = 0usize;
+                    while i < len {
+                        match b[i] {
+                            b'[' => depth += 1,
+                            b']' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    if depth != 0 {
+                        return true;
+                    }
+                    continue;
+                }
+                if (ch.is_ascii_alphabetic() || ch >= 0x80)
+                    && (i == 0 || !is_ref_ident_byte(b[i - 1]))
+                {
+                    let mut j = i;
+                    while j < len && is_ref_ident_byte(b[j]) {
+                        j += 1;
+                    }
+                    if b.get(j) == Some(&b'!') {
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                if ch.is_ascii_lowercase() {
+                    return true;
+                }
+                if ch == b':' {
+                    saw_colon = true;
+                    i += 1;
+                    continue;
+                }
+                if ch.is_ascii_digit() {
+                    let start = i;
+                    while i < len && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i - start > 1 && b[start] == b'0' {
+                        return true;
+                    }
+                    continue;
+                }
+                if ch.is_ascii_uppercase() {
+                    let start = i;
+                    let mut col = 0u32;
+                    while i < len && b[i].is_ascii_uppercase() {
+                        col = col
+                            .saturating_mul(26)
+                            .saturating_add((b[i] - b'A') as u32 + 1);
+                        i += 1;
+                    }
+                    let span = i - start;
+                    if span <= 3 && col > 0 && col <= MAX_COLS && b.get(i) != Some(&b'(') {
+                        let c0 = col - 1;
+                        if c0 >= lo_0based && c0 <= hi_0based {
+                            return true;
+                        }
+                        if saw_colon {
+                            if prev_col.is_some_and(|p| p > c0) {
+                                return true;
+                            }
+                            saw_colon = false;
+                        }
+                        prev_col = Some(c0);
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            false
+        }
+    }
+}
+
+/// Read-only parallel scan over ONLY `may_have_formula` pages of `sh` returning every
+/// surviving formula cell `(CellRef, before_formula, after_formula)` where
+/// `rewrite_inv(rewrite_fwd(before_formula)) != before_formula`, sorted by `CellRef`.
+fn scan_sheet_non_roundtripping_formulas(
+    sh: &Sheet,
+    is_target_sheet: bool,
+    target_name: &str,
+    op: &Structural,
+    inv_op: &Structural,
+    biff8: bool,
+    hit_cap: usize,
+) -> Result<Vec<(CellRef, String, String)>, String> {
+    let foreign_sheet =
+        (!sh.name.eq_ignore_ascii_case(target_name)).then_some(target_name);
+    let candidate_pages: Vec<(u32, &Arc<crate::store::Page>)> = sh
+        .cells()
+        .iter_pages()
+        .filter(|(_, p)| {
+            p.may_have_formula && (foreign_sheet.is_none() || p.may_have_qualified_formula)
+        })
+        .filter(|&(pi, _)| {
+            if let (true, Structural::DeleteRows { at, n }) = (is_target_sheet, op) {
+                let base = pi * PAGE_ROWS;
+                let end_excl = base + PAGE_ROWS;
+                !(base >= *at && end_excl <= at.saturating_add(*n))
+            } else {
+                true
+            }
+        })
+        .collect();
+    if candidate_pages.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let quoted_foreign = foreign_sheet.map(|name| format!("'{}'", name.replace('\'', "''")));
+    let matches_foreign = |formula: &str| -> bool {
+        let Some(sheet_name) = foreign_sheet else {
+            return true;
+        };
+        let quoted = quoted_foreign.as_deref().unwrap();
+        formula.match_indices('!').any(|(end, _)| {
+            [sheet_name.as_bytes(), quoted.as_bytes()]
+                .iter()
+                .any(|name| {
+                    end >= name.len()
+                        && formula.as_bytes()[end - name.len()..end].eq_ignore_ascii_case(name)
+                })
+        })
+    };
+
+    let mut fwd_shift = op.reference_shift();
+    fwd_shift.target_sheet = target_name.to_owned();
+    fwd_shift.own_sheet = sh.name.clone();
+    let mut inv_shift = inv_op.reference_shift();
+    inv_shift.target_sheet = target_name.to_owned();
+    inv_shift.own_sheet = sh.name.clone();
+    let fwd_ms = MappedShift {
+        shift: &fwd_shift,
+        insertions: &[],
+    };
+    let inv_ms = MappedShift {
+        shift: &inv_shift,
+        insertions: &[],
+    };
+    let axis = fwd_shift.axis;
+    let at = fwd_shift.at;
+    let has_spilled = !sh.spilled.is_empty();
+
+    let scan_page = |pi: u32,
+                     page: &crate::store::Page,
+                     out: &mut Vec<(CellRef, String, String)>,
+                     hit_counter: &AtomicUsize,
+                     overflowed: &AtomicBool| {
+        if overflowed.load(Ordering::Relaxed) {
+            return;
+        }
+        for (key, cell) in page.formula_cells(pi) {
+            if is_target_sheet {
+                match *op {
+                    Structural::DeleteRows { at, n }
+                        if key.row >= at && key.row < at.saturating_add(n) =>
+                    {
+                        continue;
+                    }
+                    Structural::DeleteCols { at, n }
+                        if key.col >= at && key.col < at.saturating_add(n) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(old) = cell.formula.as_deref() else {
+                continue;
+            };
+            if foreign_sheet.is_some() && (!old.contains('!') || !matches_foreign(old)) {
+                continue;
+            }
+            if !formula_may_fail_roundtrip(old, op, biff8) {
+                continue;
+            }
+            if !crate::transform::formula_may_be_affected_from(old, axis, at) {
+                continue;
+            }
+            let new = crate::refs::rewrite_mapped_cell_for_source(old, &fwd_ms, biff8);
+            let recon = if foreign_sheet.is_some()
+                && (!new.contains('!') || !matches_foreign(&new))
+            {
+                new.clone()
+            } else if !crate::transform::formula_may_be_affected_from(&new, axis, at) {
+                new.clone()
+            } else {
+                crate::refs::rewrite_mapped_cell_for_source(&new, &inv_ms, biff8)
+            };
+            if recon != old {
+                if has_spilled && sh.spilled.contains(&key) {
+                    continue;
+                }
+                if hit_counter.fetch_add(1, Ordering::Relaxed) >= hit_cap {
+                    overflowed.store(true, Ordering::Relaxed);
+                    return;
+                }
+                out.push((key, old.to_owned(), new));
+            }
+        }
+    };
+
+    let hit_counter = AtomicUsize::new(0);
+    let overflowed = AtomicBool::new(false);
+    let mut hits: Vec<(CellRef, String, String)>;
+    if candidate_pages.len() < 32 {
+        hits = Vec::new();
+        for &(pi, page) in &candidate_pages {
+            scan_page(pi, page, &mut hits, &hit_counter, &overflowed);
+            if overflowed.load(Ordering::Relaxed) {
+                return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+            }
+        }
+    } else {
+        const CHUNK: usize = 16;
+        let workers = crate::formula::pool::max_workers()
+            .min(candidate_pages.len().div_ceil(CHUNK))
+            .max(1);
+        let next_idx = AtomicUsize::new(0);
+        let per_worker: Vec<std::sync::Mutex<Vec<(CellRef, String, String)>>> =
+            (0..workers).map(|_| Default::default()).collect();
+        crate::formula::pool::run_parallel(workers, |tid| {
+            let mut local = Vec::new();
+            loop {
+                if overflowed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let start = next_idx.fetch_add(CHUNK, Ordering::Relaxed);
+                if start >= candidate_pages.len() {
+                    break;
+                }
+                let end = (start + CHUNK).min(candidate_pages.len());
+                for &(pi, page) in &candidate_pages[start..end] {
+                    scan_page(pi, page, &mut local, &hit_counter, &overflowed);
+                    if overflowed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+            if !local.is_empty() {
+                let mut guard = per_worker[tid].lock().unwrap_or_else(|e| e.into_inner());
+                *guard = local;
+            }
+        });
+        if overflowed.load(Ordering::Relaxed) {
+            return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+        }
+        let total: usize = per_worker
+            .iter()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum();
+        hits = Vec::with_capacity(total);
+        for m in per_worker {
+            let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
+            hits.append(&mut *guard);
+        }
+    }
+    hits.sort_unstable_by_key(|(k, _, _)| *k);
+    Ok(hits)
+}
+
+/// For `DeleteRows { at, n }`, compute the exact cells & explicit styles that inverse
+/// `InsertRows { at, n }` will auto-fill into `[at, at + n)` from post-delete tables.
+fn compute_recon_table_fills_for_delete_rows(
+    before_sh: &Sheet,
+    after_shell_sh: &Sheet,
+    at: u32,
+    n: u32,
+    biff8: bool,
+) -> BTreeMap<(u32, u32), (String, Option<u16>)> {
+    if after_shell_sh.tables.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut fwd_shift = (Structural::DeleteRows { at, n }).reference_shift();
+    fwd_shift.own_sheet = before_sh.name.clone();
+    fwd_shift.target_sheet = before_sh.name.clone();
+    let fwd_ms = MappedShift {
+        shift: &fwd_shift,
+        insertions: &[],
+    };
+    let fills = after_shell_sh.capture_table_row_fills_with_templates(at, n, &[], |src_after, col| {
+        let orig_source = if src_after < at {
+            src_after
+        } else {
+            src_after.saturating_add(n)
+        };
+        let formula = before_sh.formula_of(orig_source, col).map(|f| {
+            if crate::transform::formula_may_be_affected_from(f, Axis::Row, at) {
+                Cow::Owned(crate::refs::rewrite_mapped_cell_for_source(f, &fwd_ms, biff8))
+            } else {
+                Cow::Borrowed(f)
+            }
+        });
+        let style = before_sh.explicit_style_of(orig_source, col);
+        (formula, style)
+    });
+    let mut out: BTreeMap<(u32, u32), (String, Option<u16>)> = BTreeMap::new();
+    for f in fills {
+        let entry = out
+            .entry((f.row, f.col))
+            .or_insert_with(|| (String::new(), None));
+        entry.0 = f.formula.to_string();
+        if let Some(sid) = f.style {
+            entry.1 = (sid != 0 || after_shell_sh.col_styles.contains_key(&f.col)).then_some(sid);
+        }
+    }
+    out
+}
+
+/// Apply `delete_intervals` then `insert_positions` directly to `row_levels` and
+/// `page.row_breaks` metadata (eliminates cloning & double-remapping a 3rd full `Workbook`
+/// in `SubtotalPatch::prepare`).
+fn shift_subtotal_levels_and_breaks_metadata(
+    sh: &Sheet,
+    delete_intervals: &[(u32, u32)],
+    insert_positions: &[u32],
+) -> (HashMap<u32, u8>, Vec<u32>) {
+    let mut row_levels = sh.row_levels.clone();
+    let mut row_breaks = sh.page.row_breaks.clone();
+
+    if let Some(del_map) = RowDeleteMap::from_intervals(delete_intervals) {
+        let min_at = del_map.min_at();
+        if !row_levels.is_empty() && row_levels.keys().any(|&r| r >= min_at) {
+            row_levels = std::mem::take(&mut row_levels)
+                .into_iter()
+                .filter_map(|(r, lv)| (r < MAX_ROWS).then(|| del_map.map(r).map(|nr| (nr, lv)))?)
+                .collect();
+        }
+        if !row_breaks.is_empty() {
+            let next: Vec<u32> = row_breaks
+                .iter()
+                .filter_map(|&b| (b < MAX_ROWS).then(|| del_map.map(b))?)
+                .filter(|&b| b > 0)
+                .collect();
+            if next != row_breaks {
+                row_breaks = next;
+                row_breaks.sort_unstable();
+                row_breaks.dedup();
+            }
+        }
+    }
+
+    if let Some(&min_at) = insert_positions.first() {
+        if !row_levels.is_empty() && row_levels.keys().any(|&pos| pos >= min_at) {
+            row_levels = std::mem::take(&mut row_levels)
+                .into_iter()
+                .filter_map(|(pos, lv)| {
+                    if pos >= MAX_ROWS {
+                        return None;
+                    }
+                    let delta = insert_positions.partition_point(|&p| p <= pos) as u32;
+                    let np = pos.checked_add(delta).filter(|&v| v < MAX_ROWS)?;
+                    Some((np, lv))
+                })
+                .collect();
+        }
+        if !row_breaks.is_empty() {
+            let next: Vec<u32> = row_breaks
+                .iter()
+                .filter_map(|&b| {
+                    if b >= MAX_ROWS {
+                        return None;
+                    }
+                    let delta = insert_positions.partition_point(|&p| p <= b) as u32;
+                    b.checked_add(delta).filter(|&v| v < MAX_ROWS)
+                })
+                .filter(|&b| b > 0)
+                .collect();
+            if next != row_breaks {
+                row_breaks = next;
+                row_breaks.sort_unstable();
+                row_breaks.dedup();
+            }
+        }
+    }
+
+    (row_levels, row_breaks)
+}
+
 impl AxisStructuralPatch {
     pub fn is_payload_too_large_error(err: &str) -> bool {
         err == AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR
     }
 
     /// Prepare a validated, reversible `AxisStructuralPatch` for `op` on `wb.sheets[sheet]`.
+    ///
+    /// Uses direct O(touched) preparation:
+    /// 1. Early zero-alloc `O(deleted_pages)` cap check BEFORE any clone or remap;
+    /// 2. Direct `capture_table_row_fills` for `InsertRows` `forward_cells` (empty for `InsertCols`);
+    /// 3. Direct `deleted_rect` cell/style harvest + single read-only parallel formula scan over
+    ///    `may_have_formula` pages testing `inv(fwd(f)) != f`;
+    /// 4. Sub-ms cell-less/style-less metadata-shell dry-run for all other 15 `CoordParticipant`s;
+    /// 5. Clean 2-pass fallback ONLY when active filter re-evaluation reads cell values.
     pub fn prepare(wb: &Workbook, sheet: usize, op: Structural) -> Result<Self, String> {
         if !valid_structural_op(&op) {
             return Err("无效的行列增删参数".into());
@@ -1627,7 +2519,463 @@ impl AxisStructuralPatch {
             return Err(err.message().to_string());
         }
 
-        // Dry-run forward (`after`) and inverse (`reconstructed`) on CoW clones.
+        let deleted_rect = match op {
+            Structural::DeleteRows { at, n } => Some((at, 0, at + n - 1, MAX_COLS - 1)),
+            Structural::DeleteCols { at, n } => Some((0, at, MAX_ROWS - 1, at + n - 1)),
+            Structural::InsertRows { .. } | Structural::InsertCols { .. } => None,
+        };
+        if let Some(drect) = deleted_rect
+            && deleted_slice_union_exceeds_cap(sh, drect, MAX_STRUCTURAL_UNDO_CELLS)
+        {
+            return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+        }
+
+        if needs_cell_eval_for_filters(sh, &op) {
+            return Self::prepare_two_pass_after_preflight(wb, sheet, op, deleted_rect);
+        }
+
+        let inv_op = invert_structural(&op);
+        // Sub-ms forward+inverse dry-run on a cell-less, style-less metadata shell for all 15
+        // non-cell CoordParticipants + pivot_shifts + biff8_row_ops.
+        let mut shell_after = build_metadata_shell_workbook(wb, sheet);
+        crate::structural::apply_structural_wb_metadata_only(&mut shell_after, sheet, &op);
+        let mut shell_recon = shell_after.clone();
+        crate::structural::apply_structural_wb_metadata_only(&mut shell_recon, sheet, &inv_op);
+
+        let mut palette = StylePaletteBuilder::new();
+        let mut forward_cells = Vec::new();
+        if let Structural::InsertRows { at, n } = op
+            && !sh.tables.is_empty()
+        {
+            let fills = sh.capture_table_row_fills_direct(at, n);
+            if !fills.is_empty() {
+                let mut merged: BTreeMap<(u32, u32), (Arc<str>, Option<u16>)> = BTreeMap::new();
+                for f in fills {
+                    let entry = merged
+                        .entry((f.row, f.col))
+                        .or_insert_with(|| (Arc::from(""), None));
+                    entry.0 = f.formula;
+                    if let Some(id) = f.style {
+                        entry.1 = (id != 0 || sh.col_styles.contains_key(&f.col)).then_some(id);
+                    }
+                }
+                if merged.len() > MAX_STRUCTURAL_UNDO_CELLS {
+                    return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+                }
+                forward_cells.reserve(merged.len());
+                for ((r, c), (formula_arc, sid)) in merged {
+                    let style_idx = match sid {
+                        Some(id) => Some(
+                            palette
+                                .intern(wb, id)
+                                .ok_or_else(|| AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.to_string())?,
+                        ),
+                        None => None,
+                    };
+                    forward_cells.push(PortableAxisCell {
+                        sheet,
+                        row: r,
+                        col: c,
+                        value: ShiftValue {
+                            value: ValueWire::Empty,
+                            formula: Some(formula_arc.to_string()),
+                        },
+                        style_idx,
+                        changes_input: true,
+                    });
+                }
+            }
+        }
+
+        let mut undo = PortableStructuralUndoDelta::default();
+        let target_name = sh.name.as_str();
+        let biff8 = wb.biff8_source.is_some();
+
+        for (si, b_sh) in wb.sheets.iter().enumerate() {
+            let prior_restored = undo.restored_cells.len();
+            let remaining_cap = MAX_STRUCTURAL_UNDO_CELLS.saturating_sub(prior_restored);
+            let formula_hits = scan_sheet_non_roundtripping_formulas(
+                b_sh,
+                si == sheet,
+                target_name,
+                &op,
+                &inv_op,
+                biff8,
+                remaining_cap,
+            )?;
+
+            let emit_formula_hit = |key: CellRef,
+                                        old_f: String,
+                                        after_f: String,
+                                        palette: &mut StylePaletteBuilder,
+                                        undo: &mut PortableStructuralUndoDelta|
+             -> Result<(), String> {
+                let b_val = ShiftValue {
+                    value: ValueWire::Empty,
+                    formula: Some(old_f),
+                };
+                let style_idx = match b_sh.explicit_style_of(key.row, key.col) {
+                    Some(sid) => Some(
+                        palette
+                            .intern(wb, sid)
+                            .ok_or_else(|| AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.to_string())?,
+                    ),
+                    None => None,
+                };
+                let after_pos = if si == sheet {
+                    crate::sync::shift_structural_coord(key.row, key.col, &op)
+                } else {
+                    Some((key.row, key.col))
+                };
+                if let Some((ar, ac)) = after_pos {
+                    undo.formula_guards.push(FormulaGuard {
+                        sheet: si,
+                        before_row: key.row,
+                        before_col: key.col,
+                        after_row: ar,
+                        after_col: ac,
+                        before: b_val.clone(),
+                        after: ShiftValue {
+                            value: ValueWire::Empty,
+                            formula: Some(after_f),
+                        },
+                    });
+                }
+                undo.restored_cells.push(PortableAxisCell {
+                    sheet: si,
+                    row: key.row,
+                    col: key.col,
+                    value: b_val,
+                    style_idx,
+                    changes_input: true,
+                });
+                if undo.restored_cells.len() > MAX_STRUCTURAL_UNDO_CELLS {
+                    return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+                }
+                Ok(())
+            };
+
+            if si == sheet
+                && let Some(drect) = deleted_rect
+            {
+                let recon_table_fills = match op {
+                    Structural::DeleteRows { at, n } => compute_recon_table_fills_for_delete_rows(
+                        b_sh,
+                        &shell_after.sheets[sheet],
+                        at,
+                        n,
+                        biff8,
+                    ),
+                    _ => BTreeMap::new(),
+                };
+                let mut f_iter = formula_hits.into_iter().peekable();
+                let mut fill_iter = recon_table_fills.into_iter().peekable();
+                let mut sheet_touched = 0usize;
+                let has_spilled = !b_sh.spilled.is_empty();
+
+                let mut emit_deleted = |key: CellRef,
+                                        b_val: ShiftValue,
+                                        b_sid: Option<u16>,
+                                        recon_fill: Option<(String, Option<u16>)>,
+                                        f_iter: &mut std::iter::Peekable<
+                                            std::vec::IntoIter<(CellRef, String, String)>,
+                                        >,
+                                        palette: &mut StylePaletteBuilder,
+                                        undo: &mut PortableStructuralUndoDelta|
+                 -> Result<(), String> {
+                    while let Some(&(fk, _, _)) = f_iter.peek() {
+                        if fk < key {
+                            let (k, old_f, after_f) = f_iter.next().unwrap();
+                            sheet_touched += 1;
+                            if prior_restored.saturating_add(sheet_touched)
+                                > MAX_STRUCTURAL_UNDO_CELLS
+                            {
+                                return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+                            }
+                            emit_formula_hit(k, old_f, after_f, palette, undo)?;
+                        } else {
+                            break;
+                        }
+                    }
+                    sheet_touched += 1;
+                    if prior_restored.saturating_add(sheet_touched) > MAX_STRUCTURAL_UNDO_CELLS {
+                        return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+                    }
+                    let (r_val, r_sid) = match recon_fill {
+                        Some((r_formula, r_sid)) => (
+                            ShiftValue {
+                                value: ValueWire::Empty,
+                                formula: Some(r_formula),
+                            },
+                            r_sid,
+                        ),
+                        None => (
+                            ShiftValue {
+                                value: ValueWire::Empty,
+                                formula: None,
+                            },
+                            None,
+                        ),
+                    };
+                    let same_style = match (b_sid, r_sid) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            a == b
+                                || (wb.styles.get(a) == wb.styles.get(b)
+                                    && StyleExtras::read(wb, a) == StyleExtras::read(wb, b))
+                        }
+                        _ => false,
+                    };
+                    let has_input =
+                        !matches!(b_val.value, ValueWire::Empty) || b_val.formula.is_some();
+                    let changes_input = has_input || b_val != r_val;
+                    if !changes_input && same_style && b_sid.is_none() {
+                        return Ok(());
+                    }
+                    let style_idx = match b_sid {
+                        Some(sid) => Some(
+                            palette
+                                .intern(wb, sid)
+                                .ok_or_else(|| AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.to_string())?,
+                        ),
+                        None => None,
+                    };
+                    undo.restored_cells.push(PortableAxisCell {
+                        sheet: si,
+                        row: key.row,
+                        col: key.col,
+                        value: b_val,
+                        style_idx,
+                        changes_input,
+                    });
+                    if undo.restored_cells.len() > MAX_STRUCTURAL_UNDO_CELLS {
+                        return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+                    }
+                    Ok(())
+                };
+
+                let (r1, c1, r2, c2) = drect;
+                let p1 = r1 / PAGE_ROWS;
+                let p2 = r2 / PAGE_ROWS;
+                let mut c_pages = b_sh.cells().iter_pages_in(p1, p2).peekable();
+                let mut s_pages = b_sh.styles.iter_pages_in(p1, p2).peekable();
+                let mut col_entries: Vec<(u32, Option<&ColSlab>, Option<&StyleColumn>)> =
+                    Vec::new();
+
+                loop {
+                    let (pi, cpage, spage) =
+                        match (c_pages.peek().copied(), s_pages.peek().copied()) {
+                            (Some((cp, cpg)), Some((sp, spg))) => match cp.cmp(&sp) {
+                                std::cmp::Ordering::Less => {
+                                    c_pages.next();
+                                    (cp, Some(cpg), None)
+                                }
+                                std::cmp::Ordering::Greater => {
+                                    s_pages.next();
+                                    (sp, None, Some(spg))
+                                }
+                                std::cmp::Ordering::Equal => {
+                                    c_pages.next();
+                                    s_pages.next();
+                                    (cp, Some(cpg), Some(spg))
+                                }
+                            },
+                            (Some((cp, cpg)), None) => {
+                                c_pages.next();
+                                (cp, Some(cpg), None)
+                            }
+                            (None, Some((sp, spg))) => {
+                                s_pages.next();
+                                (sp, None, Some(spg))
+                            }
+                            (None, None) => break,
+                        };
+                    let base = pi * PAGE_ROWS;
+                    let lo = r1.saturating_sub(base);
+                    let hi = (r2 - base).min(PAGE_ROWS - 1);
+                    let m = page_row_range_mask(lo, hi);
+                    col_entries.clear();
+                    let mut c_cols = cpage
+                        .map(|p| p.cols.iter_entries_in(c1, c2))
+                        .into_iter()
+                        .flatten()
+                        .peekable();
+                    let mut s_cols = spage
+                        .map(|p| p.cols.iter_entries_in(c1, c2))
+                        .into_iter()
+                        .flatten()
+                        .peekable();
+                    let mut page_row_mask = [0u64; 4];
+                    loop {
+                        let entry = match (c_cols.peek().copied(), s_cols.peek().copied()) {
+                            (Some((cc, cs)), Some((sc, ss))) => match cc.cmp(&sc) {
+                                std::cmp::Ordering::Less => {
+                                    c_cols.next();
+                                    (cc, Some(cs.as_ref()), None)
+                                }
+                                std::cmp::Ordering::Greater => {
+                                    s_cols.next();
+                                    (sc, None, Some(ss.as_ref()))
+                                }
+                                std::cmp::Ordering::Equal => {
+                                    c_cols.next();
+                                    s_cols.next();
+                                    (cc, Some(cs.as_ref()), Some(ss.as_ref()))
+                                }
+                            },
+                            (Some((cc, cs)), None) => {
+                                c_cols.next();
+                                (cc, Some(cs.as_ref()), None)
+                            }
+                            (None, Some((sc, ss))) => {
+                                s_cols.next();
+                                (sc, None, Some(ss.as_ref()))
+                            }
+                            (None, None) => break,
+                        };
+                        let cm = entry.1.map_or([0; 4], |s| s.row_mask());
+                        let sm = entry.2.map_or([0; 4], |s| s.row_mask());
+                        let mut any = false;
+                        for w in 0..4 {
+                            let u = (cm[w] | sm[w]) & m[w];
+                            if u != 0 {
+                                page_row_mask[w] |= u;
+                                any = true;
+                            }
+                        }
+                        if any {
+                            col_entries.push(entry);
+                        }
+                    }
+                    if col_entries.is_empty() {
+                        continue;
+                    }
+                    for (w, &word_bits) in page_row_mask.iter().enumerate() {
+                        let mut bits = word_bits;
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let ro = w as u32 * 64 + tz;
+                            let row = base + ro;
+                            for &(col, cslab, scol) in &col_entries {
+                                let cview = cslab.and_then(|s| s.get_view(ro));
+                                let b_sid = scol.and_then(|s| s.get(ro).copied());
+                                if cview.is_none() && b_sid.is_none() {
+                                    continue;
+                                }
+                                let key = CellRef::new(row, col);
+                                while let Some(&((fr, fc), _)) = fill_iter.peek() {
+                                    if (fr, fc) < (row, col) {
+                                        let ((fr, fc), rfill) = fill_iter.next().unwrap();
+                                        emit_deleted(
+                                            CellRef::new(fr, fc),
+                                            ShiftValue {
+                                                value: ValueWire::Empty,
+                                                formula: None,
+                                            },
+                                            None,
+                                            Some(rfill),
+                                            &mut f_iter,
+                                            &mut palette,
+                                            &mut undo,
+                                        )?;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let recon_fill = if fill_iter.peek().is_some_and(|&(k, _)| k == (row, col))
+                                {
+                                    Some(fill_iter.next().unwrap().1)
+                                } else {
+                                    None
+                                };
+                                let is_spilled = has_spilled && b_sh.spilled.contains(&key);
+                                let b_val = shift_value_from_view(cview, is_spilled);
+                                emit_deleted(
+                                    key,
+                                    b_val,
+                                    b_sid,
+                                    recon_fill,
+                                    &mut f_iter,
+                                    &mut palette,
+                                    &mut undo,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                for ((fr, fc), rfill) in fill_iter {
+                    emit_deleted(
+                        CellRef::new(fr, fc),
+                        ShiftValue {
+                            value: ValueWire::Empty,
+                            formula: None,
+                        },
+                        None,
+                        Some(rfill),
+                        &mut f_iter,
+                        &mut palette,
+                        &mut undo,
+                    )?;
+                }
+                for (k, old_f, after_f) in f_iter {
+                    sheet_touched += 1;
+                    if prior_restored.saturating_add(sheet_touched) > MAX_STRUCTURAL_UNDO_CELLS {
+                        return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+                    }
+                    emit_formula_hit(k, old_f, after_f, &mut palette, &mut undo)?;
+                }
+            } else {
+                if prior_restored.saturating_add(formula_hits.len()) > MAX_STRUCTURAL_UNDO_CELLS {
+                    return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+                }
+                for (k, old_f, after_f) in formula_hits {
+                    emit_formula_hit(k, old_f, after_f, &mut palette, &mut undo)?;
+                }
+            }
+        }
+
+        PortableStructuralUndoDelta::capture_metadata(
+            sheet,
+            wb,
+            &shell_recon,
+            &mut palette,
+            AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR,
+            &mut undo,
+        )?;
+
+        let sheet_names = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.name.clone()))
+            .collect();
+        let patch = Self {
+            sheet,
+            sheet_names,
+            label: op.label(),
+            op,
+            style_palette: palette.finish(),
+            forward_cells,
+            undo,
+        };
+        if !patch.fits_wire_limit() {
+            return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+        }
+        if !patch.can_install(wb) {
+            return Err("目标工作表结构无效，无法执行行列增删".into());
+        }
+        Ok(patch)
+    }
+
+    /// Reference 2-pass `Workbook` clone dry-run (used ONLY as a fallback when an active
+    /// filter re-evaluates cell values on this op, and as the differential test oracle).
+    fn prepare_two_pass_after_preflight(
+        wb: &Workbook,
+        sheet: usize,
+        op: Structural,
+        deleted_rect: Option<Rect>,
+    ) -> Result<Self, String> {
         let mut after = wb.clone();
         crate::structural::apply_structural_wb(&mut after, sheet, &op);
         let inv_op = invert_structural(&op);
@@ -1684,11 +3032,6 @@ impl AxisStructuralPatch {
             }
         }
 
-        let deleted_rect = match op {
-            Structural::DeleteRows { at, n } => Some((at, 0, at + n - 1, MAX_COLS - 1)),
-            Structural::DeleteCols { at, n } => Some((0, at, MAX_ROWS - 1, at + n - 1)),
-            Structural::InsertRows { .. } | Structural::InsertCols { .. } => None,
-        };
         let undo = PortableStructuralUndoDelta::capture(
             sheet,
             wb,
@@ -1730,8 +3073,31 @@ impl AxisStructuralPatch {
         Ok(patch)
     }
 
+    #[cfg(test)]
+    fn prepare_reference_for_test(wb: &Workbook, sheet: usize, op: Structural) -> Result<Self, String> {
+        if !valid_structural_op(&op) {
+            return Err("无效的行列增删参数".into());
+        }
+        let sh = wb
+            .sheets
+            .get(sheet)
+            .ok_or_else(|| "目标工作表不存在".to_string())?;
+        check_structural_protection(sh, &op)?;
+        check_structural_pivot_and_array_conflicts(wb, sheet, &op)?;
+        let tx = CoordTransform::from_structural(sheet, &op);
+        if let Err(err) = tx.preflight(wb) {
+            return Err(err.message().to_string());
+        }
+        let deleted_rect = match op {
+            Structural::DeleteRows { at, n } => Some((at, 0, at + n - 1, MAX_COLS - 1)),
+            Structural::DeleteCols { at, n } => Some((0, at, MAX_ROWS - 1, at + n - 1)),
+            Structural::InsertRows { .. } | Structural::InsertCols { .. } => None,
+        };
+        Self::prepare_two_pass_after_preflight(wb, sheet, op, deleted_rect)
+    }
+
     pub fn fits_wire_limit(&self) -> bool {
-        serde_json::to_vec(self).is_ok_and(|b| b.len() <= MAX_ROOM_TX_WIRE_JSON_BYTES)
+        json_fits_limit(self, MAX_ROOM_TX_WIRE_JSON_BYTES)
     }
 
     #[inline]
@@ -2396,20 +3762,15 @@ impl SubtotalPatch {
             }
         };
 
-        // Check structural-only post-Phase-A/B workbook to capture compact `after_row_levels` & `after_row_breaks`.
-        let mut after_struct_only = wb.clone();
-        if !delete_intervals.is_empty() {
-            crate::structural::delete_row_intervals_wb(&mut after_struct_only, sheet, &delete_intervals);
-        }
-        if !insert_positions.is_empty() {
-            crate::structural::insert_subtotal_rows(&mut after_struct_only, sheet, &insert_positions);
-        }
-        let after_row_levels = diff_level_runs(
-            &after_struct_only.sheets[sheet].row_levels,
-            &after.sheets[sheet].row_levels,
+        // Compute structural-only post-Phase-A/B `row_levels` & `page.row_breaks` directly on
+        // metadata (eliminates cloning & remapping a 3rd full `Workbook`).
+        let (struct_row_levels, struct_row_breaks) = shift_subtotal_levels_and_breaks_metadata(
+            &wb.sheets[sheet],
+            &delete_intervals,
+            &insert_positions,
         );
-        let after_row_breaks = (after_struct_only.sheets[sheet].page.row_breaks
-            != after.sheets[sheet].page.row_breaks)
+        let after_row_levels = diff_level_runs(&struct_row_levels, &after.sheets[sheet].row_levels);
+        let after_row_breaks = (struct_row_breaks != after.sheets[sheet].page.row_breaks)
             .then(|| after.sheets[sheet].page.row_breaks.clone());
 
         let undo_delete_intervals = Self::undo_delete_intervals_for(&insert_positions);
@@ -2530,7 +3891,7 @@ impl SubtotalPatch {
     }
 
     pub fn fits_wire_limit(&self) -> bool {
-        serde_json::to_vec(self).is_ok_and(|b| b.len() <= MAX_ROOM_TX_WIRE_JSON_BYTES)
+        json_fits_limit(self, MAX_ROOM_TX_WIRE_JSON_BYTES)
     }
 
     fn undo_delete_intervals_for(insert_positions: &[u32]) -> Vec<(u32, u32)> {
@@ -2778,21 +4139,22 @@ impl SubtotalPatch {
                 )?;
             }
             if !self.insert_positions.is_empty() {
-                let mut check_wb = wb.clone();
-                if !self.delete_intervals.is_empty() {
+                let tx = CoordTransform::from_multi_insert(
+                    self.sheet,
+                    Axis::Row,
+                    self.insert_positions.clone(),
+                );
+                if self.delete_intervals.is_empty() {
+                    tx.preflight(wb).map_err(|e| e.message().to_string())?;
+                } else {
+                    let mut check_wb = wb.clone();
                     crate::structural::delete_row_intervals_wb(
                         &mut check_wb,
                         self.sheet,
                         &self.delete_intervals,
                     );
+                    tx.preflight(&check_wb).map_err(|e| e.message().to_string())?;
                 }
-                CoordTransform::from_multi_insert(
-                    self.sheet,
-                    Axis::Row,
-                    self.insert_positions.clone(),
-                )
-                .preflight(&check_wb)
-                .map_err(|e| e.message().to_string())?;
             }
         } else {
             let undo_dels = Self::undo_delete_intervals_for(&self.insert_positions);
@@ -2813,17 +4175,18 @@ impl SubtotalPatch {
                 )?;
             }
             if !reinserts.is_empty() {
-                let mut check_wb = wb.clone();
-                if !undo_dels.is_empty() {
+                let tx = CoordTransform::from_multi_insert(self.sheet, Axis::Row, reinserts);
+                if undo_dels.is_empty() {
+                    tx.preflight(wb).map_err(|e| e.message().to_string())?;
+                } else {
+                    let mut check_wb = wb.clone();
                     crate::structural::delete_row_intervals_wb(
                         &mut check_wb,
                         self.sheet,
                         &undo_dels,
                     );
+                    tx.preflight(&check_wb).map_err(|e| e.message().to_string())?;
                 }
-                CoordTransform::from_multi_insert(self.sheet, Axis::Row, reinserts)
-                    .preflight(&check_wb)
-                    .map_err(|e| e.message().to_string())?;
             }
         }
         Ok(())
@@ -3693,5 +5056,682 @@ mod tests {
         assert!(SubtotalPatch::is_payload_too_large_error(
             SUBTOTAL_PAYLOAD_TOO_LARGE_ERR
         ));
+    }
+
+    fn assert_direct_matches_reference(wb: &Workbook, sheet: usize, op: Structural, ctx: &str) {
+        let direct = AxisStructuralPatch::prepare(wb, sheet, op.clone());
+        let reference = AxisStructuralPatch::prepare_reference_for_test(wb, sheet, op.clone());
+        match (direct, reference) {
+            (Ok(d), Ok(r)) => {
+                let d_bytes = serde_json::to_vec(&d).expect("serialize direct");
+                let r_bytes = serde_json::to_vec(&r).expect("serialize reference");
+                if d_bytes != r_bytes {
+                    assert_eq!(
+                        d, r,
+                        "[{ctx}] direct vs reference patch mismatch for {op:?}"
+                    );
+                    assert_eq!(
+                        String::from_utf8_lossy(&d_bytes),
+                        String::from_utf8_lossy(&r_bytes),
+                        "[{ctx}] direct vs reference JSON bytes mismatch for {op:?}"
+                    );
+                }
+                assert!(d.wire_valid(), "[{ctx}] direct patch not wire_valid for {op:?}");
+            }
+            (Err(de), Err(re)) => {
+                assert_eq!(de, re, "[{ctx}] direct vs reference error mismatch for {op:?}");
+            }
+            (d, r) => {
+                panic!("[{ctx}] direct vs reference outcome mismatch for {op:?}: direct={d:?}, ref={r:?}");
+            }
+        }
+    }
+
+    fn make_mega_parity_wb(with_pivot: bool) -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        let mut bold = CellStyle::default();
+        bold.bold = true;
+        let bold_sid = wb.styles.intern(bold);
+        let mut yellow = CellStyle::default();
+        yellow.fill = Some([255, 240, 128]);
+        let yellow_sid = wb.styles.intern(yellow);
+        let mut border = CellStyle::default();
+        border.italic = true;
+        let italic_sid = wb.styles.intern(border);
+
+        {
+            let sh = &mut wb.sheets[0];
+            // Table spanning rows 1..=5, cols 0..=3 with calculated column (col 2) + template formula column (col 3)
+            sh.set(1, 0, text("Key"));
+            sh.set(1, 1, text("Amt"));
+            sh.set(1, 2, text("Double"));
+            sh.set(1, 3, text("Triple"));
+            for r in 2..=5u32 {
+                sh.set(r, 0, text(&format!("K{r}")));
+                sh.set(r, 1, num((r * 10) as f64));
+                sh.set(r, 2, formula("=[@Amt]*2"));
+                sh.set(r, 3, formula(&format!("=B{}*3", r + 1)));
+                sh.set_style(r, 2, yellow_sid);
+                sh.set_style(r, 3, italic_sid);
+            }
+            // User-cleared blank inside calculated column on row 3 (tests DeleteRows inverse table-fill clearing!)
+            sh.remove(3, 2);
+            sh.set_style(3, 2, 0);
+
+            let mut calc_cols = BTreeMap::new();
+            calc_cols.insert("Double".to_string(), "[@Amt]*2".to_string());
+            sh.tables.push(Table {
+                name: "SalesTbl".into(),
+                display: "SalesTbl".into(),
+                range: (1, 0, 5, 3),
+                columns: vec!["Key".into(), "Amt".into(), "Double".into(), "Triple".into()],
+                column_ids: vec![1, 2, 3, 4],
+                header_row: true,
+                totals_row: false,
+                style_name: "TableStyleMedium2".into(),
+                totals_fns: Vec::new(),
+                calculated_columns: calc_cols,
+                filter: None,
+            });
+
+            // Explicit sid = 0 cell with col_styles and row_styles inheritance
+            sh.col_styles.insert(4, bold_sid);
+            sh.row_styles.insert(3, yellow_sid);
+            sh.set_style(3, 4, 0);
+            sh.set_style(4, 4, 0);
+
+            // Uniform style page on col 7 across an entire 256-row page (rows 0..256)
+            for r in 0..PAGE_ROWS {
+                sh.set_style(r, 7, italic_sid);
+            }
+
+            // Formula edge cases on target sheet
+            sh.set(8, 0, formula("=B4+1")); // #REF! on DeleteRows(3, 1)
+            sh.set(8, 1, formula("=SUM(B3:B5)"));
+            sh.set(8, 2, formula("=A1048576")); // #REF! overflow on InsertRows
+            sh.set(8, 3, formula("=XFD1")); // #REF! overflow on InsertCols
+            sh.set(8, 4, formula("=SUM(A1:A1048576)")); // bottom clamp on InsertRows
+            sh.set(8, 5, formula("=SUM(A1:XFD1)")); // right clamp on InsertCols
+            sh.set(8, 6, formula("=SUM(1:1048576)")); // whole-row clamp on InsertRows
+            sh.set(9, 0, formula("=SUM(A:XFD)")); // whole-col clamp on InsertCols
+            sh.set(9, 1, formula("=sum(a5)")); // lowercase non-canonical spelling
+            sh.set(9, 2, formula("=A005+B004")); // leading-zero non-canonical spelling
+            sh.set(9, 3, formula("=SUM(A10:A5)")); // reversed row range
+            sh.set(9, 4, formula("=SUM(D1:B1)")); // reversed col range
+            sh.set(9, 5, formula("=SUM(10:5)+SUM(D:B)")); // reversed whole-row & whole-col
+            sh.set(9, 6, formula("=\"a1\"&\"A1048576\"&B5")); // string literals + ordinary ref
+            sh.set(10, 0, formula("=B2*2")); // clean round-tripping formula
+
+            // Dynamic spill that will be split by InsertRows(12, 1)
+            sh.set(11, 0, formula("=SEQUENCE(3)"));
+            sh.set(12, 0, num(2.0));
+            sh.set(13, 0, num(3.0));
+            sh.declared_dynamic_formulas.insert(CellRef::new(11, 0));
+            sh.spill_shapes.insert(CellRef::new(11, 0), (3, 1));
+            sh.spilled.insert(CellRef::new(12, 0));
+            sh.spilled.insert(CellRef::new(13, 0));
+
+            // Merges, CF, DV, Notes, Threads, Rich, Hyperlinks, IgnoredErrors, Freeze, Page, Shapes, Anchors
+            sh.merges.push((3, 5, 4, 6));
+            sh.merges.push((15, 0, 16, 1));
+            sh.cf.blocks.push(crate::cf::CfBlock {
+                ranges: vec![(2, 1, 5, 1)],
+                rules: vec![crate::cf::CfRule {
+                    kind: crate::cf::CfKind::CellIs {
+                        op: crate::cf::CfOp::Greater,
+                        a: "B4".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+            let mut dv = DataValidation::default();
+            dv.ranges = vec![(2, 1, 5, 1)];
+            dv.kind = crate::dv::DvKind::Decimal;
+            dv.f1 = "=B2".into();
+            dv.f2 = "=B5".into();
+            sh.dv.push(dv);
+            sh.notes.insert(
+                CellRef::new(3, 0),
+                Note {
+                    r: 3,
+                    c: 0,
+                    author: "Alice".into(),
+                    text: "Delete note".into(),
+                },
+            );
+            sh.threads.insert(
+                CellRef::new(3, 1),
+                ThreadedComment {
+                    r: 3,
+                    c: 1,
+                    resolved: false,
+                    entries: vec![crate::notes::ThreadEntry {
+                        id: "t1".into(),
+                        author: "Bob".into(),
+                        timestamp: "2026-01-01T00:00:00Z".into(),
+                        text: "Thread text".into(),
+                    }],
+                },
+            );
+            let mut rrun = RichRun::plain("Rich");
+            rrun.bold = true;
+            sh.rich.insert((3, 0), vec![rrun]);
+            sh.hyperlinks.insert(
+                (3, 1),
+                Hyperlink {
+                    target: String::new(),
+                    location: "Data!B4".into(),
+                    tooltip: "self".into(),
+                    external: false,
+                    span: (0, 0),
+                    attributes: Vec::new(),
+                },
+            );
+            sh.ignored_errors.insert((3, 2));
+            sh.rows.set(3, 28.0);
+            sh.cols.set(2, 120.0);
+            sh.hidden_rows_user.insert(3);
+            sh.row_levels.insert(3, 1);
+            sh.col_levels.insert(2, 1);
+            sh.freeze = Some((4, 2));
+            sh.page.print_area = Some((1, 0, 10, 6));
+            sh.page.row_breaks = vec![3, 7];
+            sh.page.col_breaks = vec![2, 5];
+            sh.protected_ranges.push(ProtectedRange::new("R1", vec![(2, 0, 5, 3)], ""));
+            sh.sparklines.push(Sparkline {
+                r: 3,
+                c: 6,
+                source_sheet: None,
+                rect: (2, 1, 5, 1),
+                ..Default::default()
+            });
+            let mut chart = crate::charts::Chart::default();
+            chart.anchor = (2, 8, 10, 12);
+            chart.series.push(crate::charts::Series {
+                name: "S".into(),
+                cat_ref: "Data!$A$2:$A$5".into(),
+                val_ref: "Data!$B$2:$B$5".into(),
+                ..Default::default()
+            });
+            sh.charts.push(chart);
+            sh.textboxes.push(crate::textbox::TextBox {
+                from: (1, 0, 2, 0),
+                to: (3, 0, 4, 0),
+                text: "box".into(),
+                ..Default::default()
+            });
+            // ForeignAnchor and DisplayShape near MAX_ROWS - 1 (tests clamp parity!)
+            sh.foreign_anchors.push(crate::textbox::ForeignAnchor {
+                edit_as: crate::textbox::AnchorEditAs::TwoCell,
+                is_one_cell: false,
+                from: (1, 0, MAX_ROWS - 2, 0),
+                to: Some((3, 0, MAX_ROWS - 1, 0)),
+            });
+            sh.display_shapes.push(crate::textbox::DisplayShape {
+                name: "Line1".into(),
+                kind: crate::textbox::ShapeKind::TextBox,
+                edit_as: crate::textbox::AnchorEditAs::TwoCell,
+                from: (1, 0, MAX_ROWS - 2, 0),
+                to: (3, 0, MAX_ROWS - 1, 0),
+                sub_rect: None,
+                is_connector: true,
+                flip_h: false,
+                flip_v: false,
+                head_arrow: false,
+                tail_arrow: false,
+                text: String::new(),
+                size: 11.0,
+                bold: false,
+                italic: false,
+                color: [0, 0, 0],
+                fill: None,
+                line: None,
+                line_width_px: 1.0,
+                align: 0,
+            });
+        }
+
+        // Foreign sheet with spaces in name + cross-sheet formulas, links, chart, sparkline
+        let mut s2 = Sheet::new("Sheet 1");
+        s2.set(0, 0, formula("=Data!B4+Data!B5"));
+        s2.set(1, 0, formula("='Data'!B4+SUM(Data!a1:a10)"));
+        s2.set(2, 0, formula("=Data!A1048576"));
+        s2.set(3, 0, formula("=Data!XFD1"));
+        s2.set(4, 0, formula("=SUM(Data!A1:A1048576)"));
+        s2.set(5, 0, formula("=Data!B2*2"));
+        s2.hyperlinks.insert(
+            (0, 1),
+            Hyperlink {
+                target: String::new(),
+                location: "Data!B4".into(),
+                tooltip: "cross".into(),
+                external: false,
+                span: (0, 0),
+                attributes: Vec::new(),
+            },
+        );
+        s2.sparklines.push(Sparkline {
+            r: 0,
+            c: 2,
+            source_sheet: Some("Data".into()),
+            rect: (2, 1, 5, 1),
+            ..Default::default()
+        });
+        wb.sheets.push(s2);
+
+        // Defined name & external source & pivot_shifts
+        wb.names.push(("MyRange".into(), None, "Data!$A$2:$B$5".into()));
+        wb.sources.push(crate::external::Source {
+            name: "IntSrc".into(),
+            kind: crate::external::Kind::Internal {
+                sheet: "Data".into(),
+                rect: (1, 0, 5, 1),
+            },
+            at: (20, 0),
+            target_sheet: Some("Sheet 1".into()),
+            rows: 5,
+            cols: 2,
+            csv_opts: None,
+        });
+        // Non-empty pivot_shifts even when wb.pivots is empty tests Gen 6/7 wire parity!
+        wb.pivot_shifts.push(("Data".into(), 0, 10, 1, false));
+
+        if with_pivot {
+            let spec = crate::pivot_multi::PivotSpec2 {
+                source: (1, 0, 5, 1),
+                rows: Vec::new(),
+                cols: Vec::new(),
+                values: Vec::new(),
+                filters: Vec::new(),
+                layout: Default::default(),
+            };
+            let mut p = crate::pivot_engine::PivotTableModel::new(
+                "Pivot1".into(),
+                "Data".into(),
+                Some(wb.sheets[0].identity),
+                1,
+                (10, 0),
+                spec,
+            );
+            p.rect = (10, 0, 14, 2);
+            wb.pivots.push(p);
+        }
+
+        wb
+    }
+
+    #[test]
+    fn stage2_axis_structural_direct_prepare_bit_for_bit_parity_comprehensive() {
+        let ops = [
+            Structural::InsertRows { at: 3, n: 2 },
+            Structural::InsertRows { at: 6, n: 1 }, // table bottom insert (r2 + 1)
+            Structural::InsertRows { at: 12, n: 1 }, // splits dynamic spill
+            Structural::DeleteRows { at: 3, n: 1 },
+            Structural::DeleteRows { at: 2, n: 2 },
+            Structural::InsertCols { at: 2, n: 2 },
+            Structural::DeleteCols { at: 1, n: 1 },
+            Structural::DeleteCols { at: 2, n: 2 },
+        ];
+
+        // 1. Rich workbook without PivotTableModel (tests pivot_shifts wire parity with empty wb.pivots)
+        let wb_no_pivot = make_mega_parity_wb(false);
+        for op in &ops {
+            assert_direct_matches_reference(&wb_no_pivot, 0, op.clone(), "mega_no_pivot");
+        }
+
+        // 2. Rich workbook WITH PivotTableModel
+        let wb_with_pivot = make_mega_parity_wb(true);
+        for op in &ops {
+            assert_direct_matches_reference(&wb_with_pivot, 0, op.clone(), "mega_with_pivot");
+        }
+
+        // 3. Active ordinary AutoFilter (direct path for InsertRows/DeleteRows/InsertCols; fallback for DeleteCols on filtered col)
+        {
+            let mut wb_af = make_mega_parity_wb(false);
+            wb_af.sheets[0].tables.clear();
+            let mut f = crate::sort_filter::Filter::new(1, 0, 5, 3);
+            let mut allow = HashSet::new();
+            allow.insert("K2".to_string());
+            f.allows.insert(0, allow);
+            wb_af.sheets[0].filter = Some(f);
+            wb_af.reapply_sheet_filters(0);
+            for op in [
+                Structural::InsertRows { at: 3, n: 1 },
+                Structural::DeleteRows { at: 3, n: 1 },
+                Structural::InsertCols { at: 1, n: 1 },
+                Structural::DeleteCols { at: 0, n: 1 }, // deletes filtered col -> fallback path
+                Structural::DeleteCols { at: 2, n: 1 }, // deletes unfiltered col -> direct path
+            ] {
+                assert_direct_matches_reference(&wb_af, 0, op, "active_ordinary_filter");
+            }
+        }
+
+        // 4. Active Table filter (fallback path)
+        {
+            let mut wb_tf = make_mega_parity_wb(false);
+            let mut f = crate::sort_filter::Filter::new(1, 0, 5, 3);
+            let mut allow = HashSet::new();
+            allow.insert("K2".to_string());
+            f.allows.insert(0, allow);
+            wb_tf.sheets[0].tables[0].filter = Some(Box::new(f));
+            wb_tf.refresh_table_filter_rows(0);
+            for op in [
+                Structural::InsertRows { at: 3, n: 1 },
+                Structural::DeleteRows { at: 3, n: 1 },
+                Structural::InsertCols { at: 1, n: 1 },
+                Structural::DeleteCols { at: 1, n: 1 },
+            ] {
+                assert_direct_matches_reference(&wb_tf, 0, op, "active_table_filter");
+            }
+        }
+
+        // 5. In-place Advanced Filter (ordinary_filter is None, hidden_rows non-empty)
+        {
+            let mut wb_adv = make_mega_parity_wb(false);
+            wb_adv.sheets[0].tables.clear();
+            wb_adv.sheets[0].hidden_rows.insert(3);
+            for op in [
+                Structural::InsertCols { at: 1, n: 1 },
+                Structural::DeleteCols { at: 1, n: 1 },
+                Structural::InsertRows { at: 2, n: 1 },
+                Structural::DeleteRows { at: 3, n: 1 },
+            ] {
+                assert_direct_matches_reference(&wb_adv, 0, op, "in_place_advanced_filter");
+            }
+        }
+
+        // 6. BIFF8 65536 pin + biff8_row_ops parity
+        {
+            let mut wb_biff = Workbook::new_blank();
+            wb_biff.biff8_source = Some([7u8; 32]);
+            wb_biff.sheets[0].name = "Biff".into();
+            wb_biff.sheets[0].set(0, 0, num(1.0));
+            wb_biff.sheets[0].set(1, 0, formula("=SUM(A1:A65536)"));
+            wb_biff.sheets[0].set(2, 0, formula("=SUM(A2:A65537)"));
+            wb_biff.sheets[0].set(3, 0, formula("=SUM(1:65536)"));
+            wb_biff.sheets[0].set(4, 0, formula("=SUM(A5:A65536)"));
+            let mut s2 = Sheet::new("Other");
+            s2.set(0, 0, formula("=SUM(Biff!A1:A65536)"));
+            s2.set(1, 0, formula("=SUM(Biff!A1:A65538)"));
+            wb_biff.sheets.push(s2);
+            for op in [
+                Structural::InsertRows { at: 5, n: 2 },
+                Structural::DeleteRows { at: 5, n: 2 },
+                Structural::DeleteRows { at: 0, n: 1 },
+                Structural::InsertCols { at: 1, n: 1 },
+                Structural::DeleteCols { at: 1, n: 1 },
+            ] {
+                assert_direct_matches_reference(&wb_biff, 0, op, "biff8_65536");
+            }
+        }
+    }
+
+    #[test]
+    fn stage2_axis_structural_parallel_formula_scan_parity() {
+        // Populate 40 distinct formula pages (> 32 threshold) to exercise formula::pool::run_parallel!
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Big".into();
+        let mut s2 = Sheet::new("RefBig");
+        for p in 0..40u32 {
+            let r = p * PAGE_ROWS + 5;
+            wb.sheets[0].set(r, 0, num(p as f64));
+            let f = match p % 6 {
+                0 => format!("=A{}", r + 1),                 // clean round-trip
+                1 => "=A6".to_string(),                     // #REF! when row 5 deleted
+                2 => "=A1048576".to_string(),               // overflow on InsertRows
+                3 => "=SUM(A1:A1048576)".to_string(),       // bottom-clamp on InsertRows
+                4 => format!("=sum(a{})", r + 1),           // lowercase non-canonical
+                _ => "=SUM(D1:B1)+XFD1".to_string(),        // reversed col + XFD overflow
+            };
+            wb.sheets[0].set(r, 1, formula(&f));
+            s2.set(
+                r,
+                0,
+                formula(if p % 5 == 0 {
+                    "=Big!A6"
+                } else {
+                    "=Big!A10+1"
+                }),
+            );
+        }
+        wb.sheets.push(s2);
+        for op in [
+            Structural::InsertRows { at: 5, n: 2 },
+            Structural::DeleteRows { at: 5, n: 1 },
+            Structural::InsertCols { at: 1, n: 1 },
+            Structural::DeleteCols { at: 0, n: 1 },
+        ] {
+            assert_direct_matches_reference(&wb, 0, op, "parallel_40_pages");
+        }
+    }
+
+    #[test]
+    fn stage2_axis_structural_early_cap_bailout_delete_rows_and_cols() {
+        // 1. Pure cells overflow on DeleteCols(0, 1): 200_001 cells
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        for r in 0..=(MAX_STRUCTURAL_UNDO_CELLS as u32) {
+            sh.set(r, 0, num(1.0));
+        }
+        assert!(deleted_slice_union_exceeds_cap(
+            &wb.sheets[0],
+            (0, 0, MAX_ROWS - 1, 0),
+            MAX_STRUCTURAL_UNDO_CELLS
+        ));
+        let err = AxisStructuralPatch::prepare(&wb, 0, Structural::DeleteCols { at: 0, n: 1 })
+            .expect_err("DeleteCols > cap must bail out early");
+        assert!(AxisStructuralPatch::is_payload_too_large_error(&err));
+
+        // 2. Pure explicit styles overflow on DeleteCols(1, 1): 200_001 styled blanks (Uniform pages)
+        let mut s = CellStyle::default();
+        s.bold = true;
+        let bold_sid = wb.styles.intern(s);
+        let sh = &mut wb.sheets[0];
+        for r in 0..=(MAX_STRUCTURAL_UNDO_CELLS as u32) {
+            sh.set_style(r, 1, bold_sid);
+        }
+        assert!(deleted_slice_union_exceeds_cap(
+            &wb.sheets[0],
+            (0, 1, MAX_ROWS - 1, 1),
+            MAX_STRUCTURAL_UNDO_CELLS
+        ));
+        let err = AxisStructuralPatch::prepare(&wb, 0, Structural::DeleteCols { at: 1, n: 1 })
+            .expect_err("DeleteCols styled blanks > cap must bail out early");
+        assert!(AxisStructuralPatch::is_payload_too_large_error(&err));
+
+        // 3. Mixed union boundary: 150_000 cells + 150_000 overlapping styles -> union == 150_000 (NOT over cap);
+        //    add 50_001 distinct styled blanks -> union == 200_001 (OVER cap).
+        let mut wb_mix = Workbook::new_blank();
+        let mut s2 = CellStyle::default();
+        s2.italic = true;
+        let italic_sid = wb_mix.styles.intern(s2);
+        {
+            let sh = &mut wb_mix.sheets[0];
+            for r in 0..150_000u32 {
+                sh.set(r, 0, num(2.0));
+                sh.set_style(r, 0, italic_sid);
+            }
+            assert!(!deleted_slice_union_exceeds_cap(
+                sh,
+                (0, 0, MAX_ROWS - 1, 0),
+                MAX_STRUCTURAL_UNDO_CELLS
+            ));
+            for r in 150_000..=200_000u32 {
+                sh.set_style(r, 0, italic_sid);
+            }
+            assert!(deleted_slice_union_exceeds_cap(
+                sh,
+                (0, 0, MAX_ROWS - 1, 0),
+                MAX_STRUCTURAL_UNDO_CELLS
+            ));
+        }
+        let err_mix =
+            AxisStructuralPatch::prepare(&wb_mix, 0, Structural::DeleteCols { at: 0, n: 1 })
+                .expect_err("mixed union > cap must bail out");
+        assert!(AxisStructuralPatch::is_payload_too_large_error(&err_mix));
+
+        // 4. DeleteRows overflow: 200 rows x 1001 cols = 200_200 cells
+        let mut wb_rows = Workbook::new_blank();
+        {
+            let sh = &mut wb_rows.sheets[0];
+            for r in 0..200u32 {
+                for c in 0..1_001u32 {
+                    sh.set(r, c, num(1.0));
+                }
+            }
+        }
+        let err_rows =
+            AxisStructuralPatch::prepare(&wb_rows, 0, Structural::DeleteRows { at: 0, n: 200 })
+                .expect_err("DeleteRows > cap must bail out early");
+        assert!(AxisStructuralPatch::is_payload_too_large_error(&err_rows));
+    }
+
+    #[test]
+    fn stage2_bounded_len_writer_exact_byte_count_parity() {
+        let wb = make_rich_axis_wb();
+        let axis_patch =
+            AxisStructuralPatch::prepare(&wb, 0, Structural::DeleteRows { at: 2, n: 1 }).unwrap();
+        let axis_len = serde_json::to_vec(&axis_patch).unwrap().len();
+        assert!(json_fits_limit(&axis_patch, axis_len));
+        assert!(json_fits_limit(&axis_patch, axis_len + 1));
+        assert!(!json_fits_limit(&axis_patch, axis_len - 1));
+        assert!(!json_fits_limit(&axis_patch, 0));
+        assert_eq!(
+            axis_patch.fits_wire_limit(),
+            axis_len <= MAX_ROOM_TX_WIRE_JSON_BYTES
+        );
+
+        let sub_wb = make_subtotal_wb();
+        let sub_patch = SubtotalPatch::prepare(
+            &sub_wb,
+            &SubtotalIntent::Apply {
+                sheet: 0,
+                region: (0, 0, 4, 2),
+                key_col: 0,
+                value_cols: vec![2],
+                func: SubFn::Sum,
+                opts: SubtotalOpts {
+                    replace_existing: false,
+                    page_break_between_groups: true,
+                    summary_below: true,
+                },
+            },
+        )
+        .unwrap();
+        let sub_len = serde_json::to_vec(&sub_patch).unwrap().len();
+        assert!(json_fits_limit(&sub_patch, sub_len));
+        assert!(!json_fits_limit(&sub_patch, sub_len - 1));
+        assert_eq!(
+            sub_patch.fits_wire_limit(),
+            sub_len <= MAX_ROOM_TX_WIRE_JSON_BYTES
+        );
+    }
+
+    #[test]
+    fn stage2_subtotal_prepare_metadata_diff_matches_reference_clone() {
+        let mut wb = make_subtotal_wb();
+        // Seed pre-existing row_levels and page.row_breaks before, inside, and after the region!
+        wb.sheets[0].row_levels.insert(0, 1);
+        wb.sheets[0].row_levels.insert(2, 1);
+        wb.sheets[0].row_levels.insert(6, 2);
+        wb.sheets[0].page.row_breaks = vec![1, 3, 6];
+
+        let check_against_clone = |book: &Workbook, intent: &SubtotalIntent, ctx: &str| -> SubtotalPatch {
+            let patch = SubtotalPatch::prepare(book, intent)
+                .unwrap_or_else(|e| panic!("[{ctx}] SubtotalPatch::prepare failed: {e}"));
+            let mut after_struct_only = book.clone();
+            if !patch.delete_intervals.is_empty() {
+                crate::structural::delete_row_intervals_wb(
+                    &mut after_struct_only,
+                    patch.sheet,
+                    &patch.delete_intervals,
+                );
+            }
+            if !patch.insert_positions.is_empty() {
+                crate::structural::insert_subtotal_rows(
+                    &mut after_struct_only,
+                    patch.sheet,
+                    &patch.insert_positions,
+                );
+            }
+            let (direct_levels, direct_breaks) = shift_subtotal_levels_and_breaks_metadata(
+                &book.sheets[patch.sheet],
+                &patch.delete_intervals,
+                &patch.insert_positions,
+            );
+            assert_eq!(
+                direct_levels, after_struct_only.sheets[patch.sheet].row_levels,
+                "[{ctx}] direct row_levels mismatch vs 3rd-clone reference"
+            );
+            assert_eq!(
+                direct_breaks, after_struct_only.sheets[patch.sheet].page.row_breaks,
+                "[{ctx}] direct page.row_breaks mismatch vs 3rd-clone reference"
+            );
+            patch
+        };
+
+        // 1. Apply with page_break_between_groups = true
+        let apply = SubtotalIntent::Apply {
+            sheet: 0,
+            region: (0, 0, 4, 2),
+            key_col: 0,
+            value_cols: vec![2],
+            func: SubFn::Sum,
+            opts: SubtotalOpts {
+                replace_existing: false,
+                page_break_between_groups: true,
+                summary_below: true,
+            },
+        };
+        let p_apply = check_against_clone(&wb, &apply, "apply");
+        assert!(p_apply.apply(&mut wb, true));
+
+        // 2. Nested Apply (replace_existing = false)
+        let nested = SubtotalIntent::Apply {
+            sheet: 0,
+            region: (0, 0, 7, 2),
+            key_col: 1,
+            value_cols: vec![2],
+            func: SubFn::Count,
+            opts: SubtotalOpts {
+                replace_existing: false,
+                page_break_between_groups: false,
+                summary_below: true,
+            },
+        };
+        let p_nested = check_against_clone(&wb, &nested, "nested");
+        let mut wb_nested = wb.clone();
+        assert!(p_nested.apply(&mut wb_nested, true));
+
+        // 3. Replace existing (exercises BOTH delete_intervals AND insert_positions!)
+        let replace = SubtotalIntent::Apply {
+            sheet: 0,
+            region: (0, 0, 7, 2),
+            key_col: 0,
+            value_cols: vec![2],
+            func: SubFn::Average,
+            opts: SubtotalOpts {
+                replace_existing: true,
+                page_break_between_groups: false,
+                summary_below: true,
+            },
+        };
+        let p_replace = check_against_clone(&wb, &replace, "replace");
+        assert!(!p_replace.delete_intervals.is_empty());
+        assert!(!p_replace.insert_positions.is_empty());
+
+        // 4. Remove (exercises delete_intervals with empty insert_positions)
+        let remove = SubtotalIntent::Remove {
+            sheet: 0,
+            region: (0, 0, 7, 2),
+        };
+        let p_remove = check_against_clone(&wb, &remove, "remove");
+        assert!(!p_remove.delete_intervals.is_empty());
+        assert!(p_remove.insert_positions.is_empty());
     }
 }
