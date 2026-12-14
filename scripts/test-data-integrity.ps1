@@ -295,7 +295,11 @@ try {
         "xlsx::tests::cf_dv_and_note_only_edits_use_single_pass_delta_and_preserve_clean_shell",
         "xlsx::tests::encrypted_delta_with_table_and_chart_stays_in_memory_and_cross_vol_stream_hashes",
         "xlsx::tests::adopt_document_reconciles_large_cleared_and_style_edits_with_concurrent_edits",
-        "xlsx::tests::layout_and_note_edit_with_table_deletion_commits_stage_without_dangling_table_parts")
+        "xlsx::tests::layout_and_note_edit_with_table_deletion_commits_stage_without_dangling_table_parts",
+        "xlsx::tests::mixed_cell_cf_and_table_add_preserves_table_parts_in_clean_shell_across_next_cf_and_note_save",
+        "xlsx::delta::tests::mixed_cell_layout_and_cf_dv_edits_fold_in_single_pass_delta_both_stream_and_parallel",
+        "xlsx::delta::tests::note_only_clean_shell_fast_path_raw_copies_unchanged_sheet_and_splices_legacy_drawing",
+        "xlsx::delta::tests::autosave_budget_prefers_pipelined_stream_patch_for_sparse_clean_sheet")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -1174,7 +1178,10 @@ try {
         "recalc_sched::tests::post_recalc_save_io_phase_unblocks_bg_recalc_adoption_for_both_clean_and_concurrent_edits",
         "audit_ui::tests::audit_save_completion_detaches_large_dirty_cell_authors_in_o1_avoids_ui_clone_and_strips_baseline",
         "audit_ui::tests::audit_sync_verifier_shares_single_process_worker_and_collects_heap_across_multiple_tabs",
-        "net::integrity_tests::host_audit_sync_senders_share_single_process_worker_and_collect_heap_across_rooms")
+        "net::integrity_tests::host_audit_sync_senders_share_single_process_worker_and_collect_heap_across_rooms",
+        "recalc_sched::tests::poll_silent_recalc_preserves_guest_shared_cell_generation_and_guards_unconfirmed_local_edits",
+        "recovery::tests::retire_skips_disk_syscalls_for_never_written_docs_and_cleans_written_or_adopted_drafts",
+        "recovery::panel::stagger_tests::tick_recovery_defers_live_guest_inflight_ack_and_inflight_host_autosave_with_fallbacks")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
