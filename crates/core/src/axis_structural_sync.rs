@@ -1105,15 +1105,39 @@ impl PortableStructuralUndoDelta {
         {
             return false;
         }
-        let mut seen_cells = HashSet::with_capacity(self.restored_cells.len());
-        if !self.restored_cells.iter().all(|c| {
-            c.sheet < sheet_count
+        let mut prev_key: Option<(usize, u32, u32)> = None;
+        let mut seen_cells: Option<HashSet<(usize, u32, u32)>> = None;
+        for (idx, c) in self.restored_cells.iter().enumerate() {
+            if !(c.sheet < sheet_count
                 && valid_point(c.row, c.col)
                 && valid_shift_value(&c.value)
-                && c.style_idx.is_none_or(|i| (i as usize) < palette_len)
-                && seen_cells.insert((c.sheet, c.row, c.col))
-        }) {
-            return false;
+                && c.style_idx.is_none_or(|i| (i as usize) < palette_len))
+            {
+                return false;
+            }
+            let key = (c.sheet, c.row, c.col);
+            if let Some(seen) = &mut seen_cells {
+                if !seen.insert(key) {
+                    return false;
+                }
+            } else if let Some(prev) = prev_key {
+                if key == prev {
+                    return false;
+                } else if key < prev {
+                    let mut set = HashSet::with_capacity(self.restored_cells.len());
+                    for prev_c in &self.restored_cells[..idx] {
+                        set.insert((prev_c.sheet, prev_c.row, prev_c.col));
+                    }
+                    if !set.insert(key) {
+                        return false;
+                    }
+                    seen_cells = Some(set);
+                } else {
+                    prev_key = Some(key);
+                }
+            } else {
+                prev_key = Some(key);
+            }
         }
         if !self.formula_guards.iter().all(|g| g.valid(sheet_count)) {
             return false;
@@ -1292,9 +1316,12 @@ impl PortableStructuralUndoDelta {
             .collect();
 
         // 1. Cells & explicit styles.
-        for c in &self.restored_cells {
+        // Batch columnar page installation when restoring > 256 strictly sorted unique cells
+        // on a sheet; fall back to exact cell-by-cell replay for small slices or unsorted/duplicate inputs.
+        const BATCH_RESTORE_THRESHOLD: usize = 256;
+        let apply_cell_seq = |wb: &mut Workbook, c: &PortableAxisCell| {
             let Some(sh) = wb.sheets.get_mut(c.sheet) else {
-                continue;
+                return;
             };
             if c.changes_input {
                 let cell = c.value.to_cell();
@@ -1320,6 +1347,130 @@ impl PortableStructuralUndoDelta {
                 sh.style_edits.insert(key);
                 sh.styles_dirty = true;
                 sh.bump_display_style_revision();
+            }
+        };
+
+        let strictly_sorted_unique = self.restored_cells.len() > BATCH_RESTORE_THRESHOLD
+            && self
+                .restored_cells
+                .windows(2)
+                .all(|w| (w[0].sheet, w[0].row, w[0].col) < (w[1].sheet, w[1].row, w[1].col));
+
+        if !strictly_sorted_unique {
+            for c in &self.restored_cells {
+                apply_cell_seq(wb, c);
+            }
+        } else {
+            let mut idx = 0usize;
+            let total = self.restored_cells.len();
+            while idx < total {
+                let si = self.restored_cells[idx].sheet;
+                let mut end = idx + 1;
+                while end < total && self.restored_cells[end].sheet == si {
+                    end += 1;
+                }
+                let slice = &self.restored_cells[idx..end];
+                idx = end;
+                if slice.len() <= BATCH_RESTORE_THRESHOLD {
+                    for c in slice {
+                        apply_cell_seq(wb, c);
+                    }
+                    continue;
+                }
+                let Some(sh) = wb.sheets.get_mut(si) else {
+                    continue;
+                };
+                let mut cell_builder = crate::store::LoadedPagesBuilder::new(PAGE_ROWS as usize);
+                let mut style_builder = crate::store::LoadedStylesBuilder::new(PAGE_ROWS as usize);
+                let mut any_cell_input = false;
+                let mut has_cells_in_builder = false;
+                let mut any_style_change = false;
+                let mut has_styles_in_builder = false;
+                let has_declared = !sh.declared_dynamic_formulas.is_empty();
+                let has_spilled = !sh.spilled.is_empty();
+                let has_rich = !sh.rich.is_empty();
+                let has_cleared = !sh.cleared.is_empty();
+                let styles_empty = sh.styles.is_empty();
+
+                for c in slice {
+                    let in_bounds =
+                        c.row < crate::sync::MAX_ROWS && c.col < crate::sync::MAX_COLS;
+                    let key = CellRef::new(c.row, c.col);
+                    if c.changes_input {
+                        let cell = c.value.to_cell();
+                        let is_special = !in_bounds
+                            || cell.is_blank()
+                            || cell.biff_text().is_some()
+                            || (has_declared && sh.declared_dynamic_formulas.contains(&key))
+                            || (has_spilled && sh.spilled.contains(&key))
+                            || (has_rich && sh.rich.contains_key(&(c.row, c.col)));
+                        if is_special {
+                            if cell.is_blank() {
+                                sh.remove(c.row, c.col);
+                            } else {
+                                sh.set(c.row, c.col, cell);
+                            }
+                        } else {
+                            any_cell_input = true;
+                            cell_builder.set(c.row, c.col, cell);
+                            has_cells_in_builder = true;
+                        }
+                    }
+                    let desired_sid = c
+                        .style_idx
+                        .and_then(|pidx| palette_ids.get(pidx as usize).copied());
+                    let cur_sid = if styles_empty {
+                        None
+                    } else {
+                        sh.explicit_style_of(c.row, c.col)
+                    };
+                    if cur_sid != desired_sid {
+                        any_style_change = true;
+                        match desired_sid {
+                            Some(sid) => {
+                                style_builder.set(key, sid);
+                                has_styles_in_builder = true;
+                            }
+                            None => {
+                                sh.styles.remove(&key);
+                                sh.style_edits.insert(key);
+                            }
+                        }
+                    }
+                }
+
+                if any_cell_input && !sh.loading {
+                    sh.edited = true;
+                }
+                if has_cells_in_builder {
+                    let loaded_pages = cell_builder.finish();
+                    if has_cleared {
+                        for lp in &loaded_pages {
+                            for (col, slab) in lp.page.cols.iter_entries() {
+                                sh.cleared
+                                    .clear_page_mask(lp.page_idx, col, slab.row_mask());
+                            }
+                        }
+                    }
+                    let any_formula = sh.cells_mut().install_loaded_pages(loaded_pages);
+                    if any_formula {
+                        sh.bump_formula_revision();
+                    }
+                }
+                if has_styles_in_builder {
+                    let style_pages = style_builder.finish();
+                    for lp in &style_pages {
+                        for (col, sc) in lp.page.cols.iter_entries() {
+                            sh.style_edits
+                                .or_page_mask(lp.page_idx, col, sc.row_mask());
+                        }
+                    }
+                    sh.styles.install_loaded_pages(style_pages);
+                }
+                if any_style_change {
+                    sh.styles_dirty = true;
+                    sh.bump_display_style_revision();
+                }
             }
         }
 
@@ -3382,6 +3533,18 @@ impl AxisStructuralPatch {
         }
     }
 
+    pub fn style_palette(&self) -> &[(CellStyle, StyleExtras)] {
+        &self.style_palette
+    }
+
+    pub fn phase_cells(&self, forward: bool) -> &[PortableAxisCell] {
+        if forward {
+            &self.forward_cells
+        } else {
+            &self.undo.restored_cells
+        }
+    }
+
     pub fn style_changes(&self, forward: bool) -> Vec<(usize, u32, u32, Option<CellStyle>)> {
         if forward {
             self.forward_cells
@@ -4379,6 +4542,18 @@ impl SubtotalPatch {
                 ts = ts.saturating_add(1);
             }
             ops
+        }
+    }
+
+    pub fn style_palette(&self) -> &[(CellStyle, StyleExtras)] {
+        &self.style_palette
+    }
+
+    pub fn phase_cells(&self, forward: bool) -> &[PortableAxisCell] {
+        if forward {
+            &self.written_cells
+        } else {
+            &self.undo.restored_cells
         }
     }
 
@@ -5757,5 +5932,256 @@ mod tests {
         let p_remove = check_against_clone(&wb, &remove, "remove");
         assert!(!p_remove.delete_intervals.is_empty());
         assert!(p_remove.insert_positions.is_empty());
+    }
+
+    #[test]
+    fn stage25_portable_undo_delta_batch_apply_bit_for_bit_parity() {
+        use crate::cell_shift_patch::StyleExtras;
+        use crate::model::{Cell, CellRef, Value, Workbook};
+        use crate::richtext::RichRun;
+        use crate::style::CellStyle;
+
+        fn apply_cells_oracle(
+            wb: &mut Workbook,
+            delta: &PortableStructuralUndoDelta,
+            palette: &[(CellStyle, StyleExtras)],
+        ) {
+            let palette_ids: Vec<u16> = palette
+                .iter()
+                .map(|(s, e)| {
+                    wb.styles
+                        .intern_with_ext(s.clone(), e.theme, e.pattern.clone(), e.quote)
+                })
+                .collect();
+            for c in &delta.restored_cells {
+                let Some(sh) = wb.sheets.get_mut(c.sheet) else {
+                    continue;
+                };
+                if c.changes_input {
+                    let cell = c.value.to_cell();
+                    if cell.is_blank() {
+                        sh.remove(c.row, c.col);
+                    } else {
+                        sh.set(c.row, c.col, cell);
+                    }
+                }
+                let desired_sid = c
+                    .style_idx
+                    .and_then(|idx| palette_ids.get(idx as usize).copied());
+                if sh.explicit_style_of(c.row, c.col) != desired_sid {
+                    let key = CellRef::new(c.row, c.col);
+                    match desired_sid {
+                        Some(sid) => {
+                            sh.styles.insert(key, sid);
+                        }
+                        None => {
+                            sh.styles.remove(&key);
+                        }
+                    }
+                    sh.style_edits.insert(key);
+                    sh.styles_dirty = true;
+                    sh.bump_display_style_revision();
+                }
+            }
+        }
+
+        fn assert_sheets_bit_equal(a: &Workbook, b: &Workbook, ctx: &str) {
+            assert_eq!(a.sheets.len(), b.sheets.len(), "[{ctx}] sheet count");
+            for si in 0..a.sheets.len() {
+                let sa = &a.sheets[si];
+                let sb = &b.sheets[si];
+                assert_eq!(sa.len(), sb.len(), "[{ctx}] s{si} cell len");
+                assert_eq!(sa.cells().used_bounds(), sb.cells().used_bounds(), "[{ctx}] s{si} bounds");
+                assert_eq!(
+                    sa.cells().formula_count(),
+                    sb.cells().formula_count(),
+                    "[{ctx}] s{si} formula_count"
+                );
+                assert_eq!(sa.styles.len(), sb.styles.len(), "[{ctx}] s{si} styles len");
+                assert_eq!(sa.edited, sb.edited, "[{ctx}] s{si} edited");
+                assert_eq!(sa.styles_dirty, sb.styles_dirty, "[{ctx}] s{si} styles_dirty");
+                assert_eq!(
+                    sa.spill_tail_overwritten, sb.spill_tail_overwritten,
+                    "[{ctx}] s{si} spill_tail_overwritten"
+                );
+                assert_eq!(sa.spilled, sb.spilled, "[{ctx}] s{si} spilled");
+                assert_eq!(
+                    sa.declared_dynamic_formulas, sb.declared_dynamic_formulas,
+                    "[{ctx}] s{si} declared_dynamic"
+                );
+                assert_eq!(sa.rich, sb.rich, "[{ctx}] s{si} rich");
+                assert_eq!(sa.rich_dirty, sb.rich_dirty, "[{ctx}] s{si} rich_dirty");
+                let cells_a: Vec<_> = sa
+                    .iter()
+                    .map(|(k, c)| (k, c.value.clone(), c.formula.clone()))
+                    .collect();
+                let cells_b: Vec<_> = sb
+                    .iter()
+                    .map(|(k, c)| (k, c.value.clone(), c.formula.clone()))
+                    .collect();
+                assert_eq!(cells_a, cells_b, "[{ctx}] s{si} cells");
+                let styles_a: Vec<_> = sa.styles.iter().map(|(k, &id)| (k, id)).collect();
+                let styles_b: Vec<_> = sb.styles.iter().map(|(k, &id)| (k, id)).collect();
+                assert_eq!(styles_a, styles_b, "[{ctx}] s{si} explicit styles");
+                let cleared_a: Vec<_> = sa.cleared.iter().collect();
+                let cleared_b: Vec<_> = sb.cleared.iter().collect();
+                assert_eq!(cleared_a, cleared_b, "[{ctx}] s{si} cleared journal");
+                let sedits_a: Vec<_> = sa.style_edits.iter().collect();
+                let sedits_b: Vec<_> = sb.style_edits.iter().collect();
+                assert_eq!(sedits_a, sedits_b, "[{ctx}] s{si} style_edits journal");
+            }
+        }
+
+        // Build palette with index 0 = default style (interns to sid = 0!), plus bold and italic.
+        let default_st = CellStyle::default_dark();
+        let mut bold = CellStyle::default_dark();
+        bold.bold = true;
+        let mut italic = CellStyle::default_dark();
+        italic.italic = true;
+        let palette = vec![
+            (default_st.clone(), StyleExtras::default()),
+            (bold.clone(), StyleExtras::default()),
+            (italic.clone(), StyleExtras::default()),
+        ];
+
+        let mut base = Workbook::new_blank();
+        base.sheets.push(crate::model::Sheet::new("Second"));
+        let default_sid = base.styles.intern(default_st);
+        assert_eq!(default_sid, 0, "default style must intern to sid=0");
+        let bold_sid = base.styles.intern(bold);
+        let italic_sid = base.styles.intern(italic);
+
+        // Pre-populate sheet 0 with existing cells, formulas, styles, cleared bits, spill, rich, dynamic decl.
+        {
+            let sh = &mut base.sheets[0];
+            sh.set(10, 0, Cell { value: Value::Number(999.0), formula: Some(Arc::from("=A1")) });
+            sh.set(11, 0, Cell { value: Value::Number(888.0), formula: None });
+            sh.set(12, 0, Cell { value: Value::Text("keep".into()), formula: None });
+            sh.set(13, 0, Cell { value: Value::Number(5.0), formula: None });
+            sh.spilled.insert(CellRef::new(13, 0));
+            sh.declared_dynamic_formulas.insert(CellRef::new(14, 0));
+            sh.set(14, 0, Cell { value: Value::Empty, formula: Some(Arc::from("=SEQUENCE(3)")) });
+            sh.set(15, 0, Cell { value: Value::Text("rich".into()), formula: None });
+            sh.rich.insert((15, 0), vec![RichRun::plain("rich")]);
+            sh.cleared.insert(CellRef::new(20, 0));
+            sh.cleared.insert(CellRef::new(21, 0));
+            sh.styles.insert(CellRef::new(10, 0), bold_sid);
+            sh.styles.insert(CellRef::new(11, 0), italic_sid);
+            sh.styles.insert(CellRef::new(12, 0), bold_sid);
+            sh.styles_dirty = false;
+            sh.style_edits = crate::model::CellJournal::default();
+            sh.edited = false;
+        }
+
+        // 1. Strictly sorted large batch (>256 cells across multiple 256-row pages + cross-sheet).
+        let mut restored = Vec::new();
+        for r in 0..600u32 {
+            for c in 0..4u32 {
+                let (value, style_idx, changes_input) = match (r, c) {
+                    // Overwrite existing formula with number + keep same bold style (must not mark style_edits!)
+                    (10, 0) => (ShiftValue { value: ValueWire::Number(42.0), formula: None }, Some(1), true),
+                    // Clear existing cell to blank + clear existing italic style to None
+                    (11, 0) => (ShiftValue { value: ValueWire::Empty, formula: None }, None, true),
+                    // Style-only update on existing cell + explicit sid=0!
+                    (12, 0) => (ShiftValue { value: ValueWire::Empty, formula: None }, Some(0), false),
+                    // Overwrite spilled cell
+                    (13, 0) => (ShiftValue { value: ValueWire::Number(13.0), formula: None }, Some(2), true),
+                    // Overwrite declared dynamic formula
+                    (14, 0) => (ShiftValue { value: ValueWire::Empty, formula: Some("=SUM(B1:B5)".into()) }, Some(1), true),
+                    // Overwrite rich text cell with plain text
+                    (15, 0) => (ShiftValue { value: ValueWire::Text("plain".into()), formula: None }, None, true),
+                    // Restore cell where cleared bit was set (must clear `cleared` bit!)
+                    (20, 0) => (ShiftValue { value: ValueWire::Number(20.0), formula: None }, Some(0), true),
+                    // Style-only on cleared cell (must preserve `cleared` bit!)
+                    (21, 0) => (ShiftValue { value: ValueWire::Empty, formula: None }, Some(1), false),
+                    // Mix of numbers, text, formulas, explicit sid=0, bold, italic, and None
+                    _ if c == 0 => (ShiftValue { value: ValueWire::Number((r * 10 + c) as f64), formula: None }, Some(0), true),
+                    _ if c == 1 => (ShiftValue { value: ValueWire::Text(format!("row-{r}").into()), formula: None }, Some(1), true),
+                    _ if c == 2 && r % 5 == 0 => (ShiftValue { value: ValueWire::Empty, formula: Some(format!("=A{}", r + 1)) }, Some(2), true),
+                    _ if c == 2 => (ShiftValue { value: ValueWire::Bool(r % 2 == 0), formula: None }, None, true),
+                    _ => (ShiftValue { value: ValueWire::Number(r as f64 * 0.5), formula: None }, if r % 3 == 0 { Some(2) } else { None }, true),
+                };
+                restored.push(PortableAxisCell {
+                    sheet: 0,
+                    row: r,
+                    col: c,
+                    value,
+                    style_idx,
+                    changes_input,
+                });
+            }
+        }
+        // Cross-sheet formula restores on sheet 1 (<=256 slice mixed with >256 sheet 0 slice).
+        for r in 0..8u32 {
+            restored.push(PortableAxisCell {
+                sheet: 1,
+                row: r,
+                col: 0,
+                value: ShiftValue {
+                    value: ValueWire::Empty,
+                    formula: Some(format!("=Sheet1!A{}", r + 1)),
+                },
+                style_idx: Some(1),
+                changes_input: true,
+            });
+        }
+
+        let delta = PortableStructuralUndoDelta {
+            restored_cells: restored.clone(),
+            ..Default::default()
+        };
+        assert!(delta.wire_valid(2, palette.len()), "sorted unique delta must be wire_valid");
+
+        let mut wb_fast = base.clone();
+        let mut wb_ref = base.clone();
+        delta.apply(&mut wb_fast, 0, &palette);
+        apply_cells_oracle(&mut wb_ref, &delta, &palette);
+        wb_ref.sheets[0].edited = true;
+        wb_ref.sheets[0].bump_display_style_revision();
+        wb_ref.dirty = true;
+        assert_sheets_bit_equal(&wb_fast, &wb_ref, "sorted-batch-2408");
+        // Verify explicit sid=0 was preserved (not dropped as None!)
+        assert_eq!(wb_fast.sheets[0].explicit_style_of(12, 0), Some(0));
+        assert_eq!(wb_fast.sheets[0].explicit_style_of(0, 0), Some(0));
+        // Verify unchanged bold on (10, 0) did not enter style_edits
+        assert!(!wb_fast.sheets[0].style_edits.contains(&CellRef::new(10, 0)));
+        assert!(wb_fast.sheets[0].spill_tail_overwritten);
+
+        // 2. Duplicate coordinates & unsorted order: wire_valid must reject, apply must still match oracle!
+        let mut dup_cells = restored;
+        dup_cells.push(PortableAxisCell {
+            sheet: 0,
+            row: 5,
+            col: 0,
+            value: ShiftValue { value: ValueWire::Empty, formula: None },
+            style_idx: Some(2),
+            changes_input: true,
+        });
+        dup_cells.push(PortableAxisCell {
+            sheet: 0,
+            row: 1,
+            col: 1,
+            value: ShiftValue { value: ValueWire::Number(777.0), formula: None },
+            style_idx: None,
+            changes_input: true,
+        });
+        let dup_delta = PortableStructuralUndoDelta {
+            restored_cells: dup_cells,
+            ..Default::default()
+        };
+        assert!(
+            !dup_delta.wire_valid(2, palette.len()),
+            "wire_valid must reject out-of-order duplicate coordinates"
+        );
+        let mut wb_dup_fast = base.clone();
+        let mut wb_dup_ref = base;
+        dup_delta.apply(&mut wb_dup_fast, 0, &palette);
+        apply_cells_oracle(&mut wb_dup_ref, &dup_delta, &palette);
+        wb_dup_ref.sheets[0].edited = true;
+        wb_dup_ref.sheets[0].bump_display_style_revision();
+        wb_dup_ref.dirty = true;
+        assert_sheets_bit_equal(&wb_dup_fast, &wb_dup_ref, "duplicate-fallback");
+        assert!(wb_dup_fast.sheets[0].get(5, 0).is_none());
+        assert_eq!(wb_dup_fast.sheets[0].explicit_style_of(5, 0), Some(italic_sid));
     }
 }

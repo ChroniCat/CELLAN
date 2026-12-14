@@ -1141,6 +1141,50 @@ fn serialize_and_hash_room_tx(patch: &RoomTxPatch) -> Result<(String, [u8; 32]),
     )
 }
 
+#[inline]
+fn value_wire_bit_eq(a: &sheetcore::sync::ValueWire, b: &sheetcore::sync::ValueWire) -> bool {
+    match (a, b) {
+        (sheetcore::sync::ValueWire::Number(x), sheetcore::sync::ValueWire::Number(y)) => {
+            x.to_bits() == y.to_bits()
+        }
+        _ => a == b,
+    }
+}
+
+#[inline]
+fn opt_style_bit_eq(
+    a: Option<&sheetcore::style::CellStyle>,
+    b: Option<&sheetcore::style::CellStyle>,
+) -> bool {
+    match (a, b) {
+        (Some(sa), Some(sb)) => sa.size.to_bits() == sb.size.to_bits(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` only when `a` and `b` are guaranteed to produce bit-for-bit identical
+/// `serde_json` wire bytes (including signed-zero floats), allowing a no-op
+/// `ConditionalPastePatch::canonical_forward` clone to reuse the pre-serialized JSON & digest.
+fn conditional_paste_wire_identical(
+    a: &sheetcore::cell_shift_patch::ConditionalPastePatch,
+    b: &sheetcore::cell_shift_patch::ConditionalPastePatch,
+) -> bool {
+    if a != b {
+        return false;
+    }
+    a.cells.iter().zip(b.cells.iter()).all(|(ca, cb)| {
+        value_wire_bit_eq(&ca.before.value, &cb.before.value)
+            && value_wire_bit_eq(&ca.after.value, &cb.after.value)
+            && opt_style_bit_eq(ca.before_style.as_ref(), cb.before_style.as_ref())
+            && opt_style_bit_eq(ca.after_style.as_ref(), cb.after_style.as_ref())
+    }) && a.sheets.iter().zip(b.sheets.iter()).all(|(sa, sb)| {
+        sa.widths.iter().zip(sb.widths.iter()).all(|(wa, wb)| {
+            wa.0 == wb.0 && wa.1.to_bits() == wb.1.to_bits() && wa.2.to_bits() == wb.2.to_bits()
+        })
+    })
+}
+
 fn fingerprint_pivot_sync(patch: &sheetcore::pivot_sync::PivotSyncPatch) -> Result<[u8; 32], String> {
     fingerprint_bounded_json(
         patch,
@@ -2017,7 +2061,7 @@ impl CellShiftHost {
         conn: Option<u64>,
         precomputed: Option<([u8; 32], Option<String>)>,
     ) -> Result<(), String> {
-        if id == 0 || !patch.wire_valid() {
+        if id == 0 || (precomputed.is_none() && !patch.wire_valid()) {
             return Err("无效的协作事务操作".into());
         }
         if matches!(*patch, RoomTxPatch::CellShift(_)) {
@@ -2076,7 +2120,15 @@ impl CellShiftHost {
         let canonical = rx
             .recv_timeout(Duration::from_secs(12))
             .map_err(|_| "宿主未能及时核对工作簿，请重试".to_string())??;
-        let (canonical_digest, canonical_json) = if Arc::ptr_eq(&canonical, &patch) {
+        let same_as_request = Arc::ptr_eq(&canonical, &patch)
+            || match (&*canonical, &*patch) {
+                (RoomTxPatch::ConditionalPaste(a), RoomTxPatch::ConditionalPaste(b)) => {
+                    conditional_paste_wire_identical(a, b)
+                }
+                _ => false,
+            };
+        let canonical = if same_as_request { patch } else { canonical };
+        let (canonical_digest, canonical_json) = if same_as_request {
             (digest, precomputed_json)
         } else {
             drop(precomputed_json);
@@ -2088,7 +2140,7 @@ impl CellShiftHost {
                 (fingerprint_room_tx(&canonical)?, None)
             }
         };
-        if !canonical.wire_valid()
+        if (!same_as_request && !canonical.wire_valid())
             || (phase != CellShiftPhase::Forward && canonical_digest != digest)
         {
             return Err("宿主历史与操作不匹配".into());
@@ -2289,7 +2341,6 @@ impl CellShiftHost {
                 } else {
                     Vec::new()
                 };
-                let styles = ap.style_changes(forward);
                 let axis_styles = ap.axis_style_changes(forward);
                 let merges = ap.merge_changes(forward);
                 let comments = ap.comment_changes(forward);
@@ -2298,7 +2349,9 @@ impl CellShiftHost {
                     ap.sheet(),
                     &steps,
                     ops,
-                    styles,
+                    ap.style_palette(),
+                    ap.phase_cells(forward),
+                    false,
                     axis_styles,
                     merges,
                     comments,
@@ -2319,7 +2372,6 @@ impl CellShiftHost {
                 } else {
                     Vec::new()
                 };
-                let styles = sp.style_changes(forward);
                 let axis_styles = sp.axis_style_changes(forward);
                 let merges = sp.merge_changes(forward);
                 let comments = sp.comment_changes(forward);
@@ -2328,7 +2380,9 @@ impl CellShiftHost {
                     sp.sheet(),
                     &steps,
                     ops,
-                    styles,
+                    sp.style_palette(),
+                    sp.phase_cells(forward),
+                    forward,
                     axis_styles,
                     merges,
                     comments,
@@ -2424,7 +2478,12 @@ impl CellShiftHost {
         sheet: usize,
         steps: &[sheetcore::structural::Structural],
         ops: Vec<Op>,
-        style_changes: Vec<(usize, u32, u32, Option<sheetcore::style::CellStyle>)>,
+        style_palette: &[(
+            sheetcore::style::CellStyle,
+            sheetcore::cell_shift_patch::StyleExtras,
+        )],
+        phase_cells: &[sheetcore::axis_structural_sync::PortableAxisCell],
+        skip_none_styles: bool,
         axis_styles: Option<AxisStylePatch>,
         merge_changes: Vec<(usize, u32, u32, u32, u32, bool)>,
         comment_changes: (
@@ -2466,14 +2525,30 @@ impl CellShiftHost {
             );
         }
 
-        if !style_changes.is_empty() {
-            update_host_styles_optional(&self.styles, &self.delta_styles, &style_changes);
-            let mut coords_by_sheet: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
-            for &(sh, r, c, _) in &style_changes {
-                coords_by_sheet.entry(sh).or_default().push((r, c));
-            }
-            for (sh, coords) in coords_by_sheet {
-                wm.record_style_coords_for_barrier(sh, coords);
+        if !phase_cells.is_empty() {
+            let applied_styles = update_host_palette_cells_styles(
+                &self.styles,
+                &self.delta_styles,
+                style_palette,
+                phase_cells,
+                skip_none_styles,
+            );
+            if applied_styles > 0 {
+                let pal_len = style_palette.len();
+                if skip_none_styles {
+                    wm.record_style_keys_for_barrier(
+                        applied_styles,
+                        phase_cells
+                            .iter()
+                            .filter(|c| c.style_idx.is_some_and(|i| (i as usize) < pal_len))
+                            .map(|c| (c.sheet, c.row, c.col)),
+                    );
+                } else {
+                    wm.record_style_keys_for_barrier(
+                        applied_styles,
+                        phase_cells.iter().map(|c| (c.sheet, c.row, c.col)),
+                    );
+                }
             }
         }
 
@@ -3894,13 +3969,6 @@ impl Net {
             ));
         }
         if let Some(host) = self.shift_host.clone() {
-            let has_peers = !lock_unpoison(&host.roster).peers.is_empty();
-            let precomputed = if has_peers {
-                let (json, digest) = serialize_and_hash_room_tx(&patch)?;
-                (digest, Some(json))
-            } else {
-                (fingerprint_room_tx(&patch)?, None)
-            };
             if self.pending_structure.swap(true, Ordering::AcqRel) {
                 return Err("正在等待宿主确认上一项结构操作".into());
             }
@@ -3909,16 +3977,32 @@ impl Net {
             let site = self.site;
             let pending = self.room_tx_pending.clone();
             spawn_collecting_thread(move || {
-                if let Err(reason) = host.validate_and_commit_room_tx_cached(
-                    site,
-                    id,
-                    phase,
-                    revision,
-                    patch,
-                    None,
-                    Some(precomputed),
-                ) {
-                    reject_pending_room_tx(&host.events, &pending, id, phase, reason);
+                let precomputed = {
+                    let has_peers = !lock_unpoison(&host.roster).peers.is_empty();
+                    if has_peers {
+                        serialize_and_hash_room_tx(&patch)
+                            .map(|(json, digest)| (digest, Some(json)))
+                    } else {
+                        fingerprint_room_tx(&patch).map(|digest| (digest, None))
+                    }
+                };
+                match precomputed {
+                    Ok(pre) => {
+                        if let Err(reason) = host.validate_and_commit_room_tx_cached(
+                            site,
+                            id,
+                            phase,
+                            revision,
+                            patch,
+                            None,
+                            Some(pre),
+                        ) {
+                            reject_pending_room_tx(&host.events, &pending, id, phase, reason);
+                        }
+                    }
+                    Err(reason) => {
+                        reject_pending_room_tx(&host.events, &pending, id, phase, reason);
+                    }
                 }
             });
             return Ok(());
@@ -4393,5 +4477,195 @@ mod shift_journal_tests {
             let com_fast = encode_room_tx_committed_line(7, 42, phase, 1001, 88, &patch_json);
             assert_eq!(com_fast, com_expected, "RoomTxCommitted mismatch for {phase:?}");
         }
+    }
+
+    #[test]
+    fn stage25_off_ui_request_room_tx_and_conditional_paste_noop_cache_parity() {
+        let _env = crate::test_env::TestEnv::new("stage25-off-ui-room-tx");
+        let (host, port) = crate::net::tests::host_for_test(1, "Host", "doc", "pw");
+
+        let mut wb = sheetcore::model::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(10.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            1,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(20.0),
+                formula: None,
+            },
+        );
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+
+        let guest = crate::net::join(
+            2,
+            "Guest".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw".into(),
+        )
+        .expect("guest connect");
+        let wait_evt = |net: &Net, pred: fn(&NetEvent) -> bool| -> NetEvent {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let e = net
+                    .events
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .expect("timed out waiting for expected NetEvent");
+                if pred(&e) {
+                    return e;
+                }
+            }
+        };
+        let _ = wait_evt(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+        let _ = wait_evt(&guest, |e| {
+            matches!(
+                e,
+                NetEvent::SnapshotDone
+                    | NetEvent::PreparedSnapshotDone(_)
+                    | NetEvent::DeltaSnapshotDone(_)
+            )
+        });
+
+        // 1. AxisStructural Forward + Undo + Redo via off-UI `request_room_tx` (with peer connected -> PreEncoded wire path!).
+        let axis_patch = Arc::new(RoomTxPatch::AxisStructural(
+            sheetcore::room_tx::AxisStructuralPatch::prepare(
+                &wb,
+                0,
+                sheetcore::structural::Structural::DeleteRows { at: 1, n: 1 },
+            )
+            .expect("prepare delete row"),
+        ));
+        for (phase, expected_forward) in [
+            (CellShiftPhase::Forward, true),
+            (CellShiftPhase::Undo, false),
+            (CellShiftPhase::Redo, true),
+        ] {
+            host.request_room_tx(9001, phase, axis_patch.clone())
+                .expect("off-UI request_room_tx should accept immediately");
+            let NetEvent::CheckRoomTx { patch, reply, .. } =
+                wait_evt(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+            else {
+                unreachable!()
+            };
+            assert!(Arc::ptr_eq(&patch, &axis_patch));
+            reply.send(Ok(patch)).unwrap();
+            let NetEvent::RoomTxCommitted {
+                id: h_id,
+                phase: h_phase,
+                seq: h_seq,
+                patch: h_patch,
+                ..
+            } = wait_evt(&host, |e| matches!(e, NetEvent::RoomTxCommitted { .. }))
+            else {
+                unreachable!()
+            };
+            assert_eq!((h_id, h_phase), (9001, phase));
+            assert!(Arc::ptr_eq(&h_patch, &axis_patch));
+            host.finish_structure();
+            host.ack_room_tx(h_seq);
+
+            let NetEvent::RoomTxCommitted {
+                id: g_id,
+                phase: g_phase,
+                seq: g_seq,
+                patch: g_patch,
+                ..
+            } = wait_evt(&guest, |e| matches!(e, NetEvent::RoomTxCommitted { .. }))
+            else {
+                unreachable!()
+            };
+            assert_eq!((g_id, g_phase), (9001, phase));
+            assert_eq!(g_seq, h_seq);
+            assert_eq!(*g_patch, *axis_patch, "guest decoded PreEncoded mismatch for {phase:?}");
+            guest.ack_room_tx(g_seq);
+            assert!(axis_patch.apply(&mut wb, expected_forward));
+            // Give the guest's RoomTxAck TCP frame a brief moment to reach host before next phase.
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        // 2. ConditionalPaste no-op canonical_forward returning a FRESH Arc must reuse precomputed digest/JSON
+        //    via `conditional_paste_wire_identical` AND distinguish signed-zero floats (-0.0 vs +0.0)!
+        let mut after_cp = wb.clone();
+        after_cp.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(0.0),
+                formula: None,
+            },
+        );
+        let cp_pos = sheetcore::cell_shift_patch::ConditionalPastePatch::between(
+            &wb, &after_cp, 0, true, false,
+        )
+        .expect("cp_pos");
+        let mut cp_neg = cp_pos.clone();
+        cp_neg.cells[0].after.value = sheetcore::sync::ValueWire::Number(-0.0);
+        assert_eq!(cp_pos, cp_neg, "Rust PartialEq treats +0.0 == -0.0");
+        assert!(
+            !conditional_paste_wire_identical(&cp_pos, &cp_neg),
+            "wire-identical guard must reject +0.0 vs -0.0"
+        );
+        assert!(conditional_paste_wire_identical(&cp_pos, &cp_pos.clone()));
+
+        let cp_arc = Arc::new(RoomTxPatch::ConditionalPaste(cp_pos.clone()));
+        host.request_room_tx(9002, CellShiftPhase::Forward, cp_arc.clone())
+            .expect("submit conditional paste");
+        let NetEvent::CheckRoomTx { reply, .. } =
+            wait_evt(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+        else {
+            unreachable!()
+        };
+        // Deliberately wrap a fresh cloned Arc (NOT Arc::ptr_eq!) just like `canonical_forward`.
+        let fresh_clone_arc = Arc::new(RoomTxPatch::ConditionalPaste(cp_pos));
+        assert!(!Arc::ptr_eq(&fresh_clone_arc, &cp_arc));
+        reply.send(Ok(fresh_clone_arc)).unwrap();
+        let NetEvent::RoomTxCommitted {
+            id: h_id,
+            patch: h_patch,
+            ..
+        } = wait_evt(&host, |e| matches!(e, NetEvent::RoomTxCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(h_id, 9002);
+        // Same-as-request path reuses the original request Arc!
+        assert!(Arc::ptr_eq(&h_patch, &cp_arc));
+        host.finish_structure();
+
+        let NetEvent::RoomTxCommitted {
+            id: g_id,
+            patch: g_patch,
+            ..
+        } = wait_evt(&guest, |e| matches!(e, NetEvent::RoomTxCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(g_id, 9002);
+        assert_eq!(*g_patch, *cp_arc);
+
+        guest.shutdown();
+        host.shutdown();
     }
 }

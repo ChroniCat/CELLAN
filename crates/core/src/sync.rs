@@ -5774,6 +5774,150 @@ impl BaselineBook {
         self.maybe_compact_or_materialize();
     }
 
+    /// Bulk-restore cells and palette-indexed explicit styles onto this `BaselineBook`.
+    /// Pre-interns `palette` once and installs sorted batches via columnar page builders
+    /// (`LoadedPagesBuilder` / `LoadedStylesBuilder`) without per-cell style interning or
+    /// `Arc::make_mut` churn. Returns immediately without materializing when `cells` is empty.
+    pub fn apply_restored_cells_batch(
+        &mut self,
+        palette: &[(crate::style::CellStyle, crate::cell_shift_patch::StyleExtras)],
+        cells: &[crate::axis_structural_sync::PortableAxisCell],
+    ) {
+        if cells.is_empty() {
+            return;
+        }
+        self.materialize();
+        let palette_ids: Vec<u16> = if palette.is_empty() {
+            Vec::new()
+        } else {
+            let styles = Arc::make_mut(&mut self.styles);
+            palette
+                .iter()
+                .map(|(s, e)| {
+                    styles.intern_with_ext(s.clone(), e.theme, e.pattern.clone(), e.quote)
+                })
+                .collect()
+        };
+
+        const BATCH_THRESHOLD: usize = 256;
+        let apply_seq = |sheets: &mut [Sheet], c: &crate::axis_structural_sync::PortableAxisCell| {
+            let Some(sh) = sheets.get_mut(c.sheet) else {
+                return;
+            };
+            if c.changes_input {
+                let cell = c.value.to_cell();
+                if cell.is_blank() {
+                    sh.remove(c.row, c.col);
+                } else {
+                    sh.set(c.row, c.col, cell);
+                }
+            }
+            let desired_sid = c
+                .style_idx
+                .and_then(|idx| palette_ids.get(idx as usize).copied());
+            if sh.explicit_style_of(c.row, c.col) != desired_sid {
+                let key = crate::model::CellRef::new(c.row, c.col);
+                match desired_sid {
+                    Some(sid) => {
+                        sh.styles.insert(key, sid);
+                    }
+                    None => {
+                        sh.styles.remove(&key);
+                    }
+                }
+            }
+        };
+
+        let strictly_sorted_unique = cells.len() > BATCH_THRESHOLD
+            && cells
+                .windows(2)
+                .all(|w| (w[0].sheet, w[0].row, w[0].col) < (w[1].sheet, w[1].row, w[1].col));
+
+        if !strictly_sorted_unique {
+            for c in cells {
+                apply_seq(&mut self.sheets, c);
+            }
+            return;
+        }
+
+        let mut idx = 0usize;
+        let total = cells.len();
+        while idx < total {
+            let si = cells[idx].sheet;
+            let mut end = idx + 1;
+            while end < total && cells[end].sheet == si {
+                end += 1;
+            }
+            let slice = &cells[idx..end];
+            idx = end;
+            if slice.len() <= BATCH_THRESHOLD {
+                for c in slice {
+                    apply_seq(&mut self.sheets, c);
+                }
+                continue;
+            }
+            let Some(sh) = self.sheets.get_mut(si) else {
+                continue;
+            };
+            let mut cell_builder =
+                crate::store::LoadedPagesBuilder::new(crate::store::PAGE_ROWS as usize);
+            let mut style_builder =
+                crate::store::LoadedStylesBuilder::new(crate::store::PAGE_ROWS as usize);
+            let mut has_cells = false;
+            let mut has_styles = false;
+            let styles_empty = sh.styles.is_empty();
+
+            for c in slice {
+                let in_bounds = c.row < MAX_ROWS && c.col < MAX_COLS;
+                if c.changes_input {
+                    let cell = c.value.to_cell();
+                    if !in_bounds || cell.is_blank() {
+                        if cell.is_blank() {
+                            sh.remove(c.row, c.col);
+                        } else {
+                            sh.set(c.row, c.col, cell);
+                        }
+                    } else {
+                        cell_builder.set(c.row, c.col, cell);
+                        has_cells = true;
+                    }
+                }
+                let desired_sid = c
+                    .style_idx
+                    .and_then(|pidx| palette_ids.get(pidx as usize).copied());
+                let cur_sid = if styles_empty {
+                    None
+                } else {
+                    sh.explicit_style_of(c.row, c.col)
+                };
+                if cur_sid != desired_sid {
+                    let key = crate::model::CellRef::new(c.row, c.col);
+                    match desired_sid {
+                        Some(sid) => {
+                            style_builder.set(key, sid);
+                            has_styles = true;
+                        }
+                        None => {
+                            sh.styles.remove(&key);
+                        }
+                    }
+                }
+            }
+
+            if has_cells {
+                let loaded_pages = cell_builder.finish();
+                if sh.cells_mut().install_loaded_pages(loaded_pages) {
+                    sh.bump_formula_revision();
+                }
+                sh.edited = true;
+            }
+            if has_styles {
+                sh.styles.install_loaded_pages(style_builder.finish());
+                sh.styles_dirty = true;
+            }
+        }
+    }
+
     pub fn permute_axis(
         &mut self,
         target_sheet: usize,
@@ -5930,37 +6074,122 @@ pub struct Peer {
 }
 
 /// Discard deleted coordinates and relocate only keys affected by the edit.
-/// Reinsert moved entries after extraction so shifted keys cannot collide with old ones.
+/// Uses `BTreeMap::split_off` + bulk `from_iter` / `append` on row shifts to avoid
+/// O(N log N) per-entry rebalancing when deleting or shifting large restored blocks.
 pub fn shift_cell_map<V>(cells: &mut std::collections::BTreeMap<(usize, u32, u32), V>, sheet: usize,
                          op: &crate::structural::Structural, mut relocate: impl FnMut(&mut V, u32, u32)) {
-    let mut moved = Vec::new();
+    if cells.is_empty() {
+        return;
+    }
     use crate::structural::Structural::*;
-    let mut extract = |map: &mut std::collections::BTreeMap<_, V>, first, last| {
-        for ((_, r, c), mut value) in map.extract_if(first..=last, |_, _| true) {
-            if let Some((row, col)) = shift_structural_coord(r, c, op) {
-                relocate(&mut value, row, col);
-                moved.push(((sheet, row, col), value));
+    match *op {
+        DeleteRows { at, n } => {
+            if n == 0 {
+                return;
+            }
+            let mut tail = cells.split_off(&(sheet, at, 0));
+            if tail.is_empty() {
+                return;
+            }
+            let mut after_sheet = sheet
+                .checked_add(1)
+                .map(|ns| tail.split_off(&(ns, 0, 0)))
+                .unwrap_or_default();
+            if !tail.is_empty() {
+                if let Some(end_r) = at.checked_add(n) {
+                    let surviving = tail.split_off(&(sheet, end_r, 0));
+                    drop(tail);
+                    if !surviving.is_empty() {
+                        let mut shifted: std::collections::BTreeMap<_, V> = surviving
+                            .into_iter()
+                            .map(|((_, r, c), mut value)| {
+                                let nr = r - n;
+                                relocate(&mut value, nr, c);
+                                ((sheet, nr, c), value)
+                            })
+                            .collect();
+                        cells.append(&mut shifted);
+                    }
+                } else {
+                    drop(tail);
+                }
+            }
+            if !after_sheet.is_empty() {
+                cells.append(&mut after_sheet);
             }
         }
-    };
-    match *op {
-        InsertRows { at, .. } | DeleteRows { at, .. } => {
-            extract(cells, (sheet, at, 0), (sheet, u32::MAX, u32::MAX));
+        InsertRows { at, n } => {
+            if n == 0 {
+                return;
+            }
+            let mut tail = cells.split_off(&(sheet, at, 0));
+            if tail.is_empty() {
+                return;
+            }
+            let mut after_sheet = sheet
+                .checked_add(1)
+                .map(|ns| tail.split_off(&(ns, 0, 0)))
+                .unwrap_or_default();
+            if !tail.is_empty() {
+                let mut shifted: std::collections::BTreeMap<_, V> = tail
+                    .into_iter()
+                    .filter_map(|((_, r, c), mut value)| {
+                        let (nr, nc) = shift_structural_coord(r, c, op)?;
+                        relocate(&mut value, nr, nc);
+                        Some(((sheet, nr, nc), value))
+                    })
+                    .collect();
+                cells.append(&mut shifted);
+            }
+            if !after_sheet.is_empty() {
+                cells.append(&mut after_sheet);
+            }
         }
         InsertCols { at: 0, .. } | DeleteCols { at: 0, .. } => {
-            extract(cells, (sheet, 0, 0), (sheet, u32::MAX, u32::MAX));
+            let mut tail = cells.split_off(&(sheet, 0, 0));
+            if tail.is_empty() {
+                return;
+            }
+            let mut after_sheet = sheet
+                .checked_add(1)
+                .map(|ns| tail.split_off(&(ns, 0, 0)))
+                .unwrap_or_default();
+            if !tail.is_empty() {
+                let mut shifted: std::collections::BTreeMap<_, V> = tail
+                    .into_iter()
+                    .filter_map(|((_, r, c), mut value)| {
+                        let (nr, nc) = shift_structural_coord(r, c, op)?;
+                        relocate(&mut value, nr, nc);
+                        Some(((sheet, nr, nc), value))
+                    })
+                    .collect();
+                cells.append(&mut shifted);
+            }
+            if !after_sheet.is_empty() {
+                cells.append(&mut after_sheet);
+            }
         }
         InsertCols { at, .. } | DeleteCols { at, .. } => {
             // Seek directly to each occupied row's affected suffix.
+            let mut moved = Vec::new();
             let mut start = 0;
-            while let Some((&(_, row, _), _)) = cells.range((sheet,start,0)..=(sheet,u32::MAX,u32::MAX)).next() {
-                extract(cells, (sheet, row, at), (sheet, row, u32::MAX));
+            while let Some((&(_, row, _), _)) =
+                cells.range((sheet, start, 0)..=(sheet, u32::MAX, u32::MAX)).next()
+            {
+                for ((_, r, c), mut value) in
+                    cells.extract_if((sheet, row, at)..=(sheet, row, u32::MAX), |_, _| true)
+                {
+                    if let Some((nr, nc)) = shift_structural_coord(r, c, op) {
+                        relocate(&mut value, nr, nc);
+                        moved.push(((sheet, nr, nc), value));
+                    }
+                }
                 let Some(next) = row.checked_add(1) else { break };
                 start = next;
             }
+            cells.extend(moved);
         }
     }
-    cells.extend(moved);
 }
 
 pub fn shift_coord_set(
@@ -5968,34 +6197,108 @@ pub fn shift_coord_set(
     sheet: usize,
     op: &crate::structural::Structural,
 ) {
-    let mut moved = Vec::new();
+    if coords.is_empty() {
+        return;
+    }
     use crate::structural::Structural::*;
-    let mut extract = |set: &mut BTreeSet<(usize, u32, u32)>, first, last| {
-        for (_, r, c) in set.extract_if(first..=last, |_| true) {
-            if let Some((row, col)) = shift_structural_coord(r, c, op) {
-                moved.push((sheet, row, col));
+    match *op {
+        DeleteRows { at, n } => {
+            if n == 0 {
+                return;
+            }
+            let mut tail = coords.split_off(&(sheet, at, 0));
+            if tail.is_empty() {
+                return;
+            }
+            let mut after_sheet = sheet
+                .checked_add(1)
+                .map(|ns| tail.split_off(&(ns, 0, 0)))
+                .unwrap_or_default();
+            if !tail.is_empty() {
+                if let Some(end_r) = at.checked_add(n) {
+                    let surviving = tail.split_off(&(sheet, end_r, 0));
+                    drop(tail);
+                    if !surviving.is_empty() {
+                        let mut shifted: BTreeSet<_> = surviving
+                            .into_iter()
+                            .map(|(_, r, c)| (sheet, r - n, c))
+                            .collect();
+                        coords.append(&mut shifted);
+                    }
+                } else {
+                    drop(tail);
+                }
+            }
+            if !after_sheet.is_empty() {
+                coords.append(&mut after_sheet);
             }
         }
-    };
-    match *op {
-        InsertRows { at, .. } | DeleteRows { at, .. } => {
-            extract(coords, (sheet, at, 0), (sheet, u32::MAX, u32::MAX));
+        InsertRows { at, n } => {
+            if n == 0 {
+                return;
+            }
+            let mut tail = coords.split_off(&(sheet, at, 0));
+            if tail.is_empty() {
+                return;
+            }
+            let mut after_sheet = sheet
+                .checked_add(1)
+                .map(|ns| tail.split_off(&(ns, 0, 0)))
+                .unwrap_or_default();
+            if !tail.is_empty() {
+                let mut shifted: BTreeSet<_> = tail
+                    .into_iter()
+                    .filter_map(|(_, r, c)| {
+                        shift_structural_coord(r, c, op).map(|(nr, nc)| (sheet, nr, nc))
+                    })
+                    .collect();
+                coords.append(&mut shifted);
+            }
+            if !after_sheet.is_empty() {
+                coords.append(&mut after_sheet);
+            }
         }
         InsertCols { at: 0, .. } | DeleteCols { at: 0, .. } => {
-            extract(coords, (sheet, 0, 0), (sheet, u32::MAX, u32::MAX));
+            let mut tail = coords.split_off(&(sheet, 0, 0));
+            if tail.is_empty() {
+                return;
+            }
+            let mut after_sheet = sheet
+                .checked_add(1)
+                .map(|ns| tail.split_off(&(ns, 0, 0)))
+                .unwrap_or_default();
+            if !tail.is_empty() {
+                let mut shifted: BTreeSet<_> = tail
+                    .into_iter()
+                    .filter_map(|(_, r, c)| {
+                        shift_structural_coord(r, c, op).map(|(nr, nc)| (sheet, nr, nc))
+                    })
+                    .collect();
+                coords.append(&mut shifted);
+            }
+            if !after_sheet.is_empty() {
+                coords.append(&mut after_sheet);
+            }
         }
         InsertCols { at, .. } | DeleteCols { at, .. } => {
+            let mut moved = Vec::new();
             let mut start = 0;
             while let Some(&(_, row, _)) =
                 coords.range((sheet, start, 0)..=(sheet, u32::MAX, u32::MAX)).next()
             {
-                extract(coords, (sheet, row, at), (sheet, row, u32::MAX));
+                for (_, r, c) in
+                    coords.extract_if((sheet, row, at)..=(sheet, row, u32::MAX), |_| true)
+                {
+                    if let Some((nr, nc)) = shift_structural_coord(r, c, op) {
+                        moved.push((sheet, nr, nc));
+                    }
+                }
                 let Some(next) = row.checked_add(1) else { break };
                 start = next;
             }
+            coords.extend(moved);
         }
     }
-    coords.extend(moved);
 }
 
 /// Discard coordinates inside deleted row intervals and shift surviving rows `>= min_row` in one pass.
@@ -6005,20 +6308,35 @@ pub fn shift_cell_map_delete_rows<V>(
     intervals: &[(u32, u32)],
     mut relocate: impl FnMut(&mut V, u32, u32),
 ) {
+    if cells.is_empty() {
+        return;
+    }
     let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
         return;
     };
     let min_row = del.min_at();
-    let mut moved = Vec::new();
-    for ((_, r, c), mut value) in
-        cells.extract_if((sheet, min_row, 0)..=(sheet, u32::MAX, u32::MAX), |_, _| true)
-    {
-        if let Some(row) = del.map(r) {
-            relocate(&mut value, row, c);
-            moved.push(((sheet, row, c), value));
-        }
+    let mut tail = cells.split_off(&(sheet, min_row, 0));
+    if tail.is_empty() {
+        return;
     }
-    cells.extend(moved);
+    let mut after_sheet = sheet
+        .checked_add(1)
+        .map(|ns| tail.split_off(&(ns, 0, 0)))
+        .unwrap_or_default();
+    if !tail.is_empty() {
+        let mut shifted: BTreeMap<_, V> = tail
+            .into_iter()
+            .filter_map(|((_, r, c), mut value)| {
+                let row = del.map(r)?;
+                relocate(&mut value, row, c);
+                Some(((sheet, row, c), value))
+            })
+            .collect();
+        cells.append(&mut shifted);
+    }
+    if !after_sheet.is_empty() {
+        cells.append(&mut after_sheet);
+    }
 }
 
 /// Discard coordinates inside deleted row intervals and shift surviving rows `>= min_row` in one pass.
@@ -6027,19 +6345,31 @@ pub fn shift_coord_set_delete_rows(
     sheet: usize,
     intervals: &[(u32, u32)],
 ) {
+    if coords.is_empty() {
+        return;
+    }
     let Some(del) = crate::structural::RowDeleteMap::from_intervals(intervals) else {
         return;
     };
     let min_row = del.min_at();
-    let mut moved = Vec::new();
-    for (_, r, c) in
-        coords.extract_if((sheet, min_row, 0)..=(sheet, u32::MAX, u32::MAX), |_| true)
-    {
-        if let Some(row) = del.map(r) {
-            moved.push((sheet, row, c));
-        }
+    let mut tail = coords.split_off(&(sheet, min_row, 0));
+    if tail.is_empty() {
+        return;
     }
-    coords.extend(moved);
+    let mut after_sheet = sheet
+        .checked_add(1)
+        .map(|ns| tail.split_off(&(ns, 0, 0)))
+        .unwrap_or_default();
+    if !tail.is_empty() {
+        let mut shifted: BTreeSet<_> = tail
+            .into_iter()
+            .filter_map(|(_, r, c)| del.map(r).map(|row| (sheet, row, c)))
+            .collect();
+        coords.append(&mut shifted);
+    }
+    if !after_sheet.is_empty() {
+        coords.append(&mut after_sheet);
+    }
 }
 
 /// Bijectively permute only entries inside `[lo, hi)` on `sheet` in `O(occupied_in_band)`.
@@ -6820,19 +7150,161 @@ impl Peer {
         }
         self.clock = self.clock.max(op.ts);
         let key = (op.sheet, op.row, op.col);
-        if let Some(cur) = self.cells.get_overlay(&key) {
-            if !op.newer_than(cur) {
-                return false;
+        match self.cells.overlay.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                if !op.newer_than(occ.get()) {
+                    return false;
+                }
+                let had_formula = occ.get().formula.is_some();
+                let has_formula = op.formula.is_some();
+                if has_formula && !had_formula {
+                    self.cells.formula_keys.insert(key);
+                } else if !has_formula && had_formula {
+                    self.cells.formula_keys.remove(&key);
+                }
+                if !self.cells.removed_baseline.is_empty() {
+                    self.cells.removed_baseline.remove(&key);
+                }
+                occ.insert(op);
+                true
             }
-        } else if let Some(base) = self.cells.baseline()
-            && (op.ts, op.site) <= (1, base.site)
-            && !self.cells.removed_baseline.contains(&key)
-            && base.has_cell(op.sheet, op.row, op.col)
-        {
-            return false;
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                if let Some(base) = self.cells.baseline.as_ref()
+                    && (op.ts, op.site) <= (1, base.site)
+                    && !self.cells.removed_baseline.contains(&key)
+                    && base.has_cell(op.sheet, op.row, op.col)
+                {
+                    return false;
+                }
+                if !self.cells.removed_baseline.is_empty() {
+                    self.cells.removed_baseline.remove(&key);
+                }
+                if op.formula.is_some() {
+                    self.cells.formula_keys.insert(key);
+                }
+                vac.insert(op);
+                true
+            }
         }
-        self.cells.insert(key, op);
-        true
+    }
+
+    /// Batch-apply a collection of remote/restored ops with exact LWW parity against per-op `apply`.
+    /// Uses bottom-up `BTreeMap` construction / `append` when the batch is large, valid, strictly
+    /// sorted, beats any baseline timestamp, and does not overlap existing overlay keys.
+    /// Returns the number of ops that actually updated local state.
+    pub fn apply_batch(&mut self, ops: impl IntoIterator<Item = Op>) -> usize {
+        self.apply_shared_batch(ops.into_iter().map(Arc::new))
+    }
+
+    pub fn apply_shared_batch(&mut self, ops: impl IntoIterator<Item = Arc<Op>>) -> usize {
+        let iter = ops.into_iter();
+        let (low, _) = iter.size_hint();
+        if low < 32 {
+            let mut applied = 0usize;
+            for op in iter {
+                if self.apply_shared(op) {
+                    applied += 1;
+                }
+            }
+            return applied;
+        }
+        let batch: Vec<Arc<Op>> = iter.collect();
+        if batch.len() < 32 {
+            let mut applied = 0usize;
+            for op in batch {
+                if self.apply_shared(op) {
+                    applied += 1;
+                }
+            }
+            return applied;
+        }
+        let base_site = self.cells.baseline.as_ref().map(|b| b.site);
+        let mut prev_key: Option<(usize, u32, u32)> = None;
+        let mut max_ts = self.clock;
+        let mut fast_ok = true;
+        for op in &batch {
+            if !op.is_valid() {
+                fast_ok = false;
+                break;
+            }
+            if let Some(bs) = base_site
+                && (op.ts, op.site) <= (1, bs)
+            {
+                fast_ok = false;
+                break;
+            }
+            let key = (op.sheet, op.row, op.col);
+            if let Some(prev) = prev_key
+                && key <= prev
+            {
+                fast_ok = false;
+                break;
+            }
+            prev_key = Some(key);
+            max_ts = max_ts.max(op.ts);
+        }
+        if fast_ok {
+            let first_key = {
+                let op = &batch[0];
+                (op.sheet, op.row, op.col)
+            };
+            let last_key = prev_key.unwrap();
+            let disjoint_overlay = self.cells.overlay.is_empty()
+                || self
+                    .cells
+                    .overlay
+                    .range(first_key..=last_key)
+                    .next()
+                    .is_none();
+            let disjoint_removed = self.cells.removed_baseline.is_empty()
+                || self
+                    .cells
+                    .removed_baseline
+                    .range(first_key..=last_key)
+                    .next()
+                    .is_none();
+            if disjoint_overlay && disjoint_removed {
+                let count = batch.len();
+                self.clock = max_ts;
+                let mut fkeys: BTreeSet<(usize, u32, u32)> = batch
+                    .iter()
+                    .filter(|op| op.formula.is_some())
+                    .map(|op| (op.sheet, op.row, op.col))
+                    .collect();
+                let mut built: BTreeMap<(usize, u32, u32), Arc<Op>> = batch
+                    .into_iter()
+                    .map(|op| ((op.sheet, op.row, op.col), op))
+                    .collect();
+                if self.cells.overlay.is_empty() {
+                    self.cells.overlay = built;
+                } else {
+                    let mut after = self.cells.overlay.split_off(&first_key);
+                    self.cells.overlay.append(&mut built);
+                    if !after.is_empty() {
+                        self.cells.overlay.append(&mut after);
+                    }
+                }
+                if !fkeys.is_empty() {
+                    if self.cells.formula_keys.is_empty() {
+                        self.cells.formula_keys = fkeys;
+                    } else {
+                        let mut after_f = self.cells.formula_keys.split_off(&first_key);
+                        self.cells.formula_keys.append(&mut fkeys);
+                        if !after_f.is_empty() {
+                            self.cells.formula_keys.append(&mut after_f);
+                        }
+                    }
+                }
+                return count;
+            }
+        }
+        let mut applied = 0usize;
+        for op in batch {
+            if self.apply_shared(op) {
+                applied += 1;
+            }
+        }
+        applied
     }
 
     /// 强制以宿主权威版本覆盖单格状态（用于租约冲突被宿主驳回后的本地回滚）
@@ -8730,5 +9202,224 @@ mod tests {
             site: 2,
         }));
         assert_eq!(peer.cells.get(&(0, 3, 0)).unwrap().value, ValueWire::Number(333.0));
+    }
+
+    #[test]
+    fn stage25_peer_and_baseline_batch_restore_and_split_off_shift_parity() {
+        use crate::axis_structural_sync::PortableAxisCell;
+        use crate::cell_shift_patch::{ShiftValue, StyleExtras};
+        use crate::structural::Structural as S;
+        use crate::style::CellStyle;
+
+        // 1. Peer::apply_batch on 10,500 restored cells (between existing pre-band & post-band edits)
+        //    must match cell-by-cell Peer::apply bit-for-bit AND keep BaselineBook lazy!
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Ref"));
+        wb.sheets[0].set(0, 0, cell_num(1.0));
+        wb.sheets[0].set(5, 0, cell_num(5.0));
+        wb.sheets[0].set(4000, 0, cell_num(4000.0));
+        wb.sheets[1].set(0, 0, cell_num(99.0));
+
+        let mut peer_batch = Peer::new(1);
+        let mut peer_seq = Peer::new(1);
+        peer_batch.seed_workbook(&wb);
+        peer_seq.seed_workbook(&wb);
+
+        let names = vec!["Sheet1".to_string(), "Ref".to_string()];
+        // Shift baseline lazily + place pre-band (row 5) and post-band (row 3500) + sheet 1 overlay ops.
+        for peer in [&mut peer_batch, &mut peer_seq] {
+            peer.shift_structural_with_formulas(&names, 0, &S::InsertRows { at: 1000, n: 1500 });
+            assert!(peer.apply(Op {
+                sheet: 0,
+                row: 5,
+                col: 0,
+                value: ValueWire::Number(55.0),
+                formula: None,
+                ts: 10,
+                site: 2,
+            }));
+            assert!(peer.apply(Op {
+                sheet: 0,
+                row: 3500,
+                col: 0,
+                value: ValueWire::Empty,
+                formula: Some(Arc::from("=A6")),
+                ts: 11,
+                site: 2,
+            }));
+            assert!(peer.apply(Op {
+                sheet: 1,
+                row: 0,
+                col: 0,
+                value: ValueWire::Number(199.0),
+                formula: None,
+                ts: 12,
+                site: 2,
+            }));
+        }
+
+        // 1,500 rows x 7 cols = 10,500 sorted restored ops strictly inside [1000..2500).
+        let mut restored_ops = Vec::with_capacity(10_500);
+        let mut ts = 100u64;
+        for r in 1000..2500u32 {
+            for c in 0..7u32 {
+                let formula = (c == 6).then(|| Arc::<str>::from(format!("=A{}", r + 1)));
+                let value = if formula.is_some() {
+                    ValueWire::Empty
+                } else {
+                    ValueWire::Number((r * 10 + c) as f64)
+                };
+                restored_ops.push(Op {
+                    sheet: 0,
+                    row: r,
+                    col: c,
+                    value,
+                    formula,
+                    ts,
+                    site: 1,
+                });
+                ts += 1;
+            }
+        }
+
+        let applied_batch = peer_batch.apply_batch(restored_ops.clone());
+        let mut applied_seq = 0usize;
+        for op in restored_ops {
+            if peer_seq.apply(op) {
+                applied_seq += 1;
+            }
+        }
+        assert_eq!(applied_batch, 10_500);
+        assert_eq!(applied_batch, applied_seq);
+        assert_eq!(peer_batch.clock, peer_seq.clock);
+        assert_eq!(peer_batch.cells.overlay, peer_seq.cells.overlay);
+        assert_eq!(peer_batch.cells.formula_keys, peer_seq.cells.formula_keys);
+        assert_eq!(peer_batch.cells.removed_baseline, peer_seq.cells.removed_baseline);
+        assert!(
+            peer_batch.cells.baseline().unwrap().has_pending_structural(),
+            "Peer::apply_batch must NOT eagerly materialize lazy BaselineBook"
+        );
+
+        // 2. Overlapping / out-of-order / stale ts=1 batch must ALSO match cell-by-cell apply!
+        let mixed_ops = vec![
+            Op { sheet: 0, row: 1005, col: 6, value: ValueWire::Number(9.0), formula: None, ts: ts + 5, site: 3 },
+            Op { sheet: 0, row: 1005, col: 6, value: ValueWire::Number(1.0), formula: None, ts: 50, site: 9 },
+            Op { sheet: 0, row: 5, col: 0, value: ValueWire::Empty, formula: Some(Arc::from("=1+1")), ts: ts + 6, site: 3 },
+            Op { sheet: 0, row: 0, col: 0, value: ValueWire::Number(77.0), formula: None, ts: 1, site: 1 },
+        ];
+        let mixed_applied_batch = peer_batch.apply_batch(mixed_ops.clone());
+        let mixed_applied_seq = mixed_ops.into_iter().filter(|op| peer_seq.apply(op.clone())).count();
+        assert_eq!(mixed_applied_batch, mixed_applied_seq);
+        assert_eq!(peer_batch.cells.overlay, peer_seq.cells.overlay);
+        assert_eq!(peer_batch.cells.formula_keys, peer_seq.cells.formula_keys);
+
+        // 3. Redo DeleteRows(1000, 1500) + InsertRows(100, 20) + DeleteRowIntervals on 10.5k overlay
+        //    verifies split_off shift_cell_map / shift_coord_set preserves pre/post-band & sheet 1!
+        let mut expected_overlay = peer_batch.cells.overlay.clone();
+        let mut expected_fkeys = peer_batch.cells.formula_keys.clone();
+        // Reference manual shift for DeleteRows(1000, 1500):
+        expected_overlay = expected_overlay
+            .into_iter()
+            .filter_map(|((s, r, c), mut op)| {
+                if s != 0 {
+                    return Some(((s, r, c), op));
+                }
+                let (nr, nc) = shift_structural_coord(r, c, &S::DeleteRows { at: 1000, n: 1500 })?;
+                Arc::make_mut(&mut op).row = nr;
+                Arc::make_mut(&mut op).col = nc;
+                Some(((s, nr, nc), op))
+            })
+            .collect();
+        expected_fkeys = expected_fkeys
+            .into_iter()
+            .filter_map(|(s, r, c)| {
+                if s != 0 {
+                    return Some((s, r, c));
+                }
+                let (nr, nc) = shift_structural_coord(r, c, &S::DeleteRows { at: 1000, n: 1500 })?;
+                Some((s, nr, nc))
+            })
+            .collect();
+
+        peer_batch.shift_structural(0, &S::DeleteRows { at: 1000, n: 1500 });
+        assert_eq!(peer_batch.cells.overlay, expected_overlay);
+        assert_eq!(peer_batch.cells.formula_keys, expected_fkeys);
+        assert!(peer_batch.cells.get_overlay(&(0, 2000, 0)).is_some()); // old row 3500 -> 2000!
+        assert!(peer_batch.cells.get_overlay(&(1, 0, 0)).is_some()); // sheet 1 untouched!
+
+        // 4. BaselineBook::apply_restored_cells_batch on 10,500 cells + palette styles (incl. sid=0, None, blanks)
+        let default_st = CellStyle::default_dark();
+        let mut bold = CellStyle::default_dark();
+        bold.bold = true;
+        let palette = vec![
+            (default_st.clone(), StyleExtras::default()),
+            (bold.clone(), StyleExtras::default()),
+        ];
+        let mut base_batch = BaselineBook::from_workbook(1, &wb);
+        base_batch.shift_structural(0, &S::InsertRows { at: 1000, n: 1500 });
+        // Empty slice must NOT materialize pending structural ops!
+        base_batch.apply_restored_cells_batch(&palette, &[]);
+        assert!(base_batch.has_pending_structural());
+
+        let mut base_ref = base_batch.clone();
+        base_ref.materialize();
+        let mut restore_cells = Vec::with_capacity(10_500);
+        for r in 1000..2500u32 {
+            for c in 0..7u32 {
+                let (value, style_idx) = if r == 1002 && c == 0 {
+                    (ShiftValue { value: ValueWire::Empty, formula: None }, None)
+                } else if c == 6 {
+                    (ShiftValue { value: ValueWire::Empty, formula: Some(format!("=A{}", r + 1)) }, Some(1))
+                } else {
+                    (ShiftValue { value: ValueWire::Number((r * 7 + c) as f64), formula: None }, if c == 0 { Some(0) } else if c % 2 == 1 { Some(1) } else { None })
+                };
+                restore_cells.push(PortableAxisCell {
+                    sheet: 0,
+                    row: r,
+                    col: c,
+                    value,
+                    style_idx,
+                    changes_input: true,
+                });
+            }
+        }
+        base_batch.apply_restored_cells_batch(&palette, &restore_cells);
+        // Apply cell-by-cell onto base_ref:
+        let pal_ids: Vec<u16> = {
+            let st = Arc::make_mut(&mut base_ref.styles);
+            palette
+                .iter()
+                .map(|(s, e)| st.intern_with_ext(s.clone(), e.theme, e.pattern.clone(), e.quote))
+                .collect()
+        };
+        for c in &restore_cells {
+            let sh = &mut base_ref.sheets[c.sheet];
+            let cell = c.value.to_cell();
+            if cell.is_blank() {
+                sh.remove(c.row, c.col);
+            } else {
+                sh.set(c.row, c.col, cell);
+            }
+            let key = crate::model::CellRef::new(c.row, c.col);
+            match c.style_idx.and_then(|i| pal_ids.get(i as usize).copied()) {
+                Some(sid) => { sh.styles.insert(key, sid); }
+                None => { sh.styles.remove(&key); }
+            }
+        }
+        assert_eq!(base_batch.sheets[0].len(), base_ref.sheets[0].len());
+        assert_eq!(base_batch.sheets[0].styles.len(), base_ref.sheets[0].styles.len());
+        for probe in [(0, 0), (5, 0), (1000, 0), (1000, 1), (1000, 6), (1002, 0), (2499, 6), (5500, 0)] {
+            assert_eq!(
+                base_batch.cell_op(0, probe.0, probe.1),
+                base_ref.cell_op(0, probe.0, probe.1),
+                "cell_op mismatch at {probe:?}"
+            );
+            assert_eq!(
+                base_batch.cell_style_id(0, probe.0, probe.1),
+                base_ref.cell_style_id(0, probe.0, probe.1),
+                "style_id mismatch at {probe:?}"
+            );
+        }
+        assert_eq!(base_batch.cell_style_id(0, 1000, 0), Some(0));
     }
 }
