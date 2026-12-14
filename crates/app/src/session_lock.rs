@@ -1107,16 +1107,23 @@ pub fn probe_host_for_file(file: &Path, info: &LockInfo) -> HostLiveness {
 #[cfg(test)]
 thread_local! {
     static SAVE_CHECK_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SAVE_CHECK_FS_AGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_save_check_probe_calls_for_test() {
     SAVE_CHECK_PROBE_CALLS.with(|c| c.set(0));
+    SAVE_CHECK_FS_AGE_CALLS.with(|c| c.set(0));
 }
 
 #[cfg(test)]
 pub(crate) fn save_check_probe_calls_for_test() -> usize {
     SAVE_CHECK_PROBE_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn save_check_fs_age_calls_for_test() -> usize {
+    SAVE_CHECK_FS_AGE_CALLS.with(|c| c.get())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1147,20 +1154,28 @@ fn lock_file_mtime_ns(card: &Path) -> u128 {
 }
 
 fn lock_card_is_stale_for_dead_cache(card: &Path, info: &LockInfo) -> bool {
-    !is_fresh(info) && fs_file_age_secs(card).is_none_or(|age| age > STALE_SECS)
+    if is_fresh(info) {
+        return false;
+    }
+    #[cfg(test)]
+    SAVE_CHECK_FS_AGE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    // Fail closed (M10): cache `Dead` ONLY when filesystem-clock staleness is affirmatively
+    // verified (`Some(age) && age > STALE_SECS`); a failed probe (`None`) must never cache `Dead`.
+    fs_file_age_secs(card).is_some_and(|age| age > STALE_SECS)
 }
 
 /// 保存前外主探活：对已确认失效且心跳已过期的同一份僵尸 `.lock` 卡片（精确匹配路径、会话、
 /// 地址集、心跳、PID 与文件修改时间）在 15 秒内复用 `Dead` 结论，避免每次自动保存重复承受
-/// 1.2 秒 TCP SYN 超时；只要外部宿主接管、续期或改写 `.lock`（任意键变化）立即缓存未命中
-/// 并实测探活，绝不缓存活跃结果，100% 保持 M10 外部接管阻断安全性。
+/// 1.2 秒 TCP SYN 超时或重复写 `.~sf-clk-*.tmp` 探针文件；只要外部宿主接管、续期或改写
+/// `.lock`（任意键变化）立即缓存未命中并实测探活，绝不缓存活跃结果，100% 保持 M10 外部
+/// 接管阻断安全性。
 pub(crate) fn probe_host_for_save_check(file: &Path, info: &LockInfo) -> HostLiveness {
     const DEAD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
     const DEAD_CACHE_MAX_ENTRIES: usize = 64;
     let card = lock_path(file);
     let mtime_ns = lock_file_mtime_ns(&card);
-    let stale_now = mtime_ns != 0 && lock_card_is_stale_for_dead_cache(&card, info);
-    let cache_key = stale_now.then(|| DeadSaveProbeKey {
+    // Pure read-only lookup key (zero temp-file writes on cache hit or clock-skewed live host).
+    let cache_key = (mtime_ns != 0 && !is_fresh(info)).then(|| DeadSaveProbeKey {
         lock_key: pending_write_key_for_lock_path(&card),
         session: info.session.clone(),
         join_spec: info.join_spec(),
@@ -1178,8 +1193,11 @@ pub(crate) fn probe_host_for_save_check(file: &Path, info: &LockInfo) -> HostLiv
     #[cfg(test)]
     SAVE_CHECK_PROBE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let liveness = probe_host_for_file(file, info);
+    // Only run the filesystem-clock staleness check on cache miss AFTER `probe_host_for_file`
+    // confirms `Dead`; an unchanged card that was affirmatively stale stays stale.
     if liveness == HostLiveness::Dead
         && let Some(key) = cache_key
+        && lock_card_is_stale_for_dead_cache(&card, info)
         && let Ok(mut cache) = dead_save_probe_cache().lock()
     {
         let now = std::time::Instant::now();
@@ -2656,7 +2674,41 @@ fn pending_write_key_for_lock_path(card: &Path) -> String {
     let raw = card.to_string_lossy();
     #[cfg(windows)]
     {
-        raw.to_ascii_lowercase()
+        let mut s = raw.replace('/', "\\");
+        let unc = if s
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\UNC\\"))
+        {
+            s = format!("\\\\{}", &s[8..]);
+            true
+        } else {
+            if s.starts_with("\\\\?\\") || s.starts_with("\\\\.\\") {
+                s = s[4..].to_string();
+            }
+            s.starts_with("\\\\")
+        };
+        let body = if unc { &s[2..] } else { s.as_str() };
+        let mut norm = String::with_capacity(s.len());
+        if unc {
+            norm.push_str("\\\\");
+        }
+        let mut prev_sep = false;
+        for ch in body.chars() {
+            if ch == '\\' {
+                if !prev_sep {
+                    norm.push('\\');
+                    prev_sep = true;
+                }
+            } else {
+                norm.push(ch.to_ascii_lowercase());
+                prev_sep = false;
+            }
+        }
+        let min_len = if unc { 2 } else { 3 };
+        while norm.len() > min_len && norm.ends_with('\\') {
+            norm.pop();
+        }
+        norm
     }
     #[cfg(not(windows))]
     {
@@ -4497,6 +4549,59 @@ beat={}
         flush_io_queue();
         assert!(read(&f).is_none());
         assert!(!elect_path(&f).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_write_path_key_normalizes_separators_case_and_verbatim_prefixes() {
+        let a = pending_write_key_for_lock_path(Path::new(r"D:\Finance\Team\.~sheetflow-A.xlsx.lock"));
+        let b = pending_write_key_for_lock_path(Path::new(r"d:/finance/team/.~sheetflow-a.xlsx.lock"));
+        let c = pending_write_key_for_lock_path(Path::new(r"\\?\D:\Finance\Team\.~sheetflow-A.xlsx.lock"));
+        let d = pending_write_key_for_lock_path(Path::new(r"\\?\d:\finance\\team\.~sheetflow-a.xlsx.lock"));
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_eq!(a, d);
+
+        let u1 = pending_write_key_for_lock_path(Path::new(r"\\Server\Share\Dept\.~sheetflow-B.xlsx.lock"));
+        let u2 = pending_write_key_for_lock_path(Path::new(r"\\?\UNC\SERVER\share\dept\.~sheetflow-b.xlsx.lock"));
+        let u3 = pending_write_key_for_lock_path(Path::new(r"\\?\unc\server\share/dept//.~sheetflow-B.xlsx.lock"));
+        assert_eq!(u1, u2);
+        assert_eq!(u1, u3);
+        assert!(u1.starts_with(r"\\server\share\"));
+
+        // Ensure an async write registered under a normal path is flushed when `read()` is called
+        // using forward-slash or `\\?\` verbatim spelling of the same file.
+        let dir = std::env::temp_dir().join(format!(
+            "cellan_lock_norm_key_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("NormKey.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+        enqueue_write_session_full(
+            f.clone(),
+            "127.0.0.1:7899".into(),
+            vec!["127.0.0.1:7899".into()],
+            "tester".into(),
+            "sess-norm-key".into(),
+            1234,
+            String::new(),
+            Some(1),
+            false,
+        );
+        let slash_spelling = PathBuf::from(f.to_string_lossy().replace('\\', "/"));
+        let canonical_spelling = std::fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
+        let got_slash = read(&slash_spelling).expect("read via forward-slash spelling must flush own write");
+        assert_eq!(got_slash.session, "sess-norm-key");
+        let got_canon = read(&canonical_spelling).expect("read via canonical verbatim spelling must succeed");
+        assert_eq!(got_canon.session, "sess-norm-key");
+        enqueue_withdraw_host_session(f.clone(), "sess-norm-key".into());
+        assert!(
+            read(&canonical_spelling).is_none(),
+            "read via canonical verbatim spelling must flush own pending withdraw"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

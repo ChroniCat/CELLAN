@@ -1672,26 +1672,33 @@ mod p2_sched_tests {
             1,
             "first save against stale dead lock must probe once"
         );
+        assert_eq!(
+            session_lock::save_check_fs_age_calls_for_test(),
+            1,
+            "first stale dead lock miss must verify filesystem staleness before caching"
+        );
         assert_eq!(check_save_host(&path, Some("sess-host-a")), None);
         assert_eq!(
             session_lock::save_check_probe_calls_for_test(),
             1,
             "unchanged stale dead lock must hit dead-probe cache without re-probing"
         );
+        assert_eq!(
+            session_lock::save_check_fs_age_calls_for_test(),
+            1,
+            "dead-probe cache hit must perform zero fs_file_age_secs temp-file writes"
+        );
 
-        // 4. M10 safety: external live host takes over `.lock` -> immediate cache miss, live TCP
-        //    probe, and overwrite refusal!
+        // 4. Clock-skewed live foreign host (stale beat, live TCP listener): must NEVER run
+        //    extra fs_file_age_secs temp-file probes in `probe_host_for_save_check` and must
+        //    immediately block overwrite!
         let takeover_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let takeover_addr = takeover_listener.local_addr().unwrap().to_string();
         takeover_listener.set_nonblocking(true).unwrap();
-        session_lock::write_session(
-            &path,
-            &takeover_addr,
-            "external-host",
-            "sess-external-takeover",
-            300,
-        )
-        .unwrap();
+        let skewed_body = format!(
+            "version=2\nfile=shared_ledger.xlsx\nhost={takeover_addr}\nuser=external-host\nmachine=OTHERBOX\npid=88888\nbeat={stale_beat}\nsession=sess-external-takeover\nstarted_ms=300\n"
+        );
+        std::fs::write(&card, skewed_body).unwrap();
         let blocked = check_save_host(&path, Some("sess-host-a"));
         assert!(
             blocked
@@ -1703,6 +1710,11 @@ mod p2_sched_tests {
             session_lock::save_check_probe_calls_for_test(),
             2,
             "external takeover must bypass dead cache and probe live foreign host"
+        );
+        assert_eq!(
+            session_lock::save_check_fs_age_calls_for_test(),
+            1,
+            "live reachable clock-skewed foreign host must not trigger dead-cache fs_file_age_secs write"
         );
         assert!(
             takeover_listener.accept().is_ok(),
@@ -1737,11 +1749,13 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                 TabSlot::Active => {
                     c.wb.dirty
                         && !c.tasks.manual_save_queued
+                        && !c.net.as_ref().is_some_and(|n| !n.hosting)
                         && DocumentTasks::large_for_autosave(c.wb)
                 }
                 TabSlot::Parked(doc) => {
                     doc.core.wb.dirty
                         && !doc.core.tasks.manual_save_queued
+                        && !doc.core.net.as_ref().is_some_and(|n| !n.hosting)
                         && DocumentTasks::large_for_autosave(&doc.core.wb)
                 }
             })
