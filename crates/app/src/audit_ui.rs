@@ -39,27 +39,188 @@ fn normalize_dirty_author<'a>(au: &'a AuditAuthor, committer: &'a AuditAuthor) -
     }
 }
 
+static NEXT_DIRTY_CELL_AUTHORS_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_dirty_cell_authors_id() -> u64 {
+    NEXT_DIRTY_CELL_AUTHORS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+const LARGE_DIRTY_CELL_AUTHORS_DISPOSAL_LEN: usize = 4_096;
+const MAX_UI_DIRTY_CELL_AUTHORS_RETAIN: usize = 8_192;
+
+#[cfg(test)]
+pub(crate) static DISPOSED_DIRTY_CELL_AUTHORS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn drop_dirty_cell_authors_arc(old: Arc<DirtyCellAuthors>) {
+    if old.has_large_payload() {
+        #[cfg(test)]
+        DISPOSED_DIRTY_CELL_AUTHORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::recalc_sched::dispose_large_value(old);
+    }
+}
+
+fn drop_pending_structural_op_authors(op: PendingStructuralOp) {
+    if let Some(prev) = op.prev_dirty_cell_authors {
+        drop_dirty_cell_authors_arc(prev);
+    }
+}
+
+fn clear_pending_structural_ops(ops: &mut Vec<PendingStructuralOp>) {
+    for op in ops.drain(..) {
+        drop_pending_structural_op_authors(op);
+    }
+}
+
+fn retain_pending_structural_ops(
+    ops: &mut Vec<PendingStructuralOp>,
+    mut keep: impl FnMut(&PendingStructuralOp) -> bool,
+) {
+    let mut kept = Vec::with_capacity(ops.len());
+    for op in ops.drain(..) {
+        if keep(&op) {
+            kept.push(op);
+        } else {
+            drop_pending_structural_op_authors(op);
+        }
+    }
+    *ops = kept;
+}
+
 /// 紧凑的未落盘单元格作者归属表：
 /// - `authors` 以 `Arc<Vec<AuditAuthor>>` 驻留去重作者字典，避免批量编辑按格复制 4 个堆 `String`；
 /// - `author_counts` 记录每个槽位当前引用的脏格数，使 `has_other_authors` 与访客联署筛选始终为 O(作者数)；
-/// - `cells` 仅存 `(sheet_identity, row, col) -> u16` 紧凑索引，保存派发时通过 `Arc::clone` 零拷贝传给后台线程。
-#[derive(Clone, Default, Debug)]
+/// - `cells` 仅存 `(sheet_identity, row, col) -> u16` 紧凑索引，保存派发时通过 `Arc::clone` 零拷贝传给后台线程；
+/// - 当后台保存持有强引用（`Arc::strong_count > 1`）期间发生并发单元格编辑时，通过 `fork_or_mut` O(1)
+///   冻结旧层为 `base` 并在新顶层记录并发编辑，保存完成时按 `id` O(1) 剥离并后台释放已提交旧层，
+///   消除 UI 线程 O(200k) HashMap 深拷贝与 `retain` 扫描。
+#[derive(Clone, Debug)]
 pub(crate) struct DirtyCellAuthors {
+    id: u64,
     authors: Arc<Vec<AuditAuthor>>,
     author_counts: Vec<usize>,
     cells: HashMap<(u64, u32, u32), u16>,
+    base: Option<Arc<DirtyCellAuthors>>,
+}
+
+impl Default for DirtyCellAuthors {
+    fn default() -> Self {
+        Self {
+            id: next_dirty_cell_authors_id(),
+            authors: Arc::new(Vec::new()),
+            author_counts: Vec::new(),
+            cells: HashMap::new(),
+            base: None,
+        }
+    }
 }
 
 impl DirtyCellAuthors {
     #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.cells.is_empty()
+        self.cells.is_empty() && self.base.as_ref().is_none_or(|b| b.is_empty())
+    }
+
+    #[inline]
+    fn total_entries_upper_bound(&self) -> usize {
+        self.cells.len().saturating_add(
+            self.base
+                .as_ref()
+                .map_or(0, |b| b.total_entries_upper_bound()),
+        )
+    }
+
+    #[inline]
+    fn has_large_payload(&self) -> bool {
+        self.cells.len() >= LARGE_DIRTY_CELL_AUTHORS_DISPOSAL_LEN
+            || self.base.as_ref().is_some_and(|b| b.has_large_payload())
+    }
+
+    fn has_base_id(&self, target_id: u64) -> bool {
+        self.base
+            .as_ref()
+            .is_some_and(|b| b.id == target_id || b.has_base_id(target_id))
+    }
+
+    fn detach_base_matching(&mut self, target_id: u64) {
+        if let Some(base) = self.base.as_mut() {
+            if base.id == target_id {
+                if let Some(old_base) = self.base.take() {
+                    drop_dirty_cell_authors_arc(old_base);
+                }
+            } else if base.has_base_id(target_id) {
+                Arc::make_mut(base).detach_base_matching(target_id);
+            }
+        }
+    }
+
+    /// Mutate in-place when uniquely owned (`Arc::strong_count == 1`), or O(1)-fork a fresh
+    /// overlay layer backed by `base` when a background save or undo snapshot shares the `Arc`.
+    pub(crate) fn fork_or_mut(slot: &mut Arc<Self>) -> &mut Self {
+        if Arc::strong_count(slot) > 1 && !slot.is_empty() {
+            // Always wrap `slot` itself (even when `slot.cells.is_empty() && slot.base.is_some()`)
+            // so `slot.id` stays in the overlay chain and `detach_committed_snapshot(slot, id)`
+            // always finds and drops the exact committed snapshot on save completion.
+            let frozen_base = Some(Arc::clone(slot));
+            *slot = Arc::new(Self {
+                id: next_dirty_cell_authors_id(),
+                authors: Arc::new(Vec::new()),
+                author_counts: Vec::new(),
+                cells: HashMap::new(),
+                base: frozen_base,
+            });
+        }
+        Arc::make_mut(slot)
+    }
+
+    /// Detach a committed snapshot (`id == committed_id`) in O(1) and offload large disposal
+    /// off the UI thread. Returns `true` when the entire `slot` matched `committed_id` and was
+    /// cleared cleanly (zero concurrent cell edits while the save was in flight).
+    pub(crate) fn detach_committed_snapshot(slot: &mut Arc<Self>, committed_id: u64) -> bool {
+        if slot.id == committed_id {
+            let old = std::mem::replace(slot, Arc::new(Self::default()));
+            drop_dirty_cell_authors_arc(old);
+            return true;
+        }
+        if slot.has_base_id(committed_id) {
+            Arc::make_mut(slot).detach_base_matching(committed_id);
+        }
+        false
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn len(&self) -> usize {
+        if self.base.is_none() {
+            return self.cells.len();
+        }
+        let mut keys = std::collections::HashSet::with_capacity(self.total_entries_upper_bound());
+        let mut cur = Some(self);
+        while let Some(layer) = cur {
+            keys.extend(layer.cells.keys().copied());
+            cur = layer.base.as_deref();
+        }
+        keys.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn top_layer_len(&self) -> usize {
         self.cells.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_base(&self) -> bool {
+        self.base.is_some()
     }
 
     #[cfg(test)]
@@ -71,8 +232,10 @@ impl DirtyCellAuthors {
     #[cfg(test)]
     #[inline]
     pub(crate) fn get(&self, coord: &(u64, u32, u32)) -> Option<&AuditAuthor> {
-        let &idx = self.cells.get(coord)?;
-        self.authors.get(idx as usize)
+        if let Some(&idx) = self.cells.get(coord) {
+            return self.authors.get(idx as usize);
+        }
+        self.base.as_deref()?.get(coord)
     }
 
     #[inline]
@@ -119,6 +282,18 @@ impl DirtyCellAuthors {
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&(u64, u32, u32)) -> bool) {
+        self.retain_inner(&mut keep);
+    }
+
+    fn retain_inner(&mut self, keep: &mut impl FnMut(&(u64, u32, u32)) -> bool) {
+        if let Some(base) = self.base.as_mut() {
+            Arc::make_mut(base).retain_inner(keep);
+            if base.is_empty() {
+                if let Some(old_base) = self.base.take() {
+                    drop_dirty_cell_authors_arc(old_base);
+                }
+            }
+        }
         let counts = &mut self.author_counts;
         self.cells.retain(|coord, idx| {
             if keep(coord) {
@@ -137,7 +312,8 @@ impl DirtyCellAuthors {
     }
 
     pub(crate) fn has_other_authors(&self, committer: &AuditAuthor) -> bool {
-        self.authors
+        let top_has = self
+            .authors
             .iter()
             .zip(self.author_counts.iter())
             .any(|(au, &count)| {
@@ -146,18 +322,24 @@ impl DirtyCellAuthors {
                 }
                 let norm = normalize_dirty_author(au, committer);
                 !norm.pubkey_hex.eq_ignore_ascii_case(&committer.pubkey_hex)
-            })
+            });
+        top_has
+            || self
+                .base
+                .as_deref()
+                .is_some_and(|b| b.has_other_authors(committer))
     }
 
-    /// 将与 `committer` 不同的条目展开为 `sheetcore::audit` 所需的 `HashMap`（在后台保存线程调用）。
-    /// `sheetcore::audit::append_commit_from_diff_with_state_hash` 对未出现在映射中的单元格默认归属
-    /// `committer` 并走指针相等 O(1) 快路径，因此单人编辑（即使 200k 格）直接返回空 `HashMap`，零堆分配。
-    pub(crate) fn materialize_non_committer_map(
+    fn fill_non_committer_map(
         &self,
         committer: &AuditAuthor,
-    ) -> HashMap<(u64, u32, u32), AuditAuthor> {
+        out: &mut HashMap<(u64, u32, u32), AuditAuthor>,
+    ) {
+        if let Some(base) = self.base.as_deref() {
+            base.fill_non_committer_map(committer, out);
+        }
         if self.cells.is_empty() {
-            return HashMap::new();
+            return;
         }
         let mut non_committer_slots: Vec<Option<&AuditAuthor>> =
             Vec::with_capacity(self.authors.len());
@@ -173,15 +355,60 @@ impl DirtyCellAuthors {
             }
             non_committer_slots.push(None);
         }
-        if needed == 0 {
-            return HashMap::new();
+        if needed == 0 && out.is_empty() {
+            return;
         }
-        let mut out = HashMap::with_capacity(needed);
+        out.reserve(needed);
         for (&coord, &idx) in &self.cells {
-            if let Some(Some(au)) = non_committer_slots.get(idx as usize) {
-                out.insert(coord, (*au).clone());
+            match non_committer_slots.get(idx as usize).copied().flatten() {
+                Some(au) => {
+                    out.insert(coord, au.clone());
+                }
+                None => {
+                    out.remove(&coord);
+                }
             }
         }
+    }
+
+    /// 将与 `committer` 不同的条目展开为 `sheetcore::audit` 所需的 `HashMap`（在后台保存线程调用）。
+    /// `sheetcore::audit::append_commit_from_diff_with_state_hash` 对未出现在映射中的单元格默认归属
+    /// `committer` 并走指针相等 O(1) 快路径，因此单人编辑（即使 200k 格）直接返回空 `HashMap`，零堆分配。
+    pub(crate) fn materialize_non_committer_map(
+        &self,
+        committer: &AuditAuthor,
+    ) -> HashMap<(u64, u32, u32), AuditAuthor> {
+        if self.is_empty() {
+            return HashMap::new();
+        }
+        if self.base.is_none() {
+            let mut non_committer_slots: Vec<Option<&AuditAuthor>> =
+                Vec::with_capacity(self.authors.len());
+            let mut needed = 0usize;
+            for (au, &count) in self.authors.iter().zip(self.author_counts.iter()) {
+                if count > 0 {
+                    let norm = normalize_dirty_author(au, committer);
+                    if norm != committer {
+                        non_committer_slots.push(Some(norm));
+                        needed += count;
+                        continue;
+                    }
+                }
+                non_committer_slots.push(None);
+            }
+            if needed == 0 {
+                return HashMap::new();
+            }
+            let mut out = HashMap::with_capacity(needed);
+            for (&coord, &idx) in &self.cells {
+                if let Some(Some(au)) = non_committer_slots.get(idx as usize) {
+                    out.insert(coord, (*au).clone());
+                }
+            }
+            return out;
+        }
+        let mut out = HashMap::new();
+        self.fill_non_committer_map(committer, &mut out);
         out
     }
 
@@ -190,9 +417,13 @@ impl DirtyCellAuthors {
         sheet_id: u64,
         op: &sheetcore::structural::Structural,
     ) -> bool {
-        self.cells.keys().any(|&(sid, r, c)| {
+        let top = self.cells.keys().any(|&(sid, r, c)| {
             sid == sheet_id && sheetcore::sync::shift_structural_coord(r, c, op) != Some((r, c))
-        })
+        });
+        top || self
+            .base
+            .as_deref()
+            .is_some_and(|b| b.any_affected_by_structural(sheet_id, op))
     }
 
     pub(crate) fn shifted_structural(
@@ -200,6 +431,11 @@ impl DirtyCellAuthors {
         sheet_id: u64,
         op: &sheetcore::structural::Structural,
     ) -> Self {
+        let shifted_base = self
+            .base
+            .as_ref()
+            .map(|b| Self::shifted_structural_arc(b, sheet_id, op))
+            .filter(|b| !b.is_empty());
         let mut cells = HashMap::with_capacity(self.cells.len());
         let mut author_counts = vec![0usize; self.authors.len()];
         for (&(sid, r, c), &idx) in &self.cells {
@@ -217,13 +453,23 @@ impl DirtyCellAuthors {
                 }
             }
         }
-        if cells.is_empty() {
+        if cells.is_empty() && shifted_base.is_none() {
             Self::default()
+        } else if cells.is_empty() {
+            Self {
+                id: next_dirty_cell_authors_id(),
+                authors: Arc::new(Vec::new()),
+                author_counts: Vec::new(),
+                cells,
+                base: shifted_base,
+            }
         } else {
             Self {
+                id: next_dirty_cell_authors_id(),
                 authors: Arc::clone(&self.authors),
                 author_counts,
                 cells,
+                base: shifted_base,
             }
         }
     }
@@ -233,6 +479,14 @@ impl DirtyCellAuthors {
         sheet_id: u64,
         op: &sheetcore::structural::Structural,
     ) {
+        self.id = next_dirty_cell_authors_id();
+        if let Some(base) = self.base.take() {
+            let shifted = Self::shifted_structural_arc(&base, sheet_id, op);
+            drop_dirty_cell_authors_arc(base);
+            if !shifted.is_empty() {
+                self.base = Some(shifted);
+            }
+        }
         let old_cells = std::mem::take(&mut self.cells);
         let mut cells = HashMap::with_capacity(old_cells.len());
         self.author_counts.fill(0);
@@ -435,6 +689,7 @@ struct PendingAuditSync {
 struct InFlightAuditSyncMeta {
     doc_uid: u64,
     doc_gen: u64,
+    cell_authors_id: u64,
     payload_digest: [u8; 32],
 }
 
@@ -454,6 +709,7 @@ struct AuditSyncVerifyJob {
 #[derive(Default)]
 struct AuditSyncVerifyWorkerState {
     job: Option<AuditSyncVerifyJob>,
+    enqueued: bool,
     worker_armed: bool,
     stopped: bool,
     latest_dispatch_gen: u64,
@@ -469,19 +725,250 @@ struct AuditSyncVerifyWorkerState {
     before_verify_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
-/// Bounded single-slot, single-worker coalescing verifier for guest `AuditSync` payloads:
-/// - At most 1 verification in flight per document (and serialized across tabs via `AUDIT_SYNC_VERIFY_GATE`).
+type AuditSyncVerifySlot = Arc<(std::sync::Mutex<AuditSyncVerifyWorkerState>, std::sync::Condvar)>;
+
+#[derive(Default)]
+struct SharedAuditVerifyQueue {
+    queue: std::collections::VecDeque<AuditSyncVerifySlot>,
+    worker_armed: bool,
+    #[cfg(test)]
+    global_worker_spawns: usize,
+    #[cfg(test)]
+    completed_jobs_collected: usize,
+}
+
+/// Process-wide single coalescing worker for all guest `AuditSync` verifications across all
+/// open tabs and rooms (replacing per-document OS threads that all serialized behind
+/// `AUDIT_SYNC_VERIFY_GATE` anyway), calling `collect_current_thread_heap()` after every job
+/// so mimalloc promptly returns committed pages to Windows.
+static SHARED_AUDIT_VERIFY_WORKER: std::sync::LazyLock<(
+    std::sync::Mutex<SharedAuditVerifyQueue>,
+    std::sync::Condvar,
+)> = std::sync::LazyLock::new(|| {
+    (
+        std::sync::Mutex::new(SharedAuditVerifyQueue::default()),
+        std::sync::Condvar::new(),
+    )
+});
+
+#[cfg(test)]
+pub(crate) fn shared_audit_verify_stats() -> (usize, usize) {
+    let (lock, _) = &*SHARED_AUDIT_VERIFY_WORKER;
+    let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    (g.global_worker_spawns, g.completed_jobs_collected)
+}
+
+fn enqueue_shared_audit_verify_slot(slot: AuditSyncVerifySlot) -> bool {
+    let (shared_lock, shared_cvar) = &*SHARED_AUDIT_VERIFY_WORKER;
+    let mut sg = shared_lock.lock().unwrap_or_else(|e| e.into_inner());
+    sg.queue.push_back(slot);
+    if sg.worker_armed {
+        shared_cvar.notify_one();
+        return true;
+    }
+    sg.worker_armed = true;
+    #[cfg(test)]
+    {
+        sg.global_worker_spawns += 1;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("cellan-audit-verify".into())
+        .spawn(move || {
+            set_audit_worker_below_normal_priority();
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+            let (shared_lock, shared_cvar) = &*SHARED_AUDIT_VERIFY_WORKER;
+            loop {
+                let slot = {
+                    let mut sg = shared_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(next_slot) = sg.queue.pop_front() {
+                            break next_slot;
+                        }
+                        let (sg2, wait_res) = shared_cvar
+                            .wait_timeout(sg, AUDIT_SYNC_VERIFY_IDLE_TTL)
+                            .unwrap_or_else(|e| e.into_inner());
+                        sg = sg2;
+                        if sg.queue.is_empty() && wait_res.timed_out() {
+                            sg.worker_armed = false;
+                            return;
+                        }
+                    }
+                };
+                run_audit_sync_verify_slot(&slot);
+                // Purge committed mimalloc pages back to Windows after every verification job
+                // (never wait for the 10s idle thread exit TTL).
+                crate::recalc_sched::collect_current_thread_heap();
+                #[cfg(test)]
+                {
+                    let mut sg = shared_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    sg.completed_jobs_collected += 1;
+                }
+            }
+        });
+    if spawned.is_err() {
+        sg.worker_armed = false;
+        sg.queue.pop_back();
+        return false;
+    }
+    true
+}
+
+fn run_audit_sync_verify_slot(slot: &AuditSyncVerifySlot) {
+    let (lock, _) = &**slot;
+    let (job, cancelled_early) = {
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.enqueued = false;
+        if g.stopped {
+            if let Some(leftover) = g.job.take() {
+                drop(g);
+                crate::recalc_sched::drop_large_workbook_and_collect(leftover.wb_snap);
+            }
+            return;
+        }
+        let Some(job) = g.job.take() else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            g.in_flight += 1;
+            if g.in_flight > g.max_in_flight {
+                g.max_in_flight = g.in_flight;
+            }
+            g.executed_runs += 1;
+        }
+        let cancelled_early = g.latest_dispatch_gen != job.dispatch_gen;
+        (job, cancelled_early)
+    };
+
+    #[cfg(test)]
+    let hook = lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .before_verify_hook
+        .clone();
+    #[cfg(test)]
+    if let Some(cb) = hook {
+        cb(job.dispatch_gen);
+    }
+
+    let is_cancelled = || -> bool {
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.stopped || st.latest_dispatch_gen != job.dispatch_gen
+    };
+
+    let AuditSyncVerifyJob {
+        doc_uid,
+        doc_gen,
+        event_seq,
+        dispatch_gen: _,
+        payload_b64,
+        mut wb_snap,
+        path,
+        my_pk,
+        tx,
+        wake,
+    } = job;
+
+    if cancelled_early || is_cancelled() {
+        crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+    } else if let Ok(log) = AuditLog::decode_base64(&payload_b64) {
+        let arc = Arc::new(log);
+        if is_cancelled() {
+            crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+        } else {
+            // Register with `parallel_budget` and hold `AUDIT_SYNC_VERIFY_GATE` while running
+            // full-workbook hashing so frequent autosaves never starve UI frames.
+            let _budget_job = sheetcore::parallel_budget::workbook_job();
+            let _serial = AUDIT_SYNC_VERIFY_GATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if is_cancelled() {
+                drop(_serial);
+                drop(_budget_job);
+                crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+            } else {
+                let core_check = arc.verify_against_workbook(&wb_snap);
+                let chain_ok = !core_check.issues.iter().any(|i| {
+                    matches!(
+                        i.kind,
+                        sheetcore::audit::AuditIssueKind::BrokenHashChain
+                            | sheetcore::audit::AuditIssueKind::InvalidCommitSignature
+                            | sheetcore::audit::AuditIssueKind::InvalidRollupSignature
+                    )
+                });
+                if !chain_ok {
+                    drop(_serial);
+                    drop(_budget_job);
+                    if !is_cancelled() {
+                        let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
+                            doc_uid,
+                            doc_gen,
+                            event_seq,
+                            verified: None,
+                        });
+                    }
+                    crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                } else if is_cancelled() {
+                    drop(_serial);
+                    drop(_budget_job);
+                    crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                } else {
+                    arc.bind_workbook_sheets(&mut wb_snap);
+                    wb_snap.audit.log = Some(arc.clone());
+                    wb_snap.audit.stripped_marker = None;
+                    wb_snap.audit.parse_error = None;
+                    audit_store::record_verified_watermark(path.as_deref(), &arc);
+                    let ver = audit_store::verify_workbook_full(
+                        path.as_deref(),
+                        &wb_snap,
+                        my_pk.as_deref(),
+                    );
+                    drop(_serial);
+                    drop(_budget_job);
+                    if is_cancelled() {
+                        crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                    } else {
+                        let baseline = into_audit_baseline_arc(wb_snap);
+                        let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
+                            doc_uid,
+                            doc_gen,
+                            event_seq,
+                            verified: Some((arc, ver, baseline)),
+                        });
+                    }
+                }
+            }
+        }
+    } else {
+        crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+    }
+
+    if let Some(ctx) = wake {
+        ctx.request_repaint();
+    }
+
+    #[cfg(test)]
+    {
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.in_flight = g.in_flight.saturating_sub(1);
+    }
+}
+
+/// Bounded single-slot, shared-worker coalescing verifier for guest `AuditSync` payloads:
+/// - At most 1 verification in flight per document, processed sequentially on ONE shared
+///   process-wide `cellan-audit-verify` thread (cutting N-tab threads down to 1).
 /// - Superseding `AuditSync` arrivals overwrite `pending` in O(1) without cloning `Workbook`,
 ///   decoding Base64, or spawning extra threads.
 /// - Deferring `wb.clone()` until dispatch guarantees at most one cloned snapshot per document.
-/// - Dropping `DocAuditState` on tab close/replace marks `stopped = true` so the worker exits
-///   cleanly and never persists stale watermarks (M9).
+/// - Dropping `DocAuditState` on tab close/replace marks `stopped = true` so queued work is
+///   discarded cleanly and never persists stale watermarks (M9).
 pub(crate) struct AuditSyncVerifier {
     pending: Option<PendingAuditSync>,
     in_flight: Option<InFlightAuditSyncMeta>,
     last_verified: Option<(u64, [u8; 32])>,
+    last_accepted_cell_authors_id: Option<u64>,
     next_dispatch_gen: u64,
-    worker: Arc<(std::sync::Mutex<AuditSyncVerifyWorkerState>, std::sync::Condvar)>,
+    worker: AuditSyncVerifySlot,
     #[cfg(test)]
     wb_clones: usize,
     #[cfg(test)]
@@ -496,6 +983,7 @@ impl Default for AuditSyncVerifier {
             pending: None,
             in_flight: None,
             last_verified: None,
+            last_accepted_cell_authors_id: None,
             next_dispatch_gen: 0,
             worker: Arc::new((
                 std::sync::Mutex::new(AuditSyncVerifyWorkerState::default()),
@@ -528,13 +1016,14 @@ impl AuditSyncVerifier {
     pub(crate) fn stop_worker(&mut self) {
         self.pending = None;
         self.in_flight = None;
-        let (lock, cvar) = &*self.worker;
+        self.last_accepted_cell_authors_id = None;
+        let (lock, _) = &*self.worker;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.stopped = true;
+        g.enqueued = false;
         if let Some(job) = g.job.take() {
             crate::recalc_sched::dispose_large_value(job.wb_snap);
         }
-        cvar.notify_all();
     }
 
     #[inline]
@@ -601,6 +1090,7 @@ impl AuditSyncVerifier {
         live_doc_uid: u64,
     ) -> Option<[u8; 32]> {
         let meta = self.in_flight.take();
+        self.last_accepted_cell_authors_id = None;
         if res_doc_uid != live_doc_uid || self.pending.is_some() {
             #[cfg(test)]
             {
@@ -609,7 +1099,10 @@ impl AuditSyncVerifier {
             return None;
         }
         match meta {
-            Some(m) if m.doc_uid == live_doc_uid => Some(m.payload_digest),
+            Some(m) if m.doc_uid == live_doc_uid => {
+                self.last_accepted_cell_authors_id = Some(m.cell_authors_id);
+                Some(m.payload_digest)
+            }
             _ => {
                 #[cfg(test)]
                 {
@@ -622,6 +1115,7 @@ impl AuditSyncVerifier {
 
     pub(crate) fn clear_in_flight(&mut self) {
         self.in_flight = None;
+        self.last_accepted_cell_authors_id = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -631,6 +1125,7 @@ impl AuditSyncVerifier {
         doc_uid: u64,
         doc_gen: u64,
         event_seq: u64,
+        cell_authors_id: u64,
         payload_b64: String,
         payload_digest: [u8; 32],
         my_pk: Option<String>,
@@ -657,186 +1152,38 @@ impl AuditSyncVerifier {
             tx,
             wake,
         };
-        let (lock, cvar) = &*self.worker;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if g.stopped {
-            crate::recalc_sched::dispose_large_value(job.wb_snap);
-            return None;
-        }
-        g.latest_dispatch_gen = dispatch_gen;
-        if let Some(old_job) = g.job.replace(job) {
-            crate::recalc_sched::dispose_large_value(old_job.wb_snap);
-        }
+        let need_enqueue = {
+            let (lock, _) = &*self.worker;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.stopped {
+                crate::recalc_sched::dispose_large_value(job.wb_snap);
+                return None;
+            }
+            g.latest_dispatch_gen = dispatch_gen;
+            if let Some(old_job) = g.job.replace(job) {
+                crate::recalc_sched::dispose_large_value(old_job.wb_snap);
+            }
+            if !g.worker_armed {
+                g.worker_armed = true;
+                #[cfg(test)]
+                {
+                    g.worker_spawns += 1;
+                }
+            }
+            let was_enqueued = g.enqueued;
+            g.enqueued = true;
+            !was_enqueued
+        };
         self.in_flight = Some(InFlightAuditSyncMeta {
             doc_uid,
             doc_gen,
+            cell_authors_id,
             payload_digest,
         });
-        if g.worker_armed {
-            cvar.notify_one();
-            return Some(rx);
-        }
-        g.worker_armed = true;
-        #[cfg(test)]
-        {
-            g.worker_spawns += 1;
-        }
-        let runner = Arc::clone(&self.worker);
-        let spawned = std::thread::Builder::new()
-            .name("cellan-audit-verify".into())
-            .spawn(move || {
-                set_audit_worker_below_normal_priority();
-                let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
-                let (lock, cvar) = &*runner;
-                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if g.stopped {
-                        if let Some(leftover) = g.job.take() {
-                            drop(g);
-                            crate::recalc_sched::drop_large_workbook_and_collect(leftover.wb_snap);
-                            g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        }
-                        g.worker_armed = false;
-                        return;
-                    }
-                    let Some(job) = g.job.take() else {
-                        let (g2, wait_res) = cvar
-                            .wait_timeout(g, AUDIT_SYNC_VERIFY_IDLE_TTL)
-                            .unwrap_or_else(|e| e.into_inner());
-                        g = g2;
-                        if g.stopped {
-                            g.worker_armed = false;
-                            return;
-                        }
-                        if g.job.is_none() && wait_res.timed_out() {
-                            g.worker_armed = false;
-                            return;
-                        }
-                        continue;
-                    };
-                    #[cfg(test)]
-                    let hook = g.before_verify_hook.clone();
-                    #[cfg(test)]
-                    {
-                        g.in_flight += 1;
-                        if g.in_flight > g.max_in_flight {
-                            g.max_in_flight = g.in_flight;
-                        }
-                        g.executed_runs += 1;
-                    }
-                    let cancelled_early = g.latest_dispatch_gen != job.dispatch_gen;
-                    drop(g);
-
-                    #[cfg(test)]
-                    if let Some(cb) = hook {
-                        cb(job.dispatch_gen);
-                    }
-
-                    let is_cancelled = || -> bool {
-                        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        st.stopped || st.latest_dispatch_gen != job.dispatch_gen
-                    };
-
-                    let AuditSyncVerifyJob {
-                        doc_uid,
-                        doc_gen,
-                        event_seq,
-                        dispatch_gen: _,
-                        payload_b64,
-                        mut wb_snap,
-                        path,
-                        my_pk,
-                        tx,
-                        wake,
-                    } = job;
-
-                    if cancelled_early || is_cancelled() {
-                        crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
-                    } else if let Ok(log) = AuditLog::decode_base64(&payload_b64) {
-                        let arc = Arc::new(log);
-                        if is_cancelled() {
-                            crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
-                        } else {
-                            // Register with `parallel_budget` and serialize heavy cross-tab
-                            // full-workbook hashing so frequent autosaves never starve UI frames.
-                            let _budget_job = sheetcore::parallel_budget::workbook_job();
-                            let _serial = AUDIT_SYNC_VERIFY_GATE
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if is_cancelled() {
-                                drop(_serial);
-                                drop(_budget_job);
-                                crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
-                            } else {
-                                let core_check = arc.verify_against_workbook(&wb_snap);
-                                let chain_ok = !core_check.issues.iter().any(|i| {
-                                    matches!(
-                                        i.kind,
-                                        sheetcore::audit::AuditIssueKind::BrokenHashChain
-                                            | sheetcore::audit::AuditIssueKind::InvalidCommitSignature
-                                            | sheetcore::audit::AuditIssueKind::InvalidRollupSignature
-                                    )
-                                });
-                                if !chain_ok {
-                                    drop(_serial);
-                                    drop(_budget_job);
-                                    if !is_cancelled() {
-                                        let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
-                                            doc_uid,
-                                            doc_gen,
-                                            event_seq,
-                                            verified: None,
-                                        });
-                                    }
-                                    crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
-                                } else if is_cancelled() {
-                                    drop(_serial);
-                                    drop(_budget_job);
-                                    crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
-                                } else {
-                                    arc.bind_workbook_sheets(&mut wb_snap);
-                                    wb_snap.audit.log = Some(arc.clone());
-                                    wb_snap.audit.stripped_marker = None;
-                                    wb_snap.audit.parse_error = None;
-                                    audit_store::record_verified_watermark(path.as_deref(), &arc);
-                                    let ver = audit_store::verify_workbook_full(
-                                        path.as_deref(),
-                                        &wb_snap,
-                                        my_pk.as_deref(),
-                                    );
-                                    drop(_serial);
-                                    drop(_budget_job);
-                                    if is_cancelled() {
-                                        crate::recalc_sched::drop_large_workbook_and_collect(
-                                            wb_snap,
-                                        );
-                                    } else {
-                                        let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
-                                            doc_uid,
-                                            doc_gen,
-                                            event_seq,
-                                            verified: Some((arc, ver, Arc::new(wb_snap))),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
-                    }
-
-                    if let Some(ctx) = wake {
-                        ctx.request_repaint();
-                    }
-
-                    g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    #[cfg(test)]
-                    {
-                        g.in_flight = g.in_flight.saturating_sub(1);
-                    }
-                }
-            });
-        if spawned.is_err() {
+        if need_enqueue && !enqueue_shared_audit_verify_slot(Arc::clone(&self.worker)) {
+            let (lock, _) = &*self.worker;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.enqueued = false;
             g.worker_armed = false;
             if let Some(failed) = g.job.take() {
                 crate::recalc_sched::dispose_large_value(failed.wb_snap);
@@ -1023,15 +1370,6 @@ fn collect_guest_attest_cells(
     if dirty_cell_authors.is_empty() {
         return Vec::new();
     }
-    let matching_slots: Vec<bool> = dirty_cell_authors
-        .authors
-        .iter()
-        .zip(dirty_cell_authors.author_counts.iter())
-        .map(|(au, &count)| count > 0 && au.pubkey_hex.eq_ignore_ascii_case(my_pk))
-        .collect();
-    if !matching_slots.iter().any(|&m| m) {
-        return Vec::new();
-    }
     let cur_sheets: HashMap<u64, usize> = wb
         .sheets
         .iter()
@@ -1045,23 +1383,41 @@ fn collect_guest_attest_cells(
         .map(|(i, s)| (s.identity, i))
         .collect();
     let mut my_cells = Vec::new();
-    for (&(sid, r, c), &idx) in &dirty_cell_authors.cells {
-        if !matching_slots.get(idx as usize).copied().unwrap_or(false) {
-            continue;
+    let mut visited: Option<std::collections::HashSet<(u64, u32, u32)>> =
+        dirty_cell_authors.base.as_ref().map(|_| std::collections::HashSet::new());
+    let mut layer = Some(dirty_cell_authors);
+    while let Some(cur) = layer {
+        let matching_slots: Vec<bool> = cur
+            .authors
+            .iter()
+            .zip(cur.author_counts.iter())
+            .map(|(au, &count)| count > 0 && au.pubkey_hex.eq_ignore_ascii_case(my_pk))
+            .collect();
+        let any_match = matching_slots.iter().any(|&m| m);
+        for (&(sid, r, c), &idx) in &cur.cells {
+            if let Some(seen) = visited.as_mut()
+                && !seen.insert((sid, r, c))
+            {
+                continue;
+            }
+            if !any_match || !matching_slots.get(idx as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(&ci) = cur_sheets.get(&sid) else {
+                continue;
+            };
+            let csh = &wb.sheets[ci];
+            let bsh = base_sheets.get(&sid).map(|&bi| &baseline.sheets[bi]);
+            let before = bsh
+                .and_then(|s| s.get_view(r, c))
+                .map(|v| AuditSnap::from_cell_view(Some(v)))
+                .unwrap_or(AuditSnap::Empty);
+            let after = AuditSnap::from_cell_view(csh.get_view(r, c));
+            if before != after {
+                my_cells.push((csh.name.clone(), r, c, before, after));
+            }
         }
-        let Some(&ci) = cur_sheets.get(&sid) else {
-            continue;
-        };
-        let csh = &wb.sheets[ci];
-        let bsh = base_sheets.get(&sid).map(|&bi| &baseline.sheets[bi]);
-        let before = bsh
-            .and_then(|s| s.get_view(r, c))
-            .map(|v| AuditSnap::from_cell_view(Some(v)))
-            .unwrap_or(AuditSnap::Empty);
-        let after = AuditSnap::from_cell_view(csh.get_view(r, c));
-        if before != after {
-            my_cells.push((csh.name.clone(), r, c, before, after));
-        }
+        layer = cur.base.as_deref();
     }
     my_cells
 }
@@ -1106,6 +1462,53 @@ fn invert_structural_coord(
             }
         }
     }
+}
+
+/// Strip non-audit fields (`base_package`, `package_revision`, `source_cells`, `saved_cells`,
+/// styles, CF/DV, charts/pictures/pivots/shapes) from a background workbook snapshot retained
+/// solely as `DocAuditState::baseline`, preventing old `%TEMP%` packages and large `SourceCells`
+/// from staying pinned across saves while preserving every field read by `sheetcore::audit`.
+pub(crate) fn into_audit_baseline_arc(wb: Workbook) -> Arc<Workbook> {
+    let mut stripped = Workbook::default();
+    stripped.names = wb.names;
+    stripped.hidden_names = wb.hidden_names;
+    stripped.sheets = wb.sheets;
+    stripped.date_system = wb.date_system;
+    stripped.protection = wb.protection;
+    stripped.encryption = wb.encryption;
+    for sh in stripped.sheets.iter_mut() {
+        let orig_identity = sh.identity;
+        let orig_audit_slot = sh.audit_sheet_idx;
+        sh.renew_identity();
+        sh.identity = orig_identity;
+        sh.audit_sheet_idx = orig_audit_slot;
+        sh.styles = Default::default();
+        sh.row_styles.clear();
+        sh.col_styles.clear();
+        sh.style_edits = Default::default();
+        sh.cleared = Default::default();
+        sh.cf = Default::default();
+        sh.dv.clear();
+        sh.notes.clear();
+        sh.threads.clear();
+        sh.rich.clear();
+        sh.hyperlinks.clear();
+        sh.charts = Default::default();
+        sh.pictures.clear();
+        sh.textboxes.clear();
+        sh.display_shapes.clear();
+        sh.sparklines.clear();
+        sh.row_levels.clear();
+        sh.col_levels.clear();
+        sh.tables.clear();
+        sh.arrays.clear();
+        sh.cols = Default::default();
+        sh.rows = Default::default();
+        sh.hidden_rows = Default::default();
+        sh.hidden_rows_user = Default::default();
+        sh.hidden_cols = Default::default();
+    }
+    Arc::new(stripped)
 }
 
 /// Drop an old audit baseline workbook off the UI thread when we hold the last strong reference.
@@ -1919,14 +2322,19 @@ impl SheetApp {
         let doc_id = log.doc_id.clone();
         let base_seq = log.head_seq();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let digest =
-                sheetcore::audit::author_contribution_digest(&doc_id, base_seq, &my_cells);
-            let _ = tx.send((doc_uid, doc_id, base_seq, digest));
-            if let Some(ctx) = wake {
-                ctx.request_repaint();
-            }
-        });
+        if crate::recalc_sched::bg_calc_worker_pool()
+            .submit(move || {
+                let digest =
+                    sheetcore::audit::author_contribution_digest(&doc_id, base_seq, &my_cells);
+                let _ = tx.send((doc_uid, doc_id, base_seq, digest));
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            return None;
+        }
         Some(rx)
     }
 
@@ -1950,13 +2358,17 @@ impl SheetApp {
         replace_audit_baseline(&mut audit_state.baseline, Some(verified_baseline));
         if !had_concurrent_edits {
             if !audit_state.dirty_cell_authors.is_empty() {
-                audit_state.dirty_cell_authors = Arc::new(DirtyCellAuthors::default());
+                let old = std::mem::replace(
+                    &mut audit_state.dirty_cell_authors,
+                    Arc::new(DirtyCellAuthors::default()),
+                );
+                drop_dirty_cell_authors_arc(old);
             }
             audit_state.dirty_merge_authors.clear();
             audit_state.dirty_bulk_ops.clear();
             audit_state.redo_bulk_ops.clear();
-            audit_state.pending_structural_ops.clear();
-            audit_state.redo_structural_ops.clear();
+            clear_pending_structural_ops(&mut audit_state.pending_structural_ops);
+            clear_pending_structural_ops(&mut audit_state.redo_structural_ops);
             audit_state.guest_attest_first_dirty = None;
             audit_state.guest_attest_last_dirty = None;
             audit_state.verification = ver;
@@ -1965,12 +2377,34 @@ impl SheetApp {
         } else {
             // Retain all local/remote edits made while async verification was in flight so they
             // are NEVER silently absorbed into the verified baseline.
-            if let Some(base) = audit_state.baseline.as_deref() {
+            let synced_authors_id = audit_state.audit_sync_verifier.last_accepted_cell_authors_id.take();
+            let fully_cleared = synced_authors_id.is_some_and(|id| {
+                DirtyCellAuthors::detach_committed_snapshot(&mut audit_state.dirty_cell_authors, id)
+            });
+            if !fully_cleared
+                && !audit_state.dirty_cell_authors.is_empty()
+                && audit_state.dirty_cell_authors.total_entries_upper_bound()
+                    <= MAX_UI_DIRTY_CELL_AUTHORS_RETAIN
+                && let Some(base) = audit_state.baseline.as_deref()
+            {
+                let cur_sheets: HashMap<u64, usize> = wb
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.identity, i))
+                    .collect();
+                let base_sheets: HashMap<u64, usize> = base
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.identity, i))
+                    .collect();
                 Arc::make_mut(&mut audit_state.dirty_cell_authors).retain(|&(sid, r, c)| {
-                    let Some(csh) = wb.sheets.iter().find(|s| s.identity == sid) else {
+                    let Some(&ci) = cur_sheets.get(&sid) else {
                         return false;
                     };
-                    let bsh = base.sheets.iter().find(|s| s.identity == sid);
+                    let csh = &wb.sheets[ci];
+                    let bsh = base_sheets.get(&sid).map(|&bi| &base.sheets[bi]);
                     let before = bsh
                         .and_then(|s| s.get_view(r, c))
                         .map(|v| AuditSnap::from_cell_view(Some(v)))
@@ -2194,7 +2628,11 @@ impl SheetApp {
         self.doc.audit.audit_state.pending_upgrade_strict = false;
         self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
         if !self.doc.audit.audit_state.dirty_cell_authors.is_empty() {
-            self.doc.audit.audit_state.dirty_cell_authors = Arc::new(DirtyCellAuthors::default());
+            let old = std::mem::replace(
+                &mut self.doc.audit.audit_state.dirty_cell_authors,
+                Arc::new(DirtyCellAuthors::default()),
+            );
+            drop_dirty_cell_authors_arc(old);
         }
         self.doc.audit.audit_state.dirty_merge_authors.clear();
         self.doc.audit.audit_state.dirty_bulk_ops.clear();
@@ -2327,7 +2765,7 @@ impl SheetApp {
             .position(|d| d.before.value != d.after.value || d.before.formula != d.after.formula)
         {
             only_style = false;
-            let map = Arc::make_mut(&mut self.doc.audit.audit_state.dirty_cell_authors);
+            let map = DirtyCellAuthors::fork_or_mut(&mut self.doc.audit.audit_state.dirty_cell_authors);
             if map.is_empty() {
                 map.reserve(deltas.len().saturating_sub(first_pos));
             }
@@ -2489,12 +2927,14 @@ impl SheetApp {
                 cached_idx
             } else {
                 let author = self.audit_author_for_site(op.site);
-                let i = Arc::make_mut(&mut self.doc.audit.audit_state.dirty_cell_authors)
-                    .intern_author(&author);
+                let i = DirtyCellAuthors::fork_or_mut(
+                    &mut self.doc.audit.audit_state.dirty_cell_authors,
+                )
+                .intern_author(&author);
                 last_site_idx = Some((op.site, i));
                 i
             };
-            Arc::make_mut(&mut self.doc.audit.audit_state.dirty_cell_authors)
+            DirtyCellAuthors::fork_or_mut(&mut self.doc.audit.audit_state.dirty_cell_authors)
                 .insert_idx((sheet_id, op.row, op.col), idx);
         }
     }
@@ -2848,6 +3288,13 @@ impl SheetApp {
             if let Some(rcpt) = audit_rcpt {
                 drop_audit_baseline_arc(rcpt.baseline);
             }
+            let old_authors = std::mem::replace(
+                &mut audit_state.dirty_cell_authors,
+                Arc::new(DirtyCellAuthors::default()),
+            );
+            drop_dirty_cell_authors_arc(old_authors);
+            clear_pending_structural_ops(&mut audit_state.pending_structural_ops);
+            clear_pending_structural_ops(&mut audit_state.redo_structural_ops);
             *audit_state = DocAuditState {
                 auto_enable_disabled: true,
                 ..DocAuditState::default()
@@ -2866,9 +3313,11 @@ impl SheetApp {
         audit_state.pending_upgrade_strict = false;
         audit_state.auto_enable_disabled = false;
 
+        let had_receipt = audit_rcpt.is_some();
         let precomputed_ver = audit_rcpt
             .as_mut()
             .and_then(|r| r.precomputed_verification.take());
+        let committed_cell_authors_id = audit_rcpt.as_ref().map(|r| r.committed_cell_authors_id);
 
         if let Some(rcpt) = audit_rcpt {
             replace_audit_baseline(&mut audit_state.baseline, Some(rcpt.baseline));
@@ -2877,10 +3326,10 @@ impl SheetApp {
                 .dirty_bulk_ops
                 .retain(|b| b.seq > rcpt.committed_bulk_seq);
             audit_state.redo_bulk_ops.clear();
-            audit_state
-                .pending_structural_ops
-                .retain(|s| s.seq > rcpt.committed_structural_seq);
-            audit_state.redo_structural_ops.clear();
+            retain_pending_structural_ops(&mut audit_state.pending_structural_ops, |s| {
+                s.seq > rcpt.committed_structural_seq
+            });
+            clear_pending_structural_ops(&mut audit_state.redo_structural_ops);
             audit_state.dirty_merge_authors.retain(|k, (seq, _)| {
                 rcpt.committed_merge_seqs
                     .get(k)
@@ -2897,11 +3346,13 @@ impl SheetApp {
             audit_state.rev_count_at_last_save =
                 audit_state.rev_count_at_last_save.max(rcpt.committed_rev_len);
         } else {
-            if !wb.dirty {
-                replace_audit_baseline(&mut audit_state.baseline, Some(Arc::new(wb.clone())));
-            }
+            // Never synchronously `wb.clone()` on the UI thread when no background `AuditSaveReceipt`
+            // arrived: no new audit commit was appended during this save, so keeping the existing
+            // signed baseline intact avoids both UI-thread cloning and silent baseline drift.
             audit_state.dirty_bulk_ops.clear();
-            audit_state.pending_structural_ops.clear();
+            audit_state.redo_bulk_ops.clear();
+            clear_pending_structural_ops(&mut audit_state.pending_structural_ops);
+            clear_pending_structural_ops(&mut audit_state.redo_structural_ops);
             audit_state.dirty_merge_authors.clear();
             audit_state.peer_attestations.clear();
             audit_state.pending_external_gap = None;
@@ -2909,22 +3360,51 @@ impl SheetApp {
 
         if !wb.dirty {
             if !audit_state.dirty_cell_authors.is_empty() {
-                audit_state.dirty_cell_authors = Arc::new(DirtyCellAuthors::default());
+                let old = std::mem::replace(
+                    &mut audit_state.dirty_cell_authors,
+                    Arc::new(DirtyCellAuthors::default()),
+                );
+                drop_dirty_cell_authors_arc(old);
             }
-        } else if let Some(base) = audit_state.baseline.as_deref() {
-            // 保存飞行期间若有并发新改动，只保留相对新基线仍不同的格子归属
-            Arc::make_mut(&mut audit_state.dirty_cell_authors).retain(|&(sid, r, c)| {
-                let Some(csh) = wb.sheets.iter().find(|s| s.identity == sid) else {
-                    return false;
-                };
-                let bsh = base.sheets.iter().find(|s| s.identity == sid);
-                let before = bsh
-                    .and_then(|s| s.get_view(r, c))
-                    .map(|v| AuditSnap::from_cell_view(Some(v)))
-                    .unwrap_or(AuditSnap::Empty);
-                let after = AuditSnap::from_cell_view(csh.get_view(r, c));
-                before != after
-            });
+        } else if let Some(committed_id) = committed_cell_authors_id {
+            // O(1) detach the already-committed snapshot layer (and offload its drop off UI);
+            // only the small set of cells edited concurrently while the save was in flight remains.
+            let fully_cleared = DirtyCellAuthors::detach_committed_snapshot(
+                &mut audit_state.dirty_cell_authors,
+                committed_id,
+            );
+            if !fully_cleared
+                && !audit_state.dirty_cell_authors.is_empty()
+                && audit_state.dirty_cell_authors.total_entries_upper_bound()
+                    <= MAX_UI_DIRTY_CELL_AUTHORS_RETAIN
+                && let Some(base) = audit_state.baseline.as_deref()
+            {
+                let cur_sheets: HashMap<u64, usize> = wb
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.identity, i))
+                    .collect();
+                let base_sheets: HashMap<u64, usize> = base
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.identity, i))
+                    .collect();
+                Arc::make_mut(&mut audit_state.dirty_cell_authors).retain(|&(sid, r, c)| {
+                    let Some(&ci) = cur_sheets.get(&sid) else {
+                        return false;
+                    };
+                    let csh = &wb.sheets[ci];
+                    let bsh = base_sheets.get(&sid).map(|&bi| &base.sheets[bi]);
+                    let before = bsh
+                        .and_then(|s| s.get_view(r, c))
+                        .map(|v| AuditSnap::from_cell_view(Some(v)))
+                        .unwrap_or(AuditSnap::Empty);
+                    let after = AuditSnap::from_cell_view(csh.get_view(r, c));
+                    before != after
+                });
+            }
         }
 
         if let Some(log) = wb.audit.log.as_ref() {
@@ -2935,7 +3415,7 @@ impl SheetApp {
                 }
             } else {
                 audit_store::record_verified_watermark(Some(saved_path), log);
-                if !wb.dirty {
+                if had_receipt && !wb.dirty {
                     audit_state.verification =
                         audit_store::verify_workbook_full(Some(saved_path), wb, my_pubkey);
                 }
@@ -2987,11 +3467,13 @@ impl SheetApp {
             return;
         }
         let event_seq = self.doc.audit.audit_state.next_event_seq;
+        let cell_authors_id = self.doc.audit.audit_state.dirty_cell_authors.id();
         let rx = self.doc.audit.audit_state.audit_sync_verifier.dispatch(
             &self.wb,
             self.doc_uid,
             self.doc_gen,
             event_seq,
+            cell_authors_id,
             payload_b64.to_owned(),
             payload_digest,
             my_pk,
@@ -3040,11 +3522,13 @@ impl SheetApp {
             return;
         }
         let event_seq = audit_state.next_event_seq;
+        let cell_authors_id = audit_state.dirty_cell_authors.id();
         let rx = audit_state.audit_sync_verifier.dispatch(
             wb,
             doc_uid,
             doc_gen,
             event_seq,
+            cell_authors_id,
             payload_b64,
             payload_digest,
             pending_pk.or(fallback_pk),
@@ -7131,6 +7615,271 @@ mod tests {
                 .audit_sync_verifier
                 .stale_discards
                 >= 1
+        );
+    }
+
+    #[test]
+    fn audit_save_completion_detaches_large_dirty_cell_authors_in_o1_avoids_ui_clone_and_strips_baseline() {
+        use std::sync::atomic::Ordering;
+
+        let _env = crate::test_env::TestEnv::new("audit-save-completion-o1-cleanup");
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let host_author = AuditAuthor {
+            display_name: "Host".into(),
+            os_user: "h".into(),
+            machine: "m1".into(),
+            pubkey_hex: kp.pubkey_hex.clone(),
+        };
+        let guest_kp = sheetcore::audit::generate_keypair().unwrap();
+        let guest_author = AuditAuthor {
+            display_name: "Guest".into(),
+            os_user: "g".into(),
+            machine: "m2".into(),
+            pubkey_hex: guest_kp.pubkey_hex.clone(),
+        };
+
+        let mut wb = Workbook::new_blank();
+        let sid = wb.sheets[0].identity;
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let style_id = wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        wb.sheets[0].set_style(0, 0, style_id);
+        let init_log = AuditLog::enable(&wb, host_author.clone(), &kp, 1_700_000_000_000).unwrap();
+        init_log.bind_workbook_sheets(&mut wb);
+        wb.audit.log = Some(Arc::new(init_log));
+
+        // 1. `into_audit_baseline_arc` strips heavy non-audit fields (styles/base_package/etc.)
+        //    while preserving exact `workbook_state_hash` and `encryption` metadata parity
+        //    (no bogus "设置工作簿打开密码" diff entries on encrypted audited workbooks).
+        wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+            password: "secret".into(),
+            spin: 100_000,
+        });
+        let orig_hash = sheetcore::audit::workbook_state_hash(&wb);
+        let stripped_base = into_audit_baseline_arc(wb.clone());
+        assert_eq!(sheetcore::audit::workbook_state_hash(&stripped_base), orig_hash);
+        assert!(stripped_base.base_package.is_none());
+        assert!(stripped_base.sheets[0].styles.is_empty());
+        assert!(stripped_base.encryption.is_some());
+        let enc_diff = sheetcore::audit::compute_net_diff(
+            &stripped_base,
+            &wb,
+            &host_author,
+            &HashMap::new(),
+            &[],
+        );
+        assert!(
+            enc_diff.bulk_ops.is_empty() && enc_diff.is_empty(),
+            "encrypted workbook baseline must emit 0 spurious password-change audit ops, got {:?}",
+            enc_diff.bulk_ops
+        );
+        wb.encryption = None;
+
+        // 1b. Empty top layer + non-empty `base` MUST preserve `slot.id` across `fork_or_mut`
+        //     so `detach_committed_snapshot` still finds and drops the committed base in O(1).
+        {
+            let mut layered = Arc::new(DirtyCellAuthors::default());
+            DirtyCellAuthors::fork_or_mut(&mut layered).insert((sid, 0, 0), &guest_author);
+            let _hold_first = Arc::clone(&layered);
+            DirtyCellAuthors::fork_or_mut(&mut layered).insert((sid, 0, 1), &host_author);
+            // Empty top layer while retaining `base` (e.g. post-`retain` or post-structural shift).
+            Arc::make_mut(&mut layered).cells.clear();
+            Arc::make_mut(&mut layered).author_counts.clear();
+            assert!(layered.has_base() && layered.top_layer_len() == 0 && !layered.is_empty());
+            let save_hold = Arc::clone(&layered);
+            let saved_id = save_hold.id();
+            DirtyCellAuthors::fork_or_mut(&mut layered).insert((sid, 0, 2), &guest_author);
+            drop(save_hold);
+            assert!(
+                !DirtyCellAuthors::detach_committed_snapshot(&mut layered, saved_id),
+                "concurrent edit on top layer must remain after detaching committed id"
+            );
+            assert!(
+                !layered.has_base(),
+                "committed base with empty top layer must be detached cleanly by saved_id"
+            );
+            assert_eq!(layered.len(), 1);
+            assert_eq!(layered.get(&(sid, 0, 2)), Some(&guest_author));
+        }
+
+        let mut audit_state = DocAuditState {
+            baseline: Some(Arc::clone(&stripped_base)),
+            ..Default::default()
+        };
+
+        // 2. Populate 6,000 dirty cell authors (>= LARGE_DIRTY_CELL_AUTHORS_DISPOSAL_LEN)
+        //    before starting save.
+        {
+            let map = DirtyCellAuthors::fork_or_mut(&mut audit_state.dirty_cell_authors);
+            let h_idx = map.intern_author(&host_author);
+            let g_idx = map.intern_author(&guest_author);
+            for r in 0..6_000u32 {
+                map.insert_idx((sid, r, 0), if r % 10 == 0 { g_idx } else { h_idx });
+            }
+        }
+        assert_eq!(audit_state.dirty_cell_authors.len(), 6_000);
+        assert!(!audit_state.dirty_cell_authors.has_base());
+
+        // 3. prepare_audit_save_ctx_for shares the Arc in O(1) (strong_count becomes 2).
+        let mut tasks = DocumentTasks::default();
+        let mut kp_cache = Some(kp.clone());
+        SheetApp::prepare_audit_save_ctx_for(
+            &wb,
+            &audit_state,
+            &mut tasks,
+            None,
+            "Host",
+            &mut kp_cache,
+            1,
+        );
+        let save_ctx = tasks.next_audit_ctx.take().expect("AuditSaveContext");
+        let committed_id = save_ctx.cell_attributions.id();
+        assert!(Arc::ptr_eq(&save_ctx.cell_attributions, &audit_state.dirty_cell_authors));
+        assert_eq!(Arc::strong_count(&audit_state.dirty_cell_authors), 2);
+
+        // 4. Concurrent cell edit during save forks an O(1) overlay layer without cloning
+        //    the 6,000-entry map on the UI thread.
+        wb.sheets[0].set(0, 5, Cell { value: Value::Text("concurrent".into()), formula: None });
+        wb.dirty = true;
+        {
+            let map = DirtyCellAuthors::fork_or_mut(&mut audit_state.dirty_cell_authors);
+            map.insert((sid, 0, 5), &guest_author);
+        }
+        assert!(audit_state.dirty_cell_authors.has_base());
+        assert_eq!(audit_state.dirty_cell_authors.top_layer_len(), 1);
+        assert_eq!(audit_state.dirty_cell_authors.len(), 6_001);
+        assert_eq!(audit_state.dirty_cell_authors.get(&(sid, 0, 5)), Some(&guest_author));
+        assert_eq!(audit_state.dirty_cell_authors.get(&(sid, 10, 0)), Some(&guest_author));
+
+        // 5. Complete save with `wb.dirty == true` and receipt carrying `committed_id`:
+        //    the 6,000-entry base is detached in O(1) and offloaded to disposal, leaving ONLY
+        //    the 1 concurrent cell edit (0 scan of the 6,000 committed entries!).
+        let disposed_before = DISPOSED_DIRTY_CELL_AUTHORS.load(Ordering::Relaxed);
+        let next_base = into_audit_baseline_arc(Workbook::new_blank());
+        tasks.last_audit_saved_receipt = Some(crate::document_tasks::AuditSaveReceipt {
+            baseline: Arc::clone(&next_base),
+            committed_bulk_seq: 0,
+            committed_structural_seq: 0,
+            committed_merge_seqs: HashMap::new(),
+            committed_attest_seqs: HashMap::new(),
+            committed_cell_authors_id: committed_id,
+            consumed_external_gap: false,
+            cleared_for_xls: false,
+            committed_rev_len: 1,
+            precomputed_verification: Some(None),
+        });
+        drop(save_ctx);
+        let dummy_path = PathBuf::from("o1_audit_save.xlsx");
+        let _ = SheetApp::on_audit_save_completed_for(
+            &wb,
+            &mut audit_state,
+            &mut tasks,
+            None,
+            &dummy_path,
+            Some(&kp.pubkey_hex),
+        );
+        assert!(
+            DISPOSED_DIRTY_CELL_AUTHORS.load(Ordering::Relaxed) >= disposed_before + 1,
+            "detached 6,000-entry base must be offloaded off the UI thread"
+        );
+        assert!(!audit_state.dirty_cell_authors.has_base());
+        assert_eq!(audit_state.dirty_cell_authors.len(), 1);
+        assert_eq!(audit_state.dirty_cell_authors.get(&(sid, 0, 5)), Some(&guest_author));
+
+        // 6. When `audit_rcpt.is_none()`, `on_audit_save_completed_for` must NOT synchronously
+        //    clone `wb` on the UI thread (baseline Arc pointer stays identical!).
+        wb.dirty = false;
+        let baseline_before = audit_state.baseline.as_ref().map(Arc::as_ptr);
+        let _ = SheetApp::on_audit_save_completed_for(
+            &wb,
+            &mut audit_state,
+            &mut tasks,
+            None,
+            &dummy_path,
+            Some(&kp.pubkey_hex),
+        );
+        assert_eq!(
+            audit_state.baseline.as_ref().map(Arc::as_ptr),
+            baseline_before,
+            "audit_rcpt.is_none() must not synchronously clone wb on UI thread"
+        );
+        assert!(audit_state.dirty_cell_authors.is_empty());
+    }
+
+    #[test]
+    fn audit_sync_verifier_shares_single_process_worker_and_collects_heap_across_multiple_tabs() {
+        let _env = crate::test_env::TestEnv::new("audit-sync-shared-worker");
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let author = AuditAuthor {
+            display_name: "Host".into(),
+            os_user: "h".into(),
+            machine: "box".into(),
+            pubkey_hex: kp.pubkey_hex.clone(),
+        };
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        let style_id = wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        wb.sheets[0].set_style(0, 0, style_id);
+        let log = AuditLog::enable(&wb, author, &kp, 1_700_000_000_000).unwrap();
+        let payload = log.encode_base64().unwrap();
+        let digest = audit_payload_digest(&payload);
+
+        let (spawns_before, collected_before) = shared_audit_verify_stats();
+        let mut verifiers: Vec<AuditSyncVerifier> = (0..6).map(|_| AuditSyncVerifier::default()).collect();
+        let mut receivers = Vec::with_capacity(6);
+        for (i, v) in verifiers.iter_mut().enumerate() {
+            let rx = v
+                .dispatch(
+                    &wb,
+                    100 + i as u64,
+                    1,
+                    0,
+                    0,
+                    payload.clone(),
+                    digest,
+                    Some(kp.pubkey_hex.clone()),
+                    None,
+                )
+                .expect("dispatch must succeed");
+            receivers.push(rx);
+        }
+
+        for (i, rx) in receivers.into_iter().enumerate() {
+            let res = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("shared audit verify worker must complete every tab's verification");
+            assert_eq!(res.doc_uid, 100 + i as u64);
+            let (verified_log, ver, baseline) = res.verified.expect("payload must verify cleanly");
+            assert_eq!(verified_log.head_seq(), 1);
+            assert_eq!(ver.map(|v| v.severity), Some(AuditSeverity::Verified));
+            assert!(
+                baseline.sheets[0].styles.is_empty(),
+                "verified baseline must strip non-audit visual styles"
+            );
+        }
+
+        // Wait briefly for the final post-job `collect_current_thread_heap()` counter update.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while shared_audit_verify_stats().1 < collected_before + 6
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (spawns_after, collected_after) = shared_audit_verify_stats();
+        assert!(
+            spawns_after.saturating_sub(spawns_before) <= 1,
+            "6 tabs must share ONE process-wide cellan-audit-verify worker (spawns delta = {})",
+            spawns_after.saturating_sub(spawns_before)
+        );
+        assert!(
+            collected_after >= collected_before + 6,
+            "shared audit verify worker must run per-job heap collection after every job"
         );
     }
 }

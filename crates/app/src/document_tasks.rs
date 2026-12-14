@@ -76,6 +76,7 @@ pub(crate) struct AuditSaveReceipt {
     pub committed_structural_seq: u64,
     pub committed_merge_seqs: std::collections::HashMap<(u64, (u32, u32, u32, u32)), u64>,
     pub committed_attest_seqs: std::collections::HashMap<u32, u64>,
+    pub committed_cell_authors_id: u64,
     pub consumed_external_gap: bool,
     pub cleared_for_xls: bool,
     pub committed_rev_len: usize,
@@ -441,6 +442,18 @@ pub(crate) struct DocumentTasks {
     pub last_audit_saved_receipt: Option<AuditSaveReceipt>,
     /// Whether the active `saving` worker is running formula recalculation on its snapshot.
     pub(crate) save_recalculating: bool,
+    /// Cleared on the save worker thread the instant in-save formula calculation completes
+    /// (before audit hashing, PreSave backup, ZIP compression, and SMB replace), so UI
+    /// `bg_recalc_rx` adoption and follow-up calculation are never blocked across I/O.
+    pub(crate) save_recalc_active: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Per-sheet `cell_revision()` installed by a clean (`!wb.dirty`) `bg_recalc_rx` preview
+    /// during the post-recalc I/O phase of an active recalculating save, plus its `doc_gen`
+    /// bump count so `poll_save` preserves exact `apply_all` & `clean_save_generations` parity.
+    pub(crate) save_bg_adopted_revs: Option<Vec<u64>>,
+    pub(crate) save_bg_adopted_gen_bumps: u64,
+    /// Set when a post-edit `bg_recalc_rx` has already moved `wb` past the in-flight save's
+    /// snapshot so `poll_save` does not overwrite newer UI formula values or re-dirty seeds.
+    pub(crate) save_superseded_by_bg_recalc: bool,
     /// Per-sheet `cell_revision()` tracked across `fast_recalc_cells` during a recalculating save.
     pub(crate) save_tracked_revs: Vec<u64>,
     /// Cells edited via `fast_recalc_cells` while a recalculating save is in flight.
@@ -1549,6 +1562,80 @@ impl DocumentTasks {
     pub(crate) fn take_last_save_was_autosave(&mut self) -> bool {
         std::mem::take(&mut self.last_save_was_autosave)
     }
+
+    /// True only while the active save worker is still executing in-save formula calculation
+    /// (cleared immediately before audit hashing, PreSave backup, ZIP compression, and disk I/O).
+    #[inline]
+    pub(crate) fn save_recalc_in_progress(&self) -> bool {
+        self.saving.is_some()
+            && self.save_recalculating
+            && self
+                .save_recalc_active
+                .as_ref()
+                .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// Process-wide serialization gate for heavy autosave compute phases (in-save formula
+/// calculation and full-workbook audit hashing/diffing) so concurrent multi-tab autosaves
+/// never stampede CPU cores against live interactive UI recalculation. Manual saves bypass it.
+fn autosave_compute_gate() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+struct ClearAtomicFlagOnDrop(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+impl Drop for ClearAtomicFlagOnDrop {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static DISPOSED_SAVE_RECEIPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavePhaseHookPoint {
+    BeforeInSaveRecalc,
+    AfterInSaveRecalc,
+    BeforeAuditStateHash,
+}
+
+#[cfg(test)]
+static SAVE_PHASE_HOOK: std::sync::Mutex<
+    Option<std::sync::Arc<dyn Fn(SavePhaseHookPoint, bool) + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn lock_save_phase_hook_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn set_save_phase_hook(
+    hook: Option<std::sync::Arc<dyn Fn(SavePhaseHookPoint, bool) + Send + Sync>>,
+) {
+    *SAVE_PHASE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+fn invoke_save_phase_hook(point: SavePhaseHookPoint, is_autosave: bool) {
+    let hook = SAVE_PHASE_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(cb) = hook {
+        cb(point, is_autosave);
+    }
 }
 
 /// Reuse the opened `Vault` across background `PreSave` calls while verifying `vault.key`
@@ -1700,6 +1787,12 @@ impl DocumentTasks {
         let pending_recalc = pending_recalc || path_changed_with_env;
         let recalc = has_calc_work && pending_recalc && !snapshot.calc_manual;
         self.save_recalculating = recalc;
+        let save_recalc_flag =
+            recalc.then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        self.save_recalc_active = save_recalc_flag.clone();
+        self.save_bg_adopted_revs = None;
+        self.save_bg_adopted_gen_bumps = 0;
+        self.save_superseded_by_bg_recalc = false;
         self.save_tracked_revs = if recalc {
             snapshot.sheets.iter().map(|sh| sh.cell_revision()).collect()
         } else {
@@ -1744,6 +1837,12 @@ impl DocumentTasks {
             crate::recalc_sched::save_worker_pool()
         };
         if let Err(err) = pool.submit(move || {
+            let recalc_active_guard = ClearAtomicFlagOnDrop(save_recalc_flag);
+            // Keep all automatic saves (including <=50k heavy-formula/audited workbooks on
+            // `save_worker_pool`) at BELOW_NORMAL priority for in-save calculation, audit hashing,
+            // PreSave backup, and ZIP compression while manual Ctrl+S saves run full-speed.
+            let _autosave_prio = automatic_history_save
+                .then(crate::recalc_sched::ThreadPriorityGuard::automatic_backup);
             let approved = match approved {
                 Ok(approved) if approved.path() == target => match approved.resolve() {
                     Ok(resolved) => resolved,
@@ -1761,6 +1860,15 @@ impl DocumentTasks {
             snapshot.path = template_path.clone();
             // Saving or closing can beat the editor's debounce. Finish the
             // captured generation before serializing its formula caches.
+            let autosave_compute_guard = (automatic_history_save && (recalc || audit_ctx.is_some()))
+                .then(|| autosave_compute_gate().lock().unwrap_or_else(|e| e.into_inner()));
+            #[cfg(test)]
+            if recalc {
+                invoke_save_phase_hook(
+                    SavePhaseHookPoint::BeforeInSaveRecalc,
+                    automatic_history_save,
+                );
+            }
             if snapshot.calc_manual { sheetcore::formula::normalize_displayed_inputs(&mut snapshot); }
             let revisions = recalc.then(|| {
                 let revisions = snapshot.sheets.iter().map(|sh| sh.cell_revision()).collect();
@@ -1778,6 +1886,14 @@ impl DocumentTasks {
                 snapshot.mark_recalc_synced();
                 revisions
             });
+            // In-save formula calculation is complete; unblock UI `bg_recalc_rx` adoption
+            // immediately before audit hashing, PreSave backup, ZIP compression, and disk I/O.
+            drop(recalc_active_guard);
+            #[cfg(test)]
+            invoke_save_phase_hook(
+                SavePhaseHookPoint::AfterInSaveRecalc,
+                automatic_history_save,
+            );
             // 若该工作簿已启用防篡改审计且目标为 OOXML（非 .xls），在落盘前于后台线程生成净差并 ECDSA 签名追加提交。
             let is_xls = target
                 .extension()
@@ -1787,6 +1903,7 @@ impl DocumentTasks {
                 committed_structural_seq: u64,
                 committed_merge_seqs: std::collections::HashMap<(u64, (u32, u32, u32, u32)), u64>,
                 committed_attest_seqs: std::collections::HashMap<u32, u64>,
+                committed_cell_authors_id: u64,
                 consumed_external_gap: bool,
                 cleared_for_xls: bool,
                 committed_rev_len: usize,
@@ -1800,6 +1917,7 @@ impl DocumentTasks {
                         committed_structural_seq: ctx.committed_structural_seq,
                         committed_merge_seqs: ctx.committed_merge_seqs,
                         committed_attest_seqs: ctx.committed_attest_seqs,
+                        committed_cell_authors_id: ctx.cell_attributions.id(),
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: true,
                         committed_rev_len: ctx.committed_rev_len,
@@ -1824,26 +1942,51 @@ impl DocumentTasks {
                 if can_init_from_opt_in {
                     let strict_mode = ctx.strict_tamper_alert;
                     let enable_res = if let Some(base) = ctx.baseline.as_deref() {
-                        let (res, snap_hash) = std::thread::scope(|s| {
-                            let committer = ctx.committer.clone();
-                            let keypair = &ctx.keypair;
-                            let h_enable = s.spawn(move || {
-                                sheetcore::audit::AuditLog::enable_with_policy(
-                                    base,
-                                    committer,
-                                    keypair,
-                                    now_ms,
-                                    strict_mode,
-                                )
-                            });
+                        if automatic_history_save {
+                            // Keep autosave genesis + state hash strictly on this BELOW_NORMAL
+                            // thread instead of spawning an extra normal-priority scoped thread.
+                            let res = sheetcore::audit::AuditLog::enable_with_policy(
+                                base,
+                                ctx.committer.clone(),
+                                &ctx.keypair,
+                                now_ms,
+                                strict_mode,
+                            );
+                            #[cfg(test)]
+                            invoke_save_phase_hook(
+                                SavePhaseHookPoint::BeforeAuditStateHash,
+                                automatic_history_save,
+                            );
                             let snap_hash = sheetcore::audit::workbook_state_hash(&snapshot);
-                            let res = h_enable
-                                .join()
-                                .unwrap_or_else(|_| Err(anyhow::anyhow!("审计创世签名线程异常退出")));
-                            (res, snap_hash)
-                        });
-                        precomputed_cur_state_hash = Some(snap_hash);
-                        res
+                            precomputed_cur_state_hash = Some(snap_hash);
+                            res
+                        } else {
+                            let (res, snap_hash) = std::thread::scope(|s| {
+                                let committer = ctx.committer.clone();
+                                let keypair = &ctx.keypair;
+                                let h_enable = s.spawn(move || {
+                                    sheetcore::audit::AuditLog::enable_with_policy(
+                                        base,
+                                        committer,
+                                        keypair,
+                                        now_ms,
+                                        strict_mode,
+                                    )
+                                });
+                                #[cfg(test)]
+                                invoke_save_phase_hook(
+                                    SavePhaseHookPoint::BeforeAuditStateHash,
+                                    automatic_history_save,
+                                );
+                                let snap_hash = sheetcore::audit::workbook_state_hash(&snapshot);
+                                let res = h_enable
+                                    .join()
+                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("审计创世签名线程异常退出")));
+                                (res, snap_hash)
+                            });
+                            precomputed_cur_state_hash = Some(snap_hash);
+                            res
+                        }
                     } else {
                         let res = sheetcore::audit::AuditLog::enable_with_policy(
                             &snapshot,
@@ -1872,8 +2015,15 @@ impl DocumentTasks {
                     }
                 }
                 if let Some(existing_log) = snapshot.audit.log.as_ref() {
-                    let cur_state_hash = precomputed_cur_state_hash
-                        .unwrap_or_else(|| sheetcore::audit::workbook_state_hash(&snapshot));
+                    let committed_cell_authors_id = ctx.cell_attributions.id();
+                    let cur_state_hash = precomputed_cur_state_hash.unwrap_or_else(|| {
+                        #[cfg(test)]
+                        invoke_save_phase_hook(
+                            SavePhaseHookPoint::BeforeAuditStateHash,
+                            automatic_history_save,
+                        );
+                        sheetcore::audit::workbook_state_hash(&snapshot)
+                    });
                     let state_changed = existing_log.head_state_hash() != Some(cur_state_hash.as_str());
                     let upgrade_strict = ctx.upgrade_to_strict && !existing_log.is_strict_tamper_alert();
                     let mut bulk_ops = ctx.bulk_ops;
@@ -2008,6 +2158,7 @@ impl DocumentTasks {
                         committed_structural_seq: ctx.committed_structural_seq,
                         committed_merge_seqs: ctx.committed_merge_seqs,
                         committed_attest_seqs: ctx.committed_attest_seqs,
+                        committed_cell_authors_id,
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: false,
                         committed_rev_len: ctx.committed_rev_len,
@@ -2015,6 +2166,7 @@ impl DocumentTasks {
                     });
                 }
             }
+            drop(autosave_compute_guard);
             // The core owns the temporary write, history, and atomic replacement.
             if let Some(error) = check_target(&target) {
                 let _ = tx.send(Err(error));
@@ -2123,7 +2275,7 @@ impl DocumentTasks {
                         snapshot, &cert.thumbprint, cert.use_wps_results,
                     ),
                 Some(_) => Err(anyhow::anyhow!("待签署的工作簿路径已变化")),
-                None if large_auto => sheetcore::xlsx::save_autosave_snapshot_to_target(&approved, snapshot),
+                None if automatic_history_save => sheetcore::xlsx::save_autosave_snapshot_to_target(&approved, snapshot),
                 None => sheetcore::xlsx::save_snapshot_to_target(&approved, snapshot),
             }.map(|(receipt, snapshot)| {
                     // Measure pure save write + atomic replace duration for `last_save_ms`
@@ -2166,7 +2318,7 @@ impl DocumentTasks {
                                     if m.cleared_for_xls {
                                         std::sync::Arc::new(Workbook::new_blank())
                                     } else {
-                                        std::sync::Arc::new(snapshot.clone())
+                                        crate::audit_ui::into_audit_baseline_arc(snapshot.clone())
                                     }
                                 });
                             (
@@ -2182,7 +2334,7 @@ impl DocumentTasks {
                                 if m.cleared_for_xls {
                                     std::sync::Arc::new(Workbook::new_blank())
                                 } else {
-                                    std::sync::Arc::new(snapshot)
+                                    crate::audit_ui::into_audit_baseline_arc(snapshot)
                                 }
                             });
                             (None, base)
@@ -2197,6 +2349,7 @@ impl DocumentTasks {
                             committed_structural_seq: meta.committed_structural_seq,
                             committed_merge_seqs: meta.committed_merge_seqs,
                             committed_attest_seqs: meta.committed_attest_seqs,
+                            committed_cell_authors_id: meta.committed_cell_authors_id,
                             consumed_external_gap: meta.consumed_external_gap,
                             cleared_for_xls: meta.cleared_for_xls,
                             committed_rev_len: meta.committed_rev_len,
@@ -2226,6 +2379,10 @@ impl DocumentTasks {
         self.clean_save_generations = None;
         let audit_rx = self.audit_baseline_rx.take();
         self.save_recalculating = false;
+        self.save_recalc_active = None;
+        let bg_adopted_revs = self.save_bg_adopted_revs.take();
+        let bg_adopted_gen_bumps = std::mem::take(&mut self.save_bg_adopted_gen_bumps);
+        let superseded_by_bg = std::mem::take(&mut self.save_superseded_by_bg_recalc);
         let tracked_revs = std::mem::take(&mut self.save_tracked_revs);
         let concurrent_edits = std::mem::take(&mut self.save_concurrent_edits);
         let concurrent_overflow = std::mem::take(&mut self.save_concurrent_edits_overflow);
@@ -2248,14 +2405,28 @@ impl DocumentTasks {
                 }
                 let calculated_on_save = calculated.is_some();
                 let adoption = match calculated {
-                    Some(result) if !wb.dirty => {
+                    Some(_) if superseded_by_bg => SaveCalcAdoption::None,
+                    Some(mut result) if !wb.dirty => {
+                        if let Some(ref bg_revs) = bg_adopted_revs
+                            && bg_revs.len() == wb.sheets.len()
+                            && wb
+                                .sheets
+                                .iter()
+                                .zip(bg_revs)
+                                .all(|(sh, &rev)| sh.cell_revision() == rev)
+                        {
+                            result.revisions = bg_revs.clone();
+                        }
                         if result.apply_all(wb) {
                             SaveCalcAdoption::FullySynced
                         } else {
                             SaveCalcAdoption::None
                         }
                     }
-                    Some(result) => {
+                    Some(mut result) => {
+                        if let Some(bg_revs) = bg_adopted_revs {
+                            result.revisions = bg_revs;
+                        }
                         // Concurrent edits occurred during save: adopt untainted sheets/cells
                         // where safe (`CalculatedSnapshot::drop` offloads large workbook disposal).
                         let tracked_revs_ok = !concurrent_overflow
@@ -2331,8 +2502,13 @@ impl DocumentTasks {
                     }
                 });
                 if !wb.dirty && wb.path.as_ref() == Some(&pending.target) {
-                    self.clean_save_generations =
-                        save_start_gen.map(|g| (g, g.wrapping_add(u64::from(applied))));
+                    self.clean_save_generations = save_start_gen.map(|g| {
+                        (
+                            g,
+                            g.wrapping_add(bg_adopted_gen_bumps)
+                                .wrapping_add(u64::from(applied)),
+                        )
+                    });
                 }
                 let retired = receipt.adopt_document_disposing_old(
                     wb,
@@ -2344,12 +2520,18 @@ impl DocumentTasks {
                 self.last_saved_target_digest = wb
                     .package_digest_for_current_path()
                     .map(|d| (pending.target.clone(), d));
-                if !retired.is_empty() {
-                    crate::recalc_sched::dispose_large_value((retired, receipt));
-                } else {
-                    drop(receipt);
+                #[cfg(test)]
+                DISPOSED_SAVE_RECEIPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Always offload `SaveReceipt` (including first-save `OoxmlSheetDirtySnapshot`
+                // and `Arc<SourceCells>` when `retired.is_empty()`) to the background disposal
+                // worker so UI frames never drop large save receipts synchronously.
+                crate::recalc_sched::dispose_large_value((retired, receipt));
+                // Autosave completions already trigger off-thread `mi_collect(true)` via
+                // `dispose_large_value` and worker `CollectHeapOnDrop`; skip synchronous UI
+                // `mi_collect(false)` on autosaves to eliminate 7ms+ UI frame spikes.
+                if !was_autosave {
+                    crate::recalc_sched::collect_current_thread_heap_light();
                 }
-                crate::recalc_sched::collect_current_thread_heap_light();
                 if let Some(audit_rcpt) = audit_rx.and_then(|rx| rx.try_recv().ok()) {
                     self.last_audit_saved_receipt = Some(audit_rcpt);
                 }
@@ -4104,5 +4286,241 @@ mod partial_calc_tests {
                 ..Default::default()
             },
         ));
+    }
+
+    #[test]
+    fn autosave_insave_recalc_and_audit_hash_run_below_normal_while_manual_save_runs_full_speed() {
+        use std::sync::{Arc, Mutex};
+
+        let _hook_lock = lock_save_phase_hook_for_test();
+        let env = crate::test_env::TestEnv::new("autosave-recalc-audit-budget");
+        let path = env.path("audited_formulas.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(12.0), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*4".into()) });
+        sheetcore::formula::recalc_all(&mut wb);
+
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let author = sheetcore::audit::AuditAuthor {
+            display_name: "Tester".into(),
+            os_user: "tester".into(),
+            machine: "box".into(),
+            pubkey_hex: kp.pubkey_hex.clone(),
+        };
+        let log = sheetcore::audit::AuditLog::enable(&wb, author.clone(), &kp, 1_700_000_000_000)
+            .unwrap();
+        log.bind_workbook_sheets(&mut wb);
+        wb.audit.log = Some(Arc::new(log));
+        sheetcore::xlsx::save(&path, &wb).unwrap();
+        let mut wb = sheetcore::xlsx::load(&path).unwrap();
+
+        let mut audit_state = crate::audit_ui::DocAuditState {
+            baseline: Some(crate::audit_ui::into_audit_baseline_arc(wb.clone())),
+            ..Default::default()
+        };
+        let mut kp_cache = Some(kp.clone());
+
+        struct HookResetGuard;
+        impl Drop for HookResetGuard {
+            fn drop(&mut self) {
+                set_save_phase_hook(None);
+            }
+        }
+        let _reset = HookResetGuard;
+
+        let observed: Arc<Mutex<Vec<(SavePhaseHookPoint, bool, i32)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed);
+        set_save_phase_hook(Some(Arc::new(move |point, is_autosave| {
+            #[cfg(windows)]
+            let prio = unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+                GetThreadPriority(GetCurrentThread())
+            };
+            #[cfg(not(windows))]
+            let prio = 0i32;
+            observed_cb.lock().unwrap().push((point, is_autosave, prio));
+        })));
+
+        let mut tasks = DocumentTasks::default();
+
+        // 1) Automatic save on a <=50k heavy-formula/audited workbook (runs on save_worker_pool):
+        //    both in-save recalc and audit workbook_state_hash MUST run at BELOW_NORMAL priority.
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(25.0), formula: None });
+        wb.dirty = true;
+        tasks.needs_full = true;
+        tasks.automatic_history_save = true;
+        crate::SheetApp::prepare_audit_save_ctx_for(
+            &wb,
+            &audit_state,
+            &mut tasks,
+            None,
+            "Tester",
+            &mut kp_cache,
+            1,
+        );
+        tasks.start_save(&mut wb, path.clone());
+        tasks.automatic_history_save = false;
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                let (saved_path, applied) = res.unwrap();
+                assert_eq!(saved_path, path);
+                assert!(applied);
+                break;
+            }
+            assert!(Instant::now() < deadline, "autosave must complete");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = crate::SheetApp::on_audit_save_completed_for(
+            &wb,
+            &mut audit_state,
+            &mut tasks,
+            None,
+            &path,
+            Some(&kp.pubkey_hex),
+        );
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(100.0));
+
+        // 2) Manual Ctrl+S save on the exact same workbook:
+        //    both in-save recalc and audit workbook_state_hash MUST run at NORMAL priority (full speed).
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(40.0), formula: None });
+        wb.dirty = true;
+        tasks.needs_full = true;
+        tasks.automatic_history_save = false;
+        crate::SheetApp::prepare_audit_save_ctx_for(
+            &wb,
+            &audit_state,
+            &mut tasks,
+            None,
+            "Tester",
+            &mut kp_cache,
+            2,
+        );
+        tasks.start_save(&mut wb, path.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                let (saved_path, applied) = res.unwrap();
+                assert_eq!(saved_path, path);
+                assert!(applied);
+                break;
+            }
+            assert!(Instant::now() < deadline, "manual save must complete");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(160.0));
+
+        let events = observed.lock().unwrap().clone();
+        let auto_recalc = events
+            .iter()
+            .find(|(pt, auto, _)| *pt == SavePhaseHookPoint::BeforeInSaveRecalc && *auto)
+            .copied()
+            .expect("autosave must invoke BeforeInSaveRecalc");
+        let auto_hash = events
+            .iter()
+            .find(|(pt, auto, _)| *pt == SavePhaseHookPoint::BeforeAuditStateHash && *auto)
+            .copied()
+            .expect("autosave must invoke BeforeAuditStateHash");
+        let manual_recalc = events
+            .iter()
+            .find(|(pt, auto, _)| *pt == SavePhaseHookPoint::BeforeInSaveRecalc && !*auto)
+            .copied()
+            .expect("manual save must invoke BeforeInSaveRecalc");
+        let manual_hash = events
+            .iter()
+            .find(|(pt, auto, _)| *pt == SavePhaseHookPoint::BeforeAuditStateHash && !*auto)
+            .copied()
+            .expect("manual save must invoke BeforeAuditStateHash");
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+            };
+            assert_eq!(
+                auto_recalc.2, THREAD_PRIORITY_BELOW_NORMAL,
+                "autosave in-save recalc must run at BELOW_NORMAL priority"
+            );
+            assert_eq!(
+                auto_hash.2, THREAD_PRIORITY_BELOW_NORMAL,
+                "autosave audit workbook_state_hash must run at BELOW_NORMAL priority"
+            );
+            assert_eq!(
+                manual_recalc.2, THREAD_PRIORITY_NORMAL,
+                "manual Ctrl+S in-save recalc must remain at NORMAL priority"
+            );
+            assert_eq!(
+                manual_hash.2, THREAD_PRIORITY_NORMAL,
+                "manual Ctrl+S audit workbook_state_hash must remain at NORMAL priority"
+            );
+        }
+
+        let reopened = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].value(0, 1), Value::Number(160.0));
+        let reopened_log = reopened.audit.log.as_ref().expect("audit log preserved");
+        assert_eq!(reopened_log.head_seq(), 3);
+        assert_eq!(
+            reopened_log.verify_against_workbook(&reopened).severity,
+            sheetcore::audit::AuditSeverity::Verified
+        );
+    }
+
+    #[test]
+    fn first_save_receipt_with_empty_retired_baselines_is_offloaded_to_disposal_worker() {
+        use std::sync::atomic::Ordering;
+
+        let env = crate::test_env::TestEnv::new("first-save-receipt-disposal");
+        let path = env.path("brand_new_first_save.xlsx");
+        // Brand-new unsaved workbook has no prior `base_package`, `package_revision`, or
+        // `source_cells`, so `adopt_document_disposing_old` returns `retired.is_empty() == true`.
+        let mut wb = Workbook::new_blank();
+        assert!(wb.base_package.is_none());
+        assert!(wb.package_digest_for_current_path().is_none());
+        for r in 0..128u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(f64::from(r)),
+                    formula: None,
+                },
+            );
+        }
+        wb.dirty = true;
+
+        let receipts_before = DISPOSED_SAVE_RECEIPTS.load(Ordering::Relaxed);
+        let disposed_before = crate::recalc_sched::workload().disposed;
+
+        let mut tasks = DocumentTasks::default();
+        tasks.start_save(&mut wb, path.clone());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                let (saved_path, _) = res.unwrap();
+                assert_eq!(saved_path, path);
+                break;
+            }
+            assert!(Instant::now() < deadline, "first save must complete");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            DISPOSED_SAVE_RECEIPTS.load(Ordering::Relaxed) >= receipts_before + 1,
+            "first-save SaveReceipt must be routed to background disposal even when retired.is_empty()"
+        );
+        let wait_disposal = Instant::now() + Duration::from_secs(5);
+        while crate::recalc_sched::workload().disposed <= disposed_before
+            && Instant::now() < wait_disposal
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            crate::recalc_sched::workload().disposed > disposed_before,
+            "disposal worker must execute background drop of first-save SaveReceipt"
+        );
     }
 }

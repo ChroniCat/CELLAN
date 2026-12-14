@@ -922,10 +922,12 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
     let recv_recalc = {
         let ctx = host.ctx_mut();
         // Do not cancel an already-running background recalc when a save starts, so in-flight
-        // progress is never starved or wasted if the save fails or has concurrent edits. While a
-        // recalculating save is in flight, defer draining `bg_recalc_rx` until the save finishes
-        // so live sheet revisions stay aligned with the save receipt (e.g. `=RAND()` consistency).
-        if ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating {
+        // progress is never starved or wasted if the save fails or has concurrent edits. Defer
+        // draining `bg_recalc_rx` ONLY while the save worker is actively running in-save formula
+        // calculation (`save_recalc_in_progress()`); once the save moves on to audit hashing,
+        // ZIP compression, and disk I/O, adopt finished `bg_recalc_rx` results immediately so
+        // the UI never experiences a multi-second formula result blackout.
+        if ctx.tasks.save_recalc_in_progress() {
             None
         } else {
             match ctx.calc.bg_recalc_rx.as_ref().map(|rx| rx.try_recv()) {
@@ -958,9 +960,23 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
     }
 
     let was_incremental = d.is_none();
-    let (outcome, matches_doc) = {
+    let (outcome, matches_doc, post_recalc_save_inflight, clean_pre_save_match) = {
         let ctx = host.ctx_mut();
         if uid == ctx.doc_uid && epoch == ctx.tasks.schedule.calculation_epoch(ctx.wb_epoch) {
+            let post_recalc_save_inflight =
+                ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating;
+            let clean_pre_save_match = post_recalc_save_inflight
+                && !ctx.wb.dirty
+                && !ctx.tasks.save_superseded_by_bg_recalc
+                && !ctx.tasks.save_concurrent_edits_overflow
+                && ctx.tasks.save_concurrent_edits.is_empty()
+                && ctx.tasks.save_tracked_revs.len() == ctx.wb.sheets.len()
+                && ctx
+                    .wb
+                    .sheets
+                    .iter()
+                    .zip(&ctx.tasks.save_tracked_revs)
+                    .all(|(sh, &rev)| sh.cell_revision() == rev);
             let graph_ref = d
                 .as_deref()
                 .or_else(|| ctx.calc.deps_built.then_some(ctx.calc.deps.as_ref()));
@@ -971,13 +987,13 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 replace_deps(&mut ctx.calc.deps, d.into());
                 ctx.calc.deps_built = true;
             }
-            (Some(outcome), true)
+            (Some(outcome), true, post_recalc_save_inflight, clean_pre_save_match)
         } else {
             drop(calculated);
             if let Some(d) = d {
                 drop_large_deps_and_collect(d.into());
             }
-            (None, false)
+            (None, false, false, false)
         }
     };
 
@@ -993,8 +1009,9 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
     let deps_fresh = flush_pending_dep_updates(host);
     let followup = {
         let ctx = host.ctx_mut();
+        let doc_gen_before = *ctx.doc_gen;
         let today_serial = ctx.calc.bg_recalc_today_serial.take();
-        match outcome {
+        let follow = match outcome {
             ApplyOutcome::FullySynced => {
                 if let Some(serial) = today_serial
                     && Arc::strong_count(&ctx.calc.deps) == 1
@@ -1075,7 +1092,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                             ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
                             if ctx.calc.bg_recalc_rx.is_none()
                                 && !ctx.tasks.busy
-                                && !(ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating)
+                                && !ctx.tasks.save_recalc_in_progress()
                                 && !ctx.calc.manual_calc
                                 && !ctx.wb.calc_manual
                                 && deps_fresh
@@ -1090,7 +1107,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                             ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
                             if ctx.calc.bg_recalc_rx.is_none()
                                 && !ctx.tasks.busy
-                                && !(ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating)
+                                && !ctx.tasks.save_recalc_in_progress()
                                 && !ctx.calc.manual_calc
                                 && !ctx.wb.calc_manual
                             {
@@ -1118,7 +1135,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
                 let follow = if ctx.calc.bg_recalc_rx.is_none()
                     && !ctx.tasks.busy
-                    && !(ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating)
+                    && !ctx.tasks.save_recalc_in_progress()
                     && !ctx.calc.manual_calc
                     && !ctx.wb.calc_manual
                     && deps_fresh
@@ -1145,7 +1162,27 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
                 follow
             }
+        };
+        if post_recalc_save_inflight {
+            let gen_bumped = u64::from(*ctx.doc_gen != doc_gen_before);
+            if clean_pre_save_match && !ctx.wb.dirty {
+                let post_revs: Vec<u64> =
+                    ctx.wb.sheets.iter().map(|sh| sh.cell_revision()).collect();
+                ctx.tasks.save_bg_adopted_revs = Some(post_revs.clone());
+                ctx.tasks.save_tracked_revs = post_revs;
+                ctx.tasks.save_bg_adopted_gen_bumps = ctx
+                    .tasks
+                    .save_bg_adopted_gen_bumps
+                    .saturating_add(gen_bumped);
+            } else if matches!(
+                outcome,
+                ApplyOutcome::FullySynced | ApplyOutcome::PartialUntaintedAdopted
+            ) {
+                ctx.tasks.save_superseded_by_bg_recalc = true;
+                mark_save_concurrent_overflow(ctx.tasks);
+            }
         }
+        follow
     };
 
     match followup {
@@ -1316,7 +1353,7 @@ pub(crate) fn start_silent_recalc(host: &mut impl RecalcSchedHost, egui_ctx: &eg
                     .bg_recalc_first_dirty
                     .is_some_and(|t| now.saturating_duration_since(t) >= BG_RECALC_MAX_DEBOUNCE)
         };
-        let save_blocks_spawn = ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating;
+        let save_blocks_spawn = ctx.tasks.save_recalc_in_progress();
         if ctx.calc.bg_recalc_rx.is_none()
             && !ctx.tasks.busy
             && !save_blocks_spawn
@@ -3515,5 +3552,242 @@ mod tests {
         assert_eq!(weak2.strong_count(), 0);
         assert!(!dir1.exists(), "background disposal must clean temp base_package dir");
         assert!(!dir2.exists(), "background disposal must clean boxed base_package dir");
+    }
+
+    #[test]
+    fn post_recalc_save_io_phase_unblocks_bg_recalc_adoption_for_both_clean_and_concurrent_edits() {
+        use crate::document_tasks::{
+            SaveCalcAdoption, SavePhaseHookPoint, lock_save_phase_hook_for_test,
+            set_save_phase_hook,
+        };
+        use std::sync::{Condvar, Mutex};
+
+        let _hook_lock = lock_save_phase_hook_for_test();
+        let env = crate::test_env::TestEnv::new("save-post-recalc-unblocks-bg");
+
+        struct HookResetGuard;
+        impl Drop for HookResetGuard {
+            fn drop(&mut self) {
+                set_save_phase_hook(None);
+            }
+        }
+        let _reset = HookResetGuard;
+
+        // Part A: Clean (`!wb.dirty`) save finishes in-save recalc and pauses in post-recalc I/O
+        // (simulating multi-second audit/ZIP/SMB commit). A ready `bg_recalc_rx` result MUST be
+        // adopted immediately on the UI thread (no blackout), and when the save finishes, `poll_save`
+        // must still reconcile cleanly (`applied == true`, `!wb.dirty`, exact `=RAND()` disk parity).
+        {
+            let path = env.path("clean_post_recalc.xlsx");
+            let mut host = MockRecalcHost::new();
+            host.wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            host.wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*3".into()) });
+            host.wb.sheets[0].set(0, 2, Cell { value: Value::Empty, formula: Some("=RAND()".into()) });
+            host.wb.path = Some(path.clone());
+            host.wb.dirty = true;
+            host.doc_gen = 5;
+
+            let revisions: Vec<u64> = host.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+            let mut bg_wb = host.wb.clone();
+            sheetcore::formula::recalc_all(&mut bg_wb);
+            let bg_deps = Box::new(Deps::build_after_recalc(&bg_wb));
+            let (bg_tx, bg_rx) = std::sync::mpsc::channel();
+            host.calc.bg_recalc_rx = Some(bg_rx);
+            host.calc.bg_recalc_cancel = Some(Arc::new(AtomicBool::new(false)));
+            bg_tx
+                .send((
+                    host.doc_uid,
+                    host.wb_epoch,
+                    host.doc_gen,
+                    CalculatedSnapshot {
+                        revisions,
+                        workbook: Box::new(bg_wb),
+                    },
+                    Some(bg_deps),
+                ))
+                .unwrap();
+
+            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            let gate_cb = Arc::clone(&gate);
+            set_save_phase_hook(Some(Arc::new(move |point, _| {
+                if point == SavePhaseHookPoint::AfterInSaveRecalc {
+                    let (m, cv) = &*gate_cb;
+                    let mut st = m.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+            })));
+
+            host.tasks.needs_full = true;
+            host.tasks.start_save_checked(&mut host.wb, path.clone(), None, Some(host.doc_gen), None, |_| None);
+            assert!(host.tasks.save_recalculating);
+
+            // Wait until in-save recalc finishes and the save worker enters post-recalc I/O pause.
+            {
+                let (m, cv) = &*gate;
+                let mut st = m.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !st.0 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "save worker must finish in-save recalc promptly");
+                    let (next, _) = cv.wait_timeout(st, rem).unwrap();
+                    st = next;
+                }
+            }
+
+            assert!(host.tasks.saving.is_some());
+            assert!(host.tasks.save_recalculating);
+            assert!(
+                !host.tasks.save_recalc_in_progress(),
+                "save_recalc_in_progress must flip false immediately after in-save recalc"
+            );
+
+            // UI adopts `bg_recalc_rx` immediately while the save is still paused in I/O!
+            poll_silent_recalc(&mut host);
+            assert!(
+                host.calc.bg_recalc_rx.is_none(),
+                "bg_recalc_rx must not stay blocked during post-recalc save I/O"
+            );
+            assert_eq!(
+                host.wb.sheet(0).value(0, 1),
+                Value::Number(30.0),
+                "formula result must be visible on UI immediately without waiting for ZIP/SMB I/O"
+            );
+
+            // Release the save worker to finish writing disk and complete `poll_save`.
+            {
+                let (m, cv) = &*gate;
+                let mut st = m.lock().unwrap();
+                st.1 = true;
+                cv.notify_all();
+            }
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let applied = loop {
+                if let Some(res) = host.tasks.poll_save(&mut host.wb) {
+                    let (saved_path, applied) = res.unwrap();
+                    assert_eq!(saved_path, path);
+                    break applied;
+                }
+                assert!(Instant::now() < deadline, "clean save must finish");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(applied, "clean post-preview save must still apply_all cleanly");
+            assert_eq!(host.tasks.last_save_adoption, SaveCalcAdoption::FullySynced);
+            assert!(
+                !host.wb.dirty,
+                "clean save after post-recalc bg preview must NOT flip wb.dirty back to true"
+            );
+            let expected_end_gen = host.doc_gen.wrapping_add(1);
+            assert_eq!(host.tasks.clean_save_generations, Some((5, expected_end_gen)));
+            let reopened = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(30.0));
+            assert_eq!(
+                host.wb.sheet(0).value(0, 2),
+                reopened.sheet(0).value(0, 2),
+                "volatile =RAND() on screen must match exact saved disk value"
+            );
+        }
+
+        // Part B: Concurrent user edit during post-recalc save I/O phase spawns and adopts
+        // `bg_recalc_rx` immediately, and later `poll_save` MUST NOT overwrite the newer result.
+        {
+            let path = env.path("concurrent_post_recalc.xlsx");
+            let mut host = MockRecalcHost::new();
+            host.wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            host.wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*3".into()) });
+            host.wb.dirty = true;
+
+            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            let gate_cb = Arc::clone(&gate);
+            set_save_phase_hook(Some(Arc::new(move |point, _| {
+                if point == SavePhaseHookPoint::AfterInSaveRecalc {
+                    let (m, cv) = &*gate_cb;
+                    let mut st = m.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+            })));
+
+            host.tasks.needs_full = true;
+            host.tasks.start_save(&mut host.wb, path.clone());
+
+            {
+                let (m, cv) = &*gate;
+                let mut st = m.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !st.0 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "save worker must reach AfterInSaveRecalc");
+                    let (next, _) = cv.wait_timeout(st, rem).unwrap();
+                    st = next;
+                }
+            }
+            assert!(!host.tasks.save_recalc_in_progress());
+
+            // User edits A1 = 99 while save (which calculated A1=10 -> B1=30) is stuck in I/O.
+            host.wb.sheets[0].set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+            host.wb.dirty = true;
+            host.tasks.needs_full = true;
+            host.tasks.bg_recalc_prev_edit = None;
+            host.tasks.bg_recalc_last_dispatch = None;
+            host.tasks.last_edit = Some(Instant::now());
+            let ctx = egui::Context::default();
+            start_silent_recalc(&mut host, &ctx);
+            assert!(
+                host.calc.bg_recalc_rx.is_some(),
+                "new edit during post-recalc save I/O must immediately start bg_recalc"
+            );
+            let calc_deadline = Instant::now() + Duration::from_secs(10);
+            while (host.tasks.recalc_pending() || host.calc.bg_recalc_rx.is_some())
+                && Instant::now() < calc_deadline
+            {
+                poll_silent_recalc(&mut host);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                host.wb.sheet(0).value(0, 1),
+                Value::Number(297.0),
+                "newer edit's formula value must render on UI before slow save completes"
+            );
+            assert!(!host.tasks.needs_full);
+            assert!(host.tasks.save_superseded_by_bg_recalc);
+
+            // Release the older save worker and finish `poll_save`.
+            {
+                let (m, cv) = &*gate;
+                let mut st = m.lock().unwrap();
+                st.1 = true;
+                cv.notify_all();
+            }
+            let save_deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(res) = host.tasks.poll_save(&mut host.wb) {
+                    let (saved_path, applied) = res.unwrap();
+                    assert_eq!(saved_path, path);
+                    assert!(!applied);
+                    break;
+                }
+                assert!(Instant::now() < save_deadline, "superseded save must complete");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            assert_eq!(
+                host.wb.sheet(0).value(0, 1),
+                Value::Number(297.0),
+                "stale save snapshot (30.0) must NEVER overwrite newer UI result (297.0)"
+            );
+            assert!(host.wb.dirty, "post-snapshot edit A1=99 must stay dirty for follow-up save");
+            assert!(!host.tasks.needs_full, "already-recalculated UI state must stay clean of needs_full");
+            assert!(host.tasks.dirty_recalc_seeds.is_empty());
+            let reopened = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(10.0));
+            assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(30.0));
+        }
     }
 }
