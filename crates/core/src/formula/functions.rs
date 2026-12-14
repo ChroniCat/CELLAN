@@ -2425,11 +2425,31 @@ pub(super) fn xlookup_cmp(a: &FValue, b: &FValue) -> Result<std::cmp::Ordering, 
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum XLookupPositions<'a> {
+    /// Caller has not pre-filtered error cells yet; compute once if `search_mode.abs() == 2`.
+    Uncomputed,
+    /// Caller already verified every slot `0..len` is non-error; index directly in O(log N).
+    Dense,
+    /// Caller pre-filtered valid non-error indices into this sorted slice.
+    Filtered(&'a [usize]),
+}
+
+impl<'a> XLookupPositions<'a> {
+    #[inline]
+    pub(super) fn from_precomputed(pos: Option<&'a [usize]>) -> Self {
+        match pos {
+            Some(slice) => Self::Filtered(slice),
+            None => Self::Dense,
+        }
+    }
+}
+
 pub(super) fn xlookup_search(
     data: &[FValue],
     len: usize,
     stride: usize,
-    positions: Option<&[usize]>,
+    positions: XLookupPositions<'_>,
     needle: &FValue,
     match_mode: i64,
     search_mode: i64,
@@ -2445,8 +2465,9 @@ pub(super) fn xlookup_search(
         let ascending = search_mode == 2;
         let owned_pos;
         let pos = match positions {
-            Some(p) => Some(p),
-            None => {
+            XLookupPositions::Dense => None,
+            XLookupPositions::Filtered(p) => Some(p),
+            XLookupPositions::Uncomputed => {
                 owned_pos = LookupKind::AnyNonError.positions(data, len, stride);
                 owned_pos.as_deref()
             }
@@ -4499,10 +4520,14 @@ pub(super) fn call_by_id_in(
             let (kr, kc) = range_dims(key_arg);
             if kr > 1 || kc > 1 {
                 let total = super::checked_array_len(kr, kc, super::MAX_ARRAY_CELLS)?;
-                let pos = if search_mode.abs() == 2 {
-                    LookupKind::AnyNonError.positions(vals, vals.len(), 1)
+                let pos_vec = if search_mode.abs() == 2 {
+                    Some(LookupKind::AnyNonError.positions(vals, vals.len(), 1))
                 } else {
                     None
+                };
+                let pos = match &pos_vec {
+                    Some(p) => XLookupPositions::from_precomputed(p.as_deref()),
+                    None => XLookupPositions::Uncomputed,
                 };
                 let mut out = Vec::with_capacity(total);
                 for needle in key_arg.slice().iter().take(total) {
@@ -4510,7 +4535,7 @@ pub(super) fn call_by_id_in(
                         out.push(FValue::Error(*e));
                         continue;
                     }
-                    match xlookup_search(vals, vals.len(), 1, pos.as_deref(), needle, mm, search_mode)? {
+                    match xlookup_search(vals, vals.len(), 1, pos, needle, mm, search_mode)? {
                         Some(i) => out.push(FValue::number((i + 1) as f64)),
                         None => out.push(FValue::Error(ErrKind::Na)),
                     }
@@ -4521,7 +4546,7 @@ pub(super) fn call_by_id_in(
             if let FValue::Error(e) = needle {
                 return Err(e);
             }
-            let hit = xlookup_search(vals, vals.len(), 1, None, &needle, mm, search_mode)?;
+            let hit = xlookup_search(vals, vals.len(), 1, XLookupPositions::Uncomputed, &needle, mm, search_mode)?;
             hit.map(|i| FValue::number((i + 1) as f64)).ok_or(ErrKind::Na)
         }),
         FuncId::XLookup => r(|| {
@@ -4561,10 +4586,14 @@ pub(super) fn call_by_id_in(
             let (kr, kc) = range_dims(key_arg);
             if kr > 1 || kc > 1 {
                 let total = super::checked_array_len(kr, kc, super::MAX_ARRAY_CELLS)?;
-                let pos = if search_mode.abs() == 2 {
-                    LookupKind::AnyNonError.positions(vals, vals.len(), 1)
+                let pos_vec = if search_mode.abs() == 2 {
+                    Some(LookupKind::AnyNonError.positions(vals, vals.len(), 1))
                 } else {
                     None
+                };
+                let pos = match &pos_vec {
+                    Some(p) => XLookupPositions::from_precomputed(p.as_deref()),
+                    None => XLookupPositions::Uncomputed,
                 };
                 let miss_val = match args.get(3) {
                     None | Some(Arg::Val(FValue::Empty)) => FValue::Error(ErrKind::Na),
@@ -4586,7 +4615,7 @@ pub(super) fn call_by_id_in(
                         out.push(FValue::Error(*e));
                         continue;
                     }
-                    match xlookup_search(vals, vals.len(), 1, pos.as_deref(), needle, match_mode, search_mode)? {
+                    match xlookup_search(vals, vals.len(), 1, pos, needle, match_mode, search_mode)? {
                         Some(i) => out.push(if vertical_ret {
                             range_get(ret, i, 0)
                         } else {
@@ -4601,7 +4630,7 @@ pub(super) fn call_by_id_in(
             if let FValue::Error(e) = needle {
                 return Err(e);
             }
-            if let Some(i) = xlookup_search(vals, vals.len(), 1, None, &needle, match_mode, search_mode)? {
+            if let Some(i) = xlookup_search(vals, vals.len(), 1, XLookupPositions::Uncomputed, &needle, match_mode, search_mode)? {
                 return Ok(if vertical_ret {
                     if cols <= 1 {
                         range_get(ret, i, 0)

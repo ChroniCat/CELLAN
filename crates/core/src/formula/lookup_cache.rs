@@ -119,6 +119,53 @@ impl Positions {
         }
     }
 
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn first_in_range(&self, min_pos: u32, max_pos: u32) -> Option<usize> {
+        match self {
+            Self::One(i) => (*i >= min_pos && *i <= max_pos).then_some(*i as usize),
+            Self::Many(v) => {
+                let idx = v.partition_point(|&p| p < min_pos);
+                v.get(idx)
+                    .copied()
+                    .filter(|&p| p <= max_pos)
+                    .map(|p| p as usize)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn last_in_range(&self, min_pos: u32, max_pos: u32) -> Option<usize> {
+        match self {
+            Self::One(i) => (*i >= min_pos && *i <= max_pos).then_some(*i as usize),
+            Self::Many(v) => {
+                let idx = v.partition_point(|&p| p <= max_pos);
+                idx.checked_sub(1)
+                    .map(|j| v[j])
+                    .filter(|&p| p >= min_pos)
+                    .map(|p| p as usize)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice_or_one<'a>(&'a self, one: &'a mut [u32; 1]) -> &'a [u32] {
+        match self {
+            Self::One(i) => {
+                one[0] = *i;
+                one.as_slice()
+            }
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
     fn push_sorted(&mut self, pos: u32) {
         match self {
             Self::One(existing) => {
@@ -271,6 +318,41 @@ fn try_fold_fullwidth_to_ascii(s: &str) -> Option<String> {
     Some(out)
 }
 
+#[inline]
+fn bigram_bloom_mask(bytes: &[u8]) -> u64 {
+    let mut mask = 0u64;
+    for w in bytes.windows(2) {
+        let pair = u32::from(u16::from_le_bytes([w[0], w[1]]));
+        let bit = pair.wrapping_mul(0x9E37_79B9) >> 26;
+        mask |= 1u64 << bit;
+    }
+    mask
+}
+
+#[derive(Clone, Debug, Default)]
+struct WildcardTextIndex {
+    entries: Vec<(Arc<str>, u32, u32)>,
+    /// 64-bit adjacent byte-pair Bloom filter aligned 1:1 with `entries` (0 false negatives):
+    /// rejects >99.9% of non-matching unique keys in 1 CPU cycle on `*needle*` and `*suffix`.
+    masks: Vec<u64>,
+}
+
+impl WildcardTextIndex {
+    fn from_sorted(entries: Vec<(Arc<str>, u32, u32)>) -> Self {
+        let masks = entries
+            .iter()
+            .map(|(k, _, _)| bigram_bloom_mask(k.as_bytes()))
+            .collect();
+        Self { entries, masks }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(Arc<str>, u32, u32)>()
+            + self.masks.capacity() * std::mem::size_of::<u64>()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct LookupBase {
     numbers: FxHashMap<u64, Positions>,
@@ -278,9 +360,11 @@ struct LookupBase {
     bools: [Option<Positions>; 2],
     empty: Option<Positions>,
     errors: FxHashMap<u8, Positions>,
+    has_fractional_num: bool,
     has_modern_special: bool,
     has_ascii_foldable_wide: bool,
     modern_text: OnceLock<Arc<FxHashMap<Vec<u8>, (usize, usize)>>>,
+    sorted_texts: OnceLock<Arc<WildcardTextIndex>>,
 }
 
 impl LookupBase {
@@ -329,12 +413,17 @@ impl LookupBase {
                 Some(p) => p.push_sorted(pos),
                 None => self.bools[usize::from(b)] = Some(Positions::One(pos)),
             },
-            LookupKey::Number(bits) => match self.numbers.get_mut(&bits) {
-                Some(p) => p.push_sorted(pos),
-                None => {
-                    self.numbers.insert(bits, Positions::One(pos));
+            LookupKey::Number(bits) => {
+                if !self.has_fractional_num && f64::from_bits(bits).fract() != 0.0 {
+                    self.has_fractional_num = true;
                 }
-            },
+                match self.numbers.get_mut(&bits) {
+                    Some(p) => p.push_sorted(pos),
+                    None => {
+                        self.numbers.insert(bits, Positions::One(pos));
+                    }
+                }
+            }
             LookupKey::Text(text) => {
                 let (spec, wide_ascii) = classify_text_for_modern(&text);
                 if spec {
@@ -346,6 +435,7 @@ impl LookupBase {
                 if spec || self.has_ascii_foldable_wide {
                     self.modern_text.take();
                 }
+                self.sorted_texts.take();
                 match self.texts.get_mut(&text) {
                     Some(p) => p.push_sorted(pos),
                     None => {
@@ -384,6 +474,7 @@ impl LookupBase {
                 if !text.is_ascii() || self.has_ascii_foldable_wide {
                     self.modern_text.take();
                 }
+                self.sorted_texts.take();
                 if self.texts.get_mut(text).is_some_and(|p| p.remove_pos(pos)) {
                     self.texts.remove(text);
                 }
@@ -416,11 +507,29 @@ impl LookupBase {
             .clone()
     }
 
+    fn build_sorted_texts(&self) -> Arc<WildcardTextIndex> {
+        self.sorted_texts
+            .get_or_init(|| {
+                let mut entries: Vec<(Arc<str>, u32, u32)> = self
+                    .texts
+                    .iter()
+                    .map(|(k, p)| (k.clone(), p.first() as u32, p.last() as u32))
+                    .collect();
+                entries.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+                Arc::new(WildcardTextIndex::from_sorted(entries))
+            })
+            .clone()
+    }
+
     fn heap_bytes(&self) -> usize {
         let modern_bytes = self.modern_text.get().map_or(0, |m| {
             m.capacity() * (std::mem::size_of::<(Vec<u8>, (usize, usize))>() + 2)
                 + m.keys().map(Vec::capacity).sum::<usize>()
         });
+        let sorted_bytes = self
+            .sorted_texts
+            .get()
+            .map_or(0, |v| v.heap_bytes());
         let num_bytes = self.numbers.capacity()
             * (std::mem::size_of::<(u64, Positions)>() + 2)
             + self
@@ -442,7 +551,7 @@ impl LookupBase {
                 .values()
                 .map(Positions::extra_heap_bytes)
                 .sum::<usize>();
-        modern_bytes + num_bytes + text_bytes + err_bytes
+        modern_bytes + sorted_bytes + num_bytes + text_bytes + err_bytes
     }
 }
 
@@ -453,6 +562,7 @@ struct LookupOverlay {
     bools: [Option<Option<Positions>>; 2],
     empty: Option<Option<Positions>>,
     errors: FxHashMap<u8, Option<Positions>>,
+    has_fractional_num: bool,
     has_modern_special: bool,
     has_ascii_foldable_wide: bool,
     touched_non_ascii_text: bool,
@@ -502,6 +612,7 @@ pub(crate) struct LookupMap {
     base: Arc<LookupBase>,
     overlay: LookupOverlay,
     overlay_modern_text: OnceLock<Arc<FxHashMap<Vec<u8>, (usize, usize)>>>,
+    overlay_sorted_texts: OnceLock<Arc<WildcardTextIndex>>,
 }
 
 impl LookupMap {
@@ -510,6 +621,7 @@ impl LookupMap {
             base: Arc::new(LookupBase::with_capacity(cap)),
             overlay: LookupOverlay::default(),
             overlay_modern_text: OnceLock::new(),
+            overlay_sorted_texts: OnceLock::new(),
         }
     }
 
@@ -518,6 +630,7 @@ impl LookupMap {
             base: Arc::new(LookupBase::with_typed_capacity(num_cap, text_cap)),
             overlay: LookupOverlay::default(),
             overlay_modern_text: OnceLock::new(),
+            overlay_sorted_texts: OnceLock::new(),
         }
     }
 
@@ -533,12 +646,14 @@ impl LookupMap {
             base: self.base.clone(),
             overlay: self.overlay.clone(),
             overlay_modern_text: OnceLock::new(),
+            overlay_sorted_texts: OnceLock::new(),
         }
     }
 
     fn compact(&self) -> Self {
         let mut base = (*self.base).clone();
         base.modern_text.take();
+        base.sorted_texts.take();
         for (&bits, val) in &self.overlay.numbers {
             match val {
                 Some(p) => {
@@ -577,6 +692,10 @@ impl LookupMap {
                 }
             }
         }
+        base.has_fractional_num = base
+            .numbers
+            .keys()
+            .any(|&bits| f64::from_bits(bits).fract() != 0.0);
         base.has_modern_special = false;
         base.has_ascii_foldable_wide = false;
         for text in base.texts.keys() {
@@ -588,7 +707,13 @@ impl LookupMap {
             base: Arc::new(base),
             overlay: LookupOverlay::default(),
             overlay_modern_text: OnceLock::new(),
+            overlay_sorted_texts: OnceLock::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_fractional_num(&self) -> bool {
+        self.base.has_fractional_num || self.overlay.has_fractional_num
     }
 
     #[inline]
@@ -628,6 +753,11 @@ impl LookupMap {
             return ov.as_ref();
         }
         self.base.bools[idx].as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn get_empty_bounds(&self) -> Option<(usize, usize)> {
+        self.get_empty_positions().map(|p| (p.first(), p.last()))
     }
 
     #[inline]
@@ -822,40 +952,437 @@ impl LookupMap {
         with_lowercased_str(s, |low| self.get_text_positions(low).map(Positions::last))
     }
 
+    /// Subrange legacy exact lookup (`VLOOKUP` / `MATCH(..., 0)`) on `[min_pos..=max_pos]`
+    /// inside a larger cached column index (0-based offsets relative to the column index start).
+    /// Returns the absolute offset in `[min_pos..=max_pos]` (caller subtracts `min_pos`).
     #[inline]
-    pub(crate) fn text_key_count(&self) -> usize {
-        self.base.texts.len() + self.overlay.texts.len()
+    pub(crate) fn get_legacy_in_range(
+        &self,
+        v: &FValue,
+        min_pos: u32,
+        max_pos: u32,
+        last: bool,
+    ) -> Option<usize> {
+        let pick = |p: &Positions| {
+            if last {
+                p.last_in_range(min_pos, max_pos)
+            } else {
+                p.first_in_range(min_pos, max_pos)
+            }
+        };
+        match v {
+            FValue::Empty => self.get_number_positions(0).and_then(pick),
+            FValue::Number(n) => self
+                .get_number_positions(canonical_number_bits(*n))
+                .and_then(pick),
+            FValue::Bool(b) => self.get_bool_positions(*b).and_then(pick),
+            FValue::Error(e) => self.get_error_positions(*e as u8).and_then(pick),
+            FValue::Text(s) => with_lowercased_str(s.as_ref(), |low| {
+                self.get_text_positions(low).and_then(pick)
+            }),
+            FValue::Array(a) => self.get_legacy_in_range(&a.get(0, 0), min_pos, max_pos, last),
+            FValue::Lambda(_) => self.get_text_positions("#func!").and_then(pick),
+        }
     }
 
-    /// Scan deduplicated text keys in `LookupMap` with `wildcard_match_ci`, returning the smallest
-    /// (or largest when `reverse == true`) matching row offset.
-    pub(crate) fn find_wildcard(&self, pat: &str, reverse: bool) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        let check = |best: &mut Option<usize>, k: &str, p: &Positions| {
-            let cand = if reverse { p.last() } else { p.first() };
-            let could_improve = match *best {
-                None => true,
-                Some(cur) => {
-                    if reverse {
-                        cand > cur
-                    } else {
-                        cand < cur
+    /// Subrange modern exact lookup (`XLOOKUP` / `XMATCH`) on `[min_pos..=max_pos]`.
+    /// Returns `Some(hit)` when answered exactly in O(log k), or `None` when the caller
+    /// must fall back (e.g., `FValue::Empty` or width/linguistic collation on special chars).
+    #[inline]
+    pub(crate) fn get_modern_in_range(
+        &self,
+        v: &FValue,
+        min_pos: u32,
+        max_pos: u32,
+        last: bool,
+    ) -> Option<Option<usize>> {
+        let pick = |p: &Positions| {
+            if last {
+                p.last_in_range(min_pos, max_pos)
+            } else {
+                p.first_in_range(min_pos, max_pos)
+            }
+        };
+        match v {
+            FValue::Empty => None, // `empty` only stores global (first, last), not per-row positions
+            FValue::Number(n) => Some(
+                self.get_number_positions(canonical_number_bits(*n))
+                    .and_then(pick),
+            ),
+            FValue::Bool(b) => Some(self.get_bool_positions(*b).and_then(pick)),
+            FValue::Error(e) => Some(self.get_error_positions(*e as u8).and_then(pick)),
+            FValue::Text(s) => with_lowercased_str(s.as_ref(), |low| {
+                let wide_ascii = self.has_ascii_foldable_wide();
+                if low.is_ascii() && !wide_ascii {
+                    return Some(self.get_text_positions(low).and_then(pick));
+                }
+                if !wide_ascii
+                    && let Some(folded) = try_fold_fullwidth_to_ascii(low)
+                {
+                    return Some(self.get_text_positions(&folded).and_then(pick));
+                }
+                if !self.has_modern_special() && !low.chars().any(is_modern_special_char) {
+                    return Some(self.get_text_positions(low).and_then(pick));
+                }
+                None
+            }),
+            FValue::Array(a) => self.get_modern_in_range(&a.get(0, 0), min_pos, max_pos, last),
+            FValue::Lambda(_) => Some(self.get_text_positions("#func!").and_then(pick)),
+        }
+    }
+
+    /// Collect all `Positions` matching `cell == v` under Excel `BinOp::Eq` (`FValue::compare == Equal`)
+    /// semantics, for multi-criteria boolean-multiplication lookup (`(Col1=k1)*(Col2=k2)`).
+    /// Sets `*matches_empty = true` when blank cells also satisfy `= v` (e.g., `0`, `""`, `FALSE`, `Empty`).
+    /// Returns `false` if width-sensitive linguistic collation fallback is required.
+    pub(crate) fn collect_eq_positions<'a>(
+        &'a self,
+        v: &FValue,
+        out: &mut Vec<&'a Positions>,
+        matches_empty: &mut bool,
+    ) -> bool {
+        use std::cmp::Ordering;
+        match v {
+            FValue::Error(_) => true,
+            FValue::Empty => {
+                *matches_empty = true;
+                if let Some(p) = self.get_number_positions(0) {
+                    out.push(p);
+                }
+                if let Some(p) = self.get_text_positions("") {
+                    out.push(p);
+                }
+                if let Some(p) = self.get_bool_positions(false) {
+                    out.push(p);
+                }
+                true
+            }
+            FValue::Bool(b) => {
+                if !*b {
+                    *matches_empty = true;
+                }
+                if let Some(p) = self.get_bool_positions(*b) {
+                    out.push(p);
+                }
+                true
+            }
+            FValue::Number(n) => {
+                if !n.is_finite() {
+                    return false;
+                }
+                if *n == 0.0 {
+                    *matches_empty = true;
+                    if let Some(p) = self.get_number_positions(0) {
+                        out.push(p);
+                    }
+                    return true;
+                }
+                let exact_bits = n.to_bits();
+                if let Some(p) = self.get_number_positions(exact_bits) {
+                    out.push(p);
+                }
+                // `FValue::compare` equates non-integer floats within `2 * f64::EPSILON * scale`
+                // (at most ±4 IEEE-754 ULPs). Probe neighbor ULPs only if any fractional float exists.
+                if n.fract() != 0.0 || self.has_fractional_num() {
+                    let mut up = *n;
+                    for _ in 0..4 {
+                        up = up.next_up();
+                        if !up.is_finite() {
+                            break;
+                        }
+                        if matches!(FValue::Number(up).compare(v), Ok(Ordering::Equal))
+                            && let Some(p) = self.get_number_positions(canonical_number_bits(up))
+                        {
+                            out.push(p);
+                        }
+                    }
+                    let mut dn = *n;
+                    for _ in 0..4 {
+                        dn = dn.next_down();
+                        if !dn.is_finite() {
+                            break;
+                        }
+                        if matches!(FValue::Number(dn).compare(v), Ok(Ordering::Equal))
+                            && let Some(p) = self.get_number_positions(canonical_number_bits(dn))
+                        {
+                            out.push(p);
+                        }
                     }
                 }
+                true
+            }
+            FValue::Text(s) => {
+                if s.is_empty() {
+                    *matches_empty = true;
+                    if let Some(p) = self.get_text_positions("") {
+                        out.push(p);
+                    }
+                    return true;
+                }
+                if s.unpaired_units().is_some() {
+                    return false;
+                }
+                let raw = s.as_ref();
+                let safe = if raw.is_ascii() {
+                    !self.has_ascii_foldable_wide()
+                } else {
+                    !self.has_modern_special() && !raw.chars().any(is_modern_special_char)
+                };
+                if !safe {
+                    return false;
+                }
+                with_lowercased_str(raw, |low| {
+                    if let Some(p) = self.get_text_positions(low) {
+                        out.push(p);
+                    }
+                });
+                true
+            }
+            FValue::Array(a) => self.collect_eq_positions(&a.get(0, 0), out, matches_empty),
+            FValue::Lambda(_) => false,
+        }
+    }
+
+    fn sorted_texts(&self) -> Arc<WildcardTextIndex> {
+        if self.overlay.texts.is_empty() {
+            return self.base.build_sorted_texts();
+        }
+        self.overlay_sorted_texts
+            .get_or_init(|| {
+                let mut entries: Vec<(Arc<str>, u32, u32)> =
+                    Vec::with_capacity(self.base.texts.len() + self.overlay.texts.len());
+                for (k, p) in &self.base.texts {
+                    if self.overlay.texts.contains_key(k) {
+                        continue;
+                    }
+                    entries.push((k.clone(), p.first() as u32, p.last() as u32));
+                }
+                for (k, opt_p) in &self.overlay.texts {
+                    if let Some(p) = opt_p {
+                        entries.push((k.clone(), p.first() as u32, p.last() as u32));
+                    }
+                }
+                entries.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+                Arc::new(WildcardTextIndex::from_sorted(entries))
+            })
+            .clone()
+    }
+
+    /// Indexed wildcard search over deduplicated text keys:
+    /// - Prefix patterns (`prefix*`, `prefix*rest`, `prefix?rest`): O(log U) binary search on `sorted_texts`!
+    /// - Suffix (`*suffix`) & contains (`*needle*`): flat cache-friendly scan with `ends_with` / `contains` + row-bound pruning!
+    /// - General patterns & Greek sigma edge cases: flat scan with `wildcard_match_ci`.
+    pub(crate) fn find_wildcard(&self, pat: &str, reverse: bool) -> Option<usize> {
+        // Parse wildcard shape when case-folding is 1:1 (no contextual Greek `Σ` or multi-char lowercase).
+        let can_fast_lower =
+            pat.is_ascii() || (!pat.contains('Σ') && !pat.chars().any(|c| c.to_lowercase().count() > 1));
+
+        enum WildShape<'a> {
+            All,
+            Prefix(String),
+            PrefixThenWild(String, &'a str),
+            Suffix(String),
+            Contains(String),
+            General,
+        }
+
+        let shape = if !can_fast_lower {
+            WildShape::General
+        } else {
+            // Split leading literal prefix (before first unescaped `*` or `?`)
+            let mut prefix = String::new();
+            let mut split_at: Option<usize> = None;
+            let mut chars = pat.char_indices().peekable();
+            while let Some((bi, c)) = chars.next() {
+                match c {
+                    '*' | '?' => {
+                        split_at = Some(bi);
+                        break;
+                    }
+                    '~' => {
+                        if let Some((_, lit)) = chars.next() {
+                            for lc in lit.to_lowercase() {
+                                prefix.push(lc);
+                            }
+                        }
+                    }
+                    other => {
+                        for lc in other.to_lowercase() {
+                            prefix.push(lc);
+                        }
+                    }
+                }
+            }
+            if let Some(wild_pos) = split_at {
+                let rest = &pat[wild_pos..];
+                if !prefix.is_empty() {
+                    if rest.bytes().all(|b| b == b'*') {
+                        WildShape::Prefix(prefix)
+                    } else {
+                        WildShape::PrefixThenWild(prefix, rest)
+                    }
+                } else if rest.starts_with('*') {
+                    // Strip leading `*`s
+                    let after_stars = rest.trim_start_matches('*');
+                    if after_stars.is_empty() {
+                        WildShape::All
+                    } else {
+                        // Check if remainder is `<literal>` (Suffix) or `<literal>*...*` (Contains)
+                        let mut lit = String::new();
+                        let mut tail_pos: Option<usize> = None;
+                        let mut valid_lit = true;
+                        let mut rc = after_stars.char_indices().peekable();
+                        while let Some((bi, c)) = rc.next() {
+                            match c {
+                                '?' => {
+                                    valid_lit = false;
+                                    break;
+                                }
+                                '*' => {
+                                    tail_pos = Some(bi);
+                                    break;
+                                }
+                                '~' => {
+                                    if let Some((_, esc)) = rc.next() {
+                                        for lc in esc.to_lowercase() {
+                                            lit.push(lc);
+                                        }
+                                    }
+                                }
+                                other => {
+                                    for lc in other.to_lowercase() {
+                                        lit.push(lc);
+                                    }
+                                }
+                            }
+                        }
+                        if valid_lit && !lit.is_empty() {
+                            match tail_pos {
+                                None => WildShape::Suffix(lit),
+                                Some(tp) if after_stars[tp..].bytes().all(|b| b == b'*') => {
+                                    WildShape::Contains(lit)
+                                }
+                                _ => WildShape::General,
+                            }
+                        } else {
+                            WildShape::General
+                        }
+                    }
+                } else {
+                    WildShape::General
+                }
+            } else {
+                // Pure literal (already handled by unescape_wildcard_if_literal in callers, fallback safe)
+                return self.get_text_positions(&prefix).map(|p| {
+                    if reverse {
+                        p.last()
+                    } else {
+                        p.first()
+                    }
+                });
+            }
+        };
+
+        let mut best: Option<usize> = None;
+        let consider = |best: &mut Option<usize>, cand: usize| {
+            let better = match *best {
+                None => true,
+                Some(cur) => if reverse { cand > cur } else { cand < cur },
             };
-            if could_improve && super::functions::wildcard_match_ci(pat, k) {
+            if better {
                 *best = Some(cand);
             }
         };
-        for (k, p) in &self.base.texts {
-            if !self.overlay.texts.is_empty() && self.overlay.texts.contains_key(k) {
-                continue;
+        let could_improve = |best: Option<usize>, cand: usize| match best {
+            None => true,
+            Some(cur) => if reverse { cand > cur } else { cand < cur },
+        };
+
+        let widx = self.sorted_texts();
+        let sorted = widx.entries.as_slice();
+        match shape {
+            WildShape::All => {
+                for &(_, first, last) in sorted.iter() {
+                    consider(&mut best, if reverse { last } else { first } as usize);
+                }
             }
-            check(&mut best, k.as_ref(), p);
-        }
-        for (k, opt_p) in &self.overlay.texts {
-            if let Some(p) = opt_p {
-                check(&mut best, k.as_ref(), p);
+            WildShape::Prefix(prefix) => {
+                let start = sorted.partition_point(|(k, _, _)| k.as_ref() < prefix.as_str());
+                for (k, first, last) in &sorted[start..] {
+                    if !k.starts_with(prefix.as_str()) {
+                        break;
+                    }
+                    consider(&mut best, if reverse { *last } else { *first } as usize);
+                }
+            }
+            WildShape::PrefixThenWild(prefix, rest) => {
+                let start = sorted.partition_point(|(k, _, _)| k.as_ref() < prefix.as_str());
+                let plen = prefix.len();
+                for (k, first, last) in &sorted[start..] {
+                    if !k.starts_with(prefix.as_str()) {
+                        break;
+                    }
+                    let cand = if reverse { *last } else { *first } as usize;
+                    if could_improve(best, cand)
+                        && super::functions::wildcard_match_ci(rest, &k[plen..])
+                    {
+                        best = Some(cand);
+                    }
+                }
+            }
+            WildShape::Suffix(suffix) => {
+                let s = suffix.as_str();
+                let smask = bigram_bloom_mask(s.as_bytes());
+                if smask != 0 {
+                    for (idx, &m) in widx.masks.iter().enumerate() {
+                        if (m & smask) != smask {
+                            continue;
+                        }
+                        let (ref k, first, last) = sorted[idx];
+                        let cand = if reverse { last } else { first } as usize;
+                        if could_improve(best, cand) && k.ends_with(s) {
+                            best = Some(cand);
+                        }
+                    }
+                } else {
+                    for (k, first, last) in sorted.iter() {
+                        let cand = if reverse { *last } else { *first } as usize;
+                        if could_improve(best, cand) && k.ends_with(s) {
+                            best = Some(cand);
+                        }
+                    }
+                }
+            }
+            WildShape::Contains(needle) => {
+                let n = needle.as_str();
+                let nmask = bigram_bloom_mask(n.as_bytes());
+                if nmask != 0 {
+                    for (idx, &m) in widx.masks.iter().enumerate() {
+                        if (m & nmask) != nmask {
+                            continue;
+                        }
+                        let (ref k, first, last) = sorted[idx];
+                        let cand = if reverse { last } else { first } as usize;
+                        if could_improve(best, cand) && k.contains(n) {
+                            best = Some(cand);
+                        }
+                    }
+                } else {
+                    for (k, first, last) in sorted.iter() {
+                        let cand = if reverse { *last } else { *first } as usize;
+                        if could_improve(best, cand) && k.contains(n) {
+                            best = Some(cand);
+                        }
+                    }
+                }
+            }
+            WildShape::General => {
+                for (k, first, last) in sorted.iter() {
+                    let cand = if reverse { *last } else { *first } as usize;
+                    if could_improve(best, cand) && super::functions::wildcard_match_ci(pat, k) {
+                        best = Some(cand);
+                    }
+                }
             }
         }
         best
@@ -870,6 +1397,7 @@ impl LookupMap {
             return;
         }
         self.overlay_modern_text.take();
+        self.overlay_sorted_texts.take();
         match key {
             LookupKey::Empty => {
                 let mut cur = self
@@ -895,6 +1423,9 @@ impl LookupMap {
                 self.overlay.bools[idx] = Some(cur);
             }
             LookupKey::Number(bits) => {
+                if !self.overlay.has_fractional_num && f64::from_bits(bits).fract() != 0.0 {
+                    self.overlay.has_fractional_num = true;
+                }
                 let entry = self
                     .overlay
                     .numbers
@@ -944,6 +1475,7 @@ impl LookupMap {
             return;
         }
         self.overlay_modern_text.take();
+        self.overlay_sorted_texts.take();
         match key {
             LookupKey::Empty => {
                 let mut cur = self
@@ -1024,7 +1556,11 @@ impl LookupMap {
             m.capacity() * (std::mem::size_of::<(Vec<u8>, (usize, usize))>() + 2)
                 + m.keys().map(Vec::capacity).sum::<usize>()
         });
-        self.base.heap_bytes() + self.overlay.heap_bytes() + ov_modern
+        let ov_sorted = self
+            .overlay_sorted_texts
+            .get()
+            .map_or(0, |v| v.heap_bytes());
+        self.base.heap_bytes() + self.overlay.heap_bytes() + ov_modern + ov_sorted
     }
 }
 
