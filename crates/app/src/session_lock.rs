@@ -814,7 +814,7 @@ fn discovery_absent_or_expired(file: &Path) -> bool {
 }
 
 pub fn read(file: &Path) -> Option<LockInfo> {
-    flush_pending_writes_for_non_worker_read();
+    flush_pending_writes_for_non_worker_read(file);
     let text = read_bounded_text(&lock_path(file))?;
     let mut info = LockInfo {
         file: String::new(),
@@ -1102,6 +1102,100 @@ pub fn probe_host_for_file(file: &Path, info: &LockInfo) -> HostLiveness {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAVE_CHECK_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_save_check_probe_calls_for_test() {
+    SAVE_CHECK_PROBE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn save_check_probe_calls_for_test() -> usize {
+    SAVE_CHECK_PROBE_CALLS.with(|c| c.get())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DeadSaveProbeKey {
+    lock_key: String,
+    session: String,
+    join_spec: String,
+    beat: u64,
+    pid: u32,
+    mtime_ns: u128,
+}
+
+fn dead_save_probe_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<DeadSaveProbeKey, std::time::Instant>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<DeadSaveProbeKey, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lock_file_mtime_ns(card: &Path) -> u128 {
+    std::fs::metadata(card)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn lock_card_is_stale_for_dead_cache(card: &Path, info: &LockInfo) -> bool {
+    !is_fresh(info) && fs_file_age_secs(card).is_none_or(|age| age > STALE_SECS)
+}
+
+/// 保存前外主探活：对已确认失效且心跳已过期的同一份僵尸 `.lock` 卡片（精确匹配路径、会话、
+/// 地址集、心跳、PID 与文件修改时间）在 15 秒内复用 `Dead` 结论，避免每次自动保存重复承受
+/// 1.2 秒 TCP SYN 超时；只要外部宿主接管、续期或改写 `.lock`（任意键变化）立即缓存未命中
+/// 并实测探活，绝不缓存活跃结果，100% 保持 M10 外部接管阻断安全性。
+pub(crate) fn probe_host_for_save_check(file: &Path, info: &LockInfo) -> HostLiveness {
+    const DEAD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+    const DEAD_CACHE_MAX_ENTRIES: usize = 64;
+    let card = lock_path(file);
+    let mtime_ns = lock_file_mtime_ns(&card);
+    let stale_now = mtime_ns != 0 && lock_card_is_stale_for_dead_cache(&card, info);
+    let cache_key = stale_now.then(|| DeadSaveProbeKey {
+        lock_key: pending_write_key_for_lock_path(&card),
+        session: info.session.clone(),
+        join_spec: info.join_spec(),
+        beat: info.beat,
+        pid: info.pid,
+        mtime_ns,
+    });
+    if let Some(ref key) = cache_key
+        && let Ok(cache) = dead_save_probe_cache().lock()
+        && let Some(cached_at) = cache.get(key)
+        && cached_at.elapsed() < DEAD_CACHE_TTL
+    {
+        return HostLiveness::Dead;
+    }
+    #[cfg(test)]
+    SAVE_CHECK_PROBE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    let liveness = probe_host_for_file(file, info);
+    if liveness == HostLiveness::Dead
+        && let Some(key) = cache_key
+        && let Ok(mut cache) = dead_save_probe_cache().lock()
+    {
+        let now = std::time::Instant::now();
+        cache.retain(|_, ts| now.saturating_duration_since(*ts) < DEAD_CACHE_TTL);
+        if cache.len() >= DEAD_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, now);
+    }
+    liveness
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2558,15 +2652,64 @@ static DIR_SHARE_RESULTS_PENDING: std::sync::atomic::AtomicBool =
 static LOCK_IO_PENDING_WRITES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+fn pending_write_key_for_lock_path(card: &Path) -> String {
+    let raw = card.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
+fn pending_write_lock_paths(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static PATHS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    > = std::sync::OnceLock::new();
+    PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn register_pending_write_path(key: &str) {
+    if let Ok(mut map) = pending_write_lock_paths().lock() {
+        *map.entry(key.to_owned()).or_insert(0) += 1;
+    }
+}
+
+fn unregister_pending_write_path(key: &str) {
+    if let Ok(mut map) = pending_write_lock_paths().lock() {
+        if let Some(cnt) = map.get_mut(key) {
+            if *cnt <= 1 {
+                map.remove(key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
 thread_local! {
     static IN_LOCK_IO_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn flush_pending_writes_for_non_worker_read() {
+fn flush_pending_writes_for_non_worker_read(file: &Path) {
     if LOCK_IO_PENDING_WRITES.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
     if IN_LOCK_IO_WORKER.with(|f| f.get()) {
+        return;
+    }
+    // Only flush the global async lock-write worker when THIS file's own `.lock` card
+    // has an in-flight write/withdraw; unrelated tabs' SMB heartbeat writes must never
+    // stall saves or reads for another workbook.
+    let key = pending_write_key_for_lock_path(&lock_path(file));
+    let has_pending_for_file = pending_write_lock_paths()
+        .lock()
+        .map(|map| map.contains_key(&key))
+        .unwrap_or(true);
+    if !has_pending_for_file {
         return;
     }
     let _ = flush_io_queue_timeout(std::time::Duration::from_secs(2));
@@ -2591,10 +2734,30 @@ static LOCK_IO_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<LockIoOp>>
     std::sync::OnceLock::new();
 
 fn execute_lock_io_op(op: LockIoOp) {
-    struct PendingWriteGuard(bool);
+    struct PendingWriteGuard {
+        tracked: bool,
+        path_key: Option<String>,
+    }
+    impl PendingWriteGuard {
+        fn for_lock_file(file: &Path) -> Self {
+            Self {
+                tracked: true,
+                path_key: Some(pending_write_key_for_lock_path(&lock_path(file))),
+            }
+        }
+        fn untargeted() -> Self {
+            Self {
+                tracked: true,
+                path_key: None,
+            }
+        }
+    }
     impl Drop for PendingWriteGuard {
         fn drop(&mut self) {
-            if self.0 {
+            if let Some(key) = self.path_key.take() {
+                unregister_pending_write_path(&key);
+            }
+            if self.tracked {
                 LOCK_IO_PENDING_WRITES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
         }
@@ -2611,7 +2774,7 @@ fn execute_lock_io_op(op: LockIoOp) {
             peer_count,
             refresh_election: do_refresh,
         } => {
-            let _done = PendingWriteGuard(true);
+            let _done = PendingWriteGuard::for_lock_file(&file);
             let _ = write_session_full(
                 &file,
                 &host,
@@ -2632,7 +2795,7 @@ fn execute_lock_io_op(op: LockIoOp) {
             session,
             after,
         } => {
-            let _done = PendingWriteGuard(true);
+            let _done = PendingWriteGuard::for_lock_file(&file);
             withdraw_host_session(&file, &session);
             invalidate_read_cache(&file);
             if let Some(cb) = after {
@@ -2640,7 +2803,7 @@ fn execute_lock_io_op(op: LockIoOp) {
             }
         }
         LockIoOp::ReleaseElectionFor { file, session } => {
-            let _done = PendingWriteGuard(true);
+            let _done = PendingWriteGuard::for_lock_file(&file);
             release_election_for(&file, &session);
             invalidate_read_cache(&file);
         }
@@ -2650,7 +2813,7 @@ fn execute_lock_io_op(op: LockIoOp) {
             enabled,
             wake,
         } => {
-            let _done = PendingWriteGuard(true);
+            let _done = PendingWriteGuard::untargeted();
             let res = set_dir_marked_shared(&file, enabled);
             invalidate_read_cache(&file);
             if let Ok(mut guard) = dir_share_results().lock() {
@@ -2729,13 +2892,19 @@ fn lock_io_sender() -> Option<&'static std::sync::mpsc::Sender<LockIoOp>> {
 }
 
 fn dispatch_lock_io(op: LockIoOp) {
-    let tracks_write = matches!(
-        op,
-        LockIoOp::WriteSessionFull { .. }
-            | LockIoOp::WithdrawHostSession { .. }
-            | LockIoOp::ReleaseElectionFor { .. }
-            | LockIoOp::SetDirMarkedShared { .. }
-    );
+    let lock_file_key = match &op {
+        LockIoOp::WriteSessionFull { file, .. }
+        | LockIoOp::WithdrawHostSession { file, .. }
+        | LockIoOp::ReleaseElectionFor { file, .. } => {
+            Some(pending_write_key_for_lock_path(&lock_path(file)))
+        }
+        _ => None,
+    };
+    let tracks_write = lock_file_key.is_some()
+        || matches!(op, LockIoOp::SetDirMarkedShared { .. });
+    if let Some(ref key) = lock_file_key {
+        register_pending_write_path(key);
+    }
     if tracks_write {
         LOCK_IO_PENDING_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }

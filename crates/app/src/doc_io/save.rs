@@ -660,7 +660,7 @@ pub(crate) fn check_save_host(path: &Path, my_session: Option<&str>) -> Option<S
     if session_lock::is_owned_by_session(&info, my_session) {
         return None;
     }
-    match session_lock::probe_host_for_file(path, &info) {
+    match session_lock::probe_host_for_save_check(path, &info) {
         session_lock::HostLiveness::Dead => None,
         session_lock::HostLiveness::Reachable
         | session_lock::HostLiveness::UnreachableButFresh => {
@@ -1446,10 +1446,14 @@ pub(crate) struct AutosavePace {
     priority: Option<crate::recalc_sched::ThreadPriorityGuard>,
     not_before: Option<Instant>,
     waiting_since: Option<Instant>,
+    dispatch_seq: u64,
+    last_dispatched_index: Option<usize>,
+    last_dispatch_order: std::collections::HashMap<u64, u64>,
 }
 
 impl AutosavePace {
     const GAP: Duration = Duration::from_millis(500);
+    const MAX_TRACKED_UIDS: usize = 64;
 
     // Switching back to normal after every frame can cost an entire Windows
     // scheduling quantum under contention. Hold only while the save competes.
@@ -1466,9 +1470,9 @@ impl AutosavePace {
     }
 
     fn defer(&mut self, now: Instant, first: Instant, pressure: bool) -> bool {
-        // Never let repeated slow frames or a busy backup queue indefinitely
-        // postpone the next eligible book. A running large save owns its slot
-        // until its receipt (including failure) is consumed.
+        // Never let repeated slow frames indefinitely postpone the next eligible
+        // book. A running large save owns its slot until its receipt (including
+        // failure) is consumed.
         if pressure || self.not_before.is_some_and(|until| now < until) {
             let waiting = *self.waiting_since.get_or_insert(now);
             if now.saturating_duration_since(waiting) < Duration::from_secs(2)
@@ -1480,6 +1484,55 @@ impl AutosavePace {
         self.waiting_since = None;
         self.not_before = Some(now + Self::GAP);
         false
+    }
+
+    fn defer_wait(&self, now: Instant) -> Duration {
+        self.not_before
+            .and_then(|until| until.checked_duration_since(now))
+            .map(|rem| rem.clamp(Duration::from_millis(20), Duration::from_millis(250)))
+            .unwrap_or(Duration::from_millis(100))
+    }
+
+    /// Pick the fairest due large tab:
+    /// 1. Oldest `autosave_dirty_since` first (no parked tab starved while active tab edits);
+    /// 2. Lowest `last_dispatch_order` on ties (never-dispatched / least-recently-dispatched first);
+    /// 3. Round-robin tab index rotation past `last_dispatched_index` on full ties.
+    fn pick_next_large(
+        &self,
+        candidates: &[(usize, u64, Instant)],
+        tab_count: usize,
+    ) -> Option<(usize, u64, Instant)> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let n = tab_count.max(1);
+        let rr_start = self
+            .last_dispatched_index
+            .map_or(0, |last| (last + 1) % n);
+        candidates
+            .iter()
+            .copied()
+            .min_by_key(|&(index, uid, first)| {
+                let order = self.last_dispatch_order.get(&uid).copied().unwrap_or(0);
+                let rr = (index + n - (rr_start % n)) % n;
+                (first, order, rr)
+            })
+    }
+
+    fn record_large_dispatch(&mut self, index: usize, uid: u64) {
+        self.dispatch_seq = self.dispatch_seq.wrapping_add(1).max(1);
+        self.last_dispatched_index = Some(index);
+        if self.last_dispatch_order.len() >= Self::MAX_TRACKED_UIDS
+            && !self.last_dispatch_order.contains_key(&uid)
+            && let Some(oldest_uid) = self
+                .last_dispatch_order
+                .iter()
+                .min_by_key(|(_, seq)| **seq)
+                .map(|(k, _)| *k)
+        {
+            self.last_dispatch_order.remove(&oldest_uid);
+        }
+        self.last_dispatch_order.insert(uid, self.dispatch_seq);
     }
 }
 
@@ -1499,6 +1552,165 @@ fn autosave_pacing_bounds_contention_and_respects_the_dirty_deadline() {
     assert!(!pace.defer(next + Duration::from_secs(3), now - Duration::from_secs(60), true));
 }
 
+#[cfg(test)]
+mod p2_sched_tests {
+    use super::*;
+
+    #[test]
+    fn autosave_pace_round_robin_fairness_and_no_starvation_under_continuous_edits() {
+        let mut pace = AutosavePace::default();
+        let now = Instant::now();
+
+        // 1. Equal dirty timestamps across 5 large tabs round-robin fairly across all 5 tabs.
+        let same_first = now - Duration::from_secs(10);
+        let cands: Vec<(usize, u64, Instant)> =
+            (0..5).map(|i| (i, 100 + i as u64, same_first)).collect();
+        let mut order = Vec::new();
+        for _ in 0..10 {
+            let (idx, uid, _) = pace.pick_next_large(&cands, 5).unwrap();
+            pace.record_large_dispatch(idx, uid);
+            order.push(idx);
+        }
+        assert_eq!(order, vec![0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
+
+        // 2. Active tab 0 continuously receives new edits (newer `first_dirty` after saving),
+        //    while parked tabs 1..4 remain waiting: parked tabs 1..4 MUST all drain before tab 0
+        //    gets a second slot (zero starvation).
+        let mut pace2 = AutosavePace::default();
+        let mut tab_first = [
+            now - Duration::from_secs(30),
+            now - Duration::from_secs(29),
+            now - Duration::from_secs(28),
+            now - Duration::from_secs(27),
+            now - Duration::from_secs(26),
+        ];
+        let mut served = Vec::new();
+        for step in 0..5u64 {
+            let cands: Vec<(usize, u64, Instant)> = (0..5)
+                .map(|i| (i, 200 + i as u64, tab_first[i]))
+                .collect();
+            let (idx, uid, _) = pace2.pick_next_large(&cands, 5).unwrap();
+            pace2.record_large_dispatch(idx, uid);
+            served.push(idx);
+            // Simulate tab 0 immediately becoming dirty again after saving!
+            tab_first[idx] = now + Duration::from_millis(10 * (step + 1));
+        }
+        assert_eq!(
+            served,
+            vec![0, 1, 2, 3, 4],
+            "all 4 parked tabs must be served before re-edited active tab 0 gets a second slot"
+        );
+
+        // 3. Bounded tracking map (M9 memory bound across many closed/reopened tabs).
+        for uid in 1..=120u64 {
+            pace2.record_large_dispatch((uid as usize) % 5, uid);
+        }
+        assert!(pace2.last_dispatch_order.len() <= AutosavePace::MAX_TRACKED_UIDS);
+    }
+
+    #[test]
+    fn check_save_host_skips_probes_for_active_host_caches_stale_dead_and_blocks_external_takeover()
+    {
+        let env = crate::test_env::TestEnv::new("p2-check-save-host");
+        let path = env.path("shared_ledger.xlsx");
+        let other_path = env.path("unrelated_tab.xlsx");
+        std::fs::write(&path, b"dummy").unwrap();
+        std::fs::write(&other_path, b"dummy").unwrap();
+
+        session_lock::reset_save_check_probe_calls_for_test();
+
+        // 1. Active host owns the `.lock` card: `check_save_host` returns `None` with 0 TCP probes.
+        session_lock::write_session(&path, "127.0.0.1:49999", "host-a", "sess-host-a", 100)
+            .unwrap();
+        assert_eq!(check_save_host(&path, Some("sess-host-a")), None);
+        assert_eq!(
+            session_lock::save_check_probe_calls_for_test(),
+            0,
+            "live host owning .lock must never run a TCP self-probe"
+        );
+
+        // 2. Unrelated tab's async lock write must not break or stall this file's check.
+        session_lock::enqueue_write_session_full(
+            other_path.clone(),
+            "127.0.0.1:49998".into(),
+            vec!["127.0.0.1:49998".into()],
+            "host-b".into(),
+            "sess-host-b".into(),
+            200,
+            String::new(),
+            Some(2),
+            false,
+        );
+        assert_eq!(check_save_host(&path, Some("sess-host-a")), None);
+        assert_eq!(session_lock::save_check_probe_calls_for_test(), 0);
+        session_lock::flush_io_queue();
+
+        // 3. Stale dead leftover `.lock` from a crashed host: probes once, then hits dead cache
+        //    on repeated saves instead of re-probing every autosave.
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let card = session_lock::lock_path(&path);
+        let stale_beat = session_lock::now_secs().saturating_sub(session_lock::STALE_SECS + 120);
+        let stale_body = format!(
+            "version=2\nfile=shared_ledger.xlsx\nhost=127.0.0.1:{closed_port}\nuser=dead-host\nmachine=DEADBOX\npid=99999\nbeat={stale_beat}\nsession=sess-dead-old\nstarted_ms=50\n"
+        );
+        std::fs::write(&card, stale_body).unwrap();
+        let old_mtime =
+            std::time::SystemTime::now() - Duration::from_secs(session_lock::STALE_SECS + 120);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&card)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+
+        assert_eq!(check_save_host(&path, Some("sess-host-a")), None);
+        assert_eq!(
+            session_lock::save_check_probe_calls_for_test(),
+            1,
+            "first save against stale dead lock must probe once"
+        );
+        assert_eq!(check_save_host(&path, Some("sess-host-a")), None);
+        assert_eq!(
+            session_lock::save_check_probe_calls_for_test(),
+            1,
+            "unchanged stale dead lock must hit dead-probe cache without re-probing"
+        );
+
+        // 4. M10 safety: external live host takes over `.lock` -> immediate cache miss, live TCP
+        //    probe, and overwrite refusal!
+        let takeover_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let takeover_addr = takeover_listener.local_addr().unwrap().to_string();
+        takeover_listener.set_nonblocking(true).unwrap();
+        session_lock::write_session(
+            &path,
+            &takeover_addr,
+            "external-host",
+            "sess-external-takeover",
+            300,
+        )
+        .unwrap();
+        let blocked = check_save_host(&path, Some("sess-host-a"));
+        assert!(
+            blocked
+                .as_deref()
+                .is_some_and(|m| m.contains("external-host") && m.contains("已阻止直接覆盖")),
+            "external host takeover must be detected and block overwrite immediately, got {blocked:?}"
+        );
+        assert_eq!(
+            session_lock::save_check_probe_calls_for_test(),
+            2,
+            "external takeover must bypass dead cache and probe live foreign host"
+        );
+        assert!(
+            takeover_listener.accept().is_ok(),
+            "takeover listener must have received the live probe connection"
+        );
+    }
+}
+
 /// Write committed edits from every eligible workbook. An in-cell draft remains
 /// in the editor until committed, including while its workbook is saving.
 pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Context>) {
@@ -1514,8 +1726,29 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
     let is_editing = host.is_editing()
         || host.is_note_editing()
         || ctx.is_some_and(|c| c.wants_keyboard_input());
-    let tab_count = host.io_ref().0.workspace.tabs.len();
-    let mut oldest: Option<(Instant, usize)> = None;
+    let (tab_count, dirty_large_tabs) = {
+        let (c, _) = host.io_ref();
+        let count = c.workspace.tabs.len();
+        let dirty_large = c
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| match tab {
+                TabSlot::Active => {
+                    c.wb.dirty
+                        && !c.tasks.manual_save_queued
+                        && DocumentTasks::large_for_autosave(c.wb)
+                }
+                TabSlot::Parked(doc) => {
+                    doc.core.wb.dirty
+                        && !doc.core.tasks.manual_save_queued
+                        && DocumentTasks::large_for_autosave(&doc.core.wb)
+                }
+            })
+            .count();
+        (count, dirty_large)
+    };
+    let mut large_candidates: Vec<(usize, u64, Instant)> = Vec::new();
     let mut ready = Vec::new();
     let mut large_running = false;
     let mut other_saving = false;
@@ -1583,25 +1816,42 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             }
             let last_typing = a.last_typing_input;
             let active_bg_recalc = c.doc.calc.bg_recalc_rx.is_some();
+            let active_shared_peers = c
+                .net
+                .as_ref()
+                .is_some_and(|n| n.hosting && n.host_peer_count().is_some_and(|cnt| cnt > 1));
             let due = match &mut c.workspace.tabs[index] {
-                TabSlot::Active => c.tasks.autosave_due_for_doc(
+                TabSlot::Active => c.tasks.autosave_due_for_doc_with_ctx(
                     c.wb,
                     c.doc.load.load_diag.as_ref(),
                     Some(*c.doc_gen),
                     ctx,
-                    is_editing,
-                    last_typing,
-                    active_bg_recalc,
+                    crate::document_tasks::AutosaveContext {
+                        shared_active_peers: active_shared_peers,
+                        dirty_large_tabs,
+                        is_editing,
+                        last_typing_input: last_typing,
+                        bg_recalc_active: active_bg_recalc,
+                    },
                 ),
-                TabSlot::Parked(doc) => doc.core.tasks.autosave_due_for_doc(
-                    &doc.core.wb,
-                    doc.state.load.load_diag.as_ref(),
-                    Some(doc.core.doc_gen),
-                    ctx,
-                    is_editing,
-                    last_typing,
-                    doc.state.calc.bg_recalc_rx.is_some(),
-                ),
+                TabSlot::Parked(doc) => {
+                    let parked_shared_peers = doc.core.net.as_ref().is_some_and(|n| {
+                        n.hosting && n.host_peer_count().is_some_and(|cnt| cnt > 1)
+                    });
+                    doc.core.tasks.autosave_due_for_doc_with_ctx(
+                        &doc.core.wb,
+                        doc.state.load.load_diag.as_ref(),
+                        Some(doc.core.doc_gen),
+                        ctx,
+                        crate::document_tasks::AutosaveContext {
+                            shared_active_peers: parked_shared_peers,
+                            dirty_large_tabs,
+                            is_editing,
+                            last_typing_input: last_typing,
+                            bg_recalc_active: doc.state.calc.bg_recalc_rx.is_some(),
+                        },
+                    )
+                }
             };
             if !due {
                 continue;
@@ -1613,9 +1863,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             if !tasks.manual_save_queued && DocumentTasks::large_for_autosave(wb) {
                 // Do not prepare snapshots, audit state or room cursors for waiting tabs.
                 let first = tasks.autosave_dirty_since.unwrap_or(now);
-                if oldest.is_none_or(|(since, _)| first < since) {
-                    oldest = Some((first, index));
-                }
+                large_candidates.push((index, uid, first));
                 continue;
             }
             active
@@ -1625,14 +1873,27 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
 
     // Manual requests and small documents retain their normal dispatch. No
     // snapshot or mutable document reference survives the eligibility pass.
-    let pressure = !ready.is_empty() || other_saving || host.backup_busy();
+    // Phase 1 BackupCenter runs below-normal priority with <=2 workers and coalesced
+    // queues, so do not let background backup jobs impose a 2s AutosavePace stall.
+    let _ = host.backup_busy();
+    let pressure = !ready.is_empty() || other_saving;
     let (c, _) = host.io_mut();
-    if let Some((first, index)) = oldest {
+    if let Some((index, uid, first)) = c
+        .workspace
+        .autosave_pace
+        .pick_next_large(&large_candidates, tab_count)
+    {
         if large_running || c.workspace.autosave_pace.defer(now, first, pressure) {
             if let Some(ctx) = ctx {
-                ctx.request_repaint_after(Duration::from_millis(100));
+                let wait = if large_running {
+                    Duration::from_millis(100)
+                } else {
+                    c.workspace.autosave_pace.defer_wait(now)
+                };
+                ctx.request_repaint_after(wait);
             }
         } else {
+            c.workspace.autosave_pace.record_large_dispatch(index, uid);
             ready.push((index, index == c.workspace.active_tab));
         }
     } else {
