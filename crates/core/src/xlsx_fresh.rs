@@ -997,7 +997,7 @@ pub(super) struct FreshResult {
     pub(super) handled_dv_sheets: HashSet<u64>,
     pub(super) handled_audit: bool,
     pub(super) rebuilt_non_canonical_xfs: HashMap<u64, std::sync::Arc<crate::store::CellStyles>>,
-    pub(super) updated_clean_shells: HashMap<u64, std::sync::Arc<str>>,
+    pub(super) updated_clean_shells: HashMap<u64, ((u32, u64), std::sync::Arc<str>)>,
     pub(super) cell_xfs_preserved: bool,
 }
 
@@ -8143,7 +8143,7 @@ pub(super) fn rebuild_from_base(
     let mut handled_freeze_sheets: HashSet<u64> = HashSet::new();
     let mut handled_cf_sheets: HashSet<u64> = HashSet::new();
     let mut handled_dv_sheets: HashSet<u64> = HashSet::new();
-    let mut updated_clean_shells: HashMap<u64, std::sync::Arc<str>> = HashMap::new();
+    let mut updated_clean_shells: HashMap<u64, ((u32, u64), std::sync::Arc<str>)> = HashMap::new();
     let mut parallel_ncx_inputs: Vec<(&Sheet, ParallelRebuildOutput)> = Vec::new();
     let mut fallback_ncx_inputs: Vec<(u64, Vec<(CellRef, u16, u16)>)> = Vec::new();
     let mut fallback_jobs: Vec<(String, &Sheet)> = Vec::new();
@@ -8161,6 +8161,7 @@ pub(super) fn rebuild_from_base(
         )? {
             if let Some(sig) = out.sig {
                 trusted_parts.insert(part.clone(), sig);
+                updated_clean_shells.insert(sheet.identity, (sig, std::sync::Arc::clone(&out.shell)));
             }
             if out.handled_layout {
                 handled_layout_sheets.insert(sheet.identity);
@@ -8177,7 +8178,6 @@ pub(super) fn rebuild_from_base(
             if out.handled_dv {
                 handled_dv_sheets.insert(sheet.identity);
             }
-            updated_clean_shells.insert(sheet.identity, std::sync::Arc::clone(&out.shell));
             let entry = PrecompressedEntry {
                 crc: out.entry.crc,
                 uncompressed_size: out.entry.uncompressed_size,

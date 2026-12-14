@@ -3110,7 +3110,7 @@ struct CellWrite {
     >,
     rebuilt_non_canonical_xfs:
         std::collections::HashMap<u64, std::sync::Arc<crate::store::CellStyles>>,
-    updated_clean_shells: std::collections::HashMap<u64, std::sync::Arc<str>>,
+    updated_clean_shells: std::collections::HashMap<u64, ((u32, u64), std::sync::Arc<str>)>,
 }
 
 // Reconstruct only unambiguous raw XF numbers from the committed style part via the
@@ -7931,7 +7931,7 @@ fn commit_stage_fast(
     raw_source: Option<&Path>,
     wb: &Workbook,
     trusted_parts: &mut std::collections::HashMap<String, (u32, u64)>,
-    updated_clean_shells: &mut std::collections::HashMap<u64, std::sync::Arc<str>>,
+    updated_clean_shells: &mut std::collections::HashMap<u64, ((u32, u64), std::sync::Arc<str>)>,
 ) -> Result<usize> {
     let staged_names = crate::patch::staged_names_at(path);
     let staged_deleted = crate::patch::staged_deleted_at(path);
@@ -7978,20 +7978,26 @@ fn commit_stage_fast(
                       trusted_parts: &mut std::collections::HashMap<String, (u32, u64)>,
                       updated_clean_shells: &mut std::collections::HashMap<
         u64,
-        std::sync::Arc<str>,
+        ((u32, u64), std::sync::Arc<str>),
     >|
      -> Result<()> {
         if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
+            let sig_opt =
+                fresh::write_parallel_deflate_slice(out, &name, 2, Some("worksheet"), &body)?;
             if let Some(sh) = wb
                 .sheets
                 .iter()
                 .find(|s| s.source_part.as_deref() == Some(name.as_str()))
-                && let Some(shell) = delta::extract_clean_shell_from_bytes(&body)
             {
-                updated_clean_shells.insert(sh.identity, shell);
+                if let (Some(sig), Some(shell)) =
+                    (sig_opt, delta::extract_clean_shell_from_bytes(&body))
+                {
+                    updated_clean_shells.insert(sh.identity, (sig, shell));
+                } else {
+                    updated_clean_shells.remove(&sh.identity);
+                }
             }
-            if let Some(sig) =
-                fresh::write_parallel_deflate_slice(out, &name, 2, Some("worksheet"), &body)?
+            if let Some(sig) = sig_opt
                 && !wb.load_incomplete
             {
                 trusted_parts.insert(name, sig);
@@ -12148,6 +12154,105 @@ mod tests {
             reloaded.sheets[0].notes.get(&CellRef::new(1, 0)).map(|n| n.text.as_str()),
             Some("Table converted to plain range")
         );
+    }
+
+    #[test]
+    fn mixed_cell_cf_and_table_add_preserves_table_parts_in_clean_shell_across_next_cf_and_note_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clean-shell-sig-table.xlsx");
+
+        // Build >= 1 MiB canonical workbook so `load_diag` populates `clean_shell`.
+        let mut seed = Workbook::new_blank();
+        {
+            let sh = &mut seed.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Key".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Val".into()), formula: None });
+            for r in 1..6_500u32 {
+                for c in 0..6u32 {
+                    sh.set(r, c, Cell { value: Value::Number((r * 10 + c) as f64), formula: None });
+                }
+            }
+        }
+        save_atomic(&path, &seed).unwrap();
+
+        let (mut wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete());
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some());
+
+        // Save 1: edit a cell + add CF (delta `FooterPatchWriter` captures pre-table `updated_clean_shells`)
+        // AND add a Table (`tables_dirty = true` -> post-delta `table::sync_with_tables` adds `<tableParts>`).
+        // Signature binding MUST reject the stale delta `updated_clean_shell` and refresh from the final ZIP!
+        wb.sheets[0].set(1, 1, Cell { value: Value::Number(999.0), formula: None });
+        wb.sheets[0].cf.dxfs.push(crate::cf::Dxf { bold: true, ..Default::default() });
+        wb.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(1, 1, 100, 1)],
+            rules: vec![crate::cf::CfRule {
+                kind: crate::cf::CfKind::CellIs {
+                    op: crate::cf::CfOp::Greater,
+                    a: "100".into(),
+                    b: String::new(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        wb.sheets[0].cf_dirty = true;
+        wb.sheets[0].tables.push(crate::table::Table {
+            name: "Metrics".into(),
+            display: "Metrics".into(),
+            range: (0, 0, 50, 1),
+            columns: vec!["Key".into(), "Val".into()],
+            header_row: true,
+            ..Default::default()
+        });
+        wb.sheets[0].tables_dirty = true;
+
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path, true);
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.clean_shell())
+                .is_some_and(|sh| sh.contains("<tableParts") && sh.contains("conditionalFormatting")),
+            "adopted clean_shell MUST include post-delta <tableParts> (must not adopt stale delta shell!)"
+        );
+
+        // Save 2: CF-only edit (uses `clean_shell` + `stream_splice_sheet_shell`!) — must keep `<tableParts>`!
+        wb.sheets[0].cf.blocks[0].ranges = vec![(1, 1, 200, 1)];
+        wb.sheets[0].cf_dirty = true;
+        let r2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r2.used_cell_delta);
+        r2.adopt_document(&mut wb, &path, true);
+
+        // Save 3: brand-new note add (uses `clean_shell` + `stream_splice_sheet_shell`!) — must keep `<tableParts>`!
+        wb.sheets[0].notes.insert(
+            CellRef::new(2, 0),
+            crate::notes::Note {
+                r: 2,
+                c: 0,
+                author: "Verifier".into(),
+                text: "Keep tableParts intact".into(),
+            },
+        );
+        wb.sheets[0].notes_dirty = true;
+        let r3 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r3.used_cell_delta);
+        r3.adopt_document(&mut wb, &path, true);
+
+        verify_saved_package_against(&path, None, None).unwrap();
+        let (reloaded, diag2) = load_diag(&path).unwrap();
+        assert!(diag2.is_complete());
+        assert_eq!(reloaded.sheets[0].tables.len(), 1, "Table must survive subsequent CF & note saves");
+        assert_eq!(reloaded.sheets[0].tables[0].name, "Metrics");
+        assert_eq!(reloaded.sheets[0].cf.blocks[0].ranges, vec![(1, 1, 200, 1)]);
+        assert_eq!(
+            reloaded.sheets[0].notes.get(&CellRef::new(2, 0)).map(|n| n.text.as_str()),
+            Some("Keep tableParts intact")
+        );
+        assert_eq!(reloaded.sheets[0].value(1, 1), Value::Number(999.0));
     }
 }
 
