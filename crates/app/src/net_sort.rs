@@ -436,6 +436,14 @@ fn digest(ops: &[Arc<Op>], styles: &SortStyles) -> [u8; 32] {
     hasher.finalize()
 }
 
+#[inline]
+fn same_value_wire(a: &sheetcore::Value, b: &sheetcore::Value) -> bool {
+    match (a, b) {
+        (sheetcore::Value::Error(ea), sheetcore::Value::Error(eb)) => ea.text() == eb.text(),
+        _ => a == b,
+    }
+}
+
 pub(crate) fn from_sheet(
     sh: &sheetcore::Sheet,
     palette: &sheetcore::style::StyleTable,
@@ -547,7 +555,7 @@ pub(crate) fn from_sheet(
             let same_style =
                 src_sid == dst_sid || palette.get(src_sid) == palette.get(dst_sid);
 
-            let (same_val, value, formula) = if no_spills {
+            let (value, formula) = if no_spills {
                 let src_view = sh.get_view(r, c);
                 let dst_view = sh.get_view(row, col);
                 let src_formula_arc = src_view.as_ref().and_then(|v| v.formula_arc());
@@ -570,11 +578,11 @@ pub(crate) fn from_sheet(
                 let dst_val = dst_view.as_ref().map(|v| v.value());
                 let src_vref = src_val.as_deref().unwrap_or(&empty_val);
                 let dst_vref = dst_val.as_deref().unwrap_or(&empty_val);
-                let same_v = src_vref == dst_vref;
+                let same_v = same_value_wire(src_vref, dst_vref);
                 if same_v && same_formula && same_style {
                     return Some(());
                 }
-                (false, ValueWire::from(src_vref), translated_formula)
+                (ValueWire::from(src_vref), translated_formula)
             } else {
                 let src_cell = sh.authored_input(r, c);
                 let dst_cell = sh.authored_input(row, col);
@@ -596,13 +604,12 @@ pub(crate) fn from_sheet(
                 let same_formula = translated_formula.as_deref() == dst_formula;
                 let src_vref = src_cell.as_deref().map_or(&empty_val, |v| &v.value);
                 let dst_vref = dst_cell.as_deref().map_or(&empty_val, |v| &v.value);
-                let same_v = src_vref == dst_vref;
+                let same_v = same_value_wire(src_vref, dst_vref);
                 if same_v && same_formula && same_style {
                     return Some(());
                 }
-                (false, ValueWire::from(src_vref), translated_formula)
+                (ValueWire::from(src_vref), translated_formula)
             };
-            let _ = same_val;
 
             if !same_style {
                 let sid_idx = src_sid as usize;
@@ -1362,6 +1369,86 @@ mod tests {
                     "batch vs ref style mismatch at ({r},{c})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn from_sheet_matches_expand_when_swapping_circular_and_ref_errors() {
+        use super::{SortBatch, SortStyles};
+        use sheetcore::formula::ErrKind;
+        use sheetcore::sync::{Op, SortPermutation, ValueWire};
+        use sheetcore::{Cell, CellRef, Value, Workbook};
+        use std::sync::Arc;
+
+        for with_spill in [false, true] {
+            let mut wb = Workbook::new_blank();
+            {
+                let sh = wb.sheet_mut(0);
+                // Row 0 & Row 1 differ in col 0 (sort key), while col 1 holds ErrKind::Circular
+                // vs ErrKind::Ref (both serialize to ValueWire::Error("#REF!")).
+                sh.set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+                sh.set(0, 1, Cell { value: Value::Error(ErrKind::Circular), formula: None });
+                sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+                sh.set(1, 1, Cell { value: Value::Error(ErrKind::Ref), formula: None });
+                if with_spill {
+                    // Exercise both `no_spills == true` and `no_spills == false` branches in `from_sheet`.
+                    sh.spilled.insert(CellRef::new(10, 10));
+                }
+            }
+
+            // Build reference offer matching `SortBatch::expand` / `RoomGrids::expand` wire semantics:
+            // col 1 maps both Circular and Ref to ValueWire::Error("#REF!"), so ONLY col 0 emits ops.
+            let base_plan = SortPermutation {
+                structural_revision: 0,
+                sheet: 0,
+                name: wb.sheet(0).name.clone(),
+                region: (0, 0, 1, 1),
+                horizontal: false,
+                order: vec![1, 0],
+                first_ts: 50,
+                site: 1,
+                digest: [0; 32],
+            };
+            let ref_ops = vec![
+                Arc::new(Op {
+                    sheet: 0,
+                    row: 0,
+                    col: 0,
+                    value: ValueWire::Number(10.0),
+                    formula: None,
+                    ts: 50,
+                    site: 1,
+                }),
+                Arc::new(Op {
+                    sheet: 0,
+                    row: 1,
+                    col: 0,
+                    value: ValueWire::Number(20.0),
+                    formula: None,
+                    ts: 51,
+                    site: 1,
+                }),
+            ];
+            let offer = SortBatch::new(base_plan, ref_ops.clone(), SortStyles::new()).offer();
+
+            let via_expand = SortBatch::expand(&offer, |r, c| {
+                let sh = wb.sheet(0);
+                let cell = sh.authored_input(r, c);
+                (
+                    cell.as_deref().map_or(ValueWire::Empty, |v| (&v.value).into()),
+                    cell.as_deref().and_then(|v| v.formula.clone()),
+                    Arc::new(wb.styles.get(sh.style_of(r, c)).clone()),
+                )
+            })
+            .expect("SortBatch::expand must match offer");
+
+            let via_from_sheet = super::from_sheet(wb.sheet(0), &wb.styles, &offer, || true)
+                .expect("from_sheet must treat ErrKind::Circular and ErrKind::Ref as ValueWire-equal");
+
+            assert_eq!(via_from_sheet.ops, ref_ops, "with_spill={with_spill}");
+            assert_eq!(via_from_sheet.ops, via_expand.ops, "with_spill={with_spill}");
+            assert_eq!(via_from_sheet.styles, via_expand.styles, "with_spill={with_spill}");
+            assert_eq!(via_from_sheet.offer().digest, offer.digest, "with_spill={with_spill}");
         }
     }
 }
