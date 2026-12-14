@@ -402,11 +402,29 @@ fn segment_iv(salt: &[u8], index: u32) -> [u8; 16] {
     iv
 }
 
+fn crypto_parallel_cap(requested: usize) -> usize {
+    let max_pool = crate::formula::pool::max_workers();
+    if crate::xlsx::is_autosave_budget() {
+        let cap = crate::xlsx::autosave_worker_limit(2);
+        if cap <= 1 || crate::parallel_budget::available_helpers() == 0 {
+            1
+        } else {
+            requested.min(cap).min(max_pool).max(1)
+        }
+    } else {
+        requested.min(max_pool).max(1)
+    }
+}
+
 fn segment_workers(payload_len: usize, num_segments: usize) -> usize {
     if payload_len < PARALLEL_THRESHOLD || num_segments < 16 {
         return 1;
     }
-    let avail = crate::formula::pool::max_workers();
+    let avail = if crate::xlsx::is_autosave_budget() {
+        crate::xlsx::autosave_worker_limit(2)
+    } else {
+        crate::formula::pool::max_workers()
+    };
     avail.min(8).min(num_segments / 8).max(1)
 }
 
@@ -1187,7 +1205,7 @@ fn decrypt_bytes_inner(
             let meta_claimed = AtomicBool::new(false);
             let meta_slot: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
             let biff_slot: Mutex<Option<Result<Vec<u8>>>> = Mutex::new(None);
-            crate::formula::pool::run_parallel(2, |tid| {
+            crate::formula::pool::run_parallel(crypto_parallel_cap(2), |tid| {
                 if tid == 0 {
                     let res = biff::decrypt(bytes, password);
                     *biff_slot.lock().unwrap() = Some(res);
@@ -1226,7 +1244,7 @@ fn decrypt_bytes_inner(
             let meta_claimed = AtomicBool::new(false);
             let meta_slot: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
             let key_slot: Mutex<Option<Result<Vec<u8>>>> = Mutex::new(None);
-            crate::formula::pool::run_parallel(2, |tid| {
+            crate::formula::pool::run_parallel(crypto_parallel_cap(2), |tid| {
                 if tid == 0 {
                     *key_slot.lock().unwrap() = Some(verify_and_extract_standard_key(&info, password));
                 }
@@ -1271,7 +1289,7 @@ fn decrypt_bytes_inner(
         let pkg_slot: Mutex<Option<Result<Vec<u8>>>> = Mutex::new(None);
         let meta_slot: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
         let cf_slot = Mutex::new(cf);
-        let phase1_threads = if compute_file_meta { 3 } else { 2 };
+        let phase1_threads = crypto_parallel_cap(if compute_file_meta { 3 } else { 2 });
         crate::formula::pool::run_parallel(phase1_threads, |tid| {
             if tid == 0 {
                 let pkg = (|| -> Result<Vec<u8>> {
@@ -1420,7 +1438,7 @@ fn decrypt_bytes_inner(
         let next_chunk = AtomicUsize::new(0);
         let hmac_claimed = AtomicBool::new(hmac_check.is_none());
         let hmac_slot: Mutex<Option<[u8; 64]>> = Mutex::new(None);
-        let total_threads = workers + usize::from(hmac_check.is_some());
+        let total_threads = crypto_parallel_cap(workers + usize::from(hmac_check.is_some()));
         let cipher_ref = &cipher;
         let iv_gen_ref = &iv_gen;
         let hmac_check_ref = &hmac_check;
@@ -1681,7 +1699,7 @@ fn encrypt_to_path(
             }
         };
 
-        let requested = (1 + workers).min(crate::formula::pool::max_workers());
+        let requested = crypto_parallel_cap(1 + workers);
         crate::formula::pool::run_parallel(requested, |tid| {
             if tid >= 1 && !kdf_claimed.swap(true, Ordering::AcqRel) {
                 let res = hash_final(password_ref, salt_ref, spin);
@@ -2069,5 +2087,37 @@ mod tests {
                 "unexpected leftover temp file: {name}"
             );
         }
+    }
+
+    #[test]
+    fn autosave_budget_caps_crypto_parallel_workers_and_roundtrips_payload() {
+        assert_eq!(crypto_parallel_cap(8), 8, "manual save keeps full requested parallelism");
+        assert_eq!(crypto_parallel_cap(1), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autosave-enc.xlsx");
+        let settings = EncryptionSettings::new("autosave-pw");
+        let payload: Vec<u8> = (0..(192 * 1024))
+            .map(|i| ((i * 73 + 19) % 251) as u8)
+            .collect();
+
+        let (cap_during_autosave, meta) = crate::xlsx::with_autosave_budget(|| {
+            let cap = crypto_parallel_cap(16);
+            let meta = encrypt_with_fingerprint(&path, &payload, &settings)
+                .expect("autosave encrypted write must succeed")
+                .expect("small payload must return metadata");
+            (cap, meta)
+        });
+        assert!(
+            (1..=2).contains(&cap_during_autosave),
+            "autosave budget must cap crypto parallelism to <= 2 workers, got {cap_during_autosave}"
+        );
+        assert_eq!(crypto_parallel_cap(8), 8, "autosave budget must restore after closure");
+
+        let decrypted = decrypt(&path, &settings.password).unwrap();
+        assert_eq!(decrypted, payload);
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(meta.len, on_disk.len() as u64);
+        assert_eq!(meta.bytes, on_disk);
     }
 }

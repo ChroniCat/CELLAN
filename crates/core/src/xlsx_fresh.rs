@@ -993,7 +993,12 @@ pub(super) struct FreshResult {
     pub(super) handled_layout_sheets: HashSet<u64>,
     pub(super) handled_filter_sheets: HashSet<u64>,
     pub(super) handled_freeze_sheets: HashSet<u64>,
+    pub(super) handled_cf_sheets: HashSet<u64>,
+    pub(super) handled_dv_sheets: HashSet<u64>,
     pub(super) handled_audit: bool,
+    pub(super) rebuilt_non_canonical_xfs: HashMap<u64, std::sync::Arc<crate::store::CellStyles>>,
+    pub(super) updated_clean_shells: HashMap<u64, std::sync::Arc<str>>,
+    pub(super) cell_xfs_preserved: bool,
 }
 
 pub(super) struct OrigXfContext<'a> {
@@ -2533,7 +2538,7 @@ fn write_parallel_deflate_entry_impl<W: Write + std::io::Seek>(
 
 /// Deflate an in-memory XML payload in parallel chunks using the persistent core worker pool
 /// (avoiding ephemeral OS threads per save for large `sharedStrings.xml` parts).
-fn write_parallel_deflate_slice<W: Write + std::io::Seek>(
+pub(super) fn write_parallel_deflate_slice<W: Write + std::io::Seek>(
     out: &mut ZipWriter<W>,
     part: &str,
     level: u32,
@@ -4212,7 +4217,7 @@ impl StyleAppender {
         Ok(xf)
     }
 
-    fn finish(self) -> Option<Vec<u8>> {
+    fn finish_with_additions(self) -> Option<(Vec<u8>, HashMap<u16, u16>)> {
         let mut edits: Vec<(Range<usize>, String)> = Vec::new();
         self.num_fmts.collect_edits(&mut edits);
         self.fonts.collect_edits(&mut edits);
@@ -4232,7 +4237,7 @@ impl StyleAppender {
             last = r.end;
         }
         out.push_str(&self.original[last..]);
-        Some(out.into_bytes())
+        Some((out.into_bytes(), self.sid_cache))
     }
 }
 
@@ -6458,13 +6463,24 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         }
     }
     out.finish()?.flush()?;
+    let empty_ncx = std::sync::Arc::new(crate::store::CellStyles::default());
+    let rebuilt_non_canonical_xfs = wb
+        .sheets
+        .iter()
+        .map(|s| (s.identity, std::sync::Arc::clone(&empty_ncx)))
+        .collect();
     Ok(FreshResult {
         styles: Some(fresh_styles.saved),
         trusted_parts,
         handled_layout_sheets: HashSet::new(),
         handled_filter_sheets: HashSet::new(),
         handled_freeze_sheets: HashSet::new(),
+        handled_cf_sheets: HashSet::new(),
+        handled_dv_sheets: HashSet::new(),
         handled_audit: true,
+        rebuilt_non_canonical_xfs,
+        updated_clean_shells: HashMap::new(),
+        cell_xfs_preserved: false,
     })
 }
 
@@ -6805,13 +6821,28 @@ pub(super) fn write(
     out.finish()?.flush()?;
     drop(zip);
     temp.persist(path)?;
+    let empty_ncx = std::sync::Arc::new(crate::store::CellStyles::default());
+    let rebuilt_non_canonical_xfs = if fresh_styles.is_some() {
+        wb.sheets
+            .iter()
+            .zip(selected)
+            .filter_map(|(s, &sel)| sel.then(|| (s.identity, std::sync::Arc::clone(&empty_ncx))))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     Ok(FreshResult {
         styles: fresh_styles.map(|s| s.saved),
         trusted_parts,
         handled_layout_sheets: HashSet::new(),
         handled_filter_sheets: HashSet::new(),
         handled_freeze_sheets: HashSet::new(),
+        handled_cf_sheets: HashSet::new(),
+        handled_dv_sheets: HashSet::new(),
         handled_audit: false,
+        rebuilt_non_canonical_xfs,
+        updated_clean_shells: HashMap::new(),
+        cell_xfs_preserved: false,
     })
 }
 
@@ -7109,6 +7140,33 @@ fn row_tag_has_non_r_attrs(open_tag: &str) -> bool {
     false
 }
 
+fn patch_footer_with(
+    root_open_tag: &str,
+    footer: &str,
+    prefix: &str,
+    f: impl FnOnce(&str) -> String,
+) -> Option<String> {
+    let sentinel = format!("{root_open_tag}<{prefix}sheetData/>");
+    let wrapped = format!("{sentinel}{footer}");
+    let updated = f(&wrapped);
+    updated.strip_prefix(&sentinel).map(str::to_owned)
+}
+
+struct ParallelRebuildOutput {
+    entry: PrecompressedEntry,
+    sig: Option<(u32, u64)>,
+    handled_layout: bool,
+    handled_filter: bool,
+    handled_freeze: bool,
+    handled_cf: bool,
+    handled_dv: bool,
+    shell: std::sync::Arc<str>,
+    direct_xf: Vec<Option<u16>>,
+    canonical_xf: Vec<Option<u16>>,
+    style_unchanged: Vec<bool>,
+    use_orig_xf_ctx: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_parallel_rebuild_from_clean_shell(
     part: &str,
@@ -7117,9 +7175,10 @@ fn try_parallel_rebuild_from_clean_shell(
     sst: Option<SheetSstLookup<'_>>,
     cm_index: Option<u32>,
     formula_names: &crate::FormulaNames,
+    precomputed_cf_xml: Option<&str>,
     style_appender: &mut Option<StyleAppender>,
     base_styles_xml: &mut Option<String>,
-) -> Result<Option<(PrecompressedEntry, Option<(u32, u64)>, bool, bool, bool)>> {
+) -> Result<Option<ParallelRebuildOutput>> {
     if sheet.source_part.as_deref() != Some(part)
         || sheet.source_needs_dom_repair
         || !sheet.arrays.is_empty()
@@ -7218,20 +7277,41 @@ fn try_parallel_rebuild_from_clean_shell(
         let Some(map) = src.style_map_ref() else {
             return Ok(None);
         };
-        if !map.has_only_direct_map() {
-            return Ok(None);
-        }
-        for sid in 0..n_styles as u16 {
-            if let Some(xf) = src.existing_xf(sid, &wb.styles) {
-                direct_xf[usize::from(sid)] = Some(xf);
-            }
-        }
         if src.non_canonical_xfs().is_some() {
+            // Allow `derived_from` when `non_canonical_xfs` is available: untouched cells retain
+            // their exact on-disk XF via `OrigXfContext` (`nc_page`/`canonical_xf`), while any
+            // changed/shifted cells intern a clean canonical XF via `StyleAppender`. Only decline
+            // if a style used by this sheet has an `origin_only` ambiguity or a derived axis style.
+            let axis_blocked = sheet
+                .row_styles
+                .values()
+                .chain(sheet.col_styles.values())
+                .any(|&sid| map.is_derived(sid) || map.origin_only_conflicts_with(sid));
+            if axis_blocked {
+                return Ok(None);
+            }
+            for sid in 0..n_styles as u16 {
+                if !map.origin_only_conflicts_with(sid)
+                    && let Some(xf) = src.existing_xf(sid, &wb.styles)
+                {
+                    direct_xf[usize::from(sid)] = Some(xf);
+                }
+            }
             canonical_xf_vec.resize(n_styles, None);
             style_unchanged_vec.resize(n_styles, false);
             for sid in 0..n_styles as u16 {
-                style_unchanged_vec[usize::from(sid)] = src.style_unchanged(sid, &wb.styles);
-                canonical_xf_vec[usize::from(sid)] = map.canonical_xf(sid, &wb.styles);
+                let unch = src.style_unchanged(sid, &wb.styles)
+                    && !map.origin_only_conflicts_with(sid);
+                style_unchanged_vec[usize::from(sid)] = unch;
+                canonical_xf_vec[usize::from(sid)] =
+                    unch.then(|| map.canonical_xf(sid, &wb.styles)).flatten();
+            }
+            if !map.has_only_direct_map() {
+                for (_, &sid) in sheet.styles.iter() {
+                    if map.origin_only_conflicts_with(sid) {
+                        return Ok(None);
+                    }
+                }
             }
             use_orig_xf_ctx = true;
             // Only intern `direct_xf[sid]` for style IDs that can actually take the changed/new path.
@@ -7260,8 +7340,13 @@ fn try_parallel_rebuild_from_clean_shell(
             }
             direct_xf[0] = Some(0);
         } else {
-            if map.has_ambiguous_entries() {
+            if !map.has_only_direct_map() || map.has_ambiguous_entries() {
                 return Ok(None);
+            }
+            for sid in 0..n_styles as u16 {
+                if let Some(xf) = src.existing_xf(sid, &wb.styles) {
+                    direct_xf[usize::from(sid)] = Some(xf);
+                }
             }
             let mut need_direct = vec![false; n_styles];
             for &sid in sheet.row_styles.values().chain(sheet.col_styles.values()) {
@@ -7351,6 +7436,25 @@ fn try_parallel_rebuild_from_clean_shell(
         let af_xml = super::filter_xml_for_sheet(sheet);
         footer = patch_auto_filter(root_open_tag, &footer, &af_xml, prefix);
     }
+    let mut handled_cf = false;
+    if let Some(cf_xml) = precomputed_cf_xml
+        && let Some(next_footer) = patch_footer_with(root_open_tag, &footer, prefix, |xml| {
+            crate::patch::insert_cf(xml, cf_xml)
+        })
+    {
+        footer = next_footer;
+        handled_cf = true;
+    }
+    let mut handled_dv = false;
+    if sheet.dv_dirty {
+        let dv_xml = crate::patch::dv_xml_with_tables(&sheet.dv, formula_names);
+        if let Some(next_footer) = patch_footer_with(root_open_tag, &footer, prefix, |xml| {
+            crate::patch::insert_dv(xml, &dv_xml)
+        }) {
+            footer = next_footer;
+            handled_dv = true;
+        }
+    }
 
     let mut shell = String::with_capacity(header.len() + sd_empty.len() + footer.len());
     shell.push_str(&header);
@@ -7386,7 +7490,28 @@ fn try_parallel_rebuild_from_clean_shell(
         return Ok(None);
     };
 
-    Ok(Some((entry, sig, handled_layout, handled_filter, handled_freeze)))
+    Ok(Some(ParallelRebuildOutput {
+        entry,
+        sig,
+        handled_layout,
+        handled_filter,
+        handled_freeze,
+        handled_cf,
+        handled_dv,
+        shell: std::sync::Arc::from(shell),
+        direct_xf,
+        canonical_xf: canonical_xf_vec,
+        style_unchanged: style_unchanged_vec,
+        use_orig_xf_ctx,
+    }))
+}
+
+struct RebuiltSheetMeta {
+    handled_layout: bool,
+    handled_filter: bool,
+    handled_cf: bool,
+    handled_dv: bool,
+    written_non_canon: Vec<(CellRef, u16, u16)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7399,8 +7524,10 @@ fn write_rebuilt_sheet(
     sst: Option<SheetSstLookup<'_>>,
     cm_index: Option<u32>,
     formula_names: &crate::FormulaNames,
+    precomputed_cf_xml: Option<&str>,
+    base_style_map: Option<&super::delta::StyleMap>,
     style_state: &std::sync::Mutex<(Option<StyleAppender>, Option<String>)>,
-) -> Result<(bool, bool)> {
+) -> Result<RebuiltSheetMeta> {
     let src = sheet
         .source_cells
         .as_ref()
@@ -7509,6 +7636,37 @@ fn write_rebuilt_sheet(
         let af_xml = super::filter_xml_for_sheet(sheet);
         footer = patch_auto_filter(&scanned.root_open_tag, &footer, &af_xml, prefix);
     }
+    let mut handled_cf = false;
+    if let Some(cf_xml) = precomputed_cf_xml
+        && let Some(next_footer) = patch_footer_with(&scanned.root_open_tag, &footer, prefix, |xml| {
+            crate::patch::insert_cf(xml, cf_xml)
+        })
+    {
+        footer = next_footer;
+        handled_cf = true;
+    }
+    let mut handled_dv = false;
+    if sheet.dv_dirty {
+        let dv_xml = crate::patch::dv_xml_with_tables(&sheet.dv, formula_names);
+        if let Some(next_footer) = patch_footer_with(&scanned.root_open_tag, &footer, prefix, |xml| {
+            crate::patch::insert_dv(xml, &dv_xml)
+        }) {
+            footer = next_footer;
+            handled_dv = true;
+        }
+    }
+    let mut written_non_canon: Vec<(CellRef, u16, u16)> = Vec::new();
+    let base_canon_vec: Vec<Option<u16>> = if let Some(map) = base_style_map {
+        let n = wb.styles.len().max(1);
+        let mut v = vec![None; n];
+        v[0] = Some(0);
+        for sid in 1..n as u16 {
+            v[usize::from(sid)] = map.canonical_xf(sid, &wb.styles);
+        }
+        v
+    } else {
+        Vec::new()
+    };
 
     // Resolve row_styles XFs up front.
     let mut row_xf_map: BTreeMap<u32, u16> = BTreeMap::new();
@@ -7680,6 +7838,15 @@ fn write_rebuilt_sheet(
                     continue;
                 }
                 let xf = resolve_cell_xf(explicit, &mut resolve_new_xf)?;
+                if let Some(sid) = explicit
+                    && !base_canon_vec.is_empty()
+                {
+                    let raw = xf.unwrap_or(0);
+                    let canon = base_canon_vec.get(usize::from(sid)).copied().flatten();
+                    if canon != Some(raw) {
+                        written_non_canon.push((key, sid, raw));
+                    }
+                }
                 write_value_buf(
                     &mut buf, sheet, &arrays, sst, key, cell, xf, prefix, cm_index, shared_plan.as_ref(), &formula_names,
                     scanned.group_formulas.get(&key).map(String::as_str),
@@ -7693,6 +7860,12 @@ fn write_rebuilt_sheet(
                     });
                 if sid != 0 || row_styled || col_styled || keep_raw_blank {
                     if let Some(xf) = resolve_cell_xf(Some(sid), &mut resolve_new_xf)? {
+                        if !base_canon_vec.is_empty() {
+                            let canon = base_canon_vec.get(usize::from(sid)).copied().flatten();
+                            if canon != Some(xf) {
+                                written_non_canon.push((key, sid, xf));
+                            }
+                        }
                         write_styled_blank_buf(&mut buf, key, xf, prefix);
                     }
                 }
@@ -7714,7 +7887,13 @@ fn write_rebuilt_sheet(
     buf.extend_from_slice(footer.as_bytes());
     out.write_all(&buf)?;
     out.flush()?;
-    Ok((handled_layout, handled_filter))
+    Ok(RebuiltSheetMeta {
+        handled_layout,
+        handled_filter,
+        handled_cf,
+        handled_dv,
+        written_non_canon,
+    })
 }
 
 /// Pure native streaming repackager for existing OOXML workbooks when `xlsx_delta`
@@ -7858,6 +8037,18 @@ pub(super) fn rebuild_from_base(
 
     // Lazily read xl/styles.xml only if a rebuilt sheet needs to intern a new style.
     let styles_existed = zip.index_for_name(STYLES_PART).is_some();
+    let base_style_sig = zip
+        .index_for_name(STYLES_PART)
+        .and_then(|i| zip.by_index_raw(i).ok())
+        .map(|raw| (raw.crc32(), raw.size()));
+    let base_style_map: Option<std::sync::Arc<super::delta::StyleMap>> = base_style_sig.and_then(|sig| {
+        wb.sheets.iter().find_map(|s| {
+            let sc = s.source_cells.as_ref()?;
+            (sc.style_part_sig() == Some(sig))
+                .then(|| sc.style_map_arc())
+                .flatten()
+        })
+    });
     let mut base_styles_xml = if styles_existed && !rebuild_ordered.is_empty() {
         Some(super::read_zip_text(&mut zip, STYLES_PART)?)
     } else {
@@ -7879,37 +8070,118 @@ pub(super) fn rebuild_from_base(
         Precomp(PrecompressedEntry),
     }
     let formula_names = crate::collect_formula_names(wb);
+    // Precompute CF XML for rebuilt sheets whose DXFs already exist in `xl/styles.xml`
+    // (100% true on `InsertRows` / `DeleteRows`, avoiding post-rebuild `apply_cf_patch`!).
+    let mut precomputed_cf_xml: HashMap<u64, String> = HashMap::new();
+    if let Some(s_xml) = base_styles_xml.as_deref()
+        && rebuild_ordered.iter().any(|(_, s)| s.cf_dirty)
+    {
+        let theme = crate::style_theme::load(base, &[]);
+        let base_dxfs = crate::cf::parse_dxfs_with_theme(s_xml, &theme);
+        for &(_, sheet) in &rebuild_ordered {
+            if !sheet.cf_dirty {
+                continue;
+            }
+            let mut map = Vec::with_capacity(sheet.cf.dxfs.len());
+            let mut all_present = true;
+            for (i, d) in sheet.cf.dxfs.iter().enumerate() {
+                if base_dxfs.get(i) == Some(d) {
+                    map.push(i);
+                } else if let Some(pos) = base_dxfs.iter().position(|x| x == d) {
+                    map.push(pos);
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if !all_present {
+                continue;
+            }
+            let identity = map.iter().enumerate().all(|(i, &m)| i == m);
+            let cf_xml = if identity {
+                crate::patch::cf_blocks_xml_with_tables(&sheet.cf.blocks, &formula_names)
+            } else {
+                let mut remapped = sheet.cf.blocks.clone();
+                for blk in &mut remapped {
+                    for rule in &mut blk.rules {
+                        rule.kind.remap_dxf(&map);
+                    }
+                }
+                crate::patch::cf_blocks_xml_with_tables(&remapped, &formula_names)
+            };
+            precomputed_cf_xml.insert(sheet.identity, cf_xml);
+        }
+    }
     let mut rebuilt_zips: HashMap<String, RebuiltZip> =
         HashMap::with_capacity(rebuild_ordered.len());
     let mut trusted_parts: HashMap<String, (u32, u64)> = HashMap::new();
     let mut handled_layout_sheets: HashSet<u64> = HashSet::new();
     let mut handled_filter_sheets: HashSet<u64> = HashSet::new();
     let mut handled_freeze_sheets: HashSet<u64> = HashSet::new();
+    let mut handled_cf_sheets: HashSet<u64> = HashSet::new();
+    let mut handled_dv_sheets: HashSet<u64> = HashSet::new();
+    let mut updated_clean_shells: HashMap<u64, std::sync::Arc<str>> = HashMap::new();
+    let mut parallel_ncx_inputs: Vec<(&Sheet, ParallelRebuildOutput)> = Vec::new();
+    let mut fallback_ncx_inputs: Vec<(u64, Vec<(CellRef, u16, u16)>)> = Vec::new();
     let mut fallback_jobs: Vec<(String, &Sheet)> = Vec::new();
     for (part, sheet) in rebuild_ordered {
-        if let Some((entry, sig, h_layout, h_filter, h_freeze)) = try_parallel_rebuild_from_clean_shell(
+        if let Some(out) = try_parallel_rebuild_from_clean_shell(
             &part,
             wb,
             sheet,
             sst_ref.map(|s| s.map_for(sheet)),
             cm_index,
             &formula_names,
+            precomputed_cf_xml.get(&sheet.identity).map(String::as_str),
             &mut style_appender,
             &mut base_styles_xml,
         )? {
-            if let Some(sig) = sig {
+            if let Some(sig) = out.sig {
                 trusted_parts.insert(part.clone(), sig);
             }
-            if h_layout {
+            if out.handled_layout {
                 handled_layout_sheets.insert(sheet.identity);
             }
-            if h_filter {
+            if out.handled_filter {
                 handled_filter_sheets.insert(sheet.identity);
             }
-            if h_freeze {
+            if out.handled_freeze {
                 handled_freeze_sheets.insert(sheet.identity);
             }
+            if out.handled_cf {
+                handled_cf_sheets.insert(sheet.identity);
+            }
+            if out.handled_dv {
+                handled_dv_sheets.insert(sheet.identity);
+            }
+            updated_clean_shells.insert(sheet.identity, std::sync::Arc::clone(&out.shell));
+            let entry = PrecompressedEntry {
+                crc: out.entry.crc,
+                uncompressed_size: out.entry.uncompressed_size,
+                chunks: out.entry.chunks,
+            };
             rebuilt_zips.insert(part, RebuiltZip::Precomp(entry));
+            parallel_ncx_inputs.push((
+                sheet,
+                ParallelRebuildOutput {
+                    entry: PrecompressedEntry {
+                        crc: 0,
+                        uncompressed_size: 0,
+                        chunks: Vec::new(),
+                    },
+                    sig: out.sig,
+                    handled_layout: out.handled_layout,
+                    handled_filter: out.handled_filter,
+                    handled_freeze: out.handled_freeze,
+                    handled_cf: out.handled_cf,
+                    handled_dv: out.handled_dv,
+                    shell: out.shell,
+                    direct_xf: out.direct_xf,
+                    canonical_xf: out.canonical_xf,
+                    style_unchanged: out.style_unchanged,
+                    use_orig_xf_ctx: out.use_orig_xf_ctx,
+                },
+            ));
             continue;
         }
         fallback_jobs.push((part, sheet));
@@ -7922,13 +8194,21 @@ pub(super) fn rebuild_from_base(
         fallback_jobs.len() <= 2
     };
     let style_state = std::sync::Mutex::new((style_appender, base_styles_xml));
+    let precomputed_cf_ref = &precomputed_cf_xml;
+    let base_style_map_ref = base_style_map.as_deref();
     let build_one_fallback = |part: &str,
                               sheet: &Sheet,
                               base_xml: &str|
-     -> Result<(RebuiltZip, Option<(u32, u64)>, bool, bool)> {
+     -> Result<(RebuiltZip, Option<(u32, u64)>, RebuiltSheetMeta)> {
         let est = sheet_estimated_work(sheet);
-        let mut h_layout = false;
-        let mut h_filter = false;
+        let cf_for_sheet = precomputed_cf_ref.get(&sheet.identity).map(String::as_str);
+        let mut meta = RebuiltSheetMeta {
+            handled_layout: false,
+            handled_filter: false,
+            handled_cf: false,
+            handled_dv: false,
+            written_non_canon: Vec::new(),
+        };
         if allow_nested_parallel_deflate && (est >= 32_768 || base_xml.len() >= 1024 * 1024) {
             let mut cur = std::io::Cursor::new(Vec::with_capacity(
                 (base_xml.len() / 6).clamp(8192, 4 * 1024 * 1024),
@@ -7943,7 +8223,7 @@ pub(super) fn rebuild_from_base(
                     Some(base_xml.len() as u64),
                     None,
                     |w| {
-                        let (hl, hf) = write_rebuilt_sheet(
+                        meta = write_rebuilt_sheet(
                             w,
                             base_xml,
                             part,
@@ -7952,10 +8232,10 @@ pub(super) fn rebuild_from_base(
                             sst_ref.map(|s| s.map_for(sheet)),
                             cm_index,
                             &formula_names,
+                            cf_for_sheet,
+                            base_style_map_ref,
                             &style_state,
                         )?;
-                        h_layout = hl;
-                        h_filter = hf;
                         Ok(true)
                     },
                 )?
@@ -7963,7 +8243,7 @@ pub(super) fn rebuild_from_base(
                 zw.finish()?;
                 s
             };
-            Ok((RebuiltZip::Mem(cur.into_inner()), sig, h_layout, h_filter))
+            Ok((RebuiltZip::Mem(cur.into_inner()), sig, meta))
         } else {
             let mut cur = std::io::Cursor::new(Vec::with_capacity(
                 (base_xml.len() / 5).clamp(1024, 512 * 1024),
@@ -7977,7 +8257,7 @@ pub(super) fn rebuild_from_base(
                         .compression_level(Some(2)),
                 )?;
                 let mut vw = VerifiedXmlWriter::new(&mut zw);
-                let (hl, hf) = write_rebuilt_sheet(
+                meta = write_rebuilt_sheet(
                     &mut vw,
                     base_xml,
                     part,
@@ -7986,15 +8266,15 @@ pub(super) fn rebuild_from_base(
                     sst_ref.map(|s| s.map_for(sheet)),
                     cm_index,
                     &formula_names,
+                    cf_for_sheet,
+                    base_style_map_ref,
                     &style_state,
                 )?;
-                h_layout = hl;
-                h_filter = hf;
                 let s = vw.finish(Some("worksheet"))?;
                 zw.finish()?;
                 s
             };
-            Ok((RebuiltZip::Mem(cur.into_inner()), sig, h_layout, h_filter))
+            Ok((RebuiltZip::Mem(cur.into_inner()), sig, meta))
         }
     };
 
@@ -8012,7 +8292,7 @@ pub(super) fn rebuild_from_base(
         let jobs_ref = &fallback_jobs;
         let build_ref = &build_one_fallback;
         let out_slots: Vec<
-            std::sync::Mutex<Option<Result<(String, u64, RebuiltZip, Option<(u32, u64)>, bool, bool)>>>,
+            std::sync::Mutex<Option<Result<(String, u64, RebuiltZip, Option<(u32, u64)>, RebuiltSheetMeta)>>>,
         > = (0..fallback_jobs.len())
             .map(|_| std::sync::Mutex::new(None))
             .collect();
@@ -8033,15 +8313,15 @@ pub(super) fn rebuild_from_base(
                 let Some((part, sheet)) = jobs_ref.get(idx) else {
                     break;
                 };
-                let one = (|| -> Result<(String, u64, RebuiltZip, Option<(u32, u64)>, bool, bool)> {
+                let one = (|| -> Result<(String, u64, RebuiltZip, Option<(u32, u64)>, RebuiltSheetMeta)> {
                     let mut entry = local_zip
                         .by_name(part)
                         .with_context(|| format!("读取基准工作表失败: {part}"))?;
                     let mut raw = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
                     entry.read_to_end(&mut raw)?;
                     let base_xml = super::patch_xml_text(&raw, part)?;
-                    let (rz, sig, hl, hf) = build_ref(part, sheet, &base_xml)?;
-                    Ok((part.clone(), sheet.identity, rz, sig, hl, hf))
+                    let (rz, sig, meta) = build_ref(part, sheet, &base_xml)?;
+                    Ok((part.clone(), sheet.identity, rz, sig, meta))
                 })();
                 *out_slots[idx].lock().unwrap() = Some(one);
             }
@@ -8049,41 +8329,153 @@ pub(super) fn rebuild_from_base(
         });
         for slot in out_slots {
             if let Some(res) = slot.into_inner().unwrap() {
-                let (part, identity, rz, sig, h_layout, h_filter) = res?;
+                let (part, identity, rz, sig, meta) = res?;
                 if let Some(sig) = sig {
                     trusted_parts.insert(part.clone(), sig);
                 }
-                if h_layout {
+                if meta.handled_layout {
                     handled_layout_sheets.insert(identity);
                 }
-                if h_filter {
+                if meta.handled_filter {
                     handled_filter_sheets.insert(identity);
                 }
+                if meta.handled_cf {
+                    handled_cf_sheets.insert(identity);
+                }
+                if meta.handled_dv {
+                    handled_dv_sheets.insert(identity);
+                }
+                fallback_ncx_inputs.push((identity, meta.written_non_canon));
                 rebuilt_zips.insert(part, rz);
             }
         }
     } else if let Some((part, sheet)) = fallback_jobs.pop() {
         let base_xml = super::read_zip_text(&mut zip, &part)?;
-        let (rz, sig, h_layout, h_filter) = build_one_fallback(&part, sheet, &base_xml)?;
+        let (rz, sig, meta) = build_one_fallback(&part, sheet, &base_xml)?;
         if let Some(sig) = sig {
             trusted_parts.insert(part.clone(), sig);
         }
-        if h_layout {
+        if meta.handled_layout {
             handled_layout_sheets.insert(sheet.identity);
         }
-        if h_filter {
+        if meta.handled_filter {
             handled_filter_sheets.insert(sheet.identity);
         }
+        if meta.handled_cf {
+            handled_cf_sheets.insert(sheet.identity);
+        }
+        if meta.handled_dv {
+            handled_dv_sheets.insert(sheet.identity);
+        }
+        fallback_ncx_inputs.push((sheet.identity, meta.written_non_canon));
         rebuilt_zips.insert(part, rz);
     }
 
     let (style_appender, _) = style_state.into_inner().unwrap();
-    let updated_styles = style_appender.and_then(StyleAppender::finish);
-    if let Some(bytes) = &updated_styles {
+    let updated_styles_pair = style_appender.and_then(StyleAppender::finish_with_additions);
+    let mut saved_styles: Option<super::delta::SavedStyles> = None;
+    let mut final_style_map: Option<std::sync::Arc<super::delta::StyleMap>> = None;
+    let updated_styles = if let Some((bytes, added_sids)) = updated_styles_pair {
         let mut crc = flate2::Crc::new();
-        crc.update(bytes);
-        trusted_parts.insert(STYLES_PART.to_owned(), (crc.sum(), bytes.len() as u64));
+        crc.update(&bytes);
+        let sig = (crc.sum(), bytes.len() as u64);
+        trusted_parts.insert(STYLES_PART.to_owned(), sig);
+        if let Some(base_map) = base_style_map.as_ref()
+            && let Some(next_map) = base_map.with_appended_xfs(&added_sids, &wb.styles)
+        {
+            saved_styles = Some(super::delta::SavedStyles::from_map(
+                sig,
+                std::sync::Arc::clone(&next_map),
+            ));
+            final_style_map = Some(next_map);
+        }
+        Some(bytes)
+    } else {
+        if let Some(base_map) = base_style_map.as_ref()
+            && base_map.all_old_unchanged(&wb.styles)
+        {
+            final_style_map = Some(std::sync::Arc::clone(base_map));
+        }
+        None
+    };
+
+    let mut rebuilt_non_canonical_xfs: HashMap<u64, std::sync::Arc<crate::store::CellStyles>> =
+        HashMap::new();
+    if let Some(final_map) = final_style_map.as_ref() {
+        let n_styles = wb.styles.len().max(1);
+        let mut final_canon_vec: Vec<Option<u16>> = vec![None; n_styles];
+        final_canon_vec[0] = Some(0);
+        for sid in 1..n_styles as u16 {
+            final_canon_vec[usize::from(sid)] = final_map.canonical_xf(sid, &wb.styles);
+        }
+        for (sheet, out) in parallel_ncx_inputs {
+            let mut ncx = crate::store::CellStyles::default();
+            let src = sheet.source_cells.as_ref();
+            let old_ncx = src.and_then(|s| s.non_canonical_xfs());
+            let old_ncx_empty = old_ncx.is_none_or(|n| n.is_empty());
+            let all_direct_canonical = out
+                .direct_xf
+                .iter()
+                .enumerate()
+                .all(|(idx, &opt)| opt.is_none() || final_canon_vec.get(idx).copied().flatten() == opt);
+            if !(old_ncx_empty && all_direct_canonical) {
+                for (key, &sid) in sheet.styles.iter() {
+                    let idx = usize::from(sid);
+                    let written_xf = if out.use_orig_xf_ctx
+                        && !sheet.style_edits.contains(&key)
+                        && out.style_unchanged.get(idx).copied().unwrap_or(false)
+                        && src.is_some_and(|s| s.base_styles().get(&key).copied() == Some(sid))
+                    {
+                        old_ncx
+                            .and_then(|n| n.get(&key).copied())
+                            .or_else(|| {
+                                if sid == 0 {
+                                    Some(0)
+                                } else {
+                                    out.canonical_xf.get(idx).copied().flatten()
+                                }
+                            })
+                            .unwrap_or_else(|| out.direct_xf.get(idx).copied().flatten().unwrap_or(0))
+                    } else if sid == 0 {
+                        0
+                    } else {
+                        out.direct_xf.get(idx).copied().flatten().unwrap_or(0)
+                    };
+                    if final_canon_vec.get(idx).copied().flatten() != Some(written_xf) {
+                        ncx.insert(key, written_xf);
+                    }
+                }
+                if out.use_orig_xf_ctx
+                    && let Some(old_ncx) = old_ncx
+                    && out.style_unchanged.first().copied().unwrap_or(false)
+                {
+                    let canon0 = final_canon_vec.first().copied().flatten();
+                    for (key, &raw_xf) in old_ncx.iter() {
+                        if sheet.styles.get(&key).is_none()
+                            && sheet.contains(key.row, key.col)
+                            && !sheet.style_edits.contains(&key)
+                            && src.is_some_and(|s| s.base_styles().get(&key).copied().unwrap_or(0) == 0)
+                            && canon0 != Some(raw_xf)
+                        {
+                            ncx.insert(key, raw_xf);
+                        }
+                    }
+                }
+            }
+            rebuilt_non_canonical_xfs.insert(sheet.identity, std::sync::Arc::new(ncx));
+        }
+        for (identity, written_non_canon) in fallback_ncx_inputs {
+            let mut ncx = crate::store::CellStyles::default();
+            for (key, sid, written_xf) in written_non_canon {
+                if final_canon_vec.get(usize::from(sid)).copied().flatten() != Some(written_xf) {
+                    ncx.insert(key, written_xf);
+                }
+            }
+            rebuilt_non_canonical_xfs.insert(identity, std::sync::Arc::new(ncx));
+        }
     }
+    let cell_xfs_preserved = styles_existed && final_style_map.is_some();
+
     if let Some(sst) = &fresh_sst
         && sst.modified
     {
@@ -8218,12 +8610,17 @@ pub(super) fn rebuild_from_base(
     temp.persist(target)?;
 
     Ok(FreshResult {
-        styles: None,
+        styles: saved_styles,
         trusted_parts,
         handled_layout_sheets,
         handled_filter_sheets,
         handled_freeze_sheets,
+        handled_cf_sheets,
+        handled_dv_sheets,
         handled_audit,
+        rebuilt_non_canonical_xfs,
+        updated_clean_shells,
+        cell_xfs_preserved,
     })
 }
 
