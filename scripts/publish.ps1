@@ -261,7 +261,25 @@ if ($unsyncedFiles.Count -gt 0) {
 }
 
 $env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
-& (Join-Path $PSScriptRoot "test-data-integrity.ps1")
+$prevArchDiffBase = $env:CELLAN_ARCH_DIFF_BASE
+try {
+    if ([string]::IsNullOrWhiteSpace($env:CELLAN_ARCH_DIFF_BASE)) {
+        # Align clean release checkout admission base with arch-baseline.ps1 (HEAD^),
+        # enabling incremental M6 checks and required data-integrity inventory verification.
+        $releaseDiffBase = git rev-parse --verify --end-of-options 'HEAD^^{commit}'
+        if ($LASTEXITCODE -ne 0 -or $releaseDiffBase -notmatch '^[0-9a-f]{40}$') {
+            throw "Cannot resolve parent commit (HEAD^) for release data-integrity admission."
+        }
+        $env:CELLAN_ARCH_DIFF_BASE = $releaseDiffBase
+    }
+    & (Join-Path $PSScriptRoot "test-data-integrity.ps1")
+} finally {
+    if ($null -eq $prevArchDiffBase) {
+        Remove-Item -LiteralPath "Env:CELLAN_ARCH_DIFF_BASE" -ErrorAction SilentlyContinue
+    } else {
+        $env:CELLAN_ARCH_DIFF_BASE = $prevArchDiffBase
+    }
+}
 
 # Measure the clean release candidate before building or distributing the signed package.
 . (Join-Path $PSScriptRoot 'performance-report.ps1')
