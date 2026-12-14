@@ -1,11 +1,16 @@
 # This gate is also callable on its own. It does not sign or publish a build.
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "performance-report.ps1")
+Ensure-CellanCargoPath
 $repo = Split-Path -Parent $PSScriptRoot
-$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo "target" }
-$runDir = Join-Path $targetRoot ("data-integrity-" + [guid]::NewGuid().ToString("N"))
 $prior = @{}
+$prior["CARGO_TARGET_DIR"] = [Environment]::GetEnvironmentVariable("CARGO_TARGET_DIR", "Process")
+$targetRoot = Resolve-CellanVerifyTargetDir $repo
+$runDir = Join-Path $targetRoot ("data-integrity-" + [guid]::NewGuid().ToString("N"))
 Push-Location $repo
 try {
+    [void][IO.Directory]::CreateDirectory($targetRoot)
+    [Environment]::SetEnvironmentVariable("CARGO_TARGET_DIR", $targetRoot, "Process")
     foreach ($key in @("LOCALAPPDATA", "TEMP", "TMP")) {
         $prior[$key] = [Environment]::GetEnvironmentVariable($key, "Process")
         $dir = Join-Path $runDir $key

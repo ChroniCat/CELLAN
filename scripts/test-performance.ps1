@@ -9,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'performance-report.ps1')
+Ensure-CellanCargoPath
 $repo = Split-Path -Parent $PSScriptRoot
 $sha = & git -C $repo rev-parse --verify HEAD
 if ($LASTEXITCODE -or $sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot identify performance candidate' }
@@ -57,6 +58,10 @@ $overrides = @{
 $prior = @{}
 $phase = 'references'
 try {
+    $prior['CARGO_TARGET_DIR'] = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
+    $verifyTarget = Resolve-CellanVerifyTargetDir $repo
+    [void][IO.Directory]::CreateDirectory($verifyTarget)
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $verifyTarget, 'Process')
     foreach ($key in $overrides.Keys) {
         $prior[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
         [Environment]::SetEnvironmentVariable($key, $overrides[$key], 'Process')

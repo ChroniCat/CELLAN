@@ -11,7 +11,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'performance-report.ps1')
 . (Join-Path $PSScriptRoot 'shared-performance-results.ps1')
+Ensure-CellanCargoPath
 if ($OutJson) {
     $OutJson = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutJson)
 }
@@ -21,8 +23,10 @@ Push-Location -LiteralPath $repo
 try {
     $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
     if (!(Test-Path -LiteralPath $cargo)) { $cargo = 'cargo.exe' }
-    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
-    $target = [IO.Path]::GetFullPath($target)
+    $prior['CARGO_TARGET_DIR'] = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
+    $target = Resolve-CellanVerifyTargetDir $repo
+    [void][IO.Directory]::CreateDirectory($target)
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $target, 'Process')
     $run = Join-Path $target ('shared-perf-' + [guid]::NewGuid().ToString('N'))
     $tmp = Join-Path $run 'tmp'
     $profilePath = Join-Path $run 'profile'

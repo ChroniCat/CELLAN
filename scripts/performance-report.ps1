@@ -30,7 +30,32 @@ function Test-CellanPerformanceImpact([string[]]$Paths) {
     return $false
 }
 
+function Ensure-CellanCargoPath {
+    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    if (!(Test-Path -LiteralPath $cargoBin)) { return }
+    $current = [Environment]::GetEnvironmentVariable('PATH', 'Process')
+    $parts = @()
+    if ($current) {
+        $parts = @($current -split [IO.Path]::PathSeparator | Where-Object { $_ })
+    }
+    $normBin = [IO.Path]::GetFullPath($cargoBin).TrimEnd('\', '/')
+    foreach ($p in $parts) {
+        try {
+            if ([IO.Path]::GetFullPath($p).TrimEnd('\', '/').Equals($normBin, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return
+            }
+        } catch {
+            if ($p.TrimEnd('\', '/').Equals($normBin, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return
+            }
+        }
+    }
+    $next = if ($current) { "$cargoBin$([IO.Path]::PathSeparator)$current" } else { $cargoBin }
+    [Environment]::SetEnvironmentVariable('PATH', $next, 'Process')
+}
+
 function Get-CellanPerformanceEnvironment {
+    Ensure-CellanCargoPath
     $cpu = (Get-ItemProperty -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name ProcessorNameString).ProcessorNameString.Trim()
     $memory = (Get-CimInstance -ClassName Win32_ComputerSystem -Property TotalPhysicalMemory -ErrorAction Stop).TotalPhysicalMemory
     $rust = & rustc --version
@@ -141,6 +166,19 @@ function Get-CellanPerformanceRoot([string]$Repo) {
     $common = & git -C $Repo rev-parse --path-format=absolute --git-common-dir
     if ($LASTEXITCODE -or !$common) { throw 'Cannot locate the main checkout' }
     return Split-Path -Parent $common
+}
+
+function Get-CellanSharedVerifyTargetDir([string]$Repo) {
+    $root = Get-CellanPerformanceRoot $Repo
+    return [IO.Path]::GetFullPath((Join-Path $root '.worktrees\.release-cache\verify-target'))
+}
+
+function Resolve-CellanVerifyTargetDir([string]$Repo) {
+    $current = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
+    if (![string]::IsNullOrWhiteSpace($current)) {
+        return [IO.Path]::GetFullPath($current)
+    }
+    return Get-CellanSharedVerifyTargetDir $Repo
 }
 
 function Get-CellanPreviousRelease([string]$Repo) {
