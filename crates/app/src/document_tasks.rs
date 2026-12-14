@@ -297,6 +297,21 @@ impl SaveBackupPrefs {
     }
 }
 
+/// Per-tab scheduling context passed from `tick_autosave` into `autosave_due_for_doc_with_ctx`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AutosaveContext {
+    /// True when this tab is hosting a live collaboration session with at least one connected peer.
+    pub shared_active_peers: bool,
+    /// Count of currently dirty large (`> 50k` cells) workbooks competing for autosave in this window.
+    pub dirty_large_tabs: usize,
+    /// True while a cell/note editor or keyboard input is active.
+    pub is_editing: bool,
+    /// Timestamp of the most recent active typing/IME input event.
+    pub last_typing_input: Option<Instant>,
+    /// True when a background recalculation (`bg_recalc_rx`) is currently in flight for this tab.
+    pub bg_recalc_active: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub(crate) schedule: crate::recalc_sched::BookSchedule,
@@ -346,6 +361,13 @@ pub(crate) struct DocumentTasks {
     /// 1500ms anti-starvation ceiling). Cleared when a worker dispatches or recalc settles.
     pub(crate) bg_recalc_debouncing: bool,
     pub autosave_dirty_since: Option<Instant>,
+    /// Highest `last_edit` timestamp observed in the current dirty wave (forward-only so tests
+    /// rewinding `last_edit` to simulate elapsed time do not look like a burst).
+    autosave_observed_edit: Option<Instant>,
+    /// Count of distinct forward-advancing edits observed in the current dirty wave.
+    autosave_wave_edits: u16,
+    /// Timestamp of the most recently completed automatic save for this document.
+    pub(crate) last_autosave_completed_at: Option<Instant>,
     pub autosave_retry_at: Option<Instant>,
     /// When a BIFF8 `.xls` save hits a deterministic format ceiling or unsupported metadata
     /// error, pause automatic retries until the user edits the workbook, updates its source
@@ -354,9 +376,9 @@ pub(crate) struct DocumentTasks {
     /// Cached result of `can_save_document_to(wb, wb.path)` for non-OOXML/non-XLS extensions so
     /// per-frame `autosave_due` never repeats filesystem `canonicalize()` or `lossy_features()` scans.
     autosave_can_save_cache: Option<AutosaveCanSaveCache>,
-    /// Automatic large saves include the entire worker cost, including both history
-    /// captures. Other saves retain their write timing for the existing debounce policy.
-    /// Never include UI polling latency in either measurement.
+    /// Pure write/commit I/O duration (`write_ms`) of the most recent completed save, excluding
+    /// pre-save revision barrier waits, SMB lock probes, recalculation/audit preparation, and
+    /// pre-/post-save history/backup captures. Never includes UI polling latency.
     pub last_save_ms: Option<u64>,
     /// Saved generation and adopted generation, only for a clean same-path save.
     pub(crate) clean_save_generations: Option<(u64, u64)>,
@@ -1178,6 +1200,52 @@ impl DocumentTasks {
         wb.sheets.iter().map(|s| s.len()).sum::<usize>() > Self::LARGE_AUTOSAVE_CELLS
     }
 
+    pub(crate) fn workbook_has_calc_work(wb: &Workbook) -> bool {
+        wb.sheets.iter().any(|s| {
+            s.has_formulas()
+                || !s.spill_shapes.is_empty()
+                || !s.spilled.is_empty()
+                || !s.arrays.is_empty()
+        })
+    }
+
+    /// Adaptive quiet debounce for large (`> 50k` cells) OOXML workbooks:
+    /// - Single isolated local edit keeps `LARGE_IDLE_MS` (1.5s) for snappy persistence;
+    /// - Multi-edit bursts, recent consecutive autosaves, active multi-user shared sessions, or
+    ///   multi-tab large-workbook queue pressure scale the quiet window up smoothly (capped at
+    ///   `<= 10s` and `<= max_ms`) so intermittent edits coalesce instead of thrashing every 1.5s
+    ///   while post-editing drain remains prompt.
+    pub(crate) fn adaptive_large_quiet_ms(
+        &self,
+        wb: &Workbook,
+        shared_active_peers: bool,
+        dirty_large_tabs: usize,
+        now: Instant,
+    ) -> u64 {
+        let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
+        let last_ms = self.last_save_ms.unwrap_or(0);
+        let max_ms = last_ms.saturating_mul(8).clamp(5_000, 60_000);
+        let recent_window_ms = max_ms.clamp(10_000, 30_000);
+        let recent_autosave = self.last_autosave_completed_at.is_some_and(|t| {
+            now.saturating_duration_since(t) < Duration::from_millis(recent_window_ms)
+        });
+        let edit_burst = self.autosave_wave_edits >= 2 || recent_autosave;
+
+        let mut quiet = Self::LARGE_IDLE_MS;
+        if edit_burst {
+            let size_floor = if total_cells >= 200_000 { 4_000 } else { 3_000 };
+            quiet = quiet.max(last_ms.saturating_mul(2).clamp(size_floor, 8_000));
+        }
+        if shared_active_peers {
+            quiet = quiet.max(last_ms.saturating_mul(2).clamp(4_000, 8_000));
+        }
+        if dirty_large_tabs >= 2 {
+            let extra = ((dirty_large_tabs - 1).min(4) as u64).saturating_mul(1_000);
+            quiet = quiet.saturating_add(extra).min(10_000);
+        }
+        quiet.min(max_ms)
+    }
+
     /// Compute `(quiet_ms, max_ms)` autosave debounce/cap windows for `wb`.
     pub(crate) fn autosave_windows(&self, wb: &Workbook) -> (u64, u64) {
         let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
@@ -1289,6 +1357,31 @@ impl DocumentTasks {
         last_typing_input: Option<Instant>,
         bg_recalc_active: bool,
     ) -> bool {
+        self.autosave_due_for_doc_with_ctx(
+            wb,
+            load_diag,
+            doc_gen,
+            ctx,
+            AutosaveContext {
+                shared_active_peers: false,
+                dirty_large_tabs: 1,
+                is_editing,
+                last_typing_input,
+                bg_recalc_active,
+            },
+        )
+    }
+
+    /// Context-aware autosave scheduler supporting adaptive large/shared quiet windows,
+    /// multi-tab queue pressure, and bounded background-recalc grace windows.
+    pub(crate) fn autosave_due_for_doc_with_ctx(
+        &mut self,
+        wb: &Workbook,
+        load_diag: Option<&sheetcore::xlsx::LoadDiag>,
+        doc_gen: Option<u64>,
+        ctx: Option<&egui::Context>,
+        sched: AutosaveContext,
+    ) -> bool {
         // A second Ctrl+S while the first save is running must reach the same
         // source/diagnostic checks as an immediate manual save of a binary edit.
         let queued_binary_save =
@@ -1302,6 +1395,8 @@ impl DocumentTasks {
             || !self.can_save_original(wb)
         {
             self.autosave_dirty_since = None;
+            self.autosave_observed_edit = None;
+            self.autosave_wave_edits = 0;
             return false;
         }
         if !self.manual_save_queued
@@ -1318,13 +1413,39 @@ impl DocumentTasks {
         }
         let now = Instant::now();
         let first = *self.autosave_dirty_since.get_or_insert(now);
+        if let Some(edit_ts) = self.last_edit {
+            match self.autosave_observed_edit {
+                None => {
+                    self.autosave_observed_edit = Some(edit_ts);
+                    self.autosave_wave_edits = 1;
+                }
+                Some(prev) if edit_ts > prev => {
+                    self.autosave_observed_edit = Some(edit_ts);
+                    self.autosave_wave_edits = self.autosave_wave_edits.saturating_add(1);
+                }
+                Some(_) => {}
+            }
+        }
         if self.saving.is_some() || self.open_rx.is_some() || self.busy {
             return false;
         }
         if self.manual_save_queued {
             return true;
         }
-        let (quiet_ms, max_ms) = self.autosave_windows(wb);
+        let large_ooxml = Self::large_for_autosave(wb)
+            && !wb.path.as_deref().is_some_and(is_legacy_binary_path)
+            && !Self::office_autosave(wb);
+        let (base_quiet_ms, max_ms) = self.autosave_windows(wb);
+        let quiet_ms = if large_ooxml {
+            self.adaptive_large_quiet_ms(
+                wb,
+                sched.shared_active_peers,
+                sched.dirty_large_tabs,
+                now,
+            )
+        } else {
+            base_quiet_ms
+        };
         // Only defer when a real typing/IME burst (`last_typing_input`) is active; an idle
         // uncommitted editor with no recent keystrokes still follows the normal autosave window
         // so previously committed edits (and parked tabs) are saved on schedule.
@@ -1332,16 +1453,16 @@ impl DocumentTasks {
         const EDITING_TYPING_QUIET_MS: u64 = 2_000;
         const TYPING_MAX_DEFER_MS: u64 = 30_000;
         const BG_RECALC_DEFER_MAX_MS: u64 = 10_000;
-        let typing_window_ms = if is_editing {
+        let typing_window_ms = if sched.is_editing {
             EDITING_TYPING_QUIET_MS
         } else {
             TYPING_QUIET_MS
         };
-        let typing_recent = last_typing_input.is_some_and(|t| {
+        let typing_recent = sched.last_typing_input.is_some_and(|t| {
             now.saturating_duration_since(t) < Duration::from_millis(typing_window_ms)
         });
         let quiet_base = if typing_recent {
-            match (self.last_edit, last_typing_input) {
+            match (self.last_edit, sched.last_typing_input) {
                 (Some(a), Some(b)) => a.max(b),
                 (Some(a), None) => a,
                 (None, Some(b)) => b,
@@ -1365,15 +1486,24 @@ impl DocumentTasks {
         if let Some(retry) = self.autosave_retry_at {
             due = due.max(retry);
         }
-        if bg_recalc_active {
-            let mut recalc_cap = first + Duration::from_millis(eff_max_ms.max(BG_RECALC_DEFER_MAX_MS));
-            if Self::large_for_autosave(wb)
-                && !wb.path.as_deref().is_some_and(is_legacy_binary_path)
-                && !Self::office_autosave(wb)
-            {
-                // The save worker can finish pending calculation on its snapshot.
-                // Give an in-flight recalc a short grace period after idle.
-                recalc_cap = recalc_cap.min(quiet + Duration::from_millis(500));
+        if sched.bg_recalc_active {
+            let persistence_cap =
+                first + Duration::from_millis(eff_max_ms.max(BG_RECALC_DEFER_MAX_MS));
+            let mut recalc_cap = persistence_cap;
+            if large_ooxml {
+                let would_duplicate_calc = !wb.calc_manual
+                    && (self.has_pending_calculation(false)
+                        || (wb.precision_as_displayed && wb.needs_full_calc_on_load()))
+                    && Self::workbook_has_calc_work(wb);
+                let grace_ms = if would_duplicate_calc {
+                    // Give an in-flight background calculation on a large formula workbook a
+                    // bounded grace window tied to `max_ms` before launching a duplicate save
+                    // calculation, while `persistence_cap` preserves the M10 durability bound.
+                    (eff_max_ms / 2).clamp(4_000, BG_RECALC_DEFER_MAX_MS)
+                } else {
+                    500
+                };
+                recalc_cap = recalc_cap.min(quiet + Duration::from_millis(grace_ms));
             }
             if now < recalc_cap {
                 if let Some(ctx) = ctx {
@@ -1540,7 +1670,6 @@ impl DocumentTasks {
         debug_assert!(self.saving.is_none());
         let large_auto = self.automatic_history_save && Self::large_for_autosave(wb);
         self.large_autosave_running = large_auto;
-        let snapshot_started = Instant::now();
         let mut snapshot = wb.clone();
         let (tx, rx) = mpsc::channel();
         let path_changed_with_env =
@@ -1550,7 +1679,6 @@ impl DocumentTasks {
             && !snapshot.calc_iterate
             && !path_changed_with_env;
         let used_dirty_graph = deps.is_some() && use_graph;
-        let started = Instant::now();
         self.saving = Some(PendingSave {
             target: target.clone(),
             rx,
@@ -1565,9 +1693,9 @@ impl DocumentTasks {
         // Subsequent edits set this back to true. Completion never clears it.
         wb.dirty = false;
         self.autosave_dirty_since = None;
-        let has_calc_work = snapshot.sheets.iter().any(|s| {
-            s.has_formulas() || !s.spill_shapes.is_empty() || !s.spilled.is_empty() || !s.arrays.is_empty()
-        });
+        self.autosave_observed_edit = None;
+        self.autosave_wave_edits = 0;
+        let has_calc_work = Self::workbook_has_calc_work(&snapshot);
         let pending_recalc = self.recalc_pending() || (snapshot.precision_as_displayed && snapshot.needs_full_calc_on_load());
         let pending_recalc = pending_recalc || path_changed_with_env;
         let recalc = has_calc_work && pending_recalc && !snapshot.calc_manual;
@@ -1892,7 +2020,6 @@ impl DocumentTasks {
                 let _ = tx.send(Err(error));
                 return;
             }
-            let preparation_time = started.elapsed();
             let backup_root = crate::backup_center::storage_root();
             let backup_prefs = save_backup_prefs.unwrap_or_else(|| {
                 let ini_dir = history_root
@@ -1999,7 +2126,9 @@ impl DocumentTasks {
                 None if large_auto => sheetcore::xlsx::save_autosave_snapshot_to_target(&approved, snapshot),
                 None => sheetcore::xlsx::save_snapshot_to_target(&approved, snapshot),
             }.map(|(receipt, snapshot)| {
-                    let workbook_time = preparation_time + write_started.elapsed();
+                    // Measure pure save write + atomic replace duration for `last_save_ms`
+                    // (excluding pre-save barrier/lock/backup/prep and post-save history/audit).
+                    let write_elapsed = write_started.elapsed();
                     if touch_recent_on_save {
                         crate::recent::touch(&target);
                     }
@@ -2074,8 +2203,7 @@ impl DocumentTasks {
                             precomputed_verification,
                         });
                     }
-                    let elapsed = if large_auto { snapshot_started.elapsed() } else { workbook_time };
-                    (receipt, calculated, elapsed)
+                    (receipt, calculated, write_elapsed)
                 })
                 .map_err(|e| humanize_save_anyhow(&e));
             let _ = tx.send(result);
@@ -2106,8 +2234,11 @@ impl DocumentTasks {
         self.last_biff8_save_receipt = None;
         self.last_ooxml_chart_save_receipt = None;
         Some(match result {
-            Ok((receipt, calculated, workbook_time)) => {
-                self.last_save_ms = Some(workbook_time.as_millis() as u64);
+            Ok((receipt, calculated, write_elapsed)) => {
+                self.last_save_ms = Some(write_elapsed.as_millis() as u64);
+                if was_autosave {
+                    self.last_autosave_completed_at = Some(Instant::now());
+                }
                 self.autosave_retry_at = None;
                 self.autosave_paused_for_format = None;
                 if wb.path.as_ref() != Some(&pending.target)
@@ -3598,5 +3729,380 @@ mod partial_calc_tests {
                 > before_manual,
             "manual save must still capture legacy timeline when local_history is enabled"
         );
+    }
+
+    #[test]
+    fn last_save_ms_measures_pure_write_duration_excluding_presave_lock_and_backup_overhead() {
+        let env = crate::test_env::TestEnv::new("p2-last-save-ms-hygiene");
+        let wait_one_save = |tasks: &mut DocumentTasks, wb: &mut Workbook| {
+            let start = Instant::now();
+            loop {
+                if let Some(res) = tasks.poll_save(wb) {
+                    res.unwrap();
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(30), "save timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Small workbook with an artificial 200ms pre-save check_target delay (simulating
+        //    slow SMB lock probe / barrier wait) + pre-save history/vault work: `last_save_ms`
+        //    must reflect pure write/commit I/O, NOT the 200ms pre-save overhead.
+        let small_path = env.path("small_write_ms.xlsx");
+        let mut small_wb = Workbook::new_blank();
+        small_wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(1.0),
+                formula: None,
+            },
+        );
+        let mut tasks = DocumentTasks::default();
+        tasks.start_save(&mut small_wb, small_path.clone());
+        wait_one_save(&mut tasks, &mut small_wb);
+
+        small_wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(2.0),
+                formula: None,
+            },
+        );
+        small_wb.dirty = true;
+        tasks.automatic_history_save = true;
+        tasks.save_backup_prefs = Some(SaveBackupPrefs {
+            local_history: true,
+            backup_enabled: true,
+            backup_on_save: true,
+        });
+        let wall_start = Instant::now();
+        tasks.start_save_checked(&mut small_wb, small_path.clone(), None, None, None, |_| {
+            std::thread::sleep(Duration::from_millis(200));
+            None
+        });
+        tasks.automatic_history_save = false;
+        wait_one_save(&mut tasks, &mut small_wb);
+        let wall_ms = wall_start.elapsed().as_millis() as u64;
+        let reported_ms = tasks.last_save_ms.expect("last_save_ms recorded");
+        assert!(wall_ms >= 190, "expected >= 190ms wall time, got {wall_ms}ms");
+        assert!(
+            reported_ms + 140 <= wall_ms,
+            "small save last_save_ms ({reported_ms}ms) must exclude 200ms pre-save overhead (wall={wall_ms}ms)"
+        );
+
+        // 2. Large automatic save (> 50k cells) with a 260ms pre-save overhead: `last_save_ms`
+        //    must likewise exclude pre-save clone/barrier/lock/PreSave time (no longer
+        //    contaminated by `snapshot_started.elapsed()`).
+        let large_path = env.path("large_write_ms.xlsx");
+        let mut large_wb = Workbook::new_blank();
+        {
+            let sh = &mut large_wb.sheets[0];
+            for r in 0..=50_000u32 {
+                sh.set(
+                    r,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number(f64::from(r)),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        assert!(DocumentTasks::large_for_autosave(&large_wb));
+        let mut large_tasks = DocumentTasks::default();
+        large_tasks.start_save(&mut large_wb, large_path.clone());
+        wait_one_save(&mut large_tasks, &mut large_wb);
+
+        large_wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(999.0),
+                formula: None,
+            },
+        );
+        large_wb.dirty = true;
+        large_tasks.automatic_history_save = true;
+        large_tasks.save_backup_prefs = Some(SaveBackupPrefs {
+            local_history: true,
+            backup_enabled: true,
+            backup_on_save: true,
+        });
+        let large_wall_start = Instant::now();
+        large_tasks.start_save_checked(&mut large_wb, large_path.clone(), None, None, None, |_| {
+            std::thread::sleep(Duration::from_millis(260));
+            None
+        });
+        large_tasks.automatic_history_save = false;
+        wait_one_save(&mut large_tasks, &mut large_wb);
+        let large_wall_ms = large_wall_start.elapsed().as_millis() as u64;
+        let large_reported_ms = large_tasks.last_save_ms.expect("large last_save_ms recorded");
+        assert!(
+            large_wall_ms >= 250,
+            "expected >= 250ms large wall time, got {large_wall_ms}ms"
+        );
+        assert!(
+            large_reported_ms + 180 <= large_wall_ms,
+            "large autosave last_save_ms ({large_reported_ms}ms) must exclude 260ms pre-save overhead (wall={large_wall_ms}ms)"
+        );
+    }
+
+    #[test]
+    fn adaptive_large_quiet_window_scales_for_bursts_shared_and_multitab_while_keeping_isolated_fast()
+    {
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(PathBuf::from("large_adaptive.xlsx"));
+        {
+            let sh = &mut wb.sheets[0];
+            for r in 0..=50_000u32 {
+                sh.set(
+                    r,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number(f64::from(r)),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        wb.dirty = true;
+        assert!(DocumentTasks::large_for_autosave(&wb));
+
+        // 1. Single isolated local edit keeps 1.5s quiet window even when last_save_ms is slow.
+        let mut tasks = DocumentTasks::default();
+        let now = Instant::now();
+        tasks.last_save_ms = Some(4_000);
+        tasks.autosave_dirty_since = Some(now - Duration::from_secs(4));
+        tasks.last_edit = Some(now - Duration::from_millis(1_550));
+        assert_eq!(tasks.adaptive_large_quiet_ms(&wb, false, 1, now), 1_500);
+        assert!(tasks.autosave_due_for_doc_with_ctx(
+            &wb,
+            None,
+            None,
+            None,
+            AutosaveContext {
+                shared_active_peers: false,
+                dirty_large_tabs: 1,
+                ..Default::default()
+            },
+        ));
+
+        // 2. Forward multi-edit burst in the same dirty wave stretches quiet window to coalesce
+        //    intermittent edits (with last_save_ms=2500 -> 5000ms), then drains once edits stop.
+        let mut burst_tasks = DocumentTasks::default();
+        let now = Instant::now();
+        burst_tasks.last_save_ms = Some(2_500);
+        burst_tasks.autosave_dirty_since = Some(now - Duration::from_secs(6));
+        burst_tasks.last_edit = Some(now - Duration::from_secs(4));
+        let _ = burst_tasks.autosave_due_for_doc_with_ctx(
+            &wb,
+            None,
+            None,
+            None,
+            AutosaveContext {
+                dirty_large_tabs: 1,
+                ..Default::default()
+            },
+        );
+        // Second strictly newer edit arrives -> enters burst mode (`wave_edits == 2`).
+        burst_tasks.last_edit = Some(now - Duration::from_secs(2));
+        assert!(
+            !burst_tasks.autosave_due_for_doc_with_ctx(
+                &wb,
+                None,
+                None,
+                None,
+                AutosaveContext {
+                    dirty_large_tabs: 1,
+                    ..Default::default()
+                },
+            ),
+            "2s quiet pause during multi-edit burst must defer instead of thrashing at 1.5s"
+        );
+        assert_eq!(burst_tasks.adaptive_large_quiet_ms(&wb, false, 1, now), 5_000);
+        // Once editing truly stops (> 5s), the burst drains promptly.
+        burst_tasks.last_edit = Some(now - Duration::from_millis(5_200));
+        assert!(burst_tasks.autosave_due_for_doc_with_ctx(
+            &wb,
+            None,
+            None,
+            None,
+            AutosaveContext {
+                dirty_large_tabs: 1,
+                ..Default::default()
+            },
+        ));
+
+        // 3. Active multi-user shared editing scales quiet floor to 4s (and up to 10s under
+        //    multi-tab pressure) while staying strictly <= max_ms and <= 10s for prompt drain.
+        let mut shared_tasks = DocumentTasks::default();
+        let now = Instant::now();
+        shared_tasks.last_save_ms = Some(300);
+        shared_tasks.autosave_dirty_since = Some(now - Duration::from_secs(3));
+        shared_tasks.last_edit = Some(now - Duration::from_secs(2));
+        assert_eq!(shared_tasks.adaptive_large_quiet_ms(&wb, true, 1, now), 4_000);
+        assert!(!shared_tasks.autosave_due_for_doc_with_ctx(
+            &wb,
+            None,
+            None,
+            None,
+            AutosaveContext {
+                shared_active_peers: true,
+                dirty_large_tabs: 1,
+                ..Default::default()
+            },
+        ));
+        shared_tasks.last_edit = Some(now - Duration::from_millis(4_200));
+        assert!(shared_tasks.autosave_due_for_doc_with_ctx(
+            &wb,
+            None,
+            None,
+            None,
+            AutosaveContext {
+                shared_active_peers: true,
+                dirty_large_tabs: 1,
+                ..Default::default()
+            },
+        ));
+
+        // Multi-tab queue pressure (`dirty_large_tabs = 5`) caps cleanly at <= 10s.
+        shared_tasks.last_save_ms = Some(2_000);
+        let mt_quiet = shared_tasks.adaptive_large_quiet_ms(&wb, true, 5, now);
+        assert!(
+            (6_000..=10_000).contains(&mt_quiet),
+            "expected multi-tab shared quiet in 6..=10s, got {mt_quiet}ms"
+        );
+    }
+
+    #[test]
+    fn bounded_bg_recalc_grace_avoids_duplicate_large_recalc_while_respecting_max_ms_ceiling() {
+        let env = crate::test_env::TestEnv::new("p2-bg-recalc-grace");
+        let path = env.path("large_formula_grace.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(path.clone());
+        {
+            let sh = &mut wb.sheets[0];
+            for r in 1..=50_000u32 {
+                sh.set(
+                    r,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number(f64::from(r)),
+                        formula: None,
+                    },
+                );
+            }
+            sh.set(
+                0,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(10.0),
+                    formula: None,
+                },
+            );
+            sh.set(
+                0,
+                1,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(20.0),
+                    formula: Some("=A1*2".into()),
+                },
+            );
+        }
+        wb.dirty = true;
+        assert!(DocumentTasks::large_for_autosave(&wb));
+        assert!(DocumentTasks::workbook_has_calc_work(&wb));
+
+        let mut tasks = DocumentTasks::default();
+        let now = Instant::now();
+        tasks.last_save_ms = Some(2_500); // max_ms = 20_000ms -> grace_ms = 10_000ms
+        tasks.needs_full = true;
+        tasks.autosave_dirty_since = Some(now - Duration::from_secs(5));
+        tasks.last_edit = Some(now - Duration::from_secs(3)); // 1.5s past quiet (well past old 500ms cap)
+
+        // 1. While bg_recalc is actively running for a large formula workbook, autosave defers
+        //    instead of firing a duplicate in-save recalc at quiet + 500ms.
+        assert!(
+            !tasks.autosave_due_for_doc_with_ctx(
+                &wb,
+                None,
+                None,
+                None,
+                AutosaveContext {
+                    dirty_large_tabs: 1,
+                    bg_recalc_active: true,
+                    ..Default::default()
+                },
+            ),
+            "large formula workbook with active bg_recalc must wait past old 500ms cap"
+        );
+
+        // 2. Once bg_recalc finishes and clears pending recalc state, autosave fires immediately
+        //    and `start_save` does NOT run a redundant recalc (`save_recalculating == false`).
+        tasks.needs_full = false;
+        tasks.dirty_recalc_seeds.clear();
+        wb.calc_pending = false;
+        assert!(tasks.autosave_due_for_doc_with_ctx(
+            &wb,
+            None,
+            None,
+            None,
+            AutosaveContext {
+                dirty_large_tabs: 1,
+                bg_recalc_active: false,
+                ..Default::default()
+            },
+        ));
+        tasks.start_save(&mut wb, path.clone());
+        assert!(
+            !tasks.save_recalculating,
+            "freshly calculated workbook must skip redundant recalculation in save worker"
+        );
+        let start = Instant::now();
+        while tasks.poll_save(&mut wb).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 3. M10 persistence ceiling: under continuous edits with bg_recalc still running,
+        //    once `autosave_dirty_since` exceeds `max_ms` (20s), autosave MUST proceed.
+        wb.dirty = true;
+        tasks.needs_full = true;
+        tasks.last_save_ms = Some(2_500); // max_ms = 20_000ms
+        let now2 = Instant::now();
+        tasks.last_edit = Some(now2);
+        tasks.autosave_dirty_since = Some(now2 - Duration::from_secs(21));
+        assert!(
+            tasks.autosave_due_for_doc_with_ctx(
+                &wb,
+                None,
+                None,
+                None,
+                AutosaveContext {
+                    dirty_large_tabs: 1,
+                    bg_recalc_active: true,
+                    ..Default::default()
+                },
+            ),
+            "M10 persistence ceiling must fire once dirty age exceeds max_ms even while bg_recalc is active"
+        );
+
+        // 4. Queued Ctrl+S always bypasses bg_recalc deferral immediately.
+        tasks.autosave_dirty_since = Some(now2);
+        tasks.manual_save_queued = true;
+        assert!(tasks.autosave_due_for_doc_with_ctx(
+            &wb,
+            None,
+            None,
+            None,
+            AutosaveContext {
+                dirty_large_tabs: 1,
+                bg_recalc_active: true,
+                ..Default::default()
+            },
+        ));
     }
 }
