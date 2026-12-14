@@ -640,13 +640,34 @@ impl SourceCells {
             && old.styles == sheet.styles
             && old.row_styles == sheet.row_styles
             && old.col_styles == sheet.col_styles;
+        let prune_cleared = |base_ncx: &Arc<CellStyles>| -> Arc<CellStyles> {
+            if base_ncx.is_empty() || sheet.cleared.is_empty() {
+                return Arc::clone(base_ncx);
+            }
+            let mut next_ncx: Option<CellStyles> = None;
+            for key in sheet.cleared.iter() {
+                if !sheet.contains(key.row, key.col)
+                    && sheet.explicit_style_of(key.row, key.col).is_none()
+                    && base_ncx.get(&key).is_some()
+                {
+                    next_ncx
+                        .get_or_insert_with(|| (**base_ncx).clone())
+                        .remove(&key);
+                }
+            }
+            match next_ncx {
+                Some(ncx) => Arc::new(ncx),
+                None => Arc::clone(base_ncx),
+            }
+        };
         if untouched_styles && (same_style_part || (cell_xfs_preserved && old_map_ok)) {
-            self.non_canonical_xfs = Some(Arc::clone(old_ncx));
+            self.non_canonical_xfs = Some(prune_cleared(old_ncx));
             return;
         }
         if used_delta
             && cell_xfs_preserved
             && (same_style_part || old_map_ok)
+            && (sheet.styles_dirty || !sheet.style_edits.is_empty() || old.styles == sheet.styles)
             && !sheet.row_styles_dirty
             && !sheet.col_styles_dirty
             && old.row_styles == sheet.row_styles
@@ -655,21 +676,40 @@ impl SourceCells {
         {
             let Some(updates) = style_xf_updates else {
                 if old.styles == sheet.styles {
-                    self.non_canonical_xfs = Some(Arc::clone(old_ncx));
+                    self.non_canonical_xfs = Some(prune_cleared(old_ncx));
                 }
                 return;
             };
             let mut next_ncx = (**old_ncx).clone();
             for (&key, &xf_opt) in updates {
-                let new_sid = sheet.explicit_style_of(key.row, key.col).unwrap_or(0);
-                let written_xf = xf_opt.unwrap_or(0);
-                let canon = new_map
-                    .canonical_xf(new_sid, wb_styles)
-                    .or((new_sid == 0).then_some(0));
-                if canon == Some(written_xf) {
-                    next_ncx.remove(&key);
-                } else {
-                    next_ncx.insert(key, written_xf);
+                match sheet.explicit_style_of(key.row, key.col) {
+                    Some(new_sid) => {
+                        let written_xf = xf_opt.unwrap_or(0);
+                        let canon = new_map
+                            .canonical_xf(new_sid, wb_styles)
+                            .or((new_sid == 0).then_some(0));
+                        if canon == Some(written_xf) {
+                            next_ncx.remove(&key);
+                        } else {
+                            next_ncx.insert(key, written_xf);
+                        }
+                    }
+                    None => {
+                        // Cells without an explicit cell style inherit their row/col axis
+                        // style (if any) or implicit XF 0. Never store an inherited axis XF
+                        // or cleared cell in `non_canonical_xfs`, because `original_xf`
+                        // pairs `non_canonical_xfs` entries with `base_sid.unwrap_or(0)`.
+                        next_ncx.remove(&key);
+                    }
+                }
+            }
+            if !next_ncx.is_empty() && !sheet.cleared.is_empty() {
+                for key in sheet.cleared.iter() {
+                    if !sheet.contains(key.row, key.col)
+                        && sheet.explicit_style_of(key.row, key.col).is_none()
+                    {
+                        next_ncx.remove(&key);
+                    }
                 }
             }
             self.non_canonical_xfs = Some(Arc::new(next_ncx));

@@ -10633,6 +10633,119 @@ mod tests {
         assert!(!rev_dir.exists(), "disposal thread must remove displaced package_revision temp dir");
         assert!(!base_dir.exists(), "disposal thread must remove displaced base_package temp dir");
     }
+
+    #[test]
+    fn ooxml_reconcile_non_canonical_xfs_ignores_inherited_axis_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inherited-axis-ncx.xlsx");
+
+        // Build a canonical sheet >= 1 MiB XML so real streaming `load()` populates
+        // `clean_shell` and `non_canonical_xfs`, with bold row 0 and bold col 4 styles.
+        let mut init = Workbook::new_blank();
+        let mut bold_axis = init.styles.get(0).clone();
+        bold_axis.bold = true;
+        let bold_axis_sid = init.styles.intern(bold_axis);
+        init.sheets[0].row_styles.insert(0, bold_axis_sid);
+        init.sheets[0].col_styles.insert(4, bold_axis_sid);
+        // Keep (0, 0) and (2, 4) empty initially so they load with `explicit_style_of == None`
+        // while inheriting row 0 / col 4 bold axis styles.
+        init.sheets[0].set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+        for row in 10..6_500 {
+            for col in 0..6 {
+                init.sheets[0].set(
+                    row,
+                    col,
+                    Cell {
+                        value: Value::Number((row * 10 + col) as f64),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        save_atomic(&path, &init).unwrap();
+
+        let mut wb = load(&path).unwrap();
+        assert!(
+            wb.sheets[0].row_styles.contains_key(&0) && wb.sheets[0].col_styles.contains_key(&4),
+            "loaded sheet must retain row 0 and col 4 styles"
+        );
+        assert!(
+            wb.sheets[0].explicit_style_of(0, 0).is_none()
+                && wb.sheets[0].explicit_style_of(2, 4).is_none(),
+            "initially empty cells on styled axes must have no explicit cell style"
+        );
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.non_canonical_xfs())
+                .is_some(),
+            "loaded canonical sheet must have non_canonical_xfs"
+        );
+
+        // Save 1: edit values on inherited-axis cells (0, 0) and (2, 4) (leaving
+        // `explicit_style_of == None`) while also editing an explicit style on (1, 0)
+        // so `styles_dirty = true` and `changes.styles.updates` includes the inherited cells.
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(123.0), formula: None });
+        wb.sheets[0].set(2, 4, Cell { value: Value::Number(456.0), formula: None });
+        let base_sid = wb.sheets[0].style_of(1, 0);
+        let mut underline_style = wb.styles.get(base_sid).clone();
+        underline_style.underline = true;
+        let underline_sid = wb.styles.intern_derived(base_sid, underline_style);
+        wb.sheets[0].set_style(1, 0, underline_sid);
+
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r1.used_cell_delta, "Save 1 must take the delta fast path");
+        r1.adopt_document(&mut wb, &path, true);
+
+        let ncx_after_s1 = wb.sheets[0]
+            .source_cells
+            .as_ref()
+            .and_then(|s| s.non_canonical_xfs())
+            .expect("Save 1 must preserve non_canonical_xfs");
+        assert!(
+            ncx_after_s1.get(&crate::model::CellRef::new(0, 0)).is_none(),
+            "inherited row-styled cell (0, 0) must never be recorded in non_canonical_xfs"
+        );
+        assert!(
+            ncx_after_s1.get(&crate::model::CellRef::new(2, 4)).is_none(),
+            "inherited col-styled cell (2, 4) must never be recorded in non_canonical_xfs"
+        );
+
+        // Save 2: apply a newly interned explicit style `{ italic: true, bold: false }` to both
+        // cells. If Save 1 had recorded the bold axis XF in `non_canonical_xfs`, `derive_xf`
+        // would diff against default style 0 and silently leak `bold = true` into the saved cells.
+        let mut italic_only = wb.styles.get(0).clone();
+        italic_only.bold = false;
+        italic_only.italic = true;
+        let italic_sid = wb.styles.intern_derived(0, italic_only);
+        wb.sheets[0].set_style(0, 0, italic_sid);
+        wb.sheets[0].set_style(2, 4, italic_sid);
+
+        let r2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r2.adopt_document(&mut wb, &path, true);
+
+        // Reload from disk and confirm neither cell leaked `bold = true` from its axis style.
+        let reopened = load(&path).unwrap();
+        let s_row_cell = reopened.styles.get(reopened.sheets[0].style_of(0, 0));
+        assert!(
+            !s_row_cell.bold && s_row_cell.italic,
+            "row-inherited cell (0, 0) must save exact {{bold: false, italic: true}}, got bold={} italic={}",
+            s_row_cell.bold,
+            s_row_cell.italic
+        );
+        let s_col_cell = reopened.styles.get(reopened.sheets[0].style_of(2, 4));
+        assert!(
+            !s_col_cell.bold && s_col_cell.italic,
+            "col-inherited cell (2, 4) must save exact {{bold: false, italic: true}}, got bold={} italic={}",
+            s_col_cell.bold,
+            s_col_cell.italic
+        );
+        let s_other = reopened.styles.get(reopened.sheets[0].style_of(1, 0));
+        assert!(s_other.underline, "(1, 0) explicit underline edit must persist");
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(123.0));
+        assert_eq!(reopened.sheets[0].value(2, 4), Value::Number(456.0));
+    }
 }
 
 /// 把 calamine 的 Style 折成我们的 CellStyle（只保留看得见的部分）
