@@ -905,28 +905,248 @@ pub(crate) fn paste_cell_ops(
         .collect()
 }
 
-fn fingerprint(patch: &CellShiftPatch) -> Result<[u8; 32], String> {
-    let bytes = serde_json::to_vec(patch).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_PLAIN_LINE - 1024 {
-        return Err("局部插删操作超过协作单条消息上限".into());
+/// Zero-allocation streaming SHA-256 writer that aborts as soon as serialized JSON exceeds `limit`.
+struct BoundedSha256Writer {
+    hasher: Sha256,
+    buf: [u8; 4096],
+    buf_len: usize,
+    written: usize,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl BoundedSha256Writer {
+    #[inline]
+    fn new(limit: usize) -> Self {
+        Self {
+            hasher: Sha256::new(),
+            buf: [0u8; 4096],
+            buf_len: 0,
+            written: 0,
+            limit,
+            overflowed: false,
+        }
     }
-    Ok(sha256_bytes(&bytes))
+
+    #[inline]
+    fn flush_buf(&mut self) {
+        if self.buf_len > 0 {
+            self.hasher.update(&self.buf[..self.buf_len]);
+            self.buf_len = 0;
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) -> [u8; 32] {
+        self.flush_buf();
+        let digest = self.hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+}
+
+impl std::io::Write for BoundedSha256Writer {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(data.len());
+        if next > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "wire json limit exceeded",
+            ));
+        }
+        self.written = next;
+        if data.len() >= self.buf.len() {
+            self.flush_buf();
+            self.hasher.update(data);
+        } else {
+            if self.buf_len + data.len() > self.buf.len() {
+                self.flush_buf();
+            }
+            self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+            self.buf_len += data.len();
+        }
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf();
+        Ok(())
+    }
+}
+
+/// Bounded JSON byte buffer writer enforcing `payload_bytes <= limit` before extending.
+struct BoundedBufWriter {
+    out: Vec<u8>,
+    written: usize,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl BoundedBufWriter {
+    #[inline]
+    fn new(limit: usize) -> Self {
+        Self {
+            out: Vec::new(),
+            written: 0,
+            limit,
+            overflowed: false,
+        }
+    }
+
+    #[inline]
+    fn with_prefix(prefix: Vec<u8>, limit: usize) -> Self {
+        Self {
+            out: prefix,
+            written: 0,
+            limit,
+            overflowed: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedBufWriter {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(data.len());
+        if next > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "wire json limit exceeded",
+            ));
+        }
+        self.written = next;
+        self.out.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fingerprint_bounded_json<T: serde::Serialize>(
+    value: &T,
+    limit: usize,
+    too_large_msg: &'static str,
+) -> Result<[u8; 32], String> {
+    let mut writer = BoundedSha256Writer::new(limit);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(writer.finish()),
+        Err(_) if writer.overflowed => Err(too_large_msg.into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn serialize_and_hash_bounded_json<T: serde::Serialize>(
+    value: &T,
+    limit: usize,
+    too_large_msg: &'static str,
+) -> Result<(String, [u8; 32]), String> {
+    let mut writer = BoundedBufWriter::new(limit);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => {
+            let digest = sha256_bytes(&writer.out);
+            let json = String::from_utf8(writer.out).map_err(|e| e.to_string())?;
+            Ok((json, digest))
+        }
+        Err(_) if writer.overflowed => Err(too_large_msg.into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[inline]
+fn phase_wire_str(phase: CellShiftPhase) -> &'static str {
+    match phase {
+        CellShiftPhase::Forward => "Forward",
+        CellShiftPhase::Undo => "Undo",
+        CellShiftPhase::Redo => "Redo",
+    }
+}
+
+/// Encode `Msg::RoomTxRequest` JSON directly in one pass while enforcing `patch_len <= limit`.
+fn encode_room_tx_request_line_bounded(
+    site: u32,
+    id: u64,
+    phase: CellShiftPhase,
+    revision: usize,
+    patch: &RoomTxPatch,
+    limit: usize,
+) -> Result<String, String> {
+    use std::io::Write as _;
+    let mut prefix = Vec::with_capacity(128);
+    let _ = write!(
+        prefix,
+        r#"{{"t":"RoomTxRequest","site":{site},"id":{id},"phase":"{}","revision":{revision},"patch":"#,
+        phase_wire_str(phase)
+    );
+    let mut writer = BoundedBufWriter::with_prefix(prefix, limit);
+    match serde_json::to_writer(&mut writer, patch) {
+        Ok(()) => {
+            writer.out.push(b'}');
+            String::from_utf8(writer.out).map_err(|e| e.to_string())
+        }
+        Err(_) if writer.overflowed => Err("协作事务操作超过单条消息上限".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Wrap pre-serialized `RoomTxPatch` JSON into the exact `Msg::RoomTxCommitted` wire line.
+pub(super) fn encode_room_tx_committed_line(
+    site: u32,
+    id: u64,
+    phase: CellShiftPhase,
+    first_ts: u64,
+    seq: u64,
+    patch_json: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let mut line = String::with_capacity(patch_json.len().saturating_add(160));
+    let _ = write!(
+        line,
+        r#"{{"t":"RoomTxCommitted","site":{site},"id":{id},"phase":"{}","first_ts":{first_ts},"seq":{seq},"patch":"#,
+        phase_wire_str(phase)
+    );
+    line.push_str(patch_json);
+    line.push('}');
+    line
+}
+
+fn fingerprint(patch: &CellShiftPatch) -> Result<[u8; 32], String> {
+    fingerprint_bounded_json(
+        patch,
+        MAX_PLAIN_LINE - 1024,
+        "局部插删操作超过协作单条消息上限",
+    )
 }
 
 fn fingerprint_room_tx(patch: &RoomTxPatch) -> Result<[u8; 32], String> {
-    let bytes = serde_json::to_vec(patch).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_PLAIN_LINE - 1024 {
-        return Err("协作事务操作超过单条消息上限".into());
-    }
-    Ok(sha256_bytes(&bytes))
+    fingerprint_bounded_json(
+        patch,
+        MAX_PLAIN_LINE - 1024,
+        "协作事务操作超过单条消息上限",
+    )
+}
+
+fn serialize_and_hash_room_tx(patch: &RoomTxPatch) -> Result<(String, [u8; 32]), String> {
+    serialize_and_hash_bounded_json(
+        patch,
+        MAX_PLAIN_LINE - 1024,
+        "协作事务操作超过单条消息上限",
+    )
 }
 
 fn fingerprint_pivot_sync(patch: &sheetcore::pivot_sync::PivotSyncPatch) -> Result<[u8; 32], String> {
-    let bytes = serde_json::to_vec(patch).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_PLAIN_LINE - 1024 {
-        return Err("透视表同步操作超过单条消息上限".into());
-    }
-    Ok(sha256_bytes(&bytes))
+    fingerprint_bounded_json(
+        patch,
+        MAX_PLAIN_LINE - 1024,
+        "透视表同步操作超过单条消息上限",
+    )
 }
 
 pub(crate) fn pivot_sync_ops(
@@ -1535,10 +1755,27 @@ impl CellShiftHost {
         patch: Arc<CellShiftPatch>,
         conn: Option<u64>,
     ) -> Result<(), String> {
+        self.validate_and_commit_with_digest(site, id, phase, revision, patch, conn, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_and_commit_with_digest(
+        &self,
+        site: u32,
+        id: u64,
+        phase: CellShiftPhase,
+        revision: usize,
+        patch: Arc<CellShiftPatch>,
+        conn: Option<u64>,
+        precomputed_digest: Option<[u8; 32]>,
+    ) -> Result<(), String> {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的单元格移动操作".into());
         }
-        let digest = fingerprint(&patch)?;
+        let digest = match precomputed_digest {
+            Some(d) => d,
+            None => fingerprint(&patch)?,
+        };
         let (tx, rx) = channel();
         let observed = {
             let _order = lock_unpoison(&self.order);
@@ -1578,7 +1815,11 @@ impl CellShiftHost {
         let canonical = rx
             .recv_timeout(Duration::from_secs(12))
             .map_err(|_| "宿主未能及时核对工作簿，请重试".to_string())??;
-        let canonical_digest = fingerprint(&canonical)?;
+        let canonical_digest = if Arc::ptr_eq(&canonical, &patch) {
+            digest
+        } else {
+            fingerprint(&canonical)?
+        };
         if !canonical.wire_valid()
             || (phase != CellShiftPhase::Forward && canonical_digest != digest)
         {
@@ -1762,6 +2003,20 @@ impl CellShiftHost {
         patch: Arc<RoomTxPatch>,
         conn: Option<u64>,
     ) -> Result<(), String> {
+        self.validate_and_commit_room_tx_cached(site, id, phase, revision, patch, conn, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_and_commit_room_tx_cached(
+        &self,
+        site: u32,
+        id: u64,
+        phase: CellShiftPhase,
+        revision: usize,
+        patch: Arc<RoomTxPatch>,
+        conn: Option<u64>,
+        precomputed: Option<([u8; 32], Option<String>)>,
+    ) -> Result<(), String> {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的协作事务操作".into());
         }
@@ -1777,7 +2032,10 @@ impl CellShiftHost {
                 | RoomTxPatch::AxisStructural(_)
                 | RoomTxPatch::Subtotal(_)
         );
-        let digest = fingerprint_room_tx(&patch)?;
+        let (digest, precomputed_json) = match precomputed {
+            Some((d, json)) => (d, json),
+            None => (fingerprint_room_tx(&patch)?, None),
+        };
         let (tx, rx) = channel();
         let observed = {
             let _order = lock_unpoison(&self.order);
@@ -1818,7 +2076,18 @@ impl CellShiftHost {
         let canonical = rx
             .recv_timeout(Duration::from_secs(12))
             .map_err(|_| "宿主未能及时核对工作簿，请重试".to_string())??;
-        let canonical_digest = fingerprint_room_tx(&canonical)?;
+        let (canonical_digest, canonical_json) = if Arc::ptr_eq(&canonical, &patch) {
+            (digest, precomputed_json)
+        } else {
+            drop(precomputed_json);
+            let has_peers = !lock_unpoison(&self.roster).peers.is_empty();
+            if has_peers {
+                let (json, d) = serialize_and_hash_room_tx(&canonical)?;
+                (d, Some(json))
+            } else {
+                (fingerprint_room_tx(&canonical)?, None)
+            }
+        };
         if !canonical.wire_valid()
             || (phase != CellShiftPhase::Forward && canonical_digest != digest)
         {
@@ -1984,26 +2253,26 @@ impl CellShiftHost {
             }
             RoomTxPatch::DeleteRowIntervals(dr) => {
                 let names = lock_unpoison(&self.sheet_names).clone();
-                let steps_rev = dr.structural_steps_rev();
-                for op in &steps_rev {
-                    shift_state(
-                        &self.baseline,
-                        &self.formula_keys,
-                        &self.state,
-                        &self.delta,
-                        &self.base_hash,
-                        &self.styles,
-                        &self.delta_styles,
-                        &self.locks,
-                        &self.cursors,
-                        &names,
-                        dr.sheet(),
-                        op,
-                    );
-                    shift_delta_merges(&self.merges, dr.sheet(), op);
-                    shift_host_threads(&self.threads, dr.sheet(), op);
-                }
-                let seq = wm.shift_delete_row_intervals(dr.sheet(), &steps_rev);
+                let batch = sheetcore::sync::StructuralBatch::from_delete_row_intervals(
+                    dr.intervals(),
+                );
+                shift_state_batch(
+                    &self.baseline,
+                    &self.formula_keys,
+                    &self.state,
+                    &self.delta,
+                    &self.base_hash,
+                    &self.styles,
+                    &self.delta_styles,
+                    &self.locks,
+                    &self.cursors,
+                    &names,
+                    dr.sheet(),
+                    &batch,
+                );
+                shift_delta_merges_batch(&self.merges, dr.sheet(), &batch);
+                shift_host_threads_batch(&self.threads, dr.sheet(), &batch);
+                let seq = wm.shift_delete_row_intervals_batch(dr.sheet(), &batch);
                 (seq, true)
             }
             RoomTxPatch::AxisStructural(ap) => {
@@ -2111,15 +2380,26 @@ impl CellShiftHost {
         );
         drop(journal);
         drop(wm);
-        let msg = Msg::RoomTxCommitted {
-            site,
-            id,
-            phase,
-            first_ts,
-            seq,
-            patch: canonical.clone(),
+        let room_change = if let Some(patch_json) = canonical_json {
+            RoomChange::RoomTxCommittedPreEncoded {
+                site,
+                id,
+                phase,
+                first_ts,
+                seq,
+                patch_json,
+            }
+        } else {
+            RoomChange::Message(Msg::RoomTxCommitted {
+                site,
+                id,
+                phase,
+                first_ts,
+                seq,
+                patch: canonical.clone(),
+            })
         };
-        queue_room_change(&self.cmd, &self.roster, None, RoomChange::Message(msg));
+        queue_room_change(&self.cmd, &self.roster, None, room_change);
         let _ = self.events.send(NetEvent::RoomTxCommitted {
             site,
             id,
@@ -2153,28 +2433,27 @@ impl CellShiftHost {
         ),
     ) -> u64 {
         let names = lock_unpoison(&self.sheet_names).clone();
-        for op in steps {
-            shift_state(
-                &self.baseline,
-                &self.formula_keys,
-                &self.state,
-                &self.delta,
-                &self.base_hash,
-                &self.styles,
-                &self.delta_styles,
-                &self.locks,
-                &self.cursors,
-                &names,
-                sheet,
-                op,
-            );
-            shift_delta_merges(&self.merges, sheet, op);
-            shift_host_threads(&self.threads, sheet, op);
-        }
-        wm.shift_structural_steps(sheet, steps);
+        let batch = sheetcore::sync::StructuralBatch::from_steps(steps);
+        shift_state_batch(
+            &self.baseline,
+            &self.formula_keys,
+            &self.state,
+            &self.delta,
+            &self.base_hash,
+            &self.styles,
+            &self.delta_styles,
+            &self.locks,
+            &self.cursors,
+            &names,
+            sheet,
+            &batch,
+        );
+        shift_delta_merges_batch(&self.merges, sheet, &batch);
+        shift_host_threads_batch(&self.threads, sheet, &batch);
+        wm.shift_structural_batch(sheet, &batch);
 
         if !ops.is_empty() {
-            wm.record_ops(ops.iter());
+            wm.record_ops_for_barrier(ops.iter());
             if let Some(last_ts) = ops.iter().map(|o| o.ts).max() {
                 self.clock.fetch_max(last_ts, Ordering::AcqRel);
             }
@@ -2188,31 +2467,13 @@ impl CellShiftHost {
         }
 
         if !style_changes.is_empty() {
-            let mut by_sheet: BTreeMap<usize, Vec<(u32, u32, sheetcore::style::CellStyle)>> =
-                BTreeMap::new();
-            let mut cleared: Vec<(usize, u32, u32)> = Vec::new();
-            for (sh, r, c, st) in style_changes {
-                if let Some(style) = st {
-                    by_sheet.entry(sh).or_default().push((r, c, style));
-                } else {
-                    cleared.push((sh, r, c));
-                    by_sheet.entry(sh).or_default().push((
-                        r,
-                        c,
-                        sheetcore::style::CellStyle::default_dark(),
-                    ));
-                }
+            update_host_styles_optional(&self.styles, &self.delta_styles, &style_changes);
+            let mut coords_by_sheet: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
+            for &(sh, r, c, _) in &style_changes {
+                coords_by_sheet.entry(sh).or_default().push((r, c));
             }
-            for (sh, items) in by_sheet {
-                update_host_styles(&self.styles, &self.delta_styles, sh, &items);
-                wm.record_styles(sh, &items);
-            }
-            if !cleared.is_empty() {
-                let mut styles = lock_unpoison(&self.styles);
-                let values = Arc::make_mut(&mut styles);
-                for key in cleared {
-                    values.remove_cow(&key);
-                }
+            for (sh, coords) in coords_by_sheet {
+                wm.record_style_coords_for_barrier(sh, coords);
             }
         }
 
@@ -3525,7 +3786,7 @@ impl Net {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的单元格移动操作".into());
         }
-        fingerprint(&patch)?;
+        let digest = fingerprint(&patch)?;
         if self.pending_structure.swap(true, Ordering::AcqRel) {
             return Err("正在等待宿主确认上一项结构操作".into());
         }
@@ -3535,9 +3796,15 @@ impl Net {
             let site = self.site;
             let pending = self.shift_pending.clone();
             spawn_collecting_thread(move || {
-                if let Err(reason) =
-                    host.validate_and_commit(site, id, phase, revision, patch, None)
-                {
+                if let Err(reason) = host.validate_and_commit_with_digest(
+                    site,
+                    id,
+                    phase,
+                    revision,
+                    patch,
+                    None,
+                    Some(digest),
+                ) {
                     reject_pending_shift(&host.events, &pending, id, phase, reason);
                 }
             });
@@ -3626,36 +3893,54 @@ impl Net {
                 patch.label()
             ));
         }
-        fingerprint_room_tx(&patch)?;
-        if self.pending_structure.swap(true, Ordering::AcqRel) {
-            return Err("正在等待宿主确认上一项结构操作".into());
-        }
-        *lock_unpoison(&self.room_tx_pending) = Some((id, phase, patch.clone()));
-        let revision = self.structure_seen();
         if let Some(host) = self.shift_host.clone() {
+            let has_peers = !lock_unpoison(&host.roster).peers.is_empty();
+            let precomputed = if has_peers {
+                let (json, digest) = serialize_and_hash_room_tx(&patch)?;
+                (digest, Some(json))
+            } else {
+                (fingerprint_room_tx(&patch)?, None)
+            };
+            if self.pending_structure.swap(true, Ordering::AcqRel) {
+                return Err("正在等待宿主确认上一项结构操作".into());
+            }
+            *lock_unpoison(&self.room_tx_pending) = Some((id, phase, patch.clone()));
+            let revision = self.structure_seen();
             let site = self.site;
             let pending = self.room_tx_pending.clone();
             spawn_collecting_thread(move || {
-                if let Err(reason) =
-                    host.validate_and_commit_room_tx(site, id, phase, revision, patch, None)
-                {
+                if let Err(reason) = host.validate_and_commit_room_tx_cached(
+                    site,
+                    id,
+                    phase,
+                    revision,
+                    patch,
+                    None,
+                    Some(precomputed),
+                ) {
                     reject_pending_room_tx(&host.events, &pending, id, phase, reason);
                 }
             });
             return Ok(());
         }
-        let msg = Msg::RoomTxRequest {
-            site: self.site,
+        let revision = self.structure_seen();
+        let line = encode_room_tx_request_line_bounded(
+            self.site,
             id,
             phase,
             revision,
-            patch,
-        };
+            &patch,
+            MAX_PLAIN_LINE - 1024,
+        )?;
+        if self.pending_structure.swap(true, Ordering::AcqRel) {
+            return Err("正在等待宿主确认上一项结构操作".into());
+        }
+        *lock_unpoison(&self.room_tx_pending) = Some((id, phase, patch));
         if self
             .cmd
-            .send(Cmd::GuestStructure(
+            .send(Cmd::GuestStructureLine(
                 self.connection_generation.load(Ordering::Acquire),
-                msg,
+                line,
             ))
             .is_err()
         {
@@ -3947,5 +4232,166 @@ mod shift_journal_tests {
         assert_eq!(host.app_overlay_rev.load(Ordering::Acquire), rev_before + 1);
         assert!(!host.has_live_cached_overlay_fast());
         host_net.shutdown();
+    }
+
+    #[test]
+    fn bounded_sha256_writer_matches_serde_to_vec_and_enforces_exact_wire_limits() {
+        use std::io::Write as _;
+        use sheetcore::sync::MAX_ROOM_TX_WIRE_JSON_BYTES;
+
+        // 1. Direct exact-boundary streaming test at MAX_ROOM_TX_WIRE_JSON_BYTES & +1!
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut ok_writer = BoundedSha256Writer::new(MAX_ROOM_TX_WIRE_JSON_BYTES);
+        let mut ref_hasher = Sha256::new();
+        let mut remaining = MAX_ROOM_TX_WIRE_JSON_BYTES;
+        while remaining > 0 {
+            let take = remaining.min(chunk.len());
+            ok_writer.write_all(&chunk[..take]).unwrap();
+            ref_hasher.update(&chunk[..take]);
+            remaining -= take;
+        }
+        assert!(!ok_writer.overflowed);
+        assert_eq!(ok_writer.written, MAX_ROOM_TX_WIRE_JSON_BYTES);
+        let mut expected_exact = [0u8; 32];
+        expected_exact.copy_from_slice(&ref_hasher.finalize());
+        assert_eq!(ok_writer.finish(), expected_exact);
+
+        let mut fail_writer = BoundedSha256Writer::new(MAX_ROOM_TX_WIRE_JSON_BYTES);
+        let mut rem2 = MAX_ROOM_TX_WIRE_JSON_BYTES;
+        while rem2 > 0 {
+            let take = rem2.min(chunk.len());
+            fail_writer.write_all(&chunk[..take]).unwrap();
+            rem2 -= take;
+        }
+        assert!(fail_writer.write_all(&[b'y']).is_err());
+        assert!(fail_writer.overflowed);
+
+        // 2. Bit-for-bit parity vs serde_json::to_vec across small & multi-block RoomTxPatch payloads.
+        let mut big_names = Vec::new();
+        for i in 0..300u32 {
+            big_names.push((
+                format!("Range_{i:04}"),
+                None,
+                format!("Sheet1!$A${}:$Z${} /* 中文摘要测试 #{i} */", i + 1, i + 100),
+            ));
+        }
+        let patches: Vec<RoomTxPatch> = vec![
+            RoomTxPatch::DefinedNames(sheetcore::tx::DefinedNamesPatch {
+                sheet_names: vec![(0, "Sheet1".into())],
+                before: Vec::new(),
+                after: big_names,
+            }),
+            RoomTxPatch::DeleteRowIntervals(
+                sheetcore::room_tx::DeleteRowIntervalsPatch::prepare(
+                    &{
+                        let mut wb = sheetcore::Workbook::new_blank();
+                        for r in 0..40u32 {
+                            wb.sheets[0].set(
+                                r,
+                                0,
+                                sheetcore::Cell {
+                                    value: sheetcore::Value::Number(r as f64),
+                                    formula: None,
+                                },
+                            );
+                        }
+                        wb
+                    },
+                    0,
+                    vec![(2, 3), (10, 12), (25, 25)],
+                    None,
+                )
+                .unwrap(),
+            ),
+        ];
+
+        for patch in &patches {
+            let vec_bytes = serde_json::to_vec(patch).unwrap();
+            assert!(
+                vec_bytes.len() > 4096 || matches!(patch, RoomTxPatch::DeleteRowIntervals(_)),
+                "exercise multi-4KiB buffer flushes"
+            );
+            let expected_digest = sha256_bytes(&vec_bytes);
+            assert_eq!(fingerprint_room_tx(patch).unwrap(), expected_digest);
+
+            let (cached_json, cached_digest) = serialize_and_hash_room_tx(patch).unwrap();
+            assert_eq!(cached_json.as_bytes(), vec_bytes.as_slice());
+            assert_eq!(cached_digest, expected_digest);
+
+            // Exact boundary accept (`limit == len`) and reject (`limit == len - 1`).
+            assert_eq!(
+                fingerprint_bounded_json(patch, vec_bytes.len(), "too big").unwrap(),
+                expected_digest
+            );
+            assert_eq!(
+                fingerprint_bounded_json(patch, vec_bytes.len() - 1, "too big").unwrap_err(),
+                "too big"
+            );
+            assert_eq!(
+                serialize_and_hash_bounded_json(patch, vec_bytes.len(), "too big").unwrap(),
+                (cached_json, expected_digest)
+            );
+            assert_eq!(
+                serialize_and_hash_bounded_json(patch, vec_bytes.len() - 1, "too big").unwrap_err(),
+                "too big"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_encoded_room_tx_wire_lines_are_bit_identical_to_serde_msg() {
+        let patch = Arc::new(RoomTxPatch::DefinedNames(
+            sheetcore::tx::DefinedNamesPatch {
+                sheet_names: vec![(0, "Sheet1".into()), (1, "汇总表".into())],
+                before: Vec::new(),
+                after: vec![("TaxRate".into(), Some(0), "\"含引号与\\反斜杠\"".into())],
+            },
+        ));
+        let (patch_json, _) = serialize_and_hash_room_tx(&patch).unwrap();
+
+        for phase in [CellShiftPhase::Forward, CellShiftPhase::Undo, CellShiftPhase::Redo] {
+            let req_expected = serde_json::to_string(&Msg::RoomTxRequest {
+                site: 7,
+                id: 42,
+                phase,
+                revision: 13,
+                patch: patch.clone(),
+            })
+            .unwrap();
+            let req_fast = encode_room_tx_request_line_bounded(
+                7,
+                42,
+                phase,
+                13,
+                &patch,
+                patch_json.len(),
+            )
+            .unwrap();
+            assert_eq!(req_fast, req_expected, "RoomTxRequest mismatch for {phase:?}");
+            assert!(
+                encode_room_tx_request_line_bounded(
+                    7,
+                    42,
+                    phase,
+                    13,
+                    &patch,
+                    patch_json.len() - 1,
+                )
+                .is_err(),
+                "RoomTxRequest must reject patch_len > limit"
+            );
+
+            let com_expected = serde_json::to_string(&Msg::RoomTxCommitted {
+                site: 7,
+                id: 42,
+                phase,
+                first_ts: 1001,
+                seq: 88,
+                patch: patch.clone(),
+            })
+            .unwrap();
+            let com_fast = encode_room_tx_committed_line(7, 42, phase, 1001, 88, &patch_json);
+            assert_eq!(com_fast, com_expected, "RoomTxCommitted mismatch for {phase:?}");
+        }
     }
 }

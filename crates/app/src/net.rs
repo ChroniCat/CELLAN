@@ -368,6 +368,7 @@ enum Cmd {
     Broadcast(String),
     BroadcastMsg(Msg),
     GuestStructure(u64,Msg),
+    GuestStructureLine(u64,String),
     Cells(Vec<Op>),
     SharedCells(Vec<Arc<Op>>),
     Style(Msg),
@@ -388,6 +389,14 @@ enum RoomChange {
     Cells(Vec<Op>),
     SharedCells(Vec<Arc<Op>>),
     Message(Msg),
+    RoomTxCommittedPreEncoded {
+        site: u32,
+        id: u64,
+        phase: sheetcore::sync::CellShiftPhase,
+        first_ts: u64,
+        seq: u64,
+        patch_json: String,
+    },
 }
 
 fn queue_room_change(cmd: &Sender<Cmd>, roster: &Mutex<RoomRoster>, except: Option<u32>, change: RoomChange) -> bool {
@@ -1817,6 +1826,59 @@ impl SeqLog {
     }
 }
 
+fn shift_seq_map_batch(
+    map: &mut SeqMap,
+    sheet: usize,
+    batch: &sheetcore::sync::StructuralBatch,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let last = (sheet, u32::MAX, u32::MAX);
+    let has_rows = batch.has_row_ops();
+    let has_cols = batch.has_col_ops();
+    let first_probe = if has_rows && !has_cols {
+        (sheet, batch.min_row_at().unwrap_or(0), 0)
+    } else {
+        (sheet, 0, 0)
+    };
+    if map.range(first_probe..=last).next().is_none() {
+        return;
+    }
+    let source = map.clone();
+    let mut moved = Vec::new();
+    let mut shift = |first, last| {
+        for (&key, &seq) in source.range(first..=last) {
+            map.remove_cow(&key);
+            if let Some((r, c)) = batch.map_coord(key.1, key.2) {
+                moved.push(((sheet, r, c), seq));
+            }
+        }
+    };
+    if has_rows && !has_cols {
+        shift((sheet, batch.min_row_at().unwrap_or(0), 0), last);
+    } else if !has_rows && has_cols {
+        let min_c = batch.min_col_at().unwrap_or(0);
+        if min_c == 0 {
+            shift((sheet, 0, 0), last);
+        } else {
+            let mut from = 0u32;
+            while let Some((&(_, row, _), _)) = source.range((sheet, from, 0)..=last).next() {
+                shift((sheet, row, min_c), (sheet, row, u32::MAX));
+                let Some(next) = row.checked_add(1) else {
+                    break;
+                };
+                from = next;
+            }
+        }
+    } else {
+        shift((sheet, 0, 0), last);
+    }
+    for (key, seq) in moved {
+        map.insert_cow(key, seq);
+    }
+}
+
 fn shift_seq_map(map: &mut SeqMap, sheet: usize, op: &sheetcore::structural::Structural) {
     use sheetcore::structural::Structural::*;
     let source = map.clone();
@@ -2108,6 +2170,32 @@ impl HostWatermark {
         self.record_ops_with_overlay(ops, false)
     }
 
+    /// Record ops into `op_seqs` right before `finalize_structural_barrier()` clears `op_log`.
+    fn record_ops_for_barrier<'a>(&mut self, ops: impl IntoIterator<Item = &'a Op>) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        if self.clean_since_seed_or_save {
+            self.clean_since_seed_or_save = false;
+            self.bump_overlay_rev();
+        }
+        for op in ops {
+            self.op_seqs.insert_cow((op.sheet, op.row, op.col), seq);
+        }
+        seq
+    }
+
+    fn record_style_coords_for_barrier(
+        &mut self,
+        sheet: usize,
+        coords: impl IntoIterator<Item = (u32, u32)>,
+    ) -> u64 {
+        let seq = self.bump();
+        for (r, c) in coords {
+            self.style_seqs.insert_cow((sheet, r, c), seq);
+        }
+        seq
+    }
+
     fn record_ops_with_overlay<'a>(
         &mut self,
         ops: impl IntoIterator<Item = &'a Op>,
@@ -2322,130 +2410,61 @@ impl HostWatermark {
         seq
     }
 
-    fn shift_delete_row_intervals(
+    fn shift_delete_row_intervals_batch(
         &mut self,
         sheet: usize,
-        steps_rev: &[sheetcore::structural::Structural],
+        batch: &sheetcore::sync::StructuralBatch,
     ) -> u64 {
-        self.cached_axis = None;
-        for op in steps_rev {
-            shift_seq_map(&mut self.op_seqs, sheet, op);
-            shift_seq_map(&mut self.style_seqs, sheet, op);
-            if let sheetcore::structural::Structural::DeleteRows { at, n } = *op {
-                if self.axis_rows.contains_key(&sheet) {
-                    if let Some(rm) = Arc::make_mut(&mut self.axis_rows).get_mut(&sheet) {
-                        let moved: Vec<_> = rm
-                            .extract_if(at.., |_, _| true)
-                            .filter_map(|(r, v)| (r >= at.saturating_add(n)).then_some((r - n, v)))
-                            .collect();
-                        rm.extend(moved);
-                    }
-                }
-            }
-            if !self.merges.is_empty() {
-                let merges = Arc::make_mut(&mut self.merges);
-                let mut next = std::collections::VecDeque::with_capacity(merges.len());
-                for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
-                    if msh == sheet {
-                        if let Some((nr1, nc1, nr2, nc2)) =
-                            shift_structural_merge_rect((r1, c1, r2, c2), op)
-                        {
-                            next.push_back((seq, msh, nr1, nc1, nr2, nc2, on));
-                        }
-                    } else {
-                        next.push_back((seq, msh, r1, c1, r2, c2, on));
-                    }
-                }
-                *merges = next;
-            }
-        }
-        let seq = self.bump();
-        self.log_floor_seq = seq;
-        self.meta_floor_seq = self.meta_floor_seq.max(seq);
-        self.op_log.clear();
-        self.style_log.clear();
-        Arc::make_mut(&mut self.checkpoints).clear();
-        seq
+        self.shift_structural_batch(sheet, batch);
+        self.finalize_structural_barrier()
     }
 
-    fn shift_structural_steps(
+    fn shift_structural_batch(
         &mut self,
         sheet: usize,
-        steps: &[sheetcore::structural::Structural],
+        batch: &sheetcore::sync::StructuralBatch,
     ) {
-        use sheetcore::structural::Structural as S;
+        if batch.is_empty() {
+            return;
+        }
         self.cached_axis = None;
-        for op in steps {
-            shift_seq_map(&mut self.op_seqs, sheet, op);
-            shift_seq_map(&mut self.style_seqs, sheet, op);
-            match *op {
-                S::InsertRows { at, n } => {
-                    if self.axis_rows.contains_key(&sheet)
-                        && let Some(rm) = Arc::make_mut(&mut self.axis_rows).get_mut(&sheet)
-                    {
-                        let moved: Vec<_> = rm
-                            .extract_if(at.., |_, _| true)
-                            .filter_map(|(r, v)| {
-                                let nr = r.checked_add(n)?;
-                                (nr < sheetcore::sync::MAX_ROWS).then_some((nr, v))
-                            })
-                            .collect();
-                        rm.extend(moved);
+        shift_seq_map_batch(&mut self.op_seqs, sheet, batch);
+        shift_seq_map_batch(&mut self.style_seqs, sheet, batch);
+        if batch.has_row_ops()
+            && self.axis_rows.contains_key(&sheet)
+            && let Some(rm) = Arc::make_mut(&mut self.axis_rows).get_mut(&sheet)
+        {
+            let min_r = batch.min_row_at().unwrap_or(0);
+            let moved: Vec<_> = rm
+                .extract_if(min_r.., |_, _| true)
+                .filter_map(|(r, v)| batch.map_row(r).map(|nr| (nr, v)))
+                .collect();
+            rm.extend(moved);
+        }
+        if batch.has_col_ops()
+            && self.axis_cols.contains_key(&sheet)
+            && let Some(cm) = Arc::make_mut(&mut self.axis_cols).get_mut(&sheet)
+        {
+            let min_c = batch.min_col_at().unwrap_or(0);
+            let moved: Vec<_> = cm
+                .extract_if(min_c.., |_, _| true)
+                .filter_map(|(c, v)| batch.map_col(c).map(|nc| (nc, v)))
+                .collect();
+            cm.extend(moved);
+        }
+        if !self.merges.is_empty() {
+            let merges = Arc::make_mut(&mut self.merges);
+            let mut next = std::collections::VecDeque::with_capacity(merges.len());
+            for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
+                if msh == sheet {
+                    if let Some((nr1, nc1, nr2, nc2)) = batch.map_merge_rect((r1, c1, r2, c2)) {
+                        next.push_back((seq, msh, nr1, nc1, nr2, nc2, on));
                     }
-                }
-                S::DeleteRows { at, n } => {
-                    if self.axis_rows.contains_key(&sheet)
-                        && let Some(rm) = Arc::make_mut(&mut self.axis_rows).get_mut(&sheet)
-                    {
-                        let moved: Vec<_> = rm
-                            .extract_if(at.., |_, _| true)
-                            .filter_map(|(r, v)| (r >= at.saturating_add(n)).then_some((r - n, v)))
-                            .collect();
-                        rm.extend(moved);
-                    }
-                }
-                S::InsertCols { at, n } => {
-                    if self.axis_cols.contains_key(&sheet)
-                        && let Some(cm) = Arc::make_mut(&mut self.axis_cols).get_mut(&sheet)
-                    {
-                        let moved: Vec<_> = cm
-                            .extract_if(at.., |_, _| true)
-                            .filter_map(|(c, v)| {
-                                let nc = c.checked_add(n)?;
-                                (nc < sheetcore::sync::MAX_COLS).then_some((nc, v))
-                            })
-                            .collect();
-                        cm.extend(moved);
-                    }
-                }
-                S::DeleteCols { at, n } => {
-                    if self.axis_cols.contains_key(&sheet)
-                        && let Some(cm) = Arc::make_mut(&mut self.axis_cols).get_mut(&sheet)
-                    {
-                        let moved: Vec<_> = cm
-                            .extract_if(at.., |_, _| true)
-                            .filter_map(|(c, v)| (c >= at.saturating_add(n)).then_some((c - n, v)))
-                            .collect();
-                        cm.extend(moved);
-                    }
+                } else {
+                    next.push_back((seq, msh, r1, c1, r2, c2, on));
                 }
             }
-            if !self.merges.is_empty() {
-                let merges = Arc::make_mut(&mut self.merges);
-                let mut next = std::collections::VecDeque::with_capacity(merges.len());
-                for (seq, msh, r1, c1, r2, c2, on) in merges.drain(..) {
-                    if msh == sheet {
-                        if let Some((nr1, nc1, nr2, nc2)) =
-                            shift_structural_merge_rect((r1, c1, r2, c2), op)
-                        {
-                            next.push_back((seq, msh, nr1, nc1, nr2, nc2, on));
-                        }
-                    } else {
-                        next.push_back((seq, msh, r1, c1, r2, c2, on));
-                    }
-                }
-                *merges = next;
-            }
+            *merges = next;
         }
     }
 
@@ -3024,6 +3043,40 @@ fn apply_host_thread_meta(
             Ok((SheetMetaKind::SheetTab(tab), false))
         }
         other => Ok((other, false)),
+    }
+}
+
+fn shift_host_threads_batch(
+    host_threads: &HostThreads,
+    sheet: usize,
+    batch: &sheetcore::sync::StructuralBatch,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut map = host_threads.lock().unwrap_or_else(|e| e.into_inner());
+    if map.is_empty() {
+        return;
+    }
+    let old = std::mem::take(&mut *map);
+    for ((sh, r, c), mut tc) in old {
+        if sh == sheet {
+            if let Some((nr, nc)) = batch.map_coord(r, c) {
+                match &mut tc {
+                    HostComment::Thread(thread) => {
+                        thread.r = nr;
+                        thread.c = nc;
+                    }
+                    HostComment::Note(note) => {
+                        note.r = nr;
+                        note.c = nc;
+                    }
+                }
+                map.insert((sh, nr, nc), tc);
+            }
+        } else {
+            map.insert((sh, r, c), tc);
+        }
     }
 }
 
@@ -4338,17 +4391,23 @@ fn update_host_shared_ops(
     for op in ops {
         batch_max_ts = batch_max_ts.max(op.ts);
         let key = (op.sheet, op.row, op.col);
-        let prev_winner = state_map.get(&key);
-        let wins = prev_winner.is_none_or(|v| (op.ts, op.site) > (v.ts, v.site));
-        upsert(state_map, &op);
+        let wins = state_map
+            .get(&key)
+            .is_none_or(|v| (op.ts, op.site) > (v.ts, v.site));
+        let has_formula = op.formula.is_some();
         if let Some(dmap) = delta_map.as_deref_mut() {
+            if wins {
+                state_map.insert_cow(key, Arc::clone(&op));
+            }
             upsert(dmap, &op);
+        } else if wins {
+            state_map.insert_cow(key, op);
         }
         if wins {
-            if op.formula.is_some() {
+            if has_formula {
                 fk.insert(key);
                 touched_formula = true;
-            } else if fk.remove(&key) {
+            } else if !fk.is_empty() && fk.remove(&key) {
                 touched_formula = true;
             }
         }
@@ -4389,16 +4448,25 @@ fn update_host_styles(state: &SharedStyles, delta: &SharedStyles, sheet: usize,
     let state_map = Arc::make_mut(&mut state);
     let mut delta_map = (!shared_tree).then(|| Arc::make_mut(&mut delta));
     let mut shared_by_hash: HashMap<u64, Vec<Arc<sheetcore::style::CellStyle>>> = HashMap::new();
+    let mut last_shared: Option<Arc<sheetcore::style::CellStyle>> = None;
     for (row, col, style) in items {
         let key = (sheet, *row, *col);
-        let h = sheetcore::sync::cell_style_hash(style);
-        let bucket = shared_by_hash.entry(h).or_default();
-        let shared = if let Some(found) = bucket.iter().find(|s| s.as_ref() == style) {
-            Arc::clone(found)
+        let shared = if let Some(prev) = &last_shared
+            && prev.as_ref() == style
+        {
+            Arc::clone(prev)
         } else {
-            let arc = Arc::new(style.clone());
-            bucket.push(Arc::clone(&arc));
-            arc
+            let h = sheetcore::sync::cell_style_hash(style);
+            let bucket = shared_by_hash.entry(h).or_default();
+            let resolved = if let Some(found) = bucket.iter().find(|s| s.as_ref() == style) {
+                Arc::clone(found)
+            } else {
+                let arc = Arc::new(style.clone());
+                bucket.push(Arc::clone(&arc));
+                arc
+            };
+            last_shared = Some(Arc::clone(&resolved));
+            resolved
         };
         if let Some(dmap) = delta_map.as_deref_mut() {
             state_map.insert_cow(key, Arc::clone(&shared));
@@ -4409,6 +4477,80 @@ fn update_host_styles(state: &SharedStyles, delta: &SharedStyles, sheet: usize,
     }
     drop(delta_map);
     if shared_tree {
+        *delta = Arc::clone(&state);
+    }
+}
+
+/// Apply style updates and style clears (`None`) in one pass without inserting then removing
+/// cleared keys from `state`, preserving `state`/`delta` CoW sharing whenever no styles are cleared.
+fn update_host_styles_optional(
+    state: &SharedStyles,
+    delta: &SharedStyles,
+    changes: &[(usize, u32, u32, Option<sheetcore::style::CellStyle>)],
+) {
+    if changes.is_empty() {
+        return;
+    }
+    let has_clears = changes.iter().any(|(_, _, _, st)| st.is_none());
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut delta = delta.lock().unwrap_or_else(|e| e.into_inner());
+    let shared_tree = Arc::ptr_eq(&state, &delta);
+    if shared_tree && !has_clears {
+        *delta = Default::default();
+    }
+    let state_map = Arc::make_mut(&mut state);
+    let mut delta_map = if shared_tree && !has_clears {
+        None
+    } else {
+        Some(Arc::make_mut(&mut delta))
+    };
+    let mut shared_by_hash: HashMap<u64, Vec<Arc<sheetcore::style::CellStyle>>> = HashMap::new();
+    let mut last_shared: Option<Arc<sheetcore::style::CellStyle>> = None;
+    let default_clear: Option<Arc<sheetcore::style::CellStyle>> =
+        has_clears.then(|| Arc::new(sheetcore::style::CellStyle::default_dark()));
+    for (sheet, row, col, style_opt) in changes {
+        let key = (*sheet, *row, *col);
+        match style_opt {
+            Some(style) => {
+                let shared = if let Some(prev) = &last_shared
+                    && prev.as_ref() == style
+                {
+                    Arc::clone(prev)
+                } else {
+                    let h = sheetcore::sync::cell_style_hash(style);
+                    let bucket = shared_by_hash.entry(h).or_default();
+                    let resolved = if let Some(found) = bucket.iter().find(|s| s.as_ref() == style)
+                    {
+                        Arc::clone(found)
+                    } else {
+                        let arc = Arc::new(style.clone());
+                        bucket.push(Arc::clone(&arc));
+                        arc
+                    };
+                    last_shared = Some(Arc::clone(&resolved));
+                    resolved
+                };
+                if let Some(dmap) = delta_map.as_deref_mut() {
+                    state_map.insert_cow(key, Arc::clone(&shared));
+                    dmap.insert_cow(key, shared);
+                } else {
+                    state_map.insert_cow(key, shared);
+                }
+            }
+            None => {
+                if state_map.get(&key).is_some() {
+                    state_map.remove_cow(&key);
+                }
+                if let (Some(dmap), Some(clear_marker)) =
+                    (delta_map.as_deref_mut(), default_clear.as_ref())
+                {
+                    dmap.insert_cow(key, Arc::clone(clear_marker));
+                }
+            }
+        }
+    }
+    drop(delta_map);
+    if shared_tree && !has_clears {
         *delta = Arc::clone(&state);
     }
 }
@@ -4451,6 +4593,209 @@ fn shift_structural_merge_rect(
     op: &sheetcore::structural::Structural,
 ) -> Option<(u32, u32, u32, u32)> {
     op.shift_merge_rect(rect)
+}
+
+fn shift_delta_merges_batch(
+    delta_merges: &Mutex<DeltaMergeLog>,
+    sheet: usize,
+    batch: &sheetcore::sync::StructuralBatch,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut dm = delta_merges.lock().unwrap_or_else(|e| e.into_inner());
+    if dm.is_empty() {
+        return;
+    }
+    let mut next = DeltaMergeLog::with_capacity(dm.len());
+    for (msh, r1, c1, r2, c2, on) in dm.drain(..) {
+        if msh == sheet {
+            if let Some((nr1, nc1, nr2, nc2)) = batch.map_merge_rect((r1, c1, r2, c2)) {
+                next.push_back((msh, nr1, nc1, nr2, nc2, on));
+            }
+        } else {
+            next.push_back((msh, r1, c1, r2, c2, on));
+        }
+    }
+    *dm = next;
+}
+
+fn shift_grid_batch<V>(
+    grid: &SharedGrid<V>,
+    sheet: usize,
+    batch: &sheetcore::sync::StructuralBatch,
+    mut relocate: impl FnMut(&mut Arc<V>, u32, u32),
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut root = grid.lock().unwrap_or_else(|e| e.into_inner());
+    let last = (sheet, u32::MAX, u32::MAX);
+    let has_rows = batch.has_row_ops();
+    let has_cols = batch.has_col_ops();
+    let first_probe = if has_rows && !has_cols {
+        (sheet, batch.min_row_at().unwrap_or(0), 0)
+    } else {
+        (sheet, 0, 0)
+    };
+    if root.range(first_probe..=last).next().is_none() {
+        return;
+    }
+    let source = root.clone();
+    let target = Arc::make_mut(&mut root);
+    let mut moved = Vec::new();
+    let mut shift = |first, last| {
+        for (&key, value) in source.range(first..=last) {
+            target.remove_cow(&key);
+            if let Some((r, c)) = batch.map_coord(key.1, key.2) {
+                let mut value = value.clone();
+                relocate(&mut value, r, c);
+                moved.push(((sheet, r, c), value));
+            }
+        }
+    };
+    if has_rows && !has_cols {
+        shift((sheet, batch.min_row_at().unwrap_or(0), 0), last);
+    } else if !has_rows && has_cols {
+        let min_c = batch.min_col_at().unwrap_or(0);
+        if min_c == 0 {
+            shift((sheet, 0, 0), last);
+        } else {
+            let mut from = 0u32;
+            while let Some((&(_, row, _), _)) = source.range((sheet, from, 0)..=last).next() {
+                shift((sheet, row, min_c), (sheet, row, u32::MAX));
+                let Some(next) = row.checked_add(1) else {
+                    break;
+                };
+                from = next;
+            }
+        }
+    } else {
+        shift((sheet, 0, 0), last);
+    }
+    for (key, value) in moved {
+        target.insert_cow(key, value);
+    }
+}
+
+fn materialize_shared_baseline(baseline: &SharedBaseline) {
+    let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(base_arc) = base_guard.as_mut()
+        && base_arc.has_pending_structural()
+    {
+        Arc::make_mut(base_arc).materialize();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shift_state_batch(
+    baseline: &SharedBaseline,
+    formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
+    state: &SharedGrid<Op>,
+    delta_ops: &SharedGrid<Op>,
+    base_hash: &Arc<Mutex<String>>,
+    styles: &SharedStyles,
+    delta_styles: &SharedStyles,
+    locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
+    cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
+    names: &[String],
+    sheet: usize,
+    batch: &sheetcore::sync::StructuralBatch,
+) {
+    base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if batch.is_empty() {
+        return;
+    }
+    let biff8 = {
+        let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(base_arc) = base_guard.as_mut() {
+            Arc::make_mut(base_arc).shift_structural_batch(sheet, batch);
+        }
+        base_guard.as_ref().is_some_and(|base| base.biff8)
+    };
+    let active_formulas: Vec<(usize, u32, u32)> = {
+        let mut fk = formula_keys.lock().unwrap_or_else(|e| e.into_inner());
+        batch.shift_coord_set(&mut fk, sheet);
+        fk.iter().copied().collect()
+    };
+    let shared_ops = {
+        let s = lock_unpoison(state);
+        let mut d = lock_unpoison(delta_ops);
+        let eq = Arc::ptr_eq(&s, &d);
+        if eq {
+            *d = Default::default();
+        }
+        eq
+    };
+    let op_grids: &[&SharedGrid<Op>] = if shared_ops { &[state] } else { &[state, delta_ops] };
+    for &cells in op_grids {
+        shift_grid_batch(cells, sheet, batch, |value, row, col| {
+            let cell = Arc::make_mut(value);
+            cell.row = row;
+            cell.col = col;
+        });
+        if !active_formulas.is_empty()
+            && let Some(target_name) = names.get(sheet)
+        {
+            let mut grid = cells.lock().unwrap_or_else(|e| e.into_inner());
+            let mut updates = Vec::new();
+            for &key in &active_formulas {
+                if let Some(cell) = grid.get(&key)
+                    && let Some(own_name) = names.get(cell.sheet)
+                    && let Some(formula) = cell.formula.as_deref()
+                    && let Some(rewritten) =
+                        batch.rewrite_formula(formula, own_name, target_name, biff8)
+                {
+                    let mut changed = (**cell).clone();
+                    changed.formula = Some(Arc::from(rewritten));
+                    updates.push((key, Arc::new(changed)));
+                }
+            }
+            if !updates.is_empty() {
+                let target = Arc::make_mut(&mut grid);
+                for (key, changed) in updates {
+                    target.insert_cow(key, changed);
+                }
+            }
+        }
+    }
+    if shared_ops {
+        let s = lock_unpoison(state);
+        *lock_unpoison(delta_ops) = Arc::clone(&s);
+    }
+    let shared_styles = {
+        let s = lock_unpoison(styles);
+        let mut d = lock_unpoison(delta_styles);
+        let eq = Arc::ptr_eq(&s, &d);
+        if eq {
+            *d = Default::default();
+        }
+        eq
+    };
+    if shared_styles {
+        shift_grid_batch(styles, sheet, batch, |_, _, _| {});
+        let s = lock_unpoison(styles);
+        *lock_unpoison(delta_styles) = Arc::clone(&s);
+    } else {
+        for styles in [styles, delta_styles] {
+            shift_grid_batch(styles, sheet, batch, |_, _, _| {});
+        }
+    }
+    locks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shift_structural_batch(sheet, batch);
+    {
+        let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        for cur in cm.values_mut() {
+            if cur.sheet == sheet
+                && let Some((nr, nc)) = batch.map_coord(cur.row, cur.col)
+            {
+                cur.row = nr;
+                cur.col = nc;
+            }
+        }
+    }
 }
 
 fn shift_delta_merges(
@@ -4676,25 +5021,23 @@ fn host_structural_tail_overflow(
 
     // 2. Baseline workbook cells & explicit styles (respecting live blank overwrites)
     if let Some(base) = lock_unpoison(baseline).as_ref()
-        && let Some(sh) = base.sheets.get(sheet)
+        && sheet < base.sheet_count()
     {
         let rect = if is_row {
             (first, 0, last_row, last_col)
         } else {
             (0, first, last_row, last_col)
         };
-        for (k, cell) in sh.iter_rect(rect) {
+        let cell_overflow = base.any_cell_in_rect(sheet, rect, |row, col, cell| {
             if cell.is_blank() {
-                continue;
+                return false;
             }
             let cleared = state_guard
-                .get(&(sheet, k.row, k.col))
+                .get(&(sheet, row, col))
                 .is_some_and(|op| matches!(op.value, ValueWire::Empty) && op.formula.is_none());
-            if !cleared {
-                return overflow();
-            }
-        }
-        if sh.styles.iter_rect(rect).next().is_some() {
+            !cleared
+        });
+        if cell_overflow || base.has_any_style_in_rect(sheet, rect) {
             return overflow();
         }
     }
@@ -5828,7 +6171,7 @@ fn stream_snapshot_styles(
             let mut id_to_pal: HashMap<u16, u16> = HashMap::new();
             let mut items: Vec<(usize, u32, u32, u16)> =
                 Vec::with_capacity(chunk_limit.min(4096));
-            for (si, sh) in base.sheets.iter().enumerate() {
+            for si in 0..base.sheet_count() {
                 let sheet_has_overlay = overlay_nonempty
                     && overlay
                         .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
@@ -5836,22 +6179,26 @@ fn stream_snapshot_styles(
                         .is_some();
                 // Preserve explicit `sid == 0` entries as well: `sh.styles` only stores `0` when
                 // masking a row/column default style (e.g. an unbolded cell inside a bold column).
-                for (pos, &id) in sh.styles.iter() {
-                    if sheet_has_overlay && overlay.get(&(si, pos.row, pos.col)).is_some() {
-                        continue;
+                let ok = base.for_each_sheet_style_try(si, |row, col, id| {
+                    if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                        return true;
                     }
                     let pal_idx = *id_to_pal.entry(id).or_insert_with(|| {
                         let idx = palette.len() as u16;
                         palette.push(base.styles.get(id).clone());
                         idx
                     });
-                    items.push((si, pos.row, pos.col, pal_idx));
+                    items.push((si, row, col, pal_idx));
                     if items.len() >= chunk_limit {
                         id_to_pal.clear();
                         if !emit_style_palette_snapshot_chunk(&mut palette, &mut items, compact_v3, tx) {
                             return false;
                         }
                     }
+                    true
+                });
+                if !ok {
+                    return false;
                 }
             }
             if !emit_style_palette_snapshot_chunk(&mut palette, &mut items, compact_v3, tx) {
@@ -5873,23 +6220,27 @@ fn stream_snapshot_styles(
     let mut buf: Vec<(usize, u32, u32, sheetcore::style::CellStyle)> =
         Vec::with_capacity(SNAPSHOT_STYLE_CHUNK);
     if let Some(base) = baseline {
-        for (si, sh) in base.sheets.iter().enumerate() {
+        for si in 0..base.sheet_count() {
             let sheet_has_overlay = overlay_nonempty
                 && overlay
                     .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
                     .next()
                     .is_some();
-            for (pos, &id) in sh.styles.iter() {
-                if sheet_has_overlay && overlay.get(&(si, pos.row, pos.col)).is_some() {
-                    continue;
+            let ok = base.for_each_sheet_style_try(si, |row, col, id| {
+                if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                    return true;
                 }
-                buf.push((si, pos.row, pos.col, base.styles.get(id).clone()));
+                buf.push((si, row, col, base.styles.get(id).clone()));
                 if buf.len() >= SNAPSHOT_STYLE_CHUNK {
                     if !emit_style_snapshot_chunk(&buf, false, false, tx) {
                         return false;
                     }
                     buf.clear();
                 }
+                true
+            });
+            if !ok {
+                return false;
             }
         }
     }
@@ -5954,20 +6305,20 @@ fn stream_snapshot_ops(
     if let Some(base) = baseline {
         let mut chunk: Vec<Op> = Vec::with_capacity(chunk_cap.min(4096));
         let mut bytes = 0usize;
-        for (si, sh) in base.sheets.iter().enumerate() {
+        for si in 0..base.sheet_count() {
             let sheet_has_overlay = overlay_nonempty
                 && overlay
                     .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
                     .next()
                     .is_some();
-            for (pos, cell) in sh.iter() {
-                if sheet_has_overlay && overlay.get(&(si, pos.row, pos.col)).is_some() {
-                    continue;
+            let ok = base.for_each_sheet_cell_try(si, |row, col, cell| {
+                if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                    return true;
                 }
                 let op = Op {
                     sheet: si,
-                    row: pos.row,
-                    col: pos.col,
+                    row,
+                    col,
                     value: (&cell.value).into(),
                     formula: cell.formula.clone(),
                     ts: 1,
@@ -5984,6 +6335,10 @@ fn stream_snapshot_ops(
                 }
                 bytes += size;
                 chunk.push(op);
+                true
+            });
+            if !ok {
+                return false;
             }
         }
         if !flush_owned(&chunk) {
@@ -6375,7 +6730,7 @@ impl Net {
             *hb.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(base));
         }
         let mut seed_max_ts = 1u64;
-        if peer.cells.is_empty() {
+        if peer.cells.iter().next().is_none() {
             let empty_ops: Arc<Grid<Op>> = Default::default();
             if let Some(st) = &self.state {
                 *st.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&empty_ops);
@@ -7069,6 +7424,7 @@ impl Net {
                                     t0: std::time::Instant| {
                 for attempt in 0..3 {
                     let axis_snap = wm.lock().unwrap_or_else(|e| e.into_inner()).axis_styles_snapshot();
+                    materialize_shared_baseline(baseline);
                     let current = RoomGrids::capture(baseline, axis_snap, state, delta, styles, delta_styles);
                     let next = current.apply(&batch);
                     let _order = order.lock().unwrap_or_else(|e| e.into_inner());
@@ -9159,7 +9515,10 @@ fn host_initialized(
                         let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
                         broadcast_msg_to(&senders, &msg);
                     }
-                    Cmd::GuestStructure(..) | Cmd::Sort(..) | Cmd::PumpUpdate => {
+                    Cmd::GuestStructure(..)
+                    | Cmd::GuestStructureLine(..)
+                    | Cmd::Sort(..)
+                    | Cmd::PumpUpdate => {
                         unreachable!("guest command on host")
                     }
                     Cmd::Style(_) => unreachable!("client style dispatch is guest-only"),
@@ -9182,6 +9541,23 @@ fn host_initialized(
                             }
                             RoomChange::SharedCells(ops) => {
                                 shared_cell_frames_to_peers(&ops, &peers);
+                            }
+                            RoomChange::RoomTxCommittedPreEncoded {
+                                site,
+                                id,
+                                phase,
+                                first_ts,
+                                seq,
+                                patch_json,
+                            } => {
+                                send(cell_shift::encode_room_tx_committed_line(
+                                    site,
+                                    id,
+                                    phase,
+                                    first_ts,
+                                    seq,
+                                    &patch_json,
+                                ));
                             }
                             RoomChange::Message(msg) => match &msg {
                                 Msg::Watermark { .. } | Msg::CursorMsg(_) => {
@@ -10668,6 +11044,7 @@ fn host_initialized(
                                 let batch = Arc::new(batch);
                                 for attempt in 0..3 {
                                     let axis_snap = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).axis_styles_snapshot();
+                                    materialize_shared_baseline(&host_baseline);
                                     let current = RoomGrids::capture(&host_baseline,axis_snap,&state,&delta_ops,&styles,&delta_styles);
                                     let next = current.apply(&batch);
                                     let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
@@ -10719,6 +11096,7 @@ fn host_initialized(
                                 if plan.site != site { break; }
                                 let (r1,c1,r2,c2) = plan.region;
                                 let axis_snap = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).axis_styles_snapshot();
+                                materialize_shared_baseline(&host_baseline);
                                 let current = RoomGrids::capture(&host_baseline,axis_snap,&state,&delta_ops,&styles,&delta_styles);
                                 let same_frame = structs.lock().unwrap_or_else(|e| e.into_inner()).since_iter(plan.structural_revision)
                                     .is_some_and(|mut later| later.all(|(s,_)| *s != plan.sheet));
@@ -12630,6 +13008,18 @@ fn join_session(
                                 && let (Some(gs), Some(w)) = (session.as_mut(), writer.as_mut()) {
                                 let result = gs.write_plain(w, &serde_json::to_string(&msg).unwrap());
                                 if result.is_err() { let _ = w.get_ref().shutdown(std::net::Shutdown::Both); }
+                            }
+                        }
+                        Cmd::GuestStructureLine(generation, line) => {
+                            let mut session = send_sess.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                            if writer_generation.load(Ordering::Acquire) == generation
+                                && let (Some(gs), Some(w)) = (session.as_mut(), writer.as_mut())
+                            {
+                                let result = gs.write_plain(w, &line);
+                                if result.is_err() {
+                                    let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
+                                }
                             }
                         }
                         Cmd::Deliver(_, _) => unreachable!("room dispatch is host-only"),
@@ -18776,6 +19166,253 @@ mod integrity_tests {
             collected_after >= collected_before + 6,
             "shared audit sync tx worker must run per-job heap collection after every job"
         );
+    }
+
+    #[test]
+    fn host_state_and_delta_ops_share_cow_grid_with_nonempty_baseline_workbook() {
+        let _env = crate::test_env::TestEnv::new("host-state-delta-share-nonempty");
+        let (host, _) = host_for_test(1, "Host", "Doc", "pw");
+        let mut wb = sheetcore::Workbook::new_blank();
+        for r in 0..50u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(r as f64),
+                    formula: None,
+                },
+            );
+        }
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        host.broadcast_ops(vec![Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: sheetcore::sync::ValueWire::Number(999.0),
+            formula: None,
+            ts: 2,
+            site: 1,
+        }]);
+        let st = lock_unpoison(host.state.as_ref().unwrap());
+        let dt = lock_unpoison(host.delta_ops.as_ref().unwrap());
+        assert!(
+            Arc::ptr_eq(&st, &dt),
+            "host state and delta_ops must share one CoW Grid<Op> even when baseline workbook is non-empty"
+        );
+        assert_eq!(
+            st.get(&(0, 0, 0)).map(|o| &o.value),
+            Some(&sheetcore::sync::ValueWire::Number(999.0))
+        );
+        host.shutdown();
+    }
+
+    #[test]
+    fn host_lazy_baseline_snapshot_stream_and_tail_overflow_match_after_batch_shifts() {
+        use sheetcore::structural::Structural as S;
+        use sheetcore::sync::{MAX_ROWS, StructuralBatch, ValueWire};
+
+        let _env = crate::test_env::TestEnv::new("host-lazy-baseline-snapshot");
+        let (host, _) = host_for_test(1, "Host", "Doc", "pw");
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].name = "Main".into();
+        wb.sheets.push(sheetcore::Sheet::new("Ref"));
+        let mut bold = sheetcore::style::CellStyle::default();
+        bold.bold = true;
+        let bold_id = wb.styles.intern(bold.clone());
+
+        for r in 0..160u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number((r + 1) as f64),
+                    formula: None,
+                },
+            );
+            if r % 4 == 0 {
+                wb.sheets[0].set_style(r, 0, bold_id);
+            }
+        }
+        wb.sheets[0].set(
+            MAX_ROWS - 4,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(777.0),
+                formula: None,
+            },
+        );
+        wb.sheets[1].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(0.0),
+                formula: Some(Arc::from("=SUM(Main!A1:A160)")),
+            },
+        );
+
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+
+        // Apply K=50 disjoint row deletions + InsertRows(2) via single-pass shift_state_batch.
+        let intervals: Vec<(u32, u32)> = (0..50u32).map(|k| (k * 3 + 1, k * 3 + 1)).collect();
+        let del_batch = StructuralBatch::from_delete_row_intervals(&intervals);
+        let ins_batch = StructuralBatch::from_structural(&S::InsertRows { at: 0, n: 2 });
+        let names = vec!["Main".to_string(), "Ref".to_string()];
+
+        for batch in [&del_batch, &ins_batch] {
+            shift_state_batch(
+                host.host_baseline.as_ref().unwrap(),
+                host.formula_keys.as_ref().unwrap(),
+                host.state.as_ref().unwrap(),
+                host.delta_ops.as_ref().unwrap(),
+                host.host_base_hash.as_ref().unwrap(),
+                host.host_styles.as_ref().unwrap(),
+                host.delta_styles.as_ref().unwrap(),
+                host.host_locks.as_ref().unwrap(),
+                host.host_cursors.as_ref().unwrap(),
+                &names,
+                0,
+                batch,
+            );
+        }
+
+        // Baseline must STILL be lazy (not eagerly materialized)!
+        let base_arc = lock_unpoison(host.host_baseline.as_ref().unwrap())
+            .clone()
+            .unwrap();
+        assert!(base_arc.has_pending_structural());
+
+        // Single-cell reads through lazy host_baseline:
+        // Newly inserted rows 0..2 are empty; old row 0 (val=1.0, bold) moved to row 2!
+        assert!(latest_cell_op(host.host_baseline.as_ref(), host.state.as_ref().unwrap(), 0, 0, 0).is_none());
+        assert_eq!(
+            latest_cell_op(host.host_baseline.as_ref(), host.state.as_ref().unwrap(), 0, 2, 0)
+                .map(|o| o.value),
+            Some(ValueWire::Number(1.0))
+        );
+        assert_eq!(
+            latest_cell_style(
+                host.host_baseline.as_ref(),
+                None,
+                host.host_styles.as_ref().unwrap(),
+                host.delta_styles.as_ref(),
+                0,
+                2,
+                0,
+            ),
+            Some(bold.clone())
+        );
+        // Cross-sheet formula on Ref!A1 must reflect -50 deleted rows and +2 inserted rows (=SUM(Main!A3:A112)).
+        assert_eq!(
+            latest_cell_op(host.host_baseline.as_ref(), host.state.as_ref().unwrap(), 1, 0, 0)
+                .and_then(|o| o.formula),
+            Some(Arc::from("=SUM(Main!A3:A112)"))
+        );
+
+        // Tail overflow check against lazy host_baseline:
+        // Original row MAX_ROWS-4 shifted up by 50 (to MAX_ROWS-54) then down by 2 (to MAX_ROWS-52).
+        // Inserting 51 rows fits (MAX_ROWS-52 + 51 = MAX_ROWS-1 < MAX_ROWS); inserting 52 overflows!
+        assert!(
+            host_structural_tail_overflow(
+                host.host_baseline.as_ref().unwrap(),
+                host.state.as_ref().unwrap(),
+                host.host_styles.as_ref().unwrap(),
+                host.delta_merges.as_ref().unwrap(),
+                host.host_threads.as_ref().unwrap(),
+                host.host_watermark.as_ref().unwrap(),
+                0,
+                &S::InsertRows { at: 0, n: 51 },
+            )
+            .is_none()
+        );
+        assert!(
+            host_structural_tail_overflow(
+                host.host_baseline.as_ref().unwrap(),
+                host.state.as_ref().unwrap(),
+                host.host_styles.as_ref().unwrap(),
+                host.delta_merges.as_ref().unwrap(),
+                host.host_threads.as_ref().unwrap(),
+                host.host_watermark.as_ref().unwrap(),
+                0,
+                &S::InsertRows { at: 0, n: 52 },
+            )
+            .is_some()
+        );
+
+        // Streamed snapshot (styles + ops) from lazy baseline must match materialized baseline 100%!
+        let mut materialized = (*base_arc).clone();
+        materialized.materialize();
+        assert!(!materialized.has_pending_structural());
+
+        let collect_ops = |base: &BaselineBook| -> BTreeMap<(usize, u32, u32), (ValueWire, Option<Arc<str>>)> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<IntroFrame>(256);
+            let empty_overlay: Grid<Op> = Default::default();
+            assert!(stream_snapshot_ops(Some(base), &empty_overlay, false, &tx));
+            drop(tx);
+            let mut out = BTreeMap::new();
+            for frame in rx {
+                let IntroFrame::Line(line) = frame else { panic!("expected json line") };
+                let Msg::SnapshotChunk { ops, .. } = serde_json::from_str(&line).unwrap() else {
+                    panic!("expected SnapshotChunk");
+                };
+                for op in ops {
+                    out.insert((op.sheet, op.row, op.col), (op.value, op.formula));
+                }
+            }
+            out
+        };
+        let collect_styles = |base: &BaselineBook| -> BTreeMap<(usize, u32, u32), sheetcore::style::CellStyle> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<IntroFrame>(256);
+            let empty_overlay: Grid<sheetcore::style::CellStyle> = Default::default();
+            assert!(stream_snapshot_styles(Some(base), &empty_overlay, true, false, &tx));
+            drop(tx);
+            let mut out = BTreeMap::new();
+            for frame in rx {
+                let IntroFrame::Line(line) = frame else { panic!("expected json line") };
+                let Msg::StylePaletteSnapshot { palette, items, .. } =
+                    serde_json::from_str(&line).unwrap()
+                else {
+                    panic!("expected StylePaletteSnapshot");
+                };
+                for (si, r, c, pidx) in items {
+                    out.insert((si, r, c), palette[pidx as usize].clone());
+                }
+            }
+            out
+        };
+
+        assert_eq!(collect_ops(&base_arc), collect_ops(&materialized));
+        assert_eq!(collect_styles(&base_arc), collect_styles(&materialized));
+        host.shutdown();
     }
 }
 
