@@ -4036,6 +4036,84 @@ impl StagingDir {
     }
 }
 
+const SWEEP_THROTTLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+const SWEEP_THROTTLE_MAX_ENTRIES: usize = 256;
+
+static SWEEP_THROTTLE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn sweep_throttle_key(dir: &Path, name: &str) -> (String, String) {
+    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| {
+        if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(dir))
+                .unwrap_or_else(|_| dir.to_path_buf())
+        }
+    });
+    let mut dir_s = resolved.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = dir_s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| dir_s.strip_prefix(r"\\?\unc\"))
+    {
+        dir_s = format!(r"\\{stripped}");
+    } else if let Some(stripped) = dir_s.strip_prefix(r"\\?\") {
+        dir_s = stripped.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        (dir_s.to_ascii_lowercase(), name.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        (dir_s, name.to_owned())
+    }
+}
+
+fn invalidate_sweep_throttle(dir: &Path, name: &str) {
+    let key = sweep_throttle_key(dir, name);
+    SWEEP_THROTTLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+fn sweep_stale_saving_files_throttled(
+    dir: &Path,
+    name: &str,
+    keep_active: Option<&Path>,
+    force: bool,
+) -> bool {
+    let key = sweep_throttle_key(dir, name);
+    let now = std::time::Instant::now();
+    {
+        let mut map = SWEEP_THROTTLE.lock().unwrap_or_else(|e| e.into_inner());
+        if !force
+            && map
+                .get(&key)
+                .is_some_and(|last| now.saturating_duration_since(*last) < SWEEP_THROTTLE_INTERVAL)
+        {
+            return false;
+        }
+        if map.len() >= SWEEP_THROTTLE_MAX_ENTRIES && !map.contains_key(&key) {
+            map.retain(|_, last| now.saturating_duration_since(*last) < SWEEP_THROTTLE_INTERVAL);
+            if map.len() >= SWEEP_THROTTLE_MAX_ENTRIES
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, last)| **last)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, now);
+    }
+    sweep_stale_saving_files(dir, name, keep_active);
+    true
+}
+
 /// 清理同目录下因异常中断残留的临时文件/目录（绝不触碰活跃保存任务正在使用的暂存目录）。
 fn sweep_stale_saving_files(dir: &Path, name: &str, keep_active: Option<&Path>) {
     let prefix = format!(".~{name}.saving-");
@@ -4157,30 +4235,84 @@ pub fn save_snapshot_to_target(target: &SaveTarget, wb: Workbook) -> Result<(Sav
 }
 
 thread_local! {
-    // All sheet jobs run inline for autosave, so nested compression sees the same policy.
+    // Propagated across bounded autosave helper closures so nested save/compression sees the same cap.
     static AUTOSAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn with_autosave_budget<T>(save: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
+fn autosave_parallelism_for_cores(cores: usize) -> usize {
+    // Allow at most 2 background-priority threads (caller + 1 BELOW_NORMAL pool helper
+    // when `parallel_budget` has free capacity) on >= 4-core machines; keep small CPUs at 1.
+    if cores >= 4 { 2 } else { 1 }
+}
+
+pub(super) fn with_autosave_flag<T>(autosave: bool, f: impl FnOnce() -> T) -> T {
+    if !autosave {
+        return f();
+    }
+    struct RestoreFlag(bool);
+    impl Drop for RestoreFlag {
         fn drop(&mut self) {
             AUTOSAVE.set(self.0);
         }
     }
-    let _restore = Restore(AUTOSAVE.replace(true));
+    let _restore = RestoreFlag(AUTOSAVE.replace(true));
+    f()
+}
+
+fn with_autosave_budget<T>(save: impl FnOnce() -> T) -> T {
+    struct Restore {
+        prev_autosave: bool,
+        #[cfg(windows)]
+        restore_normal_priority: bool,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AUTOSAVE.set(self.prev_autosave);
+            #[cfg(windows)]
+            if self.restore_normal_priority {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+                };
+                // SAFETY: `Restore` is stack-local and drops on the exact thread whose priority was lowered.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    let restore_normal_priority = {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        // Only lower normal-priority callers (e.g. direct core calls); leave threads that are
+        // already BELOW_NORMAL (such as `cellan-autosave`) or ABOVE_NORMAL untouched.
+        unsafe {
+            let thread = GetCurrentThread();
+            GetThreadPriority(thread) == THREAD_PRIORITY_NORMAL
+                && SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL) != 0
+        }
+    };
+    let _restore = Restore {
+        prev_autosave: AUTOSAVE.replace(true),
+        #[cfg(windows)]
+        restore_normal_priority,
+    };
     save()
 }
 
 fn save_parallelism(fallback: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(fallback, usize::from);
     if AUTOSAVE.get() {
-        1
+        autosave_parallelism_for_cores(cores)
     } else {
-        std::thread::available_parallelism().map_or(fallback, usize::from)
+        cores
     }
 }
 
-/// Keep XLSX compression on the save worker during automatic saves. The target
+/// Keep XLSX compression within a bounded low-priority autosave budget (<= 2
+/// BELOW_NORMAL threads on >= 4-core CPUs, 1 thread on smaller CPUs). Target
 /// checks, commit, package validation and receipt are shared with manual saves.
 pub fn save_autosave_snapshot_to_target(
     target: &SaveTarget,
@@ -4646,6 +4778,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         drop(bytes);
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
+            invalidate_sweep_throttle(dir, &name);
             return Err(e.context(format!("写入 {} 失败", path.display())));
         }
         synced_tmp = true;
@@ -4660,6 +4793,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         })();
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
+            invalidate_sweep_throttle(dir, &name);
             return Err(e.context(format!("写入 {} 失败", path.display())));
         }
         synced_tmp = true;
@@ -4699,6 +4833,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         };
         if let Err(e) = copy_res {
             let _ = std::fs::remove_file(&tmp);
+            invalidate_sweep_throttle(dir, &name);
             return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
         }
     }
@@ -4709,6 +4844,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
             .and_then(|file| sync_save_file(&file));
         if let Err(error) = sync_result {
             let _ = std::fs::remove_file(&tmp);
+            invalidate_sweep_throttle(dir, &name);
             return Err(error.context(format!("写入 {} 失败", path.display())));
         }
     }
@@ -4741,14 +4877,17 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     {
         if let Err(err) = delta::verify_note_sources(path, wb) {
             let _ = std::fs::remove_file(&tmp);
+            invalidate_sweep_throttle(dir, &name);
             return Err(err);
         }
     }
     let target_readonly = std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
     let mut occupied_by_app = false;
+    let mut had_retry = false;
     let replace_res: std::io::Result<()> = match replace_staged() {
         Ok(()) => Ok(()),
         Err(mut last_err) => {
+            had_retry = true;
             // Windows 桌面下杀毒实时扫描 (Defender)、资源管理器缩略图/索引器或云盘同步会短暂以无 FILE_SHARE_DELETE
             // 句柄读取刚写完的临时文件或原文件，引发瞬时 os error 5 / 32：带退避重试可自动化解绝大多数误报。
             if !target_readonly
@@ -4787,9 +4926,13 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         }
     };
 
-    // 无论替换成功还是失败，一律清理原目录下的 `.saving-*` 临时文件，绝不残留大体积垃圾文件
-    let _ = std::fs::remove_file(&tmp);
-    sweep_stale_saving_files(dir, &name, None);
+    // 无论替换成功还是失败，一律清理本次 `.saving-*` 临时文件；目录级历史残留扫描按目录节流，
+    // 但在替换出错、经历重试或清理本次临时文件异常时立即执行一次全量扫描。
+    let tmp_cleanup_err = std::fs::remove_file(&tmp)
+        .err()
+        .is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+    let force_sweep = replace_res.is_err() || had_retry || tmp_cleanup_err;
+    sweep_stale_saving_files_throttled(dir, &name, None, force_sweep);
 
     match replace_res {
         Ok(()) => {
@@ -4850,6 +4993,21 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     }
 }
 
+#[cfg(windows)]
+fn digest_reader_io(reader: &mut impl std::io::Read) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finalize().into())
+}
+
 /// Some shared drives permit writes but deny rename. Hold one write handle
 /// excluding every competing writer and rename across the comparison, write,
 /// verification and (if needed) rollback.
@@ -4861,10 +5019,6 @@ fn replace_locked(
     use std::io::{Seek, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt;
     let mut dst = std::fs::File::options().read(true).write(true).share_mode(1).open(path)?;
-    if binary::native::digest(path).map_err(std::io::Error::other)? != expected {
-        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
-            "原文件已被其他进程修改，请重新打开或另存副本"));
-    }
     let previous_owned;
     let backup;
     let previous = match original
@@ -4872,13 +5026,24 @@ fn replace_locked(
         .and_then(|source| source.preserved.ready_path())
     {
         Some(p) => {
+            if digest_reader_io(&mut dst)? != expected {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "原文件已被其他进程修改，请重新打开或另存副本",
+                ));
+            }
             previous_owned = p;
             previous_owned.as_path()
         }
         None => {
-            backup = retain_package(path, std::fs::File::open(path)?).map_err(std::io::Error::other)?;
+            // Read the exclusive SMB handle once to both capture a local rollback copy
+            // and verify the expected SHA-256 without opening/reading `path` twice.
+            backup = retain_package(path, &mut dst).map_err(std::io::Error::other)?;
             if backup.digest != expected {
-                return Err(std::io::Error::other("保存目标发生变化，未覆盖"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "原文件已被其他进程修改，请重新打开或另存副本",
+                ));
             }
             &backup.preserved.path
         }
@@ -4889,7 +5054,8 @@ fn replace_locked(
         let size = std::io::copy(&mut input, &mut dst)?;
         dst.set_len(size)?;
         dst.sync_all()?;
-        if binary::native::digest(path).map_err(std::io::Error::other)? != expected {
+        dst.seek(SeekFrom::Start(0))?;
+        if digest_reader_io(&mut dst)? != expected {
             return Err(std::io::Error::other("共享磁盘写入校验失败"));
         }
         Ok(())
@@ -7866,9 +8032,17 @@ mod tests {
     #[test]
     fn autosave_serializes_sheet_work_and_restores_budget() {
         let manual = save_parallelism(2);
+        let expected_autosave = autosave_parallelism_for_cores(manual);
+        assert_eq!(autosave_parallelism_for_cores(1), 1);
+        assert_eq!(autosave_parallelism_for_cores(2), 1);
+        assert_eq!(autosave_parallelism_for_cores(3), 1);
+        assert_eq!(autosave_parallelism_for_cores(4), 2);
+        assert_eq!(autosave_parallelism_for_cores(8), 2);
+        assert_eq!(autosave_parallelism_for_cores(32), 2);
         assert!(!AUTOSAVE.get());
         with_autosave_budget(|| {
-            assert_eq!(save_parallelism(2), 1);
+            assert_eq!(save_parallelism(2), expected_autosave);
+            assert!(save_parallelism(2) <= 2);
             with_autosave_budget(|| assert!(AUTOSAVE.get()));
             assert!(AUTOSAVE.get());
             std::thread::spawn(|| assert!(!AUTOSAVE.get())).join().unwrap();
@@ -7890,6 +8064,221 @@ mod tests {
         });
         assert!(!AUTOSAVE.get());
         assert_eq!(save_parallelism(2), manual);
+    }
+
+    #[test]
+    fn autosave_bounded_parallelism_uses_low_priority_helpers_and_restores_on_unwind() {
+        #[cfg(windows)]
+        let current_prio = || unsafe {
+            windows_sys::Win32::System::Threading::GetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+            )
+        };
+        #[cfg(windows)]
+        let prio_before = current_prio();
+        let manual = save_parallelism(2);
+        assert!(!AUTOSAVE.get());
+
+        // 1. Panic unwind inside `with_autosave_budget` must restore both TLS and OS thread priority.
+        let mut inside_prio = None;
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_autosave_budget(|| {
+                assert!(AUTOSAVE.get());
+                #[cfg(windows)]
+                {
+                    inside_prio = Some(current_prio());
+                }
+                panic!("simulated autosave unwind");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert!(!AUTOSAVE.get(), "AUTOSAVE TLS must restore on unwind");
+        assert_eq!(save_parallelism(2), manual);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+            };
+            if prio_before == THREAD_PRIORITY_NORMAL {
+                assert_eq!(
+                    inside_prio,
+                    Some(THREAD_PRIORITY_BELOW_NORMAL),
+                    "normal-priority autosave caller must drop to BELOW_NORMAL"
+                );
+            }
+            assert_eq!(
+                current_prio(),
+                prio_before,
+                "OS thread priority must restore after unwind"
+            );
+        }
+
+        // 2. Bounded pool workers (<= 2) during autosave all run at BELOW_NORMAL priority.
+        with_autosave_budget(|| {
+            let cap = save_parallelism(2);
+            assert!((1..=2).contains(&cap));
+            let tids = std::sync::Mutex::new(std::collections::HashSet::new());
+            let prios = std::sync::Mutex::new(Vec::<i32>::new());
+            let work = std::sync::atomic::AtomicUsize::new(0);
+            crate::formula::pool::run_parallel(cap, |_| {
+                with_autosave_flag(true, || {
+                    assert!(AUTOSAVE.get());
+                    tids.lock().unwrap().insert(std::thread::current().id());
+                    #[cfg(windows)]
+                    prios.lock().unwrap().push(current_prio());
+                    // Give helper threads a tiny window to join and claim work items.
+                    while work.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                        std::thread::yield_now();
+                    }
+                });
+            });
+            let seen = tids.into_inner().unwrap();
+            assert!(!seen.is_empty() && seen.len() <= 2, "autosave must use <= 2 threads, got {}", seen.len());
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+                for p in prios.into_inner().unwrap() {
+                    assert!(
+                        p <= THREAD_PRIORITY_BELOW_NORMAL,
+                        "autosave worker priority must be <= BELOW_NORMAL, got {p}"
+                    );
+                }
+            }
+
+            // Exercise bounded 2-thread streaming parallel deflate during autosave on a >= 2 MiB XML part.
+            let mut payload = String::from("<worksheet>");
+            for i in 0..45_000u32 {
+                use std::fmt::Write as _;
+                let _ = write!(payload, "<row r=\"{}\"><c r=\"A{}\"><v>{i}</v></c></row>", i + 1, i + 1);
+            }
+            payload.push_str("</worksheet>");
+            assert!(payload.len() >= 2 * 1024 * 1024);
+            let mut zip_buf = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let sig = fresh::write_parallel_deflate_entry_hinted(
+                &mut zip_buf,
+                "xl/worksheets/sheet1.xml",
+                2,
+                Some("worksheet"),
+                Some(payload.len() as u64),
+                None,
+                |w| {
+                    w.write_all(payload.as_bytes())?;
+                    Ok(true)
+                },
+            )
+            .unwrap()
+            .flatten()
+            .expect("autosave parallel deflate must produce valid XML signature");
+            assert_eq!(sig.1, payload.len() as u64);
+            let mut archive = zip::ZipArchive::new(zip_buf.finish().unwrap()).unwrap();
+            let mut roundtrip = String::new();
+            std::io::Read::read_to_string(
+                &mut archive.by_name("xl/worksheets/sheet1.xml").unwrap(),
+                &mut roundtrip,
+            )
+            .unwrap();
+            assert_eq!(roundtrip, payload);
+        });
+        assert!(!AUTOSAVE.get());
+
+        // 3. End-to-end multi-sheet large autosave (fresh + 2-sheet delta) exercises bounded
+        //    parallel writes and preserves exact values on reload.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bounded-parallel-autosave.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet2"));
+        for sheet in &mut wb.sheets {
+            for r in 0..33_000u32 {
+                sheet.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+                sheet.set(r, 1, Cell { value: Value::text(format!("R{r}")), formula: None });
+            }
+        }
+        let target0 = SaveTarget::new_file(&path).unwrap();
+        let (r0, mut wb) = save_autosave_snapshot_to_target(&target0, wb).unwrap();
+        r0.adopt_document(&mut wb, &path, true);
+        wb.sheets[0].set(10, 0, Cell { value: Value::Number(-111.0), formula: None });
+        wb.sheets[1].set(20, 0, Cell { value: Value::Number(-222.0), formula: None });
+        let target1 = SaveTarget::for_workbook(&wb, &path).unwrap();
+        let (r1, mut wb) = save_autosave_snapshot_to_target(&target1, wb).unwrap();
+        assert!(r1.used_cell_delta, "multi-sheet large autosave must use delta path");
+        r1.adopt_document(&mut wb, &path, true);
+        assert!(!AUTOSAVE.get());
+        let reopened = load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].value(10, 0), Value::Number(-111.0));
+        assert_eq!(reopened.sheets[1].value(20, 0), Value::Number(-222.0));
+        assert_eq!(reopened.sheets[0].value(32_999, 1), Value::text("R32999"));
+        assert_eq!(reopened.sheets[1].value(32_999, 1), Value::text("R32999"));
+    }
+
+    #[test]
+    fn sweep_stale_saving_files_throttles_consecutive_clean_saves_and_runs_on_force_or_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("throttled.xlsx");
+        let my_pid = std::process::id();
+        let plant_stale = |seq: u64| {
+            let p = dir.path().join(format!(".~throttled.xlsx.saving-{my_pid}-{seq}"));
+            let f = std::fs::File::create(&p).unwrap();
+            let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            f.set_modified(old_time).unwrap();
+            p
+        };
+
+        // 1. First save to directory sweeps pre-existing stale `.saving-*` files.
+        let stale1 = plant_stale(900_001);
+        assert!(stale1.exists());
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path, true);
+        assert!(!stale1.exists(), "first save to dir must sweep stale saving files");
+        let stale_target_from_s1 = SaveTarget::capture(&path).unwrap();
+
+        // 2. Immediate consecutive clean save skips redundant `read_dir` within 300s throttle window,
+        //    while still cleaning up its own active `.saving-*` temp file deterministically.
+        let stale2 = plant_stale(900_002);
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        let r2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r2.adopt_document(&mut wb, &path, true);
+        assert!(
+            stale2.exists(),
+            "consecutive clean save within throttle interval must skip redundant read_dir"
+        );
+        assert!(
+            !sweep_stale_saving_files_throttled(dir.path(), "throttled.xlsx", None, false),
+            "unforced throttled sweep within window must return false"
+        );
+        let saving_files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".~throttled.xlsx.saving-"))
+            .collect();
+        assert_eq!(
+            saving_files.len(),
+            1,
+            "save's own temp file must still be removed deterministically"
+        );
+
+        // 3. A failed save attempt (conflict error during replace) forces an immediate sweep.
+        let mut stale_writer = Workbook::new_blank();
+        stale_writer.sheets[0].set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+        assert!(
+            save_snapshot_to_target(&stale_target_from_s1, stale_writer).is_err(),
+            "conflicting save must fail"
+        );
+        assert!(
+            !stale2.exists(),
+            "save error/retry must force immediate stale-file sweep"
+        );
+
+        // 4. Explicit forced sweep cleans up immediately even inside the throttle window.
+        let stale3 = plant_stale(900_003);
+        assert!(sweep_stale_saving_files_throttled(
+            dir.path(),
+            "throttled.xlsx",
+            None,
+            true
+        ));
+        assert!(!stale3.exists(), "forced sweep must remove stale file immediately");
     }
 
     #[test]

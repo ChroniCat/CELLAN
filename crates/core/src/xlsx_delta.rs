@@ -3426,7 +3426,9 @@ where
     let mut parallel_sheets: HashMap<String, ParallelDeltaPart> = HashMap::new();
     let mut changed_sst = false;
     let sst_exists = sst.is_some();
-    if sheets.len() >= 2 && !super::AUTOSAVE.get() {
+    let is_autosave = super::AUTOSAVE.get();
+    let delta_avail = super::save_parallelism(2).min(8);
+    if sheets.len() >= 2 && delta_avail >= 2 {
         let mut jobs: Vec<(String, usize, &Sheet, &Store, Changes)> =
             Vec::with_capacity(sheets.len());
         for (part, (sheet, store, changes)) in sheets.drain() {
@@ -3435,13 +3437,15 @@ where
             };
             jobs.push((part, idx, sheet, store, changes));
         }
-        let avail = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .min(8);
+        let avail = delta_avail;
         let job_count = jobs.len();
         let workers = avail.min(job_count);
         let inner_bands = (avail / job_count).max(1);
+        let inner_deflate_workers = if is_autosave {
+            inner_bands
+        } else {
+            inner_bands.max(2)
+        };
         let formula_names_ref = &formula_names;
         let open_zip_ref = &open_zip;
         let job_queue = std::sync::Mutex::new(jobs.into_iter());
@@ -3449,6 +3453,7 @@ where
             Vec<Result<Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>>>,
         > = std::sync::Mutex::new(Vec::new());
         crate::formula::pool::run_parallel(workers, |_| {
+            super::with_autosave_flag(is_autosave, || {
             let q = &job_queue;
             let res = &results;
             loop {
@@ -3500,7 +3505,7 @@ where
                                 &part,
                                 2,
                                 Some(raw_uncomp),
-                                Some(inner_bands.max(2)),
+                                Some(inner_deflate_workers),
                                 |mut w| {
                                     stream_supported(stream::xml_input(entry, &part, |input| {
                                         stream::worksheet_verified(
@@ -3525,7 +3530,7 @@ where
                                 2,
                                 Some("worksheet"),
                                 Some(raw_uncomp),
-                                Some(inner_bands.max(2)),
+                                Some(inner_deflate_workers),
                                 |mut w| {
                                     stream_supported(stream::xml_input(entry, &part, |input| {
                                         stream::worksheet(
@@ -3584,7 +3589,7 @@ where
                                 &part,
                                 2,
                                 Some(raw_uncomp),
-                                Some(inner_bands.max(2)),
+                                Some(inner_deflate_workers),
                                 |mut w| {
                                     stream_supported(stream::xml_input(entry, &part, |input| {
                                         stream::worksheet_verified(
@@ -3609,7 +3614,7 @@ where
                                 2,
                                 Some("worksheet"),
                                 Some(raw_uncomp),
-                                Some(inner_bands.max(2)),
+                                Some(inner_deflate_workers),
                                 |mut w| {
                                     stream_supported(stream::xml_input(entry, &part, |input| {
                                         stream::worksheet(
@@ -3635,6 +3640,7 @@ where
                 })();
                 res.lock().unwrap().push(one);
             }
+            });
         });
         for item in results.into_inner().unwrap() {
             let Some((part, pp, local_sst, sig)) = item? else {

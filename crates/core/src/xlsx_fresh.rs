@@ -2057,9 +2057,20 @@ fn write_parallel_deflate_entry_impl<W: Write + std::io::Seek>(
     const DEFAULT_CHUNK_BYTES: usize = 1024 * 1024;
     const IN_MEM_COMPRESSED_CAP: u64 = 32 * 1024 * 1024;
 
-    // During autosave or for small entries (< 1 MiB), stream straight into `out` on the caller
-    // thread without touching the persistent worker pool or staging buffers.
-    if super::AUTOSAVE.get() || size_hint.is_some_and(|sz| sz < (MIN_CHUNK_BYTES as u64) * 2) {
+    let is_autosave = super::AUTOSAVE.get();
+    let budget_threads = super::save_parallelism(2);
+    let effective_max = if is_autosave {
+        budget_threads.min(max_workers.unwrap_or(2)).clamp(1, 2)
+    } else {
+        budget_threads.min(max_workers.unwrap_or(8)).clamp(1, 8)
+    };
+    // Stream straight into `out` on the caller thread for small entries (< 1 MiB),
+    // single-worker budgets, or when autosave has no free parallel helpers.
+    if effective_max <= 1
+        || max_workers == Some(1)
+        || size_hint.is_some_and(|sz| sz < (MIN_CHUNK_BYTES as u64) * 2)
+        || (is_autosave && crate::parallel_budget::available_helpers() == 0)
+    {
         out.start_file(
             part,
             SimpleFileOptions::default()
@@ -2088,12 +2099,25 @@ fn write_parallel_deflate_entry_impl<W: Write + std::io::Seek>(
         }
     }
 
-    let workers = super::save_parallelism(2)
-        .min(max_workers.unwrap_or(8))
-        .clamp(1, 8);
+    // During autosave, cap total threads (caller producer + deflate helpers) to `effective_max`
+    // (<= 2) so autosave never exceeds 2 BELOW_NORMAL threads.
+    let total_threads = if is_autosave {
+        effective_max
+            .min(crate::formula::pool::max_workers())
+            .max(1)
+    } else {
+        (effective_max + 1)
+            .min(crate::formula::pool::max_workers())
+            .max(1)
+    };
+    let workers = if is_autosave {
+        total_threads.saturating_sub(1).max(1)
+    } else {
+        effective_max
+    };
     let chunk_bytes = match size_hint {
         Some(sz) if sz >= (MIN_CHUNK_BYTES as u64) * 2 => {
-            ((sz as usize) / (workers * 2)).clamp(MIN_CHUNK_BYTES, DEFAULT_CHUNK_BYTES)
+            ((sz as usize) / ((workers * 2).max(2))).clamp(MIN_CHUNK_BYTES, DEFAULT_CHUNK_BYTES)
         }
         _ => DEFAULT_CHUNK_BYTES,
     };
@@ -2385,9 +2409,6 @@ fn write_parallel_deflate_entry_impl<W: Write + std::io::Seek>(
 
     let producer_cell = CallerOnly::new(producer);
     let outcome: Mutex<Result<Option<Option<Vec<u8>>>>> = Mutex::new(Ok(None));
-    let total_threads = (workers + 1)
-        .min(crate::formula::pool::max_workers())
-        .max(1);
 
     crate::formula::pool::run_parallel(total_threads, |tid| {
         if tid == 0 {
@@ -2520,7 +2541,12 @@ fn write_parallel_deflate_slice<W: Write + std::io::Seek>(
     data: &[u8],
 ) -> Result<Option<(u32, u64)>> {
     const CHUNK_BYTES: usize = 1024 * 1024;
-    if super::AUTOSAVE.get() || data.len() < CHUNK_BYTES * 2 {
+    let is_autosave = super::AUTOSAVE.get();
+    let max_threads = super::save_parallelism(2).min(8);
+    if max_threads <= 1
+        || data.len() < CHUNK_BYTES * 2
+        || (is_autosave && crate::parallel_budget::available_helpers() == 0)
+    {
         let mut crc = flate2::Crc::new();
         crc.update(data);
         let sig = (crc.sum(), data.len() as u64);
@@ -2557,7 +2583,9 @@ fn write_parallel_deflate_slice<W: Write + std::io::Seek>(
         pos = end;
     }
     let num_chunks = chunks.len();
-    let workers = crate::formula::pool::max_workers().min(8).min(num_chunks);
+    let workers = max_threads
+        .min(crate::formula::pool::max_workers())
+        .min(num_chunks);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let slots: Vec<std::sync::Mutex<Option<Result<(Vec<u8>, u32, u64, XmlCheckState)>>>> =
         (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
@@ -6271,6 +6299,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
     }
     if large_jobs.len() >= 2 {
         large_jobs.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+        let is_autosave = super::AUTOSAVE.get();
         let avail = super::save_parallelism(2)
             .min(8);
         let workers = avail.min(large_jobs.len());
@@ -6280,23 +6309,25 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         let results: std::sync::Mutex<
             Vec<Result<(usize, Option<(PrecompressedEntry, Option<(u32, u64)>)>)>>,
         > = std::sync::Mutex::new(Vec::with_capacity(large_jobs.len()));
-        crate::formula::pool::run_parallel(workers, |_| loop {
-            let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some((part, shell, sheet, _)) = large_jobs.get(idx) else {
-                break;
-            };
-            let sheet_sst = sst_ref.map(|s| s.map_for(sheet));
-            let one = write_sheet_parallel_zip_bands(
-                part,
-                shell,
-                sheet,
-                sheet_sst,
-                direct_xf,
-                formula_names_ref,
-                inner_bands,
-            )
-            .map(|opt| (idx, opt));
-            results.lock().unwrap().push(one);
+        crate::formula::pool::run_parallel(workers, |_| {
+            super::with_autosave_flag(is_autosave, || loop {
+                let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((part, shell, sheet, _)) = large_jobs.get(idx) else {
+                    break;
+                };
+                let sheet_sst = sst_ref.map(|s| s.map_for(sheet));
+                let one = write_sheet_parallel_zip_bands(
+                    part,
+                    shell,
+                    sheet,
+                    sheet_sst,
+                    direct_xf,
+                    formula_names_ref,
+                    inner_bands,
+                )
+                .map(|opt| (idx, opt));
+                results.lock().unwrap().push(one);
+            });
         });
         for item in results.into_inner().unwrap() {
             let (idx, opt) = item?;
@@ -6511,30 +6542,37 @@ pub(super) fn write(
         if let Some(dxf) = direct_xf {
             if large_jobs.len() >= 2 {
                 large_jobs.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+                let is_autosave = super::AUTOSAVE.get();
                 let avail = super::save_parallelism(2)
                     .min(16);
                 let workers = avail.min(large_jobs.len());
-                let inner_bands = (avail / large_jobs.len()).max(2);
+                let inner_bands = if is_autosave {
+                    (avail / large_jobs.len()).max(1)
+                } else {
+                    (avail / large_jobs.len()).max(2)
+                };
                 let next_job = std::sync::atomic::AtomicUsize::new(0);
                 let results: std::sync::Mutex<
                     Vec<Result<(usize, Option<(PrecompressedEntry, Option<(u32, u64)>)>)>>,
                 > = std::sync::Mutex::new(Vec::with_capacity(large_jobs.len()));
-                crate::formula::pool::run_parallel(workers, |_| loop {
-                    let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((part, shell, sheet, _)) = large_jobs.get(idx) else {
-                        break;
-                    };
-                    let one = write_sheet_parallel_zip_bands(
-                        part,
-                        shell,
-                        sheet,
-                        sst_ref.map(|s| s.map_for(sheet)),
-                        dxf,
-                        formula_names_ref,
-                        inner_bands,
-                    )
-                    .map(|opt| (idx, opt));
-                    results.lock().unwrap().push(one);
+                crate::formula::pool::run_parallel(workers, |_| {
+                    super::with_autosave_flag(is_autosave, || loop {
+                        let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((part, shell, sheet, _)) = large_jobs.get(idx) else {
+                            break;
+                        };
+                        let one = write_sheet_parallel_zip_bands(
+                            part,
+                            shell,
+                            sheet,
+                            sst_ref.map(|s| s.map_for(sheet)),
+                            dxf,
+                            formula_names_ref,
+                            inner_bands,
+                        )
+                        .map(|opt| (idx, opt));
+                        results.lock().unwrap().push(one);
+                    });
                 });
                 let mut outcomes: Vec<Option<(PrecompressedEntry, Option<(u32, u64)>)>> =
                     (0..large_jobs.len()).map(|_| None).collect();
@@ -7877,7 +7915,12 @@ pub(super) fn rebuild_from_base(
         fallback_jobs.push((part, sheet));
     }
 
-    let allow_nested_parallel_deflate = fallback_jobs.len() <= 2;
+    let is_autosave = super::AUTOSAVE.get();
+    let allow_nested_parallel_deflate = if is_autosave {
+        fallback_jobs.len() <= 1
+    } else {
+        fallback_jobs.len() <= 2
+    };
     let style_state = std::sync::Mutex::new((style_appender, base_styles_xml));
     let build_one_fallback = |part: &str,
                               sheet: &Sheet,
@@ -7974,6 +8017,7 @@ pub(super) fn rebuild_from_base(
             .map(|_| std::sync::Mutex::new(None))
             .collect();
         crate::formula::pool::run_parallel(workers, |_| {
+            super::with_autosave_flag(is_autosave, || {
             let mut local_zip = match ZipArchive::new(std::io::Cursor::new(base_slice)) {
                 Ok(z) => z,
                 Err(e) => {
@@ -8001,6 +8045,7 @@ pub(super) fn rebuild_from_base(
                 })();
                 *out_slots[idx].lock().unwrap() = Some(one);
             }
+            });
         });
         for slot in out_slots {
             if let Some(res) = slot.into_inner().unwrap() {

@@ -223,6 +223,82 @@ fn file_identity_from_path(path: &Path) -> Option<WinFileIdentity> {
 }
 
 #[cfg(windows)]
+fn commit_lock_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && !parent.as_os_str().is_empty()
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
+        }
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let mut s = resolved.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        s = format!(r"\\{stripped}");
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_owned();
+    }
+    s.to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+static PATH_COMMIT_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<std::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(windows)]
+struct PathCommitLock {
+    key: String,
+    mutex: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+#[cfg(windows)]
+impl PathCommitLock {
+    fn acquire(path: &Path) -> Self {
+        use std::sync::{Arc, Mutex};
+        let key = commit_lock_key(path);
+        let mutex = {
+            let mut map = PATH_COMMIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 128 {
+                map.retain(|_, w| w.strong_count() > 0);
+            }
+            if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Mutex::new(()));
+                map.insert(key.clone(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        Self { key, mutex }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PathCommitLock {
+    fn drop(&mut self) {
+        let mut map = PATH_COMMIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if std::sync::Arc::strong_count(&self.mutex) == 1
+            && map
+                .get(&self.key)
+                .is_some_and(|w| w.ptr_eq(&std::sync::Arc::downgrade(&self.mutex)))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn replace_verified_using(
     original: &Path,
     pending: &Path,
@@ -235,15 +311,15 @@ fn replace_verified_using(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let recovery = tempfile::Builder::new()
-        .prefix(".cellan-replace-")
-        .tempdir_in(parent)?;
-    let previous = recovery.path().join("previous");
+    // Drop order is critical: `locked` must close its handle to `previous` before
+    // `recovery` removes the temp directory, and `_commit` / `commit_lock` release
+    // before directory cleanup so competing commits on this path are not delayed.
+    let mut recovery: Option<tempfile::TempDir> = None;
+    let commit_lock = PathCommitLock::acquire(original);
+    let _commit = commit_lock.mutex.lock().unwrap_or_else(|e| e.into_inner());
     // Deny concurrent writes to the open original. ReplaceFile preserves its
     // DACL/metadata/alternate streams, and captures the exact replaced bytes if
     // another editor concurrently renames a different file into this path.
-    static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
     let mut locked = File::options()
         .read(true)
         .share_mode(1 | 4)
@@ -254,6 +330,14 @@ fn replace_verified_using(
     );
     let locked_id = file_identity_from_handle(&locked);
     let pending_id = file_identity_from_path(pending);
+    let previous = recovery
+        .insert(
+            tempfile::Builder::new()
+                .prefix(".cellan-replace-")
+                .tempdir_in(parent)?,
+        )
+        .path()
+        .join("previous");
     let operation = replace(original, pending, &previous);
     // While `locked` remains open without FILE_SHARE_WRITE, neither its contents nor its NTFS
     // file index can change or be recycled. Matching `previous`'s kernel file identity against
@@ -266,28 +350,33 @@ fn replace_verified_using(
             && matches!(pending.try_exists(), Ok(false))
             && file_identity_from_path(original) == pending_id;
         match (fast_new, fast_prev) {
-            (true, true) => (true, true),
-            (true, false) => (true, digest(&previous).ok() == Some(expected)),
-            (false, true) => (digest(original).ok() == Some(replacement_digest), true),
+            (true, true) => (Some(true), true),
+            (true, false) => (Some(true), digest(&previous).ok() == Some(expected)),
+            (false, true) => (
+                Some(digest(original).ok() == Some(replacement_digest)),
+                true,
+            ),
             (false, false) => {
                 if std::fs::metadata(original).is_ok_and(|m| m.len() >= 1024 * 1024) {
                     std::thread::scope(|s| {
                         let h_prev = s.spawn(|| digest(&previous).ok() == Some(expected));
                         let new_ok = digest(original).ok() == Some(replacement_digest);
                         let prev_ok = h_prev.join().unwrap_or(false);
-                        (new_ok, prev_ok)
+                        (Some(new_ok), prev_ok)
                     })
                 } else {
                     let new_ok = digest(original).ok() == Some(replacement_digest);
                     let prev_ok = new_ok && digest(&previous).ok() == Some(expected);
-                    (new_ok, prev_ok)
+                    (Some(new_ok), prev_ok)
                 }
             }
         }
     } else {
-        (digest(original).ok() == Some(replacement_digest), false)
+        // Avoid reading `original` over SMB when `replace` failed before creating `previous`
+        // (e.g. transient Defender / sharing violation retries).
+        (None, false)
     };
-    if operation.is_ok() && matches_new && matches_prev {
+    if operation.is_ok() && matches_new == Some(true) && matches_prev {
         return Ok(());
     }
     if !matches!(previous.try_exists(), Ok(false)) {
@@ -298,8 +387,15 @@ fn replace_verified_using(
         {
             anyhow::bail!("保存未完成，已复原磁盘文件");
         }
-        let displaced = recovery.path().join("during-restore");
-        if matches_new
+        let orig_matches_new = matches_new.unwrap_or_else(|| {
+            if locked_id.is_some() && file_identity_from_path(original) == locked_id {
+                expected == replacement_digest
+            } else {
+                digest(original).ok() == Some(replacement_digest)
+            }
+        });
+        let displaced = recovery.as_ref().unwrap().path().join("during-restore");
+        if orig_matches_new
             && replace(original, &previous, &displaced).is_ok()
             && digest(&displaced).ok() == Some(replacement_digest)
         {
@@ -307,7 +403,7 @@ fn replace_verified_using(
         }
         // If a third writer replaced the path during rollback, its file now
         // occupies 'during-restore'. Keep both versions available to the user.
-        let kept = recovery.keep();
+        let kept = recovery.take().unwrap().keep();
         anyhow::bail!(
             "原件在保存期间发生变化，已将恢复文件保留在 {}",
             kept.display()
@@ -995,5 +1091,165 @@ mod replacement_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn distinct_target_paths_do_not_serialize_on_commit_lock() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let orig_a = dir.path().join("book_a.xlsx");
+        let pend_a = dir.path().join("pending_a.xlsx");
+        let orig_b = dir.path().join("book_b.xlsx");
+        let pend_b = dir.path().join("pending_b.xlsx");
+        std::fs::write(&orig_a, b"orig-a").unwrap();
+        std::fs::write(&pend_a, b"new-a").unwrap();
+        std::fs::write(&orig_b, b"orig-b").unwrap();
+        std::fs::write(&pend_b, b"new-b").unwrap();
+
+        let exp_a = digest(&orig_a).unwrap();
+        let rep_a = digest(&pend_a).unwrap();
+        let exp_b = digest(&orig_b).unwrap();
+        let rep_b = digest(&pend_b).unwrap();
+
+        let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let state_a = Arc::clone(&state);
+        let orig_a_t = orig_a.clone();
+        let pend_a_t = pend_a.clone();
+
+        let thread_a = std::thread::spawn(move || {
+            replace_verified_using(&orig_a_t, &pend_a_t, exp_a, rep_a, |target, rep, bak| {
+                let (lock, cv) = &*state_a;
+                let mut g = lock.lock().unwrap();
+                g.0 = true; // signal A holds its per-path lock inside `replace`
+                cv.notify_all();
+                let (g, wait_res) = cv
+                    .wait_timeout_while(g, Duration::from_secs(5), |s| !s.1)
+                    .unwrap();
+                assert!(
+                    !wait_res.timed_out() && g.1,
+                    "Book B failed to commit concurrently while Book A held its commit lock"
+                );
+                drop(g);
+                replace_with_backup(target, rep, bak)
+            })
+        });
+
+        // Wait until Book A has entered `replace` while holding its commit lock.
+        {
+            let (lock, cv) = &*state;
+            let g = lock.lock().unwrap();
+            let (g, wait_res) = cv
+                .wait_timeout_while(g, Duration::from_secs(5), |s| !s.0)
+                .unwrap();
+            assert!(!wait_res.timed_out() && g.0);
+        }
+
+        // Book B targets a distinct path and MUST complete immediately without blocking on Book A.
+        replace_verified(&orig_b, &pend_b, exp_b, rep_b).unwrap();
+        {
+            let (lock, cv) = &*state;
+            let mut g = lock.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        thread_a.join().unwrap().unwrap();
+
+        assert_eq!(std::fs::read(&orig_a).unwrap(), b"new-a");
+        assert_eq!(std::fs::read(&orig_b).unwrap(), b"new-b");
+        let table = PATH_COMMIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !table.contains_key(&commit_lock_key(&orig_a))
+                && !table.contains_key(&commit_lock_key(&orig_b)),
+            "released per-path commit locks must clean up their entries"
+        );
+    }
+
+    #[test]
+    fn same_path_commits_serialize_and_conflict_skips_recovery_tempdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig_lower = dir.path().join("shared_case.xlsx");
+        let orig_upper = dir.path().join("SHARED_CASE.XLSX");
+        let pend1 = dir.path().join("pend1.xlsx");
+        let pend2 = dir.path().join("pend2.xlsx");
+        std::fs::write(&orig_lower, b"v0").unwrap();
+        std::fs::write(&pend1, b"v1").unwrap();
+        std::fs::write(&pend2, b"v2").unwrap();
+
+        assert_eq!(
+            commit_lock_key(&orig_lower),
+            commit_lock_key(&orig_upper),
+            "Windows per-path commit lock key must normalize case"
+        );
+
+        let exp0 = digest(&orig_lower).unwrap();
+        let rep1 = digest(&pend1).unwrap();
+        let rep2 = digest(&pend2).unwrap();
+
+        let (tx_in, rx_in) = std::sync::mpsc::channel();
+        let (tx_go, rx_go) = std::sync::mpsc::channel();
+        let o1 = orig_lower.clone();
+        let p1 = pend1.clone();
+        let t1 = std::thread::spawn(move || {
+            replace_verified_using(&o1, &p1, exp0, rep1, |target, rep, bak| {
+                tx_in.send(()).unwrap();
+                rx_go.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                replace_with_backup(target, rep, bak)
+            })
+        });
+        rx_in.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+
+        let o2 = orig_upper.clone();
+        let p2 = pend2.clone();
+        let t2 = std::thread::spawn(move || replace_verified(&o2, &p2, exp0, rep2));
+
+        // Give t2 time to block on the same-path commit lock before letting t1 finish.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        tx_go.send(()).unwrap();
+
+        t1.join().unwrap().unwrap();
+        let err = t2.join().unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("其他进程"),
+            "second serialized commit must detect digest conflict: {err:#}"
+        );
+        assert_eq!(std::fs::read(&orig_lower).unwrap(), b"v1");
+        assert!(
+            !std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".cellan-replace-")),
+            "no .cellan-replace-* tempdir may leak after commit or conflict"
+        );
+    }
+
+    #[test]
+    fn replace_error_without_previous_preserves_original_and_cleans_recovery_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("locked.xlsx");
+        let pend = dir.path().join("pending.xlsx");
+        std::fs::write(&orig, b"original-bytes").unwrap();
+        std::fs::write(&pend, b"pending-bytes").unwrap();
+
+        let err = replace_verified_using(
+            &orig,
+            &pend,
+            digest(&orig).unwrap(),
+            digest(&pend).unwrap(),
+            |_target, _rep, _bak| {
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("无法替换原件"), "{err:#}");
+        assert_eq!(std::fs::read(&orig).unwrap(), b"original-bytes");
+        assert!(
+            !std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".cellan-replace-")),
+            "failed replace without previous must clean up recovery tempdir"
+        );
     }
 }

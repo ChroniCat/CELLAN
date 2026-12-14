@@ -31,6 +31,13 @@ impl Budget {
         WorkbookJob(self)
     }
 
+    fn available(&self) -> usize {
+        let state = self.state.load(Ordering::Relaxed);
+        let callers = ((state >> 32) as usize).max(1);
+        let reserved = state as u32 as usize;
+        self.limit.saturating_sub(callers).saturating_sub(reserved)
+    }
+
     fn reserve(&self, requested: usize) -> Helpers<'_> {
         let mut state = self.state.load(Ordering::Relaxed);
         loop {
@@ -82,6 +89,10 @@ pub(crate) fn worker_limit() -> usize {
     BUDGET.limit
 }
 
+pub(crate) fn available_helpers() -> usize {
+    BUDGET.available()
+}
+
 pub(crate) fn reserve_helpers(requested: usize) -> Helpers<'static> {
     BUDGET.reserve(requested)
 }
@@ -112,8 +123,13 @@ mod tests {
     fn reserves_ui_and_caller_without_penalizing_a_single_job() {
         for (cores, helpers) in [(1, 0), (2, 0), (3, 1), (8, 6), (24, 22), (64, 31)] {
             let budget = Budget::new(cores);
+            assert_eq!(budget.available(), helpers);
             assert_eq!(budget.reserve(usize::MAX).count, helpers);
             let _job = budget.enter();
+            assert_eq!(budget.available(), helpers);
+            let held = budget.reserve(helpers);
+            assert_eq!(budget.available(), 0);
+            drop(held);
             assert_eq!(budget.reserve(usize::MAX).count, helpers);
             assert_eq!(budget.reserve(2).count, helpers.min(2));
         }
