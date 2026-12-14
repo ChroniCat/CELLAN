@@ -386,8 +386,9 @@ fn is_synced_collab_guest_full(
 /// writes while edits are still within the normal autosave window).
 ///
 /// Always returns `None` (keeping AutoRecover 100% active) for:
-/// (a) untitled workbooks (`wb.path.is_none()`) or incomplete loads,
-/// (b) workbooks where autosave is disabled,
+/// (a) untitled workbooks (`wb.path.is_none()`), incomplete loads, digitally signed or
+///     write-reserved workbooks, or non-original-saveable formats (e.g. `.csv`/`.xlsb`/`.ods`),
+/// (b) workbooks where live autosave (`self.app.autosave` / `shared_autosave`) is disabled,
 /// (c) failed/retrying or format-paused autosaves,
 /// (d) workbooks that have stayed dirty for `>= tab_interval` without a successful autosave,
 /// (e) disconnected or non-hosting collaboration Guests.
@@ -395,12 +396,17 @@ fn healthy_autosave_backstop_wait(
     app_autosave: bool,
     doc_uid: u64,
     wb: &Workbook,
-    tasks: &crate::document_tasks::DocumentTasks,
+    tasks: &mut crate::document_tasks::DocumentTasks,
     net: Option<&net::Net>,
     collab: &crate::doc_session::DocCollabState,
     tab_interval: std::time::Duration,
 ) -> Option<std::time::Duration> {
-    if wb.path.is_none() || wb.load_incomplete {
+    if wb.path.is_none()
+        || wb.load_incomplete
+        || wb.document_signature_source.is_some()
+        || wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
+        || !tasks.can_save_original(wb)
+    {
         return None;
     }
     if collab.room_lost
@@ -494,7 +500,7 @@ impl SheetApp {
         // autosave, selecting at most one oldest-due tab to clone per frame.
         let base_interval =
             std::time::Duration::from_secs(u64::from(self.app.prefs.autorecover_secs.clamp(10, 3600)));
-        let app_autosave = self.app.autosave || self.app.prefs.autosave;
+        let app_autosave = self.app.autosave;
         let mut dirty_cells: usize = 0;
         let mut dirty_tab_opening_or_saving = false;
         let mut eligible: Vec<RecoveryCandidate> = Vec::new();
@@ -521,7 +527,7 @@ impl SheetApp {
                 app_autosave,
                 self.doc_uid,
                 &self.wb,
-                &self.tasks,
+                &mut self.tasks,
                 self.net.as_ref(),
                 &self.doc.collab,
                 tab_interval,
@@ -541,7 +547,7 @@ impl SheetApp {
                 });
             }
         }
-        for (idx, tab) in self.workspace.tabs.iter().enumerate() {
+        for (idx, tab) in self.workspace.tabs.iter_mut().enumerate() {
             let TabSlot::Parked(doc) = tab else { continue };
             if needs_snapshot(
                 doc.core.doc_uid,
@@ -565,7 +571,7 @@ impl SheetApp {
                     app_autosave,
                     doc.core.doc_uid,
                     &doc.core.wb,
-                    &doc.core.tasks,
+                    &mut doc.core.tasks,
                     doc.core.net.as_ref(),
                     &doc.state.collab,
                     tab_interval,
@@ -1778,14 +1784,15 @@ mod stagger_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // 4. Autosave disabled (`autosave == false`) -> AutoRecover fires normally even when fresh!
+        // 4. Live autosave disabled (`app.autosave == false`, even if `prefs.autosave == true`) ->
+        //    AutoRecover must fire immediately because `tick_autosave` only reads `app.autosave`!
         app.app.autosave = false;
-        app.app.prefs.autosave = false;
+        app.app.prefs.autosave = true;
         mark_dirty(&mut app, 4.0, Duration::from_secs(4));
         app.tick_recovery(&ctx);
         assert!(
             app.app.recovery_inflight_gen.contains_key(&saved_uid),
-            "disabled autosave must run AutoRecover normally"
+            "disabled live app.autosave must run AutoRecover even when prefs.autosave is true"
         );
         let dl3 = Instant::now() + Duration::from_secs(15);
         while !app.app.recovery_inflight_gen.is_empty() {
@@ -1794,9 +1801,51 @@ mod stagger_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // 5. Re-enable autosave: parked saved tab is skipped while active untitled tab IS recovered!
+        // 5. Hard autosave blockers (write-reservation password & `.csv` non-original-saveable
+        //    format) MUST keep AutoRecover active even when `app.autosave == true` and dirty is fresh!
         app.app.autosave = true;
         app.app.prefs.autosave = true;
+        app.wb.file_sharing = Some(sheetcore::file_sharing::FileSharing::new(
+            false,
+            "owner".into(),
+            Some(0x1234),
+        ));
+        mark_dirty(&mut app, 4.5, Duration::from_secs(4));
+        app.tick_recovery(&ctx);
+        assert!(
+            app.app.recovery_inflight_gen.contains_key(&saved_uid),
+            "write-reserved workbook cannot autosave and must immediately run AutoRecover"
+        );
+        let dl3b = Instant::now() + Duration::from_secs(15);
+        while !app.app.recovery_inflight_gen.is_empty() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < dl3b);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.wb.file_sharing = None;
+
+        // `.csv` workbook cannot autosave in-place (`!can_save_original`), so AutoRecover must run!
+        let saved_tab = app.workspace.active_tab;
+        app.open_in_new_tab(PathBuf::new());
+        let csv_uid = app.doc_uid;
+        app.wb.path = Some(env.path("export.csv"));
+        mark_dirty(&mut app, 42.0, Duration::from_secs(4));
+        app.tick_recovery(&ctx);
+        assert_eq!(
+            app.app.recovery_inflight_gen.keys().copied().collect::<Vec<_>>(),
+            vec![csv_uid],
+            ".csv tab cannot autosave in-place and must run AutoRecover even with app.autosave == true"
+        );
+        let dl3c = Instant::now() + Duration::from_secs(15);
+        while !app.app.recovery_inflight_gen.is_empty() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < dl3c);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.app.recovery_saved_gen.contains_key(&csv_uid));
+        app.switch_tab(saved_tab);
+
+        // 6. Parked saved tab under healthy autosave is skipped while active untitled tab IS recovered!
         mark_dirty(&mut app, 5.0, Duration::from_secs(4));
         app.open_in_new_tab(PathBuf::new());
         let untitled_uid = app.doc_uid;
