@@ -24,19 +24,19 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 #[derive(Clone, Debug)]
 pub(crate) struct SourceCells {
     pub(crate) layout: crate::patch::layout_xml::Baseline,
-    store: Arc<Store>,
+    pub(super) store: Arc<Store>,
     signature: (u32, u64),
     strings: Option<(u32, u64)>,
     style_part: Option<(u32, u64)>,
     style_map: Option<Arc<StyleMap>>,
     notes: Option<NoteSource>,
-    styles: CellStyles,
+    pub(super) styles: CellStyles,
     pub(super) row_styles: crate::model::CellMetadata<u32,u16>,
     pub(super) col_styles: crate::model::CellMetadata<u32,u16>,
     pub(super) rich: crate::model::CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>,
-    arrays: Arc<Vec<(CellRef, Rect)>>,
-    spill_shapes: crate::model::CellMetadata<CellRef, (u32, u32)>,
-    spilled: crate::model::CellSet<CellRef>,
+    pub(super) arrays: Arc<Vec<(CellRef, Rect)>>,
+    pub(super) spill_shapes: crate::model::CellMetadata<CellRef, (u32, u32)>,
+    pub(super) spilled: crate::model::CellSet<CellRef>,
     clean_shell: Option<Arc<str>>,
     sst_arcs: Option<Arc<[Arc<str>]>>,
     non_canonical_xfs: Option<Arc<CellStyles>>,
@@ -210,8 +210,8 @@ impl SavedStyles {
         }
     }
 
-    pub(super) fn attach(&self, source: &mut SourceCells) {
-        if source.style_part == Some(self.signature) {
+    pub(super) fn attach_if_compatible(&self, source: &mut SourceCells, cell_xfs_preserved: bool) {
+        if source.style_part == Some(self.signature) || cell_xfs_preserved {
             source.set_style_map(self.map.clone());
         }
     }
@@ -511,13 +511,21 @@ impl SourceCells {
         part: &str,
         sheet: &Sheet,
     ) -> Option<Self> {
+        Self::capture_for_save(zip, part, sheet, false)
+    }
+
+    pub(super) fn capture_for_save<R: std::io::Read + std::io::Seek>(
+        zip: &mut ZipArchive<R>,
+        part: &str,
+        sheet: &Sheet,
+        cell_xfs_preserved: bool,
+    ) -> Option<Self> {
+        let part_sig = signature(zip, part)?;
         let style_part = signature(zip, "xl/styles.xml");
-        let style_map = sheet
-            .source_cells
-            .as_ref()
-            .filter(|old| old.style_part == style_part)
-            .and_then(|old| old.style_map.clone());
         let prior = sheet.source_cells.as_ref();
+        let style_map = prior
+            .filter(|old| old.style_part == style_part || cell_xfs_preserved)
+            .and_then(|old| old.style_map.clone());
         let store = prior
             .filter(|s| &s.store.version == sheet.cell_version())
             .map(|s| s.store.clone())
@@ -536,16 +544,41 @@ impl SourceCells {
                     })
             });
         let strings = signature(zip, "xl/sharedStrings.xml");
-        let keep_shell = prior
-            .filter(|_| {
-                !sheet.layout_dirty
-                    && !sheet.freeze_dirty
-                    && !sheet.filter_dirty
-                    && !sheet.page_dirty
-                    && !sheet.merges_dirty
-                    && !sheet.col_styles_dirty
-            })
-            .and_then(|old| old.clean_shell.clone());
+        let shell_meta_dirty = sheet.layout_dirty
+            || sheet.freeze_dirty
+            || sheet.filter_dirty
+            || sheet.page_dirty
+            || sheet.merges_dirty
+            || sheet.col_styles_dirty
+            || sheet.cf_dirty
+            || sheet.dv_dirty
+            || sheet.charts_dirty
+            || !sheet.deleted_charts.is_empty()
+            || sheet.tables_dirty
+            || sheet.protect_dirty
+            || sheet.protected_ranges_dirty
+            || sheet.view_dirty
+            || sheet.tab_color_dirty
+            || sheet.outline_pr_dirty
+            || sheet.scenarios_dirty
+            || sheet.ignored_errors_dirty
+            || sheet.sparklines_dirty
+            || sheet.textboxes_dirty
+            || sheet.foreign_anchors_dirty
+            || sheet.pictures_dirty
+            || sheet.hyperlinks_dirty
+            || sheet.notes_dirty
+            || sheet.threads_dirty;
+        let keep_shell = prior.and_then(|old| {
+            let existing = old.clean_shell.as_ref()?;
+            if old.signature == part_sig || !shell_meta_dirty {
+                Some(Arc::clone(existing))
+            } else if sheet.source_part.as_deref() == Some(part) && !sheet.source_needs_dom_repair {
+                extract_clean_shell_from_zip(zip, part)
+            } else {
+                None
+            }
+        });
         let keep_sst_arcs = prior
             .filter(|old| old.strings == strings)
             .and_then(|old| old.sst_arcs.clone());
@@ -555,13 +588,15 @@ impl SourceCells {
                     && !sheet.styles_dirty
                     && sheet.style_edits.is_empty()
                     && old.styles == sheet.styles
+                    && old.row_styles == sheet.row_styles
+                    && old.col_styles == sheet.col_styles
             })
             .and_then(|old| old.non_canonical_xfs.clone());
         Some(Self {
             layout: crate::patch::layout_xml::Baseline::capture(sheet),
             store,
             notes,
-            signature: signature(zip, part)?,
+            signature: part_sig,
             strings,
             style_part,
             style_map,
@@ -577,6 +612,299 @@ impl SourceCells {
             non_canonical_xfs: keep_non_canonical_xfs,
         })
     }
+
+    pub(super) fn reconcile_non_canonical_xfs(
+        &mut self,
+        sheet: &Sheet,
+        wb_styles: &StyleTable,
+        used_delta: bool,
+        cell_xfs_preserved: bool,
+        style_xf_updates: Option<&HashMap<CellRef, Option<u16>>>,
+    ) {
+        if self.non_canonical_xfs.is_some() {
+            return;
+        }
+        let Some(old) = sheet.source_cells.as_ref() else {
+            return;
+        };
+        let Some(old_ncx) = old.non_canonical_xfs.as_ref() else {
+            return;
+        };
+        let same_style_part = old.style_part == self.style_part;
+        let old_map_ok = old
+            .style_map
+            .as_ref()
+            .is_some_and(|m| m.original.unchanged_prefix_len(wb_styles) >= m.original.len());
+        let untouched_styles = !sheet.styles_dirty
+            && sheet.style_edits.is_empty()
+            && old.styles == sheet.styles
+            && old.row_styles == sheet.row_styles
+            && old.col_styles == sheet.col_styles;
+        let prune_cleared = |base_ncx: &Arc<CellStyles>| -> Arc<CellStyles> {
+            if base_ncx.is_empty() || sheet.cleared.is_empty() {
+                return Arc::clone(base_ncx);
+            }
+            let mut next_ncx: Option<CellStyles> = None;
+            for key in sheet.cleared.iter() {
+                if !sheet.contains(key.row, key.col)
+                    && sheet.explicit_style_of(key.row, key.col).is_none()
+                    && base_ncx.get(&key).is_some()
+                {
+                    next_ncx
+                        .get_or_insert_with(|| (**base_ncx).clone())
+                        .remove(&key);
+                }
+            }
+            match next_ncx {
+                Some(ncx) => Arc::new(ncx),
+                None => Arc::clone(base_ncx),
+            }
+        };
+        if untouched_styles && (same_style_part || (cell_xfs_preserved && old_map_ok)) {
+            self.non_canonical_xfs = Some(prune_cleared(old_ncx));
+            return;
+        }
+        if used_delta
+            && cell_xfs_preserved
+            && (same_style_part || old_map_ok)
+            && (sheet.styles_dirty || !sheet.style_edits.is_empty() || old.styles == sheet.styles)
+            && !sheet.row_styles_dirty
+            && !sheet.col_styles_dirty
+            && old.row_styles == sheet.row_styles
+            && old.col_styles == sheet.col_styles
+            && let Some(new_map) = self.style_map.as_ref()
+        {
+            let Some(updates) = style_xf_updates else {
+                if old.styles == sheet.styles {
+                    self.non_canonical_xfs = Some(prune_cleared(old_ncx));
+                }
+                return;
+            };
+            let mut next_ncx = (**old_ncx).clone();
+            for (&key, &xf_opt) in updates {
+                match sheet.explicit_style_of(key.row, key.col) {
+                    Some(new_sid) => {
+                        let written_xf = xf_opt.unwrap_or(0);
+                        let canon = new_map
+                            .canonical_xf(new_sid, wb_styles)
+                            .or((new_sid == 0).then_some(0));
+                        if canon == Some(written_xf) {
+                            next_ncx.remove(&key);
+                        } else {
+                            next_ncx.insert(key, written_xf);
+                        }
+                    }
+                    None => {
+                        // Cells without an explicit cell style inherit their row/col axis
+                        // style (if any) or implicit XF 0. Never store an inherited axis XF
+                        // or cleared cell in `non_canonical_xfs`, because `original_xf`
+                        // pairs `non_canonical_xfs` entries with `base_sid.unwrap_or(0)`.
+                        next_ncx.remove(&key);
+                    }
+                }
+            }
+            if !next_ncx.is_empty() && !sheet.cleared.is_empty() {
+                for key in sheet.cleared.iter() {
+                    if !sheet.contains(key.row, key.col)
+                        && sheet.explicit_style_of(key.row, key.col).is_none()
+                    {
+                        next_ncx.remove(&key);
+                    }
+                }
+            }
+            self.non_canonical_xfs = Some(Arc::new(next_ncx));
+        }
+    }
+}
+
+fn trim_xml_ws(bytes: &[u8]) -> &[u8] {
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let start = bytes.iter().position(|&b| !is_ws(b)).unwrap_or(bytes.len());
+    let end = bytes[start..]
+        .iter()
+        .rposition(|&b| !is_ws(b))
+        .map_or(start, |i| start + i + 1);
+    &bytes[start..end]
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut pos = 0usize;
+    let limit = haystack.len() - needle.len();
+    while pos <= limit {
+        let rel = super::sheets::stream::simd_memchr(first, &haystack[pos..=limit])?;
+        let idx = pos + rel;
+        if &haystack[idx..idx + needle.len()] == needle {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+/// Stream a saved worksheet ZIP entry to capture its updated `<worksheet>` shell
+/// (header + `<sheetData/>` + footer) without allocating `<sheetData>` rows in memory.
+fn extract_clean_shell_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut ZipArchive<R>,
+    part: &str,
+) -> Option<Arc<str>> {
+    const MAX_SHELL_BYTES: usize = 4 * 1024 * 1024;
+    let mut entry = zip.by_name(part).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut header: Vec<u8> = Vec::with_capacity(4096);
+    let mut footer: Vec<u8> = Vec::with_capacity(4096);
+    let mut tail: Vec<u8> = Vec::new();
+    let mut prefix: Option<String> = None;
+    let mut open_tag: Vec<u8> = Vec::new();
+    let mut close_tag: Vec<u8> = Vec::new();
+    let mut empty_tag: String = String::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Header,
+        SkipSheetData,
+        Footer,
+    }
+    let mut phase = Phase::Header;
+
+    let scan_skip = |chunk: &[u8],
+                     close_tag: &[u8],
+                     tail: &mut Vec<u8>,
+                     footer: &mut Vec<u8>,
+                     header_len: usize|
+     -> Option<bool> {
+        let overlap_len = close_tag.len().saturating_sub(1);
+        if !tail.is_empty() {
+            let tail_len = tail.len();
+            let take = chunk.len().min(overlap_len);
+            tail.extend_from_slice(&chunk[..take]);
+            if let Some(pos) = find_subslice(tail, close_tag) {
+                let close_end = pos + close_tag.len();
+                let chunk_after = close_end.saturating_sub(tail_len);
+                let rem = &chunk[chunk_after..];
+                if header_len + rem.len() > MAX_SHELL_BYTES {
+                    return None;
+                }
+                footer.extend_from_slice(rem);
+                tail.clear();
+                return Some(true);
+            }
+        }
+        if let Some(pos) = find_subslice(chunk, close_tag) {
+            let rem = &chunk[pos + close_tag.len()..];
+            if header_len + rem.len() > MAX_SHELL_BYTES {
+                return None;
+            }
+            footer.extend_from_slice(rem);
+            tail.clear();
+            return Some(true);
+        }
+        if chunk.len() >= overlap_len {
+            tail.clear();
+            tail.extend_from_slice(&chunk[chunk.len() - overlap_len..]);
+        } else if tail.is_empty() {
+            tail.extend_from_slice(chunk);
+        } else if tail.len() > overlap_len {
+            let drop_n = tail.len() - overlap_len;
+            tail.drain(..drop_n);
+        }
+        Some(false)
+    };
+
+    loop {
+        let n = entry.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        match phase {
+            Phase::Header => {
+                if header.len() + chunk.len() > MAX_SHELL_BYTES {
+                    return None;
+                }
+                header.extend_from_slice(chunk);
+                if prefix.is_none() {
+                    if header.len() >= 2 && super::sheets::utf16_encoding(&header).is_some() {
+                        return None;
+                    }
+                    let probe = String::from_utf8_lossy(&header);
+                    if let Some((_, p)) = extract_ws_prefix(&probe) {
+                        open_tag = format!("<{p}sheetData").into_bytes();
+                        close_tag = format!("</{p}sheetData>").into_bytes();
+                        empty_tag = format!("<{p}sheetData/>");
+                        prefix = Some(p);
+                    }
+                }
+                if prefix.is_some() {
+                    let mut search_from = 0usize;
+                    while let Some(rel) = find_subslice(&header[search_from..], &open_tag) {
+                        let pos = search_from + rel;
+                        let after_start = pos + open_tag.len();
+                        let Some(&next_b) = header.get(after_start) else {
+                            break;
+                        };
+                        if !(matches!(next_b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+                            search_from = pos + 1;
+                            continue;
+                        }
+                        let Some(gt_rel) = super::sheets::stream::simd_memchr(
+                            b'>',
+                            &header[after_start..],
+                        ) else {
+                            break;
+                        };
+                        let attrs = trim_xml_ws(&header[after_start..after_start + gt_rel]);
+                        let after_tag = after_start + gt_rel + 1;
+                        if attrs == b"/" {
+                            footer.extend_from_slice(&header[after_tag..]);
+                            header.truncate(pos);
+                            phase = Phase::Footer;
+                        } else if attrs.is_empty() {
+                            let rem = header[after_tag..].to_vec();
+                            header.truncate(pos);
+                            phase = Phase::SkipSheetData;
+                            if !rem.is_empty()
+                                && scan_skip(&rem, &close_tag, &mut tail, &mut footer, header.len())?
+                            {
+                                phase = Phase::Footer;
+                            }
+                        } else {
+                            return None;
+                        }
+                        break;
+                    }
+                }
+            }
+            Phase::SkipSheetData => {
+                if scan_skip(chunk, &close_tag, &mut tail, &mut footer, header.len())? {
+                    phase = Phase::Footer;
+                }
+            }
+            Phase::Footer => {
+                if header.len() + footer.len() + chunk.len() > MAX_SHELL_BYTES {
+                    return None;
+                }
+                footer.extend_from_slice(chunk);
+            }
+        }
+    }
+
+    if phase != Phase::Footer || empty_tag.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(header.len() + empty_tag.len() + footer.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(empty_tag.as_bytes());
+    out.extend_from_slice(&footer);
+    let shell = String::from_utf8(out).ok()?;
+    extract_ws_prefix(&shell)?;
+    shell.contains(&empty_tag).then(|| Arc::from(shell))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -589,6 +917,7 @@ pub(super) struct DeltaSummary {
     pub handled_audit: bool,
     pub handled_note_sheets: HashSet<u64>,
     pub trusted_parts: HashMap<String, (u32, u64)>,
+    pub style_xf_updates: HashMap<u64, HashMap<CellRef, Option<u16>>>,
 }
 
 #[derive(Default)]
@@ -2721,6 +3050,7 @@ where
     let mut any_filter = false;
     let mut any_page = false;
     let mut handled_note_sheets: HashSet<u64> = HashSet::new();
+    let mut style_xf_updates: HashMap<u64, HashMap<CellRef, Option<u16>>> = HashMap::new();
     let sst = signature(&mut zip, "xl/sharedStrings.xml");
     let style_part = signature(&mut zip, "xl/styles.xml");
     let formula_names = crate::collect_formula_names(wb);
@@ -2867,6 +3197,13 @@ where
             || changes.filter_xml.is_some()
             || changes.page_edit;
         if has_sheet_work {
+            if source.non_canonical_xfs.is_some()
+                && !changes.styles.updates.is_empty()
+                && changes.styles.rows.is_empty()
+                && changes.styles.cols.is_empty()
+            {
+                style_xf_updates.insert(sheet.identity, changes.styles.updates.clone());
+            }
             if sheets
                 .insert(part.clone(), (sheet, &source.store, changes))
                 .is_some()
@@ -3563,6 +3900,7 @@ where
         handled_audit,
         handled_note_sheets,
         trusted_parts,
+        style_xf_updates,
     })
 }
 #[cfg(test)]

@@ -2137,6 +2137,123 @@ fn reconcile_biff8_dirty_flag(
     }
 }
 
+/// Exact per-subsystem committed state snapshots captured only for dirty subsystems on an OOXML
+/// save snapshot. During `SaveReceipt::adopt_document_disposing_old`, a dirty flag is cleared ONLY
+/// if the live workbook's current state for that subsystem still matches what was committed to disk.
+#[derive(Clone, Debug, Default)]
+struct OoxmlSheetDirtySnapshot {
+    styles_dirty: bool,
+    row_styles_dirty: bool,
+    col_styles_dirty: bool,
+    rich_dirty: bool,
+    style_edits: crate::model::CellJournal,
+    declared_dynamic_formulas: crate::model::CellSet<crate::model::CellRef>,
+    merges: Option<crate::merges::Merges>,
+    cf: Option<crate::cf::CfSheet>,
+    dv: Option<Vec<crate::dv::DataValidation>>,
+    notes: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::Note>>,
+    threads: Option<std::collections::HashMap<crate::model::CellRef, crate::notes::ThreadedComment>>,
+    ignored_errors: Option<crate::model::CellSet<(u32, u32)>>,
+    freeze: Option<Option<(u32, u32)>>,
+    layout: Option<Biff8LayoutSnapshot>,
+    filter: Option<(
+        Option<crate::sort_filter::Filter>,
+        Vec<Option<Box<crate::sort_filter::Filter>>>,
+        crate::layout::HiddenIndices,
+    )>,
+    page: Option<crate::page::PageSetup>,
+    tables: Option<Vec<crate::table::Table>>,
+    hyperlinks: Option<crate::model::CellMetadata<(u32, u32), crate::hyperlinks::Hyperlink>>,
+    hidden: Option<(bool, bool)>,
+    sparklines: Option<Vec<crate::sparkline::Sparkline>>,
+    foreign_anchors: Option<Vec<crate::textbox::ForeignAnchor>>,
+    pictures: Option<Vec<crate::pic::Picture>>,
+    textboxes: Option<Vec<crate::textbox::TextBox>>,
+    protection: Option<Option<crate::protection::SheetProtection>>,
+    protected_ranges: Option<Vec<crate::protection::ProtectedRange>>,
+    scenarios: Option<(
+        Vec<crate::scenarios::Scenario>,
+        crate::scenarios::ScenarioSettings,
+    )>,
+    tab_color: Option<Option<[u8; 3]>>,
+    outline_pr: Option<(bool, bool, bool)>,
+    view: Option<(u16, bool, bool)>,
+}
+
+impl OoxmlSheetDirtySnapshot {
+    fn capture(sh: &Sheet) -> Self {
+        Self {
+            styles_dirty: sh.styles_dirty,
+            row_styles_dirty: sh.row_styles_dirty,
+            col_styles_dirty: sh.col_styles_dirty,
+            rich_dirty: sh.rich_dirty,
+            style_edits: sh.style_edits.clone(),
+            declared_dynamic_formulas: sh.declared_dynamic_formulas.clone(),
+            merges: sh.merges_dirty.then(|| sh.merges.clone()),
+            cf: sh.cf_dirty.then(|| sh.cf.clone()),
+            dv: sh.dv_dirty.then(|| sh.dv.clone()),
+            notes: sh.notes_dirty.then(|| sh.notes.clone()),
+            threads: sh.threads_dirty.then(|| sh.threads.clone()),
+            ignored_errors: sh.ignored_errors_dirty.then(|| sh.ignored_errors.clone()),
+            freeze: sh.freeze_dirty.then_some(sh.freeze),
+            layout: sh.layout_dirty.then(|| Biff8LayoutSnapshot::capture(sh)),
+            filter: sh.filter_dirty.then(|| {
+                (
+                    sh.filter.clone(),
+                    sh.tables.iter().map(|t| t.filter.clone()).collect(),
+                    sh.hidden_rows.clone(),
+                )
+            }),
+            page: sh.page_dirty.then(|| sh.page.clone()),
+            tables: sh.tables_dirty.then(|| sh.tables.clone()),
+            hyperlinks: sh.hyperlinks_dirty.then(|| sh.hyperlinks.clone()),
+            hidden: sh.hidden_dirty.then_some((sh.hidden, sh.very_hidden)),
+            sparklines: sh.sparklines_dirty.then(|| sh.sparklines.clone()),
+            foreign_anchors: sh
+                .foreign_anchors_dirty
+                .then(|| sh.foreign_anchors.clone()),
+            pictures: sh.pictures_dirty.then(|| sh.pictures.clone()),
+            textboxes: sh.textboxes_dirty.then(|| sh.textboxes.clone()),
+            protection: sh.protect_dirty.then(|| sh.protection.clone()),
+            protected_ranges: sh
+                .protected_ranges_dirty
+                .then(|| sh.protected_ranges.clone()),
+            scenarios: sh
+                .scenarios_dirty
+                .then(|| (sh.scenarios.clone(), sh.scenario_settings.clone())),
+            tab_color: sh.tab_color_dirty.then_some(sh.tab_color),
+            outline_pr: sh.outline_pr_dirty.then_some((
+                sh.outline_summary_below,
+                sh.outline_summary_right,
+                sh.outline_symbols,
+            )),
+            view: sh
+                .view_dirty
+                .then_some((sh.zoom_scale, sh.show_gridlines, sh.show_headings)),
+        }
+    }
+}
+
+#[inline]
+fn style_table_id_unchanged(
+    saved: &crate::style::StyleTable,
+    live: &crate::style::StyleTable,
+    unchanged_prefix: usize,
+    id: u16,
+) -> bool {
+    let idx = usize::from(id);
+    if idx < unchanged_prefix {
+        return true;
+    }
+    idx < saved.len()
+        && idx < live.len()
+        && saved.get(id) == live.get(id)
+        && saved.theme_of(id) == live.theme_of(id)
+        && saved.pattern_of(id) == live.pattern_of(id)
+        && saved.diag_of(id) == live.diag_of(id)
+        && saved.quote_of(id) == live.quote_of(id)
+}
+
 /// Metadata produced by one successfully replaced OOXML package. It can be
 /// applied to a newer live document without resetting edits made during save.
 #[derive(Debug, Default)]
@@ -2144,6 +2261,12 @@ pub struct SaveReceipt {
     /// True when sheet cell changes were applied by the verified source-package delta writer.
     pub used_cell_delta: bool,
     sheets: std::collections::HashMap<u64, SavedSheet>,
+    ooxml_committed_style_table: Option<crate::style::StyleTable>,
+    ooxml_committed_names: Option<(
+        Vec<(String, Option<usize>, String)>,
+        std::collections::BTreeSet<(String, Option<usize>)>,
+    )>,
+    ooxml_committed_protection: Option<Option<crate::protection::WorkbookProtection>>,
     source_encryption: Option<crate::crypto::EncryptionSettings>,
     package_revision: Option<crate::model::PackageSource>,
     xlsb_source: Option<[u8;32]>,
@@ -2171,6 +2294,7 @@ struct SavedSheet {
     cells: crate::store::CellVersion,
     source_cells: Option<SourceCells>,
     cleared: crate::model::CellJournal,
+    dirty: OoxmlSheetDirtySnapshot,
 }
 
 #[derive(Debug)]
@@ -2208,14 +2332,22 @@ impl Drop for RestoreFile {
     }
 }
 
-/// Previous `SourceCells` baselines displaced by adopting a newer `SaveReceipt`.
-/// Callers may move this onto a background disposal worker to avoid dropping
-/// large `Store` / `StyleMap` snapshots synchronously on the UI thread.
-pub struct RetiredSaveBaselines(Vec<SourceCells>);
+/// Previous `SourceCells` and `BasePackage` baselines displaced by adopting a newer `SaveReceipt`.
+/// Callers may move this onto a background disposal worker to avoid dropping large `Store` /
+/// `StyleMap` snapshots or blocking on `BasePackage::drop` (`wait_ready` + temp cleanup) on the UI thread.
+pub struct RetiredSaveBaselines {
+    sources: Vec<SourceCells>,
+    package_template: Option<crate::model::PackageSource>,
+    package_current: Option<crate::model::PackageSource>,
+    base_package: Option<std::sync::Arc<crate::model::BasePackage>>,
+}
 
 impl RetiredSaveBaselines {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.sources.is_empty()
+            && self.package_template.is_none()
+            && self.package_current.is_none()
+            && self.base_package.is_none()
     }
 }
 
@@ -2243,8 +2375,18 @@ impl SaveReceipt {
     }
 
     pub fn apply_to(&self, wb: &mut Workbook) {
+        let _ = self.apply_to_disposing_old(wb);
+    }
+
+    fn apply_to_disposing_old(
+        &self,
+        wb: &mut Workbook,
+    ) -> (
+        Option<crate::model::PackageSource>,
+        Option<crate::model::PackageSource>,
+    ) {
         wb.source_encryption.clone_from(&self.source_encryption);
-        wb.package_revision.set(self.package_revision.clone());
+        let displaced_packages = wb.package_revision.replace(self.package_revision.clone());
         wb.xlsb_source=self.xlsb_source;
         wb.biff8_source = self.biff8_source;
         if self.biff8_source.is_some() {
@@ -2560,6 +2702,7 @@ impl SaveReceipt {
         if any_charts_still_dirty {
             wb.dirty = true;
         }
+        displaced_packages
     }
 
     /// Build a portable [`crate::sync::OoxmlChartSaveReceipt`] describing newly persisted
@@ -2627,18 +2770,18 @@ impl SaveReceipt {
         let _ = self.adopt_document_disposing_old(wb, target, calculation_matches);
     }
 
-    /// Adopt a completed save while returning any replaced `SourceCells` baselines
-    /// so the UI thread can hand them to an off-thread disposal worker.
+    /// Adopt a completed save while returning any replaced `SourceCells` and `BasePackage`
+    /// baselines so the UI thread can hand them to an off-thread disposal worker.
     pub fn adopt_document_disposing_old(
         &self,
         wb: &mut Workbook,
         target: &Path,
         calculation_matches: bool,
     ) -> RetiredSaveBaselines {
-        self.apply_to(wb);
+        let (package_template, package_current) = self.apply_to_disposing_old(wb);
         wb.path = Some(target.to_owned());
         wb.draft_title = None;
-        wb.base_package = None;
+        let retired_base_package = wb.base_package.take();
         if self.cleared_audit {
             wb.audit.log = None;
             wb.audit.stripped_marker = None;
@@ -2657,47 +2800,285 @@ impl SaveReceipt {
                 committed.bind_workbook_sheets(wb);
             }
         }
+        if !self.sheets.is_empty() {
+            if let Some((saved_names, saved_hidden)) = &self.ooxml_committed_names
+                && wb.names == *saved_names
+                && wb.hidden_names == *saved_hidden
+            {
+                wb.names_dirty = false;
+            }
+            if let Some(saved_prot) = &self.ooxml_committed_protection
+                && wb.protection == *saved_prot
+            {
+                wb.protection_dirty = false;
+            }
+        }
+        let style_check = self.ooxml_committed_style_table.as_ref().map(|saved_table| {
+            let prefix = saved_table.unchanged_prefix_len(&wb.styles);
+            let all_unchanged = prefix >= saved_table.len();
+            (saved_table, prefix, all_unchanged)
+        });
+        let mut any_post_snapshot_dirty =
+            !self.sheets.is_empty() && (wb.names_dirty || wb.protection_dirty);
         let mut retired = Vec::new();
+        let wb_styles = &wb.styles;
         for sheet in &mut wb.sheets {
-            let Some(saved) = self.sheets.get(&sheet.identity) else { continue };
+            let Some(saved) = self.sheets.get(&sheet.identity) else {
+                if !self.sheets.is_empty() {
+                    any_post_snapshot_dirty = true;
+                }
+                continue;
+            };
             sheet.saved_cells = Some(saved.cells.clone());
-            if let Some(old_source) = std::mem::replace(&mut sheet.source_cells, saved.source_cells.clone()) {
+            if let Some(old_source) =
+                std::mem::replace(&mut sheet.source_cells, saved.source_cells.clone())
+            {
                 retired.push(old_source);
             }
             sheet.source_needs_dom_repair = saved.source_needs_dom_repair;
-            if sheet.cell_version() != &saved.cells {
-                continue;
-            }
-            if wb.dirty || !calculation_matches {
-                // Another sheet can be edited during this write. A matching
-                // cell version confirms this sheet even across snapshot forks;
-                // its live metadata and any newer deletion journal still win.
-                if !sheet.has_pending_sheet_metadata() {
-                    sheet.edited = false;
+
+            // Prune `sheet.cleared` safely even when concurrent post-snapshot edits changed
+            // `cell_version`: only retire keys proven absent in the newly committed store.
+            let cells_match = sheet.cell_version() == &saved.cells;
+            if !saved.cleared.is_empty() {
+                if cells_match {
+                    sheet.cleared.subtract(&saved.cleared);
+                } else if let Some(src) = &saved.source_cells {
+                    sheet.cleared.retain(|key| {
+                        !saved.cleared.contains(key) || src.store.contains(key.row, key.col)
+                    });
                 }
-                sheet.cleared.retain(|key| !saved.cleared.contains(key));
-                continue;
             }
-            // These fields caused the OOXML writer to serialize the sheet.
-            // Its committed source part now includes those edits and deletions.
-            sheet.edited = false;
-            sheet.cleared.clear();
-            sheet.style_edits.clear();
-            sheet.styles_dirty = false;
-            sheet.row_styles_dirty = false;
-            sheet.col_styles_dirty = false;
-            sheet.merges_dirty = false;
-            sheet.notes_dirty = false;
-            if saved.source_cells.as_ref().is_some_and(|source| source.rich == sheet.rich) {
+
+            // Reconcile every per-sheet metadata dirty flag independently of other sheets,
+            // `wb.dirty`, `calculation_matches`, and concurrent cell edits on this sheet.
+            let dirty = &saved.dirty;
+            if let (Some(src), Some((saved_table, unchanged_prefix, all_unchanged))) =
+                (&saved.source_cells, style_check)
+            {
+                let row_styles_same = src.row_styles == sheet.row_styles
+                    && (all_unchanged
+                        || sheet.row_styles.values().all(|&sid| {
+                            style_table_id_unchanged(saved_table, wb_styles, unchanged_prefix, sid)
+                        }));
+                if dirty.row_styles_dirty && row_styles_same {
+                    sheet.row_styles_dirty = false;
+                }
+                let col_styles_same = src.col_styles == sheet.col_styles
+                    && (all_unchanged
+                        || sheet.col_styles.values().all(|&sid| {
+                            style_table_id_unchanged(saved_table, wb_styles, unchanged_prefix, sid)
+                        }));
+                if dirty.col_styles_dirty && col_styles_same {
+                    sheet.col_styles_dirty = false;
+                }
+                let cell_styles_same = src.styles == sheet.styles
+                    && (all_unchanged
+                        || sheet.styles.iter().all(|(_, &sid)| {
+                            style_table_id_unchanged(saved_table, wb_styles, unchanged_prefix, sid)
+                        }));
+                if !dirty.style_edits.is_empty() {
+                    if cell_styles_same {
+                        sheet.style_edits.subtract(&dirty.style_edits);
+                    } else {
+                        let saved_styles = &src.styles;
+                        let live_styles = &sheet.styles;
+                        sheet.style_edits.retain(|key| {
+                            if !dirty.style_edits.contains(key) {
+                                return true;
+                            }
+                            let saved_sid = saved_styles.get(key).copied();
+                            let live_sid = live_styles.get(key).copied();
+                            if saved_sid != live_sid {
+                                return true;
+                            }
+                            if !all_unchanged
+                                && let Some(sid) = live_sid
+                                && !style_table_id_unchanged(
+                                    saved_table,
+                                    wb_styles,
+                                    unchanged_prefix,
+                                    sid,
+                                )
+                            {
+                                return true;
+                            }
+                            false
+                        });
+                    }
+                }
+                if dirty.styles_dirty
+                    && cell_styles_same
+                    && !sheet.row_styles_dirty
+                    && !sheet.col_styles_dirty
+                    && sheet.style_edits.is_empty()
+                {
+                    sheet.styles_dirty = false;
+                }
+            }
+
+            if dirty.rich_dirty
+                && saved
+                    .source_cells
+                    .as_ref()
+                    .is_some_and(|src| src.rich == sheet.rich)
+            {
                 sheet.rich_dirty = false;
             }
-            sheet.cf_dirty = false;
-            sheet.dv_dirty = false;
-            sheet.freeze_dirty = false;
-            sheet.filter_dirty = false;
-            sheet.page_dirty = false;
+            if dirty.merges.as_ref().is_some_and(|s| {
+                s.revision() == sheet.merges.revision() || s.as_slice() == sheet.merges.as_slice()
+            }) {
+                sheet.merges_dirty = false;
+            }
+            if dirty.notes.as_ref().is_some_and(|s| *s == sheet.notes) {
+                sheet.notes_dirty = false;
+            }
+            if dirty.threads.as_ref().is_some_and(|s| *s == sheet.threads) {
+                sheet.threads_dirty = false;
+            }
+            if dirty.cf.as_ref().is_some_and(|s| *s == sheet.cf) {
+                sheet.cf_dirty = false;
+            }
+            if dirty.dv.as_ref().is_some_and(|s| *s == sheet.dv) {
+                sheet.dv_dirty = false;
+            }
+            if dirty.freeze.is_some_and(|s| s == sheet.freeze) {
+                sheet.freeze_dirty = false;
+            }
+            if dirty.filter.as_ref().is_some_and(|(sf, tfs, hr)| {
+                sheet.filter == *sf
+                    && sheet.hidden_rows == *hr
+                    && sheet.tables.len() == tfs.len()
+                    && sheet
+                        .tables
+                        .iter()
+                        .zip(tfs.iter())
+                        .all(|(t, tf)| t.filter == *tf)
+            }) {
+                sheet.filter_dirty = false;
+            }
+            if dirty.page.as_ref().is_some_and(|s| *s == sheet.page) {
+                sheet.page_dirty = false;
+            }
+            if dirty.layout.as_ref().is_some_and(|s| s.matches(sheet)) {
+                sheet.layout_dirty = false;
+            }
+            if dirty.tables.as_ref().is_some_and(|s| *s == sheet.tables) {
+                sheet.tables_dirty = false;
+            }
+            if dirty
+                .hyperlinks
+                .as_ref()
+                .is_some_and(|s| *s == sheet.hyperlinks)
+            {
+                sheet.hyperlinks_dirty = false;
+            }
+            if dirty.pictures.as_ref().is_some_and(|s| *s == sheet.pictures) {
+                sheet.pictures_dirty = false;
+            }
+            if dirty
+                .textboxes
+                .as_ref()
+                .is_some_and(|s| *s == sheet.textboxes)
+            {
+                sheet.textboxes_dirty = false;
+            }
+            if dirty
+                .foreign_anchors
+                .as_ref()
+                .is_some_and(|s| *s == sheet.foreign_anchors)
+            {
+                sheet.foreign_anchors_dirty = false;
+            }
+            if dirty
+                .sparklines
+                .as_ref()
+                .is_some_and(|s| *s == sheet.sparklines)
+            {
+                sheet.sparklines_dirty = false;
+            }
+            if dirty
+                .protection
+                .as_ref()
+                .is_some_and(|s| *s == sheet.protection)
+            {
+                sheet.protect_dirty = false;
+            }
+            if dirty
+                .protected_ranges
+                .as_ref()
+                .is_some_and(|s| *s == sheet.protected_ranges)
+            {
+                sheet.protected_ranges_dirty = false;
+            }
+            if dirty
+                .view
+                .is_some_and(|v| v == (sheet.zoom_scale, sheet.show_gridlines, sheet.show_headings))
+            {
+                sheet.view_dirty = false;
+            }
+            if dirty.tab_color.is_some_and(|c| c == sheet.tab_color) {
+                sheet.tab_color_dirty = false;
+            }
+            if dirty.outline_pr.is_some_and(|o| {
+                o == (
+                    sheet.outline_summary_below,
+                    sheet.outline_summary_right,
+                    sheet.outline_symbols,
+                )
+            }) {
+                sheet.outline_pr_dirty = false;
+            }
+            if dirty
+                .scenarios
+                .as_ref()
+                .is_some_and(|(sc, cfg)| sheet.scenarios == *sc && sheet.scenario_settings == *cfg)
+            {
+                sheet.scenarios_dirty = false;
+            }
+            if dirty
+                .ignored_errors
+                .as_ref()
+                .is_some_and(|s| *s == sheet.ignored_errors)
+            {
+                sheet.ignored_errors_dirty = false;
+            }
+            if dirty
+                .hidden
+                .is_some_and(|(h, vh)| sheet.hidden == h && sheet.very_hidden == vh)
+            {
+                sheet.hidden_dirty = false;
+            }
+
+            let cell_state_matches = cells_match
+                && sheet.cleared.is_empty()
+                && !sheet.styles_dirty
+                && !sheet.row_styles_dirty
+                && !sheet.col_styles_dirty
+                && sheet.style_edits.is_empty()
+                && !sheet.rich_dirty
+                && saved.source_cells.as_ref().is_some_and(|src| {
+                    src.arrays.as_ref() == &sheet.arrays
+                        && src.spilled == sheet.spilled
+                        && src.spill_shapes == sheet.saved_spill_shapes()
+                        && dirty.declared_dynamic_formulas == sheet.declared_dynamic_formulas
+                });
+            if cell_state_matches && (calculation_matches || !sheet.has_pending_sheet_metadata()) {
+                sheet.edited = false;
+            }
+            if !cell_state_matches || sheet.has_pending_sheet_metadata() {
+                any_post_snapshot_dirty = true;
+            }
         }
-        RetiredSaveBaselines(retired)
+        if any_post_snapshot_dirty {
+            wb.dirty = true;
+        }
+        RetiredSaveBaselines {
+            sources: retired,
+            package_template,
+            package_current,
+            base_package: retired_base_package,
+        }
     }
 }
 
@@ -2705,8 +3086,13 @@ impl SaveReceipt {
 struct CellWrite {
     styles: Option<delta::SavedStyles>,
     used_delta: bool,
+    cell_xfs_preserved: bool,
     created_charts: std::collections::HashMap<(u64, usize), (String, String)>,
     trusted_parts: std::collections::HashMap<String, (u32, u64)>,
+    style_xf_updates: std::collections::HashMap<
+        u64,
+        std::collections::HashMap<crate::model::CellRef, Option<u16>>,
+    >,
 }
 
 // Reconstruct only unambiguous raw XF numbers from the committed style part via the
@@ -2774,6 +3160,9 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
     let targets = crate::patch::sheet_targets_xml(Some(&book),Some(&rels));
     let rebuilt = std::cell::OnceCell::new();
     let unstyled_map = std::cell::OnceCell::new();
+    let any_style_dirty = wb.sheets.iter().any(|s| {
+        s.styles_dirty || s.row_styles_dirty || s.col_styles_dirty || !s.style_edits.is_empty()
+    });
     let sheets = wb.sheets.iter().map(|sheet| {
         let part = targets.get(&sheet.name)
             .with_context(|| format!("已保存文件缺少工作表: {}", sheet.name))?;
@@ -2781,9 +3170,10 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
             part: part.clone(),
             source_needs_dom_repair: sheet.source_needs_dom_repair &&
                 (write.used_delta || !(sheet.row_styles_dirty || sheet.col_styles_dirty)),
-            source_cells: SourceCells::capture(zip, part, sheet).map(|mut source| {
-                if let Some(styles) = &write.styles { styles.attach(&mut source); }
-                else if sheet.source_part.is_none() && sheet.styles.is_empty()
+            source_cells: SourceCells::capture_for_save(zip, part, sheet, write.cell_xfs_preserved).map(|mut source| {
+                if let Some(styles) = &write.styles {
+                    styles.attach_if_compatible(&mut source, write.cell_xfs_preserved);
+                } else if sheet.source_part.is_none() && sheet.styles.is_empty()
                     && sheet.row_styles.is_empty() && sheet.col_styles.is_empty() {
                     // No user XF was assigned when this sheet was created. On
                     // its next save, font edits must still prove the raw cell XF
@@ -2796,15 +3186,28 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
                     committed_style_map(zip, wb)) {
                     source.set_style_map(map.clone());
                 }
+                source.reconcile_non_canonical_xfs(
+                    sheet,
+                    &wb.styles,
+                    write.used_delta,
+                    write.cell_xfs_preserved,
+                    write.style_xf_updates.get(&sheet.identity),
+                );
                 source
             }),
             cells: sheet.cell_version().clone(),
             cleared: sheet.cleared.clone(),
+            dirty: OoxmlSheetDirtySnapshot::capture(sheet),
         }))
     }).collect::<Result<_>>()?;
     Ok(SaveReceipt {
         used_cell_delta: write.used_delta,
         sheets,
+        ooxml_committed_style_table: any_style_dirty.then(|| wb.styles.clone()),
+        ooxml_committed_names: wb
+            .names_dirty
+            .then(|| (wb.names.clone(), wb.hidden_names.clone())),
+        ooxml_committed_protection: wb.protection_dirty.then(|| wb.protection.clone()),
         source_encryption: wb.encryption.clone(),
         package_revision:None,
         xlsb_source:None,
@@ -2886,7 +3289,9 @@ fn collect_trusted_signatures(wb: &Workbook) -> std::collections::HashMap<String
                 && !sheet.textboxes_dirty
                 && !sheet.foreign_anchors_dirty
                 && !sheet.pictures_dirty
-                && !sheet.hyperlinks_dirty;
+                && !sheet.hyperlinks_dirty
+                && !sheet.threads_dirty
+                && sheet.deleted_charts.is_empty();
             let (sheet_sig, sst_sig, style_sig) = src.trusted_signatures();
             if untouched_sheet {
                 trusted.insert(part.clone(), sheet_sig);
@@ -4992,15 +5397,19 @@ fn try_save_encrypted_delta_in_memory(
     });
     let mut saved_styles = None;
     let mut plain_bytes = Vec::new();
-    let (used_delta, trusted_parts) = if needs_delta {
+    let (used_delta, trusted_parts, style_xf_updates) = if needs_delta {
         let summary = delta::write_to_memory(base_bytes, wb, &mut saved_styles, &mut plain_bytes)?;
         if !summary.patched {
             return Ok(None);
         }
-        (true, summary.trusted_parts)
+        (true, summary.trusted_parts, summary.style_xf_updates)
     } else {
         plain_bytes.extend_from_slice(base_bytes);
-        (false, std::collections::HashMap::new())
+        (
+            false,
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        )
     };
     let mut pre_encrypt_trusted = collect_trusted_signatures(wb);
     pre_encrypt_trusted.extend(trusted_parts.iter().map(|(k, &v)| (k.clone(), v)));
@@ -5012,8 +5421,10 @@ fn try_save_encrypted_delta_in_memory(
     let write = CellWrite {
         styles: saved_styles,
         used_delta,
+        cell_xfs_preserved: true,
         created_charts: std::collections::HashMap::new(),
         trusted_parts,
+        style_xf_updates,
     };
     let mut out_zip = zip::ZipArchive::new(std::io::Cursor::new(plain_bytes.as_slice()))?;
     let receipt = package_receipt_from_zip(&mut out_zip, wb, write)?;
@@ -6284,8 +6695,10 @@ fn save_plain_at(
         return Ok(CellWrite {
             styles: fresh_res.styles,
             used_delta: false,
+            cell_xfs_preserved: false,
             created_charts: std::collections::HashMap::new(),
             trusted_parts: fresh_res.trusted_parts,
+            style_xf_updates: std::collections::HashMap::new(),
         });
     }
 
@@ -7063,11 +7476,18 @@ fn save_plain_at(
     if !handled_audit {
         crate::audit::sync_package_audit(path, wb)?;
     }
+    let any_pivot_rebuilt = wb.pivots.iter().any(|p| p.needs_rebuild(wb));
     Ok(CellWrite {
         styles: saved_styles,
         used_delta: patched,
+        cell_xfs_preserved: can_bypass && !any_pivot_rebuilt,
         created_charts,
         trusted_parts,
+        style_xf_updates: if patched {
+            delta_summary.style_xf_updates
+        } else {
+            std::collections::HashMap::new()
+        },
     })
 }
 
@@ -9501,6 +9921,830 @@ mod tests {
         );
         assert!(!live.sheets[0].cf_dirty, "unchanged cf_dirty must be cleared");
         assert!(!live.sheets[0].freeze_dirty, "unchanged freeze_dirty must be cleared");
+    }
+
+    #[test]
+    fn ooxml_adopt_clears_all_17_metadata_flags_and_preserves_fast_baselines_across_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta-fast-baselines.xlsx");
+
+        // Create and load a 2-sheet canonical workbook with Sheet1 >= 1 MiB XML so `load()`
+        // exercises the real streaming loader and populates both `clean_shell` and `non_canonical_xfs`.
+        let mut init = Workbook::new_blank();
+        init.sheets.push(Sheet::new("Sheet2"));
+        for row in 0..8 {
+            init.sheets[0].set(
+                row,
+                0,
+                Cell {
+                    value: Value::Number((row + 1) as f64),
+                    formula: None,
+                },
+            );
+            init.sheets[0].set(
+                row,
+                1,
+                Cell {
+                    value: Value::text(format!("Item{row}")),
+                    formula: None,
+                },
+            );
+        }
+        for row in 10..6_500 {
+            for col in 0..6 {
+                init.sheets[0].set(
+                    row,
+                    col,
+                    Cell {
+                        value: Value::Number((row * 10 + col) as f64),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        init.sheets[0].set(0, 5, Cell { value: Value::text("ColA"), formula: None });
+        init.sheets[0].set(0, 6, Cell { value: Value::text("ColB"), formula: None });
+        init.sheets[0].set(1, 5, Cell { value: Value::Number(10.0), formula: None });
+        init.sheets[0].set(1, 6, Cell { value: Value::Number(20.0), formula: None });
+        init.sheets[1].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        save_atomic(&path, &init).unwrap();
+
+        let mut wb = load(&path).unwrap();
+        let s1_part = wb.sheets[0].source_part.clone().unwrap();
+        let s2_part = wb.sheets[1].source_part.clone().unwrap();
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.clean_shell())
+                .is_some(),
+            "loaded canonical sheet must have clean_shell"
+        );
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.non_canonical_xfs())
+                .is_some(),
+            "loaded canonical sheet must have non_canonical_xfs"
+        );
+        assert!(collect_trusted_signatures(&wb).contains_key(&s1_part));
+        assert!(collect_trusted_signatures(&wb).contains_key(&s2_part));
+
+        // 1. Consecutive saves editing styles -> layout/col widths -> merges -> filters -> CF/DV -> tables & names.
+        let base_sid = wb.sheets[0].style_of(0, 0);
+        let mut bold_style = wb.styles.get(base_sid).clone();
+        bold_style.bold = true;
+        let bold_sid = wb.styles.intern_derived(base_sid, bold_style);
+        wb.sheets[0].set_style(0, 0, bold_sid);
+        let r = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r.used_cell_delta, "single cell bold edit must take delta fast path");
+        r.adopt_document(&mut wb, &path, true);
+        assert!(!wb.sheets[0].styles_dirty && wb.sheets[0].style_edits.is_empty() && !wb.sheets[0].edited);
+        assert!(
+            wb.sheets[0].source_cells.as_ref().and_then(|s| s.clean_shell()).is_some(),
+            "style edit must preserve clean_shell"
+        );
+        assert!(
+            wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some(),
+            "delta cell-style edit must preserve non_canonical_xfs"
+        );
+        assert!(collect_trusted_signatures(&wb).contains_key(&s1_part));
+
+        // 2. Layout / column width edit.
+        wb.sheets[0].cols.set(0, 180.0);
+        wb.sheets[0].layout_dirty = true;
+        let r = save_atomic_with_receipt(&path, &wb).unwrap();
+        r.adopt_document(&mut wb, &path, true);
+        assert!(!wb.sheets[0].layout_dirty, "layout_dirty must be cleared");
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.clean_shell())
+                .is_some_and(|sh| sh.contains("<cols>")),
+            "layout edit must refresh clean_shell with updated <cols>"
+        );
+        assert!(
+            wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some(),
+            "layout edit must preserve non_canonical_xfs"
+        );
+        assert!(collect_trusted_signatures(&wb).contains_key(&s1_part));
+
+        // 3. Merges edit.
+        wb.sheets[0].merges.push((2, 2, 3, 3));
+        wb.sheets[0].merges_dirty = true;
+        let r = save_atomic_with_receipt(&path, &wb).unwrap();
+        r.adopt_document(&mut wb, &path, true);
+        assert!(!wb.sheets[0].merges_dirty, "merges_dirty must be cleared");
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.clean_shell())
+                .is_some_and(|sh| sh.contains("mergeCells")),
+            "merges edit must refresh clean_shell with <mergeCells>"
+        );
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some());
+        assert!(collect_trusted_signatures(&wb).contains_key(&s1_part));
+
+        // 4. Filter + freeze + page edit.
+        wb.sheets[0].filter = Some(crate::sort_filter::Filter::new(0, 0, 7, 1));
+        wb.sheets[0].filter_dirty = true;
+        wb.sheets[0].freeze = Some((1, 0));
+        wb.sheets[0].freeze_dirty = true;
+        wb.sheets[0].page.landscape = true;
+        wb.sheets[0].page_dirty = true;
+        let r = save_atomic_with_receipt(&path, &wb).unwrap();
+        r.adopt_document(&mut wb, &path, true);
+        assert!(!wb.sheets[0].filter_dirty && !wb.sheets[0].freeze_dirty && !wb.sheets[0].page_dirty);
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.clean_shell())
+                .is_some_and(|sh| sh.contains("autoFilter")),
+            "filter edit must refresh clean_shell with <autoFilter>"
+        );
+        assert!(wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some());
+        assert!(collect_trusted_signatures(&wb).contains_key(&s1_part));
+
+        // 5. CF + DV edit (including a DXF that modifies xl/styles.xml without touching cellXfs).
+        wb.sheets[0].cf.dxfs.push(crate::cf::Dxf {
+            bold: true,
+            ..Default::default()
+        });
+        wb.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(0, 0, 7, 0)],
+            rules: vec![crate::cf::CfRule {
+                kind: crate::cf::CfKind::CellIs {
+                    op: crate::cf::CfOp::Greater,
+                    a: "3".into(),
+                    b: String::new(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        wb.sheets[0].cf_dirty = true;
+        wb.sheets[0].dv.push(crate::dv::DataValidation {
+            ranges: vec![(0, 0, 7, 0)],
+            kind: crate::dv::DvKind::Whole,
+            op: crate::dv::DvOp::Between,
+            f1: "1".into(),
+            f2: "100".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].dv_dirty = true;
+        let r = save_atomic_with_receipt(&path, &wb).unwrap();
+        r.adopt_document(&mut wb, &path, true);
+        assert!(!wb.sheets[0].cf_dirty && !wb.sheets[0].dv_dirty);
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.clean_shell())
+                .is_some_and(|sh| sh.contains("conditionalFormatting") && sh.contains("dataValidations")),
+            "CF/DV edit must refresh clean_shell with CF and DV XML"
+        );
+        assert!(
+            wb.sheets[0].source_cells.as_ref().and_then(|s| s.non_canonical_xfs()).is_some(),
+            "CF DXF append must preserve non_canonical_xfs"
+        );
+        assert!(collect_trusted_signatures(&wb).contains_key(&s1_part));
+
+        // 6. Tables + all remaining 17 metadata dirty flags + workbook protection/names.
+        wb.sheets[0].tables.push(crate::table::Table {
+            name: "SalesTable".into(),
+            display: "SalesTable".into(),
+            range: (0, 5, 1, 6),
+            columns: vec!["ColA".into(), "ColB".into()],
+            column_ids: vec![1, 2],
+            ..Default::default()
+        });
+        wb.sheets[0].tables_dirty = true;
+        wb.sheets[0].hyperlinks.insert(
+            (0, 1),
+            crate::hyperlinks::Hyperlink {
+                target: "https://example.com".into(),
+                external: true,
+                ..Default::default()
+            },
+        );
+        wb.sheets[0].hyperlinks_dirty = true;
+        wb.sheets[0].threads.insert(
+            crate::model::CellRef::new(1, 1),
+            crate::notes::ThreadedComment {
+                r: 1,
+                c: 1,
+                resolved: false,
+                entries: vec![crate::notes::ThreadEntry {
+                    id: crate::notes::new_ooxml_guid(),
+                    author: "Alice".into(),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    text: "Check value".into(),
+                }],
+            },
+        );
+        wb.sheets[0].threads_dirty = true;
+        // Minimal valid 1x1 PNG bytes for picture save roundtrip.
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        wb.sheets[0].pictures.push(crate::pic::Picture {
+            rect: (4, 4, 5, 5),
+            data: Some(std::sync::Arc::new(PNG_1X1.to_vec())),
+            ext: "png".into(),
+            name: "Pic1".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].pictures_dirty = true;
+        wb.sheets[0].textboxes.push(crate::textbox::TextBox {
+            id: 10,
+            name: "Box1".into(),
+            from: (4, 0, 6, 0),
+            to: (6, 0, 8, 0),
+            text: "Summary".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].textboxes_dirty = true;
+        wb.sheets[0].foreign_anchors_dirty = true;
+        wb.sheets[0].sparklines.push(crate::sparkline::Sparkline {
+            r: 0,
+            c: 3,
+            rect: (0, 0, 7, 0),
+            ..Default::default()
+        });
+        wb.sheets[0].sparklines_dirty = true;
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::new_with_password(""));
+        wb.sheets[0].protect_dirty = true;
+        wb.sheets[0]
+            .protected_ranges
+            .push(crate::protection::ProtectedRange::new(
+                "EditableArea",
+                vec![(0, 0, 7, 1)],
+                "",
+            ));
+        wb.sheets[0].protected_ranges_dirty = true;
+        wb.sheets[0].zoom_scale = 120;
+        wb.sheets[0].show_gridlines = false;
+        wb.sheets[0].view_dirty = true;
+        wb.sheets[0].tab_color = Some([0x11, 0x22, 0x33]);
+        wb.sheets[0].tab_color_dirty = true;
+        wb.sheets[0].outline_summary_below = false;
+        wb.sheets[0].outline_pr_dirty = true;
+        let mut sc = crate::scenarios::Scenario::new("BaseCase");
+        sc.cells.push(((0, 0), "10".into()));
+        wb.sheets[0].scenarios.push(sc);
+        wb.sheets[0].scenarios_dirty = true;
+        wb.sheets[0].ignored_errors.insert((0, 0));
+        wb.sheets[0].ignored_errors_dirty = true;
+        wb.sheets[1].set_visibility(crate::model::SheetVisibility::Hidden);
+        assert!(wb.sheets[1].hidden_dirty);
+        wb.names.push(("TaxRate".into(), None, "0.13".into()));
+        wb.names_dirty = true;
+        wb.protection = Some(crate::protection::WorkbookProtection::new_with_password(
+            "", true, false,
+        ));
+        wb.protection_dirty = true;
+
+        let r = save_atomic_with_receipt(&path, &wb).unwrap();
+        r.adopt_document(&mut wb, &path, true);
+
+        let sh0 = &wb.sheets[0];
+        assert!(!sh0.layout_dirty, "layout_dirty leaked");
+        assert!(!sh0.tables_dirty, "tables_dirty leaked");
+        assert!(!sh0.hyperlinks_dirty, "hyperlinks_dirty leaked");
+        assert!(!sh0.threads_dirty, "threads_dirty leaked");
+        assert!(!sh0.pictures_dirty, "pictures_dirty leaked");
+        assert!(!sh0.textboxes_dirty, "textboxes_dirty leaked");
+        assert!(!sh0.foreign_anchors_dirty, "foreign_anchors_dirty leaked");
+        assert!(!sh0.sparklines_dirty, "sparklines_dirty leaked");
+        assert!(!sh0.protect_dirty, "protect_dirty leaked");
+        assert!(!sh0.protected_ranges_dirty, "protected_ranges_dirty leaked");
+        assert!(!sh0.view_dirty, "view_dirty leaked");
+        assert!(!sh0.tab_color_dirty, "tab_color_dirty leaked");
+        assert!(!sh0.outline_pr_dirty, "outline_pr_dirty leaked");
+        assert!(!sh0.scenarios_dirty, "scenarios_dirty leaked");
+        assert!(!sh0.ignored_errors_dirty, "ignored_errors_dirty leaked");
+        assert!(!wb.sheets[1].hidden_dirty, "hidden_dirty leaked");
+        assert!(!wb.names_dirty, "wb.names_dirty leaked");
+        assert!(!wb.protection_dirty, "wb.protection_dirty leaked");
+        assert!(!sh0.has_pending_sheet_metadata(), "Sheet1 must have zero pending metadata flags");
+        assert!(
+            !wb.sheets[1].has_pending_sheet_metadata(),
+            "Sheet2 must have zero pending metadata flags"
+        );
+        assert!(
+            sh0.source_cells.as_ref().and_then(|s| s.clean_shell()).is_some(),
+            "clean_shell must remain available after all metadata saves"
+        );
+        assert!(
+            sh0.source_cells
+                .as_ref()
+                .and_then(|s| s.non_canonical_xfs())
+                .is_some(),
+            "non_canonical_xfs must remain available after metadata saves"
+        );
+        let trusted = collect_trusted_signatures(&wb);
+        assert!(
+            trusted.contains_key(&s1_part) && trusted.contains_key(&s2_part),
+            "both sheets must qualify for trusted_signatures once all dirty flags clear"
+        );
+
+        // 7. Subsequent edit to Sheet2 alone must NOT re-serialize Sheet1's worksheet XML bytes.
+        let s1_bytes_before = read_part(&path, &s1_part).unwrap();
+        wb.sheets[1].set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+        let r_next = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r_next.used_cell_delta, "subsequent Sheet2 edit must stay on delta fast path");
+        r_next.adopt_document(&mut wb, &path, true);
+        assert_eq!(
+            read_part(&path, &s1_part).unwrap(),
+            s1_bytes_before,
+            "untouched Sheet1 must be raw-copied verbatim without re-serialization"
+        );
+
+        // Reload and verify every single persisted edit roundtripped cleanly.
+        let reopened = load(&path).unwrap();
+        assert_eq!(reopened.sheets[1].value(0, 0), Value::Number(99.0));
+        assert!(reopened.sheets[1].hidden);
+        assert!(reopened.names.iter().any(|(n, _, f)| n == "TaxRate" && f == "0.13"));
+        assert!(reopened.protection.as_ref().is_some_and(|p| p.lock_structure));
+        assert_eq!(reopened.sheets[0].merges.as_slice(), &[(2, 2, 3, 3)]);
+        assert_eq!(reopened.sheets[0].freeze, Some((1, 0)));
+        assert!(reopened.sheets[0].filter.is_some());
+        assert!(!reopened.sheets[0].cf.blocks.is_empty());
+        assert!(!reopened.sheets[0].dv.is_empty());
+        assert_eq!(reopened.sheets[0].tables.len(), 1);
+        assert_eq!(reopened.sheets[0].zoom_scale, 120);
+        assert!(!reopened.sheets[0].show_gridlines);
+        assert_eq!(reopened.sheets[0].tab_color, Some([0x11, 0x22, 0x33]));
+        assert!(!reopened.sheets[0].outline_summary_below);
+        assert!(reopened.sheets[0].protection.is_some());
+        assert_eq!(reopened.sheets[0].protected_ranges.len(), 1);
+        assert_eq!(reopened.sheets[0].sparklines.len(), 1);
+        assert_eq!(reopened.sheets[0].hyperlinks.len(), 1);
+        assert_eq!(reopened.sheets[0].threads.len(), 1);
+        assert_eq!(reopened.sheets[0].pictures.len(), 1);
+        assert_eq!(reopened.sheets[0].textboxes.len(), 1);
+        assert_eq!(reopened.sheets[0].scenarios.len(), 1);
+        assert!(reopened.sheets[0].ignored_errors.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn ooxml_multi_sheet_concurrent_save_clears_sheet1_while_preserving_sheet2_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi-sheet-concurrent.xlsx");
+
+        let mut init = Workbook::new_blank();
+        init.sheets.push(Sheet::new("Sheet2"));
+        init.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        init.sheets[0].set(0, 1, Cell { value: Value::text("remove_me"), formula: None });
+        init.sheets[1].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        save_atomic(&path, &init).unwrap();
+
+        let mut live = load(&path).unwrap();
+        let s1_part = live.sheets[0].source_part.clone().unwrap();
+        let s2_part = live.sheets[1].source_part.clone().unwrap();
+        // Attach a verified clean_shell on Sheet1 to assert preservation across concurrent saves
+        // without needing a >1 MiB fixture for this fast multi-sheet concurrency test.
+        if let Some(src) = live.sheets[0].source_cells.as_mut() {
+            let shell = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                 <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                 <dimension ref=\"A1:B1\"/><sheetData/></worksheet>"
+            );
+            src.set_clean_fast_meta(
+                Some(std::sync::Arc::from(shell)),
+                None,
+                Some(std::sync::Arc::new(crate::store::CellStyles::default())),
+            );
+        }
+
+        // Pre-snapshot edits on Sheet1 + workbook defined names.
+        let s_bold = live.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        live.sheets[0].set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        live.sheets[0].remove(0, 1);
+        live.sheets[0].set_style(0, 0, s_bold);
+        live.sheets[0].cols.set(0, 150.0);
+        live.sheets[0].layout_dirty = true;
+        live.sheets[0].merges.push((1, 0, 1, 1));
+        live.sheets[0].merges_dirty = true;
+        live.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(0, 0, 0, 0)],
+            rules: Vec::new(),
+            pivot: false,
+        });
+        live.sheets[0].cf_dirty = true;
+        live.names.push(("Margin".into(), None, "0.2".into()));
+        live.names_dirty = true;
+
+        // Clone snapshot for background save and clear `live.dirty`.
+        let snapshot = live.clone();
+        live.dirty = false;
+
+        // Concurrent post-snapshot edits hit Sheet2 while Sheet1's save is in flight.
+        let s_italic = live.styles.intern(crate::style::CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        live.sheets[1].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        live.sheets[1].set_style(0, 0, s_italic);
+        live.sheets[1].cols.set(0, 200.0);
+        live.sheets[1].layout_dirty = true;
+        live.dirty = true;
+
+        let (receipt, _) = save_snapshot_with_receipt(&path, snapshot).unwrap();
+        receipt.adopt_document(&mut live, &path, true);
+
+        // Sheet1 must be completely clean despite `live.dirty == true` from Sheet2!
+        let sh1 = &live.sheets[0];
+        assert!(!sh1.edited, "Sheet1 edited must clear independently of Sheet2");
+        assert!(sh1.cleared.is_empty(), "Sheet1 cleared journal must be pruned");
+        assert!(sh1.style_edits.is_empty(), "Sheet1 style_edits must be pruned");
+        assert!(!sh1.styles_dirty, "Sheet1 styles_dirty must clear");
+        assert!(!sh1.layout_dirty, "Sheet1 layout_dirty must clear");
+        assert!(!sh1.merges_dirty, "Sheet1 merges_dirty must clear");
+        assert!(!sh1.cf_dirty, "Sheet1 cf_dirty must clear");
+        assert!(!sh1.has_pending_sheet_metadata(), "Sheet1 must have no pending metadata");
+        assert!(
+            sh1.source_cells.as_ref().and_then(|s| s.clean_shell()).is_some(),
+            "Sheet1 clean_shell must be preserved"
+        );
+        assert!(!live.names_dirty, "unchanged wb.names_dirty must clear");
+
+        // Sheet2's concurrent edits must remain dirty and intact.
+        let sh2 = &live.sheets[1];
+        assert!(live.dirty, "wb.dirty must stay true for Sheet2's concurrent edit");
+        assert!(sh2.edited, "Sheet2 edited must stay true");
+        assert!(sh2.styles_dirty, "Sheet2 styles_dirty must stay true");
+        assert!(sh2.style_edits.contains(&crate::model::CellRef::new(0, 0)));
+        assert!(sh2.layout_dirty, "Sheet2 layout_dirty must stay true");
+        let trusted = collect_trusted_signatures(&live);
+        assert!(trusted.contains_key(&s1_part), "Sheet1 must be trusted on next save");
+        assert!(!trusted.contains_key(&s2_part), "Sheet2 must NOT be trusted while dirty");
+
+        // Next save persists Sheet2's concurrent edits without touching Sheet1.
+        let s1_bytes_before = read_part(&path, &s1_part).unwrap();
+        let r2 = save_atomic_with_receipt(&path, &live).unwrap();
+        r2.adopt_document(&mut live, &path, true);
+        assert_eq!(read_part(&path, &s1_part).unwrap(), s1_bytes_before);
+        let reopened = load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(2.0));
+        assert!(reopened.sheets[0].get(0, 1).is_none());
+        assert_eq!(reopened.sheets[1].value(0, 0), Value::Number(999.0));
+        assert!(reopened.styles.get(reopened.sheets[1].style_of(0, 0)).italic);
+        assert!((reopened.sheets[1].cols.size(0) - 200.0).abs() < 1.5);
+    }
+
+    #[test]
+    fn ooxml_same_sheet_concurrent_save_preserves_post_snapshot_edits_and_prunes_journals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same-sheet-concurrent.xlsx");
+
+        let mut init = Workbook::new_blank();
+        let sh = &mut init.sheets[0];
+        sh.set(0, 0, Cell { value: Value::text("keep"), formula: None });
+        sh.set(0, 1, Cell { value: Value::text("del_before"), formula: None });
+        sh.set(0, 2, Cell { value: Value::text("del_after"), formula: None });
+        sh.set(0, 3, Cell { value: Value::text("style_keep"), formula: None });
+        sh.set(0, 4, Cell { value: Value::text("style_reedit"), formula: None });
+        sh.set(0, 5, Cell { value: Value::text("val_edit"), formula: None });
+        sh.set(0, 6, Cell { value: Value::text("remapped_occ"), formula: None });
+        save_atomic(&path, &init).unwrap();
+
+        let mut live = load(&path).unwrap();
+        let s1 = live.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let s2 = live.styles.intern(crate::style::CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+
+        // Pre-snapshot mutations on Sheet1.
+        {
+            let sh = &mut live.sheets[0];
+            sh.remove(0, 1); // B1 committed delete
+            // Also simulate a coordinate present in `cleared` while still occupied on disk
+            // (as happens after row/column remapping): G1 stays occupied in snapshot!
+            sh.cleared.insert(crate::model::CellRef::new(0, 6));
+            sh.set_style(0, 3, s1); // D1 committed style
+            sh.set_style(0, 4, s1); // E1 committed style (will be re-edited post-snapshot)
+            sh.cols.set(0, 140.0);
+            sh.layout_dirty = true;
+            sh.tab_color = Some([10, 20, 30]);
+            sh.tab_color_dirty = true;
+            sh.cf.blocks.push(crate::cf::CfBlock {
+                ranges: vec![(0, 0, 0, 0)],
+                rules: Vec::new(),
+                pivot: false,
+            });
+            sh.cf_dirty = true;
+            sh.dv.push(crate::dv::DataValidation {
+                ranges: vec![(0, 0, 5, 0)],
+                kind: crate::dv::DvKind::Whole,
+                op: crate::dv::DvOp::Between,
+                f1: "1".into(),
+                f2: "10".into(),
+                ..Default::default()
+            });
+            sh.dv_dirty = true;
+        }
+        live.names.push(("Rate".into(), None, "0.1".into()));
+        live.names_dirty = true;
+
+        let snapshot = live.clone();
+        live.dirty = false;
+
+        // Post-snapshot concurrent mutations on the SAME sheet while save is in flight.
+        {
+            let sh = &mut live.sheets[0];
+            sh.set(
+                0,
+                5,
+                Cell {
+                    value: Value::text("post_snapshot_val"),
+                    formula: None,
+                },
+            );
+            sh.remove(0, 2); // C1 post-snapshot delete
+            sh.remove(0, 6); // G1 post-snapshot delete of a cell that was occupied in snapshot!
+            sh.set_style(0, 4, s2); // E1 post-snapshot style re-edit
+            sh.set_style(0, 0, s2); // A1 new post-snapshot style edit
+            sh.dv[0].f2 = "99".into(); // post-snapshot DV edit
+            sh.freeze = Some((2, 0)); // previously clean category dirtied post-snapshot
+            sh.freeze_dirty = true;
+            sh.show_gridlines = false; // previously clean view category dirtied post-snapshot
+            sh.view_dirty = true;
+        }
+        live.names[0].2 = "0.25".into();
+        live.dirty = true;
+
+        let (receipt, _) = save_snapshot_with_receipt(&path, snapshot).unwrap();
+        // Adopt even with `calculation_matches = false` to cover concurrent recalc fallback too.
+        receipt.adopt_document(&mut live, &path, false);
+
+        let sh = &live.sheets[0];
+        assert!(live.dirty, "post-snapshot edits must keep wb.dirty = true");
+        assert!(live.names_dirty, "post-snapshot wb.names edit must keep names_dirty = true");
+        assert!(sh.edited, "post-snapshot cell edit must keep edited = true");
+        assert!(
+            !sh.cleared.contains(&crate::model::CellRef::new(0, 1)),
+            "committed B1 deletion must be pruned from cleared even when cell_version changed"
+        );
+        assert!(
+            sh.cleared.contains(&crate::model::CellRef::new(0, 2)),
+            "post-snapshot C1 deletion must be preserved in cleared"
+        );
+        assert!(
+            sh.cleared.contains(&crate::model::CellRef::new(0, 6)),
+            "post-snapshot G1 deletion (occupied in saved snapshot) must NOT be pruned"
+        );
+        assert!(sh.styles_dirty, "post-snapshot style edits must keep styles_dirty = true");
+        assert!(
+            !sh.style_edits.contains(&crate::model::CellRef::new(0, 3)),
+            "committed D1 style edit must be pruned from style_edits"
+        );
+        assert!(
+            sh.style_edits.contains(&crate::model::CellRef::new(0, 4)),
+            "re-edited E1 style must stay in style_edits"
+        );
+        assert!(
+            sh.style_edits.contains(&crate::model::CellRef::new(0, 0)),
+            "new post-snapshot A1 style edit must stay in style_edits"
+        );
+        assert!(sh.dv_dirty, "post-snapshot DV mutation must keep dv_dirty = true");
+        assert!(sh.freeze_dirty, "post-snapshot freeze edit must keep freeze_dirty = true");
+        assert!(sh.view_dirty, "post-snapshot view edit must keep view_dirty = true");
+        assert!(!sh.layout_dirty, "unchanged layout_dirty must clear despite same-sheet cell edit");
+        assert!(!sh.tab_color_dirty, "unchanged tab_color_dirty must clear");
+        assert!(!sh.cf_dirty, "unchanged cf_dirty must clear");
+
+        // Second save commits every post-snapshot edit with zero data loss and leaves sheet clean.
+        live.dirty = false;
+        let r2 = save_atomic_with_receipt(&path, &live).unwrap();
+        r2.adopt_document(&mut live, &path, true);
+        assert!(!live.dirty && !live.names_dirty);
+        assert!(!live.sheets[0].edited && live.sheets[0].cleared.is_empty());
+        assert!(!live.sheets[0].has_pending_sheet_metadata());
+
+        let reopened = load(&path).unwrap();
+        let rsh = &reopened.sheets[0];
+        assert_eq!(rsh.value(0, 0), Value::text("keep"));
+        assert!(rsh.get(0, 1).is_none(), "B1 must stay deleted");
+        assert!(rsh.get(0, 2).is_none(), "C1 post-snapshot delete must persist");
+        assert!(rsh.get(0, 6).is_none(), "G1 post-snapshot delete must persist");
+        assert_eq!(rsh.value(0, 5), Value::text("post_snapshot_val"));
+        assert!(reopened.styles.get(rsh.style_of(0, 3)).bold);
+        assert!(reopened.styles.get(rsh.style_of(0, 4)).italic);
+        assert!(reopened.styles.get(rsh.style_of(0, 0)).italic);
+        assert_eq!(rsh.dv[0].f2, "99");
+        assert_eq!(rsh.freeze, Some((2, 0)));
+        assert!(!rsh.show_gridlines);
+        assert_eq!(rsh.tab_color, Some([10, 20, 30]));
+        assert!(reopened.names.iter().any(|(n, _, f)| n == "Rate" && f == "0.25"));
+    }
+
+    #[test]
+    fn adopt_document_disposing_old_does_not_block_on_inflight_base_package_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nonblocking-drop.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        let receipt = save_atomic_with_receipt(&target, &wb).unwrap();
+
+        // Create two owned temp `BasePackage` dirs with blocked async writers attached to
+        // `wb.package_revision` and `wb.base_package`.
+        let rev_dir = dir.path().join("cellan-workbook-rev-blocked");
+        let base_dir = dir.path().join("cellan-workbook-base-blocked");
+        std::fs::create_dir_all(&rev_dir).unwrap();
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let rev_file = rev_dir.join("base.xlsx");
+        let base_file = base_dir.join("base.xlsx");
+        std::fs::write(&rev_file, b"pending-rev").unwrap();
+        std::fs::write(&base_file, b"pending-base").unwrap();
+
+        let (rev_pkg, rev_gate) = crate::model::BasePackage::retained_temp_blocked_for_test(rev_file);
+        let (base_pkg, base_gate) =
+            crate::model::BasePackage::retained_temp_blocked_for_test(base_file);
+
+        wb.package_revision.set(Some(crate::model::PackageSource {
+            path: target.clone(),
+            digest: [0xAB; 32],
+            delegated: None,
+            ooxml_template: true,
+            preserved: rev_pkg,
+        }));
+        wb.base_package = Some(base_pkg);
+
+        // Adopting the new receipt MUST return immediately without calling `BasePackage::drop`
+        // or blocking on `wait_ready()` on the calling (UI) thread.
+        let started = std::time::Instant::now();
+        let retired = receipt.adopt_document_disposing_old(&mut wb, &target, true);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "adopt_document_disposing_old must never block on displaced BasePackage::drop"
+        );
+        assert!(
+            !retired.is_empty(),
+            "displaced PackageSource / base_package must be returned in RetiredSaveBaselines"
+        );
+        assert!(
+            !rev_gate.is_cancelled() && !base_gate.is_cancelled(),
+            "blocked BasePackage writers must not be dropped yet on the UI thread"
+        );
+        assert!(rev_dir.exists() && base_dir.exists());
+
+        // Dropping `retired` on a background disposal thread triggers `cancelled` -> `wait_ready()`
+        // -> temp directory cleanup without leaking.
+        let disposal = std::thread::spawn(move || {
+            drop(retired);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !rev_gate.is_cancelled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "disposal thread did not enter package_revision BasePackage::drop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        rev_gate.finish(false);
+        while !base_gate.is_cancelled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "disposal thread did not enter base_package BasePackage::drop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        base_gate.finish(false);
+        disposal.join().unwrap();
+
+        assert!(!rev_dir.exists(), "disposal thread must remove displaced package_revision temp dir");
+        assert!(!base_dir.exists(), "disposal thread must remove displaced base_package temp dir");
+    }
+
+    #[test]
+    fn ooxml_reconcile_non_canonical_xfs_ignores_inherited_axis_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inherited-axis-ncx.xlsx");
+
+        // Build a canonical sheet >= 1 MiB XML so real streaming `load()` populates
+        // `clean_shell` and `non_canonical_xfs`, with bold row 0 and bold col 4 styles.
+        let mut init = Workbook::new_blank();
+        let mut bold_axis = init.styles.get(0).clone();
+        bold_axis.bold = true;
+        let bold_axis_sid = init.styles.intern(bold_axis);
+        init.sheets[0].row_styles.insert(0, bold_axis_sid);
+        init.sheets[0].col_styles.insert(4, bold_axis_sid);
+        // Keep (0, 0) and (2, 4) empty initially so they load with `explicit_style_of == None`
+        // while inheriting row 0 / col 4 bold axis styles.
+        init.sheets[0].set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+        for row in 10..6_500 {
+            for col in 0..6 {
+                init.sheets[0].set(
+                    row,
+                    col,
+                    Cell {
+                        value: Value::Number((row * 10 + col) as f64),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        save_atomic(&path, &init).unwrap();
+
+        let mut wb = load(&path).unwrap();
+        assert!(
+            wb.sheets[0].row_styles.contains_key(&0) && wb.sheets[0].col_styles.contains_key(&4),
+            "loaded sheet must retain row 0 and col 4 styles"
+        );
+        assert!(
+            wb.sheets[0].explicit_style_of(0, 0).is_none()
+                && wb.sheets[0].explicit_style_of(2, 4).is_none(),
+            "initially empty cells on styled axes must have no explicit cell style"
+        );
+        assert!(
+            wb.sheets[0]
+                .source_cells
+                .as_ref()
+                .and_then(|s| s.non_canonical_xfs())
+                .is_some(),
+            "loaded canonical sheet must have non_canonical_xfs"
+        );
+
+        // Save 1: edit values on inherited-axis cells (0, 0) and (2, 4) (leaving
+        // `explicit_style_of == None`) while also editing an explicit style on (1, 0)
+        // so `styles_dirty = true` and `changes.styles.updates` includes the inherited cells.
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(123.0), formula: None });
+        wb.sheets[0].set(2, 4, Cell { value: Value::Number(456.0), formula: None });
+        let base_sid = wb.sheets[0].style_of(1, 0);
+        let mut underline_style = wb.styles.get(base_sid).clone();
+        underline_style.underline = true;
+        let underline_sid = wb.styles.intern_derived(base_sid, underline_style);
+        wb.sheets[0].set_style(1, 0, underline_sid);
+
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(r1.used_cell_delta, "Save 1 must take the delta fast path");
+        r1.adopt_document(&mut wb, &path, true);
+
+        let ncx_after_s1 = wb.sheets[0]
+            .source_cells
+            .as_ref()
+            .and_then(|s| s.non_canonical_xfs())
+            .expect("Save 1 must preserve non_canonical_xfs");
+        assert!(
+            ncx_after_s1.get(&crate::model::CellRef::new(0, 0)).is_none(),
+            "inherited row-styled cell (0, 0) must never be recorded in non_canonical_xfs"
+        );
+        assert!(
+            ncx_after_s1.get(&crate::model::CellRef::new(2, 4)).is_none(),
+            "inherited col-styled cell (2, 4) must never be recorded in non_canonical_xfs"
+        );
+
+        // Save 2: apply a newly interned explicit style `{ italic: true, bold: false }` to both
+        // cells. If Save 1 had recorded the bold axis XF in `non_canonical_xfs`, `derive_xf`
+        // would diff against default style 0 and silently leak `bold = true` into the saved cells.
+        let mut italic_only = wb.styles.get(0).clone();
+        italic_only.bold = false;
+        italic_only.italic = true;
+        let italic_sid = wb.styles.intern_derived(0, italic_only);
+        wb.sheets[0].set_style(0, 0, italic_sid);
+        wb.sheets[0].set_style(2, 4, italic_sid);
+
+        let r2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r2.adopt_document(&mut wb, &path, true);
+
+        // Reload from disk and confirm neither cell leaked `bold = true` from its axis style.
+        let reopened = load(&path).unwrap();
+        let s_row_cell = reopened.styles.get(reopened.sheets[0].style_of(0, 0));
+        assert!(
+            !s_row_cell.bold && s_row_cell.italic,
+            "row-inherited cell (0, 0) must save exact {{bold: false, italic: true}}, got bold={} italic={}",
+            s_row_cell.bold,
+            s_row_cell.italic
+        );
+        let s_col_cell = reopened.styles.get(reopened.sheets[0].style_of(2, 4));
+        assert!(
+            !s_col_cell.bold && s_col_cell.italic,
+            "col-inherited cell (2, 4) must save exact {{bold: false, italic: true}}, got bold={} italic={}",
+            s_col_cell.bold,
+            s_col_cell.italic
+        );
+        let s_other = reopened.styles.get(reopened.sheets[0].style_of(1, 0));
+        assert!(s_other.underline, "(1, 0) explicit underline edit must persist");
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(123.0));
+        assert_eq!(reopened.sheets[0].value(2, 4), Value::Number(456.0));
     }
 }
 
