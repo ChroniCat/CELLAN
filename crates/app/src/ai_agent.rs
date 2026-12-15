@@ -346,6 +346,7 @@ pub struct AiState {
     pub(crate) request_input_focus: bool,
     pub(super) elide_cache: std::collections::HashMap<(u32, u32, String), (String, bool)>,
     pub(super) card_heights: std::collections::HashMap<usize, (u64, f32)>,
+    pub(super) markdown_cache: markdown::MarkdownRenderCache,
     pub(super) pending_search_cache: Arc<
         std::sync::Mutex<
             Option<(
@@ -511,6 +512,7 @@ impl Default for AiState {
             request_input_focus: false,
             elide_cache: std::collections::HashMap::new(),
             card_heights: std::collections::HashMap::new(),
+            markdown_cache: markdown::MarkdownRenderCache::default(),
             pending_search_cache: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -673,6 +675,7 @@ impl AiState {
         self.pending_turbo_confirm = None;
         self.last_quick_action_wire = None;
         self.card_heights.clear();
+        self.markdown_cache.clear();
         self.clear_sandbox_mounts();
     }
 
@@ -2115,6 +2118,7 @@ impl SheetApp {
         }
         if self.ai.messages.is_empty() {
             self.ai.confirm_new_chat = false;
+            self.ai.markdown_cache.clear();
         }
         if self.ai.confirm_new_chat && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.ai.confirm_new_chat = false;
@@ -3875,6 +3879,9 @@ impl SheetApp {
                                     .rposition(|m| !m.undo_ids.is_empty());
                                 let undo_stack_empty = self.undo.next_undo_id().is_none();
                                 let msg_len = self.ai.messages.len();
+                                if msg_len > 0 {
+                                    self.ai.markdown_cache.begin_frame();
+                                }
                                 for idx in 0..msg_len {
                                     let is_last = idx + 1 == msg_len;
                                     let role = self.ai.messages[idx].role;
@@ -4071,6 +4078,7 @@ impl SheetApp {
                                                 messages,
                                                 elide_cache,
                                                 card_heights,
+                                                markdown_cache,
                                                 busy,
                                                 confirmation_label,
                                                 status_hint,
@@ -4584,8 +4592,9 @@ impl SheetApp {
 
                                                     // c) 助手 Markdown 正文阅读流
                                                     if !msg.content.is_empty() {
-                                                        markdown::render_markdown(
+                                                        markdown::render_markdown_cached(
                                                             ui,
+                                                            markdown_cache,
                                                             msg.content.as_str(),
                                                             13.0,
                                                             pal.text,
@@ -5189,6 +5198,9 @@ impl SheetApp {
                                         }
                                     }
                                 }
+                                if msg_len > 0 {
+                                    self.ai.markdown_cache.prune_stale();
+                                }
                                 if self.ai.scroll_bottom {
                                     ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                                     self.ai.scroll_bottom = false;
@@ -5406,6 +5418,7 @@ impl SheetApp {
             self.ai.confirm_new_chat = false;
             self.ai.pending_turbo_confirm = None;
             self.ai.ai_panel_rect = None;
+            self.ai.markdown_cache.clear();
         }
         if let Some(action) = schedule_action {
             self.ai_schedule_action(action, ctx);

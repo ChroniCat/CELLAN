@@ -15,6 +15,48 @@ use eframe::egui::{
     self, Align2, Color32, FontFamily, FontId, Rect, Sense, Stroke, TextFormat, Vec2,
     text::LayoutJob,
 };
+use std::collections::HashMap;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PARSE_BLOCKS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PARSED_BLOCKS_TOTAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PARSE_INLINES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_LAYOUT_JOB_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TestPerfCounters {
+    parse_blocks_calls: usize,
+    parsed_blocks_total: usize,
+    parse_inlines_calls: usize,
+    layout_job_builds: usize,
+}
+
+#[cfg(test)]
+fn reset_test_perf_counters() {
+    TEST_PARSE_BLOCKS_CALLS.with(|c| c.set(0));
+    TEST_PARSED_BLOCKS_TOTAL.with(|c| c.set(0));
+    TEST_PARSE_INLINES_CALLS.with(|c| c.set(0));
+    TEST_LAYOUT_JOB_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn read_test_perf_counters() -> TestPerfCounters {
+    TestPerfCounters {
+        parse_blocks_calls: TEST_PARSE_BLOCKS_CALLS.with(std::cell::Cell::get),
+        parsed_blocks_total: TEST_PARSED_BLOCKS_TOTAL.with(std::cell::Cell::get),
+        parse_inlines_calls: TEST_PARSE_INLINES_CALLS.with(std::cell::Cell::get),
+        layout_job_builds: TEST_LAYOUT_JOB_BUILDS.with(std::cell::Cell::get),
+    }
+}
+
+#[inline]
+fn record_layout_job_build() {
+    #[cfg(test)]
+    TEST_LAYOUT_JOB_BUILDS.with(|c| c.set(c.get() + 1));
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TableAlign {
@@ -56,14 +98,63 @@ pub(crate) enum InlineSpan {
     Link { label: String, url: String },
 }
 
-/// 将任意（含流式未闭合）Markdown 文本解析为块级 AST；永不 panic。
-pub(crate) fn parse_blocks(input: &str) -> Vec<MdBlock> {
-    let lines: Vec<&str> = input.lines().collect();
+struct LineSpan<'a> {
+    text: &'a str,
+    end_byte: usize,
+    complete: bool,
+}
+
+fn split_lines_with_spans(input: &str) -> Vec<LineSpan<'_>> {
+    let bytes = input.as_bytes();
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some(rel) = input[pos..].find('\n') {
+            let nl = pos + rel;
+            let text_end = if nl > pos && bytes[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            };
+            lines.push(LineSpan {
+                text: &input[pos..text_end],
+                end_byte: nl + 1,
+                complete: true,
+            });
+            pos = nl + 1;
+        } else {
+            lines.push(LineSpan {
+                text: &input[pos..],
+                end_byte: bytes.len(),
+                complete: false,
+            });
+            break;
+        }
+    }
+    lines
+}
+
+struct SpannedBlock {
+    block: MdBlock,
+    /// `input` 内消费完该块最后一行（含行尾换行符）后的字节偏移。
+    end_byte: usize,
+    /// 在仅向 `input` 尾部追加字节的流式场景下，该块及其与后续文本的边界是否已完全冻结。
+    finalized: bool,
+}
+
+fn parse_blocks_spanned(input: &str) -> Vec<SpannedBlock> {
+    #[cfg(test)]
+    TEST_PARSE_BLOCKS_CALLS.with(|c| c.set(c.get() + 1));
+
+    let lines = split_lines_with_spans(input);
+    let num_complete_lines = lines
+        .last()
+        .map_or(0, |l| if l.complete { lines.len() } else { lines.len() - 1 });
     let mut blocks = Vec::new();
     let mut i = 0;
 
     while i < lines.len() {
-        let raw = lines[i];
+        let raw = lines[i].text;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             i += 1;
@@ -76,43 +167,59 @@ pub(crate) fn parse_blocks(input: &str) -> Vec<MdBlock> {
             let mut code_lines = Vec::new();
             let mut closed = false;
             while i < lines.len() {
-                if is_fence_close(lines[i].trim(), fence_ch, fence_len) {
+                if is_fence_close(lines[i].text.trim(), fence_ch, fence_len) {
                     closed = true;
                     i += 1;
                     break;
                 }
-                code_lines.push(lines[i]);
+                code_lines.push(lines[i].text);
                 i += 1;
             }
-            blocks.push(MdBlock::CodeBlock {
-                lang: lang.to_owned(),
-                code: code_lines.join("\n"),
-                closed,
+            let end_byte = lines[i - 1].end_byte;
+            let finalized = closed && i <= num_complete_lines;
+            blocks.push(SpannedBlock {
+                block: MdBlock::CodeBlock {
+                    lang: lang.to_owned(),
+                    code: code_lines.join("\n"),
+                    closed,
+                },
+                end_byte,
+                finalized,
             });
             continue;
         }
 
         // 2. 水平分隔线（--- / *** / ___）
         if is_horizontal_rule(trimmed) {
-            blocks.push(MdBlock::Rule);
+            let end_byte = lines[i].end_byte;
             i += 1;
+            blocks.push(SpannedBlock {
+                block: MdBlock::Rule,
+                end_byte,
+                finalized: i <= num_complete_lines,
+            });
             continue;
         }
 
         // 3. ATX 标题（# / ## / ###；必须后跟空格，避免误伤 #REF! / #N/A）
         if let Some((level, text)) = parse_heading(trimmed) {
-            blocks.push(MdBlock::Heading {
-                level,
-                text: text.to_owned(),
-            });
+            let end_byte = lines[i].end_byte;
             i += 1;
+            blocks.push(SpannedBlock {
+                block: MdBlock::Heading {
+                    level,
+                    text: text.to_owned(),
+                },
+                end_byte,
+                finalized: i <= num_complete_lines,
+            });
             continue;
         }
 
         // 4. Markdown 表格（当前行含 `|` 且下一行为合法分隔行）
         if i + 1 < lines.len()
             && raw.contains('|')
-            && let Some(alignments) = parse_table_separator(lines[i + 1])
+            && let Some(alignments) = parse_table_separator(lines[i + 1].text)
         {
             let mut headers = split_table_row(raw);
             let col_count = headers.len().max(alignments.len()).max(1);
@@ -122,24 +229,30 @@ pub(crate) fn parse_blocks(input: &str) -> Vec<MdBlock> {
             i += 2;
             let mut rows = Vec::new();
             while i < lines.len() {
-                let row_trim = lines[i].trim();
+                let row_trim = lines[i].text.trim();
                 if row_trim.is_empty()
-                    || !lines[i].contains('|')
+                    || !lines[i].text.contains('|')
                     || parse_fence_open(row_trim).is_some()
                     || parse_heading(row_trim).is_some()
                 {
                     break;
                 }
-                let mut cells = split_table_row(lines[i]);
+                let mut cells = split_table_row(lines[i].text);
                 cells.resize(col_count, String::new());
                 cells.truncate(col_count);
                 rows.push(cells);
                 i += 1;
             }
-            blocks.push(MdBlock::Table {
-                headers,
-                alignments: aligns,
-                rows,
+            let end_byte = lines[i - 1].end_byte;
+            let finalized = i < lines.len() && (i + 1) <= num_complete_lines;
+            blocks.push(SpannedBlock {
+                block: MdBlock::Table {
+                    headers,
+                    alignments: aligns,
+                    rows,
+                },
+                end_byte,
+                finalized,
             });
             continue;
         }
@@ -148,7 +261,7 @@ pub(crate) fn parse_blocks(input: &str) -> Vec<MdBlock> {
         if trimmed.starts_with('>') {
             let mut quote_lines = Vec::new();
             while i < lines.len() {
-                let qt = lines[i].trim();
+                let qt = lines[i].text.trim();
                 if let Some(rest) = qt.strip_prefix('>') {
                     quote_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
                     i += 1;
@@ -156,7 +269,13 @@ pub(crate) fn parse_blocks(input: &str) -> Vec<MdBlock> {
                     break;
                 }
             }
-            blocks.push(MdBlock::Blockquote(quote_lines));
+            let end_byte = lines[i - 1].end_byte;
+            let finalized = i < lines.len() && (i + 1) <= num_complete_lines;
+            blocks.push(SpannedBlock {
+                block: MdBlock::Blockquote(quote_lines),
+                end_byte,
+                finalized,
+            });
             continue;
         }
 
@@ -164,25 +283,32 @@ pub(crate) fn parse_blocks(input: &str) -> Vec<MdBlock> {
         if parse_bullet_item(raw).is_some() {
             let mut items: Vec<String> = Vec::new();
             while i < lines.len() {
-                if let Some(item_text) = parse_bullet_item(lines[i]) {
+                let cur = lines[i].text;
+                if let Some(item_text) = parse_bullet_item(cur) {
                     items.push(item_text.to_owned());
                     i += 1;
-                } else if (lines[i].starts_with("  ") || lines[i].starts_with('\t'))
-                    && !lines[i].trim().is_empty()
+                } else if (cur.starts_with("  ") || cur.starts_with('\t'))
+                    && !cur.trim().is_empty()
                     && !items.is_empty()
-                    && parse_ordered_item(lines[i]).is_none()
-                    && parse_fence_open(lines[i].trim()).is_none()
+                    && parse_ordered_item(cur).is_none()
+                    && parse_fence_open(cur.trim()).is_none()
                 {
                     if let Some(last) = items.last_mut() {
                         last.push('\n');
-                        last.push_str(lines[i].trim());
+                        last.push_str(cur.trim());
                     }
                     i += 1;
                 } else {
                     break;
                 }
             }
-            blocks.push(MdBlock::BulletList(items));
+            let end_byte = lines[i - 1].end_byte;
+            let finalized = i < lines.len() && (i + 1) <= num_complete_lines;
+            blocks.push(SpannedBlock {
+                block: MdBlock::BulletList(items),
+                end_byte,
+                finalized,
+            });
             continue;
         }
 
@@ -190,33 +316,41 @@ pub(crate) fn parse_blocks(input: &str) -> Vec<MdBlock> {
         if parse_ordered_item(raw).is_some() {
             let mut items: Vec<(String, String)> = Vec::new();
             while i < lines.len() {
-                if let Some((num, item_text)) = parse_ordered_item(lines[i]) {
+                let cur = lines[i].text;
+                if let Some((num, item_text)) = parse_ordered_item(cur) {
                     items.push((num, item_text.to_owned()));
                     i += 1;
-                } else if (lines[i].starts_with("  ") || lines[i].starts_with('\t'))
-                    && !lines[i].trim().is_empty()
+                } else if (cur.starts_with("  ") || cur.starts_with('\t'))
+                    && !cur.trim().is_empty()
                     && !items.is_empty()
-                    && parse_bullet_item(lines[i]).is_none()
-                    && parse_fence_open(lines[i].trim()).is_none()
+                    && parse_bullet_item(cur).is_none()
+                    && parse_fence_open(cur.trim()).is_none()
                 {
                     if let Some((_, last)) = items.last_mut() {
                         last.push('\n');
-                        last.push_str(lines[i].trim());
+                        last.push_str(cur.trim());
                     }
                     i += 1;
                 } else {
                     break;
                 }
             }
-            blocks.push(MdBlock::OrderedList(items));
+            let end_byte = lines[i - 1].end_byte;
+            let finalized = i < lines.len() && (i + 1) <= num_complete_lines;
+            blocks.push(SpannedBlock {
+                block: MdBlock::OrderedList(items),
+                end_byte,
+                finalized,
+            });
             continue;
         }
 
         // 8. 普通段落（保留单换行，贴合中文大模型分段习惯）
         let mut para_lines = vec![raw.trim_end()];
         i += 1;
+        let mut broke_on_table = false;
         while i < lines.len() {
-            let next = lines[i];
+            let next = lines[i].text;
             let nt = next.trim();
             if nt.is_empty()
                 || parse_fence_open(nt).is_some()
@@ -225,19 +359,41 @@ pub(crate) fn parse_blocks(input: &str) -> Vec<MdBlock> {
                 || nt.starts_with('>')
                 || parse_bullet_item(next).is_some()
                 || parse_ordered_item(next).is_some()
-                || (i + 1 < lines.len()
-                    && next.contains('|')
-                    && parse_table_separator(lines[i + 1]).is_some())
             {
+                break;
+            }
+            if i + 1 < lines.len()
+                && next.contains('|')
+                && parse_table_separator(lines[i + 1].text).is_some()
+            {
+                broke_on_table = true;
                 break;
             }
             para_lines.push(next.trim_end());
             i += 1;
         }
-        blocks.push(MdBlock::Paragraph(para_lines.join("\n")));
+        let end_byte = lines[i - 1].end_byte;
+        let lookahead_end = if broke_on_table { i + 2 } else { i + 1 };
+        let finalized = i < lines.len() && lookahead_end <= num_complete_lines;
+        blocks.push(SpannedBlock {
+            block: MdBlock::Paragraph(para_lines.join("\n")),
+            end_byte,
+            finalized,
+        });
     }
 
+    #[cfg(test)]
+    TEST_PARSED_BLOCKS_TOTAL.with(|c| c.set(c.get() + blocks.len()));
+
     blocks
+}
+
+/// 将任意（含流式未闭合）Markdown 文本解析为块级 AST；永不 panic。
+pub(crate) fn parse_blocks(input: &str) -> Vec<MdBlock> {
+    parse_blocks_spanned(input)
+        .into_iter()
+        .map(|sb| sb.block)
+        .collect()
 }
 
 fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
@@ -391,6 +547,9 @@ fn parse_table_separator(line: &str) -> Option<Vec<TableAlign>> {
 
 /// 解析单行/段落内的行内 Markdown 语法；未闭合标记安全降级为普通文本。
 pub(crate) fn parse_inlines(text: &str) -> Vec<InlineSpan> {
+    #[cfg(test)]
+    TEST_PARSE_INLINES_CALLS.with(|c| c.set(c.get() + 1));
+
     let mut out = Vec::new();
     let mut plain = String::new();
     let bytes = text.as_bytes();
@@ -637,6 +796,7 @@ fn is_safe_http_url(url: &str) -> bool {
     !rest.is_empty() && !rest.starts_with('/')
 }
 
+#[cfg(test)]
 fn strip_inline_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for span in parse_inlines(text) {
@@ -652,6 +812,7 @@ fn strip_inline_markdown(text: &str) -> String {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn table_to_tsv(headers: &[String], rows: &[Vec<String>]) -> String {
     let clean_cell = |s: &str| -> String {
         strip_inline_markdown(s)
@@ -687,6 +848,7 @@ fn build_inline_job_with_links(
     max_width: f32,
     base_bold: bool,
 ) -> (LayoutJob, Vec<(usize, usize, String)>) {
+    record_layout_job_build();
     let mut job = LayoutJob::default();
     job.wrap.max_width = max_width.max(40.0);
 
@@ -872,8 +1034,319 @@ fn hit_test_link<'a>(
     None
 }
 
-fn render_inline_text_aligned(
-    ui: &mut egui::Ui,
+#[derive(Clone)]
+struct PreparedInline {
+    job: LayoutJob,
+    links: Vec<(usize, usize, String)>,
+}
+
+#[derive(Clone)]
+struct PreparedOrderedList {
+    marker_w: f32,
+    marker_font: FontId,
+    items: Vec<PreparedInline>,
+}
+
+#[derive(Clone)]
+struct PreparedCodeBlock {
+    lang_job_normal: LayoutJob,
+    lang_job_copied: LayoutJob,
+    code_job: LayoutJob,
+}
+
+#[derive(Clone)]
+struct PreparedTableCell {
+    inline: PreparedInline,
+    display_len: usize,
+}
+
+#[derive(Clone)]
+struct PreparedTable {
+    inner_w: f32,
+    table_w: f32,
+    col_ws: Vec<f32>,
+    meta_job: LayoutJob,
+    header_cells: Vec<PreparedTableCell>,
+    body_rows: Vec<Vec<PreparedTableCell>>,
+    row_heights: Vec<Option<f32>>,
+}
+
+#[derive(Clone)]
+enum PreparedBlock {
+    Heading(PreparedInline),
+    Paragraph(PreparedInline),
+    BulletList(Vec<PreparedInline>),
+    OrderedList(PreparedOrderedList),
+    CodeBlock(PreparedCodeBlock),
+    Table(PreparedTable),
+    Blockquote(PreparedInline),
+    Rule,
+}
+
+struct CachedBlock {
+    block: MdBlock,
+    prepared: Option<PreparedBlock>,
+    measured_height: Option<f32>,
+    measured_has_top_pad: bool,
+}
+
+impl CachedBlock {
+    fn new(block: MdBlock, prepared: Option<PreparedBlock>) -> Self {
+        Self {
+            block,
+            prepared,
+            measured_height: None,
+            measured_has_top_pad: false,
+        }
+    }
+
+    fn invalidate_layout(&mut self) {
+        self.prepared = None;
+        self.measured_height = None;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct StyleSig {
+    avail_w_bits: u32,
+    base_size_bits: u32,
+    base_color: Color32,
+    theme: u8,
+    resolved_theme: u8,
+    accent_preset: u8,
+    dark_mode: bool,
+    is_en: bool,
+    pixels_per_point_bits: u32,
+    system_fonts_gen: u64,
+    font_families_sig: u64,
+    text: Color32,
+    text_weak: Color32,
+    accent: Color32,
+    accent_tint: Color32,
+    info_fg: Color32,
+    hover: Color32,
+    page_bg: Color32,
+    card_bg: Color32,
+    card_border: Color32,
+    dialog_bg: Color32,
+    header_bg: Color32,
+    grid_bg: Color32,
+    grid_line: Color32,
+}
+
+impl StyleSig {
+    fn capture(ctx: &egui::Context, avail_w: f32, base_size: f32, base_color: Color32, pal: ThemePalette) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        ui_kit::ui_bold_in(ctx, 16.0).family.hash(&mut h);
+        ui_kit::ui_bold_in(ctx, base_size).family.hash(&mut h);
+        ui_kit::medium_in(ctx, 11.0).family.hash(&mut h);
+        ui_kit::medium_in(ctx, 12.0).family.hash(&mut h);
+        ui_kit::medium_in(ctx, base_size).family.hash(&mut h);
+        ui_kit::medium_in(ctx, 14.0).family.hash(&mut h);
+        ui_kit::ui_italic_in(ctx, base_size)
+            .map(|f| f.family)
+            .hash(&mut h);
+        Self {
+            avail_w_bits: avail_w.to_bits(),
+            base_size_bits: base_size.to_bits(),
+            base_color,
+            theme: pal.theme as u8,
+            resolved_theme: pal.theme.resolve() as u8,
+            accent_preset: pal.accent_preset as u8,
+            dark_mode: ctx.style().visuals.dark_mode,
+            is_en: crate::i18n::is_en(),
+            pixels_per_point_bits: ctx.pixels_per_point().to_bits(),
+            system_fonts_gen: crate::system_fonts::generation(),
+            font_families_sig: h.finish(),
+            text: pal.text,
+            text_weak: pal.text_weak,
+            accent: pal.accent,
+            accent_tint: pal.accent_tint,
+            info_fg: pal.info_fg,
+            hover: pal.hover,
+            page_bg: pal.page_bg,
+            card_bg: pal.card_bg,
+            card_border: pal.card_border,
+            dialog_bg: pal.dialog_bg,
+            header_bg: pal.header_bg,
+            grid_bg: pal.grid_bg,
+            grid_line: pal.grid_line,
+        }
+    }
+}
+
+struct CachedMarkdownMessage {
+    cached_text: String,
+    finalized_end_byte: usize,
+    finalized: Vec<CachedBlock>,
+    tail: Vec<CachedBlock>,
+    style_sig: Option<StyleSig>,
+    last_frame_seq: u64,
+    last_use_seq: u64,
+}
+
+impl CachedMarkdownMessage {
+    fn new(text: &str, style_sig: StyleSig, frame_seq: u64, use_seq: u64) -> Self {
+        let mut entry = Self {
+            cached_text: text.to_owned(),
+            finalized_end_byte: 0,
+            finalized: Vec::new(),
+            tail: Vec::new(),
+            style_sig: Some(style_sig),
+            last_frame_seq: frame_seq,
+            last_use_seq: use_seq,
+        };
+        entry.reparse_all_blocks();
+        entry
+    }
+
+    fn invalidate_all_layouts(&mut self, style_sig: StyleSig) {
+        for b in &mut self.finalized {
+            b.invalidate_layout();
+        }
+        for b in &mut self.tail {
+            b.invalidate_layout();
+        }
+        self.style_sig = Some(style_sig);
+    }
+
+    fn reparse_all_blocks(&mut self) {
+        self.finalized.clear();
+        self.tail.clear();
+        self.finalized_end_byte = 0;
+        let parsed = parse_blocks_spanned(&self.cached_text);
+        let mut promoting = true;
+        for sb in parsed {
+            let cb = CachedBlock::new(sb.block, None);
+            if promoting && sb.finalized {
+                self.finalized_end_byte = sb.end_byte;
+                self.finalized.push(cb);
+            } else {
+                promoting = false;
+                self.tail.push(cb);
+            }
+        }
+    }
+
+    fn block_count(&self) -> usize {
+        self.finalized.len() + self.tail.len()
+    }
+}
+
+const DEFAULT_MAX_CACHED_MESSAGES: usize = 64;
+const DEFAULT_MAX_CACHED_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_IDLE_FRAMES: u64 = 600;
+
+/// AI 聊天流按消息与按块粒度的 Markdown 解析 + `LayoutJob` + 高度裁剪缓存。
+///
+/// - 已完成消息：`(text, avail_w, style_sig)` 稳定时零 `parse_blocks` / `parse_inlines` / `LayoutJob` 重建。
+/// - 流式增量消息：已冻结的前缀块完全复用，仅重解析/重建末尾活跃块，并在列表与表格末尾增量复用未变更条目/行。
+/// - 块级视口裁剪：已测量高度且完全滚出 `ui.clip_rect()` 的块仅 `allocate_space`，跳过绘制与字形排版。
+/// - 内存有界（M9）：受最大条数、最大缓存文本字节数及空闲帧淘汰约束，清空对话或关闭面板时主动释放。
+pub(crate) struct MarkdownRenderCache {
+    entries: HashMap<egui::Id, CachedMarkdownMessage>,
+    frame_seq: u64,
+    use_seq: u64,
+    total_text_bytes: usize,
+    max_entries: usize,
+    max_text_bytes: usize,
+    max_idle_frames: u64,
+    #[cfg(test)]
+    last_frame_culled_blocks: usize,
+    #[cfg(test)]
+    last_frame_rendered_blocks: usize,
+}
+
+impl Default for MarkdownRenderCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            frame_seq: 0,
+            use_seq: 0,
+            total_text_bytes: 0,
+            max_entries: DEFAULT_MAX_CACHED_MESSAGES,
+            max_text_bytes: DEFAULT_MAX_CACHED_BYTES,
+            max_idle_frames: DEFAULT_MAX_IDLE_FRAMES,
+            #[cfg(test)]
+            last_frame_culled_blocks: 0,
+            #[cfg(test)]
+            last_frame_rendered_blocks: 0,
+        }
+    }
+}
+
+impl MarkdownRenderCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_text_bytes = 0;
+    }
+
+    pub(crate) fn begin_frame(&mut self) {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+    }
+
+    pub(crate) fn prune_stale(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let now = self.frame_seq;
+        let max_idle = self.max_idle_frames;
+        let mut freed = 0usize;
+        self.entries.retain(|_, entry| {
+            let keep = now.saturating_sub(entry.last_frame_seq) <= max_idle;
+            if !keep {
+                freed += entry.cached_text.len();
+            }
+            keep
+        });
+        self.total_text_bytes = self.total_text_bytes.saturating_sub(freed);
+    }
+
+    fn evict_if_needed(&mut self, keep_key: egui::Id) {
+        while self.entries.len() > self.max_entries
+            || (self.total_text_bytes > self.max_text_bytes && self.entries.len() > 1)
+        {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|&(&id, _)| id != keep_key)
+                .min_by_key(|(_, e)| e.last_use_seq)
+                .map(|(&id, _)| id);
+            let Some(victim_id) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_id) {
+                self.total_text_bytes = self
+                    .total_text_bytes
+                    .saturating_sub(removed.cached_text.len());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(max_entries: usize, max_text_bytes: usize, max_idle_frames: u64) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_text_bytes: max_text_bytes.max(1),
+            max_idle_frames,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_text_bytes(&self) -> usize {
+        self.total_text_bytes
+    }
+}
+
+fn build_prepared_inline(
+    ctx: &egui::Context,
     text: &str,
     size: f32,
     color: Color32,
@@ -881,15 +1354,111 @@ fn render_inline_text_aligned(
     max_w: f32,
     base_bold: bool,
     halign: egui::Align,
-) {
+) -> PreparedInline {
     let (mut job, links) =
-        build_inline_job_with_links(ui.ctx(), text, size, color, pal, max_w, base_bold);
+        build_inline_job_with_links(ctx, text, size, color, pal, max_w, base_bold);
     job.halign = halign;
-    if links.is_empty() {
-        ui.add(egui::Label::new(job).selectable(true).wrap());
+    PreparedInline { job, links }
+}
+
+fn build_heading_inline(
+    ctx: &egui::Context,
+    level: u8,
+    text: &str,
+    pal: ThemePalette,
+    max_width: f32,
+) -> PreparedInline {
+    record_layout_job_build();
+    let (h_size, font, code_size) = match level {
+        1 => (16.0, ui_kit::ui_bold_in(ctx, 16.0), 14.0),
+        2 => (14.0, ui_kit::medium_in(ctx, 14.0), 13.0),
+        _ => (13.0, ui_kit::medium_in(ctx, 13.0), 12.0),
+    };
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = max_width.max(40.0);
+    let fmt = TextFormat {
+        font_id: font.clone(),
+        color: pal.text,
+        line_height: Some(line_height_for(h_size)),
+        ..Default::default()
+    };
+    let link_fmt = TextFormat {
+        font_id: font,
+        color: pal.info_fg,
+        underline: Stroke::new(1.0_f32, pal.info_fg.gamma_multiply(0.65)),
+        line_height: Some(line_height_for(h_size)),
+        ..Default::default()
+    };
+    let (code_bg, code_fg) = if pal.theme == crate::theme::AppTheme::HighContrast {
+        (pal.surface_subtle(), pal.accent)
+    } else {
+        (pal.hover, pal.brand_ink())
+    };
+    let code_fmt = TextFormat {
+        font_id: FontId::new(code_size, FontFamily::Monospace),
+        color: code_fg,
+        background: code_bg,
+        line_height: Some(line_height_for(h_size)),
+        ..Default::default()
+    };
+
+    let mut links = Vec::new();
+    let mut char_cursor = 0usize;
+    let mut prev_was_code = false;
+    let mut prev_ended_ws = true;
+    // 标题内同样兼容 ** / ` 剥离与代码徽章（零 \u{2009} 字符污染）
+    for span in parse_inlines(text) {
+        match span {
+            InlineSpan::Code(code) => {
+                let lead = if char_cursor > 0 && !prev_ended_ws {
+                    2.0
+                } else {
+                    0.0
+                };
+                job.append(&code, lead, code_fmt.clone());
+                char_cursor += code.chars().count();
+                prev_was_code = true;
+                prev_ended_ws = false;
+            }
+            InlineSpan::Link { label, url } => {
+                let lead = if prev_was_code { 2.0 } else { 0.0 };
+                let char_len = label.chars().count();
+                if is_safe_http_url(&url) {
+                    let start = char_cursor;
+                    job.append(&label, lead, link_fmt.clone());
+                    links.push((start, start + char_len, url));
+                } else {
+                    job.append(&label, lead, fmt.clone());
+                }
+                char_cursor += char_len;
+                prev_was_code = false;
+                prev_ended_ws = label.chars().next_back().is_none_or(char::is_whitespace);
+            }
+            InlineSpan::Text(t)
+            | InlineSpan::Bold(t)
+            | InlineSpan::Italic(t)
+            | InlineSpan::Strike(t) => {
+                let lead = if prev_was_code && !t.starts_with(char::is_whitespace) {
+                    2.0
+                } else {
+                    0.0
+                };
+                job.append(&t, lead, fmt.clone());
+                char_cursor += t.chars().count();
+                prev_was_code = false;
+                prev_ended_ws = t.chars().next_back().is_none_or(char::is_whitespace);
+            }
+        }
+    }
+    PreparedInline { job, links }
+}
+
+fn render_prepared_inline(ui: &mut egui::Ui, prepared: &PreparedInline, tip_salt: &str) {
+    if prepared.links.is_empty() {
+        ui.add(egui::Label::new(prepared.job.clone()).selectable(true).wrap());
         return;
     }
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.fonts(|f| f.layout_job(prepared.job.clone()));
     let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
     let galley_pos = match galley.job.halign {
         egui::Align::LEFT => resp.rect.left_top(),
@@ -897,37 +1466,819 @@ fn render_inline_text_aligned(
         egui::Align::RIGHT => resp.rect.right_top(),
     };
     if let Some(hover_pos) = resp.hover_pos() {
-        if let Some(url) = hit_test_link(&galley, hover_pos - galley_pos, &links) {
+        if let Some(url) = hit_test_link(&galley, hover_pos - galley_pos, &prepared.links) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             egui::show_tooltip_text(
                 ui.ctx(),
                 ui.layer_id(),
-                resp.id.with("md_link_tip"),
+                resp.id.with(tip_salt),
                 url,
             );
         }
     }
     if resp.clicked() {
         if let Some(click_pos) = resp.interact_pointer_pos() {
-            if let Some(url) = hit_test_link(&galley, click_pos - galley_pos, &links) {
+            if let Some(url) = hit_test_link(&galley, click_pos - galley_pos, &prepared.links) {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
         }
     }
 }
 
-fn render_inline_paragraph(
-    ui: &mut egui::Ui,
-    text: &str,
-    size: f32,
+fn prepare_bullet_list(
+    ctx: &egui::Context,
+    items: &[String],
+    base_size: f32,
     color: Color32,
     pal: ThemePalette,
-) {
-    let max_w = ui.available_width().max(40.0);
-    render_inline_text_aligned(ui, text, size, color, pal, max_w, false, egui::Align::LEFT);
+    avail_w: f32,
+    prev: Option<(&[String], Vec<PreparedInline>)>,
+) -> Vec<PreparedInline> {
+    let item_max_w = (avail_w.max(60.0) - 14.0).max(40.0);
+    let mut out = Vec::with_capacity(items.len());
+    let mut prev_iter = prev.map(|(old_items, old_prep)| old_items.iter().zip(old_prep));
+    let mut matching_prefix = true;
+    for item in items {
+        if matching_prefix
+            && let Some(ref mut it) = prev_iter
+            && let Some((old_text, old_inline)) = it.next()
+            && old_text == item
+        {
+            out.push(old_inline);
+            continue;
+        }
+        matching_prefix = false;
+        out.push(build_prepared_inline(
+            ctx,
+            item,
+            base_size,
+            color,
+            pal,
+            item_max_w,
+            false,
+            egui::Align::LEFT,
+        ));
+    }
+    out
 }
 
-/// 在开放式 AI 对话画布上渲染完整 Markdown 内容（支持流式增量更新，零宽度漂移）。
+fn prepare_ordered_list(
+    ui: &egui::Ui,
+    items: &[(String, String)],
+    base_size: f32,
+    color: Color32,
+    pal: ThemePalette,
+    avail_w: f32,
+    prev: Option<(&[(String, String)], PreparedOrderedList)>,
+) -> PreparedOrderedList {
+    let marker_font = ui_kit::medium_in(ui.ctx(), 12.0);
+    let max_mw = ui.fonts(|f| {
+        items
+            .iter()
+            .map(|(m, _)| {
+                f.layout_no_wrap(m.clone(), marker_font.clone(), Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            })
+            .fold(14.0_f32, f32::max)
+    });
+    let marker_w = (max_mw + 6.0).ceil().max(22.0);
+    let item_max_w = (avail_w.max(60.0) - marker_w).max(40.0);
+    let can_reuse = prev
+        .as_ref()
+        .is_some_and(|(_, old)| old.marker_w.to_bits() == marker_w.to_bits());
+    let mut prev_iter = if can_reuse {
+        prev.map(|(old_items, old_prep)| old_items.iter().zip(old_prep.items))
+    } else {
+        None
+    };
+    let mut matching_prefix = true;
+    let mut out = Vec::with_capacity(items.len());
+    for (marker, item) in items {
+        if matching_prefix
+            && let Some(ref mut it) = prev_iter
+            && let Some(((old_m, old_t), old_inline)) = it.next()
+            && old_m == marker
+            && old_t == item
+        {
+            out.push(old_inline);
+            continue;
+        }
+        matching_prefix = false;
+        out.push(build_prepared_inline(
+            ui.ctx(),
+            item,
+            base_size,
+            color,
+            pal,
+            item_max_w,
+            false,
+            egui::Align::LEFT,
+        ));
+    }
+    PreparedOrderedList {
+        marker_w,
+        marker_font,
+        items: out,
+    }
+}
+
+fn prepare_code_block(
+    ctx: &egui::Context,
+    lang: &str,
+    code: &str,
+    pal: ThemePalette,
+    avail_w: f32,
+) -> PreparedCodeBlock {
+    let cp = markdown_code_palette(pal);
+    let hdr_w = (avail_w - 2.0).max(60.0);
+    let lang_lbl = if lang.is_empty() {
+        crate::i18n::pick("代码 / 公式", "Code / Formula")
+    } else {
+        lang
+    };
+    let is_en = crate::i18n::is_en();
+    let copy_w_normal = if is_en { 44.0 } else { 38.0 };
+    let copy_w_copied = if is_en { 60.0 } else { 54.0 };
+    let lang_font = ui_kit::medium_in(ctx, 11.0);
+
+    record_layout_job_build();
+    let mut lang_job_normal =
+        LayoutJob::simple_singleline(lang_lbl.to_owned(), lang_font.clone(), cp.lang_fg);
+    lang_job_normal.wrap =
+        egui::text::TextWrapping::truncate_at_width((hdr_w - copy_w_normal - 22.0).max(24.0));
+
+    let mut lang_job_copied = lang_job_normal.clone();
+    lang_job_copied.wrap =
+        egui::text::TextWrapping::truncate_at_width((hdr_w - copy_w_copied - 22.0).max(24.0));
+
+    record_layout_job_build();
+    let mut code_job = LayoutJob::default();
+    code_job.wrap.max_width = f32::INFINITY;
+    code_job.append(
+        code,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(12.0, FontFamily::Monospace),
+            color: pal.text,
+            line_height: Some(18.0),
+            ..Default::default()
+        },
+    );
+
+    PreparedCodeBlock {
+        lang_job_normal,
+        lang_job_copied,
+        code_job,
+    }
+}
+
+#[inline]
+fn table_align_to_egui(align: TableAlign) -> egui::Align {
+    match align {
+        TableAlign::Left => egui::Align::Min,
+        TableAlign::Center => egui::Align::Center,
+        TableAlign::Right => egui::Align::Max,
+    }
+}
+
+#[inline]
+fn display_len_from_plain(plain: &str) -> usize {
+    plain
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum::<usize>()
+        .clamp(4, 24)
+}
+
+fn prepare_table_cell(
+    ctx: &egui::Context,
+    cell_txt: &str,
+    pal: ThemePalette,
+    is_header: bool,
+    halign: egui::Align,
+) -> PreparedTableCell {
+    // 单遍 parse_inlines：同时生成单元格 LayoutJob + 链接范围，并直接从 job.text 计算显示列宽
+    let inline = build_prepared_inline(ctx, cell_txt, 12.0, pal.text, pal, 40.0, is_header, halign);
+    let display_len = display_len_from_plain(&inline.job.text);
+    PreparedTableCell {
+        inline,
+        display_len,
+    }
+}
+
+fn prepare_table(
+    ctx: &egui::Context,
+    headers: &[String],
+    alignments: &[TableAlign],
+    rows: &[Vec<String>],
+    pal: ThemePalette,
+    avail_w: f32,
+    prev: Option<(&[String], &[TableAlign], &[Vec<String>], PreparedTable)>,
+) -> PreparedTable {
+    let ncols = headers.len().max(1);
+    let inner_w = (avail_w - 2.0).max(80.0);
+
+    let (header_cells, body_rows, prev_col_ws, mut row_heights) =
+        if let Some((old_headers, old_aligns, old_rows, mut old_table)) = prev
+            && old_headers == headers
+            && old_aligns == alignments
+            && old_table.header_cells.len() == ncols
+        {
+            let header_cells = std::mem::take(&mut old_table.header_cells);
+            let old_body = std::mem::take(&mut old_table.body_rows);
+            let old_heights = std::mem::take(&mut old_table.row_heights);
+            let prev_col_ws = old_table.col_ws;
+
+            let mut body_rows = Vec::with_capacity(rows.len());
+            let mut row_heights = Vec::with_capacity(rows.len());
+            let mut old_iter = old_rows
+                .iter()
+                .zip(old_body)
+                .zip(old_heights.into_iter().chain(std::iter::repeat(None)));
+            let mut matching_prefix = true;
+            for row in rows {
+                if matching_prefix
+                    && let Some(((old_row, old_cells), old_h)) = old_iter.next()
+                    && old_row == row
+                {
+                    body_rows.push(old_cells);
+                    row_heights.push(old_h);
+                    continue;
+                }
+                matching_prefix = false;
+                let mut cells = Vec::with_capacity(ncols);
+                for ci in 0..ncols {
+                    let cell_txt = row.get(ci).map(String::as_str).unwrap_or("");
+                    let align = alignments.get(ci).copied().unwrap_or(TableAlign::Left);
+                    cells.push(prepare_table_cell(
+                        ctx,
+                        cell_txt,
+                        pal,
+                        false,
+                        table_align_to_egui(align),
+                    ));
+                }
+                body_rows.push(cells);
+                row_heights.push(None);
+            }
+            (header_cells, body_rows, Some(prev_col_ws), row_heights)
+        } else {
+            let mut header_cells = Vec::with_capacity(ncols);
+            for ci in 0..ncols {
+                let cell_txt = headers.get(ci).map(String::as_str).unwrap_or("");
+                let align = alignments.get(ci).copied().unwrap_or(TableAlign::Left);
+                header_cells.push(prepare_table_cell(
+                    ctx,
+                    cell_txt,
+                    pal,
+                    true,
+                    table_align_to_egui(align),
+                ));
+            }
+            let mut body_rows = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut cells = Vec::with_capacity(ncols);
+                for ci in 0..ncols {
+                    let cell_txt = row.get(ci).map(String::as_str).unwrap_or("");
+                    let align = alignments.get(ci).copied().unwrap_or(TableAlign::Left);
+                    cells.push(prepare_table_cell(
+                        ctx,
+                        cell_txt,
+                        pal,
+                        false,
+                        table_align_to_egui(align),
+                    ));
+                }
+                body_rows.push(cells);
+            }
+            (header_cells, body_rows, None, vec![None; rows.len()])
+        };
+
+    // 按单遍解析得到的去标记内容显示宽度分配列宽，保底最小列宽 68px；宽表自动进入横向滚动而非挤扁至 2 字
+    let mut weights = vec![4usize; ncols];
+    for (c, cell) in header_cells.iter().enumerate() {
+        weights[c] = weights[c].max(cell.display_len);
+    }
+    for row in &body_rows {
+        for (c, cell) in row.iter().take(ncols).enumerate() {
+            weights[c] = weights[c].max(cell.display_len);
+        }
+    }
+    let total_weight: f32 = weights.iter().map(|&w| w as f32).sum::<f32>().max(1.0);
+    const MIN_COL_W: f32 = 68.0;
+    let min_total = MIN_COL_W * ncols as f32;
+    let target_w = inner_w.max(min_total);
+    let mut col_ws: Vec<f32> = weights
+        .iter()
+        .map(|&w| (target_w * (w as f32 / total_weight)).max(MIN_COL_W))
+        .collect();
+    let sum_w: f32 = col_ws.iter().sum();
+    if sum_w > target_w && min_total <= inner_w {
+        let surplus: f32 = col_ws.iter().map(|&w| (w - MIN_COL_W).max(0.0)).sum();
+        let excess = sum_w - target_w;
+        if surplus > 0.0 {
+            let keep = ((surplus - excess) / surplus).clamp(0.0, 1.0);
+            for w in &mut col_ws {
+                *w = MIN_COL_W + (*w - MIN_COL_W).max(0.0) * keep;
+            }
+        }
+    }
+    if min_total <= inner_w {
+        // 避免浮点舍入误差让刚好放得下的表格多出 0.1px 横向滚动条
+        let sum_after: f32 = col_ws.iter().sum();
+        if sum_after > inner_w - 0.5
+            && let Some(max_col) = col_ws.iter_mut().max_by(|a, b| a.total_cmp(b))
+        {
+            *max_col = (*max_col - (sum_after - (inner_w - 0.5))).max(MIN_COL_W);
+        }
+    }
+    let table_w: f32 = col_ws.iter().sum::<f32>().min(if min_total <= inner_w {
+        inner_w
+    } else {
+        f32::INFINITY
+    });
+
+    let col_ws_changed = prev_col_ws
+        .as_ref()
+        .is_none_or(|old| {
+            old.len() != col_ws.len()
+                || old
+                    .iter()
+                    .zip(&col_ws)
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+        });
+    if col_ws_changed {
+        for h in &mut row_heights {
+            *h = None;
+        }
+    }
+
+    let mut header_cells = header_cells;
+    for (ci, cell) in header_cells.iter_mut().enumerate() {
+        let cw = col_ws[ci];
+        cell.inline.job.wrap.max_width = (cw - 16.0).max(20.0).max(40.0);
+    }
+    let mut body_rows = body_rows;
+    for row in &mut body_rows {
+        for (ci, cell) in row.iter_mut().enumerate() {
+            let cw = col_ws[ci];
+            cell.inline.job.wrap.max_width = (cw - 16.0).max(20.0).max(40.0);
+        }
+    }
+
+    let copy_w = if crate::i18n::is_en() { 64.0_f32 } else { 54.0_f32 };
+    let table_meta = if crate::i18n::is_en() {
+        format!("Table · {} rows × {} cols", rows.len(), ncols)
+    } else {
+        format!("表格 · {} 行 × {} 列", rows.len(), ncols)
+    };
+    let meta_max_w = (inner_w - copy_w - 19.0).max(24.0);
+    record_layout_job_build();
+    let mut meta_job =
+        LayoutJob::simple_singleline(table_meta, FontId::proportional(11.0), pal.text_weak);
+    meta_job.wrap = egui::text::TextWrapping::truncate_at_width(meta_max_w);
+
+    PreparedTable {
+        inner_w,
+        table_w,
+        col_ws,
+        meta_job,
+        header_cells,
+        body_rows,
+        row_heights,
+    }
+}
+
+fn prepare_block(
+    ui: &egui::Ui,
+    block: &MdBlock,
+    base_size: f32,
+    color: Color32,
+    pal: ThemePalette,
+    avail_w: f32,
+    prev: Option<(MdBlock, PreparedBlock)>,
+) -> PreparedBlock {
+    match block {
+        MdBlock::Heading { level, text } => {
+            PreparedBlock::Heading(build_heading_inline(ui.ctx(), *level, text, pal, avail_w))
+        }
+        MdBlock::Paragraph(p) => PreparedBlock::Paragraph(build_prepared_inline(
+            ui.ctx(),
+            p,
+            base_size,
+            color,
+            pal,
+            avail_w,
+            false,
+            egui::Align::LEFT,
+        )),
+        MdBlock::BulletList(items) => {
+            let prev_items = match prev {
+                Some((MdBlock::BulletList(old_items), PreparedBlock::BulletList(old_prep))) => {
+                    Some((old_items, old_prep))
+                }
+                _ => None,
+            };
+            let prepared = match prev_items {
+                Some((old_items, old_prep)) => prepare_bullet_list(
+                    ui.ctx(),
+                    items,
+                    base_size,
+                    color,
+                    pal,
+                    avail_w,
+                    Some((&old_items, old_prep)),
+                ),
+                None => prepare_bullet_list(ui.ctx(), items, base_size, color, pal, avail_w, None),
+            };
+            PreparedBlock::BulletList(prepared)
+        }
+        MdBlock::OrderedList(items) => {
+            let prev_items = match prev {
+                Some((MdBlock::OrderedList(old_items), PreparedBlock::OrderedList(old_prep))) => {
+                    Some((old_items, old_prep))
+                }
+                _ => None,
+            };
+            let prepared = match prev_items {
+                Some((old_items, old_prep)) => prepare_ordered_list(
+                    ui,
+                    items,
+                    base_size,
+                    color,
+                    pal,
+                    avail_w,
+                    Some((&old_items, old_prep)),
+                ),
+                None => prepare_ordered_list(ui, items, base_size, color, pal, avail_w, None),
+            };
+            PreparedBlock::OrderedList(prepared)
+        }
+        MdBlock::CodeBlock { lang, code, .. } => {
+            PreparedBlock::CodeBlock(prepare_code_block(ui.ctx(), lang, code, pal, avail_w))
+        }
+        MdBlock::Table {
+            headers,
+            alignments,
+            rows,
+        } => {
+            let prev_table = match prev {
+                Some((
+                    MdBlock::Table {
+                        headers: old_h,
+                        alignments: old_a,
+                        rows: old_r,
+                    },
+                    PreparedBlock::Table(old_t),
+                )) => Some((old_h, old_a, old_r, old_t)),
+                _ => None,
+            };
+            let prepared = match prev_table {
+                Some((old_h, old_a, old_r, old_t)) => prepare_table(
+                    ui.ctx(),
+                    headers,
+                    alignments,
+                    rows,
+                    pal,
+                    avail_w,
+                    Some((&old_h, &old_a, &old_r, old_t)),
+                ),
+                None => prepare_table(ui.ctx(), headers, alignments, rows, pal, avail_w, None),
+            };
+            PreparedBlock::Table(prepared)
+        }
+        MdBlock::Blockquote(lines) => {
+            let quote_text = lines.join("\n");
+            let max_w = (avail_w.max(60.0) - 12.0).max(40.0);
+            PreparedBlock::Blockquote(build_prepared_inline(
+                ui.ctx(),
+                &quote_text,
+                12.0,
+                pal.text_weak,
+                pal,
+                max_w,
+                false,
+                egui::Align::LEFT,
+            ))
+        }
+        MdBlock::Rule => PreparedBlock::Rule,
+    }
+}
+
+fn render_prepared_block(
+    ui: &mut egui::Ui,
+    root_id: egui::Id,
+    bi: usize,
+    block: &MdBlock,
+    prepared: &mut PreparedBlock,
+    base_size: f32,
+    pal: ThemePalette,
+    avail_w: f32,
+    is_sizing: bool,
+) {
+    match (block, prepared) {
+        (MdBlock::Heading { level, .. }, PreparedBlock::Heading(inline)) => {
+            if bi > 0 {
+                ui.add_space(if *level == 1 { 6.0 } else { 4.0 });
+            }
+            render_prepared_inline(ui, inline, "md_hlink_tip");
+        }
+
+        (MdBlock::Paragraph(_), PreparedBlock::Paragraph(inline)) => {
+            render_prepared_inline(ui, inline, "md_link_tip");
+        }
+
+        (MdBlock::BulletList(_), PreparedBlock::BulletList(items)) => {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let row_w = ui.available_width().max(60.0);
+                for inline in items.iter() {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let (mr, _) = ui.allocate_exact_size(
+                            Vec2::new(14.0, line_height_for(base_size)),
+                            Sense::hover(),
+                        );
+                        ui.painter().circle_filled(
+                            egui::pos2(mr.left() + 5.0, mr.center().y),
+                            2.0,
+                            pal.text_weak,
+                        );
+                        ui.vertical(|ui| {
+                            ui.set_max_width((row_w - 14.0).max(40.0));
+                            render_prepared_inline(ui, inline, "md_link_tip");
+                        });
+                    });
+                }
+            });
+        }
+
+        (MdBlock::OrderedList(raw_items), PreparedBlock::OrderedList(prep)) => {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let row_w = ui.available_width().max(60.0);
+                let marker_w = prep.marker_w;
+                for ((marker, _), inline) in raw_items.iter().zip(prep.items.iter()) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let (mr, _) = ui.allocate_exact_size(
+                            Vec2::new(marker_w, line_height_for(base_size)),
+                            Sense::hover(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(mr.right() - 5.0, mr.center().y),
+                            Align2::RIGHT_CENTER,
+                            marker,
+                            prep.marker_font.clone(),
+                            pal.text_weak,
+                        );
+                        ui.vertical(|ui| {
+                            ui.set_max_width((row_w - marker_w).max(40.0));
+                            render_prepared_inline(ui, inline, "md_link_tip");
+                        });
+                    });
+                }
+            });
+        }
+
+        (MdBlock::CodeBlock { lang, code, .. }, PreparedBlock::CodeBlock(prep)) => {
+            render_code_block_prepared(ui, root_id.with(("code", bi)), lang, code, prep, pal, avail_w);
+        }
+
+        (MdBlock::Table { alignments, .. }, PreparedBlock::Table(prep)) => {
+            render_table_prepared(
+                ui,
+                root_id.with(("table", bi)),
+                alignments,
+                prep,
+                pal,
+                is_sizing,
+            );
+        }
+
+        (MdBlock::Blockquote(_), PreparedBlock::Blockquote(inline)) => {
+            let q_w = ui.available_width().max(60.0);
+            let resp = ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width((q_w - 12.0).max(40.0));
+                    render_prepared_inline(ui, inline, "md_link_tip");
+                });
+            });
+            let bar = Rect::from_min_max(
+                egui::pos2(resp.response.rect.left() + 1.0, resp.response.rect.top() + 2.0),
+                egui::pos2(
+                    resp.response.rect.left() + 3.5,
+                    resp.response.rect.bottom() - 2.0,
+                ),
+            );
+            ui.painter().rect_filled(bar, 1.5, pal.accent_border());
+        }
+
+        (MdBlock::Rule, PreparedBlock::Rule) => {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(avail_w, 8.0), Sense::hover());
+            let y = r.center().y;
+            ui.painter().line_segment(
+                [egui::pos2(r.left(), y), egui::pos2(r.right(), y)],
+                Stroke::new(1.0_f32, pal.chrome_separator()),
+            );
+        }
+
+        _ => {}
+    }
+}
+
+/// 在开放式 AI 对话画布上使用消息与块级缓存渲染 Markdown 内容（支持流式增量更新与块级视口裁剪）。
+pub(crate) fn render_markdown_cached(
+    ui: &mut egui::Ui,
+    cache: &mut MarkdownRenderCache,
+    text: &str,
+    base_size: f32,
+    color: Color32,
+    id_salt: impl std::hash::Hash,
+    pal: ThemePalette,
+) {
+    let root_id = ui.make_persistent_id(id_salt);
+    if text.is_empty() {
+        if let Some(removed) = cache.entries.remove(&root_id) {
+            cache.total_text_bytes = cache
+                .total_text_bytes
+                .saturating_sub(removed.cached_text.len());
+        }
+        return;
+    }
+    let avail_w = ui.available_width().max(80.0);
+    let style_sig = StyleSig::capture(ui.ctx(), avail_w, base_size, color, pal);
+
+    cache.use_seq = cache.use_seq.wrapping_add(1);
+    let use_seq = cache.use_seq;
+    let frame_seq = cache.frame_seq;
+    let mut bytes_grew = false;
+
+    if let Some(entry) = cache.entries.get_mut(&root_id) {
+        entry.last_frame_seq = frame_seq;
+        entry.last_use_seq = use_seq;
+        let style_changed = entry.style_sig != Some(style_sig);
+        if style_changed {
+            entry.invalidate_all_layouts(style_sig);
+        }
+
+        if text.len() == entry.cached_text.len() && text == entry.cached_text {
+            // 内容与样式完全一致时零解析、零重排
+        } else if text.len() > entry.cached_text.len()
+            && text.as_bytes().starts_with(entry.cached_text.as_bytes())
+        {
+            // 流式追加：仅追加增量文本并重解析未冻结的末尾块，已冻结前缀块零开销保留
+            let delta = &text[entry.cached_text.len()..];
+            entry.cached_text.push_str(delta);
+            cache.total_text_bytes += delta.len();
+            bytes_grew = true;
+
+            let base_byte = entry.finalized_end_byte;
+            let parsed_tail = parse_blocks_spanned(&entry.cached_text[base_byte..]);
+            let old_tail = std::mem::take(&mut entry.tail);
+            let mut old_tail_iter = old_tail.into_iter();
+            let mut promoting = true;
+
+            for sb in parsed_tail {
+                let prev = old_tail_iter.next();
+                let cb = match prev {
+                    Some(prev_cb) if prev_cb.block == sb.block => prev_cb,
+                    Some(prev_cb) => {
+                        let prev_hint = prev_cb.prepared.map(|p| (prev_cb.block, p));
+                        let prep = prepare_block(
+                            ui,
+                            &sb.block,
+                            base_size,
+                            color,
+                            pal,
+                            avail_w,
+                            prev_hint,
+                        );
+                        CachedBlock::new(sb.block, Some(prep))
+                    }
+                    None => CachedBlock::new(sb.block, None),
+                };
+                if promoting && sb.finalized {
+                    entry.finalized_end_byte = base_byte + sb.end_byte;
+                    entry.finalized.push(cb);
+                } else {
+                    promoting = false;
+                    entry.tail.push(cb);
+                }
+            }
+        } else {
+            // 内容被非追加修改或槽位复用：完整重解析该消息
+            let old_len = entry.cached_text.len();
+            cache.total_text_bytes = cache.total_text_bytes.saturating_sub(old_len) + text.len();
+            bytes_grew = text.len() > old_len;
+            entry.cached_text.clear();
+            entry.cached_text.push_str(text);
+            entry.style_sig = Some(style_sig);
+            entry.reparse_all_blocks();
+        }
+    } else {
+        cache.total_text_bytes += text.len();
+        cache.entries.insert(
+            root_id,
+            CachedMarkdownMessage::new(text, style_sig, frame_seq, use_seq),
+        );
+        bytes_grew = true;
+    }
+
+    if bytes_grew {
+        cache.evict_if_needed(root_id);
+    }
+
+    let Some(entry) = cache.entries.get_mut(&root_id) else {
+        return;
+    };
+    let total_blocks = entry.block_count();
+    if total_blocks == 0 {
+        return;
+    }
+
+    #[cfg(test)]
+    let mut culled_blocks = 0usize;
+    #[cfg(test)]
+    let mut rendered_blocks = 0usize;
+
+    ui.scope(|ui| {
+        ui.set_max_width(avail_w);
+        let spacing_y = 6.0_f32;
+        ui.spacing_mut().item_spacing.y = spacing_y;
+        let is_sizing = ui.is_sizing_pass();
+        let fin_len = entry.finalized.len();
+
+        for bi in 0..total_blocks {
+            let cb = if bi < fin_len {
+                &mut entry.finalized[bi]
+            } else {
+                &mut entry.tail[bi - fin_len]
+            };
+
+            let has_top_pad = bi > 0;
+            if cb.measured_has_top_pad != has_top_pad {
+                cb.measured_height = None;
+                cb.measured_has_top_pad = has_top_pad;
+            }
+
+            // 块级视口裁剪：已测量高度且完全滚出可见裁切区的块仅占位，跳过绘制与字形排版
+            if !is_sizing
+                && let Some(cached_h) = cb.measured_height
+            {
+                let probe = Rect::from_min_size(ui.cursor().min, Vec2::new(avail_w, cached_h));
+                if !ui.is_rect_visible(probe) {
+                    ui.allocate_space(Vec2::new(avail_w, cached_h));
+                    #[cfg(test)]
+                    {
+                        culled_blocks += 1;
+                    }
+                    continue;
+                }
+            }
+
+            if cb.prepared.is_none() {
+                cb.prepared = Some(prepare_block(
+                    ui,
+                    &cb.block,
+                    base_size,
+                    color,
+                    pal,
+                    avail_w,
+                    None,
+                ));
+            }
+
+            let y_before = ui.cursor().min.y;
+            if let Some(prep) = cb.prepared.as_mut() {
+                render_prepared_block(
+                    ui, root_id, bi, &cb.block, prep, base_size, pal, avail_w, is_sizing,
+                );
+            }
+            let y_after = ui.cursor().min.y;
+            let measured_h = (y_after - y_before - spacing_y).max(0.0);
+            if measured_h > 0.0 && measured_h.is_finite() {
+                cb.measured_height = Some(measured_h);
+            }
+            #[cfg(test)]
+            {
+                rendered_blocks += 1;
+            }
+        }
+    });
+
+    #[cfg(test)]
+    {
+        cache.last_frame_culled_blocks = culled_blocks;
+        cache.last_frame_rendered_blocks = rendered_blocks;
+    }
+}
+
+/// 在开放式 AI 对话画布上渲染完整 Markdown 内容（无持久缓存直出入口，支持单遍表格解析）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_markdown(
     ui: &mut egui::Ui,
     text: &str,
@@ -946,247 +2297,21 @@ pub(crate) fn render_markdown(
     ui.scope(|ui| {
         ui.set_max_width(avail_w);
         ui.spacing_mut().item_spacing.y = 6.0;
+        let is_sizing = ui.is_sizing_pass();
 
         for (bi, block) in blocks.iter().enumerate() {
-            match block {
-                MdBlock::Heading { level, text } => {
-                    if bi > 0 {
-                        ui.add_space(if *level == 1 { 6.0 } else { 4.0 });
-                    }
-                    let (h_size, font, code_size) = match level {
-                        1 => (16.0, ui_kit::ui_bold_in(ui.ctx(), 16.0), 14.0),
-                        2 => (14.0, ui_kit::medium_in(ui.ctx(), 14.0), 13.0),
-                        _ => (13.0, ui_kit::medium_in(ui.ctx(), 13.0), 12.0),
-                    };
-                    let mut job = LayoutJob::default();
-                    job.wrap.max_width = ui.available_width().max(40.0);
-                    let fmt = TextFormat {
-                        font_id: font.clone(),
-                        color: pal.text,
-                        line_height: Some(line_height_for(h_size)),
-                        ..Default::default()
-                    };
-                    let link_fmt = TextFormat {
-                        font_id: font,
-                        color: pal.info_fg,
-                        underline: Stroke::new(1.0_f32, pal.info_fg.gamma_multiply(0.65)),
-                        line_height: Some(line_height_for(h_size)),
-                        ..Default::default()
-                    };
-                    let mut links = Vec::new();
-                    let mut char_cursor = 0usize;
-                    let mut prev_was_code = false;
-                    let mut prev_ended_ws = true;
-                    // 标题内同样兼容 ** / ` 剥离与代码徽章（零 \u{2009} 字符污染）
-                    for span in parse_inlines(text) {
-                        match span {
-                            InlineSpan::Code(code) => {
-                                let (code_bg, code_fg) =
-                                    if pal.theme == crate::theme::AppTheme::HighContrast {
-                                        (pal.surface_subtle(), pal.accent)
-                                    } else {
-                                        (pal.hover, pal.brand_ink())
-                                    };
-                                let code_fmt = TextFormat {
-                                    font_id: FontId::new(code_size, FontFamily::Monospace),
-                                    color: code_fg,
-                                    background: code_bg,
-                                    line_height: Some(line_height_for(h_size)),
-                                    ..Default::default()
-                                };
-                                let lead = if char_cursor > 0 && !prev_ended_ws {
-                                    2.0
-                                } else {
-                                    0.0
-                                };
-                                job.append(&code, lead, code_fmt);
-                                char_cursor += code.chars().count();
-                                prev_was_code = true;
-                                prev_ended_ws = false;
-                            }
-                            InlineSpan::Link { label, url } => {
-                                let lead = if prev_was_code { 2.0 } else { 0.0 };
-                                let char_len = label.chars().count();
-                                if is_safe_http_url(&url) {
-                                    let start = char_cursor;
-                                    job.append(&label, lead, link_fmt.clone());
-                                    links.push((start, start + char_len, url));
-                                } else {
-                                    job.append(&label, lead, fmt.clone());
-                                }
-                                char_cursor += char_len;
-                                prev_was_code = false;
-                                prev_ended_ws =
-                                    label.chars().next_back().is_none_or(char::is_whitespace);
-                            }
-                            InlineSpan::Text(t)
-                            | InlineSpan::Bold(t)
-                            | InlineSpan::Italic(t)
-                            | InlineSpan::Strike(t) => {
-                                let lead = if prev_was_code && !t.starts_with(char::is_whitespace) {
-                                    2.0
-                                } else {
-                                    0.0
-                                };
-                                job.append(&t, lead, fmt.clone());
-                                char_cursor += t.chars().count();
-                                prev_was_code = false;
-                                prev_ended_ws =
-                                    t.chars().next_back().is_none_or(char::is_whitespace);
-                            }
-                        }
-                    }
-                    if links.is_empty() {
-                        ui.add(egui::Label::new(job).selectable(true).wrap());
-                    } else {
-                        let galley = ui.fonts(|f| f.layout_job(job));
-                        let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
-                        let galley_pos = resp.rect.left_top();
-                        if let Some(hover_pos) = resp.hover_pos() {
-                            if let Some(url) = hit_test_link(&galley, hover_pos - galley_pos, &links)
-                            {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                egui::show_tooltip_text(
-                                    ui.ctx(),
-                                    ui.layer_id(),
-                                    resp.id.with("md_hlink_tip"),
-                                    url,
-                                );
-                            }
-                        }
-                        if resp.clicked() {
-                            if let Some(click_pos) = resp.interact_pointer_pos() {
-                                if let Some(url) =
-                                    hit_test_link(&galley, click_pos - galley_pos, &links)
-                                {
-                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                MdBlock::Paragraph(p) => {
-                    render_inline_paragraph(ui, p, base_size, color, pal);
-                }
-
-                MdBlock::BulletList(items) => {
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        for item in items {
-                            let row_w = ui.available_width().max(60.0);
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                let (mr, _) = ui.allocate_exact_size(
-                                    Vec2::new(14.0, line_height_for(base_size)),
-                                    Sense::hover(),
-                                );
-                                ui.painter().circle_filled(
-                                    egui::pos2(mr.left() + 5.0, mr.center().y),
-                                    2.0,
-                                    pal.text_weak,
-                                );
-                                ui.vertical(|ui| {
-                                    ui.set_max_width((row_w - 14.0).max(40.0));
-                                    render_inline_paragraph(ui, item, base_size, color, pal);
-                                });
-                            });
-                        }
-                    });
-                }
-
-                MdBlock::OrderedList(items) => {
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        let marker_font = ui_kit::medium_in(ui.ctx(), 12.0);
-                        let max_mw = items
-                            .iter()
-                            .map(|(m, _)| {
-                                ui.painter()
-                                    .layout_no_wrap(
-                                        m.clone(),
-                                        marker_font.clone(),
-                                        Color32::PLACEHOLDER,
-                                    )
-                                    .size()
-                                    .x
-                            })
-                            .fold(14.0_f32, f32::max);
-                        let marker_w = (max_mw + 6.0).ceil().max(22.0);
-                        for (marker, item) in items {
-                            let row_w = ui.available_width().max(60.0);
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                let (mr, _) = ui.allocate_exact_size(
-                                    Vec2::new(marker_w, line_height_for(base_size)),
-                                    Sense::hover(),
-                                );
-                                ui.painter().text(
-                                    egui::pos2(mr.right() - 5.0, mr.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    marker,
-                                    marker_font.clone(),
-                                    pal.text_weak,
-                                );
-                                ui.vertical(|ui| {
-                                    ui.set_max_width((row_w - marker_w).max(40.0));
-                                    render_inline_paragraph(ui, item, base_size, color, pal);
-                                });
-                            });
-                        }
-                    });
-                }
-
-                MdBlock::CodeBlock { lang, code, .. } => {
-                    render_code_block(ui, root_id.with(("code", bi)), lang, code, pal, avail_w);
-                }
-
-                MdBlock::Table {
-                    headers,
-                    alignments,
-                    rows,
-                } => {
-                    render_table(
-                        ui,
-                        root_id.with(("table", bi)),
-                        headers,
-                        alignments,
-                        rows,
-                        pal,
-                        avail_w,
-                    );
-                }
-
-                MdBlock::Blockquote(lines) => {
-                    let quote_text = lines.join("\n");
-                    let q_w = ui.available_width().max(60.0);
-                    let resp = ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space(10.0);
-                        ui.vertical(|ui| {
-                            ui.set_max_width((q_w - 12.0).max(40.0));
-                            render_inline_paragraph(ui, &quote_text, 12.0, pal.text_weak, pal);
-                        });
-                    });
-                    let bar = Rect::from_min_max(
-                        egui::pos2(resp.response.rect.left() + 1.0, resp.response.rect.top() + 2.0),
-                        egui::pos2(
-                            resp.response.rect.left() + 3.5,
-                            resp.response.rect.bottom() - 2.0,
-                        ),
-                    );
-                    ui.painter().rect_filled(bar, 1.5, pal.accent_border());
-                }
-
-                MdBlock::Rule => {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(avail_w, 8.0), Sense::hover());
-                    let y = r.center().y;
-                    ui.painter().line_segment(
-                        [egui::pos2(r.left(), y), egui::pos2(r.right(), y)],
-                        Stroke::new(1.0_f32, pal.chrome_separator()),
-                    );
-                }
-            }
+            let mut prepared = prepare_block(ui, block, base_size, color, pal, avail_w, None);
+            render_prepared_block(
+                ui,
+                root_id,
+                bi,
+                block,
+                &mut prepared,
+                base_size,
+                pal,
+                avail_w,
+                is_sizing,
+            );
         }
     });
 }
@@ -1285,11 +2410,12 @@ fn markdown_table_palette(pal: ThemePalette) -> MarkdownTablePalette {
     }
 }
 
-fn render_code_block(
+fn render_code_block_prepared(
     ui: &mut egui::Ui,
     block_id: egui::Id,
     lang: &str,
     code: &str,
+    prep: &PreparedCodeBlock,
     pal: ThemePalette,
     avail_w: f32,
 ) {
@@ -1345,13 +2471,11 @@ fn render_code_block(
             } else {
                 38.0
             };
-            let max_lang_w = (hdr_w - copy_w - 22.0).max(24.0);
-            let mut lang_job = LayoutJob::simple_singleline(
-                lang_lbl.to_owned(),
-                ui_kit::medium_in(ui.ctx(), 11.0),
-                cp.lang_fg,
-            );
-            lang_job.wrap = egui::text::TextWrapping::truncate_at_width(max_lang_w);
+            let lang_job = if show_copied {
+                prep.lang_job_copied.clone()
+            } else {
+                prep.lang_job_normal.clone()
+            };
             let lang_galley = ui.painter().layout_job(lang_job);
             let lang_elided = lang_galley.elided;
             let lang_pos = Align2::LEFT_CENTER
@@ -1437,35 +2561,44 @@ fn render_code_block(
                         .max_height(260.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            let mut job = LayoutJob::default();
-                            job.wrap.max_width = f32::INFINITY;
-                            job.append(
-                                code,
-                                0.0,
-                                TextFormat {
-                                    font_id: FontId::new(12.0, FontFamily::Monospace),
-                                    color: pal.text,
-                                    line_height: Some(18.0),
-                                    ..Default::default()
-                                },
-                            );
-                            ui.add(egui::Label::new(job).selectable(true));
+                            ui.add(egui::Label::new(prep.code_job.clone()).selectable(true));
                         });
                 });
         });
 }
 
-fn render_table(
+fn prepared_table_to_tsv(table: &PreparedTable) -> String {
+    let clean_cell = |s: &str| -> String { s.replace(['\t', '\r', '\n'], " ").trim().to_owned() };
+    let mut lines = Vec::with_capacity(table.body_rows.len() + 1);
+    lines.push(
+        table
+            .header_cells
+            .iter()
+            .map(|c| clean_cell(&c.inline.job.text))
+            .collect::<Vec<_>>()
+            .join("\t"),
+    );
+    for row in &table.body_rows {
+        lines.push(
+            row.iter()
+                .map(|c| clean_cell(&c.inline.job.text))
+                .collect::<Vec<_>>()
+                .join("\t"),
+        );
+    }
+    lines.join("\n")
+}
+
+fn render_table_prepared(
     ui: &mut egui::Ui,
     table_id: egui::Id,
-    headers: &[String],
     alignments: &[TableAlign],
-    rows: &[Vec<String>],
+    prep: &mut PreparedTable,
     pal: ThemePalette,
-    avail_w: f32,
+    is_sizing: bool,
 ) {
-    let ncols = headers.len().max(1);
-    let inner_w = (avail_w - 2.0).max(80.0);
+    let inner_w = prep.inner_w;
+    let table_w = prep.table_w;
 
     let copied_id = table_id.with("tsv_copied_until");
     let now = ui.ctx().input(|i| i.time);
@@ -1476,56 +2609,6 @@ fn render_table(
             .request_repaint_after(std::time::Duration::from_millis(180));
     }
 
-    // 按去标记后的内容显示宽度分配列宽，保底最小列宽 68px；宽表自动进入横向滚动而非挤扁至 2 字
-    let mut weights = vec![4usize; ncols];
-    let display_len = |s: &str| -> usize {
-        strip_inline_markdown(s)
-            .chars()
-            .map(|c| if c.is_ascii() { 1 } else { 2 })
-            .sum::<usize>()
-            .clamp(4, 24)
-    };
-    for (c, h) in headers.iter().enumerate() {
-        weights[c] = weights[c].max(display_len(h));
-    }
-    for row in rows {
-        for (c, cell) in row.iter().take(ncols).enumerate() {
-            weights[c] = weights[c].max(display_len(cell));
-        }
-    }
-    let total_weight: f32 = weights.iter().map(|&w| w as f32).sum::<f32>().max(1.0);
-    const MIN_COL_W: f32 = 68.0;
-    let min_total = MIN_COL_W * ncols as f32;
-    let target_w = inner_w.max(min_total);
-    let mut col_ws: Vec<f32> = weights
-        .iter()
-        .map(|&w| (target_w * (w as f32 / total_weight)).max(MIN_COL_W))
-        .collect();
-    let sum_w: f32 = col_ws.iter().sum();
-    if sum_w > target_w && min_total <= inner_w {
-        let surplus: f32 = col_ws.iter().map(|&w| (w - MIN_COL_W).max(0.0)).sum();
-        let excess = sum_w - target_w;
-        if surplus > 0.0 {
-            let keep = ((surplus - excess) / surplus).clamp(0.0, 1.0);
-            for w in &mut col_ws {
-                *w = MIN_COL_W + (*w - MIN_COL_W).max(0.0) * keep;
-            }
-        }
-    }
-    if min_total <= inner_w {
-        // 避免浮点舍入误差让刚好放得下的表格多出 0.1px 横向滚动条
-        let sum_after: f32 = col_ws.iter().sum();
-        if sum_after > inner_w - 0.5
-            && let Some(max_col) = col_ws.iter_mut().max_by(|a, b| a.total_cmp(b))
-        {
-            *max_col = (*max_col - (sum_after - (inner_w - 0.5))).max(MIN_COL_W);
-        }
-    }
-    let table_w: f32 = col_ws.iter().sum::<f32>().min(if min_total <= inner_w {
-        inner_w
-    } else {
-        f32::INFINITY
-    });
     let tp = markdown_table_palette(pal);
     let card_r = ui_kit::SURFACE_RADIUS_CARD;
     let top_r = card_r.saturating_sub(1);
@@ -1562,19 +2645,7 @@ fn render_table(
                 egui::pos2(bar_r.right() - copy_w - 5.0, bar_r.top() + 4.0),
                 Vec2::new(copy_w, 18.0),
             );
-            let table_meta = if crate::i18n::is_en() {
-                format!("Table · {} rows × {} cols", rows.len(), ncols)
-            } else {
-                format!("表格 · {} 行 × {} 列", rows.len(), ncols)
-            };
-            let meta_max_w = (copy_rect.left() - bar_r.left() - 14.0).max(24.0);
-            let mut meta_job = LayoutJob::simple_singleline(
-                table_meta,
-                FontId::proportional(11.0),
-                pal.text_weak,
-            );
-            meta_job.wrap = egui::text::TextWrapping::truncate_at_width(meta_max_w);
-            let meta_g = ui.painter().layout_job(meta_job);
+            let meta_g = ui.painter().layout_job(prep.meta_job.clone());
             let meta_pos = Align2::LEFT_CENTER
                 .anchor_size(egui::pos2(bar_r.left() + 8.0, bar_r.center().y), meta_g.size())
                 .min;
@@ -1629,7 +2700,7 @@ fn render_table(
                 ))
                 .clicked()
             {
-                ui.ctx().copy_text(table_to_tsv(headers, rows));
+                ui.ctx().copy_text(prepared_table_to_tsv(prep));
                 ui.ctx().data_mut(|d| d.insert_temp(copied_id, now + 1.5));
             }
             ui.painter().line_segment(
@@ -1654,11 +2725,29 @@ fn render_table(
                         .inner_margin(egui::Margin::symmetric(0, 4))
                         .show(ui, |ui| {
                             ui.set_width(table_w);
-                            paint_table_row(ui, headers, alignments, &col_ws, true, pal);
+                            paint_prepared_table_row(
+                                ui,
+                                &prep.header_cells,
+                                alignments,
+                                &prep.col_ws,
+                            );
                         });
 
-                    // 数据行（首行采用表头加强分割线，隔行柔和斑马底纹提升可读性）
-                    for (ri, row) in rows.iter().enumerate() {
+                    // 数据行（首行采用表头加强分割线，隔行柔和斑马底纹；支持按行垂直视口裁剪）
+                    for (ri, row) in prep.body_rows.iter().enumerate() {
+                        if !is_sizing
+                            && let Some(cached_h) =
+                                prep.row_heights.get(ri).copied().flatten()
+                        {
+                            let probe =
+                                Rect::from_min_size(ui.cursor().min, Vec2::new(table_w, cached_h));
+                            if !ui.is_rect_visible(probe) {
+                                ui.allocate_space(Vec2::new(table_w, cached_h));
+                                continue;
+                            }
+                        }
+
+                        let row_y0 = ui.cursor().min.y;
                         let (sep_r, _) =
                             ui.allocate_exact_size(Vec2::new(table_w, 1.0), Sense::hover());
                         let div_col = if ri == 0 {
@@ -1674,31 +2763,28 @@ fn render_table(
                         }
                         row_frame.show(ui, |ui| {
                             ui.set_width(table_w);
-                            paint_table_row(ui, row, alignments, &col_ws, false, pal);
+                            paint_prepared_table_row(ui, row, alignments, &prep.col_ws);
                         });
+                        let row_h = (ui.cursor().min.y - row_y0).max(0.0);
+                        if row_h > 0.0 && row_h.is_finite() && ri < prep.row_heights.len() {
+                            prep.row_heights[ri] = Some(row_h);
+                        }
                     }
                 });
         });
 }
 
-fn paint_table_row(
+fn paint_prepared_table_row(
     ui: &mut egui::Ui,
-    cells: &[String],
+    cells: &[PreparedTableCell],
     alignments: &[TableAlign],
     col_ws: &[f32],
-    is_header: bool,
-    pal: ThemePalette,
 ) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for (ci, &cw) in col_ws.iter().enumerate() {
-            let cell_txt = cells.get(ci).map(String::as_str).unwrap_or("");
             let align = alignments.get(ci).copied().unwrap_or(TableAlign::Left);
-            let layout_align = match align {
-                TableAlign::Left => egui::Align::Min,
-                TableAlign::Center => egui::Align::Center,
-                TableAlign::Right => egui::Align::Max,
-            };
+            let layout_align = table_align_to_egui(align);
             ui.allocate_ui_with_layout(
                 Vec2::new(cw, 0.0),
                 egui::Layout::top_down(layout_align),
@@ -1706,17 +2792,9 @@ fn paint_table_row(
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(8, 0))
                         .show(ui, |ui| {
-                            let content_w = (cw - 16.0).max(20.0);
-                            render_inline_text_aligned(
-                                ui,
-                                cell_txt,
-                                12.0,
-                                pal.text,
-                                pal,
-                                content_w,
-                                is_header,
-                                layout_align,
-                            );
+                            if let Some(cell) = cells.get(ci) {
+                                render_prepared_inline(ui, &cell.inline, "md_link_tip");
+                            }
                         });
                 },
             );
@@ -2003,5 +3081,764 @@ mod tests {
                 "{theme:?} code header label contrast too low"
             );
         }
+    }
+
+    fn collect_shape_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+        for s in shapes {
+            match s {
+                egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(inner) => collect_shape_texts(inner, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_output_texts(out: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_shape_texts(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn cached_completed_message_does_zero_reparse_or_layout_job_rebuilds_across_frames() {
+        let md = "\
+# Q1 财务分析总览
+
+## 关键发现与 [指标文档](https://example.com/metrics)
+
+本月营收 **¥1,280 万**，同比增长 *18.4%*，剔除 ~~异常项~~ 后使用 `=SUM(C2:C50)` 校验无误。
+
+- 华东区达成率 **112%**（`Sheet1!C2`）
+- 华南区保持稳健增长
+
+1. 先核对明细表
+2. 再生成汇总报表
+
+```excel
+=IF(C2=0, 0, (C2-D2)/C2)
+```
+
+| 部门 | 营收 | 毛利率 | 链接 |
+| :--- | ---: | ---: | :---: |
+| 华东区 | 482.0 | **36.2%** | [明细](https://example.com/east) |
+| 西北区 | 154.0 | `21.8%` | [明细](https://example.com/nw) |
+
+> 所有改动均支持一键撤销。
+
+---
+";
+        let ctx_cached = egui::Context::default();
+        let ctx_uncached = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 1400.0))),
+            ..Default::default()
+        };
+
+        let mut uncached_h = 0.0_f32;
+        let out_uncached = ctx_uncached.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                let y0 = ui.cursor().min.y;
+                render_markdown(ui, md, 13.0, pal.text, ("msg", 0usize), pal);
+                uncached_h = ui.cursor().min.y - y0;
+            });
+        });
+
+        let mut cache = MarkdownRenderCache::default();
+        reset_test_perf_counters();
+        let mut cached_h_f1 = 0.0_f32;
+        let out_f1 = ctx_cached.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                let y0 = ui.cursor().min.y;
+                render_markdown_cached(ui, &mut cache, md, 13.0, pal.text, ("msg", 0usize), pal);
+                cached_h_f1 = ui.cursor().min.y - y0;
+            });
+        });
+        let f1_stats = read_test_perf_counters();
+        assert_eq!(f1_stats.parse_blocks_calls, 1, "frame 1 should parse blocks once");
+        assert!(f1_stats.parse_inlines_calls > 0);
+        assert!(f1_stats.layout_job_builds > 0);
+        assert!(
+            (cached_h_f1 - uncached_h).abs() < 0.01,
+            "cached height {cached_h_f1} must match uncached height {uncached_h}"
+        );
+        assert_eq!(collect_output_texts(&out_f1), collect_output_texts(&out_uncached));
+
+        // 连续 8 帧（模拟 20-60 FPS 刷新）内容不变：必须 0 解析、0 行内解析、0 LayoutJob 重建
+        reset_test_perf_counters();
+        for _ in 0..8 {
+            let mut h = 0.0_f32;
+            let out_fn = ctx_cached.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    let y0 = ui.cursor().min.y;
+                    render_markdown_cached(
+                        ui,
+                        &mut cache,
+                        md,
+                        13.0,
+                        pal.text,
+                        ("msg", 0usize),
+                        pal,
+                    );
+                    h = ui.cursor().min.y - y0;
+                });
+            });
+            assert!((h - uncached_h).abs() < 0.01);
+            assert_eq!(collect_output_texts(&out_fn), collect_output_texts(&out_uncached));
+        }
+        let repeat_stats = read_test_perf_counters();
+        assert_eq!(
+            repeat_stats,
+            TestPerfCounters::default(),
+            "repeated frames on unchanged markdown must do ZERO parse_blocks/parse_inlines/LayoutJob rebuilds: {repeat_stats:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_append_matches_full_parse_at_every_char_and_only_reparses_trailing_block() {
+        // Part A: 逐字符流式推进，涵盖所有 8 类块与跨行前瞻边界（无空行段落接表格、表格后接含竖线行、未闭合围栏、CRLF）
+        let tricky_stream = "\
+# 流式标题\r\n\
+第一段普通文字\n\
+| 列A | 列B |\n\
+| --- | ---: |\n\
+行1 | 100\n\
+无竖线转段落行\n\
+> 引用第一行\n\
+> 引用第二行\n\
+\n\
+- 列表一\n\
+  续行说明\n\
+- 列表二\n\
+\n\
+1. 步骤一\n\
+2. 步骤二\n\
+\n\
+```rust\n\
+let x = 1;\n\
+```not_a_close_fence\n\
+```\n\
+---\n\
+收尾段落 **加粗** 与 `=SUM(A1:A5)`";
+
+        let ctx = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(380.0, 900.0))),
+            ..Default::default()
+        };
+        let mut fuzz_cache = MarkdownRenderCache::default();
+        let mut prefix = String::new();
+        for ch in tricky_stream.chars() {
+            prefix.push(ch);
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    render_markdown_cached(
+                        ui,
+                        &mut fuzz_cache,
+                        &prefix,
+                        13.0,
+                        pal.text,
+                        "stream_fuzz",
+                        pal,
+                    );
+                });
+            });
+            let entry = fuzz_cache
+                .entries
+                .values()
+                .next()
+                .expect("stream_fuzz entry should exist");
+            let cached_blocks: Vec<MdBlock> = entry
+                .finalized
+                .iter()
+                .chain(entry.tail.iter())
+                .map(|b| b.block.clone())
+                .collect();
+            let full_blocks = parse_blocks(&prefix);
+            assert_eq!(
+                cached_blocks, full_blocks,
+                "incremental blocks diverged from full parse at prefix={prefix:?}"
+            );
+        }
+
+        // Part B: 已冻结前缀块绝不重解析；流式 token 仅重解析末尾活跃块
+        let frozen_prefix = "\
+# 章节标题
+
+第一段已完成正文，包含 **粗体** 和 `=SUM(A1:A10)`。
+
+```excel
+=SUM(B2:B20)
+```
+
+| 指标 | 数值 |
+| --- | ---: |
+| 营收 | 100 |
+
+> 已完成的引用块。
+
+";
+        let mut stream_text = format!("{frozen_prefix}正在流式输出");
+        let mut cache = MarkdownRenderCache::default();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                render_markdown_cached(
+                    ui,
+                    &mut cache,
+                    &stream_text,
+                    13.0,
+                    pal.text,
+                    "stream_perf",
+                    pal,
+                );
+            });
+        });
+        let entry = cache.entries.values().next().unwrap();
+        assert_eq!(entry.finalized.len(), 5, "all 5 prefix blocks should be finalized");
+        assert_eq!(entry.tail.len(), 1, "only trailing paragraph should remain active");
+
+        // 模拟 50ms 动画刷新但无新 token：0 重解析
+        reset_test_perf_counters();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                render_markdown_cached(
+                    ui,
+                    &mut cache,
+                    &stream_text,
+                    13.0,
+                    pal.text,
+                    "stream_perf",
+                    pal,
+                );
+            });
+        });
+        assert_eq!(read_test_perf_counters(), TestPerfCounters::default());
+
+        // 连续追加 8 段 token 到末尾段落：每次仅解析 1 个末尾块、1 次 parse_inlines、1 次 LayoutJob
+        for tok in ["，第一句", "，第二句", "，包含 ", "**加粗", "数值**", " 与 ", "`=A1`", "。"] {
+            stream_text.push_str(tok);
+            reset_test_perf_counters();
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    render_markdown_cached(
+                        ui,
+                        &mut cache,
+                        &stream_text,
+                        13.0,
+                        pal.text,
+                        "stream_perf",
+                        pal,
+                    );
+                });
+            });
+            let c = read_test_perf_counters();
+            assert_eq!(c.parse_blocks_calls, 1, "token={tok:?}");
+            assert_eq!(c.parsed_blocks_total, 1, "must only parse 1 trailing block, got {c:?}");
+            assert_eq!(c.parse_inlines_calls, 1, "must only parse inlines for trailing paragraph, got {c:?}");
+            assert_eq!(c.layout_job_builds, 1, "must only rebuild 1 LayoutJob, got {c:?}");
+        }
+
+        // Part C: 末尾列表与表格增量追加时，已存在的条目/表头与前序行零重复 parse_inlines
+        let mut list_text = format!("{frozen_prefix}- 项目一\n- 项目二\n- 项目三\n");
+        let mut list_cache = MarkdownRenderCache::default();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                render_markdown_cached(
+                    ui,
+                    &mut list_cache,
+                    &list_text,
+                    13.0,
+                    pal.text,
+                    "stream_list",
+                    pal,
+                );
+            });
+        });
+        list_text.push_str("- 项目四");
+        reset_test_perf_counters();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                render_markdown_cached(
+                    ui,
+                    &mut list_cache,
+                    &list_text,
+                    13.0,
+                    pal.text,
+                    "stream_list",
+                    pal,
+                );
+            });
+        });
+        let lc = read_test_perf_counters();
+        assert_eq!(lc.parsed_blocks_total, 1);
+        assert_eq!(
+            lc.parse_inlines_calls, 1,
+            "appending 4th bullet item should only parse inlines for the 1 new item: {lc:?}"
+        );
+
+        let mut tbl_text = "\
+| 部门 | 营收 | 状态 |
+| :--- | ---: | :---: |
+| 华东 | 482 | 达标 |
+| 华南 | 396 | 达标 |
+"
+        .to_string();
+        let mut tbl_cache = MarkdownRenderCache::default();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                render_markdown_cached(
+                    ui,
+                    &mut tbl_cache,
+                    &tbl_text,
+                    13.0,
+                    pal.text,
+                    "stream_tbl",
+                    pal,
+                );
+            });
+        });
+        tbl_text.push_str("| 西北 | 154 | **预警** |\n");
+        reset_test_perf_counters();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                render_markdown_cached(
+                    ui,
+                    &mut tbl_cache,
+                    &tbl_text,
+                    13.0,
+                    pal.text,
+                    "stream_tbl",
+                    pal,
+                );
+            });
+        });
+        let tc = read_test_perf_counters();
+        assert_eq!(tc.parsed_blocks_total, 1);
+        assert_eq!(
+            tc.parse_inlines_calls, 3,
+            "appending 1 row of 3 cols should only call parse_inlines 3 times (reusing header + 2 prior rows): {tc:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_table_parses_inlines_once_per_cell_and_caches_cleanly() {
+        let md = "\
+| **部门** | `公式` | 营收 | 备注 |
+| :--- | :--- | ---: | :---: |
+| 华东区 | `=SUM(B2:B5)` | **482.0** | [详情](https://example.com/1) |
+| 华南区 | `=SUM(B6:B9)` | 396.5 | *正常* |
+| 西北区 | `=SUM(B10:B12)` | ~~154.0~~ | **复核** |
+| 华北区 | `=SUM(B13:B15)` | 288.0 | 达标 |
+| 西南区 | `=SUM(B16:B18)` | 210.0 | 达标 |
+";
+        // 4 表头 + 5×4 数据格 = 24 个单元格，每格仅允许调用 1 次 parse_inlines（严禁双遍解析）
+        let expected_cells = 4 + 5 * 4;
+        let ctx = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 600.0))),
+            ..Default::default()
+        };
+
+        // 1) 无缓存入口也必须单遍 parse_inlines
+        reset_test_perf_counters();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                render_markdown(ui, md, 13.0, pal.text, "tbl_uncached", pal);
+            });
+        });
+        let uncached_stats = read_test_perf_counters();
+        assert_eq!(
+            uncached_stats.parse_inlines_calls, expected_cells,
+            "uncached table must call parse_inlines ONCE per cell (expected {expected_cells}, got {:?})",
+            uncached_stats
+        );
+
+        // 2) 缓存入口：首帧 24 次 parse_inlines，后续帧全部 0 次
+        let mut cache = MarkdownRenderCache::default();
+        reset_test_perf_counters();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                render_markdown_cached(ui, &mut cache, md, 13.0, pal.text, "tbl_cached", pal);
+            });
+        });
+        let f1 = read_test_perf_counters();
+        assert_eq!(f1.parse_blocks_calls, 1);
+        assert_eq!(f1.parse_inlines_calls, expected_cells);
+
+        reset_test_perf_counters();
+        for _ in 0..5 {
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    render_markdown_cached(ui, &mut cache, md, 13.0, pal.text, "tbl_cached", pal);
+                });
+            });
+        }
+        assert_eq!(
+            read_test_perf_counters(),
+            TestPerfCounters::default(),
+            "cached table must not re-parse or rebuild LayoutJobs on subsequent frames"
+        );
+
+        // 3) prepared_table_to_tsv 与 table_to_tsv 结果完全一致且零 parse_inlines
+        let entry = cache.entries.values().next().unwrap();
+        let block = &entry.tail[0];
+        let MdBlock::Table { headers, rows, .. } = &block.block else {
+            panic!("expected table block");
+        };
+        let Some(PreparedBlock::Table(prep)) = &block.prepared else {
+            panic!("expected prepared table");
+        };
+        let expected_tsv = table_to_tsv(headers, rows);
+        reset_test_perf_counters();
+        let cached_tsv = prepared_table_to_tsv(prep);
+        assert_eq!(cached_tsv, expected_tsv);
+        assert_eq!(read_test_perf_counters().parse_inlines_calls, 0);
+    }
+
+    #[test]
+    fn invalidation_on_width_theme_dark_mode_and_same_length_mutation_matches_uncached() {
+        let md_v1 = "## 摘要\n\n这是一段用于测试自动换行与主题切换缓存失效的长段落，包含 **100** 元和 `=SUM(A1:A5)` 以及 [文档](https://example.com)。\n";
+        // 与 md_v1 字节长度完全一致、前后缀相同，仅中间数字不同：防止长度/哈希碰撞漏失效
+        let md_v2 = "## 摘要\n\n这是一段用于测试自动换行与主题切换缓存失效的长段落，包含 **200** 元和 `=SUM(A1:A5)` 以及 [文档](https://example.com)。\n";
+        assert_eq!(md_v1.len(), md_v2.len());
+
+        let ctx_cached = egui::Context::default();
+        let ctx_ref = egui::Context::default();
+        let mut cache = MarkdownRenderCache::default();
+
+        let run_pair = |width: f32,
+                        theme: AppTheme,
+                        dark_mode: bool,
+                        text: &str,
+                        cache: &mut MarkdownRenderCache| {
+            let pal = palette_for(theme);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width + 40.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            ctx_cached.style_mut(|s| s.visuals.dark_mode = dark_mode);
+            ctx_ref.style_mut(|s| s.visuals.dark_mode = dark_mode);
+
+            let mut ref_h = 0.0_f32;
+            let ref_out = ctx_ref.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(width);
+                    let y0 = ui.cursor().min.y;
+                    render_markdown(ui, text, 13.0, pal.text, "inv_test", pal);
+                    ref_h = ui.cursor().min.y - y0;
+                });
+            });
+
+            reset_test_perf_counters();
+            let mut cached_h = 0.0_f32;
+            let cached_out = ctx_cached.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(width);
+                    let y0 = ui.cursor().min.y;
+                    render_markdown_cached(ui, cache, text, 13.0, pal.text, "inv_test", pal);
+                    cached_h = ui.cursor().min.y - y0;
+                });
+            });
+            let stats = read_test_perf_counters();
+            assert!(
+                (cached_h - ref_h).abs() < 0.01,
+                "width={width} theme={theme:?}: cached_h={cached_h} != ref_h={ref_h}"
+            );
+            assert_eq!(
+                collect_output_texts(&cached_out),
+                collect_output_texts(&ref_out),
+                "width={width} theme={theme:?}: cached texts diverged from uncached"
+            );
+            (stats, cached_h, cached_out)
+        };
+
+        // 1) 初始渲染（340px Light）
+        let (s1, h_wide, _) = run_pair(340.0, AppTheme::Light, false, md_v1, &mut cache);
+        assert_eq!(s1.parse_blocks_calls, 1);
+        assert!(s1.layout_job_builds > 0);
+
+        // 2) 同参数复用：0 重建
+        let (s2, _, _) = run_pair(340.0, AppTheme::Light, false, md_v1, &mut cache);
+        assert_eq!(s2, TestPerfCounters::default());
+
+        // 3) 宽度变窄（180px）：AST 不重解析（parse_blocks == 0），LayoutJob 重建，高度变高且对齐无缓存
+        let (s3, h_narrow, _) = run_pair(180.0, AppTheme::Light, false, md_v1, &mut cache);
+        assert_eq!(s3.parse_blocks_calls, 0, "width change should reuse parsed AST");
+        assert!(s3.layout_job_builds > 0, "width change must rebuild LayoutJobs");
+        assert!(h_narrow > h_wide, "narrower width should wrap taller: {h_narrow} vs {h_wide}");
+
+        // 4) 切换深色主题：AST 不重解析，LayoutJob 重建且颜色与无缓存完全一致
+        let (s4, _, dark_out) = run_pair(180.0, AppTheme::Dark, true, md_v1, &mut cache);
+        assert_eq!(s4.parse_blocks_calls, 0, "theme change should reuse parsed AST");
+        assert!(s4.layout_job_builds > 0, "theme change must rebuild LayoutJobs");
+        let dark_pal = palette_for(AppTheme::Dark);
+        let has_dark_text_color = dark_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::epaint::Shape::Text(ts) => ts
+                .galley
+                .job
+                .sections
+                .iter()
+                .any(|sec| sec.format.color == dark_pal.text),
+            _ => false,
+        });
+        assert!(has_dark_text_color, "dark theme palette color must take effect after invalidation");
+
+        // 5) 等长内容原地修改（"100" -> "200"）：必须失效重解析，输出包含 "200" 而非旧值 "100"
+        let (s5, _, mut_out) = run_pair(180.0, AppTheme::Dark, true, md_v2, &mut cache);
+        assert_eq!(s5.parse_blocks_calls, 1, "same-length content mutation must invalidate");
+        let joined = collect_output_texts(&mut_out).join("\n");
+        assert!(joined.contains("200"), "updated text must render: {joined}");
+        assert!(!joined.contains("100"), "stale text must not remain: {joined}");
+    }
+
+    #[test]
+    fn block_level_viewport_culling_skips_offscreen_blocks_and_preserves_scroll_height() {
+        let mut md = String::new();
+        for i in 0..24 {
+            md.push_str(&format!(
+                "## 第 {i} 节\n\n第 {i} 段正文内容，附带 **高亮数据 {i}** 与 [链接{i}](https://example.com/{i})。\n\n"
+            ));
+        }
+        md.push_str("尾部流式段落：MARKER_TAIL");
+
+        let ctx_cached = egui::Context::default();
+        let ctx_ref = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(380.0, 260.0))),
+            ..Default::default()
+        };
+
+        let mut ref_total_h = 0.0_f32;
+        let _ = ctx_ref.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("cull_ref_scroll")
+                    .max_height(220.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        let y0 = ui.cursor().min.y;
+                        render_markdown(ui, &md, 13.0, pal.text, "long_msg", pal);
+                        ref_total_h = ui.cursor().min.y - y0;
+                    });
+            });
+        });
+        assert!(ref_total_h > 1200.0, "test message must be much taller than viewport: {ref_total_h}");
+
+        let mut cache = MarkdownRenderCache::default();
+        let run_scroll_frame = |cache: &mut MarkdownRenderCache, scroll_y: f32, text: &str| {
+            let mut total_h = 0.0_f32;
+            let out = ctx_cached.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("cull_cached_scroll")
+                        .max_height(220.0)
+                        .vertical_scroll_offset(scroll_y)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(340.0);
+                            let y0 = ui.cursor().min.y;
+                            render_markdown_cached(ui, cache, text, 13.0, pal.text, "long_msg", pal);
+                            total_h = ui.cursor().min.y - y0;
+                        });
+                });
+            });
+            (total_h, out)
+        };
+
+        // Frame 1: 首次测量全部 49 个块，高度与无缓存完全一致
+        let (h1, _) = run_scroll_frame(&mut cache, 0.0, &md);
+        assert!(
+            (h1 - ref_total_h).abs() < 0.01,
+            "frame 1 measured height {h1} must match uncached {ref_total_h}"
+        );
+        assert_eq!(cache.last_frame_culled_blocks, 0);
+        assert_eq!(cache.last_frame_rendered_blocks, 49);
+
+        // Frame 2: 停留在顶部，视口下方大量块被裁剪，但总滚动高度丝毫不差，且 0 重解析
+        reset_test_perf_counters();
+        let (h2, out_top) = run_scroll_frame(&mut cache, 0.0, &md);
+        assert_eq!(read_test_perf_counters(), TestPerfCounters::default());
+        assert!(
+            (h2 - ref_total_h).abs() < 0.01,
+            "culled total height {h2} drifted from {ref_total_h}"
+        );
+        assert!(
+            cache.last_frame_culled_blocks >= 30,
+            "expected >=30 offscreen blocks culled, got {}",
+            cache.last_frame_culled_blocks
+        );
+        let top_texts = collect_output_texts(&out_top).join("\n");
+        assert!(top_texts.contains("第 0 节"), "top block must render");
+        assert!(!top_texts.contains("MARKER_TAIL"), "offscreen tail block must be culled");
+
+        // Frame 3: 滚到底部并向流式末尾追加 token：上方已冻结块被裁剪且零重解析，底部新 token 正常渲染
+        let bottom_scroll = (ref_total_h - 180.0).max(0.0);
+        md.push_str("_STREAMED_OK");
+        reset_test_perf_counters();
+        let (h3, out_bottom) = run_scroll_frame(&mut cache, bottom_scroll, &md);
+        let stream_stats = read_test_perf_counters();
+        assert_eq!(stream_stats.parse_blocks_calls, 1);
+        assert_eq!(stream_stats.parsed_blocks_total, 1);
+        assert_eq!(stream_stats.parse_inlines_calls, 1);
+        assert!(
+            cache.last_frame_culled_blocks >= 30,
+            "scrolled-out prefix blocks must remain culled during streaming: {}",
+            cache.last_frame_culled_blocks
+        );
+        let bottom_texts = collect_output_texts(&out_bottom).join("\n");
+        assert!(bottom_texts.contains("MARKER_TAIL_STREAMED_OK"), "tail token must render: {bottom_texts}");
+        assert!(!bottom_texts.contains("第 0 节"), "top scrolled-out block must be culled");
+        assert!(h3 >= ref_total_h - 0.01);
+    }
+
+    #[test]
+    fn cache_bounds_entries_bytes_idle_frames_and_clears_on_reset() {
+        let ctx = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(360.0, 400.0))),
+            ..Default::default()
+        };
+
+        // 1) 最大条数 LRU 淘汰
+        let mut cache = MarkdownRenderCache::with_limits(4, 1024 * 1024, 100);
+        for i in 0..10usize {
+            let text = format!("消息 {i} 内容 **加粗**");
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(320.0);
+                    render_markdown_cached(ui, &mut cache, &text, 13.0, pal.text, ("m", i), pal);
+                });
+            });
+            assert!(cache.len() <= 4, "cache exceeded max_entries=4: {}", cache.len());
+        }
+        assert_eq!(cache.len(), 4);
+        // 最近 4 条（6..10）应全量命中缓存（0 重解析）
+        reset_test_perf_counters();
+        for i in 6..10usize {
+            let text = format!("消息 {i} 内容 **加粗**");
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(320.0);
+                    render_markdown_cached(ui, &mut cache, &text, 13.0, pal.text, ("m", i), pal);
+                });
+            });
+        }
+        assert_eq!(read_test_perf_counters(), TestPerfCounters::default());
+
+        // 2) 最大文本字节预算淘汰
+        let mut byte_cache = MarkdownRenderCache::with_limits(64, 300, 100);
+        for i in 0..6usize {
+            let text = format!("msg-{i}: {}", "A".repeat(120));
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(320.0);
+                    render_markdown_cached(ui, &mut byte_cache, &text, 13.0, pal.text, ("b", i), pal);
+                });
+            });
+            assert!(
+                byte_cache.total_text_bytes() <= 300,
+                "byte budget exceeded: {}",
+                byte_cache.total_text_bytes()
+            );
+        }
+        assert!(byte_cache.len() <= 2);
+
+        // 3) 空闲帧淘汰（prune_stale）与 clear()
+        let mut idle_cache = MarkdownRenderCache::with_limits(16, 1024 * 1024, 3);
+        idle_cache.begin_frame();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(320.0);
+                render_markdown_cached(ui, &mut idle_cache, "旧消息A", 13.0, pal.text, "old_a", pal);
+                render_markdown_cached(ui, &mut idle_cache, "活跃消息B", 13.0, pal.text, "hot_b", pal);
+            });
+        });
+        assert_eq!(idle_cache.len(), 2);
+
+        for _ in 0..4 {
+            idle_cache.begin_frame();
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(320.0);
+                    render_markdown_cached(ui, &mut idle_cache, "活跃消息B", 13.0, pal.text, "hot_b", pal);
+                });
+            });
+            idle_cache.prune_stale();
+        }
+        assert_eq!(idle_cache.len(), 1, "stale message A should be pruned after >3 idle frames");
+        assert_eq!(idle_cache.total_text_bytes(), "活跃消息B".len());
+
+        idle_cache.clear();
+        assert_eq!(idle_cache.len(), 0);
+        assert_eq!(idle_cache.total_text_bytes(), 0);
+    }
+
+    #[test]
+    fn draw_ai_panel_uses_markdown_cache_and_clears_on_clear_conversation() {
+        let _env = crate::test_env::TestEnv::new("ai_panel_md_cache_lifecycle");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.ai.open = true;
+        app.ai.messages.push(super::super::AiMessage {
+            role: super::super::AiRole::Assistant,
+            content: "## 测试面板缓存\n\n| 列A | 列B |\n| --- | --- |\n| 1 | **2** |\n".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+
+        // Frame 1: 填充 AiState.markdown_cache
+        reset_test_perf_counters();
+        let _ = ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx));
+        assert_eq!(app.ai.markdown_cache.len(), 1);
+        let f1 = read_test_perf_counters();
+        assert_eq!(f1.parse_blocks_calls, 1);
+        assert_eq!(f1.parse_inlines_calls, 5, "1 heading + 4 table cells = 5 single-pass inline parses");
+
+        // Frame 2: 模拟 busy 流式旋转重绘但内容不变 -> 0 次 markdown 重解析与 LayoutJob 重建
+        app.ai.busy = true;
+        reset_test_perf_counters();
+        let _ = ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx));
+        assert_eq!(
+            read_test_perf_counters(),
+            TestPerfCounters::default(),
+            "draw_ai_panel repeat frame must reuse AiState.markdown_cache with 0 rebuilds"
+        );
+
+        // 清空对话必须释放缓存
+        app.ai.clear_conversation();
+        assert_eq!(app.ai.markdown_cache.len(), 0);
+        assert_eq!(app.ai.markdown_cache.total_text_bytes(), 0);
     }
 }
