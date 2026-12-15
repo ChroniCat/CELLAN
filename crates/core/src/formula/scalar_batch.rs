@@ -118,6 +118,7 @@ fn literal_area(
     b: &RefExpr,
     dr: i64,
     dc: i64,
+    allow_multi_cell: bool,
 ) -> bool {
     if a.book.is_some()
         || b.book.is_some()
@@ -157,8 +158,12 @@ fn literal_area(
     };
     let (top, bottom) = (ar.min(br) as u32, ar.max(br) as u32);
     let (left, right) = (ac.min(bc) as u32, ac.max(bc) as u32);
+    let area = u64::from(bottom - top + 1) * u64::from(right - left + 1);
+    if !allow_multi_cell && area > 1 {
+        return false;
+    }
     // Larger ranges are handled by dependency_batch + SharedCalcCaches.
-    u64::from(bottom - top + 1) * u64::from(right - left + 1) <= 16
+    area <= 16
         && (top..=bottom).all(|r| {
             (left..=right).all(|c| cell_has_cached_scalar(wb, scope, target_si, r, c))
         })
@@ -172,60 +177,62 @@ fn independent(
     node: &Node,
     dr: i64,
     dc: i64,
+    in_agg: bool,
 ) -> bool {
     match node {
         Node::Number(_) | Node::Text(_) | Node::Bool(_) | Node::Empty | Node::Err(_) => true,
-        Node::Ref(a) => literal_area(wb, sheet_ix, scope, sheet, a, a, dr, dc),
-        Node::Range(a, b) => literal_area(wb, sheet_ix, scope, sheet, a, b, dr, dc),
-        Node::Unary(_, v) | Node::Percent(v) => independent(wb, sheet_ix, scope, sheet, v, dr, dc),
+        Node::Ref(a) => literal_area(wb, sheet_ix, scope, sheet, a, a, dr, dc, true),
+        Node::Range(a, b) => literal_area(wb, sheet_ix, scope, sheet, a, b, dr, dc, in_agg),
+        Node::Unary(_, v) | Node::Percent(v) => {
+            independent(wb, sheet_ix, scope, sheet, v, dr, dc, in_agg)
+        }
         Node::Binary(_, a, b) => {
-            independent(wb, sheet_ix, scope, sheet, a, dr, dc)
-                && independent(wb, sheet_ix, scope, sheet, b, dr, dc)
+            independent(wb, sheet_ix, scope, sheet, a, dr, dc, in_agg)
+                && independent(wb, sheet_ix, scope, sheet, b, dr, dc, in_agg)
         }
-        Node::Func(name, args)
-            if matches!(
-                name.id(),
-                FuncId::If
-                    | FuncId::IfError
-                    | FuncId::IfNa
-                    | FuncId::Abs
-                    | FuncId::Round
-                    | FuncId::RoundUp
-                    | FuncId::RoundDown
-                    | FuncId::Int
-                    | FuncId::Mod
-                    | FuncId::Trunc
-                    | FuncId::Sign
-                    | FuncId::Sqrt
-                    | FuncId::Power
-                    | FuncId::Exp
-                    | FuncId::Ln
-                    | FuncId::Log10
-                    | FuncId::Ceiling
-                    | FuncId::Floor
-                    | FuncId::And
-                    | FuncId::Or
-                    | FuncId::Not
-                    | FuncId::Len
-                    | FuncId::Lower
-                    | FuncId::Upper
-                    | FuncId::Trim
-                    | FuncId::Left
-                    | FuncId::Right
-                    | FuncId::Mid
-                    | FuncId::Sum
-                    | FuncId::Min
-                    | FuncId::Max
-                    | FuncId::Average
-                    | FuncId::Count
-                    | FuncId::CountA
-                    | FuncId::Today
-                    | FuncId::Now
-            ) =>
-        {
-            args.iter()
-                .all(|v| independent(wb, sheet_ix, scope, sheet, v, dr, dc))
-        }
+        Node::Func(name, args) => match name.id() {
+            FuncId::Sum
+            | FuncId::Min
+            | FuncId::Max
+            | FuncId::Average
+            | FuncId::Count
+            | FuncId::CountA
+            | FuncId::And
+            | FuncId::Or => args
+                .iter()
+                .all(|v| independent(wb, sheet_ix, scope, sheet, v, dr, dc, true)),
+            FuncId::If
+            | FuncId::IfError
+            | FuncId::IfNa
+            | FuncId::Abs
+            | FuncId::Round
+            | FuncId::RoundUp
+            | FuncId::RoundDown
+            | FuncId::Int
+            | FuncId::Mod
+            | FuncId::Trunc
+            | FuncId::Sign
+            | FuncId::Sqrt
+            | FuncId::Power
+            | FuncId::Exp
+            | FuncId::Ln
+            | FuncId::Log10
+            | FuncId::Ceiling
+            | FuncId::Floor
+            | FuncId::Not
+            | FuncId::Len
+            | FuncId::Lower
+            | FuncId::Upper
+            | FuncId::Trim
+            | FuncId::Left
+            | FuncId::Right
+            | FuncId::Mid
+            | FuncId::Today
+            | FuncId::Now => args
+                .iter()
+                .all(|v| independent(wb, sheet_ix, scope, sheet, v, dr, dc, in_agg)),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -317,7 +324,7 @@ fn evaluate_cell<'a>(
             if let Some(value) = numeric_binary(wb, scope, sheet, node, dr, dc) {
                 return Some(value.map_or_else(FValue::Error, FValue::Number));
             }
-            if !independent(wb, sheet_ix, scope, sheet, node, dr, dc) {
+            if !independent(wb, sheet_ix, scope, sheet, node, dr, dc, false) {
                 return None;
             }
             let calc = worker.get_or_insert_with(|| Calc::new_worker(wb, ctx, scope, shared));
@@ -781,5 +788,79 @@ mod tests {
         assert_eq!(wb.sheet(0).value(0, 4), Value::Number(12.0));
         assert_eq!(wb.sheet(0).value(0, 5), Value::Number(21.0));
         assert_eq!(wb.sheet(1).value(0, 0), Value::Number(21.0));
+    }
+
+    #[test]
+    fn scalar_batch_skips_small_array_formulas_while_keeping_scalar_aggregates() {
+        use crate::{Cell, Value};
+        let mut wb = Workbook::new_blank();
+        for r in 0..4u32 {
+            for c in 0..5u32 {
+                wb.sheet_mut(0).set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Number((r * 5 + c + 1) as f64),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        let ctx = EvalCtx::from_workbook(&wb);
+        // Non-aggregated <=16-cell array formulas must be rejected by `independent` before
+        // `Calc::eval_node_shifted` so they are never computed and discarded by `scalar_batch`.
+        for arr_src in [
+            "=A1:E1*2",
+            "=ABS(A1:A4)",
+            "=IF(A1:A4>0,B1:B4,0)",
+            "=A1:B2",
+            "=SUM(A1:A4)+B1:B4",
+            "=LEFT(A1:C1,1)",
+        ] {
+            wb.sheet_mut(0).set(
+                10,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(arr_src.into()),
+                },
+            );
+            let node = super::super::compile_at(arr_src.trim_start_matches('='), 10, 0).unwrap();
+            assert!(
+                !independent(&wb, None, None, 0, &node, 0, 0, false),
+                "{arr_src} must be rejected by independent() without evaluation"
+            );
+            assert!(
+                evaluate_cell(&wb, None, None, None, ctx, (0, 10, 0), &mut None).is_none(),
+                "{arr_src} must return None from scalar_batch"
+            );
+        }
+
+        // Scalar aggregates over <=16-cell ranges/arrays and 1x1 ranges stay eligible.
+        for scalar_src in [
+            "=SUM(A1:E1*2)",
+            "=AVERAGE(A1:A4)",
+            "=MIN(A1:A4)",
+            "=MAX(A1:A4)",
+            "=IF(A1>0,SUM(B1:E1),0)",
+            "=A1:A1*2",
+            "=AND(A1:A4>0)",
+        ] {
+            wb.sheet_mut(0).set(
+                10,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(scalar_src.into()),
+                },
+            );
+            let node = super::super::compile_at(scalar_src.trim_start_matches('='), 10, 0).unwrap();
+            assert!(
+                independent(&wb, None, None, 0, &node, 0, 0, false),
+                "{scalar_src} should stay eligible in scalar_batch"
+            );
+            let got = evaluate_cell(&wb, None, None, None, ctx, (0, 10, 0), &mut None).unwrap();
+            assert_eq!(got, super::super::eval_cell(&wb, 0, 10, 0), "{scalar_src}");
+        }
     }
 }

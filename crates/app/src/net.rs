@@ -1459,19 +1459,25 @@ fn accept_incoming_update_slice(
     }
 }
 
+#[derive(Default)]
+struct WakeSlot {
+    ctx: Option<eframe::egui::Context>,
+    missed_wake: bool,
+}
+
 #[derive(Clone)]
 struct EvtTx {
     tx: Sender<NetEvent>,
     pending_host_writes: Option<Arc<AtomicU64>>,
-    wake: Arc<Mutex<Option<eframe::egui::Context>>>,
+    wake: Arc<Mutex<WakeSlot>>,
     t0: std::time::Instant,
     last_cursor_wake_ms: Arc<AtomicU64>,
     last_snap_wake_ms: Arc<AtomicU64>,
 }
 
 impl EvtTx {
-    fn new(tx: Sender<NetEvent>, hosting: bool) -> (Self, Arc<Mutex<Option<eframe::egui::Context>>>) {
-        let wake = Arc::new(Mutex::new(None));
+    fn new(tx: Sender<NetEvent>, hosting: bool) -> (Self, Arc<Mutex<WakeSlot>>) {
+        let wake = Arc::new(Mutex::new(WakeSlot::default()));
         (
             Self {
                 tx,
@@ -1483,6 +1489,22 @@ impl EvtTx {
             },
             wake,
         )
+    }
+
+    fn notify_wake(&self) {
+        let ctx = if let Ok(mut guard) = self.wake.lock() {
+            if let Some(ctx) = guard.ctx.as_ref() {
+                Some(ctx.clone())
+            } else {
+                guard.missed_wake = true;
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
     }
 
     fn send(&self, ev: NetEvent) -> Result<(), std::sync::mpsc::SendError<NetEvent>> {
@@ -1499,11 +1521,7 @@ impl EvtTx {
             pending.fetch_sub(err.0.host_write_units(), Ordering::AcqRel);
         }
         if res.is_ok() {
-            if let Ok(guard) = self.wake.lock() {
-                if let Some(ctx) = guard.as_ref() {
-                    ctx.request_repaint();
-                }
-            }
+            self.notify_wake();
         }
         res
     }
@@ -1512,19 +1530,28 @@ impl EvtTx {
     fn send_cursor(&self, ev: NetEvent) -> Result<(), std::sync::mpsc::SendError<NetEvent>> {
         let res = self.tx.send(ev);
         if res.is_ok() {
-            let now = self.t0.elapsed().as_millis() as u64 + 1;
-            let prev = self.last_cursor_wake_ms.load(Ordering::Relaxed);
-            if now.saturating_sub(prev) >= 16 {
-                self.last_cursor_wake_ms.store(now, Ordering::Relaxed);
-                if let Ok(guard) = self.wake.lock()
-                    && let Some(ctx) = guard.as_ref()
-                {
-                    ctx.request_repaint();
+            let wake_action = if let Ok(mut guard) = self.wake.lock() {
+                if let Some(ctx) = guard.ctx.as_ref() {
+                    let now = self.t0.elapsed().as_millis() as u64 + 1;
+                    let prev = self.last_cursor_wake_ms.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 16 {
+                        self.last_cursor_wake_ms.store(now, Ordering::Relaxed);
+                        Some((ctx.clone(), None))
+                    } else {
+                        Some((ctx.clone(), Some(Duration::from_millis(16))))
+                    }
+                } else {
+                    guard.missed_wake = true;
+                    None
                 }
-            } else if let Ok(guard) = self.wake.lock()
-                && let Some(ctx) = guard.as_ref()
-            {
-                ctx.request_repaint_after(Duration::from_millis(16));
+            } else {
+                None
+            };
+            if let Some((ctx, delay)) = wake_action {
+                match delay {
+                    None => ctx.request_repaint(),
+                    Some(d) => ctx.request_repaint_after(d),
+                }
             }
         }
         res
@@ -1534,15 +1561,25 @@ impl EvtTx {
     fn send_snapshot_batch(&self, ev: NetEvent) -> Result<(), std::sync::mpsc::SendError<NetEvent>> {
         let res = self.tx.send(ev);
         if res.is_ok() {
-            let now = self.t0.elapsed().as_millis() as u64 + 1;
-            let prev = self.last_snap_wake_ms.load(Ordering::Relaxed);
-            if now.saturating_sub(prev) >= 32 {
-                self.last_snap_wake_ms.store(now, Ordering::Relaxed);
-                if let Ok(guard) = self.wake.lock()
-                    && let Some(ctx) = guard.as_ref()
-                {
-                    ctx.request_repaint();
+            let wake_ctx = if let Ok(mut guard) = self.wake.lock() {
+                if let Some(ctx) = guard.ctx.as_ref() {
+                    let now = self.t0.elapsed().as_millis() as u64 + 1;
+                    let prev = self.last_snap_wake_ms.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 32 {
+                        self.last_snap_wake_ms.store(now, Ordering::Relaxed);
+                        Some(ctx.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    guard.missed_wake = true;
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(ctx) = wake_ctx {
+                ctx.request_repaint();
             }
         }
         res
@@ -3298,7 +3335,7 @@ pub struct Net {
     connected: Arc<AtomicBool>,
     stop_signal: StopSignal,
     listener_closed: Option<StopSignal>,
-    wake_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+    wake_ctx: Arc<Mutex<WakeSlot>>,
     sockets: Arc<Mutex<Vec<Weak<TcpStream>>>>,
     host_baseline: Option<SharedBaseline>,
     formula_keys: Option<Arc<Mutex<BTreeSet<(usize, u32, u32)>>>>,
@@ -7028,11 +7065,26 @@ impl Net {
     }
 
     pub fn set_wake_ctx(&self, ctx: &eframe::egui::Context) {
-        if let Ok(mut guard) = self.wake_ctx.lock() {
-            if guard.is_none() {
-                *guard = Some(ctx.clone());
+        let replay = if let Ok(mut guard) = self.wake_ctx.lock() {
+            if guard.ctx.is_none() {
+                guard.ctx = Some(ctx.clone());
+                std::mem::take(&mut guard.missed_wake)
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if replay {
+            ctx.request_repaint();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_wake_ctx(&self) -> bool {
+        self.wake_ctx
+            .lock()
+            .is_ok_and(|guard| guard.ctx.is_some())
     }
 
     /// 宿主启动时以 O(页数) CoW 快照建立只读基准（零百万格 B-Tree 建树、零样式全表克隆）
@@ -8159,6 +8211,11 @@ impl Net {
             Ordering::Acquire,
             |prev| Some(prev.max(cur_wm).saturating_add(1)),
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_unconfirmed_guest_edit_for_test(&self) {
+        self.note_local_watermark_edit();
     }
 
     pub(crate) fn has_unconfirmed_guest_edits(&self) -> bool {
@@ -9612,7 +9669,8 @@ impl Net {
         }
         signal_stop(&self.stop_signal);
         if let Ok(mut guard) = self.wake_ctx.lock() {
-            *guard = None;
+            guard.ctx = None;
+            guard.missed_wake = false;
         }
         if let Some(addr) = self.host_wake_addr {
             // 唤醒阻塞在 accept() 的宿主监听线程，避免 40ms 轮询且确保端口即时释放
@@ -13498,18 +13556,21 @@ fn join_session(
                 let mut in_initial_snapshot = false;
                 // 同一笔操作可能拆成多帧。收到实际水位时再按序号差值保护本机待确认的操作。
                 let mut unrelated_change = false;
-                let advance_watermark = |seq: u64, unrelated: bool, committed: bool| {
+                let advance_watermark = |seq: u64, unrelated: bool, committed: bool| -> bool {
                     let _room = lock_unpoison(&connected_room_id_for_reader);
                     let last = last_wm_for_reader.load(Ordering::Acquire);
                     let mut min = min_saved_wm_for_reader.load(Ordering::Acquire);
+                    let was_unconfirmed = min > last;
                     if unrelated && min > last {
                         min = min.saturating_add(seq.saturating_sub(last));
                     }
                     if committed {
                         min = min.max(seq);
                     }
+                    let next_last = last.max(seq);
                     min_saved_wm_for_reader.store(min, Ordering::Release);
-                    last_wm_for_reader.store(last.max(seq), Ordering::Release);
+                    last_wm_for_reader.store(next_last, Ordering::Release);
+                    was_unconfirmed && min <= next_last
                 };
                 let mut shift_overlay = Vec::new();
                 let mut shift_parts = 0;
@@ -14044,7 +14105,9 @@ fn join_session(
                                 acked_op_ts_for_reader.fetch_max(ack_ts, Ordering::AcqRel);
                                 finish_guest_flush(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             }
-                            advance_watermark(seq, std::mem::take(&mut unrelated_change) || ack_ts > 0, false);
+                            if advance_watermark(seq, std::mem::take(&mut unrelated_change) || ack_ts > 0, false) {
+                                evt_tx.notify_wake();
+                            }
                             if synced_once && !conn_room_id.is_empty() {
                                 resume_state =
                                     Some((conn_room_id.clone(), seq, structure_revision));
@@ -19924,6 +19987,142 @@ mod integrity_tests {
         assert_eq!(post.get(&(0, 1000, 0)).unwrap().value, ValueWire::Number(2000.0));
         assert_eq!(post.get(&(0, 1000, 0)).unwrap().row, 1000);
         assert_eq!(post.get(&(1, 600, 0)).unwrap().value, ValueWire::Number(600.0));
+    }
+
+    #[test]
+    fn net_set_wake_ctx_replays_missed_wake_and_pushes_arrival_and_watermark_ack() {
+        // 1. 事件在 set_wake_ctx 之前入队时，绑定 wake_ctx 必须立刻补发一次唤醒，绝不漏首包
+        let (tx, _rx) = channel();
+        let (evt_tx, wake_slot) = EvtTx::new(tx, false);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let ctx = eframe::egui::Context::default();
+        ctx.set_request_repaint_callback(move |_| {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        evt_tx.send(NetEvent::Connected).unwrap();
+        assert_eq!(wakes.load(Ordering::Acquire), 0);
+        {
+            let mut g = wake_slot.lock().unwrap();
+            assert!(g.missed_wake, "未绑定 ctx 前发送的事件必须登记 missed_wake");
+            g.ctx = Some(ctx.clone());
+            if std::mem::take(&mut g.missed_wake) {
+                drop(g);
+                ctx.request_repaint();
+            }
+        }
+        assert_eq!(wakes.load(Ordering::Acquire), 1, "首次绑定 wake_ctx 必须重放错过的唤醒");
+
+        // 2. 真实 Host/Guest 通道：到达事件与 Msg::Watermark 确认均主动调用 wake_ctx
+        let (host, port) = host_for_test(1, "Host", "wake.xlsx", "pw");
+        let host_wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let host_wakes_cb = Arc::clone(&host_wakes);
+        let host_ctx = eframe::egui::Context::default();
+        host_ctx.set_request_repaint_callback(move |_| {
+            host_wakes_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        host.set_wake_ctx(&host_ctx);
+        assert!(host.has_wake_ctx());
+
+        let guest = join(
+            2,
+            "Guest".into(),
+            "wake.xlsx".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw".into(),
+        )
+        .unwrap();
+        let guest_wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guest_wakes_cb = Arc::clone(&guest_wakes);
+        let guest_ctx = eframe::egui::Context::default();
+        guest_ctx.set_request_repaint_callback(move |_| {
+            guest_wakes_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        guest.set_wake_ctx(&guest_ctx);
+        assert!(guest.has_wake_ctx());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut guest_synced = false;
+        while std::time::Instant::now() < deadline {
+            while let Ok(ev) = guest.events.try_recv() {
+                if matches!(
+                    ev,
+                    NetEvent::SnapshotDone
+                        | NetEvent::PreparedSnapshotDone(_)
+                        | NetEvent::DeltaSnapshotDone(_)
+                ) {
+                    guest_synced = true;
+                }
+            }
+            while host.events.try_recv().is_ok() {}
+            if guest_synced {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(guest_synced, "guest 应完成初始快照同步");
+        assert!(host_wakes.load(Ordering::Acquire) > 0);
+        assert!(guest_wakes.load(Ordering::Acquire) > 0);
+
+        // 先排空 egui 首帧及残留的 0ms 尾随 pass，直至进入稳态 0Hz 休眠，再重置唤醒计数
+        for _ in 0..4 {
+            let out = host_ctx.run(Default::default(), |_| {});
+            if out.viewport_output[&eframe::egui::ViewportId::ROOT].repaint_delay == Duration::MAX {
+                break;
+            }
+        }
+        for _ in 0..4 {
+            let out = guest_ctx.run(Default::default(), |_| {});
+            if out.viewport_output[&eframe::egui::ViewportId::ROOT].repaint_delay == Duration::MAX {
+                break;
+            }
+        }
+        host_wakes.store(0, Ordering::Release);
+        guest_wakes.store(0, Ordering::Release);
+        let mut peer = sheetcore::sync::Peer::new(2);
+        let op = peer.local_set_shared(
+            0,
+            0,
+            0,
+            &sheetcore::Cell {
+                value: sheetcore::Value::Number(123.0),
+                formula: None,
+            },
+        );
+        guest.broadcast_ops(vec![(*op).clone()]);
+        guest.broadcast_merge(0, (1, 0, 1, 1), true);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut host_got_op = false;
+        while std::time::Instant::now() < deadline {
+            while let Ok(ev) = host.events.try_recv() {
+                if matches!(ev, NetEvent::Ops(_)) {
+                    host_got_op = true;
+                }
+            }
+            if host_got_op
+                && host_wakes.load(Ordering::Acquire) > 0
+                && !guest.has_unconfirmed_guest_edits()
+                && guest_wakes.load(Ordering::Acquire) > 0
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            host_got_op && host_wakes.load(Ordering::Acquire) > 0,
+            "host_got_op={host_got_op}, host_wakes={}",
+            host_wakes.load(Ordering::Acquire)
+        );
+        assert!(!guest.has_unconfirmed_guest_edits());
+        assert!(
+            guest_wakes.load(Ordering::Acquire) > 0,
+            "Guest 收到 Host Watermark 确认后应主动唤醒 UI 清理未确认计时"
+        );
+
+        guest.shutdown();
+        host.shutdown();
     }
 }
 

@@ -7,17 +7,269 @@ use std::path::{Path, PathBuf};
 
 pub const MAX: usize = 24;
 
+/// 单帧最多上传的首页缩略图 GPU 纹理数，避免一次性上传尖峰。
+pub(crate) const THUMB_UPLOAD_BUDGET_PER_FRAME: usize = 4;
+const THUMB_QUEUE_CAP: usize = MAX * 2;
+
+/// Windows 脱机 / 云按需占位文件属性位（OneDrive Files On-Demand 等 Cloud Filter 提供程序）。
+pub(crate) const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+pub(crate) const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+pub(crate) const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+pub(crate) const CLOUD_PLACEHOLDER_MASK: u32 =
+    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+/// 判断 Windows 文件属性是否包含脱机/云按需占位位（命中时严禁 `File::open`，避免触发同步回拉）。
+/// 本地已下载的普通 OneDrive 文件不含上述占位位，可正常读取缩略图。
+#[inline]
+pub(crate) fn is_cloud_placeholder_attrs(attrs: u32) -> bool {
+    (attrs & CLOUD_PLACEHOLDER_MASK) != 0
+}
+
+/// 缩略图扩展名白名单：仅 OOXML 容器（`.xlsx`/`.xlsm`/`.xltx`/`.xltm`）才可能含 `docProps/thumbnail.jpeg`，
+/// `.xls`/`.csv` 等格式直接跳过，绝不 `File::open`。
+pub(crate) fn is_thumbnail_supported_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("xlsx")
+        || ext.eq_ignore_ascii_case("xlsm")
+        || ext.eq_ignore_ascii_case("xltx")
+        || ext.eq_ignore_ascii_case("xltm")
+}
+
+pub(crate) struct DecodedThumbnail {
+    pub(crate) size: [usize; 2],
+    pub(crate) rgba: Vec<u8>,
+}
+
+/// 在后台线程安全提取并缩放 OOXML 缩略图（绝不在 UI 绘制线程调用）。
+pub(crate) fn load_thumbnail_rgba(path: &Path) -> Option<DecodedThumbnail> {
+    if !is_thumbnail_supported_ext(path) || is_network_path(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let md = std::fs::symlink_metadata(path).ok()?;
+        if is_cloud_placeholder_attrs(md.file_attributes()) {
+            return None;
+        }
+        if md.file_type().is_symlink() {
+            let target_md = std::fs::metadata(path).ok()?;
+            if is_cloud_placeholder_attrs(target_md.file_attributes()) || !target_md.is_file() {
+                return None;
+            }
+        } else if !md.is_file() {
+            return None;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if !path.is_file() {
+            return None;
+        }
+    }
+    let bytes = sheetcore::xlsx::read_part(path, "docProps/thumbnail.jpeg")?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let thumb = img.thumbnail(160, 120).to_rgba8();
+    let w = thumb.width() as usize;
+    let h = thumb.height() as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(DecodedThumbnail {
+        size: [w, h],
+        rgba: thumb.into_raw(),
+    })
+}
+
+/// 首页最近文件缩略图后台解码器：单工作线程、有界队列、去重，并支持 `Drop` 干净退出。
+#[derive(Default)]
+pub(crate) struct ThumbnailWorker {
+    tx: Option<std::sync::mpsc::SyncSender<(PathBuf, eframe::egui::Context)>>,
+    rx: Option<std::sync::mpsc::Receiver<(PathBuf, Option<DecodedThumbnail>)>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    in_flight: std::collections::HashSet<PathBuf>,
+    ready: std::collections::VecDeque<(PathBuf, Option<DecodedThumbnail>)>,
+}
+
+impl ThumbnailWorker {
+    fn ensure_started(&mut self) -> bool {
+        if self.tx.is_some() {
+            return true;
+        }
+        let (work_tx, work_rx) =
+            std::sync::mpsc::sync_channel::<(PathBuf, eframe::egui::Context)>(THUMB_QUEUE_CAP);
+        let (res_tx, res_rx) =
+            std::sync::mpsc::channel::<(PathBuf, Option<DecodedThumbnail>)>();
+        let spawned = std::thread::Builder::new()
+            .name("cellan-home-thumbs".into())
+            .spawn(move || {
+                while let Ok((path, wake)) = work_rx.recv() {
+                    let decoded = load_thumbnail_rgba(&path);
+                    if res_tx.send((path, decoded)).is_err() {
+                        break;
+                    }
+                    wake.request_repaint();
+                }
+            });
+        match spawned {
+            Ok(handle) => {
+                self.tx = Some(work_tx);
+                self.rx = Some(res_rx);
+                self.handle = Some(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// 非阻塞提交可见条目的缩略图解码请求；非白名单扩展名直接缓存 `None` 且不启线程、不触盘。
+    pub(crate) fn request(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        path: &Path,
+        thumbs: &mut std::collections::HashMap<PathBuf, Option<eframe::egui::TextureHandle>>,
+    ) {
+        if thumbs.contains_key(path) || self.in_flight.contains(path) {
+            return;
+        }
+        if !is_thumbnail_supported_ext(path) {
+            thumbs.insert(path.to_path_buf(), None);
+            return;
+        }
+        if !self.ensure_started() {
+            thumbs.insert(path.to_path_buf(), None);
+            return;
+        }
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        match tx.try_send((path.to_path_buf(), ctx.clone())) {
+            Ok(()) => {
+                self.in_flight.insert(path.to_path_buf());
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                // 队列满时不写缓存，待在途任务完成并唤醒重绘后由下一可见帧补发。
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                thumbs.insert(path.to_path_buf(), None);
+            }
+        }
+    }
+
+    /// 轮询后台解码结果并按 `max_uploads` 限额上传 GPU 纹理。
+    /// 若仍有剩余待上传结果，调用 `ctx.request_repaint()` 延续到下一帧；队列空时保持 0 Hz 休眠。
+    pub(crate) fn poll_uploads(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        thumbs: &mut std::collections::HashMap<PathBuf, Option<eframe::egui::TextureHandle>>,
+        max_uploads: usize,
+    ) -> usize {
+        if let Some(rx) = &self.rx {
+            for item in rx.try_iter() {
+                self.in_flight.remove(&item.0);
+                self.ready.push_back(item);
+            }
+        }
+        let budget = max_uploads.max(1);
+        let mut uploaded = 0usize;
+        while uploaded < budget {
+            let Some((path, decoded)) = self.ready.pop_front() else {
+                break;
+            };
+            match decoded {
+                Some(d) => {
+                    let color = eframe::egui::ColorImage::from_rgba_unmultiplied(d.size, &d.rgba);
+                    let tex = ctx.load_texture(
+                        format!("home-thumb:{}", path.display()),
+                        color,
+                        eframe::egui::TextureOptions::LINEAR,
+                    );
+                    thumbs.insert(path, Some(tex));
+                    uploaded += 1;
+                }
+                None => {
+                    thumbs.insert(path, None);
+                }
+            }
+        }
+        if !self.ready.is_empty() {
+            ctx.request_repaint();
+        }
+        uploaded
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_worker_thread(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_len(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ready_len(&self) -> usize {
+        self.ready.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_decoded_without_upload(&mut self) {
+        if let Some(rx) = &self.rx {
+            for item in rx.try_iter() {
+                self.in_flight.remove(&item.0);
+                self.ready.push_back(item);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn write_synthetic_xlsx_with_thumbnail(path: &Path) {
+    let wb = sheetcore::Workbook::new_blank();
+    sheetcore::xlsx::save(path, &wb).expect("save blank xlsx");
+    let img = image::RgbImage::from_pixel(320, 240, image::Rgb([36, 118, 210]));
+    let mut jpg = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg)
+        .expect("encode synthetic jpeg thumbnail");
+    sheetcore::patch::append_entry(path, "docProps/thumbnail.jpeg", &jpg)
+        .expect("append docProps/thumbnail.jpeg");
+}
+
+impl Drop for ThumbnailWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        self.rx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// One bounded worker per UI session. Even a stalled mapped drive or reparse
 /// point can only occupy this worker, never a paint call or an unbounded thread.
 pub struct MetadataWorker {
     wake: eframe::egui::Context,
     channels: Option<(std::sync::mpsc::SyncSender<PathBuf>, std::sync::mpsc::Receiver<(PathBuf, String, String)>)>,
     pending: std::collections::HashSet<PathBuf>,
+    thumbs: ThumbnailWorker,
 }
 
 impl MetadataWorker {
     pub fn new(wake: &eframe::egui::Context) -> Self {
-        Self { wake: wake.clone(), channels: None, pending: Default::default() }
+        Self {
+            wake: wake.clone(),
+            channels: None,
+            pending: Default::default(),
+            thumbs: ThumbnailWorker::default(),
+        }
+    }
+
+    pub(crate) fn thumbnail_worker_mut(&mut self) -> &mut ThumbnailWorker {
+        &mut self.thumbs
     }
 
     pub fn request(&mut self, path: &Path) {
@@ -492,5 +744,162 @@ mod tests {
         // Manual forget removes explicitly.
         forget(&net_path);
         assert_eq!(load().len(), 1);
+    }
+
+    #[test]
+    fn thumbnail_extension_allowlist_and_cloud_placeholder_attrs_filter() {
+        // 1. 扩展名白名单校验（忽略大小写）
+        for allowed in [
+            "report.xlsx",
+            "REPORT.XLSX",
+            "macro.xlsm",
+            "template.xltx",
+            "macro_tpl.XLTM",
+        ] {
+            assert!(
+                is_thumbnail_supported_ext(Path::new(allowed)),
+                "{allowed} 应允许提取 OOXML 缩略图"
+            );
+        }
+        for rejected in ["legacy.xls", "data.csv", "DATA.CSV", "readme.txt", "noext"] {
+            assert!(
+                !is_thumbnail_supported_ext(Path::new(rejected)),
+                "{rejected} 必须直接跳过，不得触发 File::open"
+            );
+        }
+
+        // 2. Windows 云占位/脱机标志位识别（拦截占位文件，放行本地已下载的普通 OneDrive 文件）
+        assert!(is_cloud_placeholder_attrs(FILE_ATTRIBUTE_OFFLINE));
+        assert!(is_cloud_placeholder_attrs(FILE_ATTRIBUTE_RECALL_ON_OPEN));
+        assert!(is_cloud_placeholder_attrs(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS));
+        assert!(is_cloud_placeholder_attrs(
+            0x0000_0400 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | 0x20
+        ));
+        // 本地已下载的 OneDrive 文件可能带 REPARSE_POINT(0x400) + PINNED(0x80000) + ARCHIVE(0x20)，不含占位位
+        assert!(!is_cloud_placeholder_attrs(0x0000_0020));
+        assert!(!is_cloud_placeholder_attrs(0x0000_0080));
+        assert!(!is_cloud_placeholder_attrs(0x0000_0400 | 0x0008_0000 | 0x0000_0020));
+
+        // 3. 非白名单扩展名提交到 ThumbnailWorker 时直接写入 None，绝不启动后台线程
+        let env = TestEnv::new("recent-thumb-filter");
+        let ctx = eframe::egui::Context::default();
+        let mut thumbs = std::collections::HashMap::new();
+        let mut worker = ThumbnailWorker::default();
+        let csv_path = env.path("ledger.csv");
+        let xls_path = env.path("old.xls");
+        std::fs::write(&csv_path, b"a,b\n1,2\n").unwrap();
+        std::fs::write(&xls_path, b"not-a-zip").unwrap();
+        worker.request(&ctx, &csv_path, &mut thumbs);
+        worker.request(&ctx, &xls_path, &mut thumbs);
+        assert!(
+            !worker.has_worker_thread(),
+            ".csv/.xls 命中扩展名白名单过滤后不应启动缩略图后台线程"
+        );
+        assert_eq!(thumbs.get(&csv_path).map(|v| v.is_none()), Some(true));
+        assert_eq!(thumbs.get(&xls_path).map(|v| v.is_none()), Some(true));
+
+        // 4. Windows 真实文件系统上测试 FILE_ATTRIBUTE_OFFLINE 拦截与清除后恢复出图
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::fs::MetadataExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetFileAttributesW(lp_file_name: *const u16, dw_file_attributes: u32) -> i32;
+            }
+            let xlsx = env.path("cloud_placeholder.xlsx");
+            write_synthetic_xlsx_with_thumbnail(&xlsx);
+            let wide: Vec<u16> = xlsx
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let orig_attrs = std::fs::symlink_metadata(&xlsx).unwrap().file_attributes();
+            let set_ok = unsafe {
+                SetFileAttributesW(wide.as_ptr(), orig_attrs | FILE_ATTRIBUTE_OFFLINE) != 0
+            };
+            if set_ok
+                && is_cloud_placeholder_attrs(
+                    std::fs::symlink_metadata(&xlsx).unwrap().file_attributes(),
+                )
+            {
+                assert!(
+                    load_thumbnail_rgba(&xlsx).is_none(),
+                    "带 FILE_ATTRIBUTE_OFFLINE 的文件必须跳过读取，绝不打开"
+                );
+                let _ = unsafe { SetFileAttributesW(wide.as_ptr(), orig_attrs & !FILE_ATTRIBUTE_OFFLINE) };
+            }
+            let decoded = load_thumbnail_rgba(&xlsx)
+                .expect("本地普通 .xlsx（无云占位属性）应正常提取并缩放缩略图");
+            assert_eq!(decoded.size, [160, 120]);
+            assert_eq!(decoded.rgba.len(), 160 * 120 * 4);
+        }
+    }
+
+    #[test]
+    fn thumbnail_worker_decodes_synthetic_xlsx_async_respects_budget_and_drops_cleanly() {
+        let env = TestEnv::new("recent-thumb-async-worker");
+        let ctx = eframe::egui::Context::default();
+        let mut thumbs = std::collections::HashMap::new();
+        let mut worker = ThumbnailWorker::default();
+
+        let mut xlsx_paths = Vec::new();
+        for i in 0..6 {
+            let p = env.path(&format!("book_{i}.xlsx"));
+            write_synthetic_xlsx_with_thumbnail(&p);
+            xlsx_paths.push(p);
+        }
+        let csv_path = env.path("notes.csv");
+        std::fs::write(&csv_path, b"k,v\n").unwrap();
+
+        // 提交全部请求：UI 线程仅入队，不阻塞解码；重复提交应去重。
+        worker.request(&ctx, &csv_path, &mut thumbs);
+        for p in &xlsx_paths {
+            worker.request(&ctx, p, &mut thumbs);
+            worker.request(&ctx, p, &mut thumbs);
+        }
+        assert!(worker.has_worker_thread());
+        assert_eq!(thumbs.get(&csv_path).map(|v| v.is_none()), Some(true));
+        for p in &xlsx_paths {
+            assert!(
+                !thumbs.contains_key(p),
+                "request() 必须非阻塞，不得在调用线程同步生成纹理"
+            );
+        }
+        assert_eq!(worker.in_flight_len(), 6, "重复请求应去重，仅 6 个在途任务");
+
+        // 等待后台线程把 6 张全部解码完毕，再验证每帧预算=2 严格分 3 帧上传。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.ready_len() < 6 && std::time::Instant::now() < deadline {
+            worker.drain_decoded_without_upload();
+            if worker.ready_len() < 6 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert_eq!(worker.ready_len(), 6, "后台线程应在超时前解码完 6 张合成缩略图");
+        assert_eq!(worker.in_flight_len(), 0);
+
+        assert_eq!(worker.poll_uploads(&ctx, &mut thumbs, 2), 2);
+        assert_eq!(worker.ready_len(), 4);
+        assert_eq!(worker.poll_uploads(&ctx, &mut thumbs, 2), 2);
+        assert_eq!(worker.ready_len(), 2);
+        assert_eq!(worker.poll_uploads(&ctx, &mut thumbs, 2), 2);
+        assert_eq!(worker.ready_len(), 0);
+        assert_eq!(worker.poll_uploads(&ctx, &mut thumbs, 2), 0);
+        for p in &xlsx_paths {
+            let tex = thumbs
+                .get(p)
+                .and_then(|v| v.as_ref())
+                .expect("所有合成 .xlsx 缩略图都应成功上传为纹理");
+            assert_eq!(tex.size(), [160, 120]);
+        }
+
+        // 显式 Drop：必须关闭通道并干净 join 退出后台线程，不挂起、不泄漏。
+        let t_drop = std::time::Instant::now();
+        drop(worker);
+        assert!(
+            t_drop.elapsed() < std::time::Duration::from_secs(2),
+            "ThumbnailWorker::drop 应立即干净退出后台线程"
+        );
     }
 }

@@ -233,10 +233,27 @@ impl UiCjkFonts {
             || self.serif_latin.is_some()
             || self.serif_latin_b.is_some()
     }
+
+    fn prewarm_faces(&self) -> Vec<(String, std::sync::Arc<FontData>)> {
+        let mut out = Vec::with_capacity(5);
+        for (name, face) in [
+            ("sys-ui-msyh", &self.msyh_ui),
+            ("sys-ui-msyh-b", &self.msyh_ui_b),
+            ("sys-serif-cjk", &self.serif_cjk),
+            ("sys-serif-latin", &self.serif_latin),
+            ("sys-serif-latin-b", &self.serif_latin_b),
+        ] {
+            if let Some(f) = face {
+                out.push((name.to_owned(), f.clone()));
+            }
+        }
+        out
+    }
 }
 
 static UI_CJK_FONTS: OnceLock<UiCjkFonts> = OnceLock::new();
-static UI_CJK_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UI_CJK_PUBLISHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static LOADED_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DEFAULT_PRELOAD_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -259,8 +276,8 @@ pub(crate) fn ui_cjk_cached() -> Option<&'static UiCjkFonts> {
     UI_CJK_FONTS.get()
 }
 
-pub(crate) fn load_ui_cjk_sync() -> &'static UiCjkFonts {
-    UI_CJK_FONTS.get_or_init(|| UiCjkFonts {
+fn build_ui_cjk_fonts() -> UiCjkFonts {
+    UiCjkFonts {
         // msyh.ttc / msyhbd.ttc 的 1 号 face 是专门优化过 UI 行高与字面的 Microsoft YaHei UI / Bold
         msyh_ui: load_ttf_face("msyh.ttc", 1),
         msyh_ui_b: load_ttf_face("msyhbd.ttc", 1),
@@ -269,33 +286,23 @@ pub(crate) fn load_ui_cjk_sync() -> &'static UiCjkFonts {
         // 西文衬线与真粗体（无宋体环境及粗体衬线拉丁字形用）
         serif_latin: load_ttf_face("georgia.ttf", 0),
         serif_latin_b: load_ttf_face("georgiab.ttf", 0),
-    })
+    }
+}
+
+pub(crate) fn load_ui_cjk_sync() -> &'static UiCjkFonts {
+    UI_CJK_FONTS.get_or_init(build_ui_cjk_fonts)
 }
 
 pub(crate) fn request_ui_cjk_async(ctx: &egui::Context) {
     if UI_CJK_FONTS.get().is_some() {
         return;
     }
-    if UI_CJK_STARTED
-        .compare_exchange(
-            false,
-            true,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        )
-        .is_err()
-    {
+    let req_id = egui::Id::new("cellan_ui_cjk_requested");
+    if ctx.data(|d| d.get_temp::<bool>(req_id).unwrap_or(false)) {
         return;
     }
-    let wake = ctx.clone();
-    std::thread::spawn(move || {
-        let loaded = load_ui_cjk_sync();
-        if loaded.has_any() {
-            LOADED_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            READY_TO_INSTALL.store(true, std::sync::atomic::Ordering::Release);
-            wake.request_repaint();
-        }
-    });
+    ctx.data_mut(|d| d.insert_temp(req_id, true));
+    let _ = async_loader().send(LoaderMsg::LoadUiCjk(ctx.clone()));
 }
 
 pub fn load(name: &str) -> Option<(&'static [u8], u32)> {
@@ -323,6 +330,7 @@ struct WorkbookFaces {
 
 pub(super) enum LoaderMsg {
     PrewarmFaces(Vec<(String, std::sync::Arc<FontData>)>),
+    LoadUiCjk(egui::Context),
     LoadWorkbookFonts(Vec<String>, egui::Context),
 }
 
@@ -961,25 +969,65 @@ pub(super) fn async_loader() -> &'static std::sync::mpsc::Sender<LoaderMsg> {
         std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 let mut prewarm_queue: Vec<(String, std::sync::Arc<FontData>)> = Vec::new();
+                let mut ui_cjk_wakes: Vec<egui::Context> = Vec::new();
                 let mut load_batch: Vec<String> = Vec::new();
                 let mut wakes: Vec<egui::Context> = Vec::new();
                 let push_msg = |m: LoaderMsg,
                                 pw: &mut Vec<(String, std::sync::Arc<FontData>)>,
+                                cw: &mut Vec<egui::Context>,
                                 lb: &mut Vec<String>,
                                 wk: &mut Vec<egui::Context>| match m {
                     LoaderMsg::PrewarmFaces(faces) => pw.extend(faces),
+                    LoaderMsg::LoadUiCjk(ctx) => cw.push(ctx),
                     LoaderMsg::LoadWorkbookFonts(names, ctx) => {
                         lb.extend(names);
                         wk.push(ctx);
                     }
                 };
-                push_msg(msg, &mut prewarm_queue, &mut load_batch, &mut wakes);
-                // Coalesce back-to-back startup prewarm + workbook font requests into one pass.
+                push_msg(msg, &mut prewarm_queue, &mut ui_cjk_wakes, &mut load_batch, &mut wakes);
+                // Coalesce back-to-back startup prewarm + UI CJK + workbook font requests into one pass.
                 while let Ok(extra) = rx.try_recv() {
-                    push_msg(extra, &mut prewarm_queue, &mut load_batch, &mut wakes);
+                    push_msg(extra, &mut prewarm_queue, &mut ui_cjk_wakes, &mut load_batch, &mut wakes);
                 }
                 if !prewarm_queue.is_empty() {
                     prewarm_font_faces(&prewarm_queue);
+                }
+                if !ui_cjk_wakes.is_empty() {
+                    let loaded = UI_CJK_FONTS.get_or_init(|| {
+                        let built = build_ui_cjk_fonts();
+                        if built.has_any() {
+                            let cjk_faces = built.prewarm_faces();
+                            if !cjk_faces.is_empty() {
+                                prewarm_font_faces(&cjk_faces);
+                            }
+                        }
+                        built
+                    });
+                    if loaded.has_any() {
+                        // 必须在 `UI_CJK_FONTS.get_or_init` 返回（`OnceLock` 对全线程发布可见）
+                        // 之后再递增 `LOADED_VERSION` 与置 `READY_TO_INSTALL`，防止 UI 线程
+                        // 抢先读到新版本号却看到 `ui_cjk_cached() == None` 导致永久丢失热切换；
+                        // 同时以一次性 `UI_CJK_PUBLISHED` 覆盖并发 `load_ui_cjk_sync()` 抢先初始化场景。
+                        if UI_CJK_PUBLISHED
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            let cjk_faces = loaded.prewarm_faces();
+                            if !cjk_faces.is_empty() {
+                                prewarm_font_faces(&cjk_faces);
+                            }
+                            LOADED_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            READY_TO_INSTALL.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        for wake in ui_cjk_wakes {
+                            wake.request_repaint();
+                        }
+                    }
                 }
                 if !load_batch.is_empty() && ensure_inner(&load_batch, false) {
                     let newly_loaded: Vec<(String, std::sync::Arc<FontData>)> = loaded()
@@ -1624,5 +1672,232 @@ mod tests {
             !minimal.families[&tabular_bold_family()].is_empty(),
             "cell-tabular-bold must never have an empty fallback chain"
         );
+    }
+
+    #[test]
+    fn ui_cjk_sync_override_only_for_dump_or_shot() {
+        let env = crate::test_env::TestEnv::new("ui-cjk-sync-override");
+        assert!(
+            !crate::should_load_ui_cjk_sync(),
+            "常规冷启动不应同步阻塞加载 50+ MiB UI CJK 字体"
+        );
+        env.sc("SC_DUMP", "1");
+        assert!(crate::should_load_ui_cjk_sync(), "SC_DUMP 模式下应同步等待 UI CJK 字体");
+
+        let env2 = {
+            drop(env);
+            crate::test_env::TestEnv::new("ui-cjk-shot-override")
+        };
+        assert!(!crate::should_load_ui_cjk_sync());
+        env2.sc("SC_SHOT", "1");
+        assert!(crate::should_load_ui_cjk_sync(), "SC_SHOT 模式下应同步等待 UI CJK 字体");
+    }
+
+    #[test]
+    fn async_ui_cjk_request_populates_cache_and_notifies_waiters() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _env = crate::test_env::TestEnv::new("ui-cjk-async-state");
+        let ctx = egui::Context::default();
+        let initial_ver = loaded_version();
+        let was_cached_before = ui_cjk_cached().is_some();
+        let mut defs = crate::font_defs();
+        crate::install_ui_system_fonts_with_cjk(&mut defs, None);
+        let _ = install_if_changed_at_version(&ctx, defs, Some(initial_ver));
+
+        let repainted = Arc::new(AtomicBool::new(false));
+        let saw_cached_on_wake = Arc::new(AtomicBool::new(false));
+        {
+            let repainted = repainted.clone();
+            let saw_cached_on_wake = saw_cached_on_wake.clone();
+            ctx.set_request_repaint_callback(move |_info| {
+                if ui_cjk_cached().is_some() {
+                    saw_cached_on_wake.store(true, Ordering::Release);
+                }
+                repainted.store(true, Ordering::Release);
+            });
+        }
+
+        // 无论本进程前序测试是否已加载过 UI CJK，request_ui_cjk_async 均应幂等且最终就绪。
+        request_ui_cjk_async(&ctx);
+        request_ui_cjk_async(&ctx);
+
+        if !was_cached_before {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while (!UI_CJK_PUBLISHED.load(Ordering::Acquire) || !repainted.load(Ordering::Acquire))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                UI_CJK_PUBLISHED.load(Ordering::Acquire),
+                "后台线程应在超时前完成 UI CJK 发布"
+            );
+            assert!(
+                repainted.load(Ordering::Acquire),
+                "后台加载 UI CJK 完成后必须触发 ctx.request_repaint() 回调"
+            );
+            assert!(
+                saw_cached_on_wake.load(Ordering::Acquire),
+                "触发 request_repaint 回调时 ui_cjk_cached() 必须已可见（防止发布顺序竞态）"
+            );
+            assert!(
+                loaded_version() > initial_ver,
+                "首次发布 UI CJK 后 LOADED_VERSION 必须递增"
+            );
+            assert!(
+                take_ready_for(&ctx),
+                "后台加载 UI CJK 完成后，当前 Context 的 take_ready_for 必须返回 true"
+            );
+        }
+
+        // 无论前序并行测试是否已初始化 OnceLock，独立 waiter 经 LoadUiCjk 均必触发发布与重绘唤醒。
+        let waiter_ctx = egui::Context::default();
+        let waiter_repainted = Arc::new(AtomicBool::new(false));
+        let waiter_saw_cached = Arc::new(AtomicBool::new(false));
+        {
+            let waiter_repainted = waiter_repainted.clone();
+            let waiter_saw_cached = waiter_saw_cached.clone();
+            waiter_ctx.set_request_repaint_callback(move |_info| {
+                if ui_cjk_cached().is_some() {
+                    waiter_saw_cached.store(true, Ordering::Release);
+                }
+                waiter_repainted.store(true, Ordering::Release);
+            });
+        }
+        let _ = async_loader().send(LoaderMsg::LoadUiCjk(waiter_ctx.clone()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!UI_CJK_PUBLISHED.load(Ordering::Acquire)
+            || !waiter_repainted.load(Ordering::Acquire))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let cached = ui_cjk_cached().expect("后台线程应在超时前完成 UI CJK 字体映射");
+        assert!(cached.has_any(), "Windows 环境应至少映射成功一种 UI CJK/衬线系统字体");
+        assert!(UI_CJK_PUBLISHED.load(Ordering::Acquire));
+        assert!(
+            waiter_repainted.load(Ordering::Acquire),
+            "LoadUiCjk 完成后必须通过 request_repaint 回调唤醒等待 Context"
+        );
+        assert!(
+            waiter_saw_cached.load(Ordering::Acquire),
+            "waiter 收到 request_repaint 回调时 ui_cjk_cached() 必须已发布可见"
+        );
+
+        // 同步热更新到最新定义后，在无其他并发后台字体完成的前提下 take_ready_for 不应再误报。
+        let synced_ver = loaded_version();
+        assert!(synced_ver > 0, "UI CJK 发布后 LOADED_VERSION 必须大于 0");
+        let mut defs2 = crate::font_defs();
+        crate::install_ui_system_fonts_with_cjk(&mut defs2, Some(cached));
+        let _ = install_if_changed_at_version(&ctx, defs2, Some(synced_ver));
+        let _ = take_ready();
+        if loaded_version() == synced_ver {
+            assert!(
+                !take_ready_for(&ctx),
+                "完成热更新并记录版本后，take_ready_for 不应重复触发"
+            );
+        }
+    }
+
+    #[test]
+    fn async_ui_cjk_two_stage_hotswap_preserves_atlas_and_updates_families() {
+        let _env = crate::test_env::TestEnv::new("ui-cjk-hotswap");
+        let ctx = egui::Context::default();
+
+        // 阶段 1：模拟冷启动首帧（cjk = None），仅挂轻量西文字体 + 内嵌 noto-sans / noto-sans-medium。
+        let mut defs_frame1 = crate::font_defs();
+        crate::install_ui_system_fonts_with_cjk(&mut defs_frame1, None);
+        assert!(
+            !defs_frame1.font_data.contains_key("sys-ui-msyh")
+                && !defs_frame1.font_data.contains_key("sys-ui-msyh-b")
+                && !defs_frame1.font_data.contains_key("sys-serif-cjk"),
+            "首帧离线态不应包含同步映射的大体积 CJK/宋体系统字体"
+        );
+        assert!(install_if_changed_at_version(&ctx, defs_frame1, Some(0)));
+        crate::ui_kit::notify_fonts_changed();
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_frame(ctx);
+            let med_font = crate::ui_kit::medium_in(ctx, 12.0);
+            ctx.fonts(|f| {
+                let fams = f.families();
+                assert!(
+                    !fams.contains(&egui::FontFamily::Name("ui-medium-hinted".into())),
+                    "首帧未加载 sys-ui-msyh 前不应注册 ui-medium-hinted"
+                );
+                let g_prop = f.layout_no_wrap(
+                    "最近打开 · 资产负债表".into(),
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::BLACK,
+                );
+                assert!(g_prop.size().x > 0.0, "首帧中文正文应通过内嵌 noto-sans 正常排版");
+                let g_med = f.layout_no_wrap(
+                    "开始使用".into(),
+                    med_font,
+                    egui::Color32::BLACK,
+                );
+                assert!(g_med.size().x > 0.0, "首帧中文中黑应通过内嵌 noto-sans-medium 正常排版");
+                let g_serif = f.layout_no_wrap(
+                    "宋体回退测试".into(),
+                    egui::FontId::new(13.0, egui::FontFamily::Name("cjk-serif".into())),
+                    egui::Color32::BLACK,
+                );
+                assert!(g_serif.size().x > 0.0, "首帧衬线字族应安全回退内嵌字体且不 panic");
+            });
+        });
+
+        let atlas_before = crate::grid_render_cache::FontAtlasId::current(&ctx);
+        let gen_before = generation();
+
+        // 阶段 2：后台 CJK 映射就绪后热切换到次帧，必须原位更新而不重建 TextureAtlas。
+        let cjk = load_ui_cjk_sync();
+        let mut defs_frame2 = crate::font_defs();
+        crate::install_ui_system_fonts_with_cjk(&mut defs_frame2, Some(cjk));
+        assert!(
+            install_if_changed_at_version(&ctx, defs_frame2, Some(1)),
+            "加载 UI CJK 后的 FontDefinitions 变化必须被识别并触发热更新"
+        );
+        crate::ui_kit::notify_fonts_changed();
+
+        assert!(
+            crate::grid_render_cache::FontAtlasId::current(&ctx) == atlas_before,
+            "异步 UI CJK 热切换必须走 update_definitions_in_place，不得清空重造 TextureAtlas"
+        );
+        assert!(
+            generation() > gen_before,
+            "热切换 UI CJK 后必须递增 system_fonts::generation() 以刷新下游缓存"
+        );
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_frame(ctx);
+            #[cfg(windows)]
+            {
+                if cjk.msyh_ui.is_some() {
+                    assert!(
+                        ctx.fonts(|f| f
+                            .families()
+                            .contains(&egui::FontFamily::Name("ui-medium-hinted".into()))),
+                        "热切换后应自动注册 ui-medium-hinted"
+                    );
+                    assert_eq!(
+                        crate::ui_kit::medium_in(ctx, 12.0).family,
+                        egui::FontFamily::Name("ui-medium-hinted".into()),
+                        "notify_fonts_changed 后 100% DPI 12pt medium_in 应切至 ui-medium-hinted"
+                    );
+                }
+                if cjk.serif_cjk.is_some() {
+                    let has_serif = ctx.fonts(|f| {
+                        f.lock()
+                            .fonts
+                            .definitions()
+                            .font_data
+                            .contains_key("sys-serif-cjk")
+                    });
+                    assert!(has_serif, "热切换后应挂载 sys-serif-cjk");
+                }
+            }
+        });
     }
 }

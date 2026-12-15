@@ -1,28 +1,62 @@
-//! Excel's REGEX functions use PCRE2. Only compiled patterns are shared.
-//! Match data, limits and allocations belong to an individual evaluation.
+//! Excel's REGEX functions use PCRE2. Compiled (and JIT-compiled) patterns are
+//! immutable and shared across threads; match context, match data, JIT stack,
+//! and output scratch buffers are reused per thread.
 use super::ErrKind;
+use crate::model::CellText;
 use pcre2_sys::*;
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, LazyLock, RwLock};
 
 type Compiled = Result<Arc<Pattern>, ErrKind>;
 type CacheKey = (String, bool);
 
-// pcre2-sys binds the match limits but omits this public 8-bit PCRE2 API.
-// Built-in match limits restart at each candidate match position. Callouts
-// bound backtracking across all positions and all matches in one formula.
+const MATCH_LIMIT: u32 = 250_000;
+const DEPTH_LIMIT: u32 = 1_000;
+const HEAP_LIMIT_KIB: u32 = 8 * 1024;
+const JIT_STACK_START: usize = 32 * 1024;
+const JIT_STACK_MAX: usize = 512 * 1024;
+const DEFAULT_OVEC_CAPACITY: u32 = 32;
+const MAX_POOLED_OVEC_CAPACITY: u32 = 256;
+const MAX_POOLED_OUT_BUF: usize = 64 * 1024;
+const CALLOUT_STEP_BUDGET: u32 = 2_000_000;
+const TLS_PATTERN_CACHE_CAP: usize = 8;
+
+// pcre2-sys binds the match limits and JIT APIs but omits these two public
+// 8-bit callout APIs. We only attach a step-budget callout for patterns that
+// contain explicit `(?C)` callouts, keeping ordinary patterns free of FFI
+// callbacks while preserving cumulative callout budgeting.
 #[repr(C)]
 struct CalloutBlock {
     _private: [u8; 0],
 }
+
+#[repr(C)]
+struct CalloutEnumerateBlock {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
     fn pcre2_set_callout_8(
         context: *mut pcre2_match_context_8,
-        callback: unsafe extern "C" fn(*mut CalloutBlock, *mut c_void) -> i32,
+        callback: Option<unsafe extern "C" fn(*mut CalloutBlock, *mut c_void) -> i32>,
+        data: *mut c_void,
+    ) -> i32;
+
+    fn pcre2_callout_enumerate_8(
+        code: *const pcre2_code_8,
+        callback: unsafe extern "C" fn(*mut CalloutEnumerateBlock, *mut c_void) -> i32,
         data: *mut c_void,
     ) -> i32;
 }
+
+unsafe extern "C" fn detect_callout(_: *mut CalloutEnumerateBlock, _: *mut c_void) -> i32 {
+    // Non-zero stops enumeration immediately on the first callout item.
+    1
+}
+
 unsafe extern "C" fn count_step(_: *mut CalloutBlock, data: *mut c_void) -> i32 {
     // The caller lends its budget for the duration of the synchronous C call.
     let budget = unsafe { &mut *data.cast::<u32>() };
@@ -37,7 +71,8 @@ static CACHE: LazyLock<RwLock<std::collections::HashMap<CacheKey, Compiled>>> =
     LazyLock::new(|| RwLock::new(std::collections::HashMap::new()));
 
 thread_local! {
-    static LAST: std::cell::RefCell<Option<(CacheKey, Compiled)>> = const { std::cell::RefCell::new(None) };
+    static LAST: RefCell<Vec<(CacheKey, Compiled)>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH: RefCell<Option<MatchScratch>> = const { RefCell::new(None) };
 }
 
 pub(super) fn compile(pattern: &str, caseless: bool) -> Compiled {
@@ -45,11 +80,17 @@ pub(super) fn compile(pattern: &str, caseless: bool) -> Compiled {
         return Pattern::new(pattern, caseless).map(Arc::new);
     }
     LAST.with(|slot| {
-        if let Some(((name, mode), compiled)) = slot.borrow().as_ref()
-            && name == pattern
-            && *mode == caseless
         {
-            return compiled.clone();
+            let mut recent = slot.borrow_mut();
+            if let Some(idx) = recent
+                .iter()
+                .position(|((name, mode), _)| name == pattern && *mode == caseless)
+            {
+                if idx > 0 {
+                    recent.swap(0, idx);
+                }
+                return recent[0].1.clone();
+            }
         }
         let key = (pattern.to_owned(), caseless);
         let cached = CACHE.read().unwrap().get(&key).cloned();
@@ -62,19 +103,154 @@ pub(super) fn compile(pattern: &str, caseless: bool) -> Compiled {
             map.insert(key.clone(), compiled.clone());
             compiled
         });
-        *slot.borrow_mut() = Some((key, compiled.clone()));
+        let mut recent = slot.borrow_mut();
+        if recent.len() >= TLS_PATTERN_CACHE_CAP {
+            recent.pop();
+        }
+        recent.insert(0, (key, compiled.clone()));
         compiled
     })
 }
 
-pub(super) struct Pattern {
-    code: NonNull<pcre2_code_8>,
-    crlf_is_newline: bool,
-    has_byte_atom: bool,
+struct MatchScratch {
+    context: NonNull<pcre2_match_context_8>,
+    data: NonNull<pcre2_match_data_8>,
+    jit_stack: Option<NonNull<pcre2_jit_stack_8>>,
+    ovec_capacity: u32,
+    out_buf: Vec<u8>,
 }
 
-// SAFETY: Compiled PCRE2 code is immutable after compilation. Every matcher
-// exclusively owns its context and match data. We never JIT-compile shared code.
+impl MatchScratch {
+    fn new(min_ovec: u32) -> Result<Self, ErrKind> {
+        let ovec_capacity = min_ovec.max(DEFAULT_OVEC_CAPACITY).min(u16::MAX as u32);
+        unsafe {
+            let context = NonNull::new(pcre2_match_context_create_8(ptr::null_mut()))
+                .ok_or(ErrKind::Value)?;
+            let Some(data) = NonNull::new(pcre2_match_data_create_8(ovec_capacity, ptr::null_mut()))
+            else {
+                pcre2_match_context_free_8(context.as_ptr());
+                return Err(ErrKind::Value);
+            };
+            pcre2_set_match_limit_8(context.as_ptr(), MATCH_LIMIT);
+            pcre2_set_depth_limit_8(context.as_ptr(), DEPTH_LIMIT);
+            pcre2_set_heap_limit_8(context.as_ptr(), HEAP_LIMIT_KIB);
+            let jit_stack =
+                NonNull::new(pcre2_jit_stack_create_8(JIT_STACK_START, JIT_STACK_MAX, ptr::null_mut()));
+            if let Some(stack) = jit_stack {
+                pcre2_jit_stack_assign_8(context.as_ptr(), None, stack.as_ptr().cast());
+            }
+            Ok(Self {
+                context,
+                data,
+                jit_stack,
+                ovec_capacity,
+                out_buf: Vec::new(),
+            })
+        }
+    }
+
+    fn ensure_ovec(&mut self, needed: u32) -> Result<(), ErrKind> {
+        let needed = needed.max(1).min(u16::MAX as u32);
+        if self.ovec_capacity >= needed {
+            return Ok(());
+        }
+        let next = NonNull::new(unsafe { pcre2_match_data_create_8(needed, ptr::null_mut()) })
+            .ok_or(ErrKind::Value)?;
+        unsafe { pcre2_match_data_free_8(self.data.as_ptr()) };
+        self.data = next;
+        self.ovec_capacity = needed;
+        Ok(())
+    }
+}
+
+impl Drop for MatchScratch {
+    fn drop(&mut self) {
+        unsafe {
+            // Free match_data and match_context before freeing jit_stack.
+            pcre2_match_data_free_8(self.data.as_ptr());
+            pcre2_match_context_free_8(self.context.as_ptr());
+            if let Some(stack) = self.jit_stack {
+                pcre2_jit_stack_free_8(stack.as_ptr());
+            }
+        }
+    }
+}
+
+struct ScratchLease {
+    scratch: Option<MatchScratch>,
+}
+
+impl ScratchLease {
+    fn acquire(min_ovec: u32) -> Result<Self, ErrKind> {
+        let taken = SCRATCH
+            .try_with(|slot| slot.borrow_mut().take())
+            .ok()
+            .flatten();
+        let mut scratch = match taken {
+            Some(s) => s,
+            None => MatchScratch::new(min_ovec)?,
+        };
+        if let Err(err) = scratch.ensure_ovec(min_ovec) {
+            // Return the still-valid scratch to TLS before propagating the error.
+            let _ = SCRATCH.try_with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if guard.is_none() {
+                    *guard = Some(scratch);
+                }
+            });
+            return Err(err);
+        }
+        Ok(Self {
+            scratch: Some(scratch),
+        })
+    }
+}
+
+impl Deref for ScratchLease {
+    type Target = MatchScratch;
+
+    fn deref(&self) -> &Self::Target {
+        self.scratch.as_ref().expect("scratch lease active")
+    }
+}
+
+impl DerefMut for ScratchLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.scratch.as_mut().expect("scratch lease active")
+    }
+}
+
+impl Drop for ScratchLease {
+    fn drop(&mut self) {
+        let Some(mut scratch) = self.scratch.take() else {
+            return;
+        };
+        if scratch.ovec_capacity > MAX_POOLED_OVEC_CAPACITY {
+            return; // Drop oversized match_data rather than pinning it in TLS.
+        }
+        if scratch.out_buf.capacity() > MAX_POOLED_OUT_BUF {
+            scratch.out_buf = Vec::new();
+        }
+        let _ = SCRATCH.try_with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(scratch);
+            }
+        });
+    }
+}
+
+pub(super) struct Pattern {
+    code: NonNull<pcre2_code_8>,
+    capture_count: u32,
+    crlf_is_newline: bool,
+    has_byte_atom: bool,
+    has_callout: bool,
+}
+
+// SAFETY: Compiled PCRE2 code (including its JIT executable generated during
+// Pattern::new) is immutable after construction. Every matcher exclusively owns
+// its leased match_context, match_data, and jit_stack for the duration of matching.
 unsafe impl Send for Pattern {}
 unsafe impl Sync for Pattern {}
 
@@ -86,8 +262,7 @@ impl Drop for Pattern {
 
 impl Pattern {
     fn new(pattern: &str, caseless: bool) -> Result<Self, ErrKind> {
-        let options =
-            PCRE2_UTF | PCRE2_UCP | PCRE2_AUTO_CALLOUT | if caseless { PCRE2_CASELESS } else { 0 };
+        let options = PCRE2_UTF | PCRE2_UCP | if caseless { PCRE2_CASELESS } else { 0 };
         let mut error = 0;
         let mut offset = 0;
         // Supply lengths explicitly, including for patterns containing a NUL.
@@ -102,57 +277,60 @@ impl Pattern {
             )
         })
         .ok_or(ErrKind::Value)?;
-        let info = |what| {
+
+        // JIT-compile once while `code` is uniquely owned. Graceful fallback to
+        // interpreter if JIT rejects a pattern or is unavailable in the environment.
+        let _ = unsafe { pcre2_jit_compile_8(code.as_ptr(), PCRE2_JIT_COMPLETE) };
+
+        let info_u32 = |what| {
             let mut value = 0u32;
             unsafe { pcre2_pattern_info_8(code.as_ptr(), what, (&raw mut value).cast()) };
             value
         };
+        let has_callout = unsafe {
+            pcre2_callout_enumerate_8(code.as_ptr(), detect_callout, ptr::null_mut()) != 0
+        };
         Ok(Self {
             code,
-            has_byte_atom: info(PCRE2_INFO_HASBACKSLASHC) != 0,
+            capture_count: info_u32(PCRE2_INFO_CAPTURECOUNT),
+            has_byte_atom: info_u32(PCRE2_INFO_HASBACKSLASHC) != 0,
             crlf_is_newline: matches!(
-                info(PCRE2_INFO_NEWLINE),
+                info_u32(PCRE2_INFO_NEWLINE),
                 PCRE2_NEWLINE_CRLF | PCRE2_NEWLINE_ANY | PCRE2_NEWLINE_ANYCRLF
             ),
+            has_callout,
         })
     }
 
+    #[cfg(test)]
+    fn jit_size(&self) -> usize {
+        let mut size = 0usize;
+        unsafe { pcre2_pattern_info_8(self.code.as_ptr(), PCRE2_INFO_JITSIZE, (&raw mut size).cast()) };
+        size
+    }
+
     pub(super) fn matches<'a>(&'a self, subject: &'a str) -> Result<Matches<'a>, ErrKind> {
-        unsafe {
-            let context = NonNull::new(pcre2_match_context_create_8(ptr::null_mut()))
-                .ok_or(ErrKind::Value)?;
-            let Some(data) = NonNull::new(pcre2_match_data_create_from_pattern_8(
-                self.code.as_ptr(),
-                ptr::null_mut(),
-            )) else {
-                pcre2_match_context_free_8(context.as_ptr());
-                return Err(ErrKind::Value);
-            };
-            pcre2_set_match_limit_8(context.as_ptr(), 250_000);
-            pcre2_set_depth_limit_8(context.as_ptr(), 1_000);
-            pcre2_set_heap_limit_8(context.as_ptr(), 8 * 1024); // KiB
-            Ok(Matches {
-                pattern: self,
-                subject,
-                context,
-                data,
-                next_offset: 0,
-                retry_empty: false,
-                start: 0,
-                options: 0,
-                populated: 0,
-                last_empty: None,
-                budget: 2_000_000,
-            })
-        }
+        let needed_ovec = self.capture_count.saturating_add(1).min(u16::MAX as u32);
+        let scratch = ScratchLease::acquire(needed_ovec)?;
+        Ok(Matches {
+            pattern: self,
+            subject,
+            scratch,
+            next_offset: 0,
+            retry_empty: false,
+            start: 0,
+            options: 0,
+            populated: 0,
+            last_empty: None,
+            budget: CALLOUT_STEP_BUDGET,
+        })
     }
 }
 
 pub(super) struct Matches<'a> {
     pattern: &'a Pattern,
     subject: &'a str,
-    context: NonNull<pcre2_match_context_8>,
-    data: NonNull<pcre2_match_data_8>,
+    scratch: ScratchLease,
     next_offset: usize,
     retry_empty: bool,
     // Save the exact invocation for a substitution using an existing match.
@@ -165,24 +343,29 @@ pub(super) struct Matches<'a> {
 
 impl Drop for Matches<'_> {
     fn drop(&mut self) {
-        unsafe {
-            pcre2_match_data_free_8(self.data.as_ptr());
-            pcre2_match_context_free_8(self.context.as_ptr());
+        if self.pattern.has_callout {
+            // Never leave a stack-local budget pointer inside the pooled match_context.
+            unsafe {
+                pcre2_set_callout_8(self.scratch.context.as_ptr(), None, ptr::null_mut());
+            }
         }
     }
 }
 
 impl<'a> Matches<'a> {
     fn attach_budget(&mut self) {
+        if !self.pattern.has_callout {
+            return;
+        }
         // The matcher may move between calls. Refresh the callback pointer
         // after that move and never lend it beyond a synchronous PCRE2 call.
         unsafe {
             pcre2_set_callout_8(
-                self.context.as_ptr(),
-                count_step,
+                self.scratch.context.as_ptr(),
+                Some(count_step),
                 (&raw mut self.budget).cast(),
-            )
-        };
+            );
+        }
     }
 
     pub(super) fn next(&mut self) -> Result<bool, ErrKind> {
@@ -205,8 +388,8 @@ impl<'a> Matches<'a> {
                     self.subject.len(),
                     self.start,
                     self.options,
-                    self.data.as_ptr(),
-                    self.context.as_ptr(),
+                    self.scratch.data.as_ptr(),
+                    self.scratch.context.as_ptr(),
                 )
             };
             if rc > 0 {
@@ -246,7 +429,7 @@ impl<'a> Matches<'a> {
     }
 
     pub(super) fn group_count(&self) -> usize {
-        unsafe { pcre2_get_ovector_count_8(self.data.as_ptr()) as usize }
+        (self.pattern.capture_count as usize + 1).min(self.scratch.ovec_capacity as usize)
     }
 
     fn offsets(&self, group: usize) -> (usize, usize) {
@@ -254,7 +437,7 @@ impl<'a> Matches<'a> {
         // pcre2_match. Each populated group has two initialized offsets.
         debug_assert!(group < self.populated);
         unsafe {
-            let pair = pcre2_get_ovector_pointer_8(self.data.as_ptr()).add(group * 2);
+            let pair = pcre2_get_ovector_pointer_8(self.scratch.data.as_ptr()).add(group * 2);
             (*pair, *pair.add(1))
         }
     }
@@ -271,8 +454,16 @@ impl<'a> Matches<'a> {
         self.subject.get(start..end).ok_or(ErrKind::Value)
     }
 
-    pub(super) fn replace(mut self, replacement: &str, occurrence: i64) -> Result<String, ErrKind> {
-        let mut options = PCRE2_SUBSTITUTE_UNSET_EMPTY | PCRE2_SUBSTITUTE_UNKNOWN_UNSET;
+    /// Returns `Ok(None)` when zero substitutions were performed (subject unchanged),
+    /// or `Ok(Some(text))` containing the substituted string.
+    pub(super) fn replace(
+        mut self,
+        replacement: &str,
+        occurrence: i64,
+    ) -> Result<Option<CellText>, ErrKind> {
+        let mut options = PCRE2_SUBSTITUTE_UNSET_EMPTY
+            | PCRE2_SUBSTITUTE_UNKNOWN_UNSET
+            | PCRE2_NO_UTF_CHECK;
         if occurrence == 0 {
             // PCRE2 global substitution skips revalidating later UTF offsets.
             // \C may split a multibyte character: validate its match boundaries
@@ -292,7 +483,7 @@ impl<'a> Matches<'a> {
                     count += 1;
                 }
                 if target > count {
-                    return Ok(self.subject.to_owned());
+                    return Ok(None);
                 }
                 target = count - target + 1;
                 self.next_offset = 0;
@@ -301,7 +492,7 @@ impl<'a> Matches<'a> {
             }
             for _ in 0..target {
                 if !self.next()? {
-                    return Ok(self.subject.to_owned());
+                    return Ok(None);
                 }
             }
             options |= self.options | PCRE2_SUBSTITUTE_MATCHED;
@@ -316,9 +507,14 @@ impl<'a> Matches<'a> {
             .saturating_add(replacement.len())
             .saturating_add(16)
             .min(MAX_BUFFER);
+        let ctx_ptr = self.scratch.context.as_ptr();
+        let data_ptr = self.scratch.data.as_ptr();
         loop {
-            let mut out = vec![0u8; capacity];
-            let mut length = capacity;
+            if self.scratch.out_buf.len() < capacity {
+                self.scratch.out_buf.resize(capacity, 0);
+            }
+            let buf_cap = self.scratch.out_buf.len().min(MAX_BUFFER);
+            let mut length = buf_cap;
             let rc = unsafe {
                 pcre2_substitute_8(
                     self.pattern.code.as_ptr(),
@@ -326,28 +522,134 @@ impl<'a> Matches<'a> {
                     self.subject.len(),
                     self.start,
                     options,
-                    self.data.as_ptr(),
-                    self.context.as_ptr(),
+                    data_ptr,
+                    ctx_ptr,
                     replacement.as_ptr(),
                     replacement.len(),
-                    out.as_mut_ptr(),
+                    self.scratch.out_buf.as_mut_ptr(),
                     &mut length,
                 )
             };
-            if rc == PCRE2_ERROR_NOMEMORY && capacity < MAX_BUFFER {
+            if rc == PCRE2_ERROR_NOMEMORY && buf_cap < MAX_BUFFER {
                 capacity = MAX_BUFFER;
                 continue;
             }
             if rc < 0 {
                 return Err(ErrKind::Value);
             }
-            out.truncate(length);
-            let result = String::from_utf8(out).map_err(|_| ErrKind::Value)?;
+            if rc == 0 {
+                return if self.subject.len() <= 32_767
+                    || self.subject.encode_utf16().count() <= 32_767
+                {
+                    Ok(None)
+                } else {
+                    Err(ErrKind::Value)
+                };
+            }
+            let result = std::str::from_utf8(&self.scratch.out_buf[..length])
+                .map_err(|_| ErrKind::Value)?;
             return if result.len() <= 32_767 || result.encode_utf16().count() <= 32_767 {
-                Ok(result)
+                let text = if result.is_empty() {
+                    CellText::default()
+                } else {
+                    CellText::from_interned(result)
+                };
+                Ok(Some(text))
             } else {
                 Err(ErrKind::Value)
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jit_compiles_active_and_reuses_thread_local_scratch_with_reentrancy_and_redos_limits() {
+        let pat = compile(r"^INV-(\d{4})-(\d{3})$", false).unwrap();
+        assert!(!pat.has_callout);
+        assert_eq!(pat.capture_count, 2);
+        // On x86_64 Windows/Linux/macOS, pcre2-sys builds with SUPPORT_JIT=1.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert!(pat.jit_size() > 0, "expected PCRE2 JIT machine code to be generated");
+
+        // Verify thread-local scratch pointer reuse across sequential calls.
+        let (ctx1, data1) = {
+            let mut m = pat.matches("INV-2026-009").unwrap();
+            assert!(m.next().unwrap());
+            assert_eq!(m.group_count(), 3);
+            assert_eq!(m.group(1).unwrap(), "2026");
+            assert_eq!(m.group(2).unwrap(), "009");
+            (m.scratch.context.as_ptr(), m.scratch.data.as_ptr())
+        };
+        let (ctx2, data2) = {
+            let mut m = pat.matches("INV-2026-010").unwrap();
+            assert!(m.next().unwrap());
+            assert_eq!(m.group(2).unwrap(), "010");
+            (m.scratch.context.as_ptr(), m.scratch.data.as_ptr())
+        };
+        assert_eq!(ctx1, ctx2, "match_context must be reused from TLS");
+        assert_eq!(data1, data2, "match_data must be reused from TLS");
+
+        // Verify re-entrant borrow allocates a distinct fallback without panicking.
+        {
+            let mut outer = pat.matches("INV-2026-111").unwrap();
+            let mut inner = pat.matches("INV-2026-222").unwrap();
+            assert_ne!(outer.scratch.context.as_ptr(), inner.scratch.context.as_ptr());
+            assert!(outer.next().unwrap());
+            assert!(inner.next().unwrap());
+            assert_eq!(outer.group(2).unwrap(), "111");
+            assert_eq!(inner.group(2).unwrap(), "222");
+        }
+
+        // Verify ovec growth for >32 capture groups, then correct group_count for small pattern.
+        let many_groups = "(a)".repeat(40);
+        let big = compile(&many_groups, false).unwrap();
+        let forty_a = "a".repeat(40);
+        {
+            let mut m = big.matches(&forty_a).unwrap();
+            assert!(m.next().unwrap());
+            assert_eq!(m.group_count(), 41);
+            assert_eq!(m.group(40).unwrap(), "a");
+        }
+        {
+            let mut m = pat.matches("INV-2026-009").unwrap();
+            assert!(m.next().unwrap());
+            assert_eq!(m.group_count(), 3, "reused larger ovector must still report exact pattern group_count");
+        }
+
+        // Verify catastrophic backtracking fails fast with ErrKind::Value under JIT!
+        // Include a trailing 'b' after 'x' so PCRE2's required-char start optimization
+        // cannot bypass backtracking on `(a+)+b`.
+        let redos_cases = [
+            (r"(a+)+b", format!("{}xb", "a".repeat(40))),
+            (
+                r"(*NO_START_OPT)(*NO_AUTO_POSSESS)^(a|aa)+$",
+                format!("{}b", "a".repeat(40)),
+            ),
+        ];
+        for (evil, subject) in redos_cases {
+            let p = compile(evil, false).unwrap();
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            assert!(
+                p.jit_size() > 0,
+                "evil pattern {evil} should be JIT-compiled to prove JIT enforces match_limit"
+            );
+            let res = p.matches(&subject).unwrap().next();
+            assert_eq!(res, Err(ErrKind::Value), "ReDoS pattern {evil} must fail with #VALUE!");
+        }
+
+        // Verify explicit (?C) callout detection and cleanup on pooled context.
+        let with_callout = compile(r"(?=(?:a(?C)){250})", false).unwrap();
+        assert!(with_callout.has_callout);
+        let long_a = "a".repeat(10_000);
+        assert_eq!(
+            with_callout.matches(&long_a).unwrap().replace("x", 0),
+            Err(ErrKind::Value)
+        );
+        // Subsequent normal pattern on the same pooled TLS context still works cleanly.
+        assert!(pat.matches("INV-2026-999").unwrap().next().unwrap());
     }
 }

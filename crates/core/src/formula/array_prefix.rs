@@ -12,11 +12,23 @@ enum SparseUnary {
     Percent,
 }
 
+enum SparseFuncKind {
+    ScalarLift(FuncName),
+    IfError,
+    IfNa,
+    If,
+}
+
 enum SparseVecExpr {
-    ColRange {
+    /// Column or 2D rectangle leaf:
+    /// - `row_stride == true`: varies along rows (`r1 + row_off`); `false`: fixed row `r1` (broadcast row).
+    /// - `col_stride == true`: varies along cols (`c1 + col_off`); `false`: fixed col `c1` (1D col / broadcast col).
+    RangeLeaf {
         sheet: usize,
         r1: u32,
-        col: u32,
+        c1: u32,
+        row_stride: bool,
+        col_stride: bool,
     },
     RowSeq {
         r1: u32,
@@ -30,6 +42,10 @@ enum SparseVecExpr {
         op: BinOp,
         left: Box<SparseVecExpr>,
         right: Box<SparseVecExpr>,
+    },
+    Func {
+        kind: SparseFuncKind,
+        args: Vec<SparseVecExpr>,
     },
 }
 
@@ -61,31 +77,103 @@ fn flip_cmp_op(op: BinOp) -> BinOp {
 
 fn collect_col_leaves(expr: &SparseVecExpr, out: &mut Vec<(usize, u32, u32)>) {
     match expr {
-        SparseVecExpr::ColRange { sheet, r1, col } => {
-            let key = (*sheet, *r1, *col);
+        SparseVecExpr::RangeLeaf {
+            sheet,
+            r1,
+            c1,
+            row_stride: true,
+            col_stride: false,
+        } => {
+            let key = (*sheet, *r1, *c1);
             if !out.contains(&key) {
                 out.push(key);
             }
         }
-        SparseVecExpr::RowSeq { .. } | SparseVecExpr::Scalar(_) => {}
+        SparseVecExpr::RangeLeaf { .. } | SparseVecExpr::RowSeq { .. } | SparseVecExpr::Scalar(_) => {}
         SparseVecExpr::Unary { inner, .. } => collect_col_leaves(inner, out),
         SparseVecExpr::Binary { left, right, .. } => {
             collect_col_leaves(left, out);
             collect_col_leaves(right, out);
         }
+        SparseVecExpr::Func { args, .. } => {
+            for a in args {
+                collect_col_leaves(a, out);
+            }
+        }
     }
 }
 
-fn eval_sparse_empty(expr: &SparseVecExpr) -> FValue {
+/// Collect all row-varying leaves `(sheet, r1, c1, col_count)` for active-row pruning across 1D/2D expressions.
+fn collect_row_leaves(
+    expr: &SparseVecExpr,
+    expected_cols: usize,
+    out: &mut Vec<(usize, u32, u32, u32)>,
+) {
     match expr {
-        SparseVecExpr::ColRange { .. } => FValue::Empty,
-        SparseVecExpr::RowSeq { .. } => FValue::Error(ErrKind::Value),
-        SparseVecExpr::Scalar(v) => v.clone(),
-        SparseVecExpr::Unary { kind, inner } => eval_sparse_unary(*kind, &eval_sparse_empty(inner)),
-        SparseVecExpr::Binary { op, left, right } => {
-            let lv = eval_sparse_empty(left);
-            let rv = eval_sparse_empty(right);
-            bin_scalar(*op, &lv, &rv)
+        SparseVecExpr::RangeLeaf {
+            sheet,
+            r1,
+            c1,
+            row_stride: true,
+            col_stride,
+        } => {
+            let cnt = if *col_stride { expected_cols as u32 } else { 1 };
+            let key = (*sheet, *r1, *c1, cnt);
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+        SparseVecExpr::RangeLeaf { .. } | SparseVecExpr::RowSeq { .. } | SparseVecExpr::Scalar(_) => {}
+        SparseVecExpr::Unary { inner, .. } => collect_row_leaves(inner, expected_cols, out),
+        SparseVecExpr::Binary { left, right, .. } => {
+            collect_row_leaves(left, expected_cols, out);
+            collect_row_leaves(right, expected_cols, out);
+        }
+        SparseVecExpr::Func { args, .. } => {
+            for a in args {
+                collect_row_leaves(a, expected_cols, out);
+            }
+        }
+    }
+}
+
+fn eval_sparse_func_scalar(
+    ctx: functions::EvalCtx,
+    kind: &SparseFuncKind,
+    vals: &[FValue],
+) -> FValue {
+    match kind {
+        SparseFuncKind::ScalarLift(name) => {
+            let cell_args: Vec<Arg> = vals.iter().cloned().map(Arg::Val).collect();
+            match functions::call_id_in(ctx, name.id(), name.as_str(), &cell_args) {
+                FValue::Array(sub) if sub.rows > 1 || sub.cols > 1 => FValue::Error(ErrKind::Calc),
+                FValue::Array(sub) => sub.data.first().cloned().unwrap_or(FValue::Empty),
+                other => other,
+            }
+        }
+        SparseFuncKind::IfError => {
+            let v = vals.first().cloned().unwrap_or(FValue::Empty);
+            if v.is_error() {
+                vals.get(1).cloned().unwrap_or(FValue::Empty)
+            } else {
+                v
+            }
+        }
+        SparseFuncKind::IfNa => {
+            let v = vals.first().cloned().unwrap_or(FValue::Empty);
+            if matches!(v, FValue::Error(ErrKind::Na)) {
+                vals.get(1).cloned().unwrap_or(FValue::Empty)
+            } else {
+                v
+            }
+        }
+        SparseFuncKind::If => {
+            let cond = vals.first().unwrap_or(&FValue::Empty);
+            match cond.to_bool() {
+                Ok(true) => vals.get(1).cloned().unwrap_or(FValue::Number(0.0)),
+                Ok(false) => vals.get(2).cloned().unwrap_or(FValue::Bool(false)),
+                Err(e) => FValue::Error(e),
+            }
         }
     }
 }
@@ -237,11 +325,49 @@ fn eval_row_seq_indices(expr: &SparseVecExpr, len: usize) -> Option<Result<Vec<u
 }
 
 impl Calc<'_> {
+    fn eval_sparse_empty_at_col(&mut self, expr: &SparseVecExpr, col_off: usize) -> FValue {
+        match expr {
+            SparseVecExpr::RangeLeaf { row_stride: true, .. } => FValue::Empty,
+            SparseVecExpr::RangeLeaf {
+                sheet,
+                r1,
+                c1,
+                row_stride: false,
+                col_stride,
+            } => {
+                let col = if *col_stride { *c1 + col_off as u32 } else { *c1 };
+                self.cell_value(*sheet, *r1, col).scalar()
+            }
+            SparseVecExpr::RowSeq { .. } => FValue::Error(ErrKind::Value),
+            SparseVecExpr::Scalar(v) => v.clone(),
+            SparseVecExpr::Unary { kind, inner } => {
+                let v = self.eval_sparse_empty_at_col(inner, col_off);
+                eval_sparse_unary(*kind, &v)
+            }
+            SparseVecExpr::Binary { op, left, right } => {
+                let lv = self.eval_sparse_empty_at_col(left, col_off);
+                let rv = self.eval_sparse_empty_at_col(right, col_off);
+                bin_scalar(*op, &lv, &rv)
+            }
+            SparseVecExpr::Func { kind, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_sparse_empty_at_col(a, col_off));
+                    if self.requested.is_some() {
+                        return FValue::Error(ErrKind::Ref);
+                    }
+                }
+                eval_sparse_func_scalar(self.ctx, kind, &vals)
+            }
+        }
+    }
+
     fn sparse_vec_shape(
         &self,
         node: &Node,
         si: usize,
-        expected_len: usize,
+        expected_rows: usize,
+        expected_cols: usize,
         allow_row_seq: bool,
     ) -> Option<(bool, bool)> {
         match node {
@@ -257,7 +383,9 @@ impl Calc<'_> {
                     if rows == 1 && cols == 1 {
                         return Some((false, false));
                     }
-                    if cols == 1 && rows == expected_len {
+                    if (rows == expected_rows && (cols == expected_cols || cols == 1))
+                        || (rows == 1 && cols == expected_cols)
+                    {
                         self.sheet_index(rr.sheet.as_deref(), si).ok()?;
                         return Some((true, false));
                     }
@@ -271,18 +399,24 @@ impl Calc<'_> {
                 None
             }
             Node::Unary(_, inner) | Node::Percent(inner) => {
-                self.sparse_vec_shape(inner, si, expected_len, allow_row_seq)
+                self.sparse_vec_shape(inner, si, expected_rows, expected_cols, allow_row_seq)
             }
             Node::Binary(_, l, r) => {
-                let (lhv, lhr) = self.sparse_vec_shape(l, si, expected_len, allow_row_seq)?;
-                let (rhv, rhr) = self.sparse_vec_shape(r, si, expected_len, allow_row_seq)?;
+                let (lhv, lhr) =
+                    self.sparse_vec_shape(l, si, expected_rows, expected_cols, allow_row_seq)?;
+                let (rhv, rhr) =
+                    self.sparse_vec_shape(r, si, expected_rows, expected_cols, allow_row_seq)?;
                 Some((lhv || rhv, lhr || rhr))
             }
             Node::Func(fname, args) => {
+                if self.env_stack.iter().any(|e| e.contains_key(fname.as_str())) {
+                    return None;
+                }
+                let id = fname.id();
                 if allow_row_seq
                     && fname.as_str() == "ROW"
                     && args.len() == 1
-                    && !self.env_stack.iter().any(|e| e.contains_key("ROW"))
+                    && expected_cols == 1
                     && !is_3d_ref_node(&args[0])
                 {
                     if let Some(rr) = self.resolve_range_node(&args[0], si)
@@ -290,15 +424,91 @@ impl Calc<'_> {
                         && !rr.is_3d()
                         && rr.r1() >= 0
                         && rr.c1() >= 0
-                        && (rr.r2() - rr.r1() + 1) as usize == expected_len
+                        && (rr.r2() - rr.r1() + 1) as usize == expected_rows
                     {
                         return Some((true, true));
                     }
                     return None;
                 }
-                if !self.env_stack.iter().any(|e| e.contains_key(fname.as_str()))
-                    && self.node_uncropped_dims(node, si) == Some((1, 1))
+                if (supports_scalar_array_lift(id)
+                    || supports_extra_scalar_array_lift(fname.as_str()))
+                    && !id.is_nondeterministic_volatile()
+                    && !id.is_position_or_layout()
+                    && !id.is_volatile_ref()
                 {
+                    let mut any_vec = false;
+                    let mut any_row_seq = false;
+                    for a in args {
+                        let (hv, hr) = self.sparse_vec_shape(
+                            a,
+                            si,
+                            expected_rows,
+                            expected_cols,
+                            allow_row_seq,
+                        )?;
+                        any_vec |= hv;
+                        any_row_seq |= hr;
+                    }
+                    return Some((any_vec, any_row_seq));
+                }
+                if matches!(id, FuncId::IfError | FuncId::IfNa) && args.len() == 2 {
+                    let (hv0, hr0) = self.sparse_vec_shape(
+                        &args[0],
+                        si,
+                        expected_rows,
+                        expected_cols,
+                        allow_row_seq,
+                    )?;
+                    let (hv1, hr1) = self.sparse_vec_shape(
+                        &args[1],
+                        si,
+                        expected_rows,
+                        expected_cols,
+                        allow_row_seq,
+                    )?;
+                    if hv0 {
+                        return Some((true, hr0 || hr1));
+                    }
+                    if !hv1 {
+                        return Some((false, false));
+                    }
+                    return None;
+                }
+                if id == FuncId::If && (2..=3).contains(&args.len()) {
+                    let (hv0, hr0) = self.sparse_vec_shape(
+                        &args[0],
+                        si,
+                        expected_rows,
+                        expected_cols,
+                        allow_row_seq,
+                    )?;
+                    if hv0 {
+                        let (_, hr1) = self.sparse_vec_shape(
+                            &args[1],
+                            si,
+                            expected_rows,
+                            expected_cols,
+                            allow_row_seq,
+                        )?;
+                        let (_, hr2) = if let Some(a2) = args.get(2) {
+                            self.sparse_vec_shape(
+                                a2,
+                                si,
+                                expected_rows,
+                                expected_cols,
+                                allow_row_seq,
+                            )?
+                        } else {
+                            (false, false)
+                        };
+                        return Some((true, hr0 || hr1 || hr2));
+                    }
+                    if self.node_uncropped_dims(node, si) == Some((1, 1)) {
+                        return Some((false, false));
+                    }
+                    return None;
+                }
+                if self.node_uncropped_dims(node, si) == Some((1, 1)) {
                     return Some((false, false));
                 }
                 None
@@ -311,7 +521,8 @@ impl Calc<'_> {
         &mut self,
         node: &Node,
         si: usize,
-        expected_len: usize,
+        expected_rows: usize,
+        expected_cols: usize,
         allow_row_seq: bool,
     ) -> Option<SparseVecExpr> {
         match node {
@@ -342,10 +553,12 @@ impl Calc<'_> {
                         return Some(SparseVecExpr::Scalar(v.scalar()));
                     }
                     let sheet = self.sheet_index(rr.sheet.as_deref(), si).ok()?;
-                    return Some(SparseVecExpr::ColRange {
+                    return Some(SparseVecExpr::RangeLeaf {
                         sheet,
                         r1: rr.r1() as u32,
-                        col: rr.c1() as u32,
+                        c1: rr.c1() as u32,
+                        row_stride: rows > 1,
+                        col_stride: cols > 1,
                     });
                 }
                 let v = self.eval_node(node, si);
@@ -357,26 +570,63 @@ impl Calc<'_> {
                 Some(SparseVecExpr::Scalar(v.scalar()))
             }
             Node::Unary(neg, inner) => {
-                let e = self.build_sparse_vec_expr(inner, si, expected_len, allow_row_seq)?;
+                let e = self.build_sparse_vec_expr(
+                    inner,
+                    si,
+                    expected_rows,
+                    expected_cols,
+                    allow_row_seq,
+                )?;
+                let kind = if *neg {
+                    SparseUnary::Neg
+                } else {
+                    SparseUnary::Pos
+                };
+                if let SparseVecExpr::Scalar(v) = e {
+                    return Some(SparseVecExpr::Scalar(eval_sparse_unary(kind, &v)));
+                }
                 Some(SparseVecExpr::Unary {
-                    kind: if *neg {
-                        SparseUnary::Neg
-                    } else {
-                        SparseUnary::Pos
-                    },
+                    kind,
                     inner: Box::new(e),
                 })
             }
             Node::Percent(inner) => {
-                let e = self.build_sparse_vec_expr(inner, si, expected_len, allow_row_seq)?;
+                let e = self.build_sparse_vec_expr(
+                    inner,
+                    si,
+                    expected_rows,
+                    expected_cols,
+                    allow_row_seq,
+                )?;
+                if let SparseVecExpr::Scalar(v) = e {
+                    return Some(SparseVecExpr::Scalar(eval_sparse_unary(
+                        SparseUnary::Percent,
+                        &v,
+                    )));
+                }
                 Some(SparseVecExpr::Unary {
                     kind: SparseUnary::Percent,
                     inner: Box::new(e),
                 })
             }
             Node::Binary(op, l, r) => {
-                let le = self.build_sparse_vec_expr(l, si, expected_len, allow_row_seq)?;
-                let re = self.build_sparse_vec_expr(r, si, expected_len, allow_row_seq)?;
+                let le = self.build_sparse_vec_expr(
+                    l,
+                    si,
+                    expected_rows,
+                    expected_cols,
+                    allow_row_seq,
+                )?;
+                let re = self.build_sparse_vec_expr(
+                    r,
+                    si,
+                    expected_rows,
+                    expected_cols,
+                    allow_row_seq,
+                )?;
+                if let (SparseVecExpr::Scalar(lv), SparseVecExpr::Scalar(rv)) = (&le, &re) {
+                    return Some(SparseVecExpr::Scalar(bin_scalar(*op, lv, rv)));
+                }
                 Some(SparseVecExpr::Binary {
                     op: *op,
                     left: Box::new(le),
@@ -387,11 +637,116 @@ impl Calc<'_> {
                 if allow_row_seq
                     && fname.as_str() == "ROW"
                     && args.len() == 1
+                    && expected_cols == 1
                     && let Some(rr) = self.resolve_range_node(&args[0], si)
                 {
                     return Some(SparseVecExpr::RowSeq {
                         r1: rr.r1() as u32,
                     });
+                }
+                let id = fname.id();
+                if (supports_scalar_array_lift(id)
+                    || supports_extra_scalar_array_lift(fname.as_str()))
+                    && !id.is_nondeterministic_volatile()
+                    && !id.is_position_or_layout()
+                    && !id.is_volatile_ref()
+                {
+                    let mut built_args = Vec::with_capacity(args.len());
+                    let mut all_scalar = true;
+                    for a in args {
+                        let ba = self.build_sparse_vec_expr(
+                            a,
+                            si,
+                            expected_rows,
+                            expected_cols,
+                            allow_row_seq,
+                        )?;
+                        if !matches!(ba, SparseVecExpr::Scalar(_)) {
+                            all_scalar = false;
+                        }
+                        built_args.push(ba);
+                    }
+                    let kind = SparseFuncKind::ScalarLift(fname.clone());
+                    if all_scalar {
+                        let vals: Vec<FValue> = built_args
+                            .into_iter()
+                            .map(|e| match e {
+                                SparseVecExpr::Scalar(v) => v,
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        return Some(SparseVecExpr::Scalar(eval_sparse_func_scalar(
+                            self.ctx, &kind, &vals,
+                        )));
+                    }
+                    return Some(SparseVecExpr::Func {
+                        kind,
+                        args: built_args,
+                    });
+                }
+                if matches!(id, FuncId::IfError | FuncId::IfNa) && args.len() == 2 {
+                    let a0 = self.build_sparse_vec_expr(
+                        &args[0],
+                        si,
+                        expected_rows,
+                        expected_cols,
+                        allow_row_seq,
+                    )?;
+                    if !matches!(a0, SparseVecExpr::Scalar(_)) {
+                        let a1 = self.build_sparse_vec_expr(
+                            &args[1],
+                            si,
+                            expected_rows,
+                            expected_cols,
+                            allow_row_seq,
+                        )?;
+                        let kind = if id == FuncId::IfNa {
+                            SparseFuncKind::IfNa
+                        } else {
+                            SparseFuncKind::IfError
+                        };
+                        return Some(SparseVecExpr::Func {
+                            kind,
+                            args: vec![a0, a1],
+                        });
+                    }
+                }
+                if id == FuncId::If && (2..=3).contains(&args.len()) {
+                    let a0 = self.build_sparse_vec_expr(
+                        &args[0],
+                        si,
+                        expected_rows,
+                        expected_cols,
+                        allow_row_seq,
+                    )?;
+                    if !matches!(a0, SparseVecExpr::Scalar(_)) {
+                        let a1 = if matches!(args[1], Node::Empty) {
+                            SparseVecExpr::Scalar(FValue::Number(0.0))
+                        } else {
+                            self.build_sparse_vec_expr(
+                                &args[1],
+                                si,
+                                expected_rows,
+                                expected_cols,
+                                allow_row_seq,
+                            )?
+                        };
+                        let a2 = match args.get(2) {
+                            None => SparseVecExpr::Scalar(FValue::Bool(false)),
+                            Some(Node::Empty) => SparseVecExpr::Scalar(FValue::Number(0.0)),
+                            Some(n2) => self.build_sparse_vec_expr(
+                                n2,
+                                si,
+                                expected_rows,
+                                expected_cols,
+                                allow_row_seq,
+                            )?,
+                        };
+                        return Some(SparseVecExpr::Func {
+                            kind: SparseFuncKind::If,
+                            args: vec![a0, a1, a2],
+                        });
+                    }
                 }
                 let v = self.eval_node(node, si);
                 if self.requested.is_some()
@@ -455,9 +810,16 @@ impl Calc<'_> {
 
     fn eval_sparse_at(&mut self, expr: &SparseVecExpr, off: usize) -> FValue {
         match expr {
-            SparseVecExpr::ColRange { sheet, r1, col } => {
+            SparseVecExpr::RangeLeaf {
+                sheet,
+                r1,
+                c1,
+                row_stride,
+                ..
+            } => {
                 self.range_reads += 1;
-                self.cell_value(*sheet, *r1 + off as u32, *col).scalar()
+                let row = if *row_stride { *r1 + off as u32 } else { *r1 };
+                self.cell_value(*sheet, row, *c1).scalar()
             }
             SparseVecExpr::RowSeq { r1 } => FValue::number((*r1 as usize + off + 1) as f64),
             SparseVecExpr::Scalar(v) => v.clone(),
@@ -479,6 +841,16 @@ impl Calc<'_> {
                 }
                 bin_scalar(*op, &lv, &rv)
             }
+            SparseVecExpr::Func { kind, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_sparse_at(a, off));
+                    if self.requested.is_some() {
+                        return FValue::Error(ErrKind::Ref);
+                    }
+                }
+                eval_sparse_func_scalar(self.ctx, kind, &vals)
+            }
         }
     }
 
@@ -491,11 +863,11 @@ impl Calc<'_> {
         if rows <= 256 || self.requested.is_some() {
             return None;
         }
-        let (has_vec, has_row_seq) = self.sparse_vec_shape(include_node, si, rows, true)?;
+        let (has_vec, has_row_seq) = self.sparse_vec_shape(include_node, si, rows, 1, true)?;
         if !has_vec {
             return None;
         }
-        let expr = self.build_sparse_vec_expr(include_node, si, rows, true)?;
+        let expr = self.build_sparse_vec_expr(include_node, si, rows, 1, true)?;
         if has_row_seq {
             return eval_row_seq_indices(&expr, rows);
         }
@@ -505,7 +877,10 @@ impl Calc<'_> {
             return None;
         }
         let occ = self.collect_sparse_col_offsets(&leaves, rows, rows / 4)?;
-        let default_val = eval_sparse_empty(&expr);
+        let default_val = self.eval_sparse_empty_at_col(&expr, 0);
+        if self.requested.is_some() {
+            return Some(Err(ErrKind::Ref));
+        }
         let first_empty = first_unoccupied_offset(&occ, rows);
         match default_val.to_bool() {
             Err(default_err) => {
@@ -630,12 +1005,15 @@ fn cmp_ord_matches(op: BinOp, ord: std::cmp::Ordering) -> bool {
 
 fn sparse_expr_depth(expr: &SparseVecExpr) -> usize {
     match expr {
-        SparseVecExpr::ColRange { .. }
+        SparseVecExpr::RangeLeaf { .. }
         | SparseVecExpr::RowSeq { .. }
         | SparseVecExpr::Scalar(_) => 1,
         SparseVecExpr::Unary { inner, .. } => 1 + sparse_expr_depth(inner),
         SparseVecExpr::Binary { left, right, .. } => {
             1 + sparse_expr_depth(left).max(sparse_expr_depth(right))
+        }
+        SparseVecExpr::Func { args, .. } => {
+            1 + args.iter().map(sparse_expr_depth).max().unwrap_or(0)
         }
     }
 }
@@ -985,6 +1363,153 @@ fn eval_chunk_binary(op: BinOp, lhs: ChunkVal, rhs: ChunkVal, n: usize) -> Chunk
             }
         }
         return ChunkVal::AllNums(out);
+    }
+    if matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+    ) {
+        let eval_nums_cmp_scalar =
+            |vals: &[f64; CHUNK_MAX],
+             present_opt: Option<&[u64; 4]>,
+             scalar: &FValue,
+             cmp_op: BinOp|
+             -> Option<ChunkVal> {
+                match scalar {
+                    FValue::Error(_) => Some(ChunkVal::Scalar(scalar.clone())),
+                    FValue::Number(_) | FValue::Empty => {
+                        let is_empty_rhs = matches!(scalar, FValue::Empty);
+                        let rhs_num = match scalar {
+                            FValue::Number(x) => *x,
+                            _ => 0.0,
+                        };
+                        if !rhs_num.is_finite() {
+                            return None;
+                        }
+                        let mut bits = [0u64; 4];
+                        if let Some(present) = present_opt {
+                            let empty_match = cmp_ord_matches(
+                                cmp_op,
+                                if is_empty_rhs {
+                                    std::cmp::Ordering::Equal
+                                } else {
+                                    0.0_f64
+                                        .partial_cmp(&rhs_num)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                },
+                            );
+                            for i in 0..n {
+                                let matched = if (present[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                    let ord = if is_empty_rhs {
+                                        vals[i]
+                                            .partial_cmp(&0.0)
+                                            .unwrap_or(std::cmp::Ordering::Equal)
+                                    } else {
+                                        cmp_f64_excel(vals[i], rhs_num)
+                                    };
+                                    cmp_ord_matches(cmp_op, ord)
+                                } else {
+                                    empty_match
+                                };
+                                if matched {
+                                    bits[i >> 6] |= 1u64 << (i & 63);
+                                }
+                            }
+                        } else {
+                            for i in 0..n {
+                                let ord = if is_empty_rhs {
+                                    vals[i]
+                                        .partial_cmp(&0.0)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                } else {
+                                    cmp_f64_excel(vals[i], rhs_num)
+                                };
+                                if cmp_ord_matches(cmp_op, ord) {
+                                    bits[i >> 6] |= 1u64 << (i & 63);
+                                }
+                            }
+                        }
+                        Some(ChunkVal::BoolMask(bits))
+                    }
+                    FValue::Text(_) | FValue::Bool(_) => {
+                        let num_match = matches!(
+                            bin_scalar(cmp_op, &FValue::Number(0.0), scalar),
+                            FValue::Bool(true)
+                        );
+                        if let Some(present) = present_opt {
+                            let empty_match = matches!(
+                                bin_scalar(cmp_op, &FValue::Empty, scalar),
+                                FValue::Bool(true)
+                            );
+                            if num_match == empty_match {
+                                return Some(ChunkVal::Scalar(FValue::Bool(num_match)));
+                            }
+                            let valid = chunk_valid_mask(n);
+                            let bits = if num_match {
+                                *present
+                            } else {
+                                [
+                                    (!present[0]) & valid[0],
+                                    (!present[1]) & valid[1],
+                                    (!present[2]) & valid[2],
+                                    (!present[3]) & valid[3],
+                                ]
+                            };
+                            Some(ChunkVal::BoolMask(bits))
+                        } else {
+                            Some(ChunkVal::Scalar(FValue::Bool(num_match)))
+                        }
+                    }
+                    _ => None,
+                }
+            };
+        match (&lhs, &rhs) {
+            (ChunkVal::AllNums(vals), ChunkVal::Scalar(s)) => {
+                if let Some(cv) = eval_nums_cmp_scalar(vals, None, s, op) {
+                    return cv;
+                }
+            }
+            (ChunkVal::Scalar(s), ChunkVal::AllNums(vals)) => {
+                if let Some(cv) = eval_nums_cmp_scalar(vals, None, s, flip_cmp_op(op)) {
+                    return cv;
+                }
+            }
+            (ChunkVal::SparseNums { vals, present }, ChunkVal::Scalar(s)) => {
+                if let Some(cv) = eval_nums_cmp_scalar(vals, Some(present), s, op) {
+                    return cv;
+                }
+            }
+            (ChunkVal::Scalar(s), ChunkVal::SparseNums { vals, present }) => {
+                if let Some(cv) = eval_nums_cmp_scalar(vals, Some(present), s, flip_cmp_op(op)) {
+                    return cv;
+                }
+            }
+            (ChunkVal::AllNums(a), ChunkVal::AllNums(b)) => {
+                let mut bits = [0u64; 4];
+                for i in 0..n {
+                    if cmp_ord_matches(op, cmp_f64_excel(a[i], b[i])) {
+                        bits[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+                return ChunkVal::BoolMask(bits);
+            }
+            (ChunkVal::BoolMask(m), ChunkVal::Scalar(FValue::Bool(b)))
+            | (ChunkVal::Scalar(FValue::Bool(b)), ChunkVal::BoolMask(m))
+                if matches!(op, BinOp::Eq | BinOp::Ne) =>
+            {
+                let keep_same = (*b && op == BinOp::Eq) || (!*b && op == BinOp::Ne);
+                if keep_same {
+                    return ChunkVal::BoolMask(*m);
+                }
+                let valid = chunk_valid_mask(n);
+                return ChunkVal::BoolMask([
+                    (!m[0]) & valid[0],
+                    (!m[1]) & valid[1],
+                    (!m[2]) & valid[2],
+                    (!m[3]) & valid[3],
+                ]);
+            }
+            _ => {}
+        }
     }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -1570,10 +2095,383 @@ impl Calc<'_> {
         ChunkVal::Mixed(out)
     }
 
-    fn eval_sparse_chunk(&mut self, expr: &SparseVecExpr, base_off: usize, n: usize) -> ChunkVal {
+    fn eval_chunk_func(
+        &mut self,
+        kind: &SparseFuncKind,
+        args: &[SparseVecExpr],
+        col_off: usize,
+        base_off: usize,
+        n: usize,
+    ) -> ChunkVal {
+        let valid = chunk_valid_mask(n);
+        match kind {
+            SparseFuncKind::IfError | SparseFuncKind::IfNa => {
+                let na_only = matches!(kind, SparseFuncKind::IfNa);
+                let v0 = self.eval_sparse_chunk(&args[0], col_off, base_off, n);
+                if self.requested.is_some() {
+                    return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+                }
+                let never_matches_err = match &v0 {
+                    ChunkVal::AllEmpty
+                    | ChunkVal::BoolMask(_)
+                    | ChunkVal::ZeroOneMask(_)
+                    | ChunkVal::NegZeroOneMask(_)
+                    | ChunkVal::AllNums(_)
+                    | ChunkVal::SparseNums { .. } => true,
+                    ChunkVal::Scalar(sv) => {
+                        if na_only {
+                            !matches!(sv, FValue::Error(ErrKind::Na))
+                        } else {
+                            !sv.is_error()
+                        }
+                    }
+                    ChunkVal::Mixed(_) => false,
+                };
+                if never_matches_err {
+                    return v0;
+                }
+                let fb = self.eval_sparse_chunk(&args[1], col_off, base_off, n);
+                if self.requested.is_some() {
+                    return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+                }
+                if let (ChunkVal::Scalar(_), ChunkVal::Scalar(fv)) = (&v0, &fb) {
+                    return ChunkVal::Scalar(fv.clone());
+                }
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let elem = v0.get_fvalue(i);
+                    let is_err = if na_only {
+                        matches!(elem, FValue::Error(ErrKind::Na))
+                    } else {
+                        elem.is_error()
+                    };
+                    out.push(if is_err { fb.get_fvalue(i) } else { elem });
+                }
+                ChunkVal::Mixed(out)
+            }
+            SparseFuncKind::If => {
+                let cond = self.eval_sparse_chunk(&args[0], col_off, base_off, n);
+                if self.requested.is_some() {
+                    return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+                }
+                match &cond {
+                    ChunkVal::AllEmpty => {
+                        return self.eval_sparse_chunk(&args[2], col_off, base_off, n);
+                    }
+                    ChunkVal::Scalar(sv) => match sv.to_bool() {
+                        Ok(true) => return self.eval_sparse_chunk(&args[1], col_off, base_off, n),
+                        Ok(false) => return self.eval_sparse_chunk(&args[2], col_off, base_off, n),
+                        Err(e) => return ChunkVal::Scalar(FValue::Error(e)),
+                    },
+                    ChunkVal::BoolMask(m)
+                    | ChunkVal::ZeroOneMask(m)
+                    | ChunkVal::NegZeroOneMask(m) => {
+                        if mask_is_zero(*m) {
+                            return self.eval_sparse_chunk(&args[2], col_off, base_off, n);
+                        }
+                        if *m == valid {
+                            return self.eval_sparse_chunk(&args[1], col_off, base_off, n);
+                        }
+                    }
+                    _ => {}
+                }
+                let tv = self.eval_sparse_chunk(&args[1], col_off, base_off, n);
+                if self.requested.is_some() {
+                    return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+                }
+                let fv = self.eval_sparse_chunk(&args[2], col_off, base_off, n);
+                if self.requested.is_some() {
+                    return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+                }
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let cv = cond.get_fvalue(i);
+                    let chosen = match cv.to_bool() {
+                        Ok(true) => tv.get_fvalue(i),
+                        Ok(false) => fv.get_fvalue(i),
+                        Err(e) => FValue::Error(e),
+                    };
+                    out.push(chosen);
+                }
+                ChunkVal::Mixed(out)
+            }
+            SparseFuncKind::ScalarLift(fname) => {
+                let id = fname.id();
+                let mut arg_chunks: Vec<ChunkVal> = Vec::with_capacity(args.len());
+                let mut all_const = true;
+                for a in args {
+                    let cv = self.eval_sparse_chunk(a, col_off, base_off, n);
+                    if self.requested.is_some() {
+                        return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
+                    }
+                    if !matches!(cv, ChunkVal::Scalar(_) | ChunkVal::AllEmpty) {
+                        all_const = false;
+                    }
+                    arg_chunks.push(cv);
+                }
+                if all_const {
+                    let cell_args: Vec<Arg> = arg_chunks
+                        .iter()
+                        .map(|c| match c {
+                            ChunkVal::AllEmpty => Arg::Val(FValue::Empty),
+                            ChunkVal::Scalar(s) => Arg::Val(s.clone()),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let res = match functions::call_id_in(
+                        self.ctx,
+                        id,
+                        fname.as_str(),
+                        &cell_args,
+                    ) {
+                        FValue::Array(sub) if sub.rows > 1 || sub.cols > 1 => {
+                            FValue::Error(ErrKind::Calc)
+                        }
+                        FValue::Array(sub) => sub.data.first().cloned().unwrap_or(FValue::Empty),
+                        other => other,
+                    };
+                    return ChunkVal::Scalar(res);
+                }
+
+                // Zero-allocation vectorized fast kernels for hottest single-arg scalar functions.
+                if arg_chunks.len() == 1 {
+                    match id {
+                        FuncId::Year | FuncId::Month | FuncId::Day => {
+                            if let ChunkVal::AllNums(vals) | ChunkVal::SparseNums { vals, .. } =
+                                &arg_chunks[0]
+                            {
+                                let sys = self.ctx.date_system;
+                                let mut out = [0.0f64; CHUNK_MAX];
+                                let mut ok = true;
+                                for i in 0..n {
+                                    let Some((y, m, d)) =
+                                        functions::serial_to_date_in(sys, vals[i])
+                                    else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    out[i] = match id {
+                                        FuncId::Year => y as f64,
+                                        FuncId::Month => m as f64,
+                                        _ => d as f64,
+                                    };
+                                }
+                                if ok {
+                                    return ChunkVal::AllNums(out);
+                                }
+                            }
+                        }
+                        FuncId::Abs | FuncId::Int => {
+                            if let ChunkVal::AllNums(vals) | ChunkVal::SparseNums { vals, .. } =
+                                &arg_chunks[0]
+                            {
+                                let mut out = [0.0f64; CHUNK_MAX];
+                                for i in 0..n {
+                                    let v = if id == FuncId::Abs {
+                                        vals[i].abs()
+                                    } else {
+                                        vals[i].floor()
+                                    };
+                                    out[i] = if v == 0.0 { 0.0 } else { v };
+                                }
+                                return ChunkVal::AllNums(out);
+                            }
+                        }
+                        FuncId::Not => match &arg_chunks[0] {
+                            ChunkVal::BoolMask(m)
+                            | ChunkVal::ZeroOneMask(m)
+                            | ChunkVal::NegZeroOneMask(m) => {
+                                return ChunkVal::BoolMask([
+                                    (!m[0]) & valid[0],
+                                    (!m[1]) & valid[1],
+                                    (!m[2]) & valid[2],
+                                    (!m[3]) & valid[3],
+                                ]);
+                            }
+                            ChunkVal::AllNums(vals) | ChunkVal::SparseNums { vals, .. } => {
+                                let mut bits = [0u64; 4];
+                                for i in 0..n {
+                                    if vals[i] == 0.0 {
+                                        bits[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                                return ChunkVal::BoolMask(bits);
+                            }
+                            _ => {}
+                        },
+                        FuncId::IsNumber => match &arg_chunks[0] {
+                            ChunkVal::AllNums(_)
+                            | ChunkVal::ZeroOneMask(_)
+                            | ChunkVal::NegZeroOneMask(_) => {
+                                return ChunkVal::Scalar(FValue::Bool(true));
+                            }
+                            ChunkVal::AllEmpty | ChunkVal::BoolMask(_) => {
+                                return ChunkVal::Scalar(FValue::Bool(false));
+                            }
+                            ChunkVal::SparseNums { present, .. } => {
+                                return ChunkVal::BoolMask(*present);
+                            }
+                            ChunkVal::Mixed(vec) => {
+                                let mut bits = [0u64; 4];
+                                for (i, v) in vec.iter().enumerate() {
+                                    if matches!(v, FValue::Number(_)) {
+                                        bits[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                                return ChunkVal::BoolMask(bits);
+                            }
+                            ChunkVal::Scalar(_) => {}
+                        },
+                        FuncId::IsText => match &arg_chunks[0] {
+                            ChunkVal::AllEmpty
+                            | ChunkVal::AllNums(_)
+                            | ChunkVal::SparseNums { .. }
+                            | ChunkVal::BoolMask(_)
+                            | ChunkVal::ZeroOneMask(_)
+                            | ChunkVal::NegZeroOneMask(_) => {
+                                return ChunkVal::Scalar(FValue::Bool(false));
+                            }
+                            ChunkVal::Mixed(vec) => {
+                                let mut bits = [0u64; 4];
+                                for (i, v) in vec.iter().enumerate() {
+                                    if matches!(v, FValue::Text(_)) {
+                                        bits[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                                return ChunkVal::BoolMask(bits);
+                            }
+                            ChunkVal::Scalar(_) => {}
+                        },
+                        FuncId::IsBlank => match &arg_chunks[0] {
+                            ChunkVal::AllEmpty => {
+                                return ChunkVal::Scalar(FValue::Bool(true));
+                            }
+                            ChunkVal::AllNums(_)
+                            | ChunkVal::BoolMask(_)
+                            | ChunkVal::ZeroOneMask(_)
+                            | ChunkVal::NegZeroOneMask(_) => {
+                                return ChunkVal::Scalar(FValue::Bool(false));
+                            }
+                            ChunkVal::SparseNums { present, .. } => {
+                                return ChunkVal::BoolMask([
+                                    (!present[0]) & valid[0],
+                                    (!present[1]) & valid[1],
+                                    (!present[2]) & valid[2],
+                                    (!present[3]) & valid[3],
+                                ]);
+                            }
+                            ChunkVal::Mixed(vec) => {
+                                let mut bits = [0u64; 4];
+                                for (i, v) in vec.iter().enumerate() {
+                                    if matches!(v, FValue::Empty) {
+                                        bits[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                                return ChunkVal::BoolMask(bits);
+                            }
+                            ChunkVal::Scalar(_) => {}
+                        },
+                        FuncId::IsError => match &arg_chunks[0] {
+                            ChunkVal::AllEmpty
+                            | ChunkVal::AllNums(_)
+                            | ChunkVal::SparseNums { .. }
+                            | ChunkVal::BoolMask(_)
+                            | ChunkVal::ZeroOneMask(_)
+                            | ChunkVal::NegZeroOneMask(_) => {
+                                return ChunkVal::Scalar(FValue::Bool(false));
+                            }
+                            ChunkVal::Mixed(vec) => {
+                                let mut bits = [0u64; 4];
+                                for (i, v) in vec.iter().enumerate() {
+                                    if v.is_error() {
+                                        bits[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                                return ChunkVal::BoolMask(bits);
+                            }
+                            ChunkVal::Scalar(_) => {}
+                        },
+                        FuncId::IsNa => match &arg_chunks[0] {
+                            ChunkVal::AllEmpty
+                            | ChunkVal::AllNums(_)
+                            | ChunkVal::SparseNums { .. }
+                            | ChunkVal::BoolMask(_)
+                            | ChunkVal::ZeroOneMask(_)
+                            | ChunkVal::NegZeroOneMask(_) => {
+                                return ChunkVal::Scalar(FValue::Bool(false));
+                            }
+                            ChunkVal::Mixed(vec) => {
+                                let mut bits = [0u64; 4];
+                                for (i, v) in vec.iter().enumerate() {
+                                    if matches!(v, FValue::Error(ErrKind::Na)) {
+                                        bits[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                                return ChunkVal::BoolMask(bits);
+                            }
+                            ChunkVal::Scalar(_) => {}
+                        },
+                        _ => {}
+                    }
+                }
+
+                // General per-element chunk evaluation (<= 256 elements, single reused `cell_args`).
+                let mut cell_args: Vec<Arg> = Vec::with_capacity(arg_chunks.len());
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    cell_args.clear();
+                    for c in &arg_chunks {
+                        cell_args.push(Arg::Val(c.get_fvalue(i)));
+                    }
+                    let res = match functions::call_id_in(
+                        self.ctx,
+                        id,
+                        fname.as_str(),
+                        &cell_args,
+                    ) {
+                        FValue::Array(sub) if sub.rows > 1 || sub.cols > 1 => {
+                            FValue::Error(ErrKind::Calc)
+                        }
+                        FValue::Array(sub) => sub.data.first().cloned().unwrap_or(FValue::Empty),
+                        other => other,
+                    };
+                    out.push(res);
+                }
+                ChunkVal::Mixed(out)
+            }
+        }
+    }
+
+    fn eval_sparse_chunk(
+        &mut self,
+        expr: &SparseVecExpr,
+        col_off: usize,
+        base_off: usize,
+        n: usize,
+    ) -> ChunkVal {
         match expr {
-            SparseVecExpr::ColRange { sheet, r1, col } => {
-                self.eval_col_range_chunk(*sheet, *r1, *col, base_off, n)
+            SparseVecExpr::RangeLeaf {
+                sheet,
+                r1,
+                c1,
+                row_stride,
+                col_stride,
+            } => {
+                let col = if *col_stride {
+                    *c1 + col_off as u32
+                } else {
+                    *c1
+                };
+                if *row_stride {
+                    self.eval_col_range_chunk(*sheet, *r1, col, base_off, n)
+                } else {
+                    let v = self.cell_value(*sheet, *r1, col).scalar();
+                    if self.requested.is_some() {
+                        ChunkVal::Scalar(FValue::Error(ErrKind::Ref))
+                    } else {
+                        ChunkVal::Scalar(v)
+                    }
+                }
             }
             SparseVecExpr::RowSeq { r1 } => {
                 let mut vals = [0.0f64; CHUNK_MAX];
@@ -1585,7 +2483,7 @@ impl Calc<'_> {
             }
             SparseVecExpr::Scalar(v) => ChunkVal::Scalar(v.clone()),
             SparseVecExpr::Unary { kind, inner } => {
-                let v = self.eval_sparse_chunk(inner, base_off, n);
+                let v = self.eval_sparse_chunk(inner, col_off, base_off, n);
                 if self.requested.is_some() {
                     return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
                 }
@@ -1598,21 +2496,43 @@ impl Calc<'_> {
                 ) {
                     match (left.as_ref(), right.as_ref()) {
                         (
-                            SparseVecExpr::ColRange { sheet, r1, col },
+                            SparseVecExpr::RangeLeaf {
+                                sheet,
+                                r1,
+                                c1,
+                                row_stride: true,
+                                col_stride,
+                            },
                             SparseVecExpr::Scalar(s),
                         ) => {
+                            let col = if *col_stride {
+                                *c1 + col_off as u32
+                            } else {
+                                *c1
+                            };
                             if let Some(cv) = self.eval_col_cmp_scalar_chunk(
-                                *sheet, *r1, *col, *op, s, false, base_off, n,
+                                *sheet, *r1, col, *op, s, false, base_off, n,
                             ) {
                                 return cv;
                             }
                         }
                         (
                             SparseVecExpr::Scalar(s),
-                            SparseVecExpr::ColRange { sheet, r1, col },
+                            SparseVecExpr::RangeLeaf {
+                                sheet,
+                                r1,
+                                c1,
+                                row_stride: true,
+                                col_stride,
+                            },
                         ) => {
+                            let col = if *col_stride {
+                                *c1 + col_off as u32
+                            } else {
+                                *c1
+                            };
                             if let Some(cv) = self.eval_col_cmp_scalar_chunk(
-                                *sheet, *r1, *col, *op, s, true, base_off, n,
+                                *sheet, *r1, col, *op, s, true, base_off, n,
                             ) {
                                 return cv;
                             }
@@ -1620,80 +2540,78 @@ impl Calc<'_> {
                         _ => {}
                     }
                 }
-                let lv = self.eval_sparse_chunk(left, base_off, n);
+                let lv = self.eval_sparse_chunk(left, col_off, base_off, n);
                 if self.requested.is_some() {
                     return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
                 }
-                let rv = self.eval_sparse_chunk(right, base_off, n);
+                let rv = self.eval_sparse_chunk(right, col_off, base_off, n);
                 if self.requested.is_some() {
                     return ChunkVal::Scalar(FValue::Error(ErrKind::Ref));
                 }
                 eval_chunk_binary(*op, lv, rv, n)
             }
+            SparseVecExpr::Func { kind, args } => {
+                self.eval_chunk_func(kind, args, col_off, base_off, n)
+            }
         }
     }
 
-    /// 256-row page-chunked streaming evaluator for conditional / expression `SUMPRODUCT`
-    /// (e.g. `=SUMPRODUCT((A2:A200000=E2)*(B2:B200000>100)*C2:C200000)` and `>=3` args)
-    /// avoiding full-column `Vec<FValue>` materialization regardless of fill density.
+    /// 256-row page-chunked streaming evaluator for conditional / expression / scalar-lifted / 2D
+    /// `SUMPRODUCT` (e.g. `=SUMPRODUCT((MONTH(A2:A200000)=1)*B2:B200000)` and
+    /// `=SUMPRODUCT(A2:D200000, E2:H200000)`) avoiding full-column/2D `Vec<FValue>` materialization.
     pub(super) fn try_chunked_sumproduct(&mut self, nodes: &[Node], si: usize) -> Option<FValue> {
         if nodes.is_empty() || self.requested.is_some() {
             return None;
         }
-        let (len, cols) = self.node_uncropped_dims(&nodes[0], si)?;
-        if cols != 1 || len <= 256 {
+        let (rows, cols) = self.node_uncropped_dims(&nodes[0], si)?;
+        let eligible =
+            (cols == 1 && rows > 256) || (cols > 1 && rows >= 16 && rows.saturating_mul(cols) > 256);
+        if !eligible {
             return None;
         }
         for node in nodes {
-            if self.node_uncropped_dims(node, si) != Some((len, 1)) {
+            if self.node_uncropped_dims(node, si) != Some((rows, cols)) {
                 return None;
             }
-            let (has_vec, has_row_seq) = self.sparse_vec_shape(node, si, len, false)?;
+            let (has_vec, has_row_seq) = self.sparse_vec_shape(node, si, rows, cols, false)?;
             if !has_vec || has_row_seq {
                 return None;
             }
         }
         let mut exprs = Vec::with_capacity(nodes.len());
-        let mut leaves = Vec::new();
+        let mut row_leaves: Vec<(usize, u32, u32, u32)> = Vec::new();
         for node in nodes {
-            let expr = self.build_sparse_vec_expr(node, si, len, false)?;
+            let expr = self.build_sparse_vec_expr(node, si, rows, cols, false)?;
             if sparse_expr_depth(&expr) > 32 {
                 return None;
             }
-            collect_col_leaves(&expr, &mut leaves);
+            collect_row_leaves(&expr, cols, &mut row_leaves);
             exprs.push(expr);
         }
         if self.requested.is_some() {
             return Some(FValue::Error(ErrKind::Ref));
         }
-        if leaves.is_empty() {
+        if row_leaves.is_empty() {
             return None;
         }
-        // Compute active prefix length so whole-column refs (`A:A`) skip trailing empty rows in O(1).
+        // Compute active prefix length so whole-column refs (`A:A`, `A:D`) skip trailing empty rows in O(1).
         let mut active_len = 0usize;
-        for &(sheet_idx, r1, col) in &leaves {
-            let max_r = self.col_max_row(sheet_idx, col);
-            if max_r >= r1 {
-                let leaf_active = ((max_r - r1) as usize + 1).min(len);
-                active_len = active_len.max(leaf_active);
-            }
-        }
-        let mut default_err: Option<ErrKind> = None;
-        let mut default_prod = 1.0f64;
-        for expr in &exprs {
-            match eval_sparse_empty(expr) {
-                FValue::Error(e) => {
-                    default_err = Some(e);
-                    break;
+        let mut total_leaf_cols = 0usize;
+        for &(sheet_idx, r1, c1, col_cnt) in &row_leaves {
+            total_leaf_cols = total_leaf_cols.saturating_add(col_cnt as usize);
+            for dc in 0..col_cnt {
+                let max_r = self.col_max_row(sheet_idx, c1 + dc);
+                if max_r >= r1 {
+                    let leaf_active = ((max_r - r1) as usize + 1).min(rows);
+                    active_len = active_len.max(leaf_active);
                 }
-                FValue::Number(x) => default_prod *= x,
-                _ => default_prod = 0.0,
             }
         }
 
-        // Align chunks to page boundaries of `leaves[0]` so every leaf with the same `r1 % 256`
-        // hits a single `Page` per chunk.
-        let lead_r1 = leaves[0].1;
+        // Align chunks to page boundaries of `row_leaves[0]` so every leaf with the same `r1 % 256`
+        // hits a single `Page` per chunk. Outer loop over 256-row chunks + inner loop over `0..cols`
+        // preserves exact row-major error ordering while keeping memory strictly O(256).
+        let lead_r1 = row_leaves[0].1;
         let mut off = 0usize;
         let mut chunk_idx = 0usize;
         let mut total = 0.0f64;
@@ -1706,163 +2624,194 @@ impl Calc<'_> {
             chunk_idx += 1;
             let page_rem = CHUNK_MAX - ((lead_r1 as usize + off) & (CHUNK_MAX - 1));
             let n = page_rem.min(active_len - off);
-            chunks.clear();
-            for expr in &exprs {
-                let cv = self.eval_sparse_chunk(expr, off, n);
-                if self.requested.is_some() {
-                    return Some(FValue::Error(ErrKind::Ref));
-                }
-                chunks.push(cv);
-            }
+            let mut chunk_err: Option<(usize, usize, ErrKind)> = None;
 
-            let has_mixed_or_err = chunks.iter().any(|c| {
-                matches!(c, ChunkVal::Mixed(_) | ChunkVal::Scalar(FValue::Error(_)))
-            });
-
-            if has_mixed_or_err {
-                for i in 0..n {
-                    let mut prod = 1.0f64;
-                    for c in &chunks {
-                        match c.sumproduct_cell_num(i) {
-                            Ok(v) => prod *= v,
-                            Err(e) => return Some(FValue::Error(e)),
-                        }
+            for col_off in 0..cols {
+                chunks.clear();
+                for expr in &exprs {
+                    let cv = self.eval_sparse_chunk(expr, col_off, off, n);
+                    if self.requested.is_some() {
+                        return Some(FValue::Error(ErrKind::Ref));
                     }
-                    total += prod;
+                    chunks.push(cv);
                 }
-            } else {
-                let mut any_zero_chunk = false;
-                let mut mask = chunk_valid_mask(n);
-                let mut scale = 1.0f64;
-                let mut num_arrays: Vec<&[f64; CHUNK_MAX]> = Vec::new();
-                for c in &chunks {
-                    match c {
-                        ChunkVal::AllEmpty | ChunkVal::BoolMask(_) => {
-                            any_zero_chunk = true;
+
+                let has_mixed_or_err = chunks.iter().any(|c| {
+                    matches!(c, ChunkVal::Mixed(_) | ChunkVal::Scalar(FValue::Error(_)))
+                });
+
+                if has_mixed_or_err {
+                    let row_limit = chunk_err.map_or(n, |(er, _, _)| er + 1);
+                    for i in 0..row_limit {
+                        let mut prod = 1.0f64;
+                        let mut row_err = None;
+                        for c in &chunks {
+                            match c.sumproduct_cell_num(i) {
+                                Ok(v) => prod *= v,
+                                Err(e) => {
+                                    row_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = row_err {
+                            if chunk_err.is_none_or(|(er, ec, _)| (i, col_off) < (er, ec)) {
+                                chunk_err = Some((i, col_off, e));
+                            }
                             break;
                         }
-                        ChunkVal::Scalar(v) => match v {
-                            FValue::Number(x) => {
-                                scale *= *x;
-                                if scale == 0.0 {
+                        if chunk_err.is_none() {
+                            total += prod;
+                        }
+                    }
+                } else if chunk_err.is_none() {
+                    let mut any_zero_chunk = false;
+                    let mut mask = chunk_valid_mask(n);
+                    let mut scale = 1.0f64;
+                    let mut num_arrays: Vec<&[f64; CHUNK_MAX]> = Vec::new();
+                    for c in &chunks {
+                        match c {
+                            ChunkVal::AllEmpty | ChunkVal::BoolMask(_) => {
+                                any_zero_chunk = true;
+                                break;
+                            }
+                            ChunkVal::Scalar(v) => match v {
+                                FValue::Number(x) => {
+                                    scale *= *x;
+                                    if scale == 0.0 {
+                                        any_zero_chunk = true;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    any_zero_chunk = true;
+                                    break;
+                                }
+                            },
+                            ChunkVal::ZeroOneMask(m) => {
+                                mask = mask_and(mask, *m);
+                                if mask_is_zero(mask) {
                                     any_zero_chunk = true;
                                     break;
                                 }
                             }
-                            _ => {
-                                any_zero_chunk = true;
-                                break;
+                            ChunkVal::NegZeroOneMask(m) => {
+                                mask = mask_and(mask, *m);
+                                scale = -scale;
+                                if mask_is_zero(mask) {
+                                    any_zero_chunk = true;
+                                    break;
+                                }
                             }
-                        },
-                        ChunkVal::ZeroOneMask(m) => {
-                            mask = mask_and(mask, *m);
-                            if mask_is_zero(mask) {
-                                any_zero_chunk = true;
-                                break;
+                            ChunkVal::AllNums(vals) => {
+                                num_arrays.push(vals);
                             }
-                        }
-                        ChunkVal::NegZeroOneMask(m) => {
-                            mask = mask_and(mask, *m);
-                            scale = -scale;
-                            if mask_is_zero(mask) {
-                                any_zero_chunk = true;
-                                break;
+                            ChunkVal::SparseNums { vals, present } => {
+                                mask = mask_and(mask, *present);
+                                if mask_is_zero(mask) {
+                                    any_zero_chunk = true;
+                                    break;
+                                }
+                                num_arrays.push(vals);
                             }
+                            ChunkVal::Mixed(_) => unreachable!(),
                         }
-                        ChunkVal::AllNums(vals) => {
-                            num_arrays.push(vals);
-                        }
-                        ChunkVal::SparseNums { vals, present } => {
-                            mask = mask_and(mask, *present);
-                            if mask_is_zero(mask) {
-                                any_zero_chunk = true;
-                                break;
-                            }
-                            num_arrays.push(vals);
-                        }
-                        ChunkVal::Mixed(_) => unreachable!(),
                     }
-                }
-                if !any_zero_chunk {
-                    match num_arrays.as_slice() {
-                        [] => {
-                            total += f64::from(mask_count(mask)) * scale;
-                        }
-                        [a] => {
-                            if scale == 1.0 {
-                                for w in 0..4 {
-                                    let mut bits = mask[w];
-                                    while bits != 0 {
-                                        let tz = bits.trailing_zeros() as usize;
-                                        bits &= bits - 1;
-                                        total += a[w * 64 + tz];
+                    if !any_zero_chunk {
+                        match num_arrays.as_slice() {
+                            [] => {
+                                total += f64::from(mask_count(mask)) * scale;
+                            }
+                            [a] => {
+                                if scale == 1.0 {
+                                    for w in 0..4 {
+                                        let mut bits = mask[w];
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            total += a[w * 64 + tz];
+                                        }
                                     }
-                                }
-                            } else {
-                                for w in 0..4 {
-                                    let mut bits = mask[w];
-                                    while bits != 0 {
-                                        let tz = bits.trailing_zeros() as usize;
-                                        bits &= bits - 1;
-                                        total += a[w * 64 + tz] * scale;
+                                } else {
+                                    for w in 0..4 {
+                                        let mut bits = mask[w];
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            total += a[w * 64 + tz] * scale;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        [a, b] => {
-                            if scale == 1.0 {
+                            [a, b] => {
+                                if scale == 1.0 {
+                                    for w in 0..4 {
+                                        let mut bits = mask[w];
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            let idx = w * 64 + tz;
+                                            total += a[idx] * b[idx];
+                                        }
+                                    }
+                                } else {
+                                    for w in 0..4 {
+                                        let mut bits = mask[w];
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            let idx = w * 64 + tz;
+                                            total += a[idx] * b[idx] * scale;
+                                        }
+                                    }
+                                }
+                            }
+                            many => {
                                 for w in 0..4 {
                                     let mut bits = mask[w];
                                     while bits != 0 {
                                         let tz = bits.trailing_zeros() as usize;
                                         bits &= bits - 1;
                                         let idx = w * 64 + tz;
-                                        total += a[idx] * b[idx];
+                                        let mut prod = scale;
+                                        for arr in many {
+                                            prod *= arr[idx];
+                                        }
+                                        total += prod;
                                     }
-                                }
-                            } else {
-                                for w in 0..4 {
-                                    let mut bits = mask[w];
-                                    while bits != 0 {
-                                        let tz = bits.trailing_zeros() as usize;
-                                        bits &= bits - 1;
-                                        let idx = w * 64 + tz;
-                                        total += a[idx] * b[idx] * scale;
-                                    }
-                                }
-                            }
-                        }
-                        many => {
-                            for w in 0..4 {
-                                let mut bits = mask[w];
-                                while bits != 0 {
-                                    let tz = bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    let idx = w * 64 + tz;
-                                    let mut prod = scale;
-                                    for arr in many {
-                                        prod *= arr[idx];
-                                    }
-                                    total += prod;
                                 }
                             }
                         }
                     }
                 }
+            }
+            if let Some((_, _, e)) = chunk_err {
+                return Some(FValue::Error(e));
             }
             off += n;
         }
 
-        let empty_tail = len - active_len;
+        let empty_tail = rows - active_len;
         if empty_tail > 0 {
-            if let Some(de) = default_err {
-                return Some(FValue::Error(de));
-            }
-            if default_prod != 0.0 {
-                total += default_prod * (empty_tail as f64);
+            for col_off in 0..cols {
+                let mut default_prod = 1.0f64;
+                for expr in &exprs {
+                    let v = self.eval_sparse_empty_at_col(expr, col_off);
+                    if self.requested.is_some() {
+                        return Some(FValue::Error(ErrKind::Ref));
+                    }
+                    match v {
+                        FValue::Error(e) => return Some(FValue::Error(e)),
+                        FValue::Number(x) => default_prod *= x,
+                        _ => default_prod = 0.0,
+                    }
+                }
+                if default_prod != 0.0 {
+                    total += default_prod * (empty_tail as f64);
+                }
             }
         }
-        self.range_reads += active_len.saturating_mul(leaves.len());
+        self.range_reads += active_len.saturating_mul(total_leaf_cols);
         Some(FValue::number(total))
     }
 
@@ -1878,7 +2827,7 @@ impl Calc<'_> {
             if self.node_uncropped_dims(node, si) != Some((len, 1)) {
                 return None;
             }
-            let (has_vec, has_row_seq) = self.sparse_vec_shape(node, si, len, false)?;
+            let (has_vec, has_row_seq) = self.sparse_vec_shape(node, si, len, 1, false)?;
             if !has_vec || has_row_seq {
                 return None;
             }
@@ -1886,7 +2835,7 @@ impl Calc<'_> {
         let mut exprs = Vec::with_capacity(nodes.len());
         let mut leaves = Vec::new();
         for node in nodes {
-            let expr = self.build_sparse_vec_expr(node, si, len, false)?;
+            let expr = self.build_sparse_vec_expr(node, si, len, 1, false)?;
             collect_col_leaves(&expr, &mut leaves);
             exprs.push(expr);
         }
@@ -1899,7 +2848,11 @@ impl Calc<'_> {
         let mut default_err: Option<ErrKind> = None;
         let mut default_prod = 1.0f64;
         for expr in &exprs {
-            match eval_sparse_empty(expr) {
+            let v = self.eval_sparse_empty_at_col(expr, 0);
+            if self.requested.is_some() {
+                return Some(FValue::Error(ErrKind::Ref));
+            }
+            match v {
                 FValue::Error(e) => {
                     default_err = Some(e);
                     break;
@@ -2055,6 +3008,218 @@ impl Calc<'_> {
         }
     }
 
+    /// 256-row chunked streaming `FILTER` predicate evaluator for dense (>25% occupancy),
+    /// default-TRUE (`<>`), or scalar-lifted predicates (`MONTH(...)`, `LEFT(...)`, `SEARCH(...)`),
+    /// collecting only matching row offsets (`Vec<u32>`) without materializing a full-column `Vec<FValue>`.
+    pub(super) fn try_chunked_filter_indices(
+        &mut self,
+        include_node: &Node,
+        rows: usize,
+        cols: usize,
+        si: usize,
+    ) -> Option<Result<Vec<u32>, ErrKind>> {
+        if rows <= 256 || self.requested.is_some() {
+            return None;
+        }
+        if self.node_uncropped_dims(include_node, si) != Some((rows, 1)) {
+            return None;
+        }
+        let (has_vec, has_row_seq) = self.sparse_vec_shape(include_node, si, rows, 1, true)?;
+        if !has_vec {
+            return None;
+        }
+        let expr = self.build_sparse_vec_expr(include_node, si, rows, 1, true)?;
+        if self.requested.is_some() {
+            return Some(Err(ErrKind::Ref));
+        }
+        if sparse_expr_depth(&expr) > 32 {
+            return None;
+        }
+        let mut leaves = Vec::new();
+        collect_col_leaves(&expr, &mut leaves);
+        let active_len = if has_row_seq || leaves.is_empty() {
+            rows
+        } else {
+            let mut active = 0usize;
+            for &(sheet_idx, r1, col) in &leaves {
+                let max_r = self.col_max_row(sheet_idx, col);
+                if max_r >= r1 {
+                    active = active.max(((max_r - r1) as usize + 1).min(rows));
+                }
+            }
+            active
+        };
+        let lead_r1 = leaves.first().map_or(0, |l| l.1);
+        let max_keep_rows = MAX_ARRAY_CELLS / cols.max(1);
+
+        let mut keep: Vec<u32> = Vec::new();
+        let mut overflowed = false;
+        let mut off = 0usize;
+        let mut chunk_idx = 0usize;
+
+        while off < active_len {
+            if (chunk_idx & 31) == 31 && self.check_abort() {
+                return None;
+            }
+            chunk_idx += 1;
+            let page_rem = CHUNK_MAX - ((lead_r1 as usize + off) & (CHUNK_MAX - 1));
+            let n = page_rem.min(active_len - off);
+            let cv = self.eval_sparse_chunk(&expr, 0, off, n);
+            if self.requested.is_some() {
+                return Some(Err(ErrKind::Ref));
+            }
+            match cv {
+                ChunkVal::AllEmpty => {}
+                ChunkVal::BoolMask(m)
+                | ChunkVal::ZeroOneMask(m)
+                | ChunkVal::NegZeroOneMask(m) => {
+                    if !overflowed {
+                        let cnt = mask_count(m) as usize;
+                        if keep.len().saturating_add(cnt) > max_keep_rows {
+                            overflowed = true;
+                            keep.clear();
+                        } else {
+                            for w in 0..4 {
+                                let mut bits = m[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    keep.push((off + w * 64 + tz) as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+                ChunkVal::AllNums(vals) => {
+                    if !overflowed {
+                        for (i, &v) in vals[..n].iter().enumerate() {
+                            if v != 0.0 {
+                                if keep.len() >= max_keep_rows {
+                                    overflowed = true;
+                                    keep.clear();
+                                    break;
+                                }
+                                keep.push((off + i) as u32);
+                            }
+                        }
+                    }
+                }
+                ChunkVal::SparseNums { vals, present } => {
+                    if !overflowed {
+                        'sparse: for w in 0..4 {
+                            let mut bits = present[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let idx = w * 64 + tz;
+                                if vals[idx] != 0.0 {
+                                    if keep.len() >= max_keep_rows {
+                                        overflowed = true;
+                                        keep.clear();
+                                        break 'sparse;
+                                    }
+                                    keep.push((off + idx) as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+                ChunkVal::Scalar(v) => match v.to_bool() {
+                    Err(e) => return Some(Err(e)),
+                    Ok(false) => {}
+                    Ok(true) => {
+                        if !overflowed {
+                            if keep.len().saturating_add(n) > max_keep_rows {
+                                overflowed = true;
+                                keep.clear();
+                            } else {
+                                keep.extend((off as u32)..((off + n) as u32));
+                            }
+                        }
+                    }
+                },
+                ChunkVal::Mixed(vec) => {
+                    for (i, v) in vec.iter().enumerate() {
+                        match v.to_bool() {
+                            Err(e) => return Some(Err(e)),
+                            Ok(true) => {
+                                if !overflowed {
+                                    if keep.len() >= max_keep_rows {
+                                        overflowed = true;
+                                        keep.clear();
+                                    } else {
+                                        keep.push((off + i) as u32);
+                                    }
+                                }
+                            }
+                            Ok(false) => {}
+                        }
+                    }
+                }
+            }
+            off += n;
+        }
+
+        let empty_tail = rows - active_len;
+        if empty_tail > 0 {
+            let def_v = self.eval_sparse_empty_at_col(&expr, 0);
+            if self.requested.is_some() {
+                return Some(Err(ErrKind::Ref));
+            }
+            match def_v.to_bool() {
+                Err(e) => return Some(Err(e)),
+                Ok(false) => {}
+                Ok(true) => {
+                    if overflowed || keep.len().saturating_add(empty_tail) > max_keep_rows {
+                        return Some(Err(ErrKind::Num));
+                    }
+                    keep.extend((active_len as u32)..(rows as u32));
+                }
+            }
+        }
+        if overflowed {
+            return Some(Err(ErrKind::Num));
+        }
+        self.range_reads += active_len.saturating_mul(leaves.len().max(1));
+        Some(Ok(keep))
+    }
+
+    fn materialize_filtered_rows(
+        &mut self,
+        source: usize,
+        first_row: u32,
+        first_col: u32,
+        cols: usize,
+        keep: &[u32],
+        if_empty: Option<&Node>,
+        si: usize,
+    ) -> FValue {
+        if keep.is_empty() {
+            return if_empty.map_or(FValue::Error(ErrKind::Calc), |fallback| {
+                self.eval_node(fallback, si)
+            });
+        }
+        let out_rows = keep.len();
+        let total = match checked_array_len(out_rows, cols, MAX_ARRAY_CELLS) {
+            Ok(n) => n,
+            Err(e) => return FValue::Error(e),
+        };
+        let mut out = Vec::with_capacity(total);
+        for &row in keep {
+            for col in 0..cols {
+                self.range_reads += 1;
+                out.push(
+                    self.cell_value(source, first_row + row, first_col + col as u32)
+                        .scalar(),
+                );
+                if self.requested.is_some() {
+                    return FValue::Error(ErrKind::Ref);
+                }
+            }
+        }
+        FValue::Array(std::sync::Arc::new(value::Array::new(out_rows, cols, out)))
+    }
+
     pub(super) fn filter_large_reference(
         &mut self,
         id: FuncId,
@@ -2079,36 +3244,36 @@ impl Calc<'_> {
             }
             return Some(match sparse_res {
                 Err(e) => FValue::Error(e),
-                Ok(keep) if keep.is_empty() => nodes
-                    .get(2)
-                    .map_or(FValue::Error(ErrKind::Calc), |fallback| {
-                        self.eval_node(fallback, si)
-                    }),
                 Ok(keep) => {
-                    let out_rows = keep.len();
-                    let total = match checked_array_len(out_rows, cols, MAX_ARRAY_CELLS) {
-                        Ok(n) => n,
-                        Err(e) => return Some(FValue::Error(e)),
-                    };
-                    let mut out = Vec::with_capacity(total);
-                    for row in keep {
-                        for col in 0..cols {
-                            self.range_reads += 1;
-                            out.push(
-                                self.cell_value(
-                                    source,
-                                    first_row + row as u32,
-                                    first_col + col as u32,
-                                )
-                                .scalar(),
-                            );
-                            if self.requested.is_some() {
-                                return Some(FValue::Error(ErrKind::Ref));
-                            }
-                        }
-                    }
-                    FValue::Array(std::sync::Arc::new(value::Array::new(out_rows, cols, out)))
+                    let keep_u32: Vec<u32> = keep.into_iter().map(|r| r as u32).collect();
+                    self.materialize_filtered_rows(
+                        source,
+                        first_row,
+                        first_col,
+                        cols,
+                        &keep_u32,
+                        nodes.get(2),
+                        si,
+                    )
                 }
+            });
+        }
+
+        if let Some(chunk_res) = self.try_chunked_filter_indices(&nodes[1], rows, cols, si) {
+            if self.requested.is_some() {
+                return Some(FValue::Error(ErrKind::Ref));
+            }
+            return Some(match chunk_res {
+                Err(e) => FValue::Error(e),
+                Ok(keep) => self.materialize_filtered_rows(
+                    source,
+                    first_row,
+                    first_col,
+                    cols,
+                    &keep,
+                    nodes.get(2),
+                    si,
+                ),
             });
         }
 

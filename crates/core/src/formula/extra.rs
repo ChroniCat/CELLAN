@@ -20,6 +20,28 @@ fn regex_option(args: &[Arg], i: usize) -> Result<i64, ErrKind> {
     }
 }
 
+fn arg_ref(args: &[Arg], i: usize) -> &FValue {
+    match args.get(i) {
+        Some(Arg::Val(v)) => v,
+        Some(Arg::Range { values, .. }) => values.first().unwrap_or(&FValue::Empty),
+        None => &FValue::Empty,
+    }
+}
+
+fn value_text_cow(v: &FValue) -> Result<std::borrow::Cow<'_, str>, ErrKind> {
+    match v {
+        FValue::Text(s) => Ok(std::borrow::Cow::Borrowed(s.as_ref())),
+        FValue::Empty => Ok(std::borrow::Cow::Borrowed("")),
+        FValue::Bool(b) => Ok(std::borrow::Cow::Borrowed(if *b { "TRUE" } else { "FALSE" })),
+        FValue::Error(e) => Err(*e),
+        other => other.to_text().map(std::borrow::Cow::Owned),
+    }
+}
+
+fn text_cow(args: &[Arg], i: usize) -> Result<std::borrow::Cow<'_, str>, ErrKind> {
+    value_text_cow(arg_ref(args, i))
+}
+
 /// 双参数分布的统一入口：Excel 的 cumulative 是第三个参数
 fn cum(args: &[Arg], i: usize) -> Result<bool, ErrKind> {
     match args.get(i) {
@@ -3987,13 +4009,13 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ 正则（Excel 365 全可选参数）
         "REGEXTEST" => r(|| {
-            let subject = text(args, 0)?;
-            let pattern = regex::compile(&text(args, 1)?, regex_option(args, 2)? == 1)?;
+            let subject = text_cow(args, 0)?;
+            let pattern = regex::compile(&text_cow(args, 1)?, regex_option(args, 2)? == 1)?;
             Ok(FValue::Bool(pattern.matches(&subject)?.next()?))
         }),
         "REGEXEXTRACT" => r(|| {
-            let subject = text(args, 0)?;
-            let pattern = regex::compile(&text(args, 1)?, regex_option(args, 3)? == 1)?;
+            let subject = text_cow(args, 0)?;
+            let pattern = regex::compile(&text_cow(args, 1)?, regex_option(args, 3)? == 1)?;
             let mut matches = pattern.matches(&subject)?;
             let mode = regex_option(args, 2)?;
             if !(0..=2).contains(&mode) {
@@ -4027,11 +4049,18 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
         }),
         "REGEXREPLACE" => r(|| {
-            let subject = text(args, 0)?;
-            let pattern = regex::compile(&text(args, 1)?, regex_option(args, 4)? == 1)?;
-            let replacement = text(args, 2)?;
-            let result = pattern.matches(&subject)?.replace(&replacement, regex_option(args, 3)?)?;
-            Ok(FValue::Text(crate::model::CellText::from_interned_owned(result)))
+            let subject_val = arg_ref(args, 0);
+            let subject = value_text_cow(subject_val)?;
+            let pattern = regex::compile(&text_cow(args, 1)?, regex_option(args, 4)? == 1)?;
+            let replacement = text_cow(args, 2)?;
+            let result = match pattern.matches(&subject)?.replace(&replacement, regex_option(args, 3)?)? {
+                Some(replaced) => replaced,
+                None => match subject_val {
+                    FValue::Text(s) => crate::model::CellText::from(Arc::clone(s)),
+                    _ => crate::model::CellText::from_interned(subject.as_ref()),
+                },
+            };
+            Ok(FValue::Text(result))
         }),
 
         // ============================ DBCS 双字节文本函数（中文财务常用）

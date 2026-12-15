@@ -1107,30 +1107,37 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-/// Estimate calculation workload across a sample of formulas so heavy range/criteria/lookup
-/// batches (e.g. 500 `SUMIFS` on 200k rows) parallelize without hurting tiny scalar edits.
-fn estimate_workload(wb: &Workbook, keys: &[CellKey], pending: usize) -> usize {
+/// Estimate calculation workload across a sample of pending formulas so heavy
+/// range/criteria/lookup/dynamic-array batches parallelize without hurting tiny scalar edits.
+fn estimate_workload(wb: &Workbook, keys: &[CellKey], pending_slots: Option<&[usize]>) -> usize {
+    let pending = pending_slots.map_or(keys.len(), <[usize]>::len);
     if pending < HEAVY_FORMULAS_FLOOR {
         return 0;
     }
     if pending >= MIN_WEIGHTED_WORK {
         return pending;
     }
-    let samples = keys.len().min(16);
-    let stride = (keys.len() / samples).max(1);
+    let samples = pending.min(16);
+    let stride = (pending / samples).max(1);
     let mut weight_sum = 0usize;
     for i in 0..samples {
-        let (si, r, c) = keys[(i * stride) % keys.len()];
-        let heavy = wb
+        let slot = match pending_slots {
+            Some(ps) => ps[(i * stride) % ps.len()],
+            None => (i * stride) % keys.len(),
+        };
+        let (si, r, c) = keys[slot];
+        let weight = wb
             .sheet(si)
             .formula_ref_of(r, c)
-            .is_some_and(|fr| {
+            .map_or(1, |fr| {
                 let raw: &str = match fr {
                     crate::store::FormulaRef::Arc(a) => a.as_ref(),
-                    crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+                    crate::store::FormulaRef::Shared { template, .. } => {
+                        template.master_arc().as_ref()
+                    }
                 };
                 let b = raw.as_bytes();
-                b.contains(&b':')
+                let heavy = b.contains(&b':')
                     || b.windows(5).any(|w| {
                         w.eq_ignore_ascii_case(b"SUMIF")
                             || w.eq_ignore_ascii_case(b"COUNT")
@@ -1141,9 +1148,20 @@ fn estimate_workload(wb: &Workbook, keys: &[CellKey], pending: usize) -> usize {
                             || w.eq_ignore_ascii_case(b"MAXIF")
                             || w.eq_ignore_ascii_case(b"FILTE")
                             || w.eq_ignore_ascii_case(b"MMULT")
-                    })
+                            || w.eq_ignore_ascii_case(b"UNIQU")
+                    });
+                if heavy {
+                    16
+                } else if b
+                    .windows(5)
+                    .any(|w| w.eq_ignore_ascii_case(b"TEXTS") || w.eq_ignore_ascii_case(b"SEQUE"))
+                {
+                    4
+                } else {
+                    1
+                }
             });
-        weight_sum += if heavy { 16 } else { 1 };
+        weight_sum += weight;
     }
     if pending < MIN_FORMULAS_FLOOR && weight_sum < samples * 16 {
         // Below the general floor only an all-heavy sample justifies waking the pool.
@@ -1410,8 +1428,12 @@ fn evaluate_with_workers<'a>(
     done: Option<&AtomicUsize>,
     workers: usize,
 ) -> Option<Batch> {
-    let pending = initial.as_ref().map_or(keys.len(), |b| b.pending.len());
-    if workers < 2 || cancelled(cancel) || estimate_workload(wb, keys, pending) < MIN_WEIGHTED_WORK {
+    let pending_slots = initial.as_ref().map(|b| b.pending.as_slice());
+    let pending = pending_slots.map_or(keys.len(), <[usize]>::len);
+    if workers < 2
+        || cancelled(cancel)
+        || estimate_workload(wb, keys, pending_slots) < MIN_WEIGHTED_WORK
+    {
         return initial;
     }
     // The 32-sample pre-screen costs O(1) regardless of batch size, while a large unschedulable
@@ -1563,7 +1585,7 @@ fn evaluate_with_workers<'a>(
                         compiled::eval_projected_scalar(node, dr, dc, &mut |_, rr, cc| {
                             for &in_slot in inputs {
                                 if in_slot < n_real && keys[in_slot] == (si, rr, cc) {
-                                    return pvals.get_by_slot(in_slot).cloned();
+                                    return pvals.get_by_slot(in_slot).map(FValue::scalar);
                                 }
                             }
                             match wb.sheets[si].get_view(rr, cc) {
@@ -1586,10 +1608,10 @@ fn evaluate_with_workers<'a>(
                                     if !super::callable_cache_candidate(v.as_ref()) {
                                         Some(super::to_fvalue(v.as_ref()))
                                     } else {
-                                        pvals.get((si, rr, cc)).cloned()
+                                        pvals.get((si, rr, cc)).map(FValue::scalar)
                                     }
                                 }
-                                Some(_) => pvals.get((si, rr, cc)).cloned(),
+                                Some(_) => pvals.get((si, rr, cc)).map(FValue::scalar),
                             }
                         })
                     }
@@ -1607,7 +1629,7 @@ fn evaluate_with_workers<'a>(
                             };
                             for &in_slot in inputs {
                                 if in_slot < n_real && keys[in_slot] == (target_si, rr, cc) {
-                                    return pvals.get_by_slot(in_slot).cloned();
+                                    return pvals.get_by_slot(in_slot).map(FValue::scalar);
                                 }
                             }
                             match wb.sheets[target_si].get_view(rr, cc) {
@@ -1632,10 +1654,10 @@ fn evaluate_with_workers<'a>(
                                     if !super::callable_cache_candidate(v.as_ref()) {
                                         Some(super::to_fvalue(v.as_ref()))
                                     } else {
-                                        pvals.get((target_si, rr, cc)).cloned()
+                                        pvals.get((target_si, rr, cc)).map(FValue::scalar)
                                     }
                                 }
-                                Some(_) => pvals.get((target_si, rr, cc)).cloned(),
+                                Some(_) => pvals.get((target_si, rr, cc)).map(FValue::scalar),
                             }
                         })
                     }
@@ -1661,10 +1683,11 @@ fn evaluate_with_workers<'a>(
                     }
                 }
                 let v = calc.cell_value_inner(si, r, c, true);
-                if calc.requested.is_some() || matches!(v, FValue::Array(_) | FValue::Lambda(_)) {
+                if calc.aborted || calc.requested.is_some() || matches!(v, FValue::Lambda(_)) {
                     calc.reset_partial((si, r, c));
                     continue;
                 }
+                calc.trim_memo_if_large();
                 v
             };
 
@@ -1871,7 +1894,6 @@ mod tests {
         assert_eq!(
             pending,
             [
-                (0, 0, 3),
                 (0, 1, 3),
                 (0, 2, 3),
                 (0, 2, 9),
@@ -1879,6 +1901,9 @@ mod tests {
                 (0, 4, 3),
             ]
         );
+        // Dynamic array `=SEQUENCE(1,2,3)` at (0, 0, 3) is preserved directly by workers without serial recomputation.
+        let seq_slot = keys.binary_search(&(0, 0, 3)).unwrap();
+        assert!(matches!(batch.values[seq_slot].3, FValue::Array(_)));
         assert_eq!(progress.load(Ordering::Relaxed), keys.len() - pending.len());
         // Both sides of the comparison belong to one calculation, including NOW/TODAY.
         let mut serial = Calc::new_worker(&wb, ctx, None, None);
@@ -2089,6 +2114,549 @@ mod tests {
                 batch.values[i].3,
                 serial.cell_value(s, r, c),
                 "mismatch at ({s},{r},{c})"
+            );
+        }
+    }
+
+    fn build_dynamic_array_parity_workbook() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Src".into();
+        wb.sheets.push(Sheet::new("Dyn"));
+        wb.sheets.push(Sheet::new("Down"));
+
+        // Populate Src:
+        // col 0 (A): group key ("G0".."G19", 200 rows -> 10 rows per group)
+        // col 1 (B): numeric value (1..=200)
+        // col 2 (C): value with intentional blanks on rows % 7 == 0 (tests Empty -> 0.0 inside arrays)
+        // col 3 (D): unique lookup key ("K000".."K199")
+        // col 4 (E): val1
+        // col 5 (F): val2
+        // col 6 (G): val3
+        // col 7 (H): val4
+        // col 8 (I): CSV text ("a,b,c" or single token "solo" on rows % 5 == 0 -> 1x1 TEXTSPLIT)
+        {
+            let src = wb.sheet_mut(0);
+            for r in 0..200u32 {
+                src.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Text(format!("G{}", r % 20).into()),
+                        formula: None,
+                    },
+                );
+                src.set(
+                    r,
+                    1,
+                    Cell {
+                        value: Value::Number((r + 1) as f64),
+                        formula: None,
+                    },
+                );
+                if r % 7 != 0 {
+                    src.set(
+                        r,
+                        2,
+                        Cell {
+                            value: Value::Number(((r + 1) * 10) as f64),
+                            formula: None,
+                        },
+                    );
+                }
+                src.set(
+                    r,
+                    3,
+                    Cell {
+                        value: Value::Text(format!("K{r:03}").into()),
+                        formula: None,
+                    },
+                );
+                for j in 0..4u32 {
+                    src.set(
+                        r,
+                        4 + j,
+                        Cell {
+                            value: Value::Number((r * 10 + j + 1) as f64),
+                            formula: None,
+                        },
+                    );
+                }
+                let csv = if r % 5 == 0 {
+                    format!("SOLO_{r}")
+                } else {
+                    format!("P{r},Q{r},R{r}")
+                };
+                src.set(
+                    r,
+                    8,
+                    Cell {
+                        value: Value::Text(csv.into()),
+                        formula: None,
+                    },
+                );
+            }
+            // Extra 1x1 FILTER/UNIQUE target row at row 200
+            src.set(
+                200,
+                0,
+                Cell {
+                    value: Value::Text("ONLY_ONE".into()),
+                    formula: None,
+                },
+            );
+            src.set(
+                200,
+                1,
+                Cell {
+                    value: Value::Number(777.0),
+                    formula: None,
+                },
+            );
+        }
+
+        // Populate Dyn (sheet 1) with 600+ dynamic array formulas spanning FILTER, UNIQUE,
+        // TEXTSPLIT, multi-col XLOOKUP, <=16-cell array formulas, CSE, and #SPILL! collisions:
+        {
+            let dyn_sh = wb.sheet_mut(1);
+            // 1) 120x multi-col XLOOKUP (1x4 spills at cols 0..=3, rows 0..120)
+            //    + downstream scalar anchor reader at col 5 (`=A{r}*10`)
+            //    + downstream spill-ref consumer at col 6 (`=SUM(A{r}#)`)
+            for r in 0..120u32 {
+                let row1 = r + 1;
+                let key = format!("K{:03}", r % 200);
+                set_formula(
+                    dyn_sh,
+                    r,
+                    0,
+                    &format!("=XLOOKUP(\"{key}\",Src!$D$1:$D$200,Src!$E$1:$H$200)"),
+                    FValue::Empty,
+                );
+                set_formula(dyn_sh, r, 5, &format!("=A{row1}*10"), FValue::Empty);
+                set_formula(dyn_sh, r, 6, &format!("=SUM(A{row1}#)"), FValue::Empty);
+            }
+            // 2) 120x TEXTSPLIT (rows 0..120, cols 8..=10; every 5th row is a 1x1 array!)
+            //    + downstream anchor reader at col 12 (`=LEN(I{r})`)
+            for r in 0..120u32 {
+                let row1 = r + 1;
+                set_formula(
+                    dyn_sh,
+                    r,
+                    8,
+                    &format!("=TEXTSPLIT(Src!I{row1},\",\")"),
+                    FValue::Empty,
+                );
+                set_formula(dyn_sh, r, 12, &format!("=LEN(I{row1})"), FValue::Empty);
+            }
+            // 3) 120x <=16-cell array formulas (`=Src!E{r}:H{r}*2`, 1x4 spills at cols 14..=17)
+            //    + downstream anchor reader at col 19 (`=O{r}+1`)
+            for r in 0..120u32 {
+                let row1 = r + 1;
+                set_formula(
+                    dyn_sh,
+                    r,
+                    14,
+                    &format!("=Src!E{row1}:H{row1}*2"),
+                    FValue::Empty,
+                );
+                set_formula(dyn_sh, r, 19, &format!("=O{row1}+1"), FValue::Empty);
+            }
+            // 4) 40x FILTER (vertical spills of 10 rows x 2 cols or 1x2 when ONLY_ONE, spaced 12 rows apart at cols 21..=22)
+            //    Includes blank column C -> verifies Empty -> 0.0 inside worker-computed arrays!
+            for i in 0..40u32 {
+                let r = i * 12;
+                let row1 = r + 1;
+                let formula = if i % 4 == 0 {
+                    "=FILTER(Src!$B$1:$C$201,Src!$A$1:$A$201=\"ONLY_ONE\")".to_string()
+                } else if i % 4 == 1 {
+                    "=FILTER(Src!$B$1:$C$201,Src!$A$1:$A$201=\"MISSING\",\"NONE\")".to_string()
+                } else {
+                    format!(
+                        "=FILTER(Src!$B$1:$C$201,Src!$A$1:$A$201=\"G{}\")",
+                        i % 20
+                    )
+                };
+                set_formula(dyn_sh, r, 21, &formula, FValue::Empty);
+                // Downstream anchor reader on col 24 and spill-ref SUM on col 25
+                set_formula(dyn_sh, r, 24, &format!("=V{row1}"), FValue::Empty);
+                set_formula(dyn_sh, r, 25, &format!("=SUM(V{row1}#)"), FValue::Empty);
+            }
+            // 5) 20x UNIQUE (spaced 25 rows apart at col 27) — includes 1x1 and multi-row UNIQUE
+            for i in 0..20u32 {
+                let r = i * 25;
+                let row1 = r + 1;
+                let formula = if i % 2 == 0 {
+                    "=UNIQUE(Src!$A$1:$A$20)".to_string()
+                } else {
+                    "=UNIQUE(Src!$A$201:$A$201)".to_string()
+                };
+                set_formula(dyn_sh, r, 27, &formula, FValue::Empty);
+                set_formula(dyn_sh, r, 29, &format!("=COUNTA(AB{row1}#)"), FValue::Empty);
+            }
+            // 6) Static #SPILL! obstruction at (600, 0) blocked by literal at (601, 0)
+            set_formula(dyn_sh, 600, 0, "=SEQUENCE(3,1,10)", FValue::Empty);
+            dyn_sh.set(
+                601,
+                0,
+                Cell {
+                    value: Value::Number(999.0),
+                    formula: None,
+                },
+            );
+            set_formula(dyn_sh, 600, 2, "=A601", FValue::Empty);
+            set_formula(dyn_sh, 600, 3, "=SUM(A601#)", FValue::Empty);
+
+            // 7) Dynamic-vs-dynamic #SPILL! collision:
+            //    B611 (row=610, col=1) = SEQUENCE(3,1,100) spills B611:B613
+            //    A612 (row=611, col=0) = SEQUENCE(1,3,200) wants A612:C612 -> collides at B612!
+            set_formula(dyn_sh, 610, 1, "=SEQUENCE(3,1,100)", FValue::Empty);
+            set_formula(dyn_sh, 611, 0, "=SEQUENCE(1,3,200)", FValue::Empty);
+
+            // 8) Legacy CSE fixed array (3x1 at rows 620..=622, col 0) alongside dynamic arrays
+            set_formula(dyn_sh, 620, 0, "=SEQUENCE(5,1,50)", FValue::Empty);
+            dyn_sh
+                .arrays
+                .push((crate::CellRef::new(620, 0), (620, 0, 622, 0)));
+            set_formula(dyn_sh, 620, 2, "=SUM(A621:A623)", FValue::Empty);
+        }
+
+        // Sheet 2 (Down): cross-sheet consumers reading anchors and spill tails
+        {
+            let down = wb.sheet_mut(2);
+            for r in 0..120u32 {
+                let row1 = r + 1;
+                set_formula(
+                    down,
+                    r,
+                    0,
+                    &format!("=Dyn!A{row1}+Dyn!D{row1}+Dyn!O{row1}+Dyn!R{row1}"),
+                    FValue::Empty,
+                );
+            }
+        }
+        wb
+    }
+
+    /// Reference pure-serial recalculation oracle (zero parallel scheduler involvement).
+    fn recalc_serial_oracle(wb: &mut Workbook) {
+        let mut formulas: Vec<CellKey> = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .flat_map(|(si, sh)| sh.formula_cells().map(move |(k, _)| (si, k.row, k.col)))
+            .collect();
+        formulas.sort_unstable();
+        for sh in &mut wb.sheets {
+            sh.spill_shapes.clear();
+            let old: Vec<_> = sh.spilled.drain().collect();
+            for k in old {
+                sh.set(k.row, k.col, Cell::default());
+            }
+        }
+        for _ in 0..16 {
+            let before: BTreeMap<CellKey, Value> = wb
+                .sheets
+                .iter()
+                .enumerate()
+                .flat_map(|(si, sh)| {
+                    sh.spilled
+                        .iter()
+                        .map(move |k| ((si, k.row, k.col), sh.value(k.row, k.col)))
+                })
+                .collect();
+            let results: Vec<(usize, u32, u32, FValue)> = {
+                let mut calc = Calc::new(wb);
+                formulas
+                    .iter()
+                    .map(|&(si, r, c)| (si, r, c, calc.cell_value(si, r, c)))
+                    .collect()
+            };
+            for sh in &mut wb.sheets {
+                sh.spill_shapes.clear();
+                let old: Vec<_> = sh.spilled.drain().collect();
+                for k in old {
+                    sh.set(k.row, k.col, Cell::default());
+                }
+            }
+            super::super::write_back(wb, results);
+            let after: BTreeMap<CellKey, Value> = wb
+                .sheets
+                .iter()
+                .enumerate()
+                .flat_map(|(si, sh)| {
+                    sh.spilled
+                        .iter()
+                        .map(move |k| ((si, k.row, k.col), sh.value(k.row, k.col)))
+                })
+                .collect();
+            if before == after {
+                break;
+            }
+        }
+    }
+
+    fn assert_workbooks_calc_equal(actual: &Workbook, expected: &Workbook, ctx: &str) {
+        assert_eq!(actual.sheets.len(), expected.sheets.len(), "{ctx}");
+        for si in 0..actual.sheets.len() {
+            assert_eq!(
+                actual.sheets[si].spill_shapes, expected.sheets[si].spill_shapes,
+                "{ctx} sheet {si} spill_shapes mismatch"
+            );
+            assert_eq!(
+                actual.sheets[si].spilled, expected.sheets[si].spilled,
+                "{ctx} sheet {si} spilled set mismatch"
+            );
+            let mut coords: Vec<(u32, u32)> = actual.sheets[si]
+                .iter_views()
+                .map(|(k, _)| (k.row, k.col))
+                .chain(expected.sheets[si].iter_views().map(|(k, _)| (k.row, k.col)))
+                .collect();
+            coords.sort_unstable();
+            coords.dedup();
+            for (r, c) in coords {
+                assert_eq!(
+                    actual.sheets[si].value(r, c),
+                    expected.sheets[si].value(r, c),
+                    "{ctx} sheet {si} cell ({r},{c}) mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_dynamic_arrays_adopt_worker_results_without_serial_recomputation() {
+        let mut wb = build_dynamic_array_parity_workbook();
+        let mut keys: Vec<CellKey> = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .flat_map(|(si, sh)| sh.formula_cells().map(move |(k, _)| (si, k.row, k.col)))
+            .collect();
+        keys.sort_unstable();
+
+        // 1. Direct `evaluate_with_workers` check: all dynamic array formulas (FILTER, UNIQUE,
+        //    TEXTSPLIT, multi-col XLOOKUP, <=16-cell arrays, CSE, statically blocked #SPILL!)
+        //    and scalar anchor consumers must complete in workers with ZERO pending array slots.
+        let progress = AtomicUsize::new(0);
+        let ctx = EvalCtx::from_workbook(&wb);
+        let batch =
+            evaluate_with_workers(&wb, &keys, None, None, None, ctx, None, Some(&progress), 4)
+                .unwrap();
+        let pending_set: HashSet<CellKey> = batch.pending.iter().map(|&i| keys[i]).collect();
+        assert_eq!(
+            progress.load(Ordering::Relaxed),
+            keys.len() - batch.pending.len()
+        );
+
+        let mut serial = Calc::new_worker(&wb, ctx, None, None);
+        let mut parallel_array_count = 0usize;
+        for (slot, &(si, r, c)) in keys.iter().enumerate() {
+            let src = wb.sheet(si).formula_of(r, c).unwrap();
+            if !src.contains('#') {
+                assert!(
+                    !pending_set.contains(&(si, r, c)),
+                    "non-spill-ref formula at ({si},{r},{c}) `{src}` should complete in parallel"
+                );
+                let expected = serial.cell_value(si, r, c);
+                assert_eq!(
+                    batch.values[slot].3, expected,
+                    "parallel vs serial mismatch at ({si},{r},{c}) `{src}`"
+                );
+                if matches!(batch.values[slot].3, FValue::Array(_)) {
+                    parallel_array_count += 1;
+                }
+            }
+        }
+        drop(serial);
+        assert!(
+            parallel_array_count >= 400,
+            "expected >=400 worker-computed FValue::Array results, got {parallel_array_count}"
+        );
+
+        // 2. Full `recalc_all_force` parity vs serial oracle + zero serial array recomputation.
+        let mut oracle = wb.clone();
+        recalc_serial_oracle(&mut oracle);
+
+        super::super::reset_test_sched_array_stats();
+        recalc_all_force(&mut wb);
+        let (adopted_arrays, _pending_evals, pending_serial_arrays) =
+            super::super::test_sched_array_stats();
+
+        assert_workbooks_calc_equal(&wb, &oracle, "full recalc_all_force");
+        if pool::max_workers() >= 2 {
+            assert!(
+                adopted_arrays >= 400,
+                "recalc_all_force should adopt worker-computed arrays, got {adopted_arrays}"
+            );
+            assert_eq!(
+                pending_serial_arrays, 0,
+                "recalc_all_force must not serially recompute worker-computed arrays"
+            );
+        }
+        // Spot-check Empty -> 0.0 inside FILTER array (Src!C1 was blank since 0 % 7 == 0)
+        // Row 24 (i=2) filters G2 -> Src row 2 has C3 = 30; row 36 (i=3) filters G3 -> Src row 63 (63%7==0) is blank -> 0.0!
+        assert_eq!(wb.sheet(1).value(600, 0), Value::Error(super::super::ErrKind::Spill));
+        assert_eq!(wb.sheet(1).value(600, 2), Value::Error(super::super::ErrKind::Spill));
+        assert_eq!(wb.sheet(1).value(600, 3), Value::Error(super::super::ErrKind::Spill));
+        assert_eq!(wb.sheet(1).value(610, 1), Value::Number(100.0));
+        assert_eq!(wb.sheet(1).value(611, 1), Value::Number(101.0));
+        assert_eq!(wb.sheet(1).value(611, 0), Value::Error(super::super::ErrKind::Spill));
+        assert_eq!(wb.sheet(1).value(620, 2), Value::Number(153.0));
+    }
+
+    #[test]
+    fn parallel_dynamic_arrays_incremental_dirty_and_cancel_preserve_semantics() {
+        let mut wb = build_dynamic_array_parity_workbook();
+        recalc_all_force(&mut wb);
+        let deps = Deps::build_after_recalc(&wb);
+
+        // Edit multiple source rows affecting FILTER, UNIQUE, TEXTSPLIT, multi-col XLOOKUP,
+        // <=16-cell array formulas, anchor consumers, tail consumers, and A1# spill refs.
+        let mut seeds = Vec::new();
+        for r in 0..40u32 {
+            wb.sheet_mut(0).set(
+                r,
+                4,
+                Cell {
+                    value: Value::Number(9000.0 + r as f64),
+                    formula: None,
+                },
+            );
+            seeds.push((0, r, 4));
+            wb.sheet_mut(0).set(
+                r,
+                8,
+                Cell {
+                    value: Value::Text(if r % 2 == 0 {
+                        format!("X{r},Y{r}")
+                    } else {
+                        format!("ONE_{r}")
+                    }
+                    .into()),
+                    formula: None,
+                },
+            );
+            seeds.push((0, r, 8));
+        }
+        // Change Src!A1 from "G0" to "ONLY_ONE" -> causes FILTER("ONLY_ONE") to grow from 1x2 to 2x2
+        // and UNIQUE to reflect updated keys!
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("ONLY_ONE".into()),
+                formula: None,
+            },
+        );
+        seeds.push((0, 0, 0));
+
+        // 1. Cancellation check before mutation: cancelled dirty recalc leaves snapshot unchanged.
+        let mut wb_cancel = wb.clone();
+        let cancel_flag = AtomicBool::new(true);
+        assert!(!super::super::recalc_dirty_cancelable(
+            &mut wb_cancel,
+            &deps,
+            &seeds,
+            &cancel_flag
+        ));
+        assert_eq!(wb_cancel.sheet(1).value(0, 0), wb.sheet(1).value(0, 0));
+
+        // 2. Full incremental dirty recalc vs fresh serial oracle.
+        let mut oracle = wb.clone();
+        recalc_all_force(&mut oracle);
+
+        super::super::reset_test_sched_array_stats();
+        let evaluated = recalc_dirty(&mut wb, &deps, &seeds);
+        let (adopted_arrays, _pending_evals, pending_serial_arrays) =
+            super::super::test_sched_array_stats();
+
+        assert!(evaluated > 0);
+        assert_workbooks_calc_equal(&wb, &oracle, "incremental recalc_dirty");
+        if pool::max_workers() >= 2 {
+            assert!(
+                adopted_arrays >= 100,
+                "recalc_dirty should adopt parallel worker-computed arrays, got {adopted_arrays}"
+            );
+            assert_eq!(
+                pending_serial_arrays, 0,
+                "recalc_dirty must not serially recompute worker-computed arrays"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_large_scalar_and_pending_array_handoff_runs_parallel_once() {
+        // Exercises the full `scalar_batch` (>=4096 formulas) -> `dependency_batch` handoff:
+        // 4,200 independent scalars solved by `scalar_batch`, plus 160 `<=16`-cell array formulas
+        // and 160 multi-col `XLOOKUP`s left in `pending` that `estimate_workload` must sample
+        // from `initial.pending` (not the already-solved scalars) and evaluate 1x in parallel.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets.push(Sheet::new("Calc"));
+        {
+            let data = wb.sheet_mut(0);
+            for r in 0..4_200u32 {
+                data.set(r, 0, Cell { value: Value::Number((r + 1) as f64), formula: None });
+            }
+            for r in 0..160u32 {
+                data.set(
+                    r,
+                    1,
+                    Cell {
+                        value: Value::Text(format!("ID{r:03}").into()),
+                        formula: None,
+                    },
+                );
+                for j in 0..4u32 {
+                    data.set(
+                        r,
+                        2 + j,
+                        Cell {
+                            value: Value::Number((r * 10 + j + 1) as f64),
+                            formula: None,
+                        },
+                    );
+                }
+            }
+        }
+        {
+            let sh = wb.sheet_mut(1);
+            for r in 0..4_200u32 {
+                let row1 = r + 1;
+                set_formula(sh, r, 0, &format!("=Data!A{row1}*3"), FValue::Empty);
+            }
+            for r in 0..160u32 {
+                let row1 = r + 1;
+                // <=16-cell array formula: skipped by scalar_batch, solved once in dependency_batch.
+                set_formula(sh, r, 2, &format!("=Data!C{row1}:F{row1}*2"), FValue::Empty);
+                // Multi-col XLOOKUP (1x4): skipped by scalar_batch, solved once in dependency_batch.
+                set_formula(
+                    sh,
+                    r,
+                    8,
+                    &format!("=XLOOKUP(\"ID{r:03}\",Data!$B$1:$B$160,Data!$C$1:$F$160)"),
+                    FValue::Empty,
+                );
+                // Downstream scalar consumer of the XLOOKUP anchor cell.
+                set_formula(sh, r, 13, &format!("=I{row1}+C{row1}"), FValue::Empty);
+            }
+        }
+        let mut oracle = wb.clone();
+        recalc_serial_oracle(&mut oracle);
+
+        super::super::reset_test_sched_array_stats();
+        recalc_all_force(&mut wb);
+        let (adopted_arrays, _pending_evals, pending_serial_arrays) =
+            super::super::test_sched_array_stats();
+
+        assert_workbooks_calc_equal(&wb, &oracle, "mixed scalar_batch + dependency_batch handoff");
+        if pool::max_workers() >= 2 {
+            assert_eq!(
+                adopted_arrays, 320,
+                "all 320 array formulas (160 <=16-cell + 160 XLOOKUP) must be adopted from parallel workers"
+            );
+            assert_eq!(
+                pending_serial_arrays, 0,
+                "zero dynamic arrays should fall back to serial evaluation"
             );
         }
     }

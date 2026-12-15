@@ -167,20 +167,30 @@ pub(crate) fn decide_chrome_sync(
     }
 }
 
-/// 计算 Phase 6 空闲休眠重绘周期（无后台任务、无蚂蚁线动画且未连入协作房间时返回 `None` 实现 0Hz 休眠）。
+/// 计算 Phase 6 空闲休眠重绘周期：
+/// - `busy_ui`（有未完成后台任务/重算/IO）：120ms；
+/// - `ants_animating`（选区复制蚂蚁线动画 20s 内）：166ms；
+/// - `collab_deadline`（协作会话中存在时间敏感待处理状态，如可排空 outbox、故障转移重试时刻、
+///   编辑持锁 8s 续期、访客未确认 5s 宽限计时、委托保存 8s 超时）：与前者取最小精确延迟；
+/// - 其余场景（含完全静置、已收敛的协作 Host/Guest 活动或后台标签）返回 `None` 实现 0Hz 休眠，
+///   由 `EvtTx` / `HostHeartbeat` / `SessionMonitor` 到达事件主动唤醒。
 pub(crate) fn compute_idle_repaint_interval(
     busy_ui: bool,
     ants_animating: bool,
-    has_net: bool,
+    collab_deadline: Option<Duration>,
 ) -> Option<Duration> {
-    if busy_ui {
+    let base = if busy_ui {
         Some(Duration::from_millis(120))
     } else if ants_animating {
         Some(Duration::from_millis(166))
-    } else if has_net {
-        Some(Duration::from_millis(1500))
     } else {
         None
+    };
+    match (base, collab_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -5843,8 +5853,8 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                 ctx.request_repaint();
             }
         }
-        // 真正空闲休眠：无后台任务且未连入协作房间时不再无条件定时唤醒；
-        // 后台任务/网络事件/SessionMonitor/字体与图片解码会在状态变化时主动 wake.request_repaint()。
+        // 真正空闲休眠：无后台任务、无蚂蚁线且无时间敏感协作截止项时返回 None 实现 0Hz 休眠；
+        // 静置协作房间的到达事件、心跳、脑裂与故障转移由 EvtTx / HostHeartbeat / SessionMonitor 主动 wake.request_repaint()。
         let busy_ui = st.tasks.reorder.is_some()
             || st.tasks.busy
             || st.tasks.saving.is_some()
@@ -5885,20 +5895,29 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                 .clipboard
                 .clip_copied_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(20));
-        let any_collab_active = st.net.is_some()
-            || st.doc.collab.room_lost
-            || st.doc.collab.pending_host_start.is_some()
-            || st.doc.collab.failover_retry_at.is_some()
-            || st.workspace.tabs.iter().any(|t| {
-                matches!(
-                    t,
-                    TabSlot::Parked(d) if crate::collab_session::parked_tab_needs_repaint(d)
-                )
-            });
+        let now = Instant::now();
+        let mut collab_deadline = crate::collab_session::collab_session_repaint_delay(
+            st.net.as_ref(),
+            &st.doc.collab,
+            st.tasks,
+            true,
+            now,
+        );
+        for tab in &st.workspace.tabs {
+            if let TabSlot::Parked(d) = tab
+                && let Some(delay) = crate::collab_session::parked_tab_repaint_delay(d, now)
+            {
+                collab_deadline = Some(collab_deadline.map_or(delay, |cur| cur.min(delay)));
+            }
+        }
         if let Some(delay) =
-            compute_idle_repaint_interval(busy_ui, ants_animating, any_collab_active)
+            compute_idle_repaint_interval(busy_ui, ants_animating, collab_deadline)
         {
-            ctx.request_repaint_after(delay);
+            if delay.is_zero() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(delay);
+            }
         }
     }
 
@@ -6576,18 +6595,26 @@ mod tests {
     #[test]
     fn idle_repaint_schedule_prioritizes_busy_then_ants_then_net_then_sleep() {
         assert_eq!(
-            compute_idle_repaint_interval(true, true, true),
+            compute_idle_repaint_interval(true, true, Some(Duration::from_secs(5))),
             Some(Duration::from_millis(120))
         );
         assert_eq!(
-            compute_idle_repaint_interval(false, true, true),
+            compute_idle_repaint_interval(false, true, Some(Duration::from_secs(5))),
             Some(Duration::from_millis(166))
         );
         assert_eq!(
-            compute_idle_repaint_interval(false, false, true),
-            Some(Duration::from_millis(1500))
+            compute_idle_repaint_interval(false, true, Some(Duration::from_millis(40))),
+            Some(Duration::from_millis(40))
         );
-        assert_eq!(compute_idle_repaint_interval(false, false, false), None);
+        assert_eq!(
+            compute_idle_repaint_interval(false, false, Some(Duration::from_secs(4))),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            compute_idle_repaint_interval(false, false, Some(Duration::ZERO)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(compute_idle_repaint_interval(false, false, None), None);
     }
 
     #[test]
@@ -6858,5 +6885,239 @@ mod tests {
         let mut handler = NoopHandler;
         tree.update_and_process_changes(upd2, &mut handler);
         assert!(ctx.memory(|m| m.has_focus(real_id)));
+    }
+
+    #[test]
+    fn idle_collab_room_sleeps_zero_hz_and_schedules_exact_time_sensitive_deadlines() {
+        let _env = crate::test_env::TestEnv::new("idle-collab-zero-hz");
+        let ctx = egui::Context::default();
+        let mut host = crate::SheetApp::new_with_context(&ctx, None);
+        host.workspace.show_start = false;
+        host.workspace.has_open_workbook = true;
+        host.app.autosave = false;
+        host.app.prefs.autosave = false;
+        host.app.prefs.autorecover = false;
+
+        let (host_net, port) = crate::net::host_for_test(1, "Host", "idle.xlsx", "pw");
+        host_net.set_wake_ctx(&ctx);
+        host.net = Some(host_net);
+        host.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
+
+        let mut guest = crate::SheetApp::new_with_context(&ctx, None);
+        guest.workspace.show_start = false;
+        guest.workspace.has_open_workbook = true;
+        guest.app.autosave = false;
+        guest.app.prefs.autosave = false;
+        guest.app.prefs.autorecover = false;
+        let guest_net = crate::net::join(
+            2,
+            "Guest".into(),
+            "idle.xlsx".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw".into(),
+        )
+        .unwrap();
+        guest_net.set_wake_ctx(&ctx);
+        guest.net = Some(guest_net);
+        guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
+
+        // 等待 Guest 完成握手和初始快照
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            host.poll_net();
+            guest.poll_net();
+            if guest.doc.collab.joined_doc
+                && !guest.doc.collab.in_snapshot
+                && guest.net.as_ref().is_some_and(|n| n.is_live())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot);
+
+        // 1. 完全静置、已收敛的 Host / Guest：协作唤醒延迟必须为 None（0Hz 休眠）
+        let now = Instant::now();
+        let host_delay = crate::collab_session::collab_session_repaint_delay(
+            host.net.as_ref(),
+            &host.doc.collab,
+            &host.tasks,
+            true,
+            now,
+        );
+        assert_eq!(host_delay, None, "静置 Host 协作会话不得安排周期重绘");
+        assert_eq!(compute_idle_repaint_interval(false, false, host_delay), None);
+
+        let guest_delay = crate::collab_session::collab_session_repaint_delay(
+            guest.net.as_ref(),
+            &guest.doc.collab,
+            &guest.tasks,
+            true,
+            now,
+        );
+        assert_eq!(guest_delay, None, "静置 Guest 协作会话不得安排周期重绘");
+        assert_eq!(compute_idle_repaint_interval(false, false, guest_delay), None);
+
+        // 2. 切到纯本地新标签，将协作房间停放至后台标签：后台静置协作标签同样返回 None（0Hz 休眠）
+        host.open_in_new_tab(std::path::PathBuf::new());
+        assert_eq!(host.workspace.tabs.len(), 2);
+        let parked_delay = match &host.workspace.tabs[0] {
+            TabSlot::Parked(d) => crate::collab_session::parked_tab_repaint_delay(d, now),
+            TabSlot::Active => panic!("tab 0 should be parked"),
+        };
+        assert_eq!(parked_delay, None, "后台挂起的静置协作标签必须返回 None 实现 0Hz 休眠");
+        host.switch_tab(0);
+
+        // 3. 持编辑态单元格锁（my_lock）：返回距 8s 续期的精准延迟，防失焦无闪烁时 20s 租约超时
+        host.doc.collab.my_lock = Some((0, 0, 0));
+        host.doc.collab.lock_renew = now - Duration::from_secs(2);
+        let lock_delay = crate::collab_session::collab_session_repaint_delay(
+            host.net.as_ref(),
+            &host.doc.collab,
+            &host.tasks,
+            true,
+            now,
+        );
+        assert_eq!(lock_delay, Some(Duration::from_secs(6)));
+        assert_eq!(
+            compute_idle_repaint_interval(false, false, lock_delay),
+            Some(Duration::from_secs(6))
+        );
+        // 超过 8s 边界时钳位到 50ms 下限避免 0ms 忙等
+        host.doc.collab.lock_renew = now - Duration::from_secs(9);
+        assert_eq!(
+            crate::collab_session::collab_session_repaint_delay(
+                host.net.as_ref(),
+                &host.doc.collab,
+                &host.tasks,
+                true,
+                now,
+            ),
+            Some(Duration::from_millis(50))
+        );
+        host.doc.collab.my_lock = None;
+
+        // 4. failover_retry_at：返回精确剩余重试时间
+        host.doc.collab.failover_retry_at = Some(now + Duration::from_millis(240));
+        assert_eq!(
+            crate::collab_session::collab_session_repaint_delay(
+                host.net.as_ref(),
+                &host.doc.collab,
+                &host.tasks,
+                true,
+                now,
+            ),
+            Some(Duration::from_millis(240))
+        );
+        host.doc.collab.failover_retry_at = None;
+
+        // 5. 非空可排空 outbox：返回 Duration::ZERO 立即继续排空
+        {
+            let net = host.net.as_ref().unwrap();
+            let op = host
+                .doc
+                .collab
+                .peer
+                .as_mut()
+                .unwrap()
+                .local_set_shared(0, 0, 0, &Cell { value: Value::Number(42.0), formula: None });
+            host.doc
+                .collab
+                .outbox
+                .enqueue_cells(host.doc_uid, &net.outbox_session_id(), vec![op]);
+        }
+        assert_eq!(
+            crate::collab_session::collab_session_repaint_delay(
+                host.net.as_ref(),
+                &host.doc.collab,
+                &host.tasks,
+                true,
+                now,
+            ),
+            Some(Duration::ZERO)
+        );
+        host.doc.collab.outbox.clear();
+
+        // 6. delegated_save_pending：8s 超时窗口内返回精确剩余延迟，超时后返回 None 不死循环
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, now - Duration::from_secs(3)));
+        assert_eq!(
+            crate::collab_session::collab_session_repaint_delay(
+                guest.net.as_ref(),
+                &guest.doc.collab,
+                &guest.tasks,
+                true,
+                now,
+            ),
+            Some(Duration::from_secs(5))
+        );
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, now - Duration::from_secs(9)));
+        assert_eq!(
+            crate::collab_session::collab_session_repaint_delay(
+                guest.net.as_ref(),
+                &guest.doc.collab,
+                &guest.tasks,
+                true,
+                now,
+            ),
+            None
+        );
+        guest.doc.collab.delegated_save_pending = None;
+
+        // 7. guest_unconfirmed_since：Guest 有未确认编辑且在 5s 宽限内返回精确剩余延迟；
+        //    超过 5s 后返回 None（交由 AutoRecover 自身节奏处理）；确认后返回 None。
+        guest.net.as_ref().unwrap().mark_unconfirmed_guest_edit_for_test();
+        guest.tasks.guest_unconfirmed_since = Some(now - Duration::from_secs(1));
+        assert_eq!(
+            crate::collab_session::collab_session_repaint_delay(
+                guest.net.as_ref(),
+                &guest.doc.collab,
+                &guest.tasks,
+                true,
+                now,
+            ),
+            Some(Duration::from_secs(4))
+        );
+        guest.tasks.guest_unconfirmed_since = Some(now - Duration::from_secs(6));
+        assert_eq!(
+            crate::collab_session::collab_session_repaint_delay(
+                guest.net.as_ref(),
+                &guest.doc.collab,
+                &guest.tasks,
+                true,
+                now,
+            ),
+            None
+        );
+        guest.tasks.guest_unconfirmed_since = None;
+
+        // 8. 端到端 Phase 6 验证：静置协作房间（Host + 后台协作标签）运行 update_phase6 后 repaint_delay == Duration::MAX
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut last_delay = Duration::ZERO;
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    update_phase6_overlays_probes_and_repaint_schedule(
+                        &mut host,
+                        ctx,
+                        None,
+                        Instant::now(),
+                        true,
+                    );
+                },
+            );
+            last_delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert_eq!(
+            last_delay,
+            Duration::MAX,
+            "静置协作房间通过 Phase 6 后 repaint_delay 必须为 Duration::MAX（0Hz 休眠）"
+        );
+
+        guest.leave_session();
+        host.leave_session();
     }
 }

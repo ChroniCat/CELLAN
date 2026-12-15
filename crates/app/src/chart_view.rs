@@ -950,6 +950,23 @@ struct PlotLayersEntry {
     layers: std::sync::Arc<CachedPlotLayers>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FocusedOverlayKey {
+    delta_bits: [u32; 2],
+    plot_bits: [u32; 4],
+    target: HoverFocusTarget,
+    focus_t_bits: u32,
+    trans_focus_only: bool,
+    bg_rgb: [u8; 3],
+    plot_bg_rgb: [u8; 3],
+}
+
+struct FocusedOverlayCacheEntry {
+    layers: std::sync::Weak<CachedPlotLayers>,
+    key: FocusedOverlayKey,
+    shapes: std::sync::Arc<[egui::Shape]>,
+}
+
 #[derive(Clone, Copy)]
 struct GridPt {
     order: u32,
@@ -987,6 +1004,8 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static PLOT_LAYERS_CACHE: std::cell::RefCell<Vec<PlotLayersEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static FOCUSED_OVERLAY_CACHE: std::cell::RefCell<Option<FocusedOverlayCacheEntry>> =
+        const { std::cell::RefCell::new(None) };
     static SCATTER_GRID_CACHE: std::cell::RefCell<Vec<std::sync::Arc<ScatterHitGrid>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -6800,6 +6819,41 @@ fn transform_layer_shape(
     dim: Option<f32>,
     focus_lw_boost: f32,
 ) -> egui::Shape {
+    // Handle Mesh in a single clone + single vertex pass instead of translating (clone #1 via
+    // Arc::make_mut) and then dimming (clone #2 via `(**m).clone()`).
+    if let egui::Shape::Mesh(m) = shape {
+        if delta == Vec2::ZERO && dim.is_none() {
+            return egui::Shape::Mesh(m.clone());
+        }
+        let mut cloned = (**m).clone();
+        match (delta != Vec2::ZERO, dim) {
+            (true, Some(factor)) => {
+                for v in &mut cloned.vertices {
+                    v.pos += delta;
+                    v.color = v.color.gamma_multiply(factor);
+                }
+            }
+            (true, None) => {
+                for v in &mut cloned.vertices {
+                    v.pos += delta;
+                }
+            }
+            (false, Some(factor)) => {
+                for v in &mut cloned.vertices {
+                    v.color = v.color.gamma_multiply(factor);
+                }
+            }
+            (false, None) => {}
+        }
+        return egui::Shape::Mesh(std::sync::Arc::new(cloned));
+    }
+    if let egui::Shape::Vec(vec) = shape {
+        return egui::Shape::Vec(
+            vec.iter()
+                .map(|inner| transform_layer_shape(inner, delta, dim, 0.0))
+                .collect(),
+        );
+    }
     let mut s = shape.clone();
     if delta != Vec2::ZERO {
         s.translate(delta);
@@ -6823,21 +6877,9 @@ fn transform_layer_shape(
                     *c = c.gamma_multiply(factor);
                 }
             }
-            egui::Shape::Mesh(m) => {
-                let mut cloned = (**m).clone();
-                for v in &mut cloned.vertices {
-                    v.color = v.color.gamma_multiply(factor);
-                }
-                *m = std::sync::Arc::new(cloned);
-            }
             egui::Shape::Text(t) => {
                 let base = t.override_text_color.unwrap_or(t.fallback_color);
                 t.override_text_color = Some(base.gamma_multiply(factor));
-            }
-            egui::Shape::Vec(vec) => {
-                for inner in vec.iter_mut() {
-                    *inner = transform_layer_shape(inner, Vec2::ZERO, Some(factor), 0.0);
-                }
             }
             _ => {}
         }
@@ -7040,6 +7082,35 @@ fn paint_focused_plot_overlay(
     let delta = layout.card.min.to_vec2();
     let dim = focus.dim_factor();
     let trans_focus_only = chart.style.transparent_bg;
+    let overlay_key = FocusedOverlayKey {
+        delta_bits: [delta.x.to_bits(), delta.y.to_bits()],
+        plot_bits: [
+            plot.min.x.to_bits(),
+            plot.min.y.to_bits(),
+            plot.max.x.to_bits(),
+            plot.max.y.to_bits(),
+        ],
+        target: focus.target,
+        focus_t_bits: focus.t.to_bits(),
+        trans_focus_only,
+        bg_rgb: th.bg,
+        plot_bg_rgb: th.plot_bg,
+    };
+    if let Some(cached_shapes) = FOCUSED_OVERLAY_CACHE.with(|cell| {
+        cell.borrow().as_ref().and_then(|entry| {
+            let alive = entry.layers.upgrade()?;
+            (std::sync::Arc::ptr_eq(&alive, &layers) && entry.key == overlay_key)
+                .then(|| entry.shapes.clone())
+        })
+    }) {
+        if is_pie || is_radar {
+            painter.extend(cached_shapes.iter().cloned());
+        } else {
+            let plot_clip = plot.expand(1.0).intersect(painter.clip_rect());
+            painter.with_clip_rect(plot_clip).extend(cached_shapes.iter().cloned());
+        }
+        return;
+    }
     let lw_boost = if is_radar {
         0.65 * focus.t
     } else {
@@ -7153,11 +7224,22 @@ fn paint_focused_plot_overlay(
         out_shapes.push(transform_layer_shape(shape, delta, dim_opt, 0.0));
     }
 
+    let cached_shapes: std::sync::Arc<[egui::Shape]> = out_shapes.into();
+    FOCUSED_OVERLAY_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(FocusedOverlayCacheEntry {
+            layers: std::sync::Arc::downgrade(&layers),
+            key: overlay_key,
+            shapes: cached_shapes.clone(),
+        });
+    });
+
     if is_pie || is_radar {
-        painter.extend(out_shapes);
+        painter.extend(cached_shapes.iter().cloned());
     } else {
         let plot_clip = plot.expand(1.0).intersect(painter.clip_rect());
-        painter.with_clip_rect(plot_clip).extend(out_shapes);
+        painter
+            .with_clip_rect(plot_clip)
+            .extend(cached_shapes.iter().cloned());
     }
 }
 
@@ -7196,6 +7278,7 @@ fn paint_chart_overlay_local(
             painter
                 .ctx()
                 .data_mut(|d| d.remove_temp::<Option<HoverFocusTarget>>(mem_id));
+            FOCUSED_OVERLAY_CACHE.with(|cell| *cell.borrow_mut() = None);
             return out;
         }
         precomputed_fade_t = Some(fade_t);
@@ -9493,5 +9576,113 @@ mod tests {
                 "chart palette {c:?}: contrast_text_color chose {fg:?} with contrast {cr:.2} < 4.5"
             );
         }
+    }
+
+    #[test]
+    fn transform_layer_shape_and_focused_overlay_cache_avoid_redundant_copies() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let rect = Rect::from_min_size(Pos2::new(60.0, 80.0), Vec2::new(360.0, 220.0));
+        let chart = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Pie,
+            title: "Focus Pie".into(),
+            series: vec![Series {
+                name: "Share".into(),
+                cats: vec!["A".into(), "B".into(), "C".into()],
+                vals: vec![30.0, 50.0, 20.0],
+                ..Default::default()
+            }],
+            legend: true,
+            ..Default::default()
+        };
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let galley = painter.layout_no_wrap(
+                "Legend".into(),
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+            let text_shape = egui::Shape::galley(Pos2::new(5.0, 6.0), galley.clone(), Color32::WHITE);
+            let moved_text = transform_layer_shape(&text_shape, Vec2::new(40.0, 50.0), Some(0.5), 0.0);
+            let egui::Shape::Text(ts) = moved_text else {
+                panic!("expected Text");
+            };
+            assert!(
+                std::sync::Arc::ptr_eq(&ts.galley, &galley),
+                "transform_layer_shape must preserve Arc<Galley> on translation + dim"
+            );
+            assert_eq!(ts.pos, Pos2::new(45.0, 56.0));
+
+            let mut mesh = egui::Mesh::default();
+            mesh.add_colored_rect(
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(10.0, 10.0)),
+                Color32::from_rgb(200, 100, 50),
+            );
+            let mesh_arc = std::sync::Arc::new(mesh);
+            let mesh_shape = egui::Shape::Mesh(mesh_arc.clone());
+            let untouched = transform_layer_shape(&mesh_shape, Vec2::ZERO, None, 0.0);
+            let egui::Shape::Mesh(untouched_arc) = untouched else {
+                panic!("expected Mesh");
+            };
+            assert!(std::sync::Arc::ptr_eq(&untouched_arc, &mesh_arc));
+
+            let shifted_dimmed =
+                transform_layer_shape(&mesh_shape, Vec2::new(12.0, 18.0), Some(0.5), 0.0);
+            let egui::Shape::Mesh(sd_arc) = shifted_dimmed else {
+                panic!("expected Mesh");
+            };
+            assert_eq!(
+                sd_arc.calc_bounds(),
+                mesh_arc.calc_bounds().translate(Vec2::new(12.0, 18.0))
+            );
+            assert_eq!(
+                sd_arc.vertices[0].color,
+                Color32::from_rgb(200, 100, 50).gamma_multiply(0.5)
+            );
+
+            // Repeated steady-hover paint_focused_plot_overlay must reuse FOCUSED_OVERLAY_CACHE.
+            let h = chart.content_hash();
+            let th = effective_chart_theme_on(&chart, false);
+            let layout = compute_chart_layout_in_hashed(
+                Some(&painter),
+                rect,
+                &chart,
+                DateSystem::D1900,
+                h,
+                false,
+            );
+            let focus = SeriesFocus {
+                target: HoverFocusTarget::PieSlice(1),
+                t: 1.0,
+            };
+            paint_focused_plot_overlay(&painter, &layout, &chart, &th, DateSystem::D1900, h, focus);
+            let ptr1 = FOCUSED_OVERLAY_CACHE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|e| std::sync::Arc::as_ptr(&e.shapes) as *const egui::Shape as usize)
+            });
+            paint_focused_plot_overlay(&painter, &layout, &chart, &th, DateSystem::D1900, h, focus);
+            let ptr2 = FOCUSED_OVERLAY_CACHE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|e| std::sync::Arc::as_ptr(&e.shapes) as *const egui::Shape as usize)
+            });
+            assert!(ptr1.is_some() && ptr1 == ptr2, "steady focused overlay must reuse cached Arc<[Shape]>");
+
+            // Switching focused slice must invalidate and rebuild the overlay cache.
+            let focus2 = SeriesFocus {
+                target: HoverFocusTarget::PieSlice(0),
+                t: 1.0,
+            };
+            paint_focused_plot_overlay(&painter, &layout, &chart, &th, DateSystem::D1900, h, focus2);
+            let ptr3 = FOCUSED_OVERLAY_CACHE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|e| std::sync::Arc::as_ptr(&e.shapes) as *const egui::Shape as usize)
+            });
+            assert!(ptr3.is_some() && ptr3 != ptr2, "changing focused target must update overlay cache");
+        });
     }
 }
