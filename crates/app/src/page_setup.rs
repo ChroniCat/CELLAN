@@ -4,6 +4,65 @@ use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
 const PAGE_SETUP_TAB_ID: &str = "page_setup_active_tab";
 
 impl SheetApp {
+    fn page_setup_pagination_key(
+        &self,
+        setup: &sheetcore::page::PageSetup,
+    ) -> crate::app_state::PageSetupPaginationKey {
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let objects_fp = (sheet.pictures.len() as u64)
+            .wrapping_mul(131)
+            .wrapping_add((sheet.charts.len() as u64).wrapping_mul(17))
+            .wrapping_add((sheet.textboxes.len() as u64).wrapping_mul(53))
+            .wrapping_add((sheet.notes.len() as u64).wrapping_mul(257))
+            .wrapping_add((sheet.threads.len() as u64).wrapping_mul(521))
+            .wrapping_add((sheet.sparklines.len() as u64).wrapping_mul(1021))
+            .wrapping_add((sheet.cf.blocks.len() as u64).wrapping_mul(2053))
+            .wrapping_add((sheet.row_styles.len() as u64).wrapping_mul(4099))
+            .wrapping_add((sheet.col_styles.len() as u64).wrapping_mul(8191));
+        crate::app_state::PageSetupPaginationKey {
+            doc_uid: self.doc_uid,
+            sheet_idx: self.sheet_idx,
+            sheet_id: sheet.identity,
+            doc_gen: self.doc_gen,
+            cells: sheet.cell_version().clone(),
+            style_rev: sheet.display_style_revision(),
+            rows_rev: sheet.rows.revision(),
+            cols_rev: sheet.cols.revision(),
+            hidden_rows_rev: sheet.hidden_rows.revision(),
+            hidden_rows_user_rev: sheet.hidden_rows_user.revision(),
+            hidden_cols_rev: sheet.hidden_cols.revision(),
+            merges_rev: sheet.merges_revision(),
+            objects_fp,
+            setup: setup.clone(),
+        }
+    }
+
+    pub(super) fn cached_page_setup_layout(
+        &mut self,
+        setup: &sheetcore::page::PageSetup,
+    ) -> std::sync::Arc<sheetcore::print::Layout> {
+        let key = self.page_setup_pagination_key(setup);
+        if let Some(cached) = self.dialogs.page_setup.pagination_cache.as_ref()
+            && cached.key == key
+        {
+            return cached.layout.clone();
+        }
+        let layout = std::sync::Arc::new(sheetcore::print::paginate(
+            self.wb.sheet(self.sheet_idx),
+            setup,
+        ));
+        #[cfg(test)]
+        {
+            self.dialogs.page_setup.pagination_recompute_count += 1;
+        }
+        self.dialogs.page_setup.pagination_cache =
+            Some(crate::app_state::PageSetupPaginationCache {
+                key,
+                layout: layout.clone(),
+            });
+        layout
+    }
+
     /// UI-26：打开页面设置。先记快照，取消时完整恢复。
     pub(super) fn open_page_setup(&mut self) {
         if self.dialogs.page_setup.page_setup_open {
@@ -19,19 +78,14 @@ impl SheetApp {
             );
         }
         self.dialogs.page_setup.page_setup_draft = page;
+        self.dialogs.page_setup.pagination_cache = None;
         self.dialogs.page_setup.page_setup_open = true;
         if !self.print_studio.printers_requested {
             self.refresh_printers();
         }
         if self.dialogs.page_setup.print_range == 2 {
             let eff_page = sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx);
-            let total = sheetcore::print::paginate(
-                self.wb.sheet(self.sheet_idx),
-                &eff_page,
-            )
-            .pages
-            .len()
-            .max(1) as u32;
+            let total = self.cached_page_setup_layout(&eff_page).pages.len().max(1) as u32;
             self.dialogs.page_setup.print_to = self.dialogs.page_setup.print_to.clamp(self.dialogs.page_setup.print_from.max(1), total);
         }
     }
@@ -58,6 +112,7 @@ impl SheetApp {
 
     pub(super) fn cancel_page_setup(&mut self) {
         self.dialogs.page_setup.page_setup_open = false;
+        self.dialogs.page_setup.pagination_cache = None;
         self.status = crate::i18n::pick("已取消页面设置", "Page Setup canceled").into();
     }
 
@@ -84,6 +139,7 @@ impl SheetApp {
         let tab_id = egui::Id::new(PAGE_SETUP_TAB_ID);
         if self.wb.sheet(self.sheet_idx).identity != self.dialogs.page_setup.page_setup_sheet {
             self.dialogs.page_setup.page_setup_open = false;
+            self.dialogs.page_setup.pagination_cache = None;
             ctx.data_mut(|d| d.remove::<u8>(tab_id));
             return;
         }
@@ -91,14 +147,12 @@ impl SheetApp {
         let sel_rect = self.sel_rect();
         let printers = self.dialogs.page_setup.page_setup_printers.clone();
         let printer_cur = self.dialogs.page_setup.page_setup_printer.clone();
-        let total_pages = sheetcore::print::paginate(
-            self.wb.sheet(self.sheet_idx),
-            &self.dialogs.page_setup.page_setup_draft,
-        )
-        .pages
-        .len()
-        .max(1) as u32;
         let mut draft = self.dialogs.page_setup.page_setup_draft.clone();
+        let total_pages = self
+            .cached_page_setup_layout(&draft)
+            .pages
+            .len()
+            .max(1) as u32;
         let mut printer = printer_cur;
         let mut copies = self.dialogs.page_setup.print_copies;
         let mut range = self.dialogs.page_setup.print_range;
@@ -794,6 +848,7 @@ impl SheetApp {
         if ok {
             self.apply_page_setup_draft();
             self.dialogs.page_setup.page_setup_open = false;
+            self.dialogs.page_setup.pagination_cache = None;
             ctx.data_mut(|d| d.remove::<u8>(tab_id));
             self.status = tr("页面设置已应用", "Page Setup applied").into();
             if do_export {
@@ -895,4 +950,95 @@ fn paint_page_margin_preview(
         );
     }
     let _ = (Align2::CENTER_CENTER, Color32::TRANSPARENT, FontId::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+    use sheetcore::model::{Cell, Value};
+
+    #[test]
+    fn page_setup_dialog_caches_pagination_across_redraws_and_invalidates_on_change() {
+        let _env = TestEnv::new("page_setup_pagination_cache");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        for r in 0..120u32 {
+            app.wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(r as f64 + 1.0),
+                    formula: None,
+                },
+            );
+        }
+
+        app.open_page_setup();
+        app.dialogs.page_setup.pagination_recompute_count = 0;
+
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 760.0))),
+            ..Default::default()
+        };
+
+        // 连续 5 帧重绘期间草稿与工作表均未变动：仅计算 1 次分页，后续帧全部命中缓存。
+        for _ in 0..5 {
+            let _ = ctx.run(input(), |c| {
+                app.page_setup_dialog(c);
+            });
+        }
+        assert_eq!(
+            app.dialogs.page_setup.pagination_recompute_count, 1,
+            "page_setup_dialog must reuse cached pagination across unchanged redraws"
+        );
+        assert!(app.dialogs.page_setup.pagination_cache.is_some());
+
+        // 修改页面方向草稿后失效并仅重算 1 次。
+        app.dialogs.page_setup.page_setup_draft.landscape = true;
+        for _ in 0..3 {
+            let _ = ctx.run(input(), |c| {
+                app.page_setup_dialog(c);
+            });
+        }
+        assert_eq!(
+            app.dialogs.page_setup.pagination_recompute_count, 2,
+            "changing page_setup_draft must invalidate pagination cache once"
+        );
+
+        // 工作表单元格变化后失效并仅重算 1 次。
+        app.wb.sheets[0].set(
+            260,
+            0,
+            Cell {
+                value: Value::Text("Bottom".into()),
+                formula: None,
+            },
+        );
+        for _ in 0..3 {
+            let _ = ctx.run(input(), |c| {
+                app.page_setup_dialog(c);
+            });
+        }
+        assert_eq!(
+            app.dialogs.page_setup.pagination_recompute_count, 3,
+            "sheet cell change must invalidate page_setup pagination cache once"
+        );
+
+        // 工作表行高布局变化后失效并仅重算 1 次。
+        app.wb.sheets[0].rows.set(0, 80.0);
+        for _ in 0..2 {
+            let _ = ctx.run(input(), |c| {
+                app.page_setup_dialog(c);
+            });
+        }
+        assert_eq!(
+            app.dialogs.page_setup.pagination_recompute_count, 4,
+            "row height revision change must invalidate page_setup pagination cache once"
+        );
+
+        // 取消对话框时清理分页缓存。
+        app.cancel_page_setup();
+        assert!(app.dialogs.page_setup.pagination_cache.is_none());
+    }
 }

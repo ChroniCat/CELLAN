@@ -2939,6 +2939,9 @@ impl SheetApp {
                     preview_page: 0,
                     preview_zoom: 1.0,
                     hf_dlg: false,
+                    pagination_cache: None,
+                    #[cfg(test)]
+                    pagination_recompute_count: 0,
                 },
                 note: NoteDialogState {
                     note_edit: None,

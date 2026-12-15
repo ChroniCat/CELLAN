@@ -295,49 +295,172 @@ fn style_col_has_row(sc: &crate::store::StyleColumn, ro: u32) -> bool {
     }
 }
 
-fn page_span_has_cells_or_styles(sheet: &Sheet, r1: u32, r2: u32, c1: u32, c2: u32) -> bool {
+#[inline]
+fn has_in_sorted(sorted: &[u32], lo: u32, hi: u32) -> bool {
+    if sorted.is_empty() || lo > hi {
+        return false;
+    }
+    let idx = sorted.partition_point(|&v| v < lo);
+    sorted.get(idx).is_some_and(|&v| v <= hi)
+}
+
+#[inline]
+fn locate_span(spans: &[(u32, u32)], coord: u32) -> Option<usize> {
+    let idx = spans.partition_point(|&(_, end)| end < coord);
+    spans
+        .get(idx)
+        .filter(|&&(start, end)| coord >= start && coord <= end)
+        .map(|_| idx)
+}
+
+/// 轻量的二维矩形重叠索引：用于 `paginate()` 空页裁剪时一次性预索引条件格式、图表、图片、文本框，
+/// 避免每个候选空页都线性扫描全表对象集合。
+struct RectOverlapIndex {
+    min_r1: u32,
+    min_c1: u32,
+    max_r2: u32,
+    max_c2: u32,
+    by_row: Vec<(u32, u32, u32, u32)>,
+    prefix_max_r2: Vec<u32>,
+    by_col: Vec<(u32, u32, u32, u32)>,
+    prefix_max_c2: Vec<u32>,
+}
+
+impl RectOverlapIndex {
+    fn from_rects(mut rects: Vec<(u32, u32, u32, u32)>) -> Self {
+        if rects.is_empty() {
+            return Self {
+                min_r1: u32::MAX,
+                min_c1: u32::MAX,
+                max_r2: 0,
+                max_c2: 0,
+                by_row: Vec::new(),
+                prefix_max_r2: Vec::new(),
+                by_col: Vec::new(),
+                prefix_max_c2: Vec::new(),
+            };
+        }
+        let mut min_r1 = u32::MAX;
+        let mut min_c1 = u32::MAX;
+        let mut max_r2 = 0u32;
+        let mut max_c2 = 0u32;
+        for &(r1, c1, r2, c2) in &rects {
+            min_r1 = min_r1.min(r1);
+            min_c1 = min_c1.min(c1);
+            max_r2 = max_r2.max(r2);
+            max_c2 = max_c2.max(c2);
+        }
+        if rects.len() <= 16 {
+            return Self {
+                min_r1,
+                min_c1,
+                max_r2,
+                max_c2,
+                by_row: rects,
+                prefix_max_r2: Vec::new(),
+                by_col: Vec::new(),
+                prefix_max_c2: Vec::new(),
+            };
+        }
+        let mut by_col = rects.clone();
+        rects.sort_unstable_by_key(|a| a.0);
+        let mut prefix_max_r2 = Vec::with_capacity(rects.len());
+        let mut cur_r2 = 0u32;
+        for &a in &rects {
+            cur_r2 = cur_r2.max(a.2);
+            prefix_max_r2.push(cur_r2);
+        }
+        by_col.sort_unstable_by_key(|a| a.1);
+        let mut prefix_max_c2 = Vec::with_capacity(by_col.len());
+        let mut cur_c2 = 0u32;
+        for &a in &by_col {
+            cur_c2 = cur_c2.max(a.3);
+            prefix_max_c2.push(cur_c2);
+        }
+        Self {
+            min_r1,
+            min_c1,
+            max_r2,
+            max_c2,
+            by_row: rects,
+            prefix_max_r2,
+            by_col,
+            prefix_max_c2,
+        }
+    }
+
+    #[inline]
+    fn overlaps(&self, rect: (u32, u32, u32, u32)) -> bool {
+        if self.by_row.is_empty() {
+            return false;
+        }
+        let (r1, c1, r2, c2) = rect;
+        if r2 < self.min_r1 || r1 > self.max_r2 || c2 < self.min_c1 || c1 > self.max_c2 {
+            return false;
+        }
+        if self.prefix_max_r2.is_empty() {
+            return self.by_row.iter().any(|&a| rects_overlap(a, rect));
+        }
+        let r_start = self.prefix_max_r2.partition_point(|&mr2| mr2 < r1);
+        let r_end = self.by_row.partition_point(|a| a.0 <= r2);
+        if r_start >= r_end {
+            return false;
+        }
+        let c_start = self.prefix_max_c2.partition_point(|&mc2| mc2 < c1);
+        let c_end = self.by_col.partition_point(|a| a.1 <= c2);
+        if c_start >= c_end {
+            return false;
+        }
+        if (r_end - r_start) <= (c_end - c_start) {
+            self.by_row[r_start..r_end]
+                .iter()
+                .any(|&a| rects_overlap(a, rect))
+        } else {
+            self.by_col[c_start..c_end]
+                .iter()
+                .any(|&a| rects_overlap(a, rect))
+        }
+    }
+}
+
+fn page_span_has_cells_or_styles_bitmap(
+    sheet: &Sheet,
+    r1: u32,
+    r2: u32,
+    c1: u32,
+    c2: u32,
+) -> bool {
     if r1 > r2 || c1 > c2 {
         return false;
     }
-    if !sheet.row_styles.is_empty() && sheet.row_styles.keys().any(|&r| r >= r1 && r <= r2) {
-        return true;
-    }
-    if !sheet.col_styles.is_empty() && sheet.col_styles.keys().any(|&c| c >= c1 && c <= c2) {
-        return true;
-    }
     let p_start = r1 / crate::store::PAGE_ROWS;
     let p_end = r2 / crate::store::PAGE_ROWS;
-    for pi in p_start..=p_end {
+    for (pi, page) in sheet.cells().iter_pages_in(p_start, p_end) {
         let base = pi * crate::store::PAGE_ROWS;
         let lo_ro = r1.saturating_sub(base);
         let hi_ro = (r2 - base).min(crate::store::PAGE_ROWS - 1);
-        if let Some(page) = sheet.cells().page(pi) {
-            let rm = row_mask_in_range(&page.row_mask, lo_ro, hi_ro);
-            if rm != [0; 4] {
-                for (_, slab) in page.cols.iter_entries_in(c1, c2) {
-                    for (w_idx, &word_mask) in rm.iter().enumerate() {
-                        let mut bits = word_mask;
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros();
-                            bits &= bits - 1;
-                            let ro = (w_idx as u32) * 64 + tz;
-                            if slab.get_view(ro).is_some() {
-                                return true;
-                            }
-                        }
-                    }
+        let rm = row_mask_in_range(&page.row_mask, lo_ro, hi_ro);
+        if rm != [0; 4] {
+            let lo = lo_ro as usize;
+            let hi_excl = hi_ro as usize + 1;
+            for (_, slab) in page.cols.iter_entries_in(c1, c2) {
+                if slab.has_any_in(lo, hi_excl) {
+                    return true;
                 }
             }
         }
-        if let Some(sp) = sheet.styles.page(pi) {
-            for c in sp.iter_nonempty_cols(c1, c2) {
-                if let Some(sc) = sp.get_col(c) {
-                    match sc.as_ref() {
-                        crate::store::StyleColumn::Uniform(_) => return true,
-                        crate::store::StyleColumn::Sparse { rows, .. } => {
-                            if row_mask_in_range(rows, lo_ro, hi_ro) != [0; 4] {
-                                return true;
-                            }
+    }
+    for (pi, sp) in sheet.styles.iter_pages_in(p_start, p_end) {
+        let base = pi * crate::store::PAGE_ROWS;
+        let lo_ro = r1.saturating_sub(base);
+        let hi_ro = (r2 - base).min(crate::store::PAGE_ROWS - 1);
+        for c in sp.iter_nonempty_cols(c1, c2) {
+            if let Some(sc) = sp.get_col(c) {
+                match sc.as_ref() {
+                    crate::store::StyleColumn::Uniform(_) => return true,
+                    crate::store::StyleColumn::Sparse { rows, .. } => {
+                        if row_mask_in_range(rows, lo_ro, hi_ro) != [0; 4] {
+                            return true;
                         }
                     }
                 }
@@ -347,59 +470,120 @@ fn page_span_has_cells_or_styles(sheet: &Sheet, r1: u32, r2: u32, c1: u32, c2: u
     false
 }
 
-fn page_span_has_any_content(sheet: &Sheet, span: &PageSpan) -> bool {
-    let (r1, r2) = span.rows;
-    let (c1, c2) = span.cols;
-    if page_span_has_cells_or_styles(sheet, r1, r2, c1, c2) {
-        return true;
+/// `paginate()` 空页裁剪一次性预构建的轻量存在性索引：
+/// - `row_styles` / `col_styles` 键按升序切片做 `O(log N)` 二分区间查询；
+/// - `sparklines` / `notes` / `threads` 点集一次性映射到 `(row_span_idx, col_span_idx)` 做 `O(1)` 命中；
+/// - `cf` / `charts` / `pictures` / `textboxes` 预提取矩形构建双向排序+前缀最大端点索引；
+/// - `merges` 直接复用 `Merges::any_overlapping_rect` 内置空间页桶索引。
+struct PageContentIndex {
+    row_style_keys: Vec<u32>,
+    col_style_keys: Vec<u32>,
+    point_pages: std::collections::HashSet<(usize, usize)>,
+    rects: RectOverlapIndex,
+}
+
+impl PageContentIndex {
+    fn build(
+        sheet: &Sheet,
+        row_spans: &[(u32, u32)],
+        col_spans: &[(u32, u32)],
+        br1: u32,
+        r2: u32,
+        bc1: u32,
+        c2: u32,
+    ) -> Self {
+        let mut row_style_keys = Vec::new();
+        if !sheet.row_styles.is_empty() {
+            row_style_keys.reserve(sheet.row_styles.len());
+            row_style_keys.extend(sheet.row_styles.keys().copied().filter(|&r| r >= br1 && r <= r2));
+            row_style_keys.sort_unstable();
+        }
+        let mut col_style_keys = Vec::new();
+        if !sheet.col_styles.is_empty() {
+            col_style_keys.reserve(sheet.col_styles.len());
+            col_style_keys.extend(sheet.col_styles.keys().copied().filter(|&c| c >= bc1 && c <= c2));
+            col_style_keys.sort_unstable();
+        }
+        let mut point_pages = std::collections::HashSet::new();
+        let mut add_point = |r: u32, c: u32| {
+            if r >= br1
+                && r <= r2
+                && c >= bc1
+                && c <= c2
+                && let (Some(ri), Some(ci)) = (locate_span(row_spans, r), locate_span(col_spans, c))
+            {
+                point_pages.insert((ri, ci));
+            }
+        };
+        for sp in &sheet.sparklines {
+            add_point(sp.r, sp.c);
+        }
+        for p in sheet.notes.keys() {
+            add_point(p.row, p.col);
+        }
+        for p in sheet.threads.keys() {
+            add_point(p.row, p.col);
+        }
+
+        let body_bounds = (br1, bc1, r2, c2);
+        let mut rects = Vec::new();
+        for b in &sheet.cf.blocks {
+            for &r in &b.ranges {
+                if rects_overlap(r, body_bounds) {
+                    rects.push(r);
+                }
+            }
+        }
+        for ch in &sheet.charts {
+            if rects_overlap(ch.anchor, body_bounds) {
+                rects.push(ch.anchor);
+            }
+        }
+        for pic in &sheet.pictures {
+            if rects_overlap(pic.rect, body_bounds) {
+                rects.push(pic.rect);
+            }
+        }
+        for tb in &sheet.textboxes {
+            let r = (tb.from.2, tb.from.0, tb.to.2, tb.to.0);
+            if rects_overlap(r, body_bounds) {
+                rects.push(r);
+            }
+        }
+
+        Self {
+            row_style_keys,
+            col_style_keys,
+            point_pages,
+            rects: RectOverlapIndex::from_rects(rects),
+        }
     }
-    let rect = (r1, c1, r2, c2);
-    if sheet.merges.iter().any(|&m| rects_overlap(m, rect)) {
-        return true;
+
+    fn span_has_any_content(
+        &self,
+        sheet: &Sheet,
+        ri: usize,
+        ci: usize,
+        span: &PageSpan,
+    ) -> bool {
+        let (r1, r2) = span.rows;
+        let (c1, c2) = span.cols;
+        if page_span_has_cells_or_styles_bitmap(sheet, r1, r2, c1, c2) {
+            return true;
+        }
+        if has_in_sorted(&self.row_style_keys, r1, r2)
+            || has_in_sorted(&self.col_style_keys, c1, c2)
+        {
+            return true;
+        }
+        if !sheet.merges.is_empty() && sheet.merges.any_overlapping_rect(r1, c1, r2, c2) {
+            return true;
+        }
+        if !self.point_pages.is_empty() && self.point_pages.contains(&(ri, ci)) {
+            return true;
+        }
+        self.rects.overlaps((r1, c1, r2, c2))
     }
-    if sheet
-        .cf
-        .blocks
-        .iter()
-        .any(|b| b.ranges.iter().any(|&r| rects_overlap(r, rect)))
-    {
-        return true;
-    }
-    if sheet
-        .sparklines
-        .iter()
-        .any(|sp| sp.r >= r1 && sp.r <= r2 && sp.c >= c1 && sp.c <= c2)
-    {
-        return true;
-    }
-    if sheet
-        .notes
-        .keys()
-        .any(|p| p.row >= r1 && p.row <= r2 && p.col >= c1 && p.col <= c2)
-    {
-        return true;
-    }
-    if sheet
-        .threads
-        .keys()
-        .any(|p| p.row >= r1 && p.row <= r2 && p.col >= c1 && p.col <= c2)
-    {
-        return true;
-    }
-    if sheet.charts.iter().any(|ch| rects_overlap(ch.anchor, rect)) {
-        return true;
-    }
-    if sheet.pictures.iter().any(|pic| rects_overlap(pic.rect, rect)) {
-        return true;
-    }
-    if sheet
-        .textboxes
-        .iter()
-        .any(|tb| rects_overlap((tb.from.2, tb.from.0, tb.to.2, tb.to.0), rect))
-    {
-        return true;
-    }
-    false
 }
 
 /// 分页：按列宽/行高累加，超出可打印区就换页。
@@ -527,29 +711,54 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
     let row_spans = paginate_axis(&sheet.rows, hr1, hr2, &row_breaks, br1, r2, px, body_top);
     let col_spans = paginate_axis(&sheet.cols, hc1, &[], &col_breaks, bc1, c2, px, body_left);
 
-    let mut pages = Vec::with_capacity(row_spans.len() * col_spans.len());
-    if setup.page_order_over_then_down {
-        // 先行后列（overThenDown）
-        for &rows in &row_spans {
-            for &cols in &col_spans {
-                pages.push(PageSpan { rows, cols });
-            }
-        }
-    } else {
-        // 先列后行（downThenOver，Excel 默认）
-        for &cols in &col_spans {
-            for &rows in &row_spans {
-                pages.push(PageSpan { rows, cols });
-            }
-        }
-    }
-    if setup.print_area.is_none()
+    let prune_empty = setup.print_area.is_none()
         && !setup.gridlines
         && !setup.headings
-        && pages.len() > 1
-    {
-        pages.retain(|span| page_span_has_any_content(sheet, span));
-    }
+        && row_spans.len().saturating_mul(col_spans.len()) > 1;
+    let mut pages = if prune_empty {
+        let index = PageContentIndex::build(sheet, &row_spans, &col_spans, br1, r2, bc1, c2);
+        let mut kept = Vec::new();
+        if setup.page_order_over_then_down {
+            // 先行后列（overThenDown）
+            for (ri, &rows) in row_spans.iter().enumerate() {
+                for (ci, &cols) in col_spans.iter().enumerate() {
+                    let span = PageSpan { rows, cols };
+                    if index.span_has_any_content(sheet, ri, ci, &span) {
+                        kept.push(span);
+                    }
+                }
+            }
+        } else {
+            // 先列后行（downThenOver，Excel 默认）
+            for (ci, &cols) in col_spans.iter().enumerate() {
+                for (ri, &rows) in row_spans.iter().enumerate() {
+                    let span = PageSpan { rows, cols };
+                    if index.span_has_any_content(sheet, ri, ci, &span) {
+                        kept.push(span);
+                    }
+                }
+            }
+        }
+        kept
+    } else {
+        let mut all = Vec::with_capacity(row_spans.len() * col_spans.len());
+        if setup.page_order_over_then_down {
+            // 先行后列（overThenDown）
+            for &rows in &row_spans {
+                for &cols in &col_spans {
+                    all.push(PageSpan { rows, cols });
+                }
+            }
+        } else {
+            // 先列后行（downThenOver，Excel 默认）
+            for &cols in &col_spans {
+                for &rows in &row_spans {
+                    all.push(PageSpan { rows, cols });
+                }
+            }
+        }
+        all
+    };
     if pages.is_empty() {
         pages.push(PageSpan {
             rows: (r1, r2),
@@ -891,19 +1100,22 @@ impl TextOp {
     }
 }
 
-struct PageState<'a> {
+/// 跨帧/跨页复用的工作表打印渲染预计算缓存（拥有态 `'static`，可安全驻留在 UI 预览缓存中）：
+/// 整表共享同一份条件格式统计 `CfStats`、合并索引、迷你图锚点表、条件格式公式 AST、页眉上下文与可见批注键，
+/// 避免预览翻页、缩略图、对开页或缓存淘汰后逐页重复扫描全表条件格式统计。
+pub struct SheetRenderCache {
     stats: Option<crate::cf::CfStats>,
     spark_anchors: std::collections::HashMap<(u32, u32), usize>,
     merges: crate::merges::MergeIndex,
     formulas: crate::formula::RuleFormulas,
-    calc: crate::formula::Calc<'a>,
     hdr_ctx: HeaderContext,
+    row_style_keys: Vec<u32>,
     /// 按 `(row, col)` 排好序且过滤掉隐藏行列的批注/线程键缓存（多页打印只构建一次）。
     comment_keys: Option<Vec<crate::model::CellRef>>,
 }
 
-impl<'a> PageState<'a> {
-    fn new(wb: &'a Workbook, sheet_idx: usize) -> Self {
+impl SheetRenderCache {
+    pub fn new(wb: &Workbook, sheet_idx: usize) -> Self {
         let sheet = wb.sheet(sheet_idx);
         let stats = (!sheet.cf.blocks.is_empty()).then(|| {
             let mut stats = crate::cf::CfStats::default();
@@ -912,15 +1124,65 @@ impl<'a> PageState<'a> {
         });
         let mut merges = crate::merges::MergeIndex::default();
         merges.refresh(&sheet.merges);
+        let mut row_style_keys = Vec::new();
+        if !sheet.row_styles.is_empty() {
+            row_style_keys.reserve(sheet.row_styles.len());
+            row_style_keys.extend(sheet.row_styles.keys().copied());
+            row_style_keys.sort_unstable();
+        }
         Self {
             stats,
-            spark_anchors: sheet.sparklines.iter().enumerate().map(|(i, sp)| ((sp.r, sp.c), i)).collect(),
+            spark_anchors: sheet
+                .sparklines
+                .iter()
+                .enumerate()
+                .map(|(i, sp)| ((sp.r, sp.c), i))
+                .collect(),
             merges,
             formulas: Default::default(),
-            calc: crate::formula::Calc::new(wb),
             hdr_ctx: HeaderContext::for_workbook(wb, sheet_idx),
+            row_style_keys,
             comment_keys: None,
         }
+    }
+
+    pub fn page_ops(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        layout: &Layout,
+        page_index: usize,
+        source: Option<&Path>,
+    ) -> Out {
+        self.page_ops_metrics(wb, sheet_idx, layout, page_index, source, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn page_ops_metrics(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        layout: &Layout,
+        page_index: usize,
+        source: Option<&Path>,
+        metric: Option<std::sync::Arc<dyn Fn(char, f32) -> f32 + Send + Sync>>,
+        vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>>,
+    ) -> Out {
+        let mut calc = None;
+        let mut state = PageState {
+            cache: self,
+            calc: &mut calc,
+        };
+        render_page(
+            wb,
+            sheet_idx,
+            layout,
+            page_index,
+            source,
+            metric,
+            vmetric,
+            &mut state,
+        )
     }
 
     fn visible_comment_keys(&mut self, sheet: &Sheet) -> &[crate::model::CellRef] {
@@ -938,6 +1200,23 @@ impl<'a> PageState<'a> {
             });
             keys
         })
+    }
+}
+
+struct PageState<'c, 'a> {
+    cache: &'c mut SheetRenderCache,
+    calc: &'c mut Option<crate::formula::Calc<'a>>,
+}
+
+impl<'c, 'a> PageState<'c, 'a> {
+    #[inline]
+    fn calc_mut(&mut self, wb: &'a Workbook) -> &mut crate::formula::Calc<'a> {
+        self.calc
+            .get_or_insert_with(|| crate::formula::Calc::new(wb))
+    }
+
+    fn visible_comment_keys(&mut self, sheet: &Sheet) -> &[crate::model::CellRef] {
+        self.cache.visible_comment_keys(sheet)
     }
 }
 
@@ -1346,12 +1625,12 @@ fn draw_sparkline(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_cell(
-    wb: &Workbook,
+fn draw_cell<'a>(
+    wb: &'a Workbook,
     sheet: &Sheet,
     si: usize,
     setup: &PageSetup,
-    state: &mut PageState,
+    state: &mut PageState<'_, 'a>,
     r: u32,
     c: u32,
     x: f32,
@@ -1362,11 +1641,13 @@ fn draw_cell(
     scale: f32,
     out: &mut Out,
 ) {
-    let merge = state.merges.at(r, c);
+    let merge = state.cache.merges.at(r, c);
     if merge.is_some_and(|(top, left, _, _)| (top, left) != (r, c)) {
         return;
     }
-    let overlay = state.stats.as_ref().map(|st| {
+    let overlay = state.cache.stats.as_ref().map(|st| {
+        let formulas = &mut state.cache.formulas;
+        let calc = &mut *state.calc;
         crate::cf::overlay_at_with_eval(
             &sheet.cf,
             st,
@@ -1374,11 +1655,13 @@ fn draw_cell(
             r,
             c,
             |f, r0, c0| {
-                state
-                    .formulas
+                formulas
                     .shifted(f, r0, c0)
                     .ok()
-                    .map(|node| fvalue_to_value(state.calc.eval_node_at(&node, si, (r, c))))
+                    .map(|node| {
+                        let calc = calc.get_or_insert_with(|| crate::formula::Calc::new(wb));
+                        fvalue_to_value(calc.eval_node_at(&node, si, (r, c)))
+                    })
             },
         )
     });
@@ -1387,14 +1670,18 @@ fn draw_cell(
         && cell.value.is_empty()
         && cell.formula.is_some()
     {
-        eff = Some(fvalue_to_value(state.calc.cell_value(si, r, c)));
+        eff = Some(fvalue_to_value(state.calc_mut(wb).cell_value(si, r, c)));
     }
     let cap = {
         let c2 = merge.map(|(_, _, _, c2)| c2).unwrap_or(c);
         let px_w: f32 = (c..=c2).map(|cc| col_w(sheet, cc)).sum();
         (((px_w - 5.0) / 8.0).floor().max(1.0)) as usize
     };
-    let spark = state.spark_anchors.get(&(r, c)).map(|&i| &sheet.sparklines[i]);
+    let spark = state
+        .cache
+        .spark_anchors
+        .get(&(r, c))
+        .map(|&i| &sheet.sparklines[i]);
     let Some(mut view) = display::view_with_merge(
         wb,
         sheet,
@@ -4022,15 +4309,19 @@ fn draw_objects(
     }
 }
 
-/// 生成单页水印矢量层（居中大字或满页平铺）
-fn emit_watermarks(setup: &PageSetup, pw: f32, ph: f32, out: &mut Out) {
-    if !setup.watermark.is_active() {
+fn emit_watermarks_with_tw(
+    wm: &crate::page::WatermarkConfig,
+    black_and_white: bool,
+    pw: f32,
+    ph: f32,
+    size: f32,
+    tw: f32,
+    dst: &mut Vec<WatermarkOp>,
+) {
+    if !wm.is_active() {
         return;
     }
-    let wm = &setup.watermark;
-    let col = bw_color(wm.color, setup.black_and_white);
-    let size = wm.font_size.clamp(14.0, 120.0);
-    let tw = out.tw(&wm.text, size);
+    let col = bw_color(wm.color, black_and_white);
     let rad = wm.angle_deg.to_radians();
     let (cos, sin) = (rad.cos(), rad.sin());
     if wm.tiled {
@@ -4041,7 +4332,7 @@ fn emit_watermarks(setup: &PageSetup, pw: f32, ph: f32, out: &mut Out) {
         while y < ph {
             let mut x = if row_i % 2 == 1 { step_x * 0.5 } else { 40.0 };
             while x < pw {
-                out.watermarks.push(WatermarkOp {
+                dst.push(WatermarkOp {
                     x: x - tw * 0.5 * cos,
                     y: y - tw * 0.5 * sin,
                     size,
@@ -4056,7 +4347,7 @@ fn emit_watermarks(setup: &PageSetup, pw: f32, ph: f32, out: &mut Out) {
             row_i += 1;
         }
     } else {
-        out.watermarks.push(WatermarkOp {
+        dst.push(WatermarkOp {
             x: pw * 0.5 - tw * 0.5 * cos,
             y: ph * 0.5 - tw * 0.5 * sin,
             size,
@@ -4068,12 +4359,40 @@ fn emit_watermarks(setup: &PageSetup, pw: f32, ph: f32, out: &mut Out) {
     }
 }
 
+/// 供预览画布在拖拽水印滑杆时实时生成叠加水印矢量指令，无需重建整页 `Out` 或重分页。
+pub fn watermark_ops(
+    wm: &crate::page::WatermarkConfig,
+    black_and_white: bool,
+    pw: f32,
+    ph: f32,
+) -> Vec<WatermarkOp> {
+    if !wm.is_active() {
+        return Vec::new();
+    }
+    let size = wm.font_size.clamp(14.0, 120.0);
+    let tw = display::text_width(&wm.text, size);
+    let mut ops = Vec::new();
+    emit_watermarks_with_tw(wm, black_and_white, pw, ph, size, tw, &mut ops);
+    ops
+}
+
+/// 生成单页水印矢量层（居中大字或满页平铺）
+fn emit_watermarks(setup: &PageSetup, pw: f32, ph: f32, out: &mut Out) {
+    if !setup.watermark.is_active() {
+        return;
+    }
+    let wm = &setup.watermark;
+    let size = wm.font_size.clamp(14.0, 120.0);
+    let tw = out.tw(&wm.text, size);
+    emit_watermarks_with_tw(wm, setup.black_and_white, pw, ph, size, tw, &mut out.watermarks);
+}
+
 /// 当 `print_comments == 2 (AsDisplayed)` 时，在当前页绘制可见批注/线程的紧凑原位浮签框与引导线
 #[allow(clippy::too_many_arguments)]
 fn draw_page_comment_callouts(
     sheet: &Sheet,
     setup: &PageSetup,
-    state: &mut PageState<'_>,
+    state: &mut PageState<'_, '_>,
     span: &PageSpan,
     sx: f32,
     sy: f32,
@@ -4410,7 +4729,8 @@ pub fn comment_summary_pages(wb: &Workbook, sheet_idx: usize, layout: &Layout) -
 pub struct SheetPageRenderer<'a> {
     wb: &'a Workbook,
     sheet_idx: usize,
-    state: PageState<'a>,
+    cache: SheetRenderCache,
+    calc: Option<crate::formula::Calc<'a>>,
 }
 
 impl<'a> SheetPageRenderer<'a> {
@@ -4418,21 +4738,13 @@ impl<'a> SheetPageRenderer<'a> {
         Self {
             wb,
             sheet_idx,
-            state: PageState::new(wb, sheet_idx),
+            cache: SheetRenderCache::new(wb, sheet_idx),
+            calc: None,
         }
     }
 
     pub fn page_ops(&mut self, layout: &Layout, page_index: usize, source: Option<&Path>) -> Out {
-        render_page(
-            self.wb,
-            self.sheet_idx,
-            layout,
-            page_index,
-            source,
-            None,
-            None,
-            &mut self.state,
-        )
+        self.page_ops_metrics(layout, page_index, source, None, None)
     }
 
     pub fn page_ops_metrics(
@@ -4443,6 +4755,10 @@ impl<'a> SheetPageRenderer<'a> {
         metric: Option<std::sync::Arc<dyn Fn(char, f32) -> f32 + Send + Sync>>,
         vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>>,
     ) -> Out {
+        let mut state = PageState {
+            cache: &mut self.cache,
+            calc: &mut self.calc,
+        };
         render_page(
             self.wb,
             self.sheet_idx,
@@ -4451,7 +4767,7 @@ impl<'a> SheetPageRenderer<'a> {
             source,
             metric,
             vmetric,
-            &mut self.state,
+            &mut state,
         )
     }
 }
@@ -4490,20 +4806,20 @@ pub fn page_ops_metrics(
     metric: Option<std::sync::Arc<dyn Fn(char, f32) -> f32 + Send + Sync>>,
     vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>>,
 ) -> Out {
-    let mut state = PageState::new(wb, sheet_idx);
-    render_page(wb, sheet_idx, layout, page_index, source, metric, vmetric, &mut state)
+    let mut renderer = SheetPageRenderer::new(wb, sheet_idx);
+    renderer.page_ops_metrics(layout, page_index, source, metric, vmetric)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_page(
-    wb: &Workbook,
+fn render_page<'a>(
+    wb: &'a Workbook,
     sheet_idx: usize,
     layout: &Layout,
     page_index: usize,
     source: Option<&Path>,
     metric: Option<std::sync::Arc<dyn Fn(char, f32) -> f32 + Send + Sync>>,
     vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>>,
-    state: &mut PageState,
+    state: &mut PageState<'_, 'a>,
 ) -> Out {
     let sheet = &wb.sheets[sheet_idx];
     let setup = &layout.setup;
@@ -4525,7 +4841,7 @@ fn render_page(
     // 页眉（遵守 margins[4] 页眉边距并支持全部 Excel 宏代码）
     if !raw_header.is_empty() {
         let (l, c, r) =
-            header_parts_with_ctx(raw_header, display_page_no, total_pages, Some(&state.hdr_ctx));
+            header_parts_with_ctx(raw_header, display_page_no, total_pages, Some(&state.cache.hdr_ctx));
         let hdr_base = (ph - setup.margins[4] * 72.0 - 9.0)
             .clamp(ph - mt + 4.0, (ph - 10.0).max(ph - mt + 4.0));
         for (seg, align) in [(l, 0u8), (c, 1), (r, 2)] {
@@ -4731,9 +5047,11 @@ fn render_page(
             .blocks
             .iter()
             .any(|b| b.ranges.iter().any(|&r| rects_overlap(r, body_rect)));
-    let has_page_merges =
-        !sheet.merges.is_empty() && sheet.merges.iter().any(|&m| rects_overlap(m, body_rect));
-    let has_page_sparks = !state.spark_anchors.is_empty()
+    let has_page_merges = !sheet.merges.is_empty()
+        && sheet
+            .merges
+            .any_overlapping_rect(body_rect.0, body_rect.1, body_rect.2, body_rect.3);
+    let has_page_sparks = !state.cache.spark_anchors.is_empty()
         && sheet.sparklines.iter().any(|sp| {
             sp.r >= span.rows.0
                 && sp.r <= span.rows.1
@@ -4762,7 +5080,8 @@ fn render_page(
     let page_has_body_work = !body_cols.is_empty()
         && (has_page_overlays
             || has_page_col_styles
-            || page_span_has_cells_or_styles(
+            || has_in_sorted(&state.cache.row_style_keys, span.rows.0, span.rows.1)
+            || page_span_has_cells_or_styles_bitmap(
                 sheet,
                 span.rows.0,
                 span.rows.1,
@@ -4870,7 +5189,7 @@ fn render_page(
     // 6. 页脚（遵守 margins[5] 页脚边距）
     if !raw_footer.is_empty() {
         let (fl, fc, fr) =
-            header_parts_with_ctx(raw_footer, display_page_no, total_pages, Some(&state.hdr_ctx));
+            header_parts_with_ctx(raw_footer, display_page_no, total_pages, Some(&state.cache.hdr_ctx));
         let ftr_base = (setup.margins[5] * 72.0).clamp(8.0, (mb - 8.0).max(8.0));
         for (seg, align) in [(fl, 0u8), (fc, 1), (fr, 2)] {
             if seg.is_empty() {
@@ -5073,13 +5392,13 @@ pub fn export_pdf_sheet_with_pack(
     }
     doc.set_metadata(wb.title(), "", &sheet.name);
 
-    let mut state = PageState::new(wb, sheet_idx);
+    let mut renderer = SheetPageRenderer::new(wb, sheet_idx);
     let mut exported = 0usize;
     for pi in indices {
         exported += 1;
         let (pw, ph) = layout.page_size;
         doc.add_page(pw, ph);
-        let out = render_page(wb, sheet_idx, &layout, pi, source, None, vmetric.clone(), &mut state);
+        let out = renderer.page_ops_metrics(&layout, pi, source, None, vmetric.clone());
         emit_out_to_pdf_page(&mut doc, out);
     }
     if page_indices.is_none() {
@@ -5126,12 +5445,12 @@ pub fn export_workbook_pdf_with_pack(
         let layout = paginate(sheet, &eff_setup);
         let first_pdf_page = exported;
         doc.add_bookmark(&sheet.name, first_pdf_page);
-        let mut state = PageState::new(wb, si);
+        let mut renderer = SheetPageRenderer::new(wb, si);
         for pi in 0..layout.pages.len() {
             exported += 1;
             let (pw, ph) = layout.page_size;
             doc.add_page(pw, ph);
-            let out = render_page(wb, si, &layout, pi, source, None, vmetric.clone(), &mut state);
+            let out = renderer.page_ops_metrics(&layout, pi, source, None, vmetric.clone());
             emit_out_to_pdf_page(&mut doc, out);
         }
         for cpage in comment_summary_pages(wb, si, &layout) {
@@ -5276,6 +5595,240 @@ mod wave5_print_tests {
             area_layout.pages.len() > 2,
             "explicit print_area must keep all pages in range, got {}",
             area_layout.pages.len()
+        );
+    }
+
+    fn span_has_any_content_naive(sheet: &Sheet, span: &PageSpan) -> bool {
+        let (r1, r2) = span.rows;
+        let (c1, c2) = span.cols;
+        if sheet.row_styles.keys().any(|&r| r >= r1 && r <= r2)
+            || sheet.col_styles.keys().any(|&c| c >= c1 && c <= c2)
+        {
+            return true;
+        }
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                if sheet.get(r, c).is_some()
+                    || sheet.styles.get(&crate::model::CellRef { row: r, col: c }).is_some()
+                {
+                    return true;
+                }
+            }
+        }
+        let rect = (r1, c1, r2, c2);
+        sheet.merges.iter().any(|&m| rects_overlap(m, rect))
+            || sheet
+                .cf
+                .blocks
+                .iter()
+                .any(|b| b.ranges.iter().any(|&r| rects_overlap(r, rect)))
+            || sheet
+                .sparklines
+                .iter()
+                .any(|sp| sp.r >= r1 && sp.r <= r2 && sp.c >= c1 && sp.c <= c2)
+            || sheet
+                .notes
+                .keys()
+                .any(|p| p.row >= r1 && p.row <= r2 && p.col >= c1 && p.col <= c2)
+            || sheet
+                .threads
+                .keys()
+                .any(|p| p.row >= r1 && p.row <= r2 && p.col >= c1 && p.col <= c2)
+            || sheet.charts.iter().any(|ch| rects_overlap(ch.anchor, rect))
+            || sheet.pictures.iter().any(|pic| rects_overlap(pic.rect, rect))
+            || sheet
+                .textboxes
+                .iter()
+                .any(|tb| rects_overlap((tb.from.2, tb.from.0, tb.to.2, tb.to.0), rect))
+    }
+
+    #[test]
+    fn paginate_empty_page_pruning_index_matches_naive_across_all_content_types_and_modes() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        // 1. 单元格值
+        sh.set(0, 0, Cell { value: Value::Text("A1".into()), formula: None });
+        // 2. 单元格稀疏样式（无格值）
+        sh.styles.insert(crate::model::CellRef { row: 60, col: 1 }, 1);
+        // 3. 整行样式与整列样式
+        sh.row_styles.insert(120, 1);
+        sh.col_styles.insert(20, 1);
+        // 4. 合并单元格
+        sh.merges.merge_range(180, 10, 182, 12);
+        // 5. 条件格式（>20 个区域，同时覆盖 RectOverlapIndex 排序双向分支）
+        let mut cf_ranges = Vec::new();
+        for k in 0..24u32 {
+            cf_ranges.push((240 + k, 1, 240 + k, 2));
+        }
+        sh.cf.dxfs.push(crate::cf::Dxf {
+            fill: Some([254, 243, 199]),
+            ..Default::default()
+        });
+        sh.cf.blocks.push(crate::cf::CfBlock {
+            ranges: cf_ranges,
+            rules: vec![crate::cf::CfRule {
+                kind: crate::cf::CfKind::Avg {
+                    above: true,
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        // 6. 迷你图
+        let mut sp = crate::sparkline::Sparkline::default();
+        sp.r = 290;
+        sp.c = 10;
+        sp.rect = (0, 0, 0, 1);
+        sh.sparklines.push(sp);
+        // 7. 传统批注
+        sh.notes.insert(
+            crate::model::CellRef { row: 340, col: 1 },
+            crate::notes::Note {
+                r: 340,
+                c: 1,
+                text: "note".into(),
+                author: "tester".into(),
+            },
+        );
+        // 8. 线程批注
+        sh.threads.insert(
+            crate::model::CellRef { row: 390, col: 10 },
+            crate::notes::ThreadedComment {
+                r: 390,
+                c: 10,
+                resolved: false,
+                entries: Vec::new(),
+            },
+        );
+        // 9. 图表
+        let mut ch = crate::charts::Chart::default();
+        ch.anchor = (440, 1, 450, 4);
+        sh.charts.push(ch);
+        // 10. 图片
+        let mut pic = crate::pic::Picture::default();
+        pic.rect = (490, 10, 498, 12);
+        sh.pictures.push(pic);
+        // 11. 文本框
+        let mut tb = crate::textbox::TextBox::default();
+        tb.from = (1, 0, 540, 0);
+        tb.to = (3, 0, 545, 0);
+        sh.textboxes.push(tb);
+
+        for over_then_down in [false, true] {
+            for with_titles in [false, true] {
+                let mut setup = PageSetup::default();
+                setup.page_order_over_then_down = over_then_down;
+                if with_titles {
+                    setup.title_rows = Some((0, 1));
+                    setup.title_cols = Some((0, 0));
+                }
+                let pruned = paginate(&wb.sheets[0], &setup);
+
+                // 用 headings=true 取未裁剪全网格，再以朴素全表扫描对照验证每一页保留决策完全一致。
+                let mut unpruned_setup = setup.clone();
+                unpruned_setup.gridlines = true;
+                let full_grid = paginate(&wb.sheets[0], &unpruned_setup);
+                let expected: Vec<PageSpan> = full_grid
+                    .pages
+                    .iter()
+                    .filter(|span| span_has_any_content_naive(&wb.sheets[0], span))
+                    .cloned()
+                    .collect();
+                assert!(
+                    pruned.pages.len() < full_grid.pages.len(),
+                    "default setup should prune empty pages (over={over_then_down}, titles={with_titles})"
+                );
+                assert_eq!(
+                    pruned.pages, expected,
+                    "indexed pruning must match naive scan exactly (over={over_then_down}, titles={with_titles})"
+                );
+            }
+        }
+
+        // headings=true 与显式 print_area 必须完整保留网格页，不做空页裁剪。
+        let mut heading_setup = PageSetup::default();
+        heading_setup.headings = true;
+        let heading_layout = paginate(&wb.sheets[0], &heading_setup);
+        let mut grid_setup = PageSetup::default();
+        grid_setup.gridlines = true;
+        let grid_layout = paginate(&wb.sheets[0], &grid_setup);
+        assert!(heading_layout.pages.len() >= grid_layout.pages.len());
+
+        let mut area_setup = PageSetup::default();
+        area_setup.print_area = Some((0, 0, 300, 18));
+        let area_layout = paginate(&wb.sheets[0], &area_setup);
+        let mut area_grid_setup = area_setup.clone();
+        area_grid_setup.gridlines = true;
+        assert_eq!(
+            area_layout.pages,
+            paginate(&wb.sheets[0], &area_grid_setup).pages
+        );
+
+        // 验证 SheetRenderCache 跨页复用与单次 page_ops_with 输出完全一致。
+        let layout = paginate(&wb.sheets[0], &PageSetup::default());
+        let mut cache = SheetRenderCache::new(&wb, 0);
+        for pi in 0..layout.pages.len().min(6) {
+            let cached = cache.page_ops(&wb, 0, &layout, pi, None);
+            let direct = page_ops_with(&wb, 0, &layout, pi, None);
+            assert_eq!(cached.rects, direct.rects);
+            assert_eq!(cached.lines, direct.lines);
+            assert_eq!(cached.texts.len(), direct.texts.len());
+            assert_eq!(cached.watermarks.len(), direct.watermarks.len());
+        }
+    }
+
+    #[test]
+    fn paginate_many_row_styles_empty_page_pruning_avoids_quadratic_scan() {
+        let mut sh = Sheet::new("ManyRowStyles");
+        sh.set(0, 0, Cell { value: Value::Text("Start".into()), formula: None });
+        sh.set(40_000, 18, Cell { value: Value::Text("End".into()), formula: None });
+        // 20,000 条整行样式分布在首尾两段，中间 10,000..30,000 行完全空白（约 400+ 行页 × 3 列页 = 1200+ 空页）。
+        for r in 0..10_000u32 {
+            sh.row_styles.insert(r, 1);
+        }
+        for r in 30_000..40_000u32 {
+            sh.row_styles.insert(r, 1);
+        }
+        // 叠加大量批注与合并单元格，确保空页裁剪不再逐页扫描全表集合。
+        for i in 0..300u32 {
+            sh.notes.insert(
+                crate::model::CellRef { row: i * 10, col: 0 },
+                crate::notes::Note {
+                    r: i * 10,
+                    c: 0,
+                    text: "n".into(),
+                    author: "a".into(),
+                },
+            );
+            sh.merges.merge_range(30_000 + i * 10, 1, 30_000 + i * 10, 2);
+        }
+
+        let setup = PageSetup::default();
+        let t0 = std::time::Instant::now();
+        let layout = paginate(&sh, &setup);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(
+            elapsed_ms < 500.0,
+            "paginate with 20k row_styles and >2000 candidate pages must avoid O(Pages * |row_styles|), took {elapsed_ms:.2} ms"
+        );
+        // 中间完全空白区 10,000..30,000 内的纯空页必须全部被裁剪。
+        assert!(
+            layout
+                .pages
+                .iter()
+                .all(|p| !(p.rows.0 >= 10_000 && p.rows.1 < 30_000)),
+            "all completely empty pages in rows 10,000..30,000 must be pruned"
+        );
+        // 首尾含 row_styles / 单元格的页必须保留。
+        assert!(layout.pages.iter().any(|p| p.rows.0 == 0 && p.cols.0 == 0));
+        assert!(
+            layout
+                .pages
+                .iter()
+                .any(|p| p.rows.0 <= 40_000 && p.rows.1 >= 40_000 && p.cols.1 >= 18)
         );
     }
 }

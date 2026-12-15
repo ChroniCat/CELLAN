@@ -1084,6 +1084,33 @@ impl SheetApp {
             }
         }
         self.tasks.poll_pdf_export(&mut self.status, ctx);
+        if let Some(res) = self.tasks.poll_png_export(ctx) {
+            let en = crate::i18n::is_en();
+            match res {
+                Ok((path, dpi)) => {
+                    self.status = if en {
+                        format!("Exported {dpi} DPI PNG: {}", path.display())
+                    } else {
+                        format!("已导出 {dpi} DPI 高清 PNG：{}", path.display())
+                    };
+                }
+                Err(err) => {
+                    self.status = if en {
+                        format!("PNG export failed: {err}")
+                    } else {
+                        format!("PNG 导出失败：{err}")
+                    };
+                    self.set_notice(crate::NoticeBanner {
+                        level: crate::NoticeLevel::Error,
+                        title: crate::i18n::pick("PNG 导出失败", "PNG Export Failed").into(),
+                        detail: err,
+                        actions: Vec::new(),
+                        tag: Some("png_export_err"),
+                        target_doc_uid: Some(self.doc_uid),
+                    });
+                }
+            }
+        }
         self.poll_excel_multiselect_copy(ctx);
         if self.app.csv_job.is_none() {
             return;
