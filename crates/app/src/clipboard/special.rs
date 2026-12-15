@@ -13,6 +13,10 @@ impl SheetApp {
         self.draw_paste_special_wps(ctx);
     }
 
+    pub(super) fn xmlss_values_only_for_policy(policy: &CellTransferPolicy) -> bool {
+        policy.evaluates_formulas_to_values() && !policy.writes_styles()
+    }
+
     /// 执行选择性粘贴：内部剪贴板优先，其次系统剪贴板（富格式 XMLSS/HTML 优先于纯文本）
     pub(crate) fn paste_special_apply(&mut self, ctx: &egui::Context) {
         let seq_now = super::current_os_clipboard_seq();
@@ -21,16 +25,62 @@ impl SheetApp {
                 && self.clipboard.clip.is_some()
                 && self.clipboard.clip_stamp.is_some()
                 && self.clipboard.clip_seq.is_some_and(|saved| seq_now == Some(saved)));
-        // In non-test mode, defer reading CF_UNICODETEXT until after checking rich formats
-        // and size bounds so Paste Special never blocks on unbounded arboard::get_text().
-        let ext_text = if unchanged {
-            None
-        } else if cfg!(test) {
-            self.system_paste_text()
-        } else {
-            None
+        if unchanged {
+            self.paste_special_apply_impl(ctx, None, None, true);
+            return;
+        }
+        if cfg!(test) {
+            let ext_text = self.system_paste_text();
+            self.paste_special_apply_impl(ctx, ext_text, None, true);
+            return;
+        }
+        // When `clip_seq` is unavailable (`None`) and no native delayed owner exists, passing
+        // `ext_text = None` into `internal_clip_for(None, true)` would wrongly treat a stale
+        // internal clip as current. Verify bounded OS clipboard text first before falling back.
+        let needs_stamp_verify = self.clipboard.clip.is_some()
+            && self.deferred_clip_current().is_none()
+            && !self.is_cross_doc_eager_clip()
+            && !self.clipboard_seq_changed_now(seq_now);
+        if !needs_stamp_verify {
+            self.paste_special_apply_impl(ctx, None, None, true);
+            return;
+        }
+        let mut force_external = false;
+        let ext_text = match office_clipboard::read_raw_unicode_text_checked(
+            super::paste::MAX_TSV_INPUT_BYTES,
+        ) {
+            Some(office_clipboard::RawTextRead::TooLarge { .. }) => {
+                force_external = true;
+                None
+            }
+            Some(office_clipboard::RawTextRead::Utf16(words)) => {
+                if self.internal_clip_matches_utf16(&words) {
+                    None
+                } else {
+                    force_external = true;
+                    if words.len().saturating_mul(2) <= super::paste::BG_TSV_PARSE_THRESHOLD_BYTES {
+                        let decoded = String::from_utf16_lossy(&words);
+                        (!decoded.is_empty()).then_some(decoded)
+                    } else {
+                        None
+                    }
+                }
+            }
+            None => {
+                if office_clipboard::has_rich_table_format() {
+                    force_external = true;
+                    None
+                } else {
+                    let sys = super::read_system_clip();
+                    (!sys.text.is_empty()).then_some(sys.text)
+                }
+            }
         };
+        if force_external {
+            self.clipboard.bg_paste = Some(super::BackgroundPaste::force_external(self));
+        }
         self.paste_special_apply_impl(ctx, ext_text, None, true);
+        let _ = super::BackgroundPaste::take_force_external(&mut self.clipboard.bg_paste);
     }
 
 
@@ -118,6 +168,7 @@ impl SheetApp {
         allow_os_rich: bool,
     ) {
         let pre_parsed_tsv = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+        let force_external = super::BackgroundPaste::take_force_external(&mut self.clipboard.bg_paste);
         let allow_bg = pre_parsed_tsv.is_none() && ext_rich.is_none();
         if self.edit_blocked() {
             return;
@@ -128,7 +179,8 @@ impl SheetApp {
         // 内部剪贴板：matrix 是要粘贴的格子，coords 记录每格在源表里的绝对坐标。
         // 外部文本没有源坐标，公式只能按原文粘贴（不偏移）。
         // 关键：内部 Clip 不能遮盖后复制到系统剪贴板的新内容——与普通粘贴同一判定。
-        let use_internal = pre_parsed_tsv.is_none()
+        let use_internal = !force_external
+            && pre_parsed_tsv.is_none()
             && ext_rich.is_none()
             && self.internal_clip_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
@@ -256,13 +308,13 @@ impl SheetApp {
                 let mut skip_html = false;
                 if office_clipboard::has_xml_spreadsheet() {
                     if let Some(raw) = office_clipboard::read_raw_xmlss() {
-                        let values_only = policy.evaluates_formulas_to_values();
+                        let xmlss_values_only = Self::xmlss_values_only_for_policy(&policy);
                         if allow_bg && raw.len() > super::paste::BG_XMLSS_PARSE_THRESHOLD_BYTES {
                             let mb = raw.len() as f64 / (1024.0 * 1024.0);
-                            let tx = self.begin_background_paste_payload(values_only, Some(ps_cfg));
+                            let tx = self.begin_background_paste_payload(xmlss_values_only, Some(ps_cfg));
                             self.status = format!("正在后台解析选择性粘贴数据（{mb:.1} MB）…");
                             std::thread::spawn(move || {
-                                let res = match office_clipboard::parse_raw_xmlss_checked(&raw, values_only) {
+                                let res = match office_clipboard::parse_raw_xmlss_checked(&raw, xmlss_values_only) {
                                     office_clipboard::XmlssRawParse::Sparse(sparse) => {
                                         Ok(super::sparse::BackgroundPastePayload::Xmlss(sparse))
                                     }
@@ -275,7 +327,7 @@ impl SheetApp {
                             });
                             return;
                         }
-                        match office_clipboard::parse_raw_xmlss_checked(&raw, values_only) {
+                        match office_clipboard::parse_raw_xmlss_checked(&raw, xmlss_values_only) {
                             office_clipboard::XmlssRawParse::Sparse(sparse) => {
                                 resolved_rich = Some(office_clipboard::RichClipboard::Sparse(sparse));
                             }
@@ -1265,5 +1317,111 @@ mod tests {
         assert!(sheetcore::dv::find(rules, 2010, 6).is_none());
         app.do_undo(false);
         assert!(sheetcore::dv::find(&app.wb.sheet(0).dv, 10, 2).is_none());
+    }
+
+    #[test]
+    fn perf_4c_paste_special_values_and_numfmt_xmlss_and_stale_clip_guards() {
+        let _env = crate::test_env::TestEnv::new("ps-values-numfmt-and-stale-clip");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // 1) PasteValuesAndNumberFormats (ps_kind = 6) must keep XMLSS styles so number formats
+        //    survive while formulas are flattened and non-number-format styles are not copied.
+        let values_only_policy = CellTransferPolicy::for_op(TransferOpKind::PasteValues);
+        let values_numfmt_policy =
+            CellTransferPolicy::for_op(TransferOpKind::PasteValuesAndNumberFormats);
+        assert!(SheetApp::xmlss_values_only_for_policy(&values_only_policy));
+        assert!(!SheetApp::xmlss_values_only_for_policy(&values_numfmt_policy));
+
+        let xml = r##"<?xml version="1.0"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Styles>
+  <Style ss:ID="Default" ss:Name="Normal"/>
+  <Style ss:ID="sCur">
+   <Font ss:Bold="1"/>
+   <Interior ss:Color="#FFF2CC" ss:Pattern="Solid"/>
+   <NumberFormat ss:Format="#,##0.00"/>
+  </Style>
+ </Styles>
+ <Worksheet ss:Name="Sheet1">
+  <Table ss:ExpandedColumnCount="1" ss:ExpandedRowCount="1">
+   <Row>
+    <Cell ss:StyleID="sCur" ss:Formula="=RC[-1]*2"><Data ss:Type="Number">1234.5</Data></Cell>
+   </Row>
+  </Table>
+ </Worksheet>
+</Workbook>"##;
+
+        let parsed = office_clipboard::parse_raw_xmlss_checked(
+            xml.as_bytes(),
+            SheetApp::xmlss_values_only_for_policy(&values_numfmt_policy),
+        );
+        let office_clipboard::XmlssRawParse::Sparse(sparse) = parsed else {
+            panic!("expected Sparse XMLSS parse");
+        };
+        assert!(sparse.styles.len() > 1, "styles must be retained for ps_kind = 6");
+
+        // Sync Paste Special ps_kind = 6
+        app.sel = (0, 2); // C1
+        app.sel_end = app.sel;
+        app.dialogs.cell_sheet.ps_kind = 6;
+        app.dialogs.cell_sheet.ps_op = 0;
+        app.dialogs.cell_sheet.ps_transpose = false;
+        app.dialogs.cell_sheet.ps_skip_blanks = false;
+        app.paste_special_apply_rich(
+            &ctx,
+            None,
+            Some(office_clipboard::RichClipboard::Sparse(sparse.clone())),
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 2), sheetcore::Value::Number(1234.5));
+        assert!(app.wb.sheet(0).formula_of(0, 2).is_none(), "formula must be flattened to value");
+        let c1_st = app.wb.styles.get(app.wb.sheet(0).style_of(0, 2));
+        assert_eq!(c1_st.format, "#,##0.00");
+        assert!(!c1_st.bold && c1_st.fill.is_none());
+
+        // Async background Paste Special ps_kind = 6 path
+        app.sel = (1, 2); // C2
+        app.sel_end = app.sel;
+        let ps_cfg = super::super::sparse::PasteSpecialBgConfig {
+            ps_kind: 6,
+            ps_op: 0,
+            ps_transpose: false,
+            ps_skip_blanks: false,
+        };
+        let tx = app.begin_background_paste_payload(false, Some(ps_cfg));
+        tx.send(Ok(super::super::sparse::BackgroundPastePayload::Xmlss(sparse)))
+            .unwrap();
+        app.poll_background_paste();
+        assert_eq!(app.wb.sheet(0).value(1, 2), sheetcore::Value::Number(1234.5));
+        assert!(app.wb.sheet(0).formula_of(1, 2).is_none());
+        assert_eq!(app.wb.styles.get(app.wb.sheet(0).style_of(1, 2)).format, "#,##0.00");
+
+        // 2) UTF-16 stamp comparison & ForceExternal prevent stale internal clip hijack when clip_seq is None.
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("内部旧值".into()),
+                formula: None,
+            },
+        );
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.clip_copy(false, &ctx);
+        app.clipboard.clip_seq = None;
+        let stamp_u16: Vec<u16> = "内部旧值\r\n".encode_utf16().collect();
+        assert!(app.internal_clip_matches_utf16(&stamp_u16));
+        let ext_u16: Vec<u16> = "外部新值\r\n".encode_utf16().collect();
+        assert!(!app.internal_clip_matches_utf16(&ext_u16));
+        let giant_u16 = vec![b'A' as u16; 300_000];
+        assert!(!app.internal_clip_matches_utf16(&giant_u16));
+
+        app.sel = (3, 0);
+        app.sel_end = (3, 0);
+        app.dialogs.cell_sheet.ps_kind = 0;
+        app.clipboard.bg_paste = Some(super::super::BackgroundPaste::force_external(&app));
+        app.paste_special_apply_impl(&ctx, Some("外部新值".into()), None, false);
+        assert_eq!(app.wb.sheet(0).value(3, 0), sheetcore::Value::Text("外部新值".into()));
     }
 }

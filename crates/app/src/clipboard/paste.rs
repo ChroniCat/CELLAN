@@ -252,6 +252,7 @@ impl SheetApp {
                 return;
             }
             // 所有入口共用同一份“最新系统剪贴板”：Ribbon/右键没传文本时主动读（若 Win32 序列号未变则直接走内部块，免锁免拷贝）。
+            let mut matched_internal_utf16 = false;
             let text = if let Some(t) = text.filter(|t| !t.is_empty()) {
                 Some(t)
             } else if owns_range || seq_unchanged {
@@ -266,29 +267,49 @@ impl SheetApp {
                         actual_bytes,
                         limit_bytes,
                     }) => {
+                        let allow_bg = std::env::var_os("SC_CLIP_LOG").is_none();
+                        if (!values_only || office_clipboard::has_xml_spreadsheet())
+                            && office_clipboard::has_rich_table_format()
+                            && self.try_paste_external_rich(values_only, None, allow_bg)
+                        {
+                            return;
+                        }
                         self.status = format_tsv_size_limit_msg(actual_bytes, limit_bytes);
                         return;
                     }
                     Some(office_clipboard::RawTextRead::Utf16(words)) => {
                         let approx_bytes = words.len().saturating_mul(2);
                         if approx_bytes > BG_TSV_PARSE_THRESHOLD_BYTES {
-                            let mb = approx_bytes as f64 / (1024.0 * 1024.0);
-                            let tx = self.begin_background_paste_payload(values_only, None);
-                            self.status = format!("正在后台解析剪贴板文本（{mb:.1} MB）…");
-                            std::thread::spawn(move || {
-                                let decoded = String::from_utf16_lossy(&words);
-                                let res = Self::parse_tsv_checked(
-                                    &decoded,
-                                    MAX_TSV_INPUT_BYTES,
-                                    MAX_TSV_PARSE_CELLS,
-                                )
-                                .map(super::sparse::BackgroundPastePayload::Tsv);
-                                let _ = tx.send(res);
-                            });
-                            return;
+                            if self.internal_clip_matches_utf16(&words) {
+                                matched_internal_utf16 = true;
+                                None
+                            } else {
+                                let allow_bg = std::env::var_os("SC_CLIP_LOG").is_none();
+                                if (!values_only || office_clipboard::has_xml_spreadsheet())
+                                    && office_clipboard::has_rich_table_format()
+                                    && self.try_paste_external_rich(values_only, None, allow_bg)
+                                {
+                                    return;
+                                }
+                                let mb = approx_bytes as f64 / (1024.0 * 1024.0);
+                                let tx = self.begin_background_paste_payload(values_only, None);
+                                self.status = format!("正在后台解析剪贴板文本（{mb:.1} MB）…");
+                                std::thread::spawn(move || {
+                                    let decoded = String::from_utf16_lossy(&words);
+                                    let res = Self::parse_tsv_checked(
+                                        &decoded,
+                                        MAX_TSV_INPUT_BYTES,
+                                        MAX_TSV_PARSE_CELLS,
+                                    )
+                                    .map(super::sparse::BackgroundPastePayload::Tsv);
+                                    let _ = tx.send(res);
+                                });
+                                return;
+                            }
+                        } else {
+                            let decoded = String::from_utf16_lossy(&words);
+                            (!decoded.is_empty()).then_some(decoded)
                         }
-                        let decoded = String::from_utf16_lossy(&words);
-                        (!decoded.is_empty()).then_some(decoded)
                     }
                     None => {
                         let sys = read_system_clip();
@@ -298,7 +319,8 @@ impl SheetApp {
             };
             // 三个入口（Ribbon/右键/Ctrl+V）共用这一份判断：系统剪贴板比内部 clip 新时，
             // 富格式走 Office XMLSS/HTML，纯文本才退回 TSV。
-            let use_internal = self.internal_clip_for(text.as_deref(), false).is_some();
+            let use_internal =
+                matched_internal_utf16 || self.internal_clip_for(text.as_deref(), false).is_some();
             if !use_internal && (!values_only || office_clipboard::has_xml_spreadsheet()) {
                 let allow_bg = std::env::var_os("SC_CLIP_LOG").is_none();
                 if self.try_paste_external_rich(values_only, text.clone(), allow_bg) {

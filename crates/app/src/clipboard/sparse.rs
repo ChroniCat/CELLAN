@@ -29,6 +29,7 @@ enum BackgroundPasteReceiver {
     Xmlss(mpsc::Receiver<ParsedPaste>),
     Payload(mpsc::Receiver<Result<BackgroundPastePayload, String>>),
     ReadyTsv(Vec<Vec<(Cell, u16)>>),
+    ForceExternal,
 }
 
 pub(crate) struct BackgroundPaste {
@@ -42,7 +43,10 @@ pub(crate) struct BackgroundPaste {
 
 impl BackgroundPaste {
     pub(crate) fn is_pending(&self) -> bool {
-        !matches!(self.result, BackgroundPasteReceiver::ReadyTsv(_))
+        !matches!(
+            self.result,
+            BackgroundPasteReceiver::ReadyTsv(_) | BackgroundPasteReceiver::ForceExternal
+        )
     }
 
     pub(super) fn ready_tsv(
@@ -72,6 +76,31 @@ impl BackgroundPaste {
             }
         } else {
             None
+        }
+    }
+
+    pub(super) fn force_external(app: &SheetApp) -> Self {
+        let gate = crate::bg_gate::CoordGate::sheet(app.doc_uid, &app.wb, app.sheet_idx)
+            .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(app.doc_uid, &app.wb));
+        Self {
+            target: SheetEditTarget::current(app, app.sel),
+            sel_end: app.sel_end,
+            gate,
+            values_only: false,
+            special: None,
+            result: BackgroundPasteReceiver::ForceExternal,
+        }
+    }
+
+    pub(super) fn take_force_external(slot: &mut Option<Self>) -> bool {
+        if matches!(
+            slot.as_ref().map(|p| &p.result),
+            Some(BackgroundPasteReceiver::ForceExternal)
+        ) {
+            *slot = None;
+            true
+        } else {
+            false
         }
     }
 }
@@ -197,7 +226,7 @@ impl SheetApp {
                 Err(e) => Err(e),
             },
             BackgroundPasteReceiver::Payload(rx) => rx.try_recv(),
-            BackgroundPasteReceiver::ReadyTsv(_) => {
+            BackgroundPasteReceiver::ReadyTsv(_) | BackgroundPasteReceiver::ForceExternal => {
                 self.clipboard.bg_paste = None;
                 return;
             }
