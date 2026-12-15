@@ -397,6 +397,88 @@ pub fn store_path(wb: &crate::model::Workbook, path: &std::path::Path) -> String
 }
 
 
+fn parse_sources_xml(xml: &str) -> Vec<Source> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<source ") {
+        rest = &rest[i..];
+        let Some(gt) = rest.find('>') else { break };
+        let head = &rest[..gt];
+        let name = head
+            .find("name=\"")
+            .map(|p| {
+                let after = &head[p + 6..];
+                after.split('"').next().unwrap_or("").to_string()
+            })
+            .unwrap_or_default();
+        let Some(close) = rest.find("</source>") else { break };
+        let text = &rest[gt + 1..close];
+        if let Some(src) = Source::from_name_text(&name, text) {
+            out.push(src);
+        }
+        rest = &rest[close + 9..];
+    }
+    out
+}
+
+fn parse_sources_from_props_xml(xml: &str) -> Vec<Source> {
+    let mut out = Vec::new();
+    for (name, text) in read_all_props(xml) {
+        if name.starts_with("_sc_src_") {
+            if let Some(src) = Source::from_name_text(&name, &text) {
+                out.push(src);
+            }
+        }
+    }
+    out
+}
+
+fn parse_sources_from_defined_names(names: &[(String, Option<usize>, String)]) -> Vec<Source> {
+    let mut out = Vec::new();
+    for (n, _, t) in names {
+        if n.starts_with("_sc_src_") {
+            if let Some(src) = Source::from_name_text(n, t) {
+                out.push(src);
+            }
+        }
+    }
+    out
+}
+
+/// 从已打开的 ZIP 与已解析的名称表读取数据源（零额外 `File::open` / `ZipArchive::new`）。
+pub(crate) fn read_sources_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    defined_names: &[(String, Option<usize>, String)],
+) -> Vec<Source> {
+    if let Some(idx) = zip.index_for_name("docProps/custom.xml") {
+        if let Ok(mut entry) = zip.by_index(idx) {
+            if let Ok(xml) = crate::fixups::read_zip_entry_string_limited(
+                &mut entry,
+                crate::fixups::MAX_META_PART_BYTES,
+            ) {
+                let props = parse_sources_from_props_xml(&xml);
+                if !props.is_empty() {
+                    return props;
+                }
+            }
+        }
+    }
+    if let Some(idx) = zip.index_for_name("xl/sheetcore/sources.xml") {
+        if let Ok(mut entry) = zip.by_index(idx) {
+            if let Ok(xml) = crate::fixups::read_zip_entry_string_limited(
+                &mut entry,
+                crate::fixups::MAX_META_PART_BYTES,
+            ) {
+                let out = parse_sources_xml(&xml);
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    parse_sources_from_defined_names(defined_names)
+}
+
 /// 从包里读数据源：优先新部件 `xl/sheetcore/sources.xml`，
 /// 老文件里存在 definedNames 的 `_sc_src_*` 也认。
 pub fn read_sources(path: &std::path::Path) -> Vec<Source> {
@@ -404,38 +486,12 @@ pub fn read_sources(path: &std::path::Path) -> Vec<Source> {
     if !props.is_empty() {
         return props;
     }
-    let mut out = Vec::new();
-    if let Some(xml) = crate::fixups::read_part_file(path, "xl/sheetcore/sources.xml")
+    let out = crate::fixups::read_part_file(path, "xl/sheetcore/sources.xml")
         .and_then(|b| String::from_utf8(b).ok())
-    {
-        let mut rest = xml.as_str();
-        while let Some(i) = rest.find("<source ") {
-            rest = &rest[i..];
-            let Some(gt) = rest.find('>') else { break };
-            let head = &rest[..gt];
-            let name = head
-                .find("name=\"")
-                .map(|p| {
-                    let after = &head[p + 6..];
-                    after.split('"').next().unwrap_or("").to_string()
-                })
-                .unwrap_or_default();
-            let Some(close) = rest.find("</source>") else { break };
-            let text = &rest[gt + 1..close];
-            if let Some(src) = Source::from_name_text(&name, text) {
-                out.push(src);
-            }
-            rest = &rest[close + 9..];
-        }
-    }
+        .map(|xml| parse_sources_xml(&xml))
+        .unwrap_or_default();
     if out.is_empty() {
-        for (n, _, t) in crate::patch::read_defined_names(path) {
-            if n.starts_with("_sc_src_") {
-                if let Some(src) = Source::from_name_text(&n, &t) {
-                    out.push(src);
-                }
-            }
-        }
+        return parse_sources_from_defined_names(&crate::patch::read_defined_names(path));
     }
     out
 }
@@ -795,19 +851,12 @@ fn remove_custom_part(path: &std::path::Path) -> anyhow::Result<()> {
 
 /// 从 `docProps/custom.xml` 里读数据源
 fn read_sources_from_props(path: &std::path::Path) -> Vec<Source> {
-    let Some(xml) = crate::fixups::read_part_file(path, "docProps/custom.xml").and_then(|b| String::from_utf8(b).ok())
+    let Some(xml) = crate::fixups::read_part_file(path, "docProps/custom.xml")
+        .and_then(|b| String::from_utf8(b).ok())
     else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for (name, text) in read_all_props(&xml) {
-        if name.starts_with("_sc_src_") {
-            if let Some(src) = Source::from_name_text(&name, &text) {
-                out.push(src);
-            }
-        }
-    }
-    out
+    parse_sources_from_props_xml(&xml)
 }
 
 /// 按命名空间解析所有自定义属性 → (name, 文本值)。

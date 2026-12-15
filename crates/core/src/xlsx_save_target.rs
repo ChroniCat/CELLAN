@@ -214,6 +214,31 @@ fn resolve_deferred_digest(path: &Path, expected_snap: &DeferredFileSnapshot) ->
     Ok(hasher.finalize().into())
 }
 
+fn known_workbook_digest_nonblocking(
+    wb: &Workbook,
+    path: &Path,
+) -> (Option<[u8; 32]>, Option<std::sync::Arc<crate::model::BasePackage>>) {
+    if let Some(source) = wb.package_revision.snapshot(Some(path)) {
+        if let Some(digest) = source.try_expected_digest() {
+            return (Some(digest), None);
+        }
+        if source.preserved.is_pending() {
+            return (None, Some(std::sync::Arc::clone(&source.preserved)));
+        }
+    }
+    let other = wb
+        .path
+        .as_deref()
+        .filter(|source| super::same_file(source, path))
+        .and_then(|_| {
+            wb.document_signature_source
+                .or(wb.biff8_source)
+                .or(wb.xlsb_source)
+                .or_else(|| wb.office_source.as_ref().map(|source| source.original_digest))
+        });
+    (other, None)
+}
+
 fn known_workbook_digest(wb: &Workbook, path: &Path) -> Option<[u8; 32]> {
     // In-place saves compare with the opened version, even if the public
     // file has already been replaced or removed before Ctrl+S.
@@ -239,6 +264,7 @@ pub struct SaveTarget {
     path: PathBuf,
     pub(super) expected: Option<[u8; 32]>,
     deferred: Option<DeferredFileSnapshot>,
+    pending_base: Option<std::sync::Arc<crate::model::BasePackage>>,
 }
 
 impl SaveTarget {
@@ -259,6 +285,7 @@ impl SaveTarget {
             path: path.to_owned(),
             expected,
             deferred: None,
+            pending_base: None,
         })
     }
 
@@ -272,6 +299,7 @@ impl SaveTarget {
             path: path.to_owned(),
             expected: None,
             deferred,
+            pending_base: None,
         })
     }
 
@@ -286,6 +314,7 @@ impl SaveTarget {
             path: path.to_owned(),
             expected: None,
             deferred: None,
+            pending_base: None,
         })
     }
 
@@ -295,28 +324,53 @@ impl SaveTarget {
                 path: path.to_owned(),
                 expected: Some(digest),
                 deferred: None,
+                pending_base: None,
             }),
             None => Self::capture(path),
         }
     }
 
     /// Non-blocking UI-thread target binding for workbook saves:
-    /// reuses any precomputed open-time digest immediately (zero disk I/O), and otherwise records
-    /// lightweight file identity so the background save worker streams SHA-256 off the UI thread.
+    /// reuses any precomputed or in-flight open-time retain immediately (zero disk I/O),
+    /// and otherwise records lightweight file identity so the background save worker streams
+    /// SHA-256 off the UI thread.
     pub fn prepare_deferred(wb: &Workbook, path: &Path) -> Result<Self> {
-        match known_workbook_digest(wb, path) {
-            Some(digest) => Ok(Self {
+        match known_workbook_digest_nonblocking(wb, path) {
+            (Some(digest), _) => Ok(Self {
                 path: path.to_owned(),
                 expected: Some(digest),
                 deferred: None,
+                pending_base: None,
             }),
-            None => Self::capture_deferred(path),
+            (None, Some(base)) => Ok(Self {
+                path: path.to_owned(),
+                expected: None,
+                deferred: None,
+                pending_base: Some(base),
+            }),
+            (None, None) => Self::capture_deferred(path),
         }
     }
 
-    /// Resolve any deferred target identity into an authoritative SHA-256 digest on a worker
-    /// thread, failing closed if another process modified or removed the target since selection.
+    pub(super) fn has_pending_base(&self) -> bool {
+        self.pending_base.is_some()
+    }
+
+    /// Resolve any deferred target identity or in-flight open retain into an authoritative
+    /// SHA-256 digest on a worker thread, failing closed if another process modified or
+    /// removed the target since selection.
     pub fn resolve(self) -> Result<Self> {
+        if let Some(base) = self.pending_base {
+            if let Some(digest) = base.wait_digest() {
+                return Ok(Self {
+                    path: self.path,
+                    expected: Some(digest),
+                    deferred: None,
+                    pending_base: None,
+                });
+            }
+            anyhow::bail!("打开时的基准文件摘要不可用，为避免覆盖外部修改请重新打开后再保存");
+        }
         let Some(snapshot) = self.deferred else {
             return Ok(self);
         };
@@ -325,6 +379,7 @@ impl SaveTarget {
             path: self.path,
             expected: Some(digest),
             deferred: None,
+            pending_base: None,
         })
     }
 
@@ -336,10 +391,11 @@ impl SaveTarget {
     /// Digest bound to this target. Commit still verifies the file before replacing it.
     pub fn expected_digest(&self) -> Option<[u8; 32]> {
         self.expected
+            .or_else(|| self.pending_base.as_ref().and_then(|base| base.wait_digest()))
     }
 
     pub fn exists_at_selection(&self) -> bool {
-        self.expected.is_some() || self.deferred.is_some()
+        self.expected.is_some() || self.deferred.is_some() || self.pending_base.is_some()
     }
 
     pub fn path(&self) -> &Path {
@@ -349,7 +405,7 @@ impl SaveTarget {
     /// Publish an export only when the selected destination is still the approved version.
     /// The producer receives a same-volume temporary path with the requested extension.
     pub fn write_export<T>(&self, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-        let resolved = if self.deferred.is_some() {
+        let resolved = if self.deferred.is_some() || self.pending_base.is_some() {
             Some(self.clone().resolve()?)
         } else {
             None
@@ -386,13 +442,21 @@ impl SaveTarget {
 
     pub(super) fn commit(&self, staged: &Path, saved_digest: [u8; 32]) -> io::Result<()> {
         let target = self.path();
-        let expected = match (self.expected, &self.deferred) {
-            (Some(digest), _) => Some(digest),
-            (None, Some(snapshot)) => Some(
+        let expected = match (self.expected, &self.pending_base, &self.deferred) {
+            (Some(digest), _, _) => Some(digest),
+            (None, Some(base), _) => match base.wait_digest() {
+                Some(digest) => Some(digest),
+                None => {
+                    return Err(io::Error::other(
+                        "打开时的基准文件摘要不可用，为避免覆盖外部修改请重新打开后再保存",
+                    ));
+                }
+            },
+            (None, None, Some(snapshot)) => Some(
                 resolve_deferred_digest(target, snapshot)
                     .map_err(|e| e.downcast::<io::Error>().unwrap_or_else(io::Error::other))?,
             ),
-            (None, None) => None,
+            (None, None, None) => None,
         };
         if let Some(expected) = expected {
             #[cfg(windows)]

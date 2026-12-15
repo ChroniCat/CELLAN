@@ -3095,9 +3095,16 @@ impl DateSystem {
 ///
 /// 通过 `Arc` 在主线程工作簿与后台保存/自动恢复快照之间共享；当最后一个引用释放且
 /// `owned_temp` 为真时，自动清理其占用的私有临时副本与宿主临时目录。
+#[derive(Debug, Clone, Copy)]
+struct AsyncBaseState {
+    done: bool,
+    ok: bool,
+    digest: Option<[u8; 32]>,
+}
+
 #[derive(Debug)]
 struct AsyncBaseWrite {
-    state: std::sync::Mutex<(bool, bool)>,
+    state: std::sync::Mutex<AsyncBaseState>,
     cvar: std::sync::Condvar,
     cancelled: std::sync::atomic::AtomicBool,
 }
@@ -3117,9 +3124,110 @@ impl BlockedRetainWrite {
 
     pub(crate) fn finish(self, ok: bool) {
         let mut guard = self.signal.state.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = (true, ok);
+        *guard = AsyncBaseState {
+            done: true,
+            ok,
+            digest: None,
+        };
         self.signal.cvar.notify_all();
     }
+}
+
+#[cfg(test)]
+pub(crate) struct OpenRetainPauseGate {
+    entered: std::sync::Mutex<bool>,
+    entered_cvar: std::sync::Condvar,
+    released: std::sync::Mutex<bool>,
+    released_cvar: std::sync::Condvar,
+    signal: std::sync::Mutex<Option<std::sync::Arc<AsyncBaseWrite>>>,
+}
+
+#[cfg(test)]
+impl OpenRetainPauseGate {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            entered: std::sync::Mutex::new(false),
+            entered_cvar: std::sync::Condvar::new(),
+            released: std::sync::Mutex::new(false),
+            released_cvar: std::sync::Condvar::new(),
+            signal: std::sync::Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn wait_entered(&self, timeout: std::time::Duration) -> bool {
+        let mut guard = self.entered.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + timeout;
+        while !*guard {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (g, res) = self
+                .entered_cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if res.timed_out() && !*guard {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.cancelled.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub(crate) fn release(&self) {
+        let mut guard = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        self.released_cvar.notify_all();
+    }
+
+    fn pause_here(&self, signal: &std::sync::Arc<AsyncBaseWrite>) {
+        *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::clone(signal));
+        {
+            let mut guard = self.entered.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            self.entered_cvar.notify_all();
+        }
+        let mut guard = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        while !*guard {
+            guard = self.released_cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[cfg(test)]
+static OPEN_RETAIN_PAUSE_GATES: std::sync::Mutex<
+    Vec<(PathBuf, std::sync::Arc<OpenRetainPauseGate>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn install_open_retain_pause_for_test(
+    path: &std::path::Path,
+    gate: std::sync::Arc<OpenRetainPauseGate>,
+) {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    OPEN_RETAIN_PAUSE_GATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((key, gate));
+}
+
+#[cfg(test)]
+fn take_open_retain_pause_for_test(
+    path: &std::path::Path,
+) -> Option<std::sync::Arc<OpenRetainPauseGate>> {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut guard = OPEN_RETAIN_PAUSE_GATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let idx = guard.iter().position(|(p, _)| *p == key)?;
+    Some(guard.remove(idx).1)
 }
 
 #[derive(Debug)]
@@ -3150,7 +3258,71 @@ fn execute_retain_write(job: RetainWriteJob) {
     };
     drop(bytes);
     let mut guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = (true, ok);
+    *guard = AsyncBaseState {
+        done: true,
+        ok,
+        digest: None,
+    };
+    signal.cvar.notify_all();
+}
+
+fn execute_retain_hashed(
+    dst: PathBuf,
+    source: std::sync::Arc<crate::xlsx::sheets::ArchiveBytes<'static>>,
+    signal: std::sync::Arc<AsyncBaseWrite>,
+    #[cfg(test)] pause_gate: Option<std::sync::Arc<OpenRetainPauseGate>>,
+) {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    #[cfg(test)]
+    if let Some(gate) = pause_gate {
+        gate.pause_here(&signal);
+    }
+    let mut ok = false;
+    let mut computed_digest = None;
+    if !signal.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        let mut hash = Sha256::new();
+        let mut out = std::fs::File::create(&dst).ok();
+        let mut write_ok = out.is_some();
+        let mut cancelled = false;
+        for chunk in source.as_slice().chunks(256 * 1024) {
+            if signal.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                cancelled = true;
+                write_ok = false;
+                break;
+            }
+            if write_ok {
+                if let Some(file) = out.as_mut() {
+                    if file.write_all(chunk).is_err() {
+                        write_ok = false;
+                        out = None;
+                        let _ = std::fs::remove_file(&dst);
+                    }
+                }
+            }
+            hash.update(chunk);
+        }
+        drop(out);
+        if !cancelled && !signal.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            computed_digest = Some(hash.finalize().into());
+            if write_ok {
+                ok = true;
+            } else {
+                let _ = std::fs::remove_file(&dst);
+            }
+        } else {
+            let _ = std::fs::remove_file(&dst);
+        }
+    }
+    // Drop the shared `ArchiveBytes` (releasing any Windows read-only mmap and file handle)
+    // BEFORE notifying waiters so immediate overwrite/rename or early close sees zero file locks.
+    drop(source);
+    let mut guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = AsyncBaseState {
+        done: true,
+        ok,
+        digest: computed_digest,
+    };
     signal.cvar.notify_all();
 }
 
@@ -3181,7 +3353,11 @@ impl BasePackage {
 
     pub(crate) fn retained_temp_async(path: PathBuf, bytes: Vec<u8>) -> std::sync::Arc<Self> {
         let signal = std::sync::Arc::new(AsyncBaseWrite {
-            state: std::sync::Mutex::new((false, false)),
+            state: std::sync::Mutex::new(AsyncBaseState {
+                done: false,
+                ok: false,
+                digest: None,
+            }),
             cvar: std::sync::Condvar::new(),
             cancelled: std::sync::atomic::AtomicBool::new(false),
         });
@@ -3204,6 +3380,73 @@ impl BasePackage {
         })
     }
 
+    /// Retain a shared read-only `ArchiveBytes` (e.g., Windows mmap) to `%TEMP%` while computing
+    /// its SHA-256 digest on a background thread without copying into a heap `Vec<u8>`.
+    /// Drops `source` immediately upon completion or cancellation before waking waiters.
+    pub(crate) fn retained_temp_async_hashed(
+        dst: PathBuf,
+        source_path: &std::path::Path,
+        source: std::sync::Arc<crate::xlsx::sheets::ArchiveBytes<'static>>,
+    ) -> std::sync::Arc<Self> {
+        let signal = std::sync::Arc::new(AsyncBaseWrite {
+            state: std::sync::Mutex::new(AsyncBaseState {
+                done: false,
+                ok: false,
+                digest: None,
+            }),
+            cvar: std::sync::Condvar::new(),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        });
+        #[cfg(test)]
+        let pause_gate = take_open_retain_pause_for_test(source_path);
+        #[cfg(not(test))]
+        let _ = source_path;
+        struct RetainHashedJob {
+            dst: PathBuf,
+            source: std::sync::Arc<crate::xlsx::sheets::ArchiveBytes<'static>>,
+            signal: std::sync::Arc<AsyncBaseWrite>,
+            #[cfg(test)]
+            pause_gate: Option<std::sync::Arc<OpenRetainPauseGate>>,
+        }
+        let job = std::sync::Arc::new(std::sync::Mutex::new(Some(RetainHashedJob {
+            dst: dst.clone(),
+            source,
+            signal: std::sync::Arc::clone(&signal),
+            #[cfg(test)]
+            pause_gate,
+        })));
+        let job_bg = std::sync::Arc::clone(&job);
+        let spawned = std::thread::Builder::new()
+            .name("cellan-retain-open".into())
+            .spawn(move || {
+                if let Some(j) = job_bg.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    execute_retain_hashed(
+                        j.dst,
+                        j.source,
+                        j.signal,
+                        #[cfg(test)]
+                        j.pause_gate,
+                    );
+                }
+            });
+        if spawned.is_err() {
+            if let Some(j) = job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                execute_retain_hashed(
+                    j.dst,
+                    j.source,
+                    j.signal,
+                    #[cfg(test)]
+                    j.pause_gate,
+                );
+            }
+        }
+        std::sync::Arc::new(Self {
+            path: dst,
+            owned_temp: true,
+            pending_write: Some(signal),
+        })
+    }
+
     pub fn borrowed(path: PathBuf) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self { path, owned_temp: false, pending_write: None })
     }
@@ -3213,7 +3456,11 @@ impl BasePackage {
         path: PathBuf,
     ) -> (std::sync::Arc<Self>, BlockedRetainWrite) {
         let signal = std::sync::Arc::new(AsyncBaseWrite {
-            state: std::sync::Mutex::new((false, false)),
+            state: std::sync::Mutex::new(AsyncBaseState {
+                done: false,
+                ok: false,
+                digest: None,
+            }),
             cvar: std::sync::Condvar::new(),
             cancelled: std::sync::atomic::AtomicBool::new(false),
         });
@@ -3226,13 +3473,37 @@ impl BasePackage {
     }
 
     #[inline]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending_write
+            .as_ref()
+            .is_some_and(|signal| !signal.state.lock().unwrap_or_else(|e| e.into_inner()).done)
+    }
+
+    #[inline]
+    pub(crate) fn try_digest(&self) -> Option<[u8; 32]> {
+        let signal = self.pending_write.as_ref()?;
+        let guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.done.then_some(guard.digest).flatten()
+    }
+
+    #[inline]
+    pub(crate) fn wait_digest(&self) -> Option<[u8; 32]> {
+        let signal = self.pending_write.as_ref()?;
+        let mut guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.done {
+            guard = signal.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.digest
+    }
+
+    #[inline]
     pub(crate) fn wait_ready(&self) -> bool {
         if let Some(signal) = &self.pending_write {
             let mut guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
-            while !guard.0 {
+            while !guard.done {
                 guard = signal.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
-            guard.1
+            guard.ok
         } else {
             true
         }
@@ -3271,7 +3542,7 @@ impl Drop for BasePackage {
 #[derive(Debug, Clone)]
 pub(crate) struct PackageSource {
     pub path: PathBuf,
-    pub digest: [u8; 32],
+    digest: Option<[u8; 32]>,
     // The shared original may have advanced while this client was a guest.
     // Never label the retained bytes (used for rollback) with this digest.
     pub delegated: Option<std::sync::Arc<DelegatedPackage>>,
@@ -3302,8 +3573,59 @@ fn same_path_lexically(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 impl PackageSource {
-    fn expected_digest(&self) -> [u8; 32] {
-        self.delegated.as_ref().map_or(self.digest, |d| d.digest)
+    pub(crate) fn new(
+        path: PathBuf,
+        digest: [u8; 32],
+        ooxml_template: bool,
+        preserved: std::sync::Arc<BasePackage>,
+    ) -> Self {
+        Self {
+            path,
+            digest: Some(digest),
+            delegated: None,
+            ooxml_template,
+            preserved,
+        }
+    }
+
+    pub(crate) fn new_async(
+        path: PathBuf,
+        ooxml_template: bool,
+        preserved: std::sync::Arc<BasePackage>,
+    ) -> Self {
+        Self {
+            path,
+            digest: None,
+            delegated: None,
+            ooxml_template,
+            preserved,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_digest(&self) -> Option<[u8; 32]> {
+        self.digest.or_else(|| self.preserved.try_digest())
+    }
+
+    #[inline]
+    pub(crate) fn wait_digest(&self) -> Option<[u8; 32]> {
+        self.digest.or_else(|| self.preserved.wait_digest())
+    }
+
+    #[inline]
+    pub(crate) fn try_expected_digest(&self) -> Option<[u8; 32]> {
+        self.delegated
+            .as_ref()
+            .map(|d| d.digest)
+            .or_else(|| self.try_digest())
+    }
+
+    #[inline]
+    pub(crate) fn expected_digest(&self) -> Option<[u8; 32]> {
+        self.delegated
+            .as_ref()
+            .map(|d| d.digest)
+            .or_else(|| self.wait_digest())
     }
 
     fn rebind_path(&mut self, old_path: &std::path::Path, new_path: &std::path::Path) {
@@ -3367,7 +3689,8 @@ impl PackageRevision {
     }
 
     pub(crate) fn expected(&self, path: &std::path::Path) -> Option<[u8; 32]> {
-        self.snapshot(Some(path)).map(|source| source.expected_digest())
+        self.snapshot(Some(path))
+            .and_then(|source| source.expected_digest())
     }
 
     pub(crate) fn rebind_path(&mut self, old_path: &std::path::Path, new_path: &std::path::Path) {
@@ -3626,7 +3949,11 @@ impl Workbook {
     /// renamed source cannot serve as an incremental collaboration base.
     pub fn package_digest_for_current_path(&self) -> Option<[u8; 32]> {
         let source = self.package_revision.snapshot(None)?;
-        (self.path.as_ref() == Some(&source.path)).then_some(source.expected_digest())
+        if self.path.as_ref() == Some(&source.path) {
+            source.expected_digest()
+        } else {
+            None
+        }
     }
 
     /// Called only for a fully acknowledged save of the same shared original.
@@ -3638,7 +3965,7 @@ impl Workbook {
             || !source.ooxml_template
             || self.document_signature_source.is_some()
             || self.decrypted.is_some() || self.encryption.is_some() || self.office_source.is_some()
-            || self.load_incomplete || source.expected_digest() != revision.previous
+            || self.load_incomplete || source.expected_digest() != Some(revision.previous)
         {
             return false;
         }

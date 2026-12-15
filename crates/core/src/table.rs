@@ -293,22 +293,30 @@ pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
 // The side scan runs before the workbook's DXFs are available. Keep only
 // the filter element so the main reader can resolve colors with its style table.
 pub(crate) fn load_with_filter_xml(path: &Path) -> HashMap<String, Vec<(Table, Option<String>)>> {
-    let mut out = HashMap::<String, Vec<(Table, Option<String>)>>::new();
     let Ok(targets) = crate::patch::sheet_targets(path) else {
-        return out;
+        return HashMap::new();
     };
     let Ok(file) = std::fs::File::open(path) else {
-        return out;
+        return HashMap::new();
     };
     let Ok(mut zip) = zip::ZipArchive::new(file) else {
-        return out;
+        return HashMap::new();
     };
+    load_with_filter_xml_from_zip(&mut zip, &targets)
+}
+
+pub(crate) fn load_with_filter_xml_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    targets: &HashMap<String, String>,
+) -> HashMap<String, Vec<(Table, Option<String>)>> {
+    let mut out = HashMap::<String, Vec<(Table, Option<String>)>>::new();
     // 工作表 rels：找 table 类型的关系指向哪个部件
     for (sheet_name, part) in targets.iter() {
         let rels = crate::hyperlinks::rels_part(part);
+        let Some(rels_idx) = zip.index_for_name(&rels) else { continue };
         let mut xml = String::new();
         {
-            let Ok(mut f) = zip.by_name(&rels) else { continue };
+            let Ok(mut f) = zip.by_index(rels_idx) else { continue };
             if f.read_to_string(&mut xml).is_err() {
                 continue;
             }
