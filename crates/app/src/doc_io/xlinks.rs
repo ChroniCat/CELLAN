@@ -1,7 +1,11 @@
 //! 外部链接内存标签同步、后台磁盘监控与不受信任链接横幅（M2-4b）。
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -18,6 +22,51 @@ mod tests;
 // The slab budget in sheetcore is per relationship. Bound its total cost even
 // when a document contains many external books or their indices are recycled.
 const MAX_TRACKED_OPEN_LINKS: usize = 16;
+const XLINK_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const XLINK_STILL_WRITING_RETRY: Duration = Duration::from_millis(150);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_THREAD_POLL_CAPTURE_CLONES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static TEST_THREAD_POLL_INTERVAL_MS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn persistent_poll_interval() -> Duration {
+    let custom = TEST_THREAD_POLL_INTERVAL_MS.with(|c| c.get());
+    if custom > 0 {
+        Duration::from_millis(custom)
+    } else {
+        XLINK_POLL_INTERVAL
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn persistent_poll_interval() -> Duration {
+    XLINK_POLL_INTERVAL
+}
+
+#[cfg(test)]
+struct WorkerExitFlagGuard(Arc<AtomicBool>);
+
+#[cfg(test)]
+impl Drop for WorkerExitFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[inline]
+fn capture_external_links_for_poll(
+    host: &impl DocIoHost,
+) -> (Vec<sheetcore::xlinks::ExternalBook>, bool) {
+    #[cfg(test)]
+    TEST_THREAD_POLL_CAPTURE_CLONES.with(|c| c.set(c.get().saturating_add(1)));
+    host.io_ref().0.wb.capture_external_links()
+}
 
 pub(crate) struct OpenTabSync {
     pub(crate) source_uid: u64,
@@ -26,23 +75,209 @@ pub(crate) struct OpenTabSync {
     state: Option<sheetcore::xlinks::OpenLinkSync>,
 }
 
-/// Discard a result if a relationship was repointed, reindexed, or the
-/// destination was saved under another name while its XML was being read.
-pub(crate) struct XlinkWatch {
+struct WatchLinkMeta {
+    link_idx: usize,
+    slim: sheetcore::xlinks::ExternalBook,
+    bf: sheetcore::xlinks::BookFilter,
+    prev_stamp: Option<(PathBuf, u64, u128, u64)>,
+    prev_res: Option<PathBuf>,
+}
+
+struct WatchJob {
+    spec_gen: u64,
+    doc_uid: u64,
+    trusted: bool,
+    base: PathBuf,
+    hints: Vec<PathBuf>,
+    load_recent_in_bg: bool,
+    metas: Vec<WatchLinkMeta>,
+}
+
+enum WatchCmd {
+    Update(WatchJob),
+    CheckNow,
+    Stop,
+}
+
+struct PersistentWatchMsg {
+    spec_gen: u64,
+    result: XlinkWatchResult,
+}
+
+struct ManualWatch {
     rx: std::sync::mpsc::Receiver<XlinkWatchResult>,
     path: Option<PathBuf>,
-    manual: Option<ManualRefresh>,
+    manual: ManualRefresh,
     targets: Vec<(usize, usize, String, Option<String>)>,
 }
 
+struct PersistentWatch {
+    cmd_tx: std::sync::mpsc::Sender<WatchCmd>,
+    rx: std::sync::mpsc::Receiver<PersistentWatchMsg>,
+    stopped: Arc<AtomicBool>,
+    wake: Arc<Mutex<Option<egui::Context>>>,
+    missed_wake: Arc<AtomicBool>,
+    doc_uid: u64,
+    path: Option<PathBuf>,
+    targets: Vec<(usize, usize, String, Option<String>)>,
+    watch_sig: u64,
+    open_tabs_sig: u64,
+    spec_gen: u64,
+    #[cfg(test)]
+    thread_id: Arc<Mutex<Option<std::thread::ThreadId>>>,
+    #[cfg(test)]
+    ticks: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    exited: Arc<AtomicBool>,
+}
+
+impl PersistentWatch {
+    fn set_wake_ctx(&self, ctx: &egui::Context) -> bool {
+        let mut guard = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(ctx.clone());
+            return self.missed_wake.swap(false, Ordering::AcqRel);
+        }
+        false
+    }
+}
+
+impl Drop for PersistentWatch {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.cmd_tx.send(WatchCmd::Stop);
+    }
+}
+
+enum WatchMode {
+    Manual(ManualWatch),
+    Persistent(PersistentWatch),
+}
+
+/// Discard a result if a relationship was repointed, reindexed, or the
+/// destination was saved under another name while its XML was being read.
+pub(crate) struct XlinkWatch {
+    mode: WatchMode,
+}
+
 impl XlinkWatch {
-    pub(crate) fn is_manual(&self) -> bool { self.manual.is_some() }
+    pub(crate) fn is_manual(&self) -> bool {
+        matches!(self.mode, WatchMode::Manual(_))
+    }
 }
 
 struct ManualRefresh {
     only: Option<usize>,
     generation: u64,
     tabs: usize,
+}
+
+fn notify_watch_wake(wake: &Mutex<Option<egui::Context>>, missed_wake: &AtomicBool) {
+    let ctx = {
+        let guard = wake.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctx) = guard.as_ref() {
+            Some(ctx.clone())
+        } else {
+            missed_wake.store(true, Ordering::Release);
+            None
+        }
+    };
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
+}
+
+fn compute_xlink_sigs(host: &mut impl DocIoHost) -> (u64, u64) {
+    let (c, a) = host.io_mut();
+    let uid = *c.doc_uid;
+    let trusted = a.xlinks_trusted_docs.contains(&uid);
+
+    let mut watch_h = std::collections::hash_map::DefaultHasher::new();
+    uid.hash(&mut watch_h);
+    c.wb.path.hash(&mut watch_h);
+    trusted.hash(&mut watch_h);
+    if let Some(ref cached) = *a.recent_cache {
+        true.hash(&mut watch_h);
+        cached.len().hash(&mut watch_h);
+        for entry in cached {
+            entry.path.hash(&mut watch_h);
+        }
+    } else {
+        false.hash(&mut watch_h);
+    }
+    c.wb.links.len().hash(&mut watch_h);
+    for l in &c.wb.links {
+        l.index.hash(&mut watch_h);
+        l.target.hash(&mut watch_h);
+        l.abs.hash(&mut watch_h);
+        l.sheets.len().hash(&mut watch_h);
+        for sh in &l.sheets {
+            sh.hash(&mut watch_h);
+        }
+    }
+    c.wb.sheets.len().hash(&mut watch_h);
+    for sh in &c.wb.sheets {
+        sh.identity.hash(&mut watch_h);
+        sh.formula_revision().hash(&mut watch_h);
+    }
+    c.wb.names.len().hash(&mut watch_h);
+    for (name, scope, refers) in &c.wb.names {
+        name.hash(&mut watch_h);
+        scope.hash(&mut watch_h);
+        refers.hash(&mut watch_h);
+    }
+    c.workspace.tabs.len().hash(&mut watch_h);
+    for tab in &c.workspace.tabs {
+        if let TabSlot::Parked(doc) = tab {
+            doc.core.doc_uid.hash(&mut watch_h);
+            doc.core.tasks.open_rx.is_some().hash(&mut watch_h);
+            doc.core.wb.path.hash(&mut watch_h);
+            doc.core.wb.dirty.hash(&mut watch_h);
+        }
+    }
+
+    let mut open_h = std::collections::hash_map::DefaultHasher::new();
+    uid.hash(&mut open_h);
+    c.wb.path.hash(&mut open_h);
+    c.wb.links.len().hash(&mut open_h);
+    for l in &c.wb.links {
+        l.index.hash(&mut open_h);
+        l.target.hash(&mut open_h);
+        l.abs.hash(&mut open_h);
+    }
+    c.wb.sheets.len().hash(&mut open_h);
+    for sh in &c.wb.sheets {
+        sh.identity.hash(&mut open_h);
+        sh.formula_revision().hash(&mut open_h);
+    }
+    c.workspace.tabs.len().hash(&mut open_h);
+    for tab in &c.workspace.tabs {
+        if let TabSlot::Parked(doc) = tab {
+            doc.core.doc_uid.hash(&mut open_h);
+            doc.core.doc_gen.hash(&mut open_h);
+            doc.core.tasks.open_rx.is_some().hash(&mut open_h);
+            doc.core.wb.path.hash(&mut open_h);
+        }
+    }
+
+    (watch_h.finish(), open_h.finish())
+}
+
+fn has_any_open_tab_source(host: &impl DocIoHost) -> bool {
+    let (c, a) = host.io_ref();
+    !c.wb.links.is_empty()
+        && c.workspace.tabs.iter().any(|t| matches!(t, TabSlot::Parked(_)))
+        && c.wb.links.iter().any(|link| {
+            find_open_tab_for_link_parts(
+                c.doc_uid,
+                c.wb.path.as_deref(),
+                &c.workspace.tabs,
+                a.xlink_tab_uids,
+                a.xlink_resolved,
+                link,
+            )
+            .is_some_and(|ti| matches!(c.workspace.tabs[ti], TabSlot::Parked(_)))
+        })
 }
 
 
@@ -558,26 +793,25 @@ pub(crate) fn spawn_xlink_bg_watch(
     filters: &[sheetcore::xlinks::BookFilter],
     wake: Option<egui::Context>,
 ) {
-    start_watch(host, filters, wake, None);
+    upsert_persistent_watch(host, filters, wake);
 }
 
-fn start_watch(
+fn build_watch_job_and_targets(
     host: &mut impl DocIoHost,
     filters: &[sheetcore::xlinks::BookFilter],
-    wake: Option<egui::Context>,
-    manual: Option<ManualRefresh>,
-) {
+    manual: Option<&ManualRefresh>,
+    spec_gen: u64,
+) -> Option<(WatchJob, Option<PathBuf>, Vec<(usize, usize, String, Option<String>)>)> {
     let (mut hints, load_recent_in_bg) = {
-        let (c, a) = host.io_ref();
+        let (c, _) = host.io_ref();
         if c.wb.links.is_empty() {
-            return;
+            return None;
         }
-        let _ = a;
         xlink_hint_paths_cached_only(host)
     };
     let (c, a) = host.io_mut();
-    if a.xlink_bg_rx.is_some() || c.wb.links.is_empty() {
-        return;
+    if c.wb.links.is_empty() {
+        return None;
     }
     let uid = *c.doc_uid;
     let forced = manual.is_some();
@@ -593,27 +827,27 @@ fn start_watch(
         hints.clear();
     }
     let load_recent_in_bg = trusted && load_recent_in_bg;
-    // 仅克隆轻量元数据与被引用范围（不克隆大体积 cache），每 1.5s 轮询开销接近零
+    // 仅克隆轻量元数据与被引用范围（不克隆大体积 cache）
     let mut targets = Vec::new();
-    let metas: Vec<(
-        usize,
-        sheetcore::xlinks::ExternalBook,
-        sheetcore::xlinks::BookFilter,
-        Option<(PathBuf, u64, u128, u64)>,
-        Option<PathBuf>,
-    )> = c
+    let metas: Vec<WatchLinkMeta> = c
         .wb
         .links
         .iter()
         .enumerate()
         .filter_map(|(li, l)| {
             let bf = filters.get(li)?;
-            if let Some(command) = &manual {
-                if command.only.is_some_and(|idx| idx != l.index) || !bf.any_ref
+            if let Some(command) = manual {
+                if command.only.is_some_and(|idx| idx != l.index)
+                    || !bf.any_ref
                     || find_open_tab_for_link_parts(
-                        uid, c.wb.path.as_deref(), &c.workspace.tabs, a.xlink_tab_uids,
-                        a.xlink_resolved, l,
-                    ).is_some()
+                        uid,
+                        c.wb.path.as_deref(),
+                        &c.workspace.tabs,
+                        a.xlink_tab_uids,
+                        a.xlink_resolved,
+                        l,
+                    )
+                    .is_some()
                 {
                     return None;
                 }
@@ -631,81 +865,331 @@ fn start_watch(
             let prev_stamp = a.xlink_stamps.get(&(uid, l.index)).cloned().flatten();
             let prev_res = a.xlink_resolved.get(&(uid, l.index)).cloned().flatten();
             targets.push((li, l.index, l.target.clone(), l.abs.clone()));
-            Some((l.index, slim, bf.clone(), prev_stamp, prev_res))
+            Some(WatchLinkMeta {
+                link_idx: l.index,
+                slim,
+                bf: bf.clone(),
+                prev_stamp,
+                prev_res,
+            })
         })
         .collect();
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    *a.xlink_bg_rx = Some(XlinkWatch {
-        rx,
-        path: c.wb.path.clone(),
-        manual,
+    Some((
+        WatchJob {
+            spec_gen,
+            doc_uid: uid,
+            trusted,
+            base,
+            hints,
+            load_recent_in_bg,
+            metas,
+        },
+        c.wb.path.clone(),
         targets,
-    });
-    std::thread::spawn(move || {
-        if load_recent_in_bg {
-            for p in recent::load() {
-                if !hints.contains(&p) {
-                    hints.push(p);
-                }
+    ))
+}
+
+fn run_probe_pass(
+    job: &mut WatchJob,
+    forced: bool,
+    stopped: Option<&AtomicBool>,
+) -> Option<(XlinkWatchResult, bool, bool)> {
+    if job.load_recent_in_bg {
+        for p in recent::load() {
+            if !job.hints.contains(&p) {
+                job.hints.push(p);
             }
         }
-        let mut resolved = HashMap::new();
-        let mut updates = Vec::new();
-        let mut any_res_diff = false;
-        let now = std::time::SystemTime::now();
+        job.load_recent_in_bg = false;
+    }
+    let mut resolved = HashMap::new();
+    let mut updates = Vec::new();
+    let mut any_res_diff = false;
+    let mut any_still_writing = false;
+    let now = std::time::SystemTime::now();
 
-        for (link_idx, slim, bf, prev_stamp, prev_res) in metas {
-            let found = if trusted {
-                sheetcore::xlinks::resolve_path_with_hints(&slim, &base, &hints)
-            } else {
-                sheetcore::xlinks::resolve_safe_local_path(&slim, &base)
-            };
-            if found != prev_res {
-                any_res_diff = true;
-            }
-            if bf.any_ref {
-                if let Some(ref p) = found {
-                    if let Ok(md) = std::fs::metadata(p) {
-                        let mtime = md.modified().ok();
-                        // 若源文件刚在 120ms 内正在写入落盘，留待下一轮读取完整归档
-                        let still_writing = mtime
-                            .and_then(|t| now.duration_since(t).ok())
-                            .is_some_and(|age| age < std::time::Duration::from_millis(120));
-                        if forced || !still_writing {
-                            let ns = mtime
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_nanos())
-                                .unwrap_or(0);
-                            let stamp = (p.clone(), md.len(), ns, bf.fingerprint());
-                            if forced || prev_stamp.as_ref() != Some(&stamp) {
-                                if let Ok(snap) = sheetcore::xlinks::load_link_snapshot_filtered(
-                                    p,
-                                    &slim.sheets,
-                                    Some(&bf),
-                                ) && std::fs::metadata(p).is_ok_and(|after| {
-                                    after.len() == md.len() && after.modified().ok() == mtime
-                                }) {
-                                    updates.push((link_idx, stamp, snap));
-                                }
+    for meta in &mut job.metas {
+        if stopped.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return None;
+        }
+        let found = if job.trusted {
+            sheetcore::xlinks::resolve_path_with_hints(&meta.slim, &job.base, &job.hints)
+        } else {
+            sheetcore::xlinks::resolve_safe_local_path(&meta.slim, &job.base)
+        };
+        if found != meta.prev_res {
+            any_res_diff = true;
+        }
+        if found.is_none() {
+            meta.prev_stamp = None;
+        }
+        if meta.bf.any_ref {
+            if let Some(ref p) = found {
+                if let Ok(md) = std::fs::metadata(p) {
+                    let mtime = md.modified().ok();
+                    // 若源文件刚在 120ms 内正在写入落盘，留待下一轮读取完整归档
+                    let still_writing = mtime
+                        .and_then(|t| now.duration_since(t).ok())
+                        .is_some_and(|age| age < Duration::from_millis(120));
+                    if !forced && still_writing {
+                        any_still_writing = true;
+                    }
+                    if forced || !still_writing {
+                        let ns = mtime
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let stamp = (p.clone(), md.len(), ns, meta.bf.fingerprint());
+                        if forced || meta.prev_stamp.as_ref() != Some(&stamp) {
+                            if let Ok(snap) = sheetcore::xlinks::load_link_snapshot_filtered(
+                                p,
+                                &meta.slim.sheets,
+                                Some(&meta.bf),
+                            ) && std::fs::metadata(p).is_ok_and(|after| {
+                                after.len() == md.len() && after.modified().ok() == mtime
+                            }) {
+                                meta.prev_stamp = Some(stamp.clone());
+                                updates.push((meta.link_idx, stamp, snap));
                             }
                         }
                     }
                 }
             }
-            resolved.insert(link_idx, found);
         }
+        meta.prev_res = found.clone();
+        resolved.insert(meta.link_idx, found);
+    }
 
-        let notify = forced || !updates.is_empty() || any_res_diff;
-        let _ = tx.send(XlinkWatchResult {
-            doc_uid: uid,
+    let notify = forced || !updates.is_empty() || any_res_diff;
+    Some((
+        XlinkWatchResult {
+            doc_uid: job.doc_uid,
             resolved,
             updates,
-        });
-        if notify && let Some(wake) = wake {
-            wake.request_repaint();
+        },
+        notify,
+        any_still_writing,
+    ))
+}
+
+fn upsert_persistent_watch(
+    host: &mut impl DocIoHost,
+    filters: &[sheetcore::xlinks::BookFilter],
+    wake: Option<egui::Context>,
+) {
+    let (watch_sig, open_tabs_sig) = compute_xlink_sigs(host);
+    let existing_gen = match host.io_mut().1.xlink_bg_rx.as_ref() {
+        Some(XlinkWatch { mode: WatchMode::Manual(_) }) => return,
+        Some(XlinkWatch { mode: WatchMode::Persistent(pw) }) => Some(pw.spec_gen.wrapping_add(1).max(1)),
+        None => None,
+    };
+    let next_gen = existing_gen.unwrap_or(1);
+    let Some((job, wb_path, targets)) = build_watch_job_and_targets(host, filters, None, next_gen)
+    else {
+        return;
+    };
+
+    let (c, a) = host.io_mut();
+    let uid = *c.doc_uid;
+    if let Some(XlinkWatch { mode: WatchMode::Persistent(pw) }) = a.xlink_bg_rx.as_mut() {
+        if let Some(ref ctx) = wake {
+            let _ = pw.set_wake_ctx(ctx);
         }
-    });
+        if pw.cmd_tx.send(WatchCmd::Update(job)).is_ok() {
+            pw.doc_uid = uid;
+            pw.path = wb_path;
+            pw.targets = targets;
+            pw.watch_sig = watch_sig;
+            pw.open_tabs_sig = open_tabs_sig;
+            pw.spec_gen = next_gen;
+            return;
+        }
+        // 后台线程已意外退出时平滑重建单个常驻线程
+        *a.xlink_bg_rx = None;
+        let Some((rebuilt_job, rebuilt_path, rebuilt_targets)) =
+            build_watch_job_and_targets(host, filters, None, 1)
+        else {
+            return;
+        };
+        spawn_persistent_thread(
+            host,
+            rebuilt_job,
+            rebuilt_path,
+            rebuilt_targets,
+            wake,
+            watch_sig,
+            open_tabs_sig,
+        );
+        return;
+    }
+
+    spawn_persistent_thread(host, job, wb_path, targets, wake, watch_sig, open_tabs_sig);
+}
+
+fn spawn_persistent_thread(
+    host: &mut impl DocIoHost,
+    initial_job: WatchJob,
+    wb_path: Option<PathBuf>,
+    targets: Vec<(usize, usize, String, Option<String>)>,
+    wake: Option<egui::Context>,
+    watch_sig: u64,
+    open_tabs_sig: u64,
+) {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<WatchCmd>();
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<PersistentWatchMsg>();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let worker_stopped = Arc::clone(&stopped);
+    let wake_slot = Arc::new(Mutex::new(wake));
+    let worker_wake = Arc::clone(&wake_slot);
+    let missed_wake = Arc::new(AtomicBool::new(false));
+    let worker_missed = Arc::clone(&missed_wake);
+    let spec_gen = initial_job.spec_gen;
+    let uid = initial_job.doc_uid;
+    let poll_interval = persistent_poll_interval();
+    #[cfg(test)]
+    let thread_id = Arc::new(Mutex::new(None));
+    #[cfg(test)]
+    let worker_thread_id = Arc::clone(&thread_id);
+    #[cfg(test)]
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    #[cfg(test)]
+    let worker_ticks = Arc::clone(&ticks);
+    #[cfg(test)]
+    let exited = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let worker_exited = Arc::clone(&exited);
+
+    let spawned = std::thread::Builder::new()
+        .name("cellan-xlink-watch".into())
+        .spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+            #[cfg(test)]
+            let _exit_guard = WorkerExitFlagGuard(worker_exited);
+            #[cfg(test)]
+            {
+                *worker_thread_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::thread::current().id());
+            }
+            let mut job = initial_job;
+            loop {
+                if worker_stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some((result, notify, any_still_writing)) =
+                    run_probe_pass(&mut job, false, Some(&worker_stopped))
+                else {
+                    break;
+                };
+                #[cfg(test)]
+                worker_ticks.fetch_add(1, Ordering::AcqRel);
+                if worker_stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                if notify {
+                    if res_tx
+                        .send(PersistentWatchMsg {
+                            spec_gen: job.spec_gen,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    notify_watch_wake(&worker_wake, &worker_missed);
+                }
+
+                let wait = if any_still_writing {
+                    XLINK_STILL_WRITING_RETRY.min(poll_interval)
+                } else {
+                    poll_interval
+                };
+                match cmd_rx.recv_timeout(wait) {
+                    Ok(WatchCmd::Stop) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        break;
+                    }
+                    Ok(WatchCmd::Update(next_job)) => {
+                        job = next_job;
+                        while let Ok(cmd) = cmd_rx.try_recv() {
+                            match cmd {
+                                WatchCmd::Update(newer) => job = newer,
+                                WatchCmd::CheckNow => {}
+                                WatchCmd::Stop => return,
+                            }
+                        }
+                    }
+                    Ok(WatchCmd::CheckNow) => {
+                        while let Ok(cmd) = cmd_rx.try_recv() {
+                            match cmd {
+                                WatchCmd::Update(newer) => job = newer,
+                                WatchCmd::CheckNow => {}
+                                WatchCmd::Stop => return,
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+
+    if spawned.is_ok() {
+        let (_, a) = host.io_mut();
+        *a.xlink_bg_rx = Some(XlinkWatch {
+            mode: WatchMode::Persistent(PersistentWatch {
+                cmd_tx,
+                rx: res_rx,
+                stopped,
+                wake: wake_slot,
+                missed_wake,
+                doc_uid: uid,
+                path: wb_path,
+                targets,
+                watch_sig,
+                open_tabs_sig,
+                spec_gen,
+                #[cfg(test)]
+                thread_id,
+                #[cfg(test)]
+                ticks,
+                #[cfg(test)]
+                exited,
+            }),
+        });
+    }
+}
+
+fn start_manual_watch(
+    host: &mut impl DocIoHost,
+    filters: &[sheetcore::xlinks::BookFilter],
+    wake: Option<egui::Context>,
+    manual: ManualRefresh,
+) {
+    let Some((mut job, wb_path, targets)) = build_watch_job_and_targets(host, filters, Some(&manual), 0)
+    else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let (_, a) = host.io_mut();
+        *a.xlink_bg_rx = Some(XlinkWatch {
+            mode: WatchMode::Manual(ManualWatch {
+                rx,
+                path: wb_path,
+                manual,
+                targets,
+            }),
+        });
+    }
+    let _ = std::thread::Builder::new()
+        .name("cellan-xlink-refresh".into())
+        .spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+            if let Some((result, notify, _)) = run_probe_pass(&mut job, true, None) {
+                let _ = tx.send(result);
+                if notify && let Some(wake) = wake {
+                    wake.request_repaint();
+                }
+            }
+        });
 }
 
 /// 公式写入单元格后、首次求值前，立即按最新被引用范围填充外部链接缓存：
@@ -725,7 +1209,7 @@ pub(crate) fn sync_external_links_after_formula_write(host: &mut impl DocIoHost)
     };
     let _ = sync_xlinks_from_open_tabs_inline_with_filters(host, &filters);
     host.sync_external_links_meta(before, was_shared);
-    let (need_disk_load, has_bg, wake) = {
+    let (need_disk_load, has_manual, wake) = {
         let (c, a) = host.io_mut();
         let uid = *c.doc_uid;
         let wb_path = c.wb.path.as_deref();
@@ -753,13 +1237,18 @@ pub(crate) fn sync_external_links_after_formula_write(host: &mut impl DocIoHost)
                     .and_then(|o| o.as_ref())
                     .is_some_and(|(_, _, _, fp)| *fp == filter_fp))
         });
-        if need_disk_load && a.xlink_bg_rx.is_some() {
-            // 已有后台探测在进行：清空节流时间戳，待本轮结束后立刻重新拉取新公式引用范围
-            *a.xlink_last_check = None;
+        let has_manual = a.xlink_bg_rx.as_ref().is_some_and(XlinkWatch::is_manual);
+        if need_disk_load {
+            if has_manual {
+                // 已有手动刷新在进行：清空节流时间戳，待本轮结束后立刻重新拉取新公式引用范围
+                *a.xlink_last_check = None;
+            } else {
+                *a.xlink_last_check = Some(Instant::now());
+            }
         }
-        (need_disk_load, a.xlink_bg_rx.is_some(), c.doc.calc.bg_recalc_wake.clone())
+        (need_disk_load, has_manual, c.doc.calc.bg_recalc_wake.clone())
     };
-    if need_disk_load && !has_bg {
+    if need_disk_load && !has_manual {
         spawn_xlink_bg_watch(host, &filters, wake);
     }
 }
@@ -913,35 +1402,151 @@ pub(crate) fn request_refresh(
     let (c, _) = host.io_mut();
     *c.status = crate::i18n::pick("正在同步外部链接…", "Updating external links…").into();
     let command = ManualRefresh { only, generation: *c.doc_gen, tabs };
-    start_watch(host, &filters, Some(ctx.clone()), Some(command));
+    start_manual_watch(host, &filters, Some(ctx.clone()), command);
 }
 
 pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
-    let mut updated_from_bg = false;
-    let mut persist_refresh = false;
-    let bg_was_shared = host.only_shared_cell_edits();
-    let bg_before = host.io_ref().0.wb.capture_external_links();
+    // 若活动工作簿已无外部链接，立刻关闭常驻后台监测线程（M9），零克隆、零重绘。
     {
         let (c, a) = host.io_mut();
-        let received = a.xlink_bg_rx.as_ref().map(|watch| watch.rx.try_recv());
-        if let Some(rx_res) = received {
-            match rx_res {
-                Ok(res) => {
-                    let watch = a.xlink_bg_rx.take().expect("received from active watcher");
-                    let manual = watch.manual.is_some();
-                    let current = res.doc_uid == *c.doc_uid
-                        && watch.path == c.wb.path
-                        && watch.manual.as_ref().is_none_or(|m| m.generation == *c.doc_gen)
-                        && watch.targets.iter().all(|(pos, idx, target, abs)| {
-                            c.wb.links.get(*pos)
-                                .is_some_and(|l| l.index == *idx && l.target == *target && l.abs == *abs)
-                        });
+        if c.wb.links.is_empty() {
+            if a.xlink_bg_rx.as_ref().is_some_and(|w| !w.is_manual()) {
+                *a.xlink_bg_rx = None;
+            }
+            if a.xlink_bg_rx.is_none() {
+                return;
+            }
+        }
+    }
+
+    struct WatchDeliveryMeta {
+        path: Option<PathBuf>,
+        manual: Option<ManualRefresh>,
+        targets: Vec<(usize, usize, String, Option<String>)>,
+    }
+    enum WatchDelivery {
+        Ready(XlinkWatchResult, WatchDeliveryMeta),
+    }
+
+    // 1. 仅接收通道结果；若无待应用更新则全程零 `Vec<ExternalBook>` 克隆。
+    let mut manual_finished = false;
+    let mut manual_interrupted = false;
+    let mut pending_deliveries: Vec<WatchDelivery> = Vec::new();
+    {
+        let (_, a) = host.io_mut();
+        enum DrainKind {
+            None,
+            ManualReady(XlinkWatchResult),
+            ManualDisconnected,
+            PersistentDisconnected,
+        }
+        let mut action = DrainKind::None;
+        if let Some(watch) = a.xlink_bg_rx.as_ref() {
+            match &watch.mode {
+                WatchMode::Manual(mw) => match mw.rx.try_recv() {
+                    Ok(res) => action = DrainKind::ManualReady(res),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        action = DrainKind::ManualDisconnected;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                },
+                WatchMode::Persistent(pw) => {
+                    let _ = pw.set_wake_ctx(ctx);
+                    loop {
+                        match pw.rx.try_recv() {
+                            Ok(msg) => {
+                                if msg.spec_gen == pw.spec_gen {
+                                    pending_deliveries.push(WatchDelivery::Ready(
+                                        msg.result,
+                                        WatchDeliveryMeta {
+                                            path: pw.path.clone(),
+                                            manual: None,
+                                            targets: pw.targets.clone(),
+                                        },
+                                    ));
+                                }
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                action = DrainKind::PersistentDisconnected;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match action {
+            DrainKind::None => {}
+            DrainKind::ManualReady(res) => {
+                if let Some(XlinkWatch { mode: WatchMode::Manual(mw) }) = a.xlink_bg_rx.take() {
+                    manual_finished = true;
+                    pending_deliveries.push(WatchDelivery::Ready(
+                        res,
+                        WatchDeliveryMeta {
+                            path: mw.path,
+                            manual: Some(mw.manual),
+                            targets: mw.targets,
+                        },
+                    ));
+                }
+            }
+            DrainKind::ManualDisconnected => {
+                if a.xlink_bg_rx.take().is_some_and(|w| w.is_manual()) {
+                    manual_finished = true;
+                    manual_interrupted = true;
+                }
+            }
+            DrainKind::PersistentDisconnected => {
+                *a.xlink_bg_rx = None;
+            }
+        }
+    }
+
+    if manual_interrupted {
+        let (c, a) = host.io_mut();
+        *a.xlink_last_check = Some(Instant::now());
+        *c.status = crate::i18n::pick(
+            "外部链接同步中断，已保留缓存",
+            "Update interrupted. Kept cached values.",
+        )
+        .into();
+    }
+
+    let mut updated_from_bg = false;
+    let mut persist_refresh = false;
+    let mut bg_was_shared = false;
+    let mut bg_before: Option<(Vec<sheetcore::xlinks::ExternalBook>, bool)> = None;
+
+    for delivery in pending_deliveries {
+        if let WatchDelivery::Ready(res, watch) = delivery {
+            let current = {
+                let (c, _) = host.io_mut();
+                res.doc_uid == *c.doc_uid
+                    && watch.path == c.wb.path
+                    && watch.manual.as_ref().is_none_or(|m| m.generation == *c.doc_gen)
+                    && watch.targets.iter().all(|(pos, idx, target, abs)| {
+                        c.wb.links.get(*pos)
+                            .is_some_and(|l| l.index == *idx && l.target == *target && l.abs == *abs)
+                    })
+            };
+            if current && !res.updates.is_empty() && bg_before.is_none() {
+                bg_was_shared = host.only_shared_cell_edits();
+                bg_before = Some(capture_external_links_for_poll(host));
+            }
+            {
+                let (c, a) = host.io_mut();
+                let manual = watch.manual.is_some();
+                {
                     if !current {
                         *a.xlink_last_check = manual.then(std::time::Instant::now);
                         if manual && res.doc_uid == *c.doc_uid {
                             *c.status = crate::i18n::pick("工作簿已更改，请重新同步", "Workbook changed. Update links again.").into();
                         }
                     } else {
+                        if manual {
+                            *a.xlink_last_check = Some(std::time::Instant::now());
+                        }
                         let mut successful = 0usize;
                         let uid = *c.doc_uid;
                         for (link_idx, path_opt) in res.resolved {
@@ -1015,81 +1620,419 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
                             *c.doc_gen = c.doc_gen.wrapping_add(1);
                             *c.status = format!("外部链接已自动同步更新：{}", changed_names.join("、"));
                         }
-                        updated_from_bg = !changed_names.is_empty();
-                        if updated_from_bg {
+                        if !changed_names.is_empty() {
+                            updated_from_bg = true;
                             c.tasks.last_edit = None;
                         }
                     }
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    if a.xlink_bg_rx.take().is_some_and(|watch| watch.manual.is_some()) {
-                        *c.status = crate::i18n::pick("外部链接同步中断，已保留缓存", "Update interrupted. Kept cached values.").into();
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
+
     if updated_from_bg {
         if persist_refresh {
             host.commit_link_cache_change();
         }
-        host.sync_external_links_meta(bg_before, bg_was_shared);
+        if let Some(before) = bg_before {
+            host.sync_external_links_meta(before, bg_was_shared);
+        }
         host.invalidate_cf_stats();
         host.request_silent_bg_recalc();
         ctx.request_repaint();
     }
 
-    let is_editing = host.is_editing() || host.is_note_editing() || ctx.wants_keyboard_input();
-    let pending_save = save::has_pending_save(host);
-    let filters = {
-        let (c, a) = host.io_mut();
-        let typing_recent = a
-            .last_typing_input
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
-        if c.wb.links.is_empty()
-            || is_editing
-            || typing_recent
-            || c.tasks.busy
-            || c.tasks.open_rx.is_some()
-            || pending_save
-        {
-            return;
+    if manual_finished {
+        // 手动刷新刚结束：先留空 `xlink_bg_rx` 供调用方感知完成，并在 1.5s 后恢复一次常驻监测启动。
+        if !host.io_ref().0.wb.links.is_empty() {
+            ctx.request_repaint_after(XLINK_POLL_INTERVAL);
         }
-        // 保持 1.5s 周期唤醒，即使鼠标静止不动也能自动感知外部 Excel/WPS/共享盘保存的新数据
-        ctx.request_repaint_after(std::time::Duration::from_millis(1500));
-
-        // Do not scan every formula cell on the UI thread for external links while a formula
-        // recalculation or active edit burst is still settling.
-        if c.tasks.has_pending_calculation(false)
-            || c.doc.calc.bg_recalc_rx.is_some()
-            || c.tasks
-                .last_edit
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
-        {
-            return;
-        }
-
-        let due = a
-            .xlink_last_check
-            .map(|t| t.elapsed() >= std::time::Duration::from_millis(1500))
-            .unwrap_or(true);
-        if !due {
-            return;
-        }
-        *a.xlink_last_check = Some(std::time::Instant::now());
-        sheetcore::xlinks::build_book_filters(c.wb)
-    };
-
-    let tab_was_shared = host.only_shared_cell_edits();
-    let tab_before = host.io_ref().0.wb.capture_external_links();
-    let changed = sync_xlinks_from_open_tabs_inline_with_filters(host, &filters);
-    let _ = apply_open_tab_xlink_changes(host, changed, Some(ctx));
-    host.sync_external_links_meta(tab_before, tab_was_shared);
-
-    if host.io_mut().1.xlink_bg_rx.is_some() {
         return;
     }
 
-    spawn_xlink_bg_watch(host, &filters, Some(ctx.clone()));
+    // 2. 常驻监测快速路径：若单线程常驻监测已就绪且签名与打开标签均未变化，
+    //    直接 0 克隆、0 重绘返回，实现空闲态 0Hz 休眠。
+    {
+        let (c, a) = host.io_mut();
+        if c.wb.links.is_empty() || a.xlink_bg_rx.as_ref().is_some_and(XlinkWatch::is_manual) {
+            return;
+        }
+    }
+
+    let (watch_sig, open_tabs_sig) = compute_xlink_sigs(host);
+    let is_editing = host.is_editing() || host.is_note_editing() || ctx.wants_keyboard_input();
+    let pending_save = save::has_pending_save(host);
+
+    enum PollAction {
+        Idle,
+        Defer(Duration),
+        CheckNow,
+        SyncAndUpsert { sync_open_tabs: bool },
+    }
+
+    let action = {
+        let (c, a) = host.io_mut();
+        let check_requested = a.xlink_last_check.is_none();
+        let (watch_matches, open_tabs_unchanged) = match a.xlink_bg_rx.as_ref() {
+            Some(XlinkWatch { mode: WatchMode::Persistent(pw) }) => (
+                pw.watch_sig == watch_sig && pw.doc_uid == *c.doc_uid && pw.path == c.wb.path,
+                pw.open_tabs_sig == open_tabs_sig,
+            ),
+            _ => (false, false),
+        };
+
+        if watch_matches && open_tabs_unchanged && !check_requested {
+            PollAction::Idle
+        } else if is_editing || c.tasks.busy || c.tasks.open_rx.is_some() || pending_save {
+            // 编辑/加载/保存期间暂停，不触发 UI 线程扫描，也不新建后台探测线程。
+            PollAction::Idle
+        } else if let Some(t) = a.last_typing_input
+            && t.elapsed() < XLINK_POLL_INTERVAL
+        {
+            PollAction::Defer(XLINK_POLL_INTERVAL.saturating_sub(t.elapsed()))
+        } else if c.tasks.has_pending_calculation(false) || c.doc.calc.bg_recalc_rx.is_some() {
+            PollAction::Idle
+        } else if let Some(t) = c.tasks.last_edit
+            && t.elapsed() < XLINK_POLL_INTERVAL
+        {
+            PollAction::Defer(XLINK_POLL_INTERVAL.saturating_sub(t.elapsed()))
+        } else if watch_matches && open_tabs_unchanged && check_requested {
+            *a.xlink_last_check = Some(Instant::now());
+            PollAction::CheckNow
+        } else if a.xlink_bg_rx.is_none()
+            && let Some(t) = a.xlink_last_check
+            && t.elapsed() < XLINK_POLL_INTERVAL
+        {
+            PollAction::Defer(XLINK_POLL_INTERVAL.saturating_sub(t.elapsed()))
+        } else {
+            *a.xlink_last_check = Some(Instant::now());
+            PollAction::SyncAndUpsert {
+                sync_open_tabs: !open_tabs_unchanged || check_requested,
+            }
+        }
+    };
+
+    match action {
+        PollAction::Idle => return,
+        PollAction::Defer(wait) => {
+            if !wait.is_zero() {
+                ctx.request_repaint_after(wait);
+            }
+            return;
+        }
+        PollAction::CheckNow => {
+            let sent = {
+                let (_, a) = host.io_mut();
+                matches!(
+                    a.xlink_bg_rx.as_ref(),
+                    Some(XlinkWatch { mode: WatchMode::Persistent(pw) })
+                        if pw.cmd_tx.send(WatchCmd::CheckNow).is_ok()
+                )
+            };
+            if sent {
+                return;
+            }
+            // 后台线程意外退出时回退至重建路径
+            *host.io_mut().1.xlink_bg_rx = None;
+        }
+        PollAction::SyncAndUpsert { sync_open_tabs } => {
+            let filters = {
+                let (c, _) = host.io_ref();
+                sheetcore::xlinks::build_book_filters(c.wb)
+            };
+            if sync_open_tabs && has_any_open_tab_source(host) {
+                let tab_was_shared = host.only_shared_cell_edits();
+                let tab_before = capture_external_links_for_poll(host);
+                let changed = sync_xlinks_from_open_tabs_inline_with_filters(host, &filters);
+                let _ = apply_open_tab_xlink_changes(host, changed, Some(ctx));
+                host.sync_external_links_meta(tab_before, tab_was_shared);
+            }
+            upsert_persistent_watch(host, &filters, Some(ctx.clone()));
+            return;
+        }
+    }
+
+    // `CheckNow` 检测到通道断开后的兜底重建
+    let filters = {
+        let (c, _) = host.io_ref();
+        sheetcore::xlinks::build_book_filters(c.wb)
+    };
+    upsert_persistent_watch(host, &filters, Some(ctx.clone()));
+}
+
+#[cfg(test)]
+mod idle_watch_tests {
+    use super::*;
+    use sheetcore::model::{Cell, Value, Workbook};
+    use sheetcore::xlinks::ExternalBook;
+
+    struct PollIntervalGuard;
+
+    impl PollIntervalGuard {
+        fn new(ms: u64) -> Self {
+            TEST_THREAD_POLL_INTERVAL_MS.with(|c| c.set(ms));
+            Self
+        }
+    }
+
+    impl Drop for PollIntervalGuard {
+        fn drop(&mut self) {
+            TEST_THREAD_POLL_INTERVAL_MS.with(|c| c.set(0));
+        }
+    }
+
+    fn write_source_workbook(path: &Path, num: f64) {
+        let mut src = Workbook::new_blank();
+        src.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(num),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(path, &src).unwrap();
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pred()
+    }
+
+    #[test]
+    fn xlinks_idle_sleeps_zero_hz_zero_clones_single_thread_and_wakes_on_disk_change() {
+        let env = crate::test_env::TestEnv::new("xlinks-idle-zero-hz");
+        let _interval_guard = PollIntervalGuard::new(35);
+
+        let src_path = env.path("src.xlsx");
+        let main_path = env.path("main.xlsx");
+        write_source_workbook(&src_path, 10.0);
+        // 避开 120ms still_writing 窗口，确保首轮即刻读盘
+        std::thread::sleep(Duration::from_millis(150));
+
+        let wake_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_cb_hits = Arc::clone(&wake_hits);
+        let ctx = egui::Context::default();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay < Duration::from_secs(60) {
+                wake_cb_hits.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.path = Some(main_path);
+        app.wb.links.push(ExternalBook {
+            index: 1,
+            target: "src.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                formula: Some("=[1]Sheet1!A1*2".into()),
+                value: Value::Empty,
+            },
+        );
+
+        // 1. 首次空闲轮询启动单个常驻线程并加载初始缓存值 10.0
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                poll_auto_xlinks(&mut app, &ctx);
+                app.wb.links[0].cache.get(&(0, 0, 0)) == Some(&Value::Number(10.0))
+            }),
+            "常驻外部链接线程应自动读取初始外部值 10.0"
+        );
+
+        // 提取该常驻线程的标识句柄（ThreadId、tick 计数、退出标志）
+        let (tid_slot, ticks, exited) = match app.app.xlink_bg_rx.as_ref() {
+            Some(XlinkWatch {
+                mode: WatchMode::Persistent(pw),
+            }) => (
+                Arc::clone(&pw.thread_id),
+                Arc::clone(&pw.ticks),
+                Arc::clone(&pw.exited),
+            ),
+            _ => panic!("预期处于单线程常驻 PersistentWatch 模式"),
+        };
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                tid_slot.lock().unwrap().is_some()
+            }),
+            "常驻线程应已登记 ThreadId"
+        );
+        let initial_tid = tid_slot.lock().unwrap().unwrap();
+
+        // 排空初始同步产生的重绘请求，进入稳态空闲
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                poll_auto_xlinks(&mut app, ctx);
+            });
+        }
+
+        // 2. 稳态空闲验证：多帧 + 多轮后台 35ms 周期探测，零克隆、零重绘、零新建线程
+        TEST_THREAD_POLL_CAPTURE_CLONES.with(|c| c.set(0));
+        wake_hits.store(0, Ordering::Release);
+        let ticks_before = ticks.load(Ordering::Acquire);
+
+        for _ in 0..10 {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                poll_auto_xlinks(&mut app, ctx);
+            });
+            assert_eq!(
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX,
+                "外部链接空闲稳态下 poll_auto_xlinks 不得再请求定时重绘（须保持 0Hz 休眠）"
+            );
+        }
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                ticks.load(Ordering::Acquire) >= ticks_before + 4
+            }),
+            "常驻后台线程应持续静默完成多轮元数据比对"
+        );
+        assert_eq!(
+            wake_hits.load(Ordering::Acquire),
+            0,
+            "外部文件无变更时后台线程不得主动唤醒 UI 重绘"
+        );
+        assert_eq!(
+            TEST_THREAD_POLL_CAPTURE_CLONES.with(|c| c.get()),
+            0,
+            "空闲稳态帧不得调用 capture_external_links() 克隆 Vec<ExternalBook>"
+        );
+        let current_tid = match app.app.xlink_bg_rx.as_ref() {
+            Some(XlinkWatch {
+                mode: WatchMode::Persistent(pw),
+            }) => pw.thread_id.lock().unwrap().unwrap(),
+            _ => panic!("常驻线程不应在空闲稳态下丢失或重建"),
+        };
+        assert_eq!(
+            current_tid, initial_tid,
+            "多轮周期监测必须复用同一个常驻 OS 线程，禁止每周期 thread::spawn"
+        );
+
+        // 3. 编辑态零克隆验证
+        app.begin_edit(Some("=1+2".into()));
+        for _ in 0..5 {
+            poll_auto_xlinks(&mut app, &ctx);
+        }
+        assert_eq!(
+            TEST_THREAD_POLL_CAPTURE_CLONES.with(|c| c.get()),
+            0,
+            "编辑态 poll_auto_xlinks 不得克隆 Vec<ExternalBook>"
+        );
+        app.cancel_edit();
+
+        // 4. 外部文件真实发生修改（不清空 xlink_last_check）-> 常驻线程自动唤醒 UI 并刷新缓存
+        wake_hits.store(0, Ordering::Release);
+        write_source_workbook(&src_path, 55.0);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                wake_hits.load(Ordering::Acquire) > 0
+            }),
+            "外部源文件修改后常驻后台线程应主动调用 ctx.request_repaint() 唤醒 UI"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                poll_auto_xlinks(&mut app, &ctx);
+                app.wb.links[0].cache.get(&(0, 0, 0)) == Some(&Value::Number(55.0))
+            }),
+            "收到唤醒后 poll_auto_xlinks 应将外部缓存更新为 55.0"
+        );
+
+        // 5. 清除外部链接后常驻后台线程必须立刻干净退出（M9 无线程泄漏）
+        app.wb.links.clear();
+        poll_auto_xlinks(&mut app, &ctx);
+        assert!(app.app.xlink_bg_rx.is_none());
+        assert!(
+            wait_until(Duration::from_secs(2), || exited.load(Ordering::Acquire)),
+            "清空外部链接后常驻监测线程应立即退出，不得泄漏"
+        );
+    }
+
+    #[test]
+    fn xlinks_missing_or_untrusted_links_sleep_at_zero_hz_and_drop_stops_thread() {
+        let env = crate::test_env::TestEnv::new("xlinks-untrusted-idle");
+        let _interval_guard = PollIntervalGuard::new(35);
+
+        let wake_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_cb_hits = Arc::clone(&wake_hits);
+        let ctx = egui::Context::default();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay < Duration::from_secs(60) {
+                wake_cb_hits.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.path = Some(env.path("book.xlsx"));
+        app.wb.links.push(ExternalBook {
+            index: 1,
+            target: r"\\offline-server\share\missing.xlsx".into(),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                formula: Some("=[1]Sheet1!A1".into()),
+                value: Value::Number(9.0),
+            },
+        );
+
+        // 启动常驻监测并等待完成至少 3 轮探测
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            poll_auto_xlinks(&mut app, ctx);
+        });
+        let (ticks, exited) = match app.app.xlink_bg_rx.as_ref() {
+            Some(XlinkWatch {
+                mode: WatchMode::Persistent(pw),
+            }) => (Arc::clone(&pw.ticks), Arc::clone(&pw.exited)),
+            _ => panic!("预期启动单线程常驻监测"),
+        };
+        assert!(wait_until(Duration::from_secs(2), || {
+            ticks.load(Ordering::Acquire) >= 3
+        }));
+
+        TEST_THREAD_POLL_CAPTURE_CLONES.with(|c| c.set(0));
+        wake_hits.store(0, Ordering::Release);
+        for _ in 0..5 {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                poll_auto_xlinks(&mut app, ctx);
+            });
+            assert_eq!(
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX,
+                "未受信任/失联外部链接空闲时必须保持 0Hz 休眠"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            wake_hits.load(Ordering::Acquire),
+            0,
+            "未受信任/失联链接在无变化时不得唤醒 UI"
+        );
+        assert_eq!(TEST_THREAD_POLL_CAPTURE_CLONES.with(|c| c.get()), 0);
+
+        // Drop `SheetApp` 必须触发 `PersistentWatch::drop` 并干净退出线程
+        drop(app);
+        assert!(
+            wait_until(Duration::from_secs(2), || exited.load(Ordering::Acquire)),
+            "Drop SheetApp 后常驻监测线程应干净退出"
+        );
+    }
 }

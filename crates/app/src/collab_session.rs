@@ -73,13 +73,95 @@ pub(crate) fn tab_collab_badge(
     }
 }
 
-/// 后台挂起标签页是否需要保持低频重绘与后台事件轮询。
+/// 计算单个文档会话（活动或后台挂起标签）是否存在需要定时唤醒的时间敏感协作状态：
+/// - 协作发件箱仍有可立即排空的分片 -> `Duration::ZERO`；
+/// - 选主短暂繁忙（`failover_retry_at`）-> 剩余重试间隔；
+/// - 活动标签持有单元格编辑锁（`my_lock`）-> 距下次 8s 续期的剩余时间（防失焦无光标闪烁时 20s 租约超时）；
+/// - 委托访客未确认编辑（`guest_unconfirmed_since`）-> 5s 宽限窗口剩余时间；
+/// - 委托宿主保存等待（`delegated_save_pending`）-> 8s 超时窗口剩余时间；
+/// - 完全静置、已收敛的协作会话（Host/Guest、活动/后台标签、或静置等待后台重连/SessionMonitor 推送）返回 `None`，
+///   完全由 `EvtTx` / `HostHeartbeat` / `SessionMonitor` 到达事件主动唤醒以实现 0Hz 休眠。
+pub(crate) fn collab_session_repaint_delay(
+    net: Option<&net::Net>,
+    collab: &crate::doc_session::DocCollabState,
+    tasks: &crate::document_tasks::DocumentTasks,
+    is_active_tab: bool,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    const LOCK_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
+    const LOCK_RENEW_FLOOR: std::time::Duration = std::time::Duration::from_millis(50);
+    const GUEST_ACK_GRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+    const DELEGATED_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+    let mut soonest: Option<std::time::Duration> = None;
+    let mut consider = |delay: std::time::Duration| {
+        soonest = Some(match soonest {
+            Some(cur) => cur.min(delay),
+            None => delay,
+        });
+    };
+
+    let live_connected = net.is_some_and(|n| n.is_live()) && !collab.room_lost;
+
+    if !collab.outbox.is_empty()
+        && live_connected
+        && net.is_some_and(|n| {
+            n.hosting || !collab.outbox.waiting_for_welcome(&n.outbox_session_id())
+        })
+    {
+        consider(std::time::Duration::ZERO);
+    }
+
+    if let Some(retry_at) = collab.failover_retry_at {
+        consider(retry_at.saturating_duration_since(now));
+    }
+
+    if is_active_tab && collab.my_lock.is_some() && live_connected {
+        let elapsed = now.saturating_duration_since(collab.lock_renew);
+        let rem = LOCK_RENEW_INTERVAL.saturating_sub(elapsed);
+        consider(rem.max(LOCK_RENEW_FLOOR));
+    }
+
+    if let Some(first) = tasks.guest_unconfirmed_since
+        && live_connected
+        && net.is_some_and(|n| !n.hosting && n.has_unconfirmed_guest_edits())
+    {
+        let since = tasks.last_edit.map_or(first, |le| first.min(le));
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < GUEST_ACK_GRACE_WINDOW {
+            consider(GUEST_ACK_GRACE_WINDOW.saturating_sub(elapsed));
+        }
+    }
+
+    if let Some((_, started)) = collab.delegated_save_pending
+        && live_connected
+    {
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed < DELEGATED_SAVE_TIMEOUT {
+            consider(DELEGATED_SAVE_TIMEOUT.saturating_sub(elapsed));
+        }
+    }
+
+    soonest
+}
+
+/// 后台挂起标签页的时间敏感协作唤醒延迟（完全静置、已收敛时返回 `None`）。
+pub(crate) fn parked_tab_repaint_delay(
+    doc: &DocSession,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    collab_session_repaint_delay(
+        doc.core.net.as_ref(),
+        &doc.state.collab,
+        &doc.core.tasks,
+        false,
+        now,
+    )
+}
+
+/// 后台挂起标签页是否存在需要定时唤醒的时间敏感协作状态（完全静置已收敛的协作标签返回 `false`）。
 pub(crate) fn parked_tab_needs_repaint(doc: &DocSession) -> bool {
-    doc.core.net.is_some()
-        || doc.state.collab.room_lost
-        || doc.state.collab.pending_host_start.is_some()
-        || doc.state.collab.failover_retry_at.is_some()
-        || !doc.state.collab.outbox.is_empty()
+    parked_tab_repaint_delay(doc, std::time::Instant::now()).is_some()
 }
 
 /// 后台挂起标签页是否存在可立即继续排空的协作发件箱分片。
@@ -940,7 +1022,7 @@ mod tests {
         state.collab.shared_client_source = Some((42, path));
         state.collab.room_lost = true;
         state.collab.auto_share = true;
-        let doc = DocSession {
+        let mut doc = DocSession {
             title: "budget.xlsx".into(),
             core: DocCore {
                 wb,
@@ -955,7 +1037,11 @@ mod tests {
             },
             state,
         };
+        assert!(!parked_tab_needs_repaint(&doc));
+        doc.state.collab.failover_retry_at =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
         assert!(parked_tab_needs_repaint(&doc));
+        doc.state.collab.failover_retry_at = None;
         assert!(doc_shared_source_requires_host(
             doc.core.doc_uid,
             doc.core.wb.path.as_ref(),
