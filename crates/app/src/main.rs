@@ -15504,6 +15504,9 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.tab_close_confirm_dialog(ctx);
         self.poll_bg_panic();
         self.poll_async_ui_jobs();
+        if self.clipboard.bg_paste.as_ref().is_some_and(|p| p.is_pending()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
         self.tick_recovery(ctx);
         self.zoom_dialog(ctx);
         self.watch_window(ctx);

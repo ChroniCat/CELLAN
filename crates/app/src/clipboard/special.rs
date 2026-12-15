@@ -15,8 +15,22 @@ impl SheetApp {
 
     /// 执行选择性粘贴：内部剪贴板优先，其次系统剪贴板（富格式 XMLSS/HTML 优先于纯文本）
     pub(crate) fn paste_special_apply(&mut self, ctx: &egui::Context) {
-        let text = self.system_paste_text();
-        self.paste_special_apply_impl(ctx, text, None, true);
+        let seq_now = super::current_os_clipboard_seq();
+        let unchanged = self.deferred_clip_current() == Some(true)
+            || (!self.is_cross_doc_eager_clip()
+                && self.clipboard.clip.is_some()
+                && self.clipboard.clip_stamp.is_some()
+                && self.clipboard.clip_seq.is_some_and(|saved| seq_now == Some(saved)));
+        // In non-test mode, defer reading CF_UNICODETEXT until after checking rich formats
+        // and size bounds so Paste Special never blocks on unbounded arboard::get_text().
+        let ext_text = if unchanged {
+            None
+        } else if cfg!(test) {
+            self.system_paste_text()
+        } else {
+            None
+        };
+        self.paste_special_apply_impl(ctx, ext_text, None, true);
     }
 
 
@@ -36,6 +50,66 @@ impl SheetApp {
         self.paste_special_apply_impl(ctx, ext_text, ext_rich, false);
     }
 
+    pub(super) fn apply_paste_special_bg_payload(
+        &mut self,
+        cfg: super::sparse::PasteSpecialBgConfig,
+        anchor: (u32, u32),
+        sel_end: (u32, u32),
+        payload: super::sparse::BackgroundPastePayload,
+    ) {
+        let saved_sel = self.sel;
+        let saved_end = self.sel_end;
+        let saved_kind = self.dialogs.cell_sheet.ps_kind;
+        let saved_op = self.dialogs.cell_sheet.ps_op;
+        let saved_transpose = self.dialogs.cell_sheet.ps_transpose;
+        let saved_skip = self.dialogs.cell_sheet.ps_skip_blanks;
+        self.sel = anchor;
+        self.sel_end = sel_end;
+        self.dialogs.cell_sheet.ps_kind = cfg.ps_kind;
+        self.dialogs.cell_sheet.ps_op = cfg.ps_op;
+        self.dialogs.cell_sheet.ps_transpose = cfg.ps_transpose;
+        self.dialogs.cell_sheet.ps_skip_blanks = cfg.ps_skip_blanks;
+        let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
+        let undo_before = self.undo.top_undo_id();
+        let dummy_ctx = egui::Context::default();
+        match payload {
+            super::sparse::BackgroundPastePayload::Xmlss(sparse) => {
+                self.paste_special_apply_impl(
+                    &dummy_ctx,
+                    None,
+                    Some(office_clipboard::RichClipboard::Sparse(sparse)),
+                    false,
+                );
+            }
+            super::sparse::BackgroundPastePayload::Html(block) => {
+                self.paste_special_apply_impl(
+                    &dummy_ctx,
+                    None,
+                    Some(office_clipboard::RichClipboard::Block(block)),
+                    false,
+                );
+            }
+            super::sparse::BackgroundPastePayload::HtmlTruncated(limit) => {
+                self.report_html_clipboard_limit(limit);
+            }
+            super::sparse::BackgroundPastePayload::Tsv(rows) => {
+                self.clipboard.bg_paste = Some(super::BackgroundPaste::ready_tsv(self, rows));
+                self.paste_special_apply_impl(&dummy_ctx, None, None, false);
+                let _ = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+            }
+        }
+        self.dialogs.cell_sheet.ps_kind = saved_kind;
+        self.dialogs.cell_sheet.ps_op = saved_op;
+        self.dialogs.cell_sheet.ps_transpose = saved_transpose;
+        self.dialogs.cell_sheet.ps_skip_blanks = saved_skip;
+        if self.undo.top_undo_id() == undo_before {
+            self.sel = saved_sel;
+            self.sel_end = saved_end;
+        } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
+            self.track_deferred_paste(first, peer.clock);
+        }
+    }
+
     fn paste_special_apply_impl(
         &mut self,
         _ctx: &egui::Context,
@@ -43,6 +117,8 @@ impl SheetApp {
         ext_rich: Option<office_clipboard::RichClipboard>,
         allow_os_rich: bool,
     ) {
+        let pre_parsed_tsv = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+        let allow_bg = pre_parsed_tsv.is_none() && ext_rich.is_none();
         if self.edit_blocked() {
             return;
         }
@@ -52,7 +128,9 @@ impl SheetApp {
         // 内部剪贴板：matrix 是要粘贴的格子，coords 记录每格在源表里的绝对坐标。
         // 外部文本没有源坐标，公式只能按原文粘贴（不偏移）。
         // 关键：内部 Clip 不能遮盖后复制到系统剪贴板的新内容——与普通粘贴同一判定。
-        let use_internal = self.internal_clip_for(ext_text.as_deref(), true).is_some();
+        let use_internal = pre_parsed_tsv.is_none()
+            && ext_rich.is_none()
+            && self.internal_clip_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
         let internal = self.clipboard.clip.as_ref().filter(|_| use_internal);
         let Some(op) = TransferOpKind::from_paste_special_kind(self.dialogs.cell_sheet.ps_kind) else {
@@ -148,6 +226,12 @@ impl SheetApp {
         // Imported style IDs stay private until the entire paste passes preflight.
         let mut paste_styles = self.wb.styles.clone();
         let mut xmlss_formulas = false;
+        let ps_cfg = super::sparse::PasteSpecialBgConfig {
+            ps_kind: self.dialogs.cell_sheet.ps_kind,
+            ps_op: self.dialogs.cell_sheet.ps_op,
+            ps_transpose: self.dialogs.cell_sheet.ps_transpose,
+            ps_skip_blanks: self.dialogs.cell_sheet.ps_skip_blanks,
+        };
         let (mut matrix, mut coords) = if let Some(clip) = internal {
             src_sheet_name = clip.deferred.as_ref().map(|range| range.book().sheet(0).name.clone())
                 .or_else(|| self.wb.sheets.get(clip.sheet).map(|sh| sh.name.clone()));
@@ -160,26 +244,228 @@ impl SheetApp {
                 );
             }
             (clip.cells().to_vec(), Some(coords))
-        } else if let Some(rich) = ext_rich.or_else(|| {
-            // Excel / WPS 复制单元格时会同时写入 CF_UNICODETEXT 与 XML Spreadsheet / HTML Format，
-            // 决不能因 ext_text 为 Some 就跳过富格式读取，否则“仅格式”等选择性粘贴会丢掉源样式。
-            (allow_os_rich && !cfg!(test) && office_clipboard::has_rich_table_format())
-                .then(|| office_clipboard::read_rich_table_ext(policy.evaluates_formulas_to_values()))
-                .flatten()
-        }) {
-            xmlss_formulas = matches!(rich, office_clipboard::RichClipboard::Sparse(_));
-            let Some(grid) = self.materialize_rich_clipboard_matrix(rich, &mut paste_styles) else {
-                return;
-            };
-            (grid, None)
+        } else if let Some(parsed_rows) = pre_parsed_tsv {
+            (parsed_rows, None)
         } else {
-            let text = ext_text.unwrap_or_default();
-            if text.is_empty() {
-                self.status = "剪贴板是空的".into();
-                return;
+            let mut resolved_rich = ext_rich;
+            if resolved_rich.is_none()
+                && allow_os_rich
+                && !cfg!(test)
+                && office_clipboard::has_rich_table_format()
+            {
+                let mut skip_html = false;
+                if office_clipboard::has_xml_spreadsheet() {
+                    if let Some(raw) = office_clipboard::read_raw_xmlss() {
+                        let values_only = policy.evaluates_formulas_to_values();
+                        if allow_bg && raw.len() > super::paste::BG_XMLSS_PARSE_THRESHOLD_BYTES {
+                            let mb = raw.len() as f64 / (1024.0 * 1024.0);
+                            let tx = self.begin_background_paste_payload(values_only, Some(ps_cfg));
+                            self.status = format!("正在后台解析选择性粘贴数据（{mb:.1} MB）…");
+                            std::thread::spawn(move || {
+                                let res = match office_clipboard::parse_raw_xmlss_checked(&raw, values_only) {
+                                    office_clipboard::XmlssRawParse::Sparse(sparse) => {
+                                        Ok(super::sparse::BackgroundPastePayload::Xmlss(sparse))
+                                    }
+                                    office_clipboard::XmlssRawParse::Block(block) => {
+                                        Ok(super::sparse::BackgroundPastePayload::Html(block))
+                                    }
+                                    _ => Err("无法解析剪贴板中的表格数据".to_string()),
+                                };
+                                let _ = tx.send(res);
+                            });
+                            return;
+                        }
+                        match office_clipboard::parse_raw_xmlss_checked(&raw, values_only) {
+                            office_clipboard::XmlssRawParse::Sparse(sparse) => {
+                                resolved_rich = Some(office_clipboard::RichClipboard::Sparse(sparse));
+                            }
+                            office_clipboard::XmlssRawParse::Block(block) => {
+                                resolved_rich = Some(office_clipboard::RichClipboard::Block(block));
+                            }
+                            office_clipboard::XmlssRawParse::ExplicitEmptyTable => {
+                                skip_html = true;
+                            }
+                            office_clipboard::XmlssRawParse::NoTable => {}
+                        }
+                    }
+                }
+                if resolved_rich.is_none() && !skip_html && office_clipboard::has_html_format() {
+                    match office_clipboard::read_raw_html_checked() {
+                        Some(office_clipboard::RawHtmlRead::TooLarge(limit)) => {
+                            self.report_html_clipboard_limit(limit);
+                            return;
+                        }
+                        Some(office_clipboard::RawHtmlRead::Bytes(raw)) => {
+                            if allow_bg && raw.len() > super::paste::BG_HTML_PARSE_THRESHOLD_BYTES {
+                                let mb = raw.len() as f64 / (1024.0 * 1024.0);
+                                let tx = self.begin_background_paste_payload(
+                                    policy.evaluates_formulas_to_values(),
+                                    Some(ps_cfg),
+                                );
+                                self.status = format!("正在后台解析选择性粘贴 HTML（{mb:.1} MB）…");
+                                let fallback_text = ext_text;
+                                std::thread::spawn(move || {
+                                    let res = match office_clipboard::parse_raw_html_checked(&raw) {
+                                        Some(Ok(block)) => {
+                                            Ok(super::sparse::BackgroundPastePayload::Html(block))
+                                        }
+                                        Some(Err(limit)) => Ok(
+                                            super::sparse::BackgroundPastePayload::HtmlTruncated(
+                                                limit,
+                                            ),
+                                        ),
+                                        None => {
+                                            if let Some(t) = fallback_text.filter(|s| !s.is_empty()) {
+                                                Self::parse_tsv_checked(
+                                                    &t,
+                                                    super::paste::MAX_TSV_INPUT_BYTES,
+                                                    sheetcore::undo::MAX_DENSE_RECT_KEYS,
+                                                )
+                                                .map(super::sparse::BackgroundPastePayload::Tsv)
+                                            } else {
+                                                #[cfg(not(test))]
+                                                {
+                                                    match office_clipboard::read_raw_unicode_text_checked(
+                                                        super::paste::MAX_TSV_INPUT_BYTES,
+                                                    ) {
+                                                        Some(office_clipboard::RawTextRead::TooLarge {
+                                                            actual_bytes,
+                                                            limit_bytes,
+                                                        }) => Err(super::paste::format_tsv_size_limit_msg(
+                                                            actual_bytes,
+                                                            limit_bytes,
+                                                        )),
+                                                        Some(office_clipboard::RawTextRead::Utf16(words)) => {
+                                                            let decoded = String::from_utf16_lossy(&words);
+                                                            if decoded.is_empty() {
+                                                                Err("剪贴板是空的".to_string())
+                                                            } else {
+                                                                Self::parse_tsv_checked(
+                                                                    &decoded,
+                                                                    super::paste::MAX_TSV_INPUT_BYTES,
+                                                                    sheetcore::undo::MAX_DENSE_RECT_KEYS,
+                                                                )
+                                                                .map(super::sparse::BackgroundPastePayload::Tsv)
+                                                            }
+                                                        }
+                                                        None => Err("剪贴板是空的".to_string()),
+                                                    }
+                                                }
+                                                #[cfg(test)]
+                                                {
+                                                    Err("剪贴板是空的".to_string())
+                                                }
+                                            }
+                                        }
+                                    };
+                                    let _ = tx.send(res);
+                                });
+                                return;
+                            }
+                            match office_clipboard::parse_raw_html_checked(&raw) {
+                                Some(Ok(block)) => {
+                                    resolved_rich = Some(office_clipboard::RichClipboard::Block(block));
+                                }
+                                Some(Err(limit)) => {
+                                    resolved_rich = Some(office_clipboard::RichClipboard::HtmlTruncated(limit));
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
             }
-            // 与普通粘贴共用同一解析器：保留中间空行，= 开头按公式解析
-            (Self::parse_clip_text(&text), None)
+            if let Some(rich) = resolved_rich {
+                xmlss_formulas = matches!(rich, office_clipboard::RichClipboard::Sparse(_));
+                let Some(grid) = self.materialize_rich_clipboard_matrix(rich, &mut paste_styles) else {
+                    return;
+                };
+                (grid, None)
+            } else {
+                let text = if let Some(t) = ext_text.filter(|s| !s.is_empty()) {
+                    t
+                } else if allow_os_rich && !cfg!(test) {
+                    match office_clipboard::read_raw_unicode_text_checked(
+                        super::paste::MAX_TSV_INPUT_BYTES,
+                    ) {
+                        Some(office_clipboard::RawTextRead::TooLarge {
+                            actual_bytes,
+                            limit_bytes,
+                        }) => {
+                            self.status =
+                                super::paste::format_tsv_size_limit_msg(actual_bytes, limit_bytes);
+                            return;
+                        }
+                        Some(office_clipboard::RawTextRead::Utf16(words)) => {
+                            let approx_bytes = words.len().saturating_mul(2);
+                            if allow_bg && approx_bytes > super::paste::BG_TSV_PARSE_THRESHOLD_BYTES {
+                                let mb = approx_bytes as f64 / (1024.0 * 1024.0);
+                                let tx = self.begin_background_paste_payload(
+                                    policy.evaluates_formulas_to_values(),
+                                    Some(ps_cfg),
+                                );
+                                self.status = format!("正在后台解析选择性粘贴文本（{mb:.1} MB）…");
+                                std::thread::spawn(move || {
+                                    let decoded = String::from_utf16_lossy(&words);
+                                    let res = Self::parse_tsv_checked(
+                                        &decoded,
+                                        super::paste::MAX_TSV_INPUT_BYTES,
+                                        sheetcore::undo::MAX_DENSE_RECT_KEYS,
+                                    )
+                                    .map(super::sparse::BackgroundPastePayload::Tsv);
+                                    let _ = tx.send(res);
+                                });
+                                return;
+                            }
+                            String::from_utf16_lossy(&words)
+                        }
+                        None => super::read_system_clip().text,
+                    }
+                } else {
+                    String::new()
+                };
+                if text.is_empty() {
+                    self.status = "剪贴板是空的".into();
+                    return;
+                }
+                if text.len() > super::paste::MAX_TSV_INPUT_BYTES {
+                    self.status = super::paste::format_tsv_size_limit_msg(
+                        text.len(),
+                        super::paste::MAX_TSV_INPUT_BYTES,
+                    );
+                    return;
+                }
+                if allow_bg && text.len() > super::paste::BG_TSV_PARSE_THRESHOLD_BYTES {
+                    let mb = text.len() as f64 / (1024.0 * 1024.0);
+                    let tx = self.begin_background_paste_payload(
+                        policy.evaluates_formulas_to_values(),
+                        Some(ps_cfg),
+                    );
+                    self.status = format!("正在后台解析选择性粘贴文本（{mb:.1} MB）…");
+                    std::thread::spawn(move || {
+                        let res = Self::parse_tsv_checked(
+                            &text,
+                            super::paste::MAX_TSV_INPUT_BYTES,
+                            sheetcore::undo::MAX_DENSE_RECT_KEYS,
+                        )
+                        .map(super::sparse::BackgroundPastePayload::Tsv);
+                        let _ = tx.send(res);
+                    });
+                    return;
+                }
+                match Self::parse_tsv_checked(
+                    &text,
+                    super::paste::MAX_TSV_INPUT_BYTES,
+                    sheetcore::undo::MAX_DENSE_RECT_KEYS,
+                ) {
+                    Ok(parsed) => (parsed, None),
+                    Err(msg) => {
+                        self.status = msg;
+                        return;
+                    }
+                }
+            }
         };
         if matrix.is_empty() {
             self.status = "剪贴板是空的".into();

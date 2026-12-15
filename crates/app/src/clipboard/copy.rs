@@ -247,6 +247,22 @@ impl SheetApp {
         } else {
             (r2, c2)
         };
+        let eff_cols = u64::from(eff_c2 - c1 + 1);
+        let eff_filtered_end = visible_rows.and_then(|rows| {
+            if trim_empty {
+                rows.iter().rposition(|&r| r <= eff_r2)
+            } else {
+                rows.len().checked_sub(1)
+            }
+        });
+        let eff_rows = match visible_rows {
+            Some(_) => eff_filtered_end.map_or(0u64, |end| (end + 1) as u64),
+            None => u64::from(eff_r2 - r1 + 1),
+        };
+        if eff_rows.saturating_mul(eff_cols) > office_clipboard::MAX_CLIPBOARD_HTML_EXPORT_CELLS as u64
+        {
+            return String::new();
+        }
         let mut merge_index = sheetcore::merges::MergeIndex::default();
         merge_index.refresh(&merges);
 
@@ -333,16 +349,17 @@ impl SheetApp {
             css
         };
 
-        let row_count_est = visible_rows.map_or((eff_r2 - r1 + 1) as usize, <[u32]>::len);
+        let row_count_est = (eff_rows as usize).min(office_clipboard::MAX_CLIPBOARD_HTML_EXPORT_CELLS);
         let area_est = row_count_est
             .saturating_mul((eff_c2 - c1 + 1) as usize)
-            .min(65_536);
+            .min(office_clipboard::MAX_CLIPBOARD_HTML_EXPORT_CELLS);
         let mut out = String::with_capacity(128 + area_est * 32);
         out.push_str(
             "<table border=\"0\" cellspacing=\"0\" cellpadding=\"2\" style=\"border-collapse:collapse\">",
         );
         let blank_cell = sheetcore::model::Cell::default();
-        let mut emit_tr = |r: u32| {
+        let mut overflowed = false;
+        let mut emit_tr = |r: u32| -> bool {
             out.push_str("<tr>");
             for c in c1..=eff_c2 {
                 let merge = merge_index.at(r, c);
@@ -392,27 +409,35 @@ impl SheetApp {
                     html_escape_into(&mut out, &formatted);
                 }
                 out.push_str("</td>");
+                if out.len() > office_clipboard::MAX_CLIPBOARD_HTML_EXPORT_BYTES {
+                    return false;
+                }
             }
             out.push_str("</tr>");
+            out.len() <= office_clipboard::MAX_CLIPBOARD_HTML_EXPORT_BYTES
         };
         match visible_rows {
             Some(rows) => {
-                let last_idx = if trim_empty {
-                    rows.iter().rposition(|&r| r <= eff_r2)
-                } else {
-                    rows.len().checked_sub(1)
-                };
-                if let Some(end) = last_idx {
+                if let Some(end) = eff_filtered_end {
                     for &r in &rows[..=end] {
-                        emit_tr(r);
+                        if !emit_tr(r) {
+                            overflowed = true;
+                            break;
+                        }
                     }
                 }
             }
             None => {
                 for r in r1..=eff_r2 {
-                    emit_tr(r);
+                    if !emit_tr(r) {
+                        overflowed = true;
+                        break;
+                    }
                 }
             }
+        }
+        if overflowed {
+            return String::new();
         }
         out.push_str("</table>");
         out
@@ -561,7 +586,12 @@ impl SheetApp {
             return;
         }
         if !full_columns && !cut && self.net.is_some() && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
-            let non_empty = self.wb.sheet(si).iter_rect(rect).count();
+            let non_empty = self
+                .wb
+                .sheet(si)
+                .iter_rect_views(rect)
+                .take(sheetcore::undo::MAX_DENSE_RECT_KEYS + 1)
+                .count();
             if non_empty > sheetcore::undo::MAX_DENSE_RECT_KEYS {
                 self.status = "选区实际非空单元格超过 50 万个，请分批复制".into();
                 return;

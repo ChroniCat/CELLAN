@@ -10,11 +10,70 @@ use std::sync::mpsc;
 
 type ParsedPaste = Result<sheetcore::clipboard_xmlss::SparseBlock, String>;
 
+pub(super) enum BackgroundPastePayload {
+    Xmlss(sheetcore::clipboard_xmlss::SparseBlock),
+    Html(crate::office_clipboard::OfficeBlock),
+    HtmlTruncated(crate::office_clipboard::HtmlLimitKind),
+    Tsv(Vec<Vec<(Cell, u16)>>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PasteSpecialBgConfig {
+    pub(super) ps_kind: u8,
+    pub(super) ps_op: u8,
+    pub(super) ps_transpose: bool,
+    pub(super) ps_skip_blanks: bool,
+}
+
+enum BackgroundPasteReceiver {
+    Xmlss(mpsc::Receiver<ParsedPaste>),
+    Payload(mpsc::Receiver<Result<BackgroundPastePayload, String>>),
+    ReadyTsv(Vec<Vec<(Cell, u16)>>),
+}
+
 pub(crate) struct BackgroundPaste {
     target: SheetEditTarget,
+    sel_end: (u32, u32),
     gate: crate::bg_gate::CoordGate,
     values_only: bool,
-    result: mpsc::Receiver<ParsedPaste>,
+    special: Option<PasteSpecialBgConfig>,
+    result: BackgroundPasteReceiver,
+}
+
+impl BackgroundPaste {
+    pub(crate) fn is_pending(&self) -> bool {
+        !matches!(self.result, BackgroundPasteReceiver::ReadyTsv(_))
+    }
+
+    pub(super) fn ready_tsv(
+        app: &SheetApp,
+        rows: Vec<Vec<(Cell, u16)>>,
+    ) -> Self {
+        let gate = crate::bg_gate::CoordGate::sheet(app.doc_uid, &app.wb, app.sheet_idx)
+            .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(app.doc_uid, &app.wb));
+        Self {
+            target: SheetEditTarget::current(app, app.sel),
+            sel_end: app.sel_end,
+            gate,
+            values_only: false,
+            special: None,
+            result: BackgroundPasteReceiver::ReadyTsv(rows),
+        }
+    }
+
+    pub(super) fn take_ready_tsv(slot: &mut Option<Self>) -> Option<Vec<Vec<(Cell, u16)>>> {
+        if matches!(
+            slot.as_ref().map(|p| &p.result),
+            Some(BackgroundPasteReceiver::ReadyTsv(_))
+        ) {
+            match slot.take().map(|p| p.result) {
+                Some(BackgroundPasteReceiver::ReadyTsv(rows)) => Some(rows),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
 }
 
 /// Maps compact clipboard rows to contiguous visible runs. Storage is proportional to
@@ -102,16 +161,48 @@ impl SheetApp {
             .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb));
         self.clipboard.bg_paste = Some(BackgroundPaste {
             target: SheetEditTarget::current(self, self.sel),
+            sel_end: self.sel_end,
             gate,
             values_only,
-            result,
+            special: None,
+            result: BackgroundPasteReceiver::Xmlss(result),
+        });
+        tx
+    }
+
+    pub(super) fn begin_background_paste_payload(
+        &mut self,
+        values_only: bool,
+        special: Option<PasteSpecialBgConfig>,
+    ) -> mpsc::Sender<Result<BackgroundPastePayload, String>> {
+        let (tx, result) = mpsc::channel();
+        let gate = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, self.sheet_idx)
+            .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb));
+        self.clipboard.bg_paste = Some(BackgroundPaste {
+            target: SheetEditTarget::current(self, self.sel),
+            sel_end: self.sel_end,
+            gate,
+            values_only,
+            special,
+            result: BackgroundPasteReceiver::Payload(result),
         });
         tx
     }
 
     pub(crate) fn poll_background_paste(&mut self) {
         let Some(paste) = &self.clipboard.bg_paste else { return };
-        let result = match paste.result.try_recv() {
+        let recv_res = match &paste.result {
+            BackgroundPasteReceiver::Xmlss(rx) => match rx.try_recv() {
+                Ok(res) => Ok(res.map(BackgroundPastePayload::Xmlss)),
+                Err(e) => Err(e),
+            },
+            BackgroundPasteReceiver::Payload(rx) => rx.try_recv(),
+            BackgroundPasteReceiver::ReadyTsv(_) => {
+                self.clipboard.bg_paste = None;
+                return;
+            }
+        };
+        let result = match recv_res {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -124,27 +215,72 @@ impl SheetApp {
         // Consume queued coordinate changes before validating the saved anchor.
         let paste = self.clipboard.bg_paste.take().unwrap();
         if self.net.is_some() { self.poll_net(); }
-        let valid = paste.gate.matches_sheet(self.doc_uid, &self.wb) == Some(self.sheet_idx)
+        let valid = !self.workspace.show_start
+            && paste.gate.matches_sheet(self.doc_uid, &self.wb) == Some(self.sheet_idx)
             && self.sheet_idx == paste.target.sheet
             && paste.target.valid(self)
             && !self.doc.collab.in_snapshot
             && self.net.as_ref().is_none_or(|net| net.is_live())
             && !self.net.as_ref().is_some_and(crate::net::Net::pending_structure);
         let anchor = paste.target.at;
+        let sel_end = paste.sel_end;
         let values_only = paste.values_only;
+        let special = paste.special;
         if !valid {
             self.status = "目标工作表或行列结构已改变，已取消后台粘贴".into();
             return;
         }
         match result {
-            Ok(sparse) => {
-                let saved = self.sel;
-                self.sel = anchor;
-                let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
-                if !self.paste_sparse_xmlss_ext(&sparse, values_only) {
-                    self.sel = saved;
-                } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
-                    self.track_deferred_paste(first, peer.clock);
+            Ok(payload) => {
+                if let Some(cfg) = special {
+                    self.apply_paste_special_bg_payload(cfg, anchor, sel_end, payload);
+                    return;
+                }
+                match payload {
+                    BackgroundPastePayload::Xmlss(sparse) => {
+                        let saved = self.sel;
+                        let saved_end = self.sel_end;
+                        self.sel = anchor;
+                        let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
+                        if !self.paste_sparse_xmlss_ext(&sparse, values_only) {
+                            self.sel = saved;
+                            self.sel_end = saved_end;
+                        } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
+                            self.track_deferred_paste(first, peer.clock);
+                        }
+                    }
+                    BackgroundPastePayload::Html(block) => {
+                        let saved = self.sel;
+                        let saved_end = self.sel_end;
+                        self.sel = anchor;
+                        let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
+                        if !self.paste_office_block(&block) {
+                            self.sel = saved;
+                            self.sel_end = saved_end;
+                        } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
+                            self.track_deferred_paste(first, peer.clock);
+                        }
+                    }
+                    BackgroundPastePayload::HtmlTruncated(limit) => {
+                        self.report_html_clipboard_limit(limit);
+                    }
+                    BackgroundPastePayload::Tsv(rows) => {
+                        let saved = self.sel;
+                        let saved_end = self.sel_end;
+                        self.sel = anchor;
+                        self.sel_end = sel_end;
+                        let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
+                        let undo_before = self.undo.top_undo_id();
+                        self.clipboard.bg_paste = Some(BackgroundPaste::ready_tsv(self, rows));
+                        self.clip_paste(values_only, None);
+                        let _ = BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+                        if self.undo.top_undo_id() == undo_before {
+                            self.sel = saved;
+                            self.sel_end = saved_end;
+                        } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
+                            self.track_deferred_paste(first, peer.clock);
+                        }
+                    }
                 }
             }
             Err(e) => self.status = format!("粘贴解析失败：{e}"),
@@ -1085,6 +1221,25 @@ impl SheetApp {
             for sc in &block.cells {
                 coord_set.insert((dest_rows.at(sc.row), c0 + sc.col));
             }
+            if policy.writes_styles() && !block.col_styles.is_empty() {
+                for &(rel_col, _) in &block.col_styles {
+                    if rel_col >= block.cols {
+                        continue;
+                    }
+                    if u64::from(block.rows) > max_keys as u64 {
+                        self.status = "粘贴区域实际变更超过 50 万格，请分批粘贴".into();
+                        return true;
+                    }
+                    let cc = c0 + rel_col;
+                    for rr in 0..block.rows {
+                        coord_set.insert((dest_rows.at(rr), cc));
+                        if coord_set.len() > max_keys {
+                            self.status = "粘贴区域实际变更超过 50 万格，请分批粘贴".into();
+                            return true;
+                        }
+                    }
+                }
+            }
             {
                 let target_sh = self.wb.sheet(si);
                 for (k, _) in target_sh.iter_rect(target_rect) {
@@ -1123,30 +1278,62 @@ impl SheetApp {
         let needs_fmt = policy.writes_styles()
             && self.needs_format_cells_permission(si, |sh, styles| {
                 let mut preview = styles.clone();
-                let columns = vec![use_cow.then_some(0); block.cols as usize];
+                let mut preview_col_styles: HashMap<u32, u16> = HashMap::new();
+                for &(rel_col, style_idx) in &block.col_styles {
+                    if rel_col < block.cols
+                        && let Some(style) = block.styles.get(style_idx as usize)
+                        && let Some(sid) = super::office::OfficeStyleKey::from_xmlss(0, style)
+                            .resolve(&mut preview)
+                    {
+                        preview_col_styles.insert(rel_col, sid);
+                    }
+                }
+                let columns: Vec<Option<u16>> = (0..block.cols)
+                    .map(|rel_c| {
+                        preview_col_styles
+                            .get(&rel_c)
+                            .copied()
+                            .or_else(|| use_cow.then_some(0))
+                    })
+                    .collect();
                 let cleared = super::format_access::inherited_changes(sh, &plan, &columns, &Default::default());
                 let mut restored = std::collections::HashSet::new();
                 let inherited = |r, c| {
-                    if use_cow { 0 } else {
+                    if let Some(&sid) = preview_col_styles.get(&(c - c0)) {
+                        sid
+                    } else if use_cow {
+                        0
+                    } else {
                         sh.row_styles.get(&r).or_else(|| sh.col_styles.get(&c)).copied().unwrap_or(0)
                     }
                 };
                 for sc in &block.cells {
                     let (r, c) = (dest_rows.at(sc.row), c0 + sc.col);
                     let style = block.styles.get(sc.style_idx as usize);
-                    let mut base = inherited(r, c);
+                    let col_has_src = preview_col_styles.contains_key(&sc.col);
+                    let mut had_date_fallback = false;
+                    let mut base = if col_has_src && sc.has_explicit_style {
+                        0
+                    } else {
+                        inherited(r, c)
+                    };
                     if sc.kind == Kind::DateTime && sc.r1c1_formula.is_none()
                         && style.is_none_or(|s| s.num_format.trim().is_empty())
                         && sheetcore::clipboard_xmlss::iso_to_serial(date_system, sc.text.trim()).is_some()
                     {
+                        had_date_fallback = true;
                         base = preview.intern(sheetcore::style::CellStyle {
                             format: "yyyy-mm-dd".into(),
                             ..Default::default()
                         });
                     }
                     if sc.style_idx != 0 && let Some(style) = style {
-                        base = super::office::OfficeStyleKey::from_xmlss(base, style)
-                            .resolve(&mut preview).unwrap_or(base);
+                        let resolve_base = if col_has_src && !had_date_fallback { 0 } else { base };
+                        base = super::office::OfficeStyleKey::from_xmlss(resolve_base, style)
+                            .resolve(&mut preview)
+                            .unwrap_or(resolve_base);
+                    } else if sc.has_explicit_style && col_has_src && !had_date_fallback {
+                        base = 0;
                     }
                     if base != sh.style_of(r, c) {
                         return true;
@@ -1215,8 +1402,46 @@ impl SheetApp {
             sheetcore::undo::capture(self.wb.sheet(si), si, &sparse_keys)
         };
         let before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
-        if use_cow {
+        let mut resolved_col_styles: HashMap<u32, u16> = HashMap::new();
+        let mut resolved_col_styles_list: Vec<(u32, u16)> = Vec::new();
+        if policy.writes_styles() && !block.col_styles.is_empty() {
+            for &(rel_col, style_idx) in &block.col_styles {
+                if rel_col < block.cols
+                    && let Some(style) = block.styles.get(style_idx as usize)
+                    && let Some(sid) = super::office::OfficeStyleKey::from_xmlss(0, style)
+                        .resolve(&mut self.wb.styles)
+                {
+                    resolved_col_styles.insert(rel_col, sid);
+                    resolved_col_styles_list.push((rel_col, sid));
+                }
+            }
+        }
+        let full_col_styles =
+            use_cow && block.full_columns && !dest_rows.filtered && policy.writes_styles();
+        if full_col_styles {
+            self.wb.apply_xmlss_col_styles(
+                si,
+                c0,
+                block.cols,
+                true,
+                policy.writes_cells().then_some((r0, c0, target_rect.2, target_rect.3)),
+                &[],
+                &resolved_col_styles_list,
+            );
+        } else if use_cow {
             dest_rows.clear(self.wb.sheet_mut(si), c0, target_rect.3, &policy);
+            if !resolved_col_styles_list.is_empty() {
+                let runs = dest_rows.as_mapped().intervals();
+                self.wb.apply_xmlss_col_styles(
+                    si,
+                    c0,
+                    block.cols,
+                    false,
+                    None,
+                    &runs,
+                    &resolved_col_styles_list,
+                );
+            }
         } else {
             // 先稀疏清理目标矩形内原本存在的非空单元格（非仅数值粘贴时同步复位显式样式）
             for &(rr, cc) in &coord_set {
@@ -1232,6 +1457,18 @@ impl SheetApp {
                         .unwrap_or(0);
                     self.wb.sheet_mut(si).set_style(rr, cc, inherited);
                 }
+            }
+            if !resolved_col_styles_list.is_empty() {
+                let runs = dest_rows.as_mapped().intervals();
+                self.wb.apply_xmlss_col_styles(
+                    si,
+                    c0,
+                    block.cols,
+                    false,
+                    None,
+                    &runs,
+                    &resolved_col_styles_list,
+                );
             }
         }
 
@@ -1262,6 +1499,7 @@ impl SheetApp {
                     .as_deref()
                     .map(|f| sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c))
             };
+            let mut had_date_fallback = false;
             let text = sc.text.trim();
             let value = if formula.is_some() {
                 match sc.kind {
@@ -1305,6 +1543,7 @@ impl SheetApp {
                                             ..Default::default()
                                         });
                                         self.wb.sheet_mut(si).set_style(r, c, sid);
+                                        had_date_fallback = true;
                                     }
                                 }
                                 Value::Number(serial)
@@ -1331,14 +1570,26 @@ impl SheetApp {
                 );
             }
 
-            if policy.writes_styles() && sc.style_idx != 0 {
-                let base_id = self.wb.sheet(si).style_of(r, c);
-                let resolved_id = *style_cache
-                    .entry((base_id, sc.style_idx))
-                    .or_insert_with(|| {
-                        let cell = block.styles.get(sc.style_idx as usize)?;
-                        super::office::OfficeStyleKey::from_xmlss(base_id, cell).resolve(&mut self.wb.styles)
-                    });
+            if policy.writes_styles() && (sc.style_idx != 0 || sc.has_explicit_style) {
+                let col_has_src_style = resolved_col_styles.contains_key(&sc.col);
+                let resolved_id = if sc.style_idx != 0 {
+                    let base_id = if col_has_src_style && !had_date_fallback {
+                        0
+                    } else {
+                        self.wb.sheet(si).style_of(r, c)
+                    };
+                    let mapped = *style_cache
+                        .entry((base_id, sc.style_idx))
+                        .or_insert_with(|| {
+                            let cell = block.styles.get(sc.style_idx as usize)?;
+                            super::office::OfficeStyleKey::from_xmlss(base_id, cell).resolve(&mut self.wb.styles)
+                        });
+                    mapped.or((col_has_src_style && !had_date_fallback).then_some(0))
+                } else if col_has_src_style && !had_date_fallback {
+                    Some(0)
+                } else {
+                    None
+                };
                 if let Some(id) = resolved_id {
                     self.wb.sheet_mut(si).set_style(r, c, id);
                 }
@@ -1501,5 +1752,153 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(3, 0), Value::Empty);
         assert_eq!(app.undo.depth(), history_before);
         assert!(app.status.contains("已取消后台粘贴"), "{}", app.status);
+    }
+
+    fn wait_for_bg_paste(app: &mut SheetApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.clipboard.bg_paste.is_some() {
+            app.poll_background_paste();
+            if app.clipboard.bg_paste.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for background paste (status={})",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn perf_4c_large_external_html_and_tsv_paste_offload_to_background_and_respect_staleness() {
+        let _env = TestEnv::new("bg-paste-html-tsv");
+        let ctx = eframe::egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // 1) Large external HTML (> 256 KiB) offloads to background thread, completes via poll, and undoes.
+        let mut big_html = String::with_capacity(340_000);
+        big_html.push_str("<table>");
+        for r in 0..600u32 {
+            big_html.push_str("<tr>");
+            for c in 0..10u32 {
+                if r == 0 && c == 0 {
+                    big_html.push_str("<td style=\"font-weight:bold\">HDR_0_0_PADDING_TEXT</td>");
+                } else {
+                    big_html.push_str(&format!("<td>CELL_{r:04}_{c:02}_PADDING_PAYLOAD_VALUE</td>"));
+                }
+            }
+            big_html.push_str("</tr>");
+        }
+        big_html.push_str("</table>");
+        assert!(big_html.len() > super::super::paste::BG_HTML_PARSE_THRESHOLD_BYTES);
+
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        assert!(app.paste_external_html_bytes(big_html.as_bytes().to_vec()));
+        assert!(
+            app.clipboard.bg_paste.is_some(),
+            "large HTML must run on background thread"
+        );
+        assert_eq!(
+            app.wb.sheet(0).value(0, 0),
+            Value::Empty,
+            "UI thread must not block and mutate sheet synchronously"
+        );
+        wait_for_bg_paste(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("HDR_0_0_PADDING_TEXT".into()));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold);
+        assert_eq!(
+            app.wb.sheet(0).value(599, 9),
+            Value::Text("CELL_0599_09_PADDING_PAYLOAD_VALUE".into())
+        );
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(599, 9), Value::Empty);
+
+        // 2) Staleness guard cancels in-flight large HTML paste if row structure changes before poll.
+        app.sel = (2, 0);
+        app.sel_end = app.sel;
+        assert!(app.paste_external_html_bytes(big_html.into_bytes()));
+        assert!(app.clipboard.bg_paste.is_some());
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        let hist_before = app.undo.depth();
+        wait_for_bg_paste(&mut app);
+        assert_eq!(app.wb.sheet(0).value(2, 0), Value::Empty);
+        assert_eq!(app.undo.depth(), hist_before);
+        assert!(app.status.contains("已取消后台粘贴"), "{}", app.status);
+
+        // 3) Large external TSV (> 512 KiB) offloads to background thread, commits on poll, and undoes.
+        let mut big_tsv = String::with_capacity(640_000);
+        for r in 0..4_500u32 {
+            for c in 0..8u32 {
+                if c > 0 {
+                    big_tsv.push('\t');
+                }
+                big_tsv.push_str(&format!("ROW{r:04}_COL{c}_PAYLOAD"));
+            }
+            big_tsv.push('\n');
+        }
+        assert!(big_tsv.len() > super::super::paste::BG_TSV_PARSE_THRESHOLD_BYTES);
+
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        app.clip_paste(false, Some(big_tsv.clone()));
+        assert!(
+            app.clipboard.bg_paste.is_some(),
+            "large TSV must run on background thread"
+        );
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        wait_for_bg_paste(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("ROW0000_COL0_PAYLOAD".into()));
+        assert_eq!(app.wb.sheet(0).value(4_499, 7), Value::Text("ROW4499_COL7_PAYLOAD".into()));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(4_499, 7), Value::Empty);
+
+        // 4) Staleness guard cancels in-flight large TSV paste on document switch.
+        app.sel = (1, 1);
+        app.sel_end = app.sel;
+        app.clip_paste(false, Some(big_tsv));
+        assert!(app.clipboard.bg_paste.is_some());
+        app.doc_uid = app.doc_uid.wrapping_add(1);
+        wait_for_bg_paste(&mut app);
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty);
+        assert!(app.status.contains("已取消后台粘贴"), "{}", app.status);
+
+        // 5) Large external TSV in Paste Special (> 512 KiB) also offloads and applies values cleanly.
+        let mut big_num_tsv = String::with_capacity(600_000);
+        for r in 0..6_000u32 {
+            for c in 0..8u32 {
+                if c > 0 {
+                    big_num_tsv.push('\t');
+                }
+                big_num_tsv.push_str(&format!("{}.{:06}", r + c, r));
+            }
+            big_num_tsv.push('\n');
+        }
+        assert!(big_num_tsv.len() > super::super::paste::BG_TSV_PARSE_THRESHOLD_BYTES);
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        app.dialogs.cell_sheet.ps_kind = 1; // Paste Values
+        app.dialogs.cell_sheet.ps_op = 0;
+        app.dialogs.cell_sheet.ps_transpose = false;
+        app.dialogs.cell_sheet.ps_skip_blanks = false;
+        app.paste_special_apply_text(&ctx, Some(big_num_tsv));
+        assert!(
+            app.clipboard.bg_paste.is_some(),
+            "large Paste Special TSV must offload to background thread"
+        );
+        wait_for_bg_paste(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(0.0));
+        assert_eq!(app.wb.sheet(0).value(5_999, 7), Value::Number(6006.005999));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(5_999, 7), Value::Empty);
+
+        // 6) parse_tsv_checked rejects byte overflow and cell-count overflow cleanly.
+        let too_many_bytes = SheetApp::parse_tsv_checked("1234567890", 4, 100);
+        assert!(too_many_bytes.is_err());
+        let too_many_cells = SheetApp::parse_tsv_checked("1\t2\t3\n4\t5\t6\n", 1024, 4);
+        assert!(too_many_cells.is_err());
     }
 }
