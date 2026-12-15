@@ -5486,39 +5486,25 @@ impl CowBatchAction {
 
         let mut row_style_deltas = Vec::new();
         if before.row_styles != after.row_styles {
-            let mut rows: Vec<u32> = before
-                .row_styles
-                .keys()
-                .chain(after.row_styles.keys())
-                .copied()
-                .collect();
-            rows.sort_unstable();
-            rows.dedup();
-            for r in rows {
-                let b_id = before.row_styles.get(&r).copied().unwrap_or(0);
-                let a_id = after.row_styles.get(&r).copied().unwrap_or(0);
+            before.row_styles.visit_diff_spans(&after.row_styles, |lo, hi, b, a| {
+                let b_id = b.unwrap_or(0);
+                let a_id = a.unwrap_or(0);
                 if b_id != a_id {
-                    row_style_deltas.push((r, b_id, a_id));
+                    row_style_deltas.extend((lo..=hi).map(|r| (r, b_id, a_id)));
                 }
-            }
+                std::ops::ControlFlow::Continue(())
+            });
         }
         let mut col_style_deltas = Vec::new();
         if before.col_styles != after.col_styles {
-            let mut cols: Vec<u32> = before
-                .col_styles
-                .keys()
-                .chain(after.col_styles.keys())
-                .copied()
-                .collect();
-            cols.sort_unstable();
-            cols.dedup();
-            for c in cols {
-                let b_id = before.col_styles.get(&c).copied().unwrap_or(0);
-                let a_id = after.col_styles.get(&c).copied().unwrap_or(0);
+            before.col_styles.visit_diff_spans(&after.col_styles, |lo, hi, b, a| {
+                let b_id = b.unwrap_or(0);
+                let a_id = a.unwrap_or(0);
                 if b_id != a_id {
-                    col_style_deltas.push((c, b_id, a_id));
+                    col_style_deltas.extend((lo..=hi).map(|c| (c, b_id, a_id)));
                 }
-            }
+                std::ops::ControlFlow::Continue(())
+            });
         }
         let merges = if before.merges.revision() != after.merges.revision() {
             MergeEdit::between(sheet_idx, &before.merges, &after.merges)
@@ -5620,11 +5606,11 @@ impl CowBatchAction {
             let axis_bytes = (if before.row_styles.ptr_eq(&after.row_styles) {
                 0
             } else {
-                before.row_styles.len() * 16
+                before.row_styles.heap_bytes() + after.row_styles.heap_bytes()
             }) + (if before.col_styles.ptr_eq(&after.col_styles) {
                 0
             } else {
-                before.col_styles.len() * 16
+                before.col_styles.heap_bytes() + after.col_styles.heap_bytes()
             });
             (
                 bs,
@@ -12305,6 +12291,42 @@ mod array_edit_tests {
         assert_eq!(wb.sheet(0).row_styles.get(&5), Some(&italic));
         assert_eq!(wb.sheet(0).explicit_style_of(5, 2), Some(0));
         assert_eq!(wb.sheet(0).explicit_style_of(10, 2), Some(italic));
+    }
+
+    #[test]
+    fn cow_batch_axis_styles_uses_compressed_heap_bytes_for_500k_rows() {
+        let mut wb = Workbook::new_blank();
+        let bold = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let italic = wb.styles.intern(crate::style::CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        wb.sheet_mut(0).row_styles.set_range(0, 499_999, bold);
+        assert_eq!(wb.sheet(0).row_styles.len(), 500_000);
+        assert_eq!(wb.sheet(0).row_styles.span_count(), 1);
+
+        let before = wb.sheet(0).clone();
+        wb.sheet_mut(0).set_row_style(0, italic);
+        let prepared = PreparedCowBatch::from_sheets("设置格式", 0, &before, wb.sheet(0), (0, 0, 0), 0)
+            .expect("single-row style change on 500k styled sheet");
+        assert_eq!(prepared.changed_count(), 1);
+        assert!(
+            prepared.payload_bytes() < 4_096,
+            "compressed 500k-row AxisStyles must bill heap_bytes(), not len() * 16 (got {} bytes)",
+            prepared.payload_bytes()
+        );
+
+        let mut undo = UndoStack::new();
+        undo.push_prepared_cow_batch(prepared);
+        assert!(undo.undo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheet(0).row_styles.get(&0), Some(&bold));
+        assert_eq!(wb.sheet(0).row_styles.get(&499_999), Some(&bold));
+        assert!(undo.redo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheet(0).row_styles.get(&0), Some(&italic));
+        assert_eq!(wb.sheet(0).row_styles.get(&499_999), Some(&bold));
     }
 
     #[test]
