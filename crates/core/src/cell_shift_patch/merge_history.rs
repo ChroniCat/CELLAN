@@ -69,6 +69,14 @@ impl MergeHistory {
             .map_or(0, |(a, b)| a.len() + b.len())
     }
 
+    pub(super) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.positions.capacity() * size_of::<(Option<usize>, Option<usize>)>()
+            + self.overlapping.as_ref().map_or(0, |(a, b)| {
+                (a.capacity() + b.capacity()) * size_of::<Rect>()
+            })
+    }
+
     pub(super) fn valid(&self, changes: usize) -> bool {
         if let Some((a, b)) = &self.overlapping {
             self.positions.is_empty() && a.iter().chain(b).all(valid_rect)

@@ -139,17 +139,12 @@ impl FormulaValues {
         }
     }
 
-    fn bytes(&self) -> usize {
+    fn structural_bytes(&self, arcs: &mut super::ArcHeapCounter) -> usize {
+        for run in &self.other {
+            arcs.add_value(&run.value);
+        }
         self.numbers.capacity() * size_of::<f64>()
             + self.other.capacity() * size_of::<ValueRun>()
-            + self
-                .other
-                .iter()
-                .map(|run| match &run.value {
-                    Value::Text(text) => text.len(),
-                    _ => 0,
-                })
-                .sum::<usize>()
     }
 }
 
@@ -947,19 +942,21 @@ impl CellHistory {
         Some(store)
     }
 
-    pub(super) fn bytes(&self) -> usize {
+    pub(super) fn structural_bytes(&self, arcs: &mut super::ArcHeapCounter) -> usize {
+        for (_, c) in &self.exceptions {
+            arcs.add_cell(c);
+        }
+        for c in self.legacy.values() {
+            arcs.add_cell(c);
+        }
         (self.exceptions.capacity() + self.legacy.capacity()) * size_of::<(CellRef, Cell)>()
-            + self
-                .exceptions
-                .iter()
-                .map(|(_, c)| super::cell_heap_bytes(c))
-                .sum::<usize>()
-            + self
-                .legacy
-                .values()
-                .map(super::cell_heap_bytes)
-                .sum::<usize>()
-            + self.formula_values.bytes()
+            + self.formula_values.structural_bytes(arcs)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn bytes(&self) -> usize {
+        let mut arcs = super::ArcHeapCounter::default();
+        self.structural_bytes(&mut arcs).saturating_add(arcs.bytes())
     }
 }
 

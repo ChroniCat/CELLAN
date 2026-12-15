@@ -21,6 +21,16 @@ enum SortBasis {
     Format { horizontal: bool, keys: Vec<u32> },
 }
 
+impl ReorderGuard {
+    pub(super) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match &self.sort_basis {
+                Some(SortBasis::Format { keys, .. }) => keys.capacity() * std::mem::size_of::<u32>(),
+                _ => 0,
+            }
+    }
+}
+
 fn formula_values(sheet: &Sheet, rect: Rect) -> [u8; 32] {
     let mut hash = Sha256::new();
     let mut bytes = Vec::new();

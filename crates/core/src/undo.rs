@@ -428,7 +428,7 @@ pub struct Applied {
 #[derive(Default)]
 pub struct ReplayStyles {
     styles: std::collections::HashMap<usize, crate::model::CellJournal>,
-    inputs: crate::model::CellJournal,
+    inputs: std::collections::HashMap<usize, crate::model::CellJournal>,
 }
 
 impl ReplayStyles {
@@ -438,7 +438,8 @@ impl ReplayStyles {
 
     pub fn contains(&self, &(si, row, col): &(usize, u32, u32)) -> bool {
         let key = CellRef::new(row, col);
-        self.styles.get(&si).is_some_and(|mask| mask.contains(&key)) && !self.inputs.contains(&key)
+        self.styles.get(&si).is_some_and(|mask| mask.contains(&key))
+            && !self.inputs.get(&si).is_some_and(|mask| mask.contains(&key))
     }
 }
 
@@ -448,6 +449,12 @@ impl Applied {
     pub fn touched_count(&self) -> usize {
         self.total_touched.max(self.touched.len())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BudgetAnchor {
+    DoneTop,
+    UndoneTop,
 }
 
 const HISTORY_PAYLOAD_BUDGET: usize = 256 * 1024 * 1024;
@@ -507,6 +514,294 @@ pub(crate) fn cell_heap_bytes(cell: &Cell) -> usize {
     }
 }
 
+/// Pointer-deduplicated heap-byte accumulator for shared `Arc<str>` formulas and `CellText`
+/// strings inside an undo entry, preventing `N×` / `2×` overbilling on repeated or unchanged
+/// shared strings and deduplicating `DictText` slabs by unique dictionary entries.
+#[derive(Default)]
+pub(crate) struct ArcHeapCounter {
+    seen: crate::sort_filter::FxHashSet<usize>,
+    last_ptr: usize,
+    bytes: usize,
+}
+
+impl ArcHeapCounter {
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[inline]
+    pub(crate) fn add_ptr_len(&mut self, ptr: usize, len: usize) {
+        if len == 0 || ptr == self.last_ptr {
+            return;
+        }
+        self.last_ptr = ptr;
+        if self.seen.insert(ptr) {
+            self.bytes = self.bytes.saturating_add(len);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_arc(&mut self, s: &std::sync::Arc<str>) {
+        let len = s.len();
+        if len == 0 {
+            return;
+        }
+        let ptr = std::sync::Arc::as_ptr(s) as *const u8 as usize;
+        self.add_ptr_len(ptr, len);
+    }
+
+    #[inline]
+    pub(crate) fn add_text(&mut self, text: &crate::model::CellText) {
+        self.add_arc(text);
+        if let Some(units) = text.unpaired_units()
+            && !units.is_empty()
+        {
+            self.add_ptr_len(units.as_ptr() as usize, std::mem::size_of_val(units));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_value(&mut self, value: &crate::model::Value) {
+        if let crate::model::Value::Text(text) = value {
+            self.add_text(text);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_cell(&mut self, cell: &Cell) {
+        if let Some(ref f) = cell.formula {
+            self.add_arc(f);
+        }
+        self.add_value(&cell.value);
+    }
+
+    #[inline]
+    pub(crate) fn add_cell_pair(&mut self, before: &Cell, after: &Cell) {
+        match (&before.formula, &after.formula) {
+            (Some(bf), Some(af)) if std::sync::Arc::ptr_eq(bf, af) => {
+                self.add_arc(bf);
+            }
+            _ => {
+                if let Some(ref bf) = before.formula {
+                    self.add_arc(bf);
+                }
+                if let Some(ref af) = after.formula {
+                    self.add_arc(af);
+                }
+            }
+        }
+        match (&before.value, &after.value) {
+            (crate::model::Value::Text(bt), crate::model::Value::Text(at))
+                if bt.shares_storage(at) =>
+            {
+                self.add_text(bt);
+            }
+            _ => {
+                self.add_value(&before.value);
+                self.add_value(&after.value);
+            }
+        }
+    }
+
+    #[inline]
+    fn add_view(&mut self, view: crate::store::CellView<'_>) {
+        if let Some(f) = view.formula_arc() {
+            self.add_arc(f);
+        }
+        if let std::borrow::Cow::Borrowed(v) = view.value() {
+            self.add_value(v);
+        }
+    }
+
+    /// Account unique heap strings in a single `ColSlab` (O(1) skip for `Numbers`,
+    /// O(unique dict entries) for `DictText`, masked occupancy scan otherwise).
+    fn add_slab(&mut self, slab: &crate::store::ColSlab) {
+        match slab {
+            crate::store::ColSlab::Numbers(_) => {}
+            crate::store::ColSlab::Values(vs) => {
+                if let Some((_, dict)) = vs.dict_text() {
+                    for v in &dict[1..] {
+                        self.add_value(v);
+                    }
+                } else {
+                    vs.for_each_occupied(|_, v| self.add_value(v));
+                }
+            }
+            _ => {
+                let mask = slab.row_mask();
+                self.add_slab_masked(slab, &mask);
+            }
+        }
+    }
+
+    /// Account unique heap strings for rows selected by `mask` in `slab`.
+    fn add_slab_masked(&mut self, slab: &crate::store::ColSlab, mask: &[u64; 4]) {
+        match slab {
+            crate::store::ColSlab::Numbers(_) => {}
+            crate::store::ColSlab::Values(vs) => {
+                if let Some((codes, dict)) = vs.dict_text() {
+                    let mut used = [0u64; 4];
+                    for w in 0..4usize {
+                        let mut bits = mask[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let ro = w * 64 + tz;
+                            if let Some(&code) = codes.get(ro)
+                                && code != 0
+                            {
+                                used[(code as usize) / 64] |= 1u64 << ((code as usize) % 64);
+                            }
+                        }
+                    }
+                    for w in 0..4usize {
+                        let mut bits = used[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if let Some(v) = dict.get(w * 64 + tz) {
+                                self.add_value(v);
+                            }
+                        }
+                    }
+                } else {
+                    for w in 0..4usize {
+                        let mut bits = mask[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let ro = (w as u32) * 64 + tz;
+                            if let Some(view) = slab.get_view(ro) {
+                                self.add_view(view);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                for w in 0..4usize {
+                    let mut bits = mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        let ro = (w as u32) * 64 + tz;
+                        if let Some(view) = slab.get_view(ro) {
+                            self.add_view(view);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Account unique heap strings across changed cells in `before` and `after` stores.
+    fn add_store_diff(
+        &mut self,
+        before: &crate::store::Store,
+        after: &crate::store::Store,
+        cell_mask: &crate::model::CellJournal,
+    ) {
+        for (&(pi, col), &mask) in cell_mask.page_masks() {
+            let a_slab = before.page(pi).and_then(|p| p.cols.get(col));
+            let b_slab = after.page(pi).and_then(|p| p.cols.get(col));
+            if a_slab.is_none_or(|s| s.is_numbers()) && b_slab.is_none_or(|s| s.is_numbers()) {
+                continue;
+            }
+            if let Some(a) = a_slab {
+                self.add_slab_masked(a, &mask);
+            }
+            if let Some(b) = b_slab
+                && !a_slab.is_some_and(|a| std::sync::Arc::ptr_eq(a, b))
+            {
+                self.add_slab_masked(b, &mask);
+            }
+        }
+    }
+}
+
+/// Worker-local pointer deduplicator for parallel slab builders; exports compact `(ptr, len)`
+/// pairs for lock-free final cross-worker deduplication into [`ArcHeapCounter`].
+#[derive(Default)]
+struct LocalArcSet {
+    seen: crate::sort_filter::FxHashSet<usize>,
+    last_ptr: usize,
+    entries: Vec<(usize, usize)>,
+}
+
+impl LocalArcSet {
+    #[inline]
+    fn add_ptr_len(&mut self, ptr: usize, len: usize) {
+        if len == 0 || ptr == self.last_ptr {
+            return;
+        }
+        self.last_ptr = ptr;
+        if self.seen.insert(ptr) {
+            self.entries.push((ptr, len));
+        }
+    }
+
+    #[inline]
+    fn add_arc(&mut self, s: &std::sync::Arc<str>) {
+        let len = s.len();
+        if len == 0 {
+            return;
+        }
+        self.add_ptr_len(std::sync::Arc::as_ptr(s) as *const u8 as usize, len);
+    }
+
+    #[inline]
+    fn add_text(&mut self, text: &crate::model::CellText) {
+        self.add_arc(text);
+        if let Some(units) = text.unpaired_units()
+            && !units.is_empty()
+        {
+            self.add_ptr_len(units.as_ptr() as usize, std::mem::size_of_val(units));
+        }
+    }
+
+    #[inline]
+    fn add_value(&mut self, value: &crate::model::Value) {
+        if let crate::model::Value::Text(text) = value {
+            self.add_text(text);
+        }
+    }
+
+    fn add_slab(&mut self, slab: &crate::store::ColSlab) {
+        match slab {
+            crate::store::ColSlab::Numbers(_) => {}
+            crate::store::ColSlab::Values(vs) => {
+                if let Some((_, dict)) = vs.dict_text() {
+                    for v in &dict[1..] {
+                        self.add_value(v);
+                    }
+                } else {
+                    vs.for_each_occupied(|_, v| self.add_value(v));
+                }
+            }
+            _ => {
+                let mask = slab.row_mask();
+                for w in 0..4usize {
+                    let mut bits = mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        let ro = (w as u32) * 64 + tz;
+                        if let Some(view) = slab.get_view(ro) {
+                            if let Some(f) = view.formula_arc() {
+                                self.add_arc(f);
+                            }
+                            if let std::borrow::Cow::Borrowed(v) = view.value() {
+                                self.add_value(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Includes the retained heap size, which can be measured on a worker.
 pub struct PreparedAction(Action, usize, Option<(Box<CowBatchAction>, usize)>);
 
@@ -528,12 +823,16 @@ impl PreparedAction {
             deltas.binary_search_by_key(key, |d| (d.sheet,d.row,d.col)).ok()).collect();
         indices.sort_unstable();
         indices.dedup();
-        for i in indices.into_iter().rev() {
-            let d = deltas.swap_remove(i);
-            self.1 = self.1.saturating_sub(cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after));
+        if !indices.is_empty() {
+            for i in indices.into_iter().rev() {
+                deltas.swap_remove(i);
+            }
+            if let Some(d) = deltas.first() { self.0.focus = (d.sheet,d.row,d.col); }
+            self.1 = self.0.payload_bytes();
+        } else if let Some(d) = deltas.first() {
+            self.0.focus = (d.sheet,d.row,d.col);
         }
-        if let Some(d) = deltas.first() { self.0.focus = (d.sheet,d.row,d.col); }
-        deltas
+        &self.0.deltas
     }
 }
 
@@ -544,12 +843,18 @@ impl Action {
     }
 
     fn payload_bytes(&self) -> usize {
-        let mut bytes = self.deltas.capacity() * std::mem::size_of::<CellDelta>()
-            + self.deltas.iter().map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after)).sum::<usize>();
-        for snap in [&self.snap_before, &self.snap_after].into_iter().flatten() {
-            bytes += std::mem::size_of_val(snap.cells.as_slice()) + std::mem::size_of_val(snap.merges.as_slice())
-                + snap.cells.iter().map(|(_, _, cell, _)| cell_heap_bytes(cell)).sum::<usize>();
+        let mut arcs = ArcHeapCounter::default();
+        for d in &self.deltas {
+            arcs.add_cell_pair(&d.before, &d.after);
         }
+        let mut bytes = self.deltas.capacity() * std::mem::size_of::<CellDelta>();
+        for snap in [&self.snap_before, &self.snap_after].into_iter().flatten() {
+            bytes += std::mem::size_of_val(snap.cells.as_slice()) + std::mem::size_of_val(snap.merges.as_slice());
+            for (_, _, cell, _) in &snap.cells {
+                arcs.add_cell(cell);
+            }
+        }
+        bytes += arcs.bytes();
         if let Some(edit) = &self.merges {
             bytes += edit.sheets.iter().map(|s| std::mem::size_of_val(s.added.as_slice())
                 + std::mem::size_of_val(s.removed.as_slice())).sum::<usize>();
@@ -1823,15 +2128,14 @@ impl CompactCellDeltas {
         let mut dynamic_tracked = crate::model::CellSet::default();
         let mut before_dynamic = crate::model::CellSet::default();
         let mut after_dynamic = crate::model::CellSet::default();
-        let mut text_bytes = 0usize;
+        let mut arcs = ArcHeapCounter::default();
         for d in deltas {
             let key = CellRef::new(d.row, d.col);
+            arcs.add_cell_pair(&d.before, &d.after);
             if !d.before.is_blank() {
-                text_bytes += cell_heap_bytes(&d.before);
                 before_cells.set(d.row, d.col, d.before.clone());
             }
             if !d.after.is_blank() {
-                text_bytes += cell_heap_bytes(&d.after);
                 after_cells.set(d.row, d.col, d.after.clone());
             }
             if d.before_style != 0 {
@@ -1855,7 +2159,7 @@ impl CompactCellDeltas {
             + before_styles.payload_bytes()
             + after_styles.payload_bytes()
             + coords.payload_bytes()
-            + text_bytes;
+            + arcs.bytes();
         Some(Self {
             sheet,
             before_cells,
@@ -1972,11 +2276,11 @@ impl CompactPivotAction {
         } else {
             let mut raw = edit.deltas;
             raw.shrink_to_fit();
-            let b = raw.capacity() * std::mem::size_of::<CellDelta>()
-                + raw
-                    .iter()
-                    .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
-                    .sum::<usize>();
+            let mut arcs = ArcHeapCounter::default();
+            for d in &raw {
+                arcs.add_cell_pair(&d.before, &d.after);
+            }
+            let b = raw.capacity() * std::mem::size_of::<CellDelta>() + arcs.bytes();
             (CompactPivotDeltas::Raw(raw), b)
         };
         let mut col_widths = edit.col_widths;
@@ -2386,27 +2690,36 @@ impl Entry {
         &self, wb: &Workbook, redo: bool, guard: &mut impl FnMut(usize,u32,u32,&Cell) -> bool,
     ) -> bool {
         let Some(images) = self.stamp().added_images.as_deref() else { return true };
-        let Self::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch {
-            deltas, sheet_ids, rich, overwritten_spills, inherited_before,
-        }, .. }) = self else { return true }; // Legacy object actions have their own replay guards.
-        images.iter().all(|(id, asset)| match wb.cell_images.get(id) {
+        let images_ok = images.iter().all(|(id, asset)| match wb.cell_images.get(id) {
             Some(current) => current == asset,
             None => redo,
-        }) && sheet_ids.iter().all(|(i, id)| wb.sheets.get(*i).is_some_and(|s| s.identity == *id))
-            && deltas.iter().all(|d| {
-                let Some(sh) = wb.sheets.get(d.sheet) else { return false };
-                let key = CellRef::new(d.row, d.col);
-                let spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
-                let inherited = inherited_before.iter().any(|(si, mask)| *si == d.sheet && mask.contains(&key));
-                (!spill || sh.spilled.contains(&key) == redo)
-                    && (!inherited || sh.explicit_style_of(d.row, d.col).is_none() == redo)
-                    && d.can_replay_with_spill(sh, redo, redo && spill, guard)
-            })
-            && rich.iter().all(|d| {
-                let Some(sh) = wb.sheets.get(d.sheet) else { return false };
-                let runs = if redo { &d.before_runs } else { &d.after_runs };
-                sh.rich.get(&(d.row, d.col)) == runs.as_ref()
-            })
+        });
+        if !images_ok {
+            return false;
+        }
+        match self {
+            Self::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch {
+                deltas, sheet_ids, rich, overwritten_spills, inherited_before,
+            }, .. }) => {
+                sheet_ids.iter().all(|(i, id)| wb.sheets.get(*i).is_some_and(|s| s.identity == *id))
+                    && deltas.iter().all(|d| {
+                        let Some(sh) = wb.sheets.get(d.sheet) else { return false };
+                        let key = CellRef::new(d.row, d.col);
+                        let spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
+                        let inherited = inherited_before.iter().any(|(si, mask)| *si == d.sheet && mask.contains(&key));
+                        (!spill || sh.spilled.contains(&key) == redo)
+                            && (!inherited || sh.explicit_style_of(d.row, d.col).is_none() == redo)
+                            && d.can_replay_with_spill(sh, redo, redo && spill, guard)
+                    })
+                    && rich.iter().all(|d| {
+                        let Some(sh) = wb.sheets.get(d.sheet) else { return false };
+                        let runs = if redo { &d.before_runs } else { &d.after_runs };
+                        sh.rich.get(&(d.row, d.col)) == runs.as_ref()
+                    })
+            }
+            Self::CowBatch(_, batch) => batch.matches_image_replay(wb, redo, guard),
+            _ => true, // Legacy object actions have their own replay guards.
+        }
     }
 
     /// Moving workbook references and their cells is one edit. Check the entire
@@ -2437,13 +2750,14 @@ impl Entry {
                     && a.notes.is_none()
                     && a.refresh_sizes.is_none() =>
             {
-                let sheet = a.sheet;
-                Some(Box::new(
-                    a.all_mask
+                Some(Box::new(a.iter_sheets().flat_map(|part| {
+                    let sheet = part.sheet;
+                    part.all_mask
                         .iter()
-                        .filter(|k| !a.excluded.contains(k))
-                        .map(move |k| (sheet, k.row, k.col)),
-                ))
+                        .filter(|k| !part.excluded.contains(k))
+                        .map(move |k| (sheet, k.row, k.col))
+                        .chain(part.cell_rich.iter().map(|rd| (rd.sheet, rd.row, rd.col)))
+                })))
             }
             Self::NumericSort(_, a) if a.notes.is_none() => Some(Box::new(a.sort.deltas().map(|d| (d.sheet, d.row, d.col)))),
             _ => None,
@@ -2474,14 +2788,729 @@ impl Entry {
     }
 }
 
-/// Measure a shared wire patch for the history budget without materializing another JSON copy.
-struct CountBytes(usize);
-impl std::io::Write for CountBytes {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
+// Direct O(N) structural in-memory byte-size estimators for undo history budgeting
+// (zero `serde_json` serialization on the UI thread).
+
+#[inline]
+pub(crate) fn estimate_cell_style_bytes(s: &crate::style::CellStyle) -> usize {
+    std::mem::size_of::<crate::style::CellStyle>()
+        + s.font.len()
+        + s.format.len()
+        + s.diagonal.as_ref().map_or(0, |d| d.style.len())
+}
+
+#[inline]
+pub(crate) fn estimate_note_bytes(n: &crate::notes::Note) -> usize {
+    std::mem::size_of::<crate::notes::Note>() + n.text.len() + n.author.len()
+}
+
+#[inline]
+pub(crate) fn estimate_thread_bytes(t: &crate::notes::ThreadedComment) -> usize {
+    std::mem::size_of::<crate::notes::ThreadedComment>()
+        + t.entries.capacity() * std::mem::size_of::<crate::notes::ThreadEntry>()
+        + t.entries
+            .iter()
+            .map(|e| e.id.len() + e.author.len() + e.timestamp.len() + e.text.len())
+            .sum::<usize>()
+}
+
+#[inline]
+pub(crate) fn estimate_hyperlink_bytes(h: &crate::hyperlinks::Hyperlink) -> usize {
+    std::mem::size_of::<crate::hyperlinks::Hyperlink>()
+        + h.target.len()
+        + h.location.len()
+        + h.tooltip.len()
+        + h.attributes.capacity() * std::mem::size_of::<(String, String)>()
+        + h.attributes
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>()
+}
+
+#[inline]
+pub(crate) fn estimate_sparkline_bytes(sp: &crate::sparkline::Sparkline) -> usize {
+    std::mem::size_of::<crate::sparkline::Sparkline>()
+        + sp.source_sheet.as_ref().map_or(0, String::len)
+}
+
+#[inline]
+pub(crate) fn estimate_dv_bytes(dv: &crate::dv::DataValidation) -> usize {
+    std::mem::size_of::<crate::dv::DataValidation>()
+        + dv.ranges.capacity() * std::mem::size_of::<(u32, u32, u32, u32)>()
+        + dv.f1.len()
+        + dv.f2.len()
+        + dv.error_title.len()
+        + dv.error_msg.len()
+        + dv.prompt_title.len()
+        + dv.prompt_msg.len()
+}
+
+#[inline]
+pub(crate) fn estimate_dv_slice_bytes(dvs: &[crate::dv::DataValidation]) -> usize {
+    dvs.iter().map(estimate_dv_bytes).sum()
+}
+
+#[inline]
+fn estimate_dxf_bytes(d: &crate::cf::Dxf) -> usize {
+    std::mem::size_of::<crate::cf::Dxf>()
+        + d.font.as_ref().map_or(0, String::len)
+        + d.num_fmt.as_ref().map_or(0, String::len)
+        + d.border.as_ref().map_or(0, |b| {
+            b.sides
+                .iter()
+                .flatten()
+                .map(|(s, _)| s.len())
+                .sum::<usize>()
+        })
+}
+
+#[inline]
+fn estimate_cf_rule_bytes(rule: &crate::cf::CfRule) -> usize {
+    use crate::cf::CfKind;
+    std::mem::size_of::<crate::cf::CfRule>()
+        + match &rule.kind {
+            CfKind::CellIs { a, b, .. } => a.len() + b.len(),
+            CfKind::Text { contains, .. } => contains.len(),
+            CfKind::TextMatch { text, .. } => text.len(),
+            CfKind::Expr { formula, .. } => formula.len(),
+            CfKind::Scale { points } => {
+                points.capacity() * std::mem::size_of::<(crate::cf::Cfvo, [u8; 3])>()
+                    + points.iter().map(|(v, _)| v.formula.len()).sum::<usize>()
+            }
+            CfKind::Bar { min, max, .. } => min.formula.len() + max.formula.len(),
+            CfKind::IconSet { set, thresholds, .. } => {
+                set.len()
+                    + thresholds.capacity() * std::mem::size_of::<crate::cf::Cfvo>()
+                    + thresholds.iter().map(|v| v.formula.len()).sum::<usize>()
+            }
+            CfKind::TimePeriod { .. }
+            | CfKind::Blanks { .. }
+            | CfKind::Errors { .. }
+            | CfKind::Dup { .. }
+            | CfKind::Top { .. }
+            | CfKind::Avg { .. } => 0,
+        }
+}
+
+#[inline]
+pub(crate) fn estimate_cf_block_bytes(block: &crate::cf::CfBlock) -> usize {
+    std::mem::size_of::<crate::cf::CfBlock>()
+        + block.ranges.capacity() * std::mem::size_of::<(u32, u32, u32, u32)>()
+        + block.rules.capacity().saturating_sub(block.rules.len())
+            * std::mem::size_of::<crate::cf::CfRule>()
+        + block.rules.iter().map(estimate_cf_rule_bytes).sum::<usize>()
+}
+
+#[inline]
+pub(crate) fn estimate_cf_sheet_bytes(cf: &crate::cf::CfSheet) -> usize {
+    std::mem::size_of::<crate::cf::CfSheet>()
+        + cf.blocks.capacity().saturating_sub(cf.blocks.len())
+            * std::mem::size_of::<crate::cf::CfBlock>()
+        + cf.blocks.iter().map(estimate_cf_block_bytes).sum::<usize>()
+        + cf.dxfs.capacity().saturating_sub(cf.dxfs.len())
+            * std::mem::size_of::<crate::cf::Dxf>()
+        + cf.dxfs.iter().map(estimate_dxf_bytes).sum::<usize>()
+}
+
+fn estimate_filter_bytes(f: &crate::sort_filter::Filter) -> usize {
+    use std::mem::size_of;
+    let mut total = size_of::<crate::sort_filter::Filter>();
+    for (_, vals) in f.allows.iter() {
+        total = total
+            .saturating_add(size_of::<(u32, std::collections::HashSet<String>)>())
+            .saturating_add(vals.capacity() * size_of::<String>());
+        for s in vals {
+            total = total.saturating_add(s.len());
+        }
     }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    total = total.saturating_add(
+        f.criteria.capacity() * size_of::<(u32, crate::sort_filter::Criterion)>(),
+    );
+    for cr in f.criteria.values() {
+        total = total
+            .saturating_add(cr.val.len())
+            .saturating_add(cr.val2.as_ref().map_or(0, String::len))
+            .saturating_add(cr.second.as_ref().map_or(0, |(_, _, v)| v.len()));
+    }
+    total = total.saturating_add(
+        f.date_groups.capacity() * size_of::<(u32, Vec<crate::sort_filter::DateGroupItem>)>(),
+    );
+    for dg in f.date_groups.values() {
+        total = total.saturating_add(dg.capacity() * size_of::<crate::sort_filter::DateGroupItem>());
+    }
+    total = total
+        .saturating_add(
+            f.color_filters.capacity() * size_of::<(u32, crate::sort_filter::ColorFilter)>(),
+        )
+        .saturating_add(
+            f.multi_color_filters.capacity()
+                * size_of::<(u32, Vec<crate::sort_filter::ColorFilter>)>(),
+        );
+    for mc in f.multi_color_filters.values() {
+        total = total.saturating_add(mc.capacity() * size_of::<crate::sort_filter::ColorFilter>());
+    }
+    total
+        .saturating_add(
+            f.top_filters.capacity() * size_of::<(u32, crate::sort_filter::TopFilter)>(),
+        )
+        .saturating_add(
+            f.dynamic_filters.capacity() * size_of::<(u32, crate::sort_filter::DynamicFilter)>(),
+        )
+}
+
+#[inline]
+pub(crate) fn estimate_table_bytes(t: &crate::table::Table) -> usize {
+    use std::mem::size_of;
+    size_of::<crate::table::Table>()
+        + t.name.len()
+        + t.display.len()
+        + t.columns.capacity() * size_of::<String>()
+        + t.columns.iter().map(String::len).sum::<usize>()
+        + t.column_ids.capacity() * size_of::<u32>()
+        + t.style_name.len()
+        + t.totals_fns.capacity() * size_of::<String>()
+        + t.totals_fns.iter().map(String::len).sum::<usize>()
+        + t.calculated_columns
+            .iter()
+            .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
+            .sum::<usize>()
+        + t.filter.as_deref().map_or(0, estimate_filter_bytes)
+}
+
+fn estimate_page_setup_bytes(p: &crate::page::PageSetup) -> usize {
+    std::mem::size_of::<crate::page::PageSetup>()
+        + p.header.len()
+        + p.footer.len()
+        + p.first_header.len()
+        + p.first_footer.len()
+        + p.even_header.len()
+        + p.even_footer.len()
+        + p.watermark.text.len()
+        + (p.col_breaks.capacity() + p.row_breaks.capacity()) * std::mem::size_of::<u32>()
+}
+
+fn estimate_protected_range_bytes(pr: &crate::protection::ProtectedRange) -> usize {
+    std::mem::size_of::<crate::protection::ProtectedRange>()
+        + pr.title.len()
+        + pr.security_descriptor.len()
+        + pr.sqref.capacity() * std::mem::size_of::<(u32, u32, u32, u32)>()
+        + pr.algorithm.len()
+        + pr.hash.len()
+        + pr.salt.len()
+}
+
+fn estimate_portable_pivot_bytes(p: &crate::pivot_sync::PortablePivotModel) -> usize {
+    use std::mem::size_of;
+    let opt_str = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    let paths = |v: &[Vec<String>]| -> usize {
+        v.len() * size_of::<Vec<String>>()
+            + v.iter()
+                .map(|path| {
+                    path.capacity() * size_of::<String>()
+                        + path.iter().map(String::len).sum::<usize>()
+                })
+                .sum::<usize>()
+    };
+    size_of::<crate::pivot_sync::PortablePivotModel>()
+        + p.name.len()
+        + p.source_sheet.len()
+        + p.slicer_display_sheets.capacity() * size_of::<Option<String>>()
+        + p.slicer_display_sheets
+            .iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>()
+        + opt_str(&p.imported_part)
+        + opt_str(&p.imported_cache)
+        + opt_str(&p.source_name)
+        + p.label_merges.capacity() * size_of::<crate::merges::MergeRect>()
+        + opt_str(&p.preserved_formats_xml)
+        + opt_str(&p.preserved_cf_xml)
+        + opt_str(&p.preserved_chart_formats_xml)
+        + p.options.data_caption.len()
+        + opt_str(&p.options.grand_total_caption)
+        + p.options.empty_cell_text.len()
+        + opt_str(&p.options.error_cell_text)
+        + opt_str(&p.options.style_name)
+        + p.options.alt_title.len()
+        + p.options.alt_desc.len()
+        + paths(&p.options.collapsed_rows)
+        + paths(&p.options.collapsed_cols)
+        + p.options
+            .slicer_filters
+            .values()
+            .map(|v| v.capacity() * size_of::<String>() + v.iter().map(String::len).sum::<usize>())
+            .sum::<usize>()
+        + p.options.cell_style_overrides.len()
+            * (size_of::<crate::pivot_engine::PivotStyleKey>()
+                + size_of::<crate::style::CellStyle>()
+                + 64)
+        + p.spec.rows.capacity() * size_of::<crate::pivot_multi::AxisField>()
+        + p.spec.cols.capacity() * size_of::<crate::pivot_multi::AxisField>()
+        + p.spec.values.capacity() * size_of::<crate::pivot_multi::ValueField>()
+        + p.spec.filters.capacity() * size_of::<crate::pivot_multi::FilterField>()
+}
+
+#[inline]
+fn estimate_portable_axis_cell_bytes(c: &crate::tx::PortableAxisCell) -> usize {
+    std::mem::size_of::<crate::tx::PortableAxisCell>() + c.value.estimated_bytes()
+}
+
+fn estimate_structural_undo_delta_bytes(u: &crate::tx::PortableStructuralUndoDelta) -> usize {
+    use std::mem::size_of;
+    size_of::<crate::tx::PortableStructuralUndoDelta>()
+        + u.restored_cells
+            .capacity()
+            .saturating_sub(u.restored_cells.len())
+            * size_of::<crate::tx::PortableAxisCell>()
+        + u.restored_cells
+            .iter()
+            .map(estimate_portable_axis_cell_bytes)
+            .sum::<usize>()
+        + u.formula_guards.capacity() * size_of::<crate::tx::FormulaGuard>()
+        + u.formula_guards
+            .iter()
+            .map(|g| g.before.estimated_bytes() + g.after.estimated_bytes())
+            .sum::<usize>()
+        + u.notes.capacity() * size_of::<((u32, u32), Option<crate::notes::Note>)>()
+        + u.notes
+            .iter()
+            .filter_map(|(_, n)| n.as_ref())
+            .map(estimate_note_bytes)
+            .sum::<usize>()
+        + u.threads.capacity() * size_of::<((u32, u32), Option<crate::notes::ThreadedComment>)>()
+        + u.threads
+            .iter()
+            .filter_map(|(_, t)| t.as_ref())
+            .map(estimate_thread_bytes)
+            .sum::<usize>()
+        + u.rich.capacity() * size_of::<((u32, u32), Option<Vec<crate::richtext::RichRun>>)>()
+        + u.rich
+            .iter()
+            .map(|(_, r)| estimate_rich_runs_opt_bytes(r))
+            .sum::<usize>()
+        + u.hyperlinks.capacity() * size_of::<(usize, (u32, u32), Option<crate::hyperlinks::Hyperlink>)>()
+        + u.hyperlinks
+            .iter()
+            .filter_map(|(_, _, h)| h.as_ref())
+            .map(estimate_hyperlink_bytes)
+            .sum::<usize>()
+        + u.ignored_errors.capacity() * size_of::<((u32, u32), bool)>()
+        + u.declared_dynamic.capacity() * size_of::<((u32, u32), bool)>()
+        + (u.row_sizes.capacity() + u.col_sizes.capacity()) * size_of::<(u32, u32, Option<f32>)>()
+        + (u.row_styles.capacity() + u.col_styles.capacity()) * size_of::<(u32, Option<u16>)>()
+        + u.hidden_rows
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<(u32, u32)>())
+        + u.hidden_rows_user
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<(u32, u32)>())
+        + u.hidden_cols
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<(u32, u32)>())
+        + (u.row_levels.capacity() + u.col_levels.capacity()) * size_of::<(u32, u32, Option<u8>)>()
+        + u.merges
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<(u32, u32, u32, u32)>())
+        + u.merge_deltas.capacity() * size_of::<((u32, u32, u32, u32), bool)>()
+        + u.cf
+            .iter()
+            .map(|(_, c)| size_of::<(usize, crate::cf::CfSheet)>() + estimate_cf_sheet_bytes(c))
+            .sum::<usize>()
+        + u.dv
+            .iter()
+            .map(|(_, d)| {
+                size_of::<(usize, Vec<crate::dv::DataValidation>)>() + estimate_dv_slice_bytes(d)
+            })
+            .sum::<usize>()
+        + u.tables
+            .as_ref()
+            .map_or(0, |ts| ts.iter().map(estimate_table_bytes).sum())
+        + u.filter
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map_or(0, crate::cell_shift_patch::OverlayFilter::estimated_bytes)
+        + u.page.as_deref().map_or(0, estimate_page_setup_bytes)
+        + u.arrays
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<((u32, u32), (u32, u32, u32, u32))>())
+        + u.scenarios.as_deref().map_or(0, |sc| {
+            size_of::<crate::sync::ScenarioState>()
+                + sc.sqref.as_ref().map_or(0, String::len)
+                + sc.scenarios
+                    .iter()
+                    .map(|s| {
+                        size_of::<crate::cell_shift_patch::PortableScenario>()
+                            + s.name.len()
+                            + s.comment.len()
+                            + s.user.as_ref().map_or(0, String::len)
+                            + s.cells.capacity() * size_of::<((u32, u32), String)>()
+                            + s.cells.iter().map(|(_, v)| v.len()).sum::<usize>()
+                            + s.input_properties
+                                .iter()
+                                .map(|(_, props)| {
+                                    props.capacity() * size_of::<(String, String)>()
+                                        + props.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+                                })
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+        })
+        + u.protected_ranges
+            .as_ref()
+            .map_or(0, |prs| prs.iter().map(estimate_protected_range_bytes).sum())
+        + u.sparklines
+            .iter()
+            .map(|(_, sp)| {
+                size_of::<(usize, Vec<crate::sparkline::Sparkline>)>()
+                    + sp.iter().map(estimate_sparkline_bytes).sum::<usize>()
+            })
+            .sum::<usize>()
+        + u.charts
+            .iter()
+            .map(|(_, _, ch, _)| {
+                size_of::<(usize, usize, crate::cell_shift_patch::ChartRefsSnapshot, (u32, u32, u32, u32))>()
+                    + ch.estimated_bytes()
+            })
+            .sum::<usize>()
+        + u.pictures.capacity() * size_of::<(usize, (u32, u32, u32, u32), [i64; 4])>()
+        + u.textboxes.capacity() * size_of::<(usize, (u32, i64, u32, i64), (u32, i64, u32, i64))>()
+        + u.foreign_anchors.capacity()
+            * size_of::<(usize, (u32, i64, u32, i64), Option<(u32, i64, u32, i64)>)>()
+        + u.display_shapes.capacity()
+            * size_of::<(usize, (u32, i64, u32, i64), (u32, i64, u32, i64))>()
+        + u.names.as_ref().map_or(0, |ns| {
+            ns.capacity() * size_of::<(String, Option<usize>, String)>()
+                + ns.iter().map(|(n, _, f)| n.len() + f.len()).sum::<usize>()
+        })
+        + u.sources
+            .iter()
+            .map(|(n, g)| size_of::<(String, crate::cell_shift_patch::SourceGeometry)>() + n.len() + g.estimated_bytes())
+            .sum::<usize>()
+        + u.pivots.as_deref().map_or(0, |pv| {
+            pv.models.iter().map(estimate_portable_pivot_bytes).sum::<usize>()
+                + pv.removed_parts.capacity() * size_of::<String>()
+                + pv.removed_parts.iter().map(String::len).sum::<usize>()
+                + pv.shifts.capacity() * size_of::<(String, u8, u32, u32, bool)>()
+                + pv.shifts.iter().map(|(s, ..)| s.len()).sum::<usize>()
+        })
+        + u.biff8_row_ops
+            .as_ref()
+            .map_or(0, |ops| ops.capacity() * size_of::<crate::model::BiffRowOp>())
+}
+
+fn estimate_portable_textbox_bytes(tb: &crate::canvas_sync::PortableTextBox) -> usize {
+    std::mem::size_of::<crate::canvas_sync::PortableTextBox>()
+        + tb.name.len()
+        + tb.text.len()
+        + tb.imported_guides
+            .as_ref()
+            .map_or(0, |g| g.preset.len() + g.av_lst.len())
+}
+
+fn estimate_portable_chart_bytes(ch: &crate::canvas_sync::PortableChart) -> usize {
+    use std::mem::size_of;
+    let series_bytes: usize = ch
+        .series
+        .iter()
+        .map(|s| {
+            size_of::<crate::pivot_sync::PortableChartSeries>()
+                + s.name.len()
+                + s.name_ref.len()
+                + s.cat_ref.len()
+                + s.val_ref.len()
+                + s.size_ref.len()
+                + s.cats.capacity() * size_of::<String>()
+                + s.cats.iter().map(String::len).sum::<usize>()
+                + (s.vals.capacity() + s.xv.capacity() + s.sizes.capacity())
+                    * size_of::<Option<f64>>()
+                + s.trendlines.capacity() * size_of::<crate::charts::Trendline>()
+                + s.point_colors.capacity() * size_of::<(usize, [u8; 3])>()
+                + s.raw_dpts.capacity() * size_of::<String>()
+                + s.raw_dpts.iter().map(String::len).sum::<usize>()
+                + s.raw_dlbls.capacity() * size_of::<String>()
+                + s.raw_dlbls.iter().map(String::len).sum::<usize>()
+        })
+        .sum();
+    size_of::<crate::canvas_sync::PortableChart>()
+        + ch.title.len()
+        + ch.legend_pos.len()
+        + ch.part.len()
+        + ch.drawing.len()
+        + ch.radar_style.len()
+        + ch.axis_x.len()
+        + ch.axis_y.len()
+        + ch.y_fmt.len()
+        + ch.subtitle.len()
+        + ch.source_range.len()
+        + ch.pivot_source.len()
+        + ch.ref_lines.capacity() * size_of::<crate::charts::ReferenceLine>()
+        + ch.ref_lines.iter().map(|r| r.label.len()).sum::<usize>()
+        + series_bytes
+}
+
+fn estimate_canvas_objects_patch_bytes(p: &crate::tx::CanvasObjectsPatch) -> usize {
+    use std::mem::size_of;
+    let sheets_bytes: usize = p
+        .canvas_sheets
+        .iter()
+        .map(|cs| {
+            let tb = cs.textboxes.as_ref().map_or(0, |d| {
+                size_of::<crate::canvas_sync::CanvasTextBoxDiff>()
+                    + d.before.iter().map(estimate_portable_textbox_bytes).sum::<usize>()
+                    + d.after.iter().map(estimate_portable_textbox_bytes).sum::<usize>()
+                    + d.survivor_map.capacity() * size_of::<Option<usize>>()
+            });
+            let ch = cs.charts.as_ref().map_or(0, |d| {
+                size_of::<crate::canvas_sync::CanvasChartDiff>()
+                    + d.before.iter().map(estimate_portable_chart_bytes).sum::<usize>()
+                    + d.after.iter().map(estimate_portable_chart_bytes).sum::<usize>()
+                    + (d.deleted_before.capacity() + d.deleted_after.capacity())
+                        * size_of::<(String, String)>()
+                    + d.deleted_before
+                        .iter()
+                        .chain(&d.deleted_after)
+                        .map(|(a, b)| a.len() + b.len())
+                        .sum::<usize>()
+                    + d.survivor_map.capacity() * size_of::<Option<usize>>()
+            });
+            let pic = cs.pictures.as_ref().map_or(0, |d| {
+                size_of::<crate::canvas_sync::CanvasPictureDiff>()
+                    + (d.before.capacity() + d.after.capacity())
+                        * size_of::<crate::canvas_sync::PortablePictureMeta>()
+                    + d.before
+                        .iter()
+                        .chain(&d.after)
+                        .map(|m| m.part.len() + m.ext.len() + m.name.len())
+                        .sum::<usize>()
+                    + d.survivor_map.capacity() * size_of::<Option<usize>>()
+                    + d.chart_depths.capacity() * size_of::<crate::canvas_sync::ChartDepthChange>()
+                    + d.chart_depths.iter().map(|c| c.chart_part.len()).sum::<usize>()
+            });
+            size_of::<crate::canvas_sync::CanvasSheetPatch>() + tb + ch + pic
+        })
+        .sum();
+    let assets_bytes: usize = p
+        .picture_assets
+        .iter()
+        .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
+        .sum();
+    let embed_bytes = p.cell_embed.as_ref().map_or(0, |e| {
+        size_of::<crate::canvas_sync::CanvasCellEmbed>()
+            + e.before.estimated_bytes()
+            + e.after.estimated_bytes()
+            + estimate_rich_runs_opt_bytes(&e.before_rich)
+            + e.image_id.len()
+            + e.image_asset.data.len()
+            + e.image_asset.alt.len()
+            + e.image_asset.ext.len()
+    });
+    size_of::<crate::tx::CanvasObjectsPatch>()
+        + p.label.len()
+        + p.sheet_names.capacity() * size_of::<(usize, String)>()
+        + p.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
+        + sheets_bytes
+        + assets_bytes
+        + embed_bytes
+}
+
+pub(crate) fn estimate_table_patch_bytes(p: &crate::tx::TablePatch) -> usize {
+    use std::mem::size_of;
+    let sheet_tables_bytes: usize = p
+        .sheet_tables
+        .iter()
+        .map(|st| {
+            size_of::<crate::tx::TableSheetState>()
+                + st.before_tables.iter().map(estimate_table_bytes).sum::<usize>()
+                + st.after_tables.iter().map(estimate_table_bytes).sum::<usize>()
+        })
+        .sum();
+    let cells_bytes: usize = p
+        .cells
+        .capacity()
+        .saturating_sub(p.cells.len())
+        * size_of::<crate::cell_shift_patch::ShiftCell>()
+        + p.cells
+            .iter()
+            .map(crate::cell_shift_patch::ShiftCell::estimated_bytes)
+            .sum::<usize>();
+    let rich_bytes: usize = p.rich.capacity() * size_of::<crate::tx::TableRichDelta>()
+        + p.rich
+            .iter()
+            .map(|r| estimate_rich_runs_opt_bytes(&r.before) + estimate_rich_runs_opt_bytes(&r.after))
+            .sum::<usize>();
+    size_of::<crate::tx::TablePatch>()
+        + p.sheet_names.capacity() * size_of::<(usize, String)>()
+        + p.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
+        + sheet_tables_bytes
+        + p.before_filter
+            .as_ref()
+            .map_or(0, crate::cell_shift_patch::OverlayFilter::estimated_bytes)
+        + p.after_filter
+            .as_ref()
+            .map_or(0, crate::cell_shift_patch::OverlayFilter::estimated_bytes)
+        + cells_bytes
+        + rich_bytes
+        + p.table_name.len()
+        + p.label.len()
+}
+
+fn estimate_sheet_tab_patch_bytes(p: &crate::tx::SheetTabPatch) -> usize {
+    use crate::tx::SheetTabOp;
+    use std::mem::size_of;
+    let ops_bytes: usize = p
+        .ops
+        .iter()
+        .map(|op| {
+            size_of::<SheetTabOp>()
+                + match op {
+                    SheetTabOp::Insert { sheet, .. } => {
+                        let s = sheet.as_ref();
+                        size_of::<crate::tx::PortableNewSheet>()
+                            + s.name.len()
+                            + s.style_palette.capacity()
+                                * size_of::<(crate::style::CellStyle, bool)>()
+                            + s.style_palette
+                                .iter()
+                                .map(|(st, _)| estimate_cell_style_bytes(st))
+                                .sum::<usize>()
+                            + s.cells.capacity() * size_of::<crate::tx::PortableSheetCell>()
+                            + s.cells
+                                .iter()
+                                .map(|c| {
+                                    c.value.text_payload_len()
+                                        + match &c.value {
+                                            crate::sync::ValueWire::Error(e) => e.len(),
+                                            _ => 0,
+                                        }
+                                        + c.formula.as_ref().map_or(0, String::len)
+                                        + estimate_rich_runs_opt_bytes(&c.rich)
+                                        + c.hyperlink
+                                            .as_ref()
+                                            .map_or(0, estimate_hyperlink_bytes)
+                                        + c.note.as_ref().map_or(0, estimate_note_bytes)
+                                        + c.thread.as_ref().map_or(0, estimate_thread_bytes)
+                                })
+                                .sum::<usize>()
+                            + (s.col_widths.capacity() + s.row_heights.capacity())
+                                * size_of::<(u32, f32)>()
+                            + s.merges.capacity() * size_of::<(u32, u32, u32, u32)>()
+                            + s.filter.as_ref().map_or(
+                                0,
+                                crate::cell_shift_patch::OverlayFilter::estimated_bytes,
+                            )
+                            + s.cell_images
+                                .iter()
+                                .map(|(id, asset)| {
+                                    size_of::<(String, crate::cell_images::CellImage)>()
+                                        + id.len()
+                                        + asset.data.len()
+                                        + asset.alt.len()
+                                        + asset.ext.len()
+                                })
+                                .sum::<usize>()
+                    }
+                    SheetTabOp::Rename { old_name, new_name, .. } => old_name.len() + new_name.len(),
+                    SheetTabOp::Delete { name, .. } => name.len(),
+                    SheetTabOp::Move { .. } => 0,
+                    SheetTabOp::Duplicate { from_name, new_name, .. } => {
+                        from_name.len() + new_name.len()
+                    }
+                    SheetTabOp::Visibility { name, .. } => name.len(),
+                }
+        })
+        .sum();
+    size_of::<crate::tx::SheetTabPatch>()
+        + (p.base_sheets.capacity() + p.after_sheets.capacity()) * size_of::<String>()
+        + p.base_sheets
+            .iter()
+            .chain(&p.after_sheets)
+            .map(String::len)
+            .sum::<usize>()
+        + ops_bytes
+}
+
+pub(crate) fn estimate_tx_patch_bytes(patch: &crate::tx::TxPatch) -> usize {
+    use crate::tx::TxPatch;
+    use std::mem::size_of;
+    match patch {
+        TxPatch::ConditionalPaste(p) => p.estimated_bytes(),
+        TxPatch::CellShift(p) => p.estimated_bytes(),
+        TxPatch::AxisPermute(p) => {
+            size_of::<crate::tx::AxisPermutePatch>()
+                + p.sheet_names.capacity() * size_of::<(usize, String)>()
+                + p.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
+        }
+        TxPatch::DefinedNames(p) => {
+            size_of::<crate::tx::DefinedNamesPatch>()
+                + p.sheet_names.capacity() * size_of::<(usize, String)>()
+                + p.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
+                + (p.before.capacity() + p.after.capacity())
+                    * size_of::<(String, Option<usize>, String)>()
+                + p.before
+                    .iter()
+                    .chain(&p.after)
+                    .map(|(n, _, f)| n.len() + f.len())
+                    .sum::<usize>()
+        }
+        TxPatch::SheetTab(p) => estimate_sheet_tab_patch_bytes(p),
+        TxPatch::CanvasObjects(p) => estimate_canvas_objects_patch_bytes(p),
+        TxPatch::Table(p) => estimate_table_patch_bytes(p),
+        TxPatch::DeleteRowIntervals(p) => {
+            size_of::<crate::tx::DeleteRowIntervalsPatch>()
+                + p.sheet_names.capacity() * size_of::<(usize, String)>()
+                + p.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
+                + p.delete_row_intervals.capacity() * size_of::<(u32, u32)>()
+                + p.label.len()
+        }
+        TxPatch::AxisStructural(p) => {
+            size_of::<crate::tx::AxisStructuralPatch>()
+                + p.sheet_names.capacity() * size_of::<(usize, String)>()
+                + p.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
+                + p.label.len()
+                + p.style_palette.capacity()
+                    * size_of::<(crate::style::CellStyle, crate::cell_shift_patch::StyleExtras)>()
+                + p.style_palette
+                    .iter()
+                    .map(|(st, ex)| estimate_cell_style_bytes(st) + ex.estimated_bytes())
+                    .sum::<usize>()
+                + p.forward_cells
+                    .capacity()
+                    .saturating_sub(p.forward_cells.len())
+                    * size_of::<crate::tx::PortableAxisCell>()
+                + p.forward_cells
+                    .iter()
+                    .map(estimate_portable_axis_cell_bytes)
+                    .sum::<usize>()
+                + estimate_structural_undo_delta_bytes(&p.undo)
+        }
+        TxPatch::Subtotal(p) => {
+            size_of::<crate::tx::SubtotalPatch>()
+                + p.sheet_names.capacity() * size_of::<(usize, String)>()
+                + p.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
+                + p.delete_intervals.capacity() * size_of::<(u32, u32)>()
+                + p.insert_positions.capacity() * size_of::<u32>()
+                + p.style_palette.capacity()
+                    * size_of::<(crate::style::CellStyle, crate::cell_shift_patch::StyleExtras)>()
+                + p.style_palette
+                    .iter()
+                    .map(|(st, ex)| estimate_cell_style_bytes(st) + ex.estimated_bytes())
+                    .sum::<usize>()
+                + p.written_cells
+                    .capacity()
+                    .saturating_sub(p.written_cells.len())
+                    * size_of::<crate::tx::PortableAxisCell>()
+                + p.written_cells
+                    .iter()
+                    .map(estimate_portable_axis_cell_bytes)
+                    .sum::<usize>()
+                + p.after_row_levels.capacity() * size_of::<(u32, u32, Option<u8>)>()
+                + p.after_row_breaks
+                    .as_ref()
+                    .map_or(0, |b| b.capacity() * size_of::<u32>())
+                + estimate_structural_undo_delta_bytes(&p.undo)
+        }
+    }
 }
 
 /// Unified reversible transaction undo entry backing sparse shifts, compressed
@@ -3183,6 +4212,13 @@ struct CowBatchAction {
     spill_styles: std::collections::HashMap<CellRef, u16>,
     before_spilled: crate::model::CellSet<CellRef>,
     after_spilled: crate::model::CellSet<CellRef>,
+    /// Coords whose `before_style` came from an inherited row/col default (only tracked
+    /// for `TxDelta::CellBatch` style changes so undo restores inheritance via `None`).
+    inherited_before: crate::model::CellJournal,
+    /// Per-cell rich-text deltas carried from `TxDelta::CellBatch`.
+    cell_rich: Vec<crate::tx::CellRichDelta>,
+    /// Additional per-sheet slices for multi-sheet `TxDelta::CellBatch` commits.
+    extra_sheets: Vec<CowBatchAction>,
     blank_style_mask: crate::model::CellJournal,
     // Validate style-only snapshots without retaining the sheet's value store.
     style_only_versions: Option<(crate::store::CellVersion, crate::store::CellVersion)>,
@@ -3220,79 +4256,52 @@ struct CowBatchAction {
     permutation: Option<crate::data_tools::LinePermutation>,
 }
 
-fn build_col_slab_from_cells(entries: &[(u32, &Cell)]) -> (crate::store::ColSlab, [u64; 4], bool, bool) {
-    let mut all_numbers = true;
-    let mut has_formula = false;
-    let mut has_qual_formula = false;
-    let mut mask = [0u64; 4];
-    for &(ro, cell) in entries {
-        let r = ro as usize;
-        mask[r / 64] |= 1u64 << (r % 64);
-        if let Some(f) = cell.formula.as_deref() {
-            all_numbers = false;
-            has_formula = true;
-            if f.contains('!') {
-                has_qual_formula = true;
-            }
-        } else if !matches!(cell.value, crate::model::Value::Number(_)) {
-            all_numbers = false;
-        }
-    }
-    let mut slab = if all_numbers {
-        crate::store::ColSlab::new_numbers()
-    } else if !has_formula {
-        crate::store::ColSlab::new_values()
-    } else {
-        crate::store::ColSlab::new_mixed()
-    };
-    for &(ro, cell) in entries {
-        slab.set(ro, cell.clone());
-    }
-    (slab, mask, has_formula, has_qual_formula)
+#[inline]
+pub(crate) fn estimate_rich_runs_bytes(runs: &[crate::richtext::RichRun]) -> usize {
+    runs.len() * std::mem::size_of::<crate::richtext::RichRun>()
+        + runs
+            .iter()
+            .map(|r| r.text.len() + r.font.as_ref().map_or(0, String::len))
+            .sum::<usize>()
 }
 
-fn build_store_from_col_pages(
-    by_col: std::collections::BTreeMap<u32, Vec<(u32, Vec<(u32, &Cell)>)>>,
-    p_lo: u32,
-    p_hi: u32,
-) -> crate::store::Store {
-    let mut store = crate::store::Store::default();
-    if by_col.is_empty() {
-        return store;
-    }
-    let n_pages = (p_hi - p_lo + 1) as usize;
-    let mut cols: Vec<crate::store::GatheredColumn> = Vec::with_capacity(by_col.len());
-    for (col, page_groups) in by_col {
-        let mut slabs: Vec<Option<crate::store::GatheredSlab>> = (0..n_pages).map(|_| None).collect();
-        let mut len_delta = 0isize;
-        let mut has_formula = false;
-        let mut has_qual_formula = false;
-        for (pi, entries) in page_groups {
-            if entries.is_empty() {
-                continue;
-            }
-            len_delta += entries.len() as isize;
-            let (slab, row_mask, hf, hqf) = build_col_slab_from_cells(&entries);
-            has_formula |= hf;
-            has_qual_formula |= hqf;
-            slabs[(pi - p_lo) as usize] = Some(crate::store::GatheredSlab {
-                cells: std::sync::Arc::new(slab),
-                row_mask,
-            });
+#[inline]
+pub(crate) fn estimate_rich_runs_opt_bytes(runs: &Option<Vec<crate::richtext::RichRun>>) -> usize {
+    runs.as_ref().map_or(0, |v| {
+        v.capacity().saturating_sub(v.len()) * std::mem::size_of::<crate::richtext::RichRun>()
+            + estimate_rich_runs_bytes(v)
+    })
+}
+
+#[inline]
+fn push_cell_to_slab(
+    slab_opt: &mut Option<crate::store::ColSlab>,
+    mask: &mut [u64; 4],
+    len: &mut usize,
+    hf: &mut bool,
+    hqf: &mut bool,
+    ro: u32,
+    cell: &Cell,
+) {
+    let r = ro as usize;
+    mask[r / 64] |= 1u64 << (r % 64);
+    *len += 1;
+    if let Some(f) = cell.formula.as_deref() {
+        *hf = true;
+        if f.contains('!') {
+            *hqf = true;
         }
-        cols.push(crate::store::GatheredColumn {
-            col,
-            slabs,
-            len_delta,
-            has_formula,
-            has_qual_formula,
-            vacated_masks: Vec::new(),
-            occupied_masks: Vec::new(),
-        });
     }
-    let mut dummy = crate::model::CellJournal::default();
-    store.install_gathered_columns(p_lo, p_hi, cols, &mut dummy);
-    store
+    let slab = slab_opt.get_or_insert_with(|| {
+        if cell.formula.is_some() {
+            crate::store::ColSlab::new_mixed()
+        } else if matches!(cell.value, crate::model::Value::Number(_)) {
+            crate::store::ColSlab::new_numbers()
+        } else {
+            crate::store::ColSlab::new_values()
+        }
+    });
+    slab.set(ro, cell.clone());
 }
 
 #[inline]
@@ -3375,6 +4384,181 @@ impl CowBatchAction {
                 return None;
             }
         }
+        let mut arcs = ArcHeapCounter::default();
+        let (batch, base_bytes) = Self::from_sheet_deltas(
+            sheet,
+            deltas,
+            label,
+            focus,
+            by_site,
+            snapshot_identity,
+            notes,
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+            &mut arcs,
+        )?;
+        Some((batch, base_bytes.saturating_add(arcs.bytes())))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_tx_cell_batch(
+        deltas: &[CellDelta],
+        sheet_ids: &[(usize, u64)],
+        rich: &[crate::tx::CellRichDelta],
+        overwritten_spills: &[(usize, u32, u32)],
+        inherited_before: &[(usize, crate::model::CellJournal)],
+        label: String,
+        focus: (usize, u32, u32),
+        by_site: u32,
+    ) -> Option<(Self, usize)> {
+        if deltas.len() <= COW_BATCH_THRESHOLD {
+            return None;
+        }
+        let sid_of = |si: usize| -> u64 {
+            sheet_ids
+                .iter()
+                .find(|&&(idx, _)| idx == si)
+                .map_or(0, |&(_, id)| id)
+        };
+        let spills_for = |si: usize| -> crate::model::CellSet<CellRef> {
+            let mut set = crate::model::CellSet::default();
+            for &(s, r, c) in overwritten_spills {
+                if s == si {
+                    set.insert(CellRef::new(r, c));
+                }
+            }
+            set
+        };
+        let inherited_for = |si: usize| -> crate::model::CellJournal {
+            let mut mask = crate::model::CellJournal::default();
+            for (s, m) in inherited_before {
+                if *s == si {
+                    mask.union_from(m);
+                }
+            }
+            mask
+        };
+
+        let first_sheet = deltas[0].sheet;
+        let single_sheet = deltas.iter().all(|d| d.sheet == first_sheet)
+            && rich.iter().all(|r| r.sheet == first_sheet);
+        if single_sheet {
+            let mut arcs = ArcHeapCounter::default();
+            let (batch, base_bytes) = Self::from_sheet_deltas(
+                first_sheet,
+                deltas,
+                label,
+                focus,
+                by_site,
+                sid_of(first_sheet),
+                None,
+                spills_for(first_sheet),
+                inherited_for(first_sheet),
+                rich.to_vec(),
+                &mut arcs,
+            )?;
+            return Some((batch, base_bytes.saturating_add(arcs.bytes())));
+        }
+
+        // Multi-sheet batch: zero-copy contiguous run detection first, fallback to per-sheet bucketing.
+        let mut sheet_order: Vec<usize> = Vec::new();
+        let mut contiguous_runs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut contiguous_ok = true;
+        let mut seen_sheets = crate::sort_filter::FxHashSet::default();
+        let mut pos = 0usize;
+        while pos < deltas.len() {
+            let si = deltas[pos].sheet;
+            if !seen_sheets.insert(si) {
+                contiguous_ok = false;
+                break;
+            }
+            sheet_order.push(si);
+            let mut end = pos + 1;
+            while end < deltas.len() && deltas[end].sheet == si {
+                end += 1;
+            }
+            contiguous_runs.push((si, pos, end));
+            pos = end;
+        }
+        let mut bucketed: std::collections::HashMap<usize, Vec<CellDelta>> =
+            std::collections::HashMap::new();
+        if !contiguous_ok {
+            sheet_order.clear();
+            seen_sheets.clear();
+            for d in deltas {
+                if seen_sheets.insert(d.sheet) {
+                    sheet_order.push(d.sheet);
+                }
+                bucketed.entry(d.sheet).or_default().push(d.clone());
+            }
+        }
+        for rd in rich {
+            if seen_sheets.insert(rd.sheet) {
+                sheet_order.push(rd.sheet);
+            }
+        }
+
+        let mut arcs = ArcHeapCounter::default();
+        let mut built: Vec<Self> = Vec::with_capacity(sheet_order.len());
+        let mut total_base_bytes = 0usize;
+        for si in sheet_order {
+            let sheet_rich: Vec<crate::tx::CellRichDelta> = rich
+                .iter()
+                .filter(|rd| rd.sheet == si)
+                .cloned()
+                .collect();
+            let slice: &[CellDelta] = if contiguous_ok {
+                contiguous_runs
+                    .iter()
+                    .find(|&&(s, _, _)| s == si)
+                    .map_or(&[], |&(_, lo, hi)| &deltas[lo..hi])
+            } else {
+                bucketed.get(&si).map_or(&[], Vec::as_slice)
+            };
+            if let Some((part, part_bytes)) = Self::from_sheet_deltas(
+                si,
+                slice,
+                label.clone(),
+                focus,
+                by_site,
+                sid_of(si),
+                None,
+                spills_for(si),
+                inherited_for(si),
+                sheet_rich,
+                &mut arcs,
+            ) {
+                built.push(part);
+                total_base_bytes = total_base_bytes.saturating_add(part_bytes);
+            }
+        }
+        if built.is_empty() {
+            return None;
+        }
+        let mut primary = built.remove(0);
+        primary.extra_sheets = built;
+        let extra_vec_bytes = primary.extra_sheets.capacity() * std::mem::size_of::<CowBatchAction>();
+        let total = total_base_bytes
+            .saturating_add(extra_vec_bytes)
+            .saturating_add(arcs.bytes());
+        Some((primary, total))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_sheet_deltas(
+        sheet: usize,
+        deltas: &[CellDelta],
+        label: String,
+        focus: (usize, u32, u32),
+        by_site: u32,
+        snapshot_identity: u64,
+        notes: Option<NoteUndoEdit>,
+        overwritten_spills: crate::model::CellSet<CellRef>,
+        inherited_before: crate::model::CellJournal,
+        cell_rich: Vec<crate::tx::CellRichDelta>,
+        arcs: &mut ArcHeapCounter,
+    ) -> Option<(Self, usize)> {
         let mut before_cells = crate::store::Store::default();
         let mut after_cells = crate::store::Store::default();
         let mut before_styles = crate::store::CellStyles::default();
@@ -3382,515 +4566,759 @@ impl CowBatchAction {
         let mut cell_mask = crate::model::CellJournal::default();
         let mut style_mask = crate::model::CellJournal::default();
         let mut blank_style_mask = crate::model::CellJournal::default();
-        let mut heap_text_bytes = 0usize;
         let mut before_dynamic = crate::model::CellSet::default();
         let mut after_dynamic = crate::model::CellSet::default();
+        let mut spill_styles = std::collections::HashMap::new();
+        let mut before_spilled = crate::model::CellSet::default();
 
-        let row_major = deltas
-            .windows(2)
-            .all(|w| (w[0].row, w[0].col) < (w[1].row, w[1].col));
-        let col_major = !row_major
+        let row_major = !deltas.is_empty()
+            && deltas
+                .windows(2)
+                .all(|w| (w[0].row, w[0].col) < (w[1].row, w[1].col));
+        let col_major = !deltas.is_empty()
+            && !row_major
             && deltas
                 .windows(2)
                 .all(|w| (w[0].col, w[0].row) < (w[1].col, w[1].row));
         let unique_order = row_major || col_major;
 
-        let (p_lo, p_hi) = if row_major {
-            (
-                deltas.first().unwrap().row / crate::store::PAGE_ROWS,
-                deltas.last().unwrap().row / crate::store::PAGE_ROWS,
-            )
-        } else if col_major {
-            let mut lo = u32::MAX;
-            let mut hi = 0u32;
-            for d in deltas {
-                let pi = d.row / crate::store::PAGE_ROWS;
-                lo = lo.min(pi);
-                hi = hi.max(pi);
-            }
-            (lo, hi)
-        } else {
-            (u32::MAX, 0)
-        };
-
-        if row_major && p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
-            // Contiguous per-page parallel slab builder: zero BTreeMap lookups and zero
-            // 500k intermediate `(ro, &Cell)` Vec allocations.
-            let mut page_slices: Vec<(u32, usize, usize)> = Vec::new();
-            let mut start = 0usize;
-            while start < deltas.len() {
-                let pi = deltas[start].row / crate::store::PAGE_ROWS;
-                let next_page_row = (pi + 1).saturating_mul(crate::store::PAGE_ROWS);
-                let end = start + deltas[start..].partition_point(|d| d.row < next_page_row);
-                page_slices.push((pi, start, end));
-                start = end;
-            }
-
-            struct PageColBuild {
-                col: u32,
-                before_slab: Option<crate::store::ColSlab>,
-                after_slab: Option<crate::store::ColSlab>,
-                before_len: usize,
-                after_len: usize,
-                before_mask: [u64; 4],
-                after_mask: [u64; 4],
-                before_hf: bool,
-                before_hqf: bool,
-                after_hf: bool,
-                after_hqf: bool,
-                cell_mask: [u64; 4],
-                style_mask: [u64; 4],
-                blank_style_mask: [u64; 4],
-            }
-            struct PageBuild {
-                pi: u32,
-                cols: Vec<PageColBuild>,
-                before_styles: Vec<(CellRef, u16)>,
-                after_styles: Vec<(CellRef, u16)>,
-                before_dynamic: Vec<CellRef>,
-                after_dynamic: Vec<CellRef>,
-                heap_text_bytes: usize,
-            }
-
-            #[inline]
-            fn push_cell_to_slab(
-                slab_opt: &mut Option<crate::store::ColSlab>,
-                mask: &mut [u64; 4],
-                len: &mut usize,
-                hf: &mut bool,
-                hqf: &mut bool,
-                ro: u32,
-                cell: &Cell,
-            ) {
-                let r = ro as usize;
-                mask[r / 64] |= 1u64 << (r % 64);
-                *len += 1;
-                if let Some(f) = cell.formula.as_deref() {
-                    *hf = true;
-                    if f.contains('!') {
-                        *hqf = true;
-                    }
+        if row_major {
+            let p_lo = deltas.first().unwrap().row / crate::store::PAGE_ROWS;
+            let p_hi = deltas.last().unwrap().row / crate::store::PAGE_ROWS;
+            if p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
+                // Contiguous per-page parallel slab builder: zero BTreeMap lookups and zero
+                // 500k intermediate `(ro, &Cell)` Vec allocations.
+                let mut page_slices: Vec<(u32, usize, usize)> = Vec::new();
+                let mut start = 0usize;
+                while start < deltas.len() {
+                    let pi = deltas[start].row / crate::store::PAGE_ROWS;
+                    let next_page_row = u64::from(pi + 1) * u64::from(crate::store::PAGE_ROWS);
+                    let end = start + deltas[start..].partition_point(|d| u64::from(d.row) < next_page_row);
+                    page_slices.push((pi, start, end));
+                    start = end;
                 }
-                let slab = slab_opt.get_or_insert_with(|| {
-                    if cell.formula.is_some() {
-                        crate::store::ColSlab::new_mixed()
-                    } else if matches!(cell.value, crate::model::Value::Number(_)) {
-                        crate::store::ColSlab::new_numbers()
-                    } else {
-                        crate::store::ColSlab::new_values()
-                    }
-                });
-                slab.set(ro, cell.clone());
-            }
 
-            let build_page = |pi: u32, slice: &[CellDelta]| -> PageBuild {
-                let mut cols: Vec<PageColBuild> = Vec::new();
-                let mut dense_col_idx = [u16::MAX; 256];
-                let mut sparse_col_idx: std::collections::HashMap<u32, usize> =
-                    std::collections::HashMap::new();
-                let mut b_styles = Vec::new();
-                let mut a_styles = Vec::new();
-                let mut b_dyn = Vec::new();
-                let mut a_dyn = Vec::new();
-                let mut text_b = 0usize;
+                struct PageColBuild {
+                    col: u32,
+                    before_slab: Option<crate::store::ColSlab>,
+                    after_slab: Option<crate::store::ColSlab>,
+                    before_len: usize,
+                    after_len: usize,
+                    before_mask: [u64; 4],
+                    after_mask: [u64; 4],
+                    before_hf: bool,
+                    before_hqf: bool,
+                    after_hf: bool,
+                    after_hqf: bool,
+                    cell_mask: [u64; 4],
+                    style_mask: [u64; 4],
+                    blank_style_mask: [u64; 4],
+                }
+                struct PageBuild {
+                    pi: u32,
+                    cols: Vec<PageColBuild>,
+                    before_styles: Vec<(CellRef, u16)>,
+                    after_styles: Vec<(CellRef, u16)>,
+                    before_dynamic: Vec<CellRef>,
+                    after_dynamic: Vec<CellRef>,
+                    spill_styles: Vec<(CellRef, u16)>,
+                    unique_arcs: Vec<(usize, usize)>,
+                }
 
-                for d in slice {
-                    let ro = d.row % crate::store::PAGE_ROWS;
-                    let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
-                    let key = CellRef::new(d.row, d.col);
-                    if old_dynamic {
-                        b_dyn.push(key);
-                    }
-                    if new_dynamic {
-                        a_dyn.push(key);
-                    }
-                    let cell_changed = old_dynamic != new_dynamic || !d.before.same_input(&d.after);
-                    let style_changed = d.before_style != d.after_style;
-                    if !cell_changed && !style_changed {
-                        continue;
-                    }
-                    let slot_idx = if (d.col as usize) < 256 {
-                        let cur = dense_col_idx[d.col as usize];
-                        if cur != u16::MAX {
-                            cur as usize
+                let spills_ref = &overwritten_spills;
+                let build_page = |pi: u32, slice: &[CellDelta]| -> PageBuild {
+                    let mut cols: Vec<PageColBuild> = Vec::new();
+                    let mut dense_col_idx = [u16::MAX; 256];
+                    let mut sparse_col_idx: std::collections::HashMap<u32, usize> =
+                        std::collections::HashMap::new();
+                    let mut b_styles = Vec::new();
+                    let mut a_styles = Vec::new();
+                    let mut b_dyn = Vec::new();
+                    let mut a_dyn = Vec::new();
+                    let mut sp_styles = Vec::new();
+                    let has_spills = !spills_ref.is_empty();
+
+                    for d in slice {
+                        let ro = d.row % crate::store::PAGE_ROWS;
+                        let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
+                        let key = CellRef::new(d.row, d.col);
+                        if old_dynamic {
+                            b_dyn.push(key);
+                        }
+                        if new_dynamic {
+                            a_dyn.push(key);
+                        }
+                        let was_spill = has_spills && spills_ref.contains(&key);
+                        let cell_changed =
+                            was_spill || old_dynamic != new_dynamic || !d.before.same_input(&d.after);
+                        let style_changed = d.before_style != d.after_style;
+                        if !cell_changed && !style_changed {
+                            continue;
+                        }
+                        if was_spill {
+                            sp_styles.push((key, d.before_style));
+                        }
+                        let slot_idx = if (d.col as usize) < 256 {
+                            let cur = dense_col_idx[d.col as usize];
+                            if cur != u16::MAX {
+                                cur as usize
+                            } else {
+                                let idx = cols.len();
+                                dense_col_idx[d.col as usize] = idx as u16;
+                                cols.push(PageColBuild {
+                                    col: d.col,
+                                    before_slab: None,
+                                    after_slab: None,
+                                    before_len: 0,
+                                    after_len: 0,
+                                    before_mask: [0; 4],
+                                    after_mask: [0; 4],
+                                    before_hf: false,
+                                    before_hqf: false,
+                                    after_hf: false,
+                                    after_hqf: false,
+                                    cell_mask: [0; 4],
+                                    style_mask: [0; 4],
+                                    blank_style_mask: [0; 4],
+                                });
+                                idx
+                            }
                         } else {
-                            let idx = cols.len();
-                            dense_col_idx[d.col as usize] = idx as u16;
-                            cols.push(PageColBuild {
-                                col: d.col,
-                                before_slab: None,
-                                after_slab: None,
-                                before_len: 0,
-                                after_len: 0,
-                                before_mask: [0; 4],
-                                after_mask: [0; 4],
-                                before_hf: false,
-                                before_hqf: false,
-                                after_hf: false,
-                                after_hqf: false,
-                                cell_mask: [0; 4],
-                                style_mask: [0; 4],
-                                blank_style_mask: [0; 4],
-                            });
-                            idx
-                        }
-                    } else {
-                        *sparse_col_idx.entry(d.col).or_insert_with(|| {
-                            let idx = cols.len();
-                            cols.push(PageColBuild {
-                                col: d.col,
-                                before_slab: None,
-                                after_slab: None,
-                                before_len: 0,
-                                after_len: 0,
-                                before_mask: [0; 4],
-                                after_mask: [0; 4],
-                                before_hf: false,
-                                before_hqf: false,
-                                after_hf: false,
-                                after_hqf: false,
-                                cell_mask: [0; 4],
-                                style_mask: [0; 4],
-                                blank_style_mask: [0; 4],
-                            });
-                            idx
-                        })
-                    };
-                    let cb = &mut cols[slot_idx];
-                    let w = (ro / 64) as usize;
-                    let bit = 1u64 << (ro % 64);
-                    if cell_changed {
-                        if !d.before.is_blank() {
-                            text_b += cell_heap_bytes(&d.before);
-                            push_cell_to_slab(
-                                &mut cb.before_slab,
-                                &mut cb.before_mask,
-                                &mut cb.before_len,
-                                &mut cb.before_hf,
-                                &mut cb.before_hqf,
-                                ro,
-                                &d.before,
-                            );
-                        }
-                        if !d.after.is_blank() {
-                            text_b += cell_heap_bytes(&d.after);
-                            push_cell_to_slab(
-                                &mut cb.after_slab,
-                                &mut cb.after_mask,
-                                &mut cb.after_len,
-                                &mut cb.after_hf,
-                                &mut cb.after_hqf,
-                                ro,
-                                &d.after,
-                            );
-                        }
-                        cb.cell_mask[w] |= bit;
-                        if !style_changed && d.before_style != 0 {
-                            if d.before.is_blank() {
-                                b_styles.push((key, d.before_style));
+                            *sparse_col_idx.entry(d.col).or_insert_with(|| {
+                                let idx = cols.len();
+                                cols.push(PageColBuild {
+                                    col: d.col,
+                                    before_slab: None,
+                                    after_slab: None,
+                                    before_len: 0,
+                                    after_len: 0,
+                                    before_mask: [0; 4],
+                                    after_mask: [0; 4],
+                                    before_hf: false,
+                                    before_hqf: false,
+                                    after_hf: false,
+                                    after_hqf: false,
+                                    cell_mask: [0; 4],
+                                    style_mask: [0; 4],
+                                    blank_style_mask: [0; 4],
+                                });
+                                idx
+                            })
+                        };
+                        let cb = &mut cols[slot_idx];
+                        let w = (ro / 64) as usize;
+                        let bit = 1u64 << (ro % 64);
+                        if cell_changed {
+                            if !d.before.is_blank() {
+                                push_cell_to_slab(
+                                    &mut cb.before_slab,
+                                    &mut cb.before_mask,
+                                    &mut cb.before_len,
+                                    &mut cb.before_hf,
+                                    &mut cb.before_hqf,
+                                    ro,
+                                    &d.before,
+                                );
                             }
-                            if d.after.is_blank() {
-                                a_styles.push((key, d.after_style));
+                            if !d.after.is_blank() {
+                                push_cell_to_slab(
+                                    &mut cb.after_slab,
+                                    &mut cb.after_mask,
+                                    &mut cb.after_len,
+                                    &mut cb.after_hf,
+                                    &mut cb.after_hqf,
+                                    ro,
+                                    &d.after,
+                                );
+                            }
+                            cb.cell_mask[w] |= bit;
+                            if !style_changed && d.before_style != 0 {
+                                if d.before.is_blank() {
+                                    b_styles.push((key, d.before_style));
+                                }
+                                if d.after.is_blank() {
+                                    a_styles.push((key, d.after_style));
+                                }
+                            }
+                        }
+                        if style_changed {
+                            b_styles.push((key, d.before_style));
+                            a_styles.push((key, d.after_style));
+                            cb.style_mask[w] |= bit;
+                            if !cell_changed && d.before.is_blank() && d.after.is_blank() {
+                                cb.blank_style_mask[w] |= bit;
                             }
                         }
                     }
-                    if style_changed {
-                        b_styles.push((key, d.before_style));
-                        a_styles.push((key, d.after_style));
-                        cb.style_mask[w] |= bit;
-                        if !cell_changed && d.before.is_blank() && d.after.is_blank() {
-                            cb.blank_style_mask[w] |= bit;
+                    let mut local_arcs = LocalArcSet::default();
+                    for cb in &cols {
+                        if let Some(ref s) = cb.before_slab {
+                            local_arcs.add_slab(s);
+                        }
+                        if let Some(ref s) = cb.after_slab {
+                            local_arcs.add_slab(s);
                         }
                     }
-                }
-                PageBuild {
-                    pi,
-                    cols,
-                    before_styles: b_styles,
-                    after_styles: a_styles,
-                    before_dynamic: b_dyn,
-                    after_dynamic: a_dyn,
-                    heap_text_bytes: text_b,
-                }
-            };
+                    PageBuild {
+                        pi,
+                        cols,
+                        before_styles: b_styles,
+                        after_styles: a_styles,
+                        before_dynamic: b_dyn,
+                        after_dynamic: a_dyn,
+                        spill_styles: sp_styles,
+                        unique_arcs: local_arcs.entries,
+                    }
+                };
 
-            let built_pages: Vec<PageBuild> = if page_slices.len() >= 4 {
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let out: Vec<std::sync::Mutex<Option<PageBuild>>> = (0..page_slices.len())
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-                let deltas_ref = deltas;
-                crate::formula::pool::run_parallel(page_slices.len().min(8), |_| loop {
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= page_slices.len() {
-                        break;
-                    }
-                    let (pi, lo, hi) = page_slices[idx];
-                    let pb = build_page(pi, &deltas_ref[lo..hi]);
-                    *out[idx].lock().unwrap() = Some(pb);
-                });
-                out.into_iter()
-                    .map(|m| m.into_inner().unwrap().expect("page built"))
-                    .collect()
-            } else {
-                page_slices
-                    .iter()
-                    .map(|&(pi, lo, hi)| build_page(pi, &deltas[lo..hi]))
-                    .collect()
-            };
-
-            let n_pages = (p_hi - p_lo + 1) as usize;
-            let mut before_cols_map: std::collections::BTreeMap<u32, crate::store::GatheredColumn> =
-                std::collections::BTreeMap::new();
-            let mut after_cols_map: std::collections::BTreeMap<u32, crate::store::GatheredColumn> =
-                std::collections::BTreeMap::new();
-            for pb in built_pages {
-                let page_slot = (pb.pi - p_lo) as usize;
-                heap_text_bytes += pb.heap_text_bytes;
-                for (k, s) in pb.before_styles {
-                    before_styles.insert(k, s);
-                }
-                for (k, s) in pb.after_styles {
-                    after_styles.insert(k, s);
-                }
-                for k in pb.before_dynamic {
-                    before_dynamic.insert(k);
-                }
-                for k in pb.after_dynamic {
-                    after_dynamic.insert(k);
-                }
-                for cb in pb.cols {
-                    if cb.cell_mask != [0; 4] {
-                        cell_mask.or_page_mask(pb.pi, cb.col, cb.cell_mask);
-                    }
-                    if cb.style_mask != [0; 4] {
-                        style_mask.or_page_mask(pb.pi, cb.col, cb.style_mask);
-                    }
-                    if cb.blank_style_mask != [0; 4] {
-                        blank_style_mask.or_page_mask(pb.pi, cb.col, cb.blank_style_mask);
-                    }
-                    if let Some(slab) = cb.before_slab {
-                        let gc = before_cols_map.entry(cb.col).or_insert_with(|| {
-                            crate::store::GatheredColumn {
-                                col: cb.col,
-                                slabs: (0..n_pages).map(|_| None).collect(),
-                                len_delta: 0,
-                                has_formula: false,
-                                has_qual_formula: false,
-                                vacated_masks: Vec::new(),
-                                occupied_masks: Vec::new(),
-                            }
-                        });
-                        gc.len_delta += cb.before_len as isize;
-                        gc.has_formula |= cb.before_hf;
-                        gc.has_qual_formula |= cb.before_hqf;
-                        gc.slabs[page_slot] = Some(crate::store::GatheredSlab {
-                            cells: std::sync::Arc::new(slab),
-                            row_mask: cb.before_mask,
-                        });
-                    }
-                    if let Some(slab) = cb.after_slab {
-                        let gc = after_cols_map.entry(cb.col).or_insert_with(|| {
-                            crate::store::GatheredColumn {
-                                col: cb.col,
-                                slabs: (0..n_pages).map(|_| None).collect(),
-                                len_delta: 0,
-                                has_formula: false,
-                                has_qual_formula: false,
-                                vacated_masks: Vec::new(),
-                                occupied_masks: Vec::new(),
-                            }
-                        });
-                        gc.len_delta += cb.after_len as isize;
-                        gc.has_formula |= cb.after_hf;
-                        gc.has_qual_formula |= cb.after_hqf;
-                        gc.slabs[page_slot] = Some(crate::store::GatheredSlab {
-                            cells: std::sync::Arc::new(slab),
-                            row_mask: cb.after_mask,
-                        });
-                    }
-                }
-            }
-            if !before_cols_map.is_empty() {
-                let mut dummy = crate::model::CellJournal::default();
-                before_cells.install_gathered_columns(
-                    p_lo,
-                    p_hi,
-                    before_cols_map.into_values().collect(),
-                    &mut dummy,
-                );
-            }
-            if !after_cols_map.is_empty() {
-                let mut dummy = crate::model::CellJournal::default();
-                after_cells.install_gathered_columns(
-                    p_lo,
-                    p_hi,
-                    after_cols_map.into_values().collect(),
-                    &mut dummy,
-                );
-            }
-        } else if unique_order && p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
-            let mut before_by_col: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, Vec<(u32, &Cell)>>> =
-                std::collections::BTreeMap::new();
-            let mut after_by_col: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, Vec<(u32, &Cell)>>> =
-                std::collections::BTreeMap::new();
-            let mut cell_masks: std::collections::BTreeMap<(u32, u32), [u64; 4]> =
-                std::collections::BTreeMap::new();
-            let mut style_masks: std::collections::BTreeMap<(u32, u32), [u64; 4]> =
-                std::collections::BTreeMap::new();
-            let mut blank_style_masks: std::collections::BTreeMap<(u32, u32), [u64; 4]> =
-                std::collections::BTreeMap::new();
-
-            for d in deltas {
-                let key = CellRef::new(d.row, d.col);
-                let pi = d.row / crate::store::PAGE_ROWS;
-                let ro = d.row % crate::store::PAGE_ROWS;
-                let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
-                if old_dynamic {
-                    before_dynamic.insert(key);
-                }
-                if new_dynamic {
-                    after_dynamic.insert(key);
-                }
-                let cell_changed = old_dynamic != new_dynamic || !d.before.same_input(&d.after);
-                if cell_changed {
-                    if !d.before.is_blank() {
-                        heap_text_bytes += cell_heap_bytes(&d.before);
-                        before_by_col
-                            .entry(d.col)
-                            .or_default()
-                            .entry(pi)
-                            .or_default()
-                            .push((ro, &d.before));
-                    }
-                    if !d.after.is_blank() {
-                        heap_text_bytes += cell_heap_bytes(&d.after);
-                        after_by_col
-                            .entry(d.col)
-                            .or_default()
-                            .entry(pi)
-                            .or_default()
-                            .push((ro, &d.after));
-                    }
-                    let bits = cell_masks.entry((pi, d.col)).or_insert([0; 4]);
-                    bits[(ro / 64) as usize] |= 1u64 << (ro % 64);
-                    if d.before_style == d.after_style && d.before_style != 0 {
-                        if d.before.is_blank() {
-                            before_styles.insert(key, d.before_style);
-                        }
-                        if d.after.is_blank() {
-                            after_styles.insert(key, d.after_style);
-                        }
-                    }
-                }
-                if d.before_style != d.after_style {
-                    before_styles.insert(key, d.before_style);
-                    after_styles.insert(key, d.after_style);
-                    let bits = style_masks.entry((pi, d.col)).or_insert([0; 4]);
-                    bits[(ro / 64) as usize] |= 1u64 << (ro % 64);
-                    if !cell_changed && d.before.is_blank() && d.after.is_blank() {
-                        let bbits = blank_style_masks.entry((pi, d.col)).or_insert([0; 4]);
-                        bbits[(ro / 64) as usize] |= 1u64 << (ro % 64);
-                    }
-                }
-            }
-            for ((pi, col), bits) in cell_masks {
-                cell_mask.or_page_mask(pi, col, bits);
-            }
-            for ((pi, col), bits) in style_masks {
-                style_mask.or_page_mask(pi, col, bits);
-            }
-            for ((pi, col), bits) in blank_style_masks {
-                blank_style_mask.or_page_mask(pi, col, bits);
-            }
-            if !before_by_col.is_empty() {
-                let flattened: std::collections::BTreeMap<u32, Vec<(u32, Vec<(u32, &Cell)>)>> =
-                    before_by_col
-                        .into_iter()
-                        .map(|(col, pages)| (col, pages.into_iter().collect()))
+                let built_pages: Vec<PageBuild> = if page_slices.len() >= 4 {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let out: Vec<std::sync::Mutex<Option<PageBuild>>> = (0..page_slices.len())
+                        .map(|_| std::sync::Mutex::new(None))
                         .collect();
-                before_cells = build_store_from_col_pages(flattened, p_lo, p_hi);
-            }
-            if !after_by_col.is_empty() {
-                let flattened: std::collections::BTreeMap<u32, Vec<(u32, Vec<(u32, &Cell)>)>> =
-                    after_by_col
-                        .into_iter()
-                        .map(|(col, pages)| (col, pages.into_iter().collect()))
-                        .collect();
-                after_cells = build_store_from_col_pages(flattened, p_lo, p_hi);
-            }
-        } else {
-            // Replay in forward order so duplicate coordinates in `deltas` keep first `before` and last `after`.
-            let mut seen = crate::model::CellJournal::default();
-            for d in deltas {
-                let key = CellRef::new(d.row, d.col);
-                let first_visit = seen.insert(key);
-                let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
-                if first_visit && old_dynamic {
-                    before_dynamic.insert(key);
-                }
-                if new_dynamic {
-                    after_dynamic.insert(key);
+                    let deltas_ref = deltas;
+                    crate::formula::pool::run_parallel(page_slices.len().min(8), |_| loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= page_slices.len() {
+                            break;
+                        }
+                        let (pi, lo, hi) = page_slices[idx];
+                        let pb = build_page(pi, &deltas_ref[lo..hi]);
+                        *out[idx].lock().unwrap() = Some(pb);
+                    });
+                    out.into_iter()
+                        .map(|m| m.into_inner().unwrap().expect("page built"))
+                        .collect()
                 } else {
-                    after_dynamic.remove_if_present(&key);
-                }
-                let cell_changed = old_dynamic != new_dynamic || !d.before.same_input(&d.after) || cell_mask.contains(&key);
-                if cell_changed {
-                    if first_visit && !d.before.is_blank() {
-                        heap_text_bytes += cell_heap_bytes(&d.before);
-                        before_cells.set(d.row, d.col, d.before.clone());
+                    page_slices
+                        .iter()
+                        .map(|&(pi, lo, hi)| build_page(pi, &deltas[lo..hi]))
+                        .collect()
+                };
+
+                let n_pages = (p_hi - p_lo + 1) as usize;
+                let mut before_cols_map: std::collections::BTreeMap<u32, crate::store::GatheredColumn> =
+                    std::collections::BTreeMap::new();
+                let mut after_cols_map: std::collections::BTreeMap<u32, crate::store::GatheredColumn> =
+                    std::collections::BTreeMap::new();
+                for pb in built_pages {
+                    let page_slot = (pb.pi - p_lo) as usize;
+                    for (ptr, len) in pb.unique_arcs {
+                        arcs.add_ptr_len(ptr, len);
                     }
-                    if d.after.is_blank() {
-                        if !after_cells.is_empty() {
-                            after_cells.remove(d.row, d.col);
+                    for (k, s) in pb.before_styles {
+                        before_styles.insert(k, s);
+                    }
+                    for (k, s) in pb.after_styles {
+                        after_styles.insert(k, s);
+                    }
+                    for k in pb.before_dynamic {
+                        before_dynamic.insert(k);
+                    }
+                    for k in pb.after_dynamic {
+                        after_dynamic.insert(k);
+                    }
+                    for (k, s) in pb.spill_styles {
+                        before_spilled.insert(k);
+                        spill_styles.insert(k, s);
+                    }
+                    for cb in pb.cols {
+                        if cb.cell_mask != [0; 4] {
+                            cell_mask.or_page_mask(pb.pi, cb.col, cb.cell_mask);
                         }
-                    } else {
-                        heap_text_bytes += cell_heap_bytes(&d.after);
-                        after_cells.set(d.row, d.col, d.after.clone());
-                    }
-                    cell_mask.insert(key);
-                    blank_style_mask.remove(&key);
-                    if d.before_style == d.after_style && d.before_style != 0 && !style_mask.contains(&key) {
-                        if first_visit && d.before.is_blank() {
-                            before_styles.insert(key, d.before_style);
+                        if cb.style_mask != [0; 4] {
+                            style_mask.or_page_mask(pb.pi, cb.col, cb.style_mask);
                         }
-                        if d.after.is_blank() {
-                            after_styles.insert(key, d.after_style);
+                        if cb.blank_style_mask != [0; 4] {
+                            blank_style_mask.or_page_mask(pb.pi, cb.col, cb.blank_style_mask);
+                        }
+                        if let Some(slab) = cb.before_slab {
+                            let gc = before_cols_map.entry(cb.col).or_insert_with(|| {
+                                crate::store::GatheredColumn {
+                                    col: cb.col,
+                                    slabs: (0..n_pages).map(|_| None).collect(),
+                                    len_delta: 0,
+                                    has_formula: false,
+                                    has_qual_formula: false,
+                                    vacated_masks: Vec::new(),
+                                    occupied_masks: Vec::new(),
+                                }
+                            });
+                            gc.len_delta += cb.before_len as isize;
+                            gc.has_formula |= cb.before_hf;
+                            gc.has_qual_formula |= cb.before_hqf;
+                            gc.slabs[page_slot] = Some(crate::store::GatheredSlab {
+                                cells: std::sync::Arc::new(slab),
+                                row_mask: cb.before_mask,
+                            });
+                        }
+                        if let Some(slab) = cb.after_slab {
+                            let gc = after_cols_map.entry(cb.col).or_insert_with(|| {
+                                crate::store::GatheredColumn {
+                                    col: cb.col,
+                                    slabs: (0..n_pages).map(|_| None).collect(),
+                                    len_delta: 0,
+                                    has_formula: false,
+                                    has_qual_formula: false,
+                                    vacated_masks: Vec::new(),
+                                    occupied_masks: Vec::new(),
+                                }
+                            });
+                            gc.len_delta += cb.after_len as isize;
+                            gc.has_formula |= cb.after_hf;
+                            gc.has_qual_formula |= cb.after_hqf;
+                            gc.slabs[page_slot] = Some(crate::store::GatheredSlab {
+                                cells: std::sync::Arc::new(slab),
+                                row_mask: cb.after_mask,
+                            });
                         }
                     }
                 }
-                if d.before_style != d.after_style || style_mask.contains(&key) {
-                    if first_visit {
-                        before_styles.insert(key, d.before_style);
-                    }
-                    after_styles.insert(key, d.after_style);
-                    style_mask.insert(key);
-                    if !cell_changed && d.before.is_blank() && d.after.is_blank() {
-                        blank_style_mask.insert(key);
-                    } else {
-                        blank_style_mask.remove(&key);
-                    }
+                if !before_cols_map.is_empty() {
+                    let mut dummy = crate::model::CellJournal::default();
+                    before_cells.install_gathered_columns(
+                        p_lo,
+                        p_hi,
+                        before_cols_map.into_values().collect(),
+                        &mut dummy,
+                    );
                 }
+                if !after_cols_map.is_empty() {
+                    let mut dummy = crate::model::CellJournal::default();
+                    after_cells.install_gathered_columns(
+                        p_lo,
+                        p_hi,
+                        after_cols_map.into_values().collect(),
+                        &mut dummy,
+                    );
+                }
+            } else {
+                // Unreachable for valid Excel rows (`MAX_ROWS = 1_048_576` -> 4,096 pages),
+                // kept as safe fallback for synthetic tests with > 2M-row spans.
+                Self::ingest_general_deltas(
+                    deltas,
+                    &overwritten_spills,
+                    &mut before_cells,
+                    &mut after_cells,
+                    &mut before_styles,
+                    &mut after_styles,
+                    &mut cell_mask,
+                    &mut style_mask,
+                    &mut blank_style_mask,
+                    &mut before_dynamic,
+                    &mut after_dynamic,
+                    &mut before_spilled,
+                    &mut spill_styles,
+                    arcs,
+                );
             }
+        } else if col_major {
+            // Parallel per-(column, page-run) slab builder with zero BTreeMap allocations:
+            // partitions strictly ascending `(col, row)` deltas at page boundaries so every
+            // `(col, pi)` slab is owned by exactly one worker and assembled in ascending `col` order.
+            let mut col_slices: Vec<(u32, usize, usize)> = Vec::new();
+            let mut pos = 0usize;
+            while pos < deltas.len() {
+                let col = deltas[pos].col;
+                let end = pos + deltas[pos..].partition_point(|d| d.col == col);
+                col_slices.push((col, pos, end));
+                pos = end;
+            }
+            let mut p_lo = u32::MAX;
+            let mut p_hi = 0u32;
+            for &(_, lo, hi) in &col_slices {
+                p_lo = p_lo.min(deltas[lo].row / crate::store::PAGE_ROWS);
+                p_hi = p_hi.max(deltas[hi - 1].row / crate::store::PAGE_ROWS);
+            }
+            if p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
+                let target_chunk_len = (deltas.len() / 32).clamp(2_048, 16_384);
+                let mut chunks: Vec<(usize, u32, usize, usize)> =
+                    Vec::with_capacity(col_slices.len());
+                for (col_idx, &(col, c_lo, c_hi)) in col_slices.iter().enumerate() {
+                    let mut start = c_lo;
+                    while start < c_hi {
+                        if c_hi - start <= target_chunk_len {
+                            chunks.push((col_idx, col, start, c_hi));
+                            break;
+                        }
+                        let approx_end = start + target_chunk_len;
+                        let split_pi = deltas[approx_end - 1].row / crate::store::PAGE_ROWS;
+                        let next_page_row =
+                            u64::from(split_pi + 1) * u64::from(crate::store::PAGE_ROWS);
+                        let end = start
+                            + deltas[start..c_hi]
+                                .partition_point(|d| u64::from(d.row) < next_page_row);
+                        chunks.push((col_idx, col, start, end));
+                        start = end;
+                    }
+                }
+
+                struct ColPageBuild {
+                    pi: u32,
+                    before_slab: Option<crate::store::ColSlab>,
+                    after_slab: Option<crate::store::ColSlab>,
+                    before_len: usize,
+                    after_len: usize,
+                    before_mask: [u64; 4],
+                    after_mask: [u64; 4],
+                    before_hf: bool,
+                    before_hqf: bool,
+                    after_hf: bool,
+                    after_hqf: bool,
+                    cell_mask: [u64; 4],
+                    style_mask: [u64; 4],
+                    blank_style_mask: [u64; 4],
+                }
+                struct ColChunkBuild {
+                    col_idx: usize,
+                    col: u32,
+                    pages: Vec<ColPageBuild>,
+                    before_styles: Vec<(CellRef, u16)>,
+                    after_styles: Vec<(CellRef, u16)>,
+                    before_dynamic: Vec<CellRef>,
+                    after_dynamic: Vec<CellRef>,
+                    spill_styles: Vec<(CellRef, u16)>,
+                    unique_arcs: Vec<(usize, usize)>,
+                }
+
+                let spills_ref = &overwritten_spills;
+                let build_chunk = |col_idx: usize, col: u32, slice: &[CellDelta]| -> ColChunkBuild {
+                    let mut pages: Vec<ColPageBuild> = Vec::new();
+                    let mut b_styles = Vec::new();
+                    let mut a_styles = Vec::new();
+                    let mut b_dyn = Vec::new();
+                    let mut a_dyn = Vec::new();
+                    let mut sp_styles = Vec::new();
+                    let mut local_arcs = LocalArcSet::default();
+                    let has_spills = !spills_ref.is_empty();
+
+                    let mut cur: Option<ColPageBuild> = None;
+                    let flush_page = |cur: &mut Option<ColPageBuild>,
+                                      pages: &mut Vec<ColPageBuild>,
+                                      local_arcs: &mut LocalArcSet| {
+                        if let Some(pb) = cur.take() {
+                            if let Some(ref s) = pb.before_slab {
+                                local_arcs.add_slab(s);
+                            }
+                            if let Some(ref s) = pb.after_slab {
+                                local_arcs.add_slab(s);
+                            }
+                            pages.push(pb);
+                        }
+                    };
+
+                    for d in slice {
+                        let key = CellRef::new(d.row, d.col);
+                        let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
+                        if old_dynamic {
+                            b_dyn.push(key);
+                        }
+                        if new_dynamic {
+                            a_dyn.push(key);
+                        }
+                        let was_spill = has_spills && spills_ref.contains(&key);
+                        let cell_changed =
+                            was_spill || old_dynamic != new_dynamic || !d.before.same_input(&d.after);
+                        let style_changed = d.before_style != d.after_style;
+                        if !cell_changed && !style_changed {
+                            continue;
+                        }
+                        if was_spill {
+                            sp_styles.push((key, d.before_style));
+                        }
+                        let pi = d.row / crate::store::PAGE_ROWS;
+                        let ro = d.row % crate::store::PAGE_ROWS;
+                        if cur.as_ref().is_none_or(|p| p.pi != pi) {
+                            flush_page(&mut cur, &mut pages, &mut local_arcs);
+                            cur = Some(ColPageBuild {
+                                pi,
+                                before_slab: None,
+                                after_slab: None,
+                                before_len: 0,
+                                after_len: 0,
+                                before_mask: [0; 4],
+                                after_mask: [0; 4],
+                                before_hf: false,
+                                before_hqf: false,
+                                after_hf: false,
+                                after_hqf: false,
+                                cell_mask: [0; 4],
+                                style_mask: [0; 4],
+                                blank_style_mask: [0; 4],
+                            });
+                        }
+                        let pb = cur.as_mut().unwrap();
+                        let w = (ro / 64) as usize;
+                        let bit = 1u64 << (ro % 64);
+                        if cell_changed {
+                            if !d.before.is_blank() {
+                                push_cell_to_slab(
+                                    &mut pb.before_slab,
+                                    &mut pb.before_mask,
+                                    &mut pb.before_len,
+                                    &mut pb.before_hf,
+                                    &mut pb.before_hqf,
+                                    ro,
+                                    &d.before,
+                                );
+                            }
+                            if !d.after.is_blank() {
+                                push_cell_to_slab(
+                                    &mut pb.after_slab,
+                                    &mut pb.after_mask,
+                                    &mut pb.after_len,
+                                    &mut pb.after_hf,
+                                    &mut pb.after_hqf,
+                                    ro,
+                                    &d.after,
+                                );
+                            }
+                            pb.cell_mask[w] |= bit;
+                            if !style_changed && d.before_style != 0 {
+                                if d.before.is_blank() {
+                                    b_styles.push((key, d.before_style));
+                                }
+                                if d.after.is_blank() {
+                                    a_styles.push((key, d.after_style));
+                                }
+                            }
+                        }
+                        if style_changed {
+                            b_styles.push((key, d.before_style));
+                            a_styles.push((key, d.after_style));
+                            pb.style_mask[w] |= bit;
+                            if !cell_changed && d.before.is_blank() && d.after.is_blank() {
+                                pb.blank_style_mask[w] |= bit;
+                            }
+                        }
+                    }
+                    flush_page(&mut cur, &mut pages, &mut local_arcs);
+                    ColChunkBuild {
+                        col_idx,
+                        col,
+                        pages,
+                        before_styles: b_styles,
+                        after_styles: a_styles,
+                        before_dynamic: b_dyn,
+                        after_dynamic: a_dyn,
+                        spill_styles: sp_styles,
+                        unique_arcs: local_arcs.entries,
+                    }
+                };
+
+                let built_chunks: Vec<ColChunkBuild> =
+                    if chunks.len() >= 2 && deltas.len() >= 4_096 {
+                        let next = std::sync::atomic::AtomicUsize::new(0);
+                        let out: Vec<std::sync::Mutex<Option<ColChunkBuild>>> = (0..chunks.len())
+                            .map(|_| std::sync::Mutex::new(None))
+                            .collect();
+                        let deltas_ref = deltas;
+                        crate::formula::pool::run_parallel(chunks.len().min(8), |_| loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= chunks.len() {
+                                break;
+                            }
+                            let (col_idx, col, lo, hi) = chunks[idx];
+                            let cb = build_chunk(col_idx, col, &deltas_ref[lo..hi]);
+                            *out[idx].lock().unwrap() = Some(cb);
+                        });
+                        out.into_iter()
+                            .map(|m| m.into_inner().unwrap().expect("col chunk built"))
+                            .collect()
+                    } else {
+                        chunks
+                            .iter()
+                            .map(|&(col_idx, col, lo, hi)| build_chunk(col_idx, col, &deltas[lo..hi]))
+                            .collect()
+                    };
+
+                let n_pages = (p_hi - p_lo + 1) as usize;
+                let mut before_cols: Vec<Option<crate::store::GatheredColumn>> =
+                    (0..col_slices.len()).map(|_| None).collect();
+                let mut after_cols: Vec<Option<crate::store::GatheredColumn>> =
+                    (0..col_slices.len()).map(|_| None).collect();
+
+                for chunk in built_chunks {
+                    for (ptr, len) in chunk.unique_arcs {
+                        arcs.add_ptr_len(ptr, len);
+                    }
+                    for (k, s) in chunk.before_styles {
+                        before_styles.insert(k, s);
+                    }
+                    for (k, s) in chunk.after_styles {
+                        after_styles.insert(k, s);
+                    }
+                    for k in chunk.before_dynamic {
+                        before_dynamic.insert(k);
+                    }
+                    for k in chunk.after_dynamic {
+                        after_dynamic.insert(k);
+                    }
+                    for (k, s) in chunk.spill_styles {
+                        before_spilled.insert(k);
+                        spill_styles.insert(k, s);
+                    }
+                    for cp in chunk.pages {
+                        let page_slot = (cp.pi - p_lo) as usize;
+                        if cp.cell_mask != [0; 4] {
+                            cell_mask.or_page_mask(cp.pi, chunk.col, cp.cell_mask);
+                        }
+                        if cp.style_mask != [0; 4] {
+                            style_mask.or_page_mask(cp.pi, chunk.col, cp.style_mask);
+                        }
+                        if cp.blank_style_mask != [0; 4] {
+                            blank_style_mask.or_page_mask(cp.pi, chunk.col, cp.blank_style_mask);
+                        }
+                        if let Some(slab) = cp.before_slab {
+                            let gc = before_cols[chunk.col_idx].get_or_insert_with(|| {
+                                crate::store::GatheredColumn {
+                                    col: chunk.col,
+                                    slabs: (0..n_pages).map(|_| None).collect(),
+                                    len_delta: 0,
+                                    has_formula: false,
+                                    has_qual_formula: false,
+                                    vacated_masks: Vec::new(),
+                                    occupied_masks: Vec::new(),
+                                }
+                            });
+                            gc.len_delta += cp.before_len as isize;
+                            gc.has_formula |= cp.before_hf;
+                            gc.has_qual_formula |= cp.before_hqf;
+                            gc.slabs[page_slot] = Some(crate::store::GatheredSlab {
+                                cells: std::sync::Arc::new(slab),
+                                row_mask: cp.before_mask,
+                            });
+                        }
+                        if let Some(slab) = cp.after_slab {
+                            let gc = after_cols[chunk.col_idx].get_or_insert_with(|| {
+                                crate::store::GatheredColumn {
+                                    col: chunk.col,
+                                    slabs: (0..n_pages).map(|_| None).collect(),
+                                    len_delta: 0,
+                                    has_formula: false,
+                                    has_qual_formula: false,
+                                    vacated_masks: Vec::new(),
+                                    occupied_masks: Vec::new(),
+                                }
+                            });
+                            gc.len_delta += cp.after_len as isize;
+                            gc.has_formula |= cp.after_hf;
+                            gc.has_qual_formula |= cp.after_hqf;
+                            gc.slabs[page_slot] = Some(crate::store::GatheredSlab {
+                                cells: std::sync::Arc::new(slab),
+                                row_mask: cp.after_mask,
+                            });
+                        }
+                    }
+                }
+                let before_gathered: Vec<_> = before_cols.into_iter().flatten().collect();
+                if !before_gathered.is_empty() {
+                    let mut dummy = crate::model::CellJournal::default();
+                    before_cells.install_gathered_columns(p_lo, p_hi, before_gathered, &mut dummy);
+                }
+                let after_gathered: Vec<_> = after_cols.into_iter().flatten().collect();
+                if !after_gathered.is_empty() {
+                    let mut dummy = crate::model::CellJournal::default();
+                    after_cells.install_gathered_columns(p_lo, p_hi, after_gathered, &mut dummy);
+                }
+            } else {
+                Self::ingest_general_deltas(
+                    deltas,
+                    &overwritten_spills,
+                    &mut before_cells,
+                    &mut after_cells,
+                    &mut before_styles,
+                    &mut after_styles,
+                    &mut cell_mask,
+                    &mut style_mask,
+                    &mut blank_style_mask,
+                    &mut before_dynamic,
+                    &mut after_dynamic,
+                    &mut before_spilled,
+                    &mut spill_styles,
+                    arcs,
+                );
+            }
+        } else if !deltas.is_empty() {
+            Self::ingest_general_deltas(
+                deltas,
+                &overwritten_spills,
+                &mut before_cells,
+                &mut after_cells,
+                &mut before_styles,
+                &mut after_styles,
+                &mut cell_mask,
+                &mut style_mask,
+                &mut blank_style_mask,
+                &mut before_dynamic,
+                &mut after_dynamic,
+                &mut before_spilled,
+                &mut spill_styles,
+                arcs,
+            );
         }
+
         let mut all_mask = cell_mask.clone();
         if !style_mask.is_empty() {
             all_mask.union_from(&style_mask);
         }
-        if all_mask.is_empty() {
+        if all_mask.is_empty() && cell_rich.is_empty() {
             return None;
         }
+        let mut filtered_inherited = crate::model::CellJournal::default();
+        if !inherited_before.is_empty() && !style_mask.is_empty() {
+            for (&(pi, col), &inh_bits) in inherited_before.page_masks() {
+                if let Some(&st_bits) = style_mask.page_masks().get(&(pi, col)) {
+                    let mut bits = [
+                        inh_bits[0] & st_bits[0],
+                        inh_bits[1] & st_bits[1],
+                        inh_bits[2] & st_bits[2],
+                        inh_bits[3] & st_bits[3],
+                    ];
+                    if !unique_order && bits != [0; 4] {
+                        let base = pi * crate::store::PAGE_ROWS;
+                        for w in 0..4usize {
+                            let mut b = bits[w];
+                            while b != 0 {
+                                let tz = b.trailing_zeros();
+                                b &= b - 1;
+                                let k = CellRef::new(base + (w as u32) * 64 + tz, col);
+                                if before_styles.get(&k) == after_styles.get(&k) {
+                                    bits[w] &= !(1u64 << tz);
+                                }
+                            }
+                        }
+                    }
+                    if bits != [0; 4] {
+                        filtered_inherited.or_page_mask(pi, col, bits);
+                    }
+                }
+            }
+        }
+
+        let mut cell_rich_bytes =
+            cell_rich.capacity() * std::mem::size_of::<crate::tx::CellRichDelta>();
+        for rd in &cell_rich {
+            arcs.add_cell_pair(&rd.before_cell, &rd.after_cell);
+            cell_rich_bytes = cell_rich_bytes
+                .saturating_add(estimate_rich_runs_opt_bytes(&rd.before_runs))
+                .saturating_add(estimate_rich_runs_opt_bytes(&rd.after_runs));
+        }
         let notes_bytes = notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
+        let spilled_bytes = before_spilled.capacity() * std::mem::size_of::<CellRef>()
+            + spill_styles.capacity() * std::mem::size_of::<(CellRef, u16)>();
         let payload = before_cells.unique_payload_bytes()
             + after_cells.unique_payload_bytes()
             + (before_dynamic.capacity() + after_dynamic.capacity()) * std::mem::size_of::<CellRef>()
+            + spilled_bytes
             + before_styles.payload_bytes()
             + after_styles.payload_bytes()
             + cell_mask.payload_bytes()
             + style_mask.payload_bytes()
             + blank_style_mask.payload_bytes()
             + all_mask.payload_bytes()
-            + heap_text_bytes
+            + filtered_inherited.payload_bytes()
+            + cell_rich_bytes
             + notes_bytes;
         Some((
             Self {
@@ -3898,10 +5326,13 @@ impl CowBatchAction {
                 snapshot_identity,
                 paste_widths: None,
                 from_snapshots: false,
-                spill_styles: Default::default(),
-                style_only_versions: None,
-                before_spilled: Default::default(),
+                spill_styles,
+                before_spilled,
                 after_spilled: Default::default(),
+                inherited_before: filtered_inherited,
+                cell_rich,
+                extra_sheets: Vec::new(),
+                style_only_versions: None,
                 blank_style_mask,
                 rich_only_cells: Default::default(),
                 before_dynamic,
@@ -3934,6 +5365,95 @@ impl CowBatchAction {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_general_deltas(
+        deltas: &[CellDelta],
+        overwritten_spills: &crate::model::CellSet<CellRef>,
+        before_cells: &mut crate::store::Store,
+        after_cells: &mut crate::store::Store,
+        before_styles: &mut crate::store::CellStyles,
+        after_styles: &mut crate::store::CellStyles,
+        cell_mask: &mut crate::model::CellJournal,
+        style_mask: &mut crate::model::CellJournal,
+        blank_style_mask: &mut crate::model::CellJournal,
+        before_dynamic: &mut crate::model::CellSet<CellRef>,
+        after_dynamic: &mut crate::model::CellSet<CellRef>,
+        before_spilled: &mut crate::model::CellSet<CellRef>,
+        spill_styles: &mut std::collections::HashMap<CellRef, u16>,
+        arcs: &mut ArcHeapCounter,
+    ) {
+        // Replay in forward order so duplicate coordinates in `deltas` keep first `before` and last `after`.
+        let mut seen = crate::model::CellJournal::default();
+        let has_spills = !overwritten_spills.is_empty();
+        for d in deltas {
+            let key = CellRef::new(d.row, d.col);
+            let first_visit = seen.insert(key);
+            let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
+            if first_visit && old_dynamic {
+                before_dynamic.insert(key);
+            }
+            if new_dynamic {
+                after_dynamic.insert(key);
+            } else {
+                after_dynamic.remove_if_present(&key);
+            }
+            let was_spill = first_visit && has_spills && overwritten_spills.contains(&key);
+            if was_spill {
+                before_spilled.insert(key);
+                spill_styles.insert(key, d.before_style);
+            }
+            let cell_changed = was_spill
+                || old_dynamic != new_dynamic
+                || !d.before.same_input(&d.after)
+                || cell_mask.contains(&key);
+            if cell_changed {
+                if first_visit && !d.before.is_blank() {
+                    before_cells.set(d.row, d.col, d.before.clone());
+                }
+                if d.after.is_blank() {
+                    if !after_cells.is_empty() {
+                        after_cells.remove(d.row, d.col);
+                    }
+                } else {
+                    after_cells.set(d.row, d.col, d.after.clone());
+                }
+                cell_mask.insert(key);
+                blank_style_mask.remove(&key);
+                if d.before_style == d.after_style && d.before_style != 0 && !style_mask.contains(&key) {
+                    if first_visit && d.before.is_blank() {
+                        before_styles.insert(key, d.before_style);
+                    }
+                    if d.after.is_blank() {
+                        after_styles.insert(key, d.after_style);
+                    }
+                }
+            }
+            if d.before_style != d.after_style || style_mask.contains(&key) {
+                if first_visit {
+                    before_styles.insert(key, d.before_style);
+                }
+                after_styles.insert(key, d.after_style);
+                style_mask.insert(key);
+                if !cell_changed && d.before.is_blank() && d.after.is_blank() {
+                    blank_style_mask.insert(key);
+                } else {
+                    blank_style_mask.remove(&key);
+                }
+            }
+        }
+        // Account only finalized stored strings/formulas with DictText + Arc pointer deduplication.
+        for (_, page) in before_cells.iter_pages() {
+            for (_, slab) in page.cols.iter_entries() {
+                arcs.add_slab(slab);
+            }
+        }
+        for (_, page) in after_cells.iter_pages() {
+            for (_, slab) in page.cols.iter_entries() {
+                arcs.add_slab(slab);
+            }
+        }
+    }
+
     fn from_sheets_with(
         label: String,
         sheet_idx: usize,
@@ -3944,7 +5464,7 @@ impl CowBatchAction {
         refresh_sizes: Option<(Vec<(String, u32, u32)>, Vec<(String, u32, u32)>)>,
     ) -> Option<(Self, usize)> {
         let mut cell_mask = crate::model::CellJournal::default();
-        let (forked_cell_bytes, diff_heap) = before
+        let (forked_cell_bytes, _raw_diff_heap) = before
             .cells()
             .diff_into_journal(after.cells(), &mut cell_mask);
         if before.declared_dynamic_formulas != after.declared_dynamic_formulas {
@@ -4069,17 +5589,22 @@ impl CowBatchAction {
         } else {
             (before.cells().clone(), after.cells().clone())
         };
+        let mut arcs = ArcHeapCounter::default();
+        if !cell_mask.is_empty() {
+            arcs.add_store_diff(before.cells(), after.cells(), &cell_mask);
+        }
         let mut rich_only_cells = std::collections::HashMap::new();
         let mut rich_cell_bytes = 0;
         if cell_mask.is_empty() {
             for (_, (r, c), ..) in notes.iter().flat_map(|n| &n.rich) {
                 if let Some(cell) = before.authored_input(*r, *c) {
-                    rich_cell_bytes += cell_heap_bytes(&cell);
+                    arcs.add_cell(&cell);
                     rich_only_cells.insert(CellRef::new(*r, *c), cell.into_owned());
                 }
             }
             rich_cell_bytes += rich_only_cells.capacity() * std::mem::size_of::<(CellRef, Cell)>();
         }
+        let diff_heap = arcs.bytes();
         let has_any_style_change = !style_mask.is_empty()
             || !row_style_deltas.is_empty()
             || !col_style_deltas.is_empty();
@@ -4180,6 +5705,9 @@ impl CowBatchAction {
                 spill_styles,
                 before_spilled: before.spilled.clone(),
                 after_spilled: after.spilled.clone(),
+                inherited_before: Default::default(),
+                cell_rich: Vec::new(),
+                extra_sheets: Vec::new(),
                 blank_style_mask,
                 style_only_versions,
                 rich_only_cells,
@@ -4221,6 +5749,81 @@ impl CowBatchAction {
         redo: bool,
         mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
     ) -> Option<(Applied, bool, Vec<(usize, crate::sync::SheetMetaKind)>, bool)> {
+        if self.extra_sheets.is_empty() {
+            return self.apply_single(site, stamp, sheets, redo, &mut guard);
+        }
+        let mut combined = Applied {
+            touched: Vec::new(),
+            style_changes: Vec::new(),
+            label: self.label.clone(),
+            focus: self.focus,
+            skipped: 0,
+            structural: false,
+            coord_changed: false,
+            refresh_sizes: None,
+            merge_changes: Vec::new(),
+            merge_conflict: false,
+            total_touched: 0,
+            recalc_journal: None,
+            style_only: true,
+        };
+        let mut keep_any = false;
+        let mut meta_sync = Vec::new();
+        let mut touched_spilled = false;
+        let mut merge_part = |part: Applied, keep: bool, syncs: Vec<(usize, crate::sync::SheetMetaKind)>, spilled: bool| {
+            combined.touched.extend(part.touched);
+            combined.style_changes.extend(part.style_changes);
+            combined.merge_changes.extend(part.merge_changes);
+            combined.skipped += part.skipped;
+            combined.total_touched += part.total_touched;
+            combined.style_only &= part.style_only;
+            keep_any |= keep;
+            meta_sync.extend(syncs);
+            touched_spilled |= spilled;
+        };
+        if redo {
+            let (part, keep, syncs, sp) = self.apply_single(site, stamp, sheets, true, &mut guard)?;
+            merge_part(part, keep, syncs, sp);
+            let mut keep_flags = Vec::with_capacity(self.extra_sheets.len());
+            for extra in &mut self.extra_sheets {
+                let (part, keep, syncs, sp) = extra.apply_single(site, stamp, sheets, true, &mut guard)?;
+                merge_part(part, keep, syncs, sp);
+                keep_flags.push(keep);
+            }
+            let mut idx = 0usize;
+            self.extra_sheets.retain(|_| {
+                let k = keep_flags[idx];
+                idx += 1;
+                k
+            });
+        } else {
+            let mut keep_flags = vec![false; self.extra_sheets.len()];
+            for idx in (0..self.extra_sheets.len()).rev() {
+                let (part, keep, syncs, sp) =
+                    self.extra_sheets[idx].apply_single(site, stamp, sheets, false, &mut guard)?;
+                merge_part(part, keep, syncs, sp);
+                keep_flags[idx] = keep;
+            }
+            let (part, keep, syncs, sp) = self.apply_single(site, stamp, sheets, false, &mut guard)?;
+            merge_part(part, keep, syncs, sp);
+            let mut idx = 0usize;
+            self.extra_sheets.retain(|_| {
+                let k = keep_flags[idx];
+                idx += 1;
+                k
+            });
+        }
+        Some((combined, keep_any, meta_sync, touched_spilled))
+    }
+
+    fn apply_single(
+        &mut self,
+        site: u32,
+        stamp: &mut EntryStamp,
+        sheets: &mut [Sheet],
+        redo: bool,
+        guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> Option<(Applied, bool, Vec<(usize, crate::sync::SheetMetaKind)>, bool)> {
         let prev_excl_bytes = self.excluded.payload_bytes();
         let mut applied = Applied {
             touched: Vec::new(),
@@ -4238,14 +5841,27 @@ impl CowBatchAction {
             style_only: false,
         };
         let atomic_paste = self.dv.is_some() || self.paste_widths.is_some();
+        let standalone_rich_count = |all_mask: &crate::model::CellJournal,
+                                     rich: &[crate::tx::CellRichDelta]|
+         -> usize {
+            rich.iter()
+                .filter(|rd| !all_mask.contains(&CellRef::new(rd.row, rd.col)))
+                .count()
+        };
         let Some(sheet) = sheets.get(self.sheet) else {
             if atomic_paste { return None; }
-            applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len());
+            applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len())
+                + standalone_rich_count(&self.all_mask, &self.cell_rich);
+            self.excluded = self.all_mask.clone();
+            self.cell_rich.clear();
             return Some((applied, false, Vec::new(), false));
         };
         if !self.from_snapshots && self.snapshot_identity != 0 && sheet.identity != self.snapshot_identity {
             if atomic_paste { return None; }
-            applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len());
+            applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len())
+                + standalone_rich_count(&self.all_mask, &self.cell_rich);
+            self.excluded = self.all_mask.clone();
+            self.cell_rich.clear();
             return Some((applied, false, Vec::new(), false));
         }
         if self.dv.as_ref().is_some_and(|dv| !dv.matches(sheet, redo))
@@ -4543,6 +6159,16 @@ impl CowBatchAction {
         let has_styles_in_batch = !self.style_mask.is_empty();
         let has_excl = !self.excluded.is_empty();
         let has_rich_conflicts = !rich_conflicts.is_empty();
+        let has_inherited = !self.inherited_before.is_empty();
+        let rich_by_coord: std::collections::HashMap<(u32, u32), usize> = if self.cell_rich.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            self.cell_rich
+                .iter()
+                .enumerate()
+                .map(|(idx, rd)| ((rd.row, rd.col), idx))
+                .collect()
+        };
         for (&(pi, col), &all_bits) in self.all_mask.page_masks() {
             let excl_bits = if has_excl {
                 self.excluded
@@ -4596,7 +6222,8 @@ impl CowBatchAction {
                     let has_cell = (cell_bits[w] & bit) != 0;
                     let has_style = (style_bits[w] & bit) != 0;
                     let live_is_spill = has_any_spill && sheet.spilled.contains(&k);
-                    let exp_is_spill = self.from_snapshots && expected_spilled.contains(&k);
+                    let exp_is_spill = expected_spilled.contains(&k);
+                    let tgt_is_spill = target_spilled.contains(&k);
                     let raw_cur_view = sheet_slab.and_then(|s| s.get_view(ro));
                     let exp_view = has_cell.then(|| exp_slab.and_then(|s| s.get_view(ro))).flatten();
                     let ok_cell = if !has_cell {
@@ -4625,28 +6252,37 @@ impl CowBatchAction {
                         live_is_spill
                             && !sheet.rich.contains_key(&(row, col))
                             && (has_style || sheet.style_of(row, col) == exp_style)
-                            && same_input_views(raw_cur_view, exp_view)
-                    } else if live_is_spill {
-                        let exp_is_blank = exp_view.is_none_or(|v| v.is_blank());
-                        let exp_style = if let Some(&s) = self.spill_styles.get(&k) {
-                            s
-                        } else if has_style || !self.from_snapshots {
-                            effective_snapshot_style(
-                                exp_styles,
-                                exp_row_styles,
-                                exp_col_styles,
-                                row,
-                                col,
-                            )
-                        } else {
-                            sheet.style_of(row, col)
-                        };
-                        exp_is_blank
-                            && !sheet.rich.contains_key(&(row, col))
-                            && sheet.style_of(row, col) == exp_style
+                            && ((!self.from_snapshots && exp_view.is_none_or(|v| v.is_blank()))
+                                || same_input_views(raw_cur_view, exp_view))
                             && (!track_any_dynamic
                                 || !tracks_declaration(&k)
-                                || !expected_dynamic.contains(&k))
+                                || sheet.is_declared_dynamic_formula(row, col)
+                                    == expected_dynamic.contains(&k))
+                    } else if live_is_spill {
+                        if !self.from_snapshots && tgt_is_spill {
+                            false
+                        } else {
+                            let exp_is_blank = exp_view.is_none_or(|v| v.is_blank());
+                            let exp_style = if let Some(&s) = self.spill_styles.get(&k) {
+                                s
+                            } else if has_style || !self.from_snapshots {
+                                effective_snapshot_style(
+                                    exp_styles,
+                                    exp_row_styles,
+                                    exp_col_styles,
+                                    row,
+                                    col,
+                                )
+                            } else {
+                                sheet.style_of(row, col)
+                            };
+                            exp_is_blank
+                                && !sheet.rich.contains_key(&(row, col))
+                                && sheet.style_of(row, col) == exp_style
+                                && (!track_any_dynamic
+                                    || !tracks_declaration(&k)
+                                    || !expected_dynamic.contains(&k))
+                        }
                     } else {
                         same_input_views(raw_cur_view, exp_view)
                             && (!track_any_dynamic
@@ -4662,13 +6298,34 @@ impl CowBatchAction {
                             row,
                             col,
                         );
+                        let inherited_ok = !has_inherited
+                            || !self.inherited_before.contains(&k)
+                            || (sheet.explicit_style_of(row, col).is_none() == redo);
                         sheet.style_of(row, col) == expected_st
+                            && inherited_ok
                             && (!restore_explicit
                                 || sheet.explicit_style_of(row, col) == exp_styles.get(&k).copied())
                     };
+                    let cell_rich_ok = rich_by_coord.is_empty()
+                        || rich_by_coord.get(&(row, col)).is_none_or(|&ri| {
+                            let rd = &self.cell_rich[ri];
+                            let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+                            if sheet.rich.get(&(row, col)) != expected_runs.as_ref() {
+                                return false;
+                            }
+                            if !has_cell {
+                                let expected_cell = if redo { &rd.before_cell } else { &rd.after_cell };
+                                let cur_cell = sheet.authored_input(row, col);
+                                if !cur_cell.as_deref().unwrap_or(&blank).same_input(expected_cell) {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
                     let cur_view_for_guard = if live_is_spill { None } else { raw_cur_view };
                     let guard_ok = if !ok_cell
                         || !ok_style
+                        || !cell_rich_ok
                         || (has_rich_conflicts && rich_conflicts.contains(&(self.sheet, (row, col))))
                     {
                         false
@@ -4850,6 +6507,7 @@ impl CowBatchAction {
             && expected_spilled.is_empty()
             && target_spilled.is_empty()
             && sheet.rich.is_empty()
+            && self.cell_rich.is_empty()
             && sheet.declared_dynamic_formulas.is_empty()
             && expected_dynamic.is_empty()
             && target_dynamic.is_empty()
@@ -5051,20 +6709,32 @@ impl CowBatchAction {
             applied.touched.reserve(accepted.len());
             for (k, has_cell, has_style) in accepted {
                 if has_cell && !bulk_cells_applied {
-                    let restore_spilled = if self.from_snapshots {
-                        let exp_sp = expected_spilled.contains(&k);
-                        let tgt_sp = target_spilled.contains(&k);
-                        (exp_sp != tgt_sp).then_some(tgt_sp)
-                    } else if redo && sheet.spilled.contains(&k) {
+                    let exp_sp = expected_spilled.contains(&k);
+                    let tgt_sp = target_spilled.contains(&k);
+                    let restore_spilled = if exp_sp != tgt_sp {
+                        Some(tgt_sp)
+                    } else if !self.from_snapshots && redo && sheet.spilled.contains(&k) {
                         Some(false)
                     } else {
                         None
                     };
-                    let cell = tgt_cells
-                        .get(k.row, k.col)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_default();
-                    sheet.restore_cell_from_history(k.row, k.col, Some(cell), restore_spilled);
+                    let cell = if !self.from_snapshots
+                        && restore_spilled == Some(true)
+                        && same_input_views(
+                            exp_cells.get_view(k.row, k.col),
+                            tgt_cells.get_view(k.row, k.col),
+                        )
+                    {
+                        None
+                    } else {
+                        Some(
+                            tgt_cells
+                                .get(k.row, k.col)
+                                .map(|c| c.into_owned())
+                                .unwrap_or_default(),
+                        )
+                    };
+                    sheet.restore_cell_from_history(k.row, k.col, cell, restore_spilled);
                 }
                 if has_cell && track_any_dynamic && tracks_declaration(&k) {
                     sheet.set_dynamic_formula_declaration(k.row, k.col, target_dynamic.contains(&k));
@@ -5086,14 +6756,18 @@ impl CowBatchAction {
                             }
                         }
                     } else if !can_fast_styles {
-                        let tgt_st = effective_snapshot_style(
-                            tgt_styles,
-                            tgt_row_styles,
-                            tgt_col_styles,
-                            k.row,
-                            k.col,
-                        );
-                        sheet.set_style(k.row, k.col, tgt_st);
+                        if !redo && has_inherited && self.inherited_before.contains(&k) {
+                            sheet.set_explicit_style(k.row, k.col, None);
+                        } else {
+                            let tgt_st = effective_snapshot_style(
+                                tgt_styles,
+                                tgt_row_styles,
+                                tgt_col_styles,
+                                k.row,
+                                k.col,
+                            );
+                            sheet.set_style(k.row, k.col, tgt_st);
+                        }
                     }
                     applied.style_changes.push((self.sheet, k.row, k.col));
                 }
@@ -5117,6 +6791,63 @@ impl CowBatchAction {
         if let Some(dv) = &self.dv {
             dv.apply(sheet, redo);
         }
+        if !self.cell_rich.is_empty() {
+            let mut excluded_rich = std::collections::HashSet::new();
+            let mut rich_changed = false;
+            let mut standalone_touched = 0usize;
+            for (ri, rd) in self.cell_rich.iter().enumerate() {
+                let (r, c) = (rd.row, rd.col);
+                let k = CellRef::new(r, c);
+                if self.excluded.contains(&k) {
+                    excluded_rich.insert(ri);
+                    continue;
+                }
+                if !self.all_mask.contains(&k) {
+                    let cur_cell = sheet.authored_input(r, c);
+                    let cur_cell = cur_cell.as_deref().unwrap_or(&blank);
+                    let expected_cell = if redo { &rd.before_cell } else { &rd.after_cell };
+                    let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+                    if !cur_cell.same_input(expected_cell)
+                        || sheet.rich.get(&(r, c)) != expected_runs.as_ref()
+                        || !guard(self.sheet, r, c, cur_cell)
+                    {
+                        excluded_rich.insert(ri);
+                        applied.skipped += 1;
+                        continue;
+                    }
+                    applied.touched.push((self.sheet, r, c));
+                    standalone_touched += 1;
+                }
+                let target_runs = if redo { &rd.after_runs } else { &rd.before_runs };
+                let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+                match target_runs {
+                    Some(runs) if !runs.is_empty() => {
+                        if sheet.rich.get(&(r, c)) != Some(runs) {
+                            sheet.rich.insert((r, c), runs.clone());
+                            rich_changed = true;
+                        }
+                    }
+                    _ => {
+                        if sheet.rich.remove(&(r, c)).is_some() || expected_runs.is_some() {
+                            rich_changed = true;
+                        }
+                    }
+                }
+            }
+            if rich_changed {
+                sheet.rich_dirty = true;
+                sheet.bump_display_style_revision();
+            }
+            applied.total_touched += standalone_touched;
+            if !excluded_rich.is_empty() {
+                let mut i = 0usize;
+                self.cell_rich.retain(|_| {
+                    let keep_item = !excluded_rich.contains(&i);
+                    i += 1;
+                    keep_item
+                });
+            }
+        }
         let mut meta_sync = if let Some(ref mut note_edit) = self.notes {
             // Coordinates already rejected by the cell/style CAS cannot have
             // their text runs reapplied independently or again on redo.
@@ -5133,7 +6864,7 @@ impl CowBatchAction {
             Vec::new()
         };
         if let Some(widths) = &mut self.paste_widths {
-            meta_sync.extend(widths.apply_with_guard(sheets, redo, &mut guard).0);
+            meta_sync.extend(widths.apply_with_guard(sheets, redo, guard).0);
         }
         applied.style_only = accepted_cell_count == 0
             && !touched_spilled
@@ -5141,6 +6872,7 @@ impl CowBatchAction {
             && self.merges.is_none()
             && self.refresh_sizes.is_none()
             && self.notes.is_none()
+            && self.cell_rich.is_empty()
             && self.dv.is_none()
             && self.paste_widths.is_none();
         applied.refresh_sizes = self
@@ -5158,8 +6890,256 @@ impl CowBatchAction {
             || self.dv.is_some()
             || self.paste_widths.is_some()
             || self.notes.as_ref().is_some_and(|notes| !notes.is_empty())
+            || !self.cell_rich.is_empty()
             || self.refresh_sizes.is_some();
         Some((applied, keep, meta_sync, touched_spilled))
+    }
+
+    fn iter_sheets(&self) -> impl Iterator<Item = &CowBatchAction> {
+        std::iter::once(self).chain(&self.extra_sheets)
+    }
+
+    /// Atomic pre-check for DISPIMG-owning CoW batches (matching `Entry::image_replay_matches`
+    /// on `TxDelta::CellBatch`).
+    fn matches_image_replay(
+        &self,
+        wb: &Workbook,
+        redo: bool,
+        guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> bool {
+        let blank = Cell::default();
+        for batch in self.iter_sheets() {
+            let Some(sh) = wb.sheets.get(batch.sheet) else {
+                return false;
+            };
+            if !batch.from_snapshots && batch.snapshot_identity != 0 && sh.identity != batch.snapshot_identity {
+                return false;
+            }
+            let (exp_cells, exp_styles, exp_row_styles, exp_col_styles, expected_dynamic, expected_spilled, target_spilled) =
+                if redo {
+                    (
+                        &batch.before_cells,
+                        &batch.before_styles,
+                        &batch.before_row_styles,
+                        &batch.before_col_styles,
+                        &batch.before_dynamic,
+                        &batch.before_spilled,
+                        &batch.after_spilled,
+                    )
+                } else {
+                    (
+                        &batch.after_cells,
+                        &batch.after_styles,
+                        &batch.after_row_styles,
+                        &batch.after_col_styles,
+                        &batch.after_dynamic,
+                        &batch.after_spilled,
+                        &batch.before_spilled,
+                    )
+                };
+            let track_any_dynamic = batch.from_snapshots
+                || !expected_dynamic.is_empty()
+                || !batch.before_dynamic.is_empty()
+                || !batch.after_dynamic.is_empty();
+            let has_inherited = !batch.inherited_before.is_empty();
+            for (&(pi, col), &all_bits) in batch.all_mask.page_masks() {
+                let excl_bits = batch
+                    .excluded
+                    .page_masks()
+                    .get(&(pi, col))
+                    .copied()
+                    .unwrap_or([0; 4]);
+                let active = [
+                    all_bits[0] & !excl_bits[0],
+                    all_bits[1] & !excl_bits[1],
+                    all_bits[2] & !excl_bits[2],
+                    all_bits[3] & !excl_bits[3],
+                ];
+                if active == [0; 4] {
+                    continue;
+                }
+                let cell_bits = batch.cell_mask.page_masks().get(&(pi, col)).copied().unwrap_or([0; 4]);
+                let style_bits = batch.style_mask.page_masks().get(&(pi, col)).copied().unwrap_or([0; 4]);
+                let sheet_slab = sh.cells().page(pi).and_then(|p| p.cols.get(col));
+                let exp_slab = exp_cells.page(pi).and_then(|p| p.cols.get(col));
+                let base = pi * crate::store::PAGE_ROWS;
+                for w in 0..4usize {
+                    let mut bits = active[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        let bit = 1u64 << tz;
+                        let ro = (w as u32) * 64 + tz;
+                        let row = base + ro;
+                        let k = CellRef::new(row, col);
+                        let has_cell = (cell_bits[w] & bit) != 0;
+                        let has_style = (style_bits[w] & bit) != 0;
+                        let spill = batch.before_spilled.contains(&k);
+                        if spill && sh.spilled.contains(&k) != redo {
+                            return false;
+                        }
+                        if has_style
+                            && has_inherited
+                            && batch.inherited_before.contains(&k)
+                            && sh.explicit_style_of(row, col).is_none() != redo
+                        {
+                            return false;
+                        }
+                        let live_is_spill = sh.spilled.contains(&k);
+                        let exp_is_spill = expected_spilled.contains(&k);
+                        let tgt_is_spill = target_spilled.contains(&k);
+                        let raw_cur_view = sheet_slab.and_then(|s| s.get_view(ro));
+                        let exp_view = has_cell.then(|| exp_slab.and_then(|s| s.get_view(ro))).flatten();
+                        let ok_cell = if !has_cell {
+                            true
+                        } else if exp_is_spill {
+                            let exp_style = batch.spill_styles.get(&k).copied().unwrap_or_else(|| {
+                                effective_snapshot_style(exp_styles, exp_row_styles, exp_col_styles, row, col)
+                            });
+                            live_is_spill
+                                && !sh.rich.contains_key(&(row, col))
+                                && (has_style || sh.style_of(row, col) == exp_style)
+                                && (exp_view.is_none_or(|v| v.is_blank())
+                                    || same_input_views(raw_cur_view, exp_view))
+                        } else if live_is_spill {
+                            !( !batch.from_snapshots && tgt_is_spill )
+                                && exp_view.is_none_or(|v| v.is_blank())
+                                && !sh.rich.contains_key(&(row, col))
+                                && sh.style_of(row, col)
+                                    == batch.spill_styles.get(&k).copied().unwrap_or_else(|| {
+                                        effective_snapshot_style(exp_styles, exp_row_styles, exp_col_styles, row, col)
+                                    })
+                        } else {
+                            same_input_views(raw_cur_view, exp_view)
+                        };
+                        let ok_dyn = !has_cell
+                            || !track_any_dynamic
+                            || !(batch.from_snapshots || batch.before_dynamic.contains(&k) || batch.after_dynamic.contains(&k))
+                            || sh.is_declared_dynamic_formula(row, col) == expected_dynamic.contains(&k);
+                        let ok_style = !has_style
+                            || sh.style_of(row, col)
+                                == effective_snapshot_style(exp_styles, exp_row_styles, exp_col_styles, row, col);
+                        if !ok_cell || !ok_dyn || !ok_style {
+                            return false;
+                        }
+                        let cur_view_for_guard = if live_is_spill { None } else { raw_cur_view };
+                        let ok_guard = match cur_view_for_guard {
+                            None => guard(batch.sheet, row, col, &blank),
+                            Some(v) => {
+                                let cow = v.to_cow();
+                                guard(batch.sheet, row, col, cow.as_ref())
+                            }
+                        };
+                        if !ok_guard {
+                            return false;
+                        }
+                    }
+                }
+            }
+            for rd in &batch.cell_rich {
+                let expected_runs = if redo { &rd.before_runs } else { &rd.after_runs };
+                if sh.rich.get(&(rd.row, rd.col)) != expected_runs.as_ref() {
+                    return false;
+                }
+                let k = CellRef::new(rd.row, rd.col);
+                if !batch.all_mask.contains(&k) {
+                    let expected_cell = if redo { &rd.before_cell } else { &rd.after_cell };
+                    let cur = sh.authored_input(rd.row, rd.col);
+                    let cur = cur.as_deref().unwrap_or(&blank);
+                    if !cur.same_input(expected_cell) || !guard(batch.sheet, rd.row, rd.col, cur) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Replay a CoW batch forward onto a draft workbook for `pending_local_image_redo`
+    /// and resolve the unique destination sheet carrying `DISPIMG(` formulas.
+    fn replay_onto_draft_for_image_redo(&self, draft: &mut Workbook) -> Result<usize, &'static str> {
+        let mut destination: Option<usize> = None;
+        for batch in self.iter_sheets() {
+            let Some(sh) = draft.sheets.get_mut(batch.sheet) else {
+                return Err("图片历史记录不完整");
+            };
+            let mut has_dispimg = false;
+            for (&(pi, col), &all_bits) in batch.all_mask.page_masks() {
+                let excl_bits = batch
+                    .excluded
+                    .page_masks()
+                    .get(&(pi, col))
+                    .copied()
+                    .unwrap_or([0; 4]);
+                let active = [
+                    all_bits[0] & !excl_bits[0],
+                    all_bits[1] & !excl_bits[1],
+                    all_bits[2] & !excl_bits[2],
+                    all_bits[3] & !excl_bits[3],
+                ];
+                if active == [0; 4] {
+                    continue;
+                }
+                let cell_bits = batch.cell_mask.page_masks().get(&(pi, col)).copied().unwrap_or([0; 4]);
+                let style_bits = batch.style_mask.page_masks().get(&(pi, col)).copied().unwrap_or([0; 4]);
+                let base = pi * crate::store::PAGE_ROWS;
+                for w in 0..4usize {
+                    let mut bits = active[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        let bit = 1u64 << tz;
+                        let ro = (w as u32) * 64 + tz;
+                        let row = base + ro;
+                        let k = CellRef::new(row, col);
+                        if (cell_bits[w] & bit) != 0 {
+                            let cell = batch
+                                .after_cells
+                                .get(row, col)
+                                .map(|c| c.into_owned())
+                                .unwrap_or_default();
+                            if cell.formula.as_deref().is_some_and(|f| f.contains("DISPIMG(")) {
+                                has_dispimg = true;
+                            }
+                            let restore_spilled = batch.before_spilled.contains(&k).then_some(false);
+                            sh.restore_cell_from_history(row, col, Some(cell), restore_spilled);
+                            if batch.before_dynamic.contains(&k) || batch.after_dynamic.contains(&k) {
+                                sh.set_dynamic_formula_declaration(row, col, batch.after_dynamic.contains(&k));
+                            }
+                        }
+                        if (style_bits[w] & bit) != 0 {
+                            let st = effective_snapshot_style(
+                                &batch.after_styles,
+                                &batch.after_row_styles,
+                                &batch.after_col_styles,
+                                row,
+                                col,
+                            );
+                            sh.set_style(row, col, st);
+                        }
+                    }
+                }
+            }
+            for rd in &batch.cell_rich {
+                match &rd.after_runs {
+                    Some(runs) if !runs.is_empty() => {
+                        sh.rich.insert((rd.row, rd.col), runs.clone());
+                    }
+                    _ => {
+                        sh.rich.remove(&(rd.row, rd.col));
+                    }
+                }
+            }
+            if has_dispimg {
+                if let Some(prev) = destination
+                    && prev != batch.sheet
+                {
+                    return Err("协作模式无法一次重做多个工作表中的嵌入图片，原修改已保留");
+                }
+                destination = Some(batch.sheet);
+            }
+        }
+        destination.ok_or("图片历史记录不完整")
     }
 }
 
@@ -6859,7 +8839,32 @@ impl UndoStack {
         if commit.by_site == 0 {
             commit.by_site = self.site;
         }
-        // Release Vec doubling slack immediately on large transaction payloads.
+        if let crate::tx::TxDelta::CellBatch {
+            ref deltas,
+            ref sheet_ids,
+            ref rich,
+            ref overwritten_spills,
+            ref inherited_before,
+        } = commit.delta
+            && deltas.len() > COW_BATCH_THRESHOLD
+            && let Some((cow, cow_bytes)) = CowBatchAction::from_tx_cell_batch(
+                deltas,
+                sheet_ids,
+                rich,
+                overwritten_spills,
+                inherited_before,
+                commit.label.clone(),
+                commit.focus,
+                commit.by_site,
+            )
+        {
+            let stamp = next_entry(cow_bytes);
+            let id = stamp.id;
+            self.push_done(Entry::CowBatch(stamp, Box::new(cow)));
+            self.trim_history(HISTORY_PAYLOAD_BUDGET);
+            return id;
+        }
+        // Release Vec doubling slack immediately on retained transaction payloads.
         match &mut commit.delta {
             crate::tx::TxDelta::Pivot(edit) => {
                 edit.deltas.shrink_to_fit();
@@ -6892,46 +8897,6 @@ impl UndoStack {
             self.trim_history(HISTORY_PAYLOAD_BUDGET);
             return id;
         }
-        if let crate::tx::TxDelta::CellBatch {
-            ref deltas,
-            ref sheet_ids,
-            ref rich,
-            ref overwritten_spills,
-            ref inherited_before,
-        } = commit.delta
-            && deltas.len() > COW_BATCH_THRESHOLD
-            && rich.is_empty()
-            && overwritten_spills.is_empty()
-            && inherited_before.is_empty()
-            && !deltas
-                .iter()
-                .any(|d| d.after.formula.as_deref().is_some_and(|f| f.contains("DISPIMG(")))
-        {
-            let first_sheet = deltas[0].sheet;
-            let expected_sid = if sheet_ids.is_empty() {
-                Some(0)
-            } else if sheet_ids.len() == 1 && sheet_ids[0].0 == first_sheet {
-                Some(sheet_ids[0].1)
-            } else {
-                None
-            };
-            if let Some(sid) = expected_sid
-                && let Some((cow, cow_bytes)) = CowBatchAction::from_cell_deltas(
-                    deltas,
-                    commit.label.clone(),
-                    commit.focus,
-                    commit.by_site,
-                    sid,
-                    None,
-                )
-            {
-                let stamp = next_entry(cow_bytes);
-                let id = stamp.id;
-                self.push_done(Entry::CowBatch(stamp, Box::new(cow)));
-                self.trim_history(HISTORY_PAYLOAD_BUDGET);
-                return id;
-            }
-        }
         let bytes = self.tx_delta_bytes(&commit.delta);
         if let crate::tx::TxDelta::Structure(history) = &commit.delta {
             self.pending_compaction |= history.is_pending();
@@ -6959,44 +8924,34 @@ impl UndoStack {
         use crate::tx::{SheetTabChange, TxDelta};
         match delta {
             TxDelta::SparseShift { deltas, .. } => {
-                deltas.capacity() * std::mem::size_of::<CellDelta>()
-                    + deltas
-                        .iter()
-                        .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
-                        .sum::<usize>()
+                let mut arcs = ArcHeapCounter::default();
+                for d in deltas {
+                    arcs.add_cell_pair(&d.before, &d.after);
+                }
+                deltas.capacity() * std::mem::size_of::<CellDelta>() + arcs.bytes()
             }
             TxDelta::CellBatch { deltas, rich, overwritten_spills, inherited_before, .. } => {
+                let mut arcs = ArcHeapCounter::default();
+                for d in deltas.iter() {
+                    arcs.add_cell_pair(&d.before, &d.after);
+                }
                 let rich_bytes: usize = rich
                     .iter()
                     .map(|rd| {
-                        let runs_bytes = |opt: &Option<Vec<crate::richtext::RichRun>>| -> usize {
-                            opt.as_ref().map_or(0, |runs| {
-                                runs.capacity() * std::mem::size_of::<crate::richtext::RichRun>()
-                                    + runs.iter().map(|r| r.text.len()).sum::<usize>()
-                            })
-                        };
+                        arcs.add_cell_pair(&rd.before_cell, &rd.after_cell);
                         std::mem::size_of::<crate::tx::CellRichDelta>()
-                            + cell_heap_bytes(&rd.before_cell)
-                            + cell_heap_bytes(&rd.after_cell)
-                            + runs_bytes(&rd.before_runs)
-                            + runs_bytes(&rd.after_runs)
+                            + estimate_rich_runs_opt_bytes(&rd.before_runs)
+                            + estimate_rich_runs_opt_bytes(&rd.after_runs)
                     })
                     .sum();
                 deltas.capacity() * std::mem::size_of::<CellDelta>()
-                    + deltas
-                        .iter()
-                        .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
-                        .sum::<usize>()
+                    + arcs.bytes()
                     + rich_bytes
                     + overwritten_spills.capacity() * size_of::<(usize, u32, u32)>()
                     + inherited_before.iter().map(|(_, mask)| mask.payload_bytes()).sum::<usize>()
             }
             TxDelta::Structure(history) => history.initial_bytes,
-            TxDelta::RoomPatch { patch, .. } => {
-                let mut bytes = CountBytes(0);
-                let _ = serde_json::to_writer(&mut bytes, &**patch);
-                bytes.0
-            }
+            TxDelta::RoomPatch { patch, .. } => estimate_tx_patch_bytes(patch),
             TxDelta::SheetTab { change, .. } => match change {
                 SheetTabChange::Rename {
                     before,
@@ -7037,13 +8992,13 @@ impl UndoStack {
                 512 + b_bytes + a_bytes
             }
             TxDelta::Pivot(edit) => {
+                let mut arcs = ArcHeapCounter::default();
+                for d in &edit.deltas {
+                    arcs.add_cell_pair(&d.before, &d.after);
+                }
                 512
                     + edit.deltas.capacity() * std::mem::size_of::<CellDelta>()
-                    + edit
-                        .deltas
-                        .iter()
-                        .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
-                        .sum::<usize>()
+                    + arcs.bytes()
                     + edit
                         .pivots_before
                         .iter()
@@ -7082,11 +9037,7 @@ impl UndoStack {
                     std::mem::size_of::<(String, Option<usize>, String)>() + n.len() + f.len()
                 })
                 .sum(),
-            TxDelta::Table { patch, .. } => {
-                let mut bytes = CountBytes(0);
-                let _ = serde_json::to_writer(&mut bytes, &**patch);
-                bytes.0
-            }
+            TxDelta::Table { patch, .. } => estimate_table_patch_bytes(patch),
         }
     }
 
@@ -7192,26 +9143,40 @@ impl UndoStack {
     ) -> Option<Result<(u64, crate::cell_shift_patch::ConditionalPastePatch), &'static str>> {
         let entry = self.undone.last()?;
         let images = entry.stamp().added_images.as_deref()?;
-        let Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch {
-            deltas, overwritten_spills, .. }, .. }) = entry else {
+        if !matches!(
+            entry,
+            Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch { .. }, .. })
+                | Entry::CowBatch(_, _)
+        ) {
             return Some(Err("图片历史记录不完整"));
-        };
+        }
         if !entry.image_replay_matches(wb, true, &mut |_, _, _, _| true) {
             return Some(Err("原单元格已发生变化，未重做图片"));
         }
         let mut draft = wb.clone();
         entry.stamp().replay_image(&mut draft, true);
-        let mut style_changes = Vec::new();
-        for d in deltas.iter() {
-            let spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
-            d.replay_with_spill(draft.sheet_mut(d.sheet), true, spill.then_some(false), false, &mut style_changes);
-        }
-        let mut sheets = deltas.iter().filter(|d| d.after.formula.as_deref()
-            .is_some_and(|f| f.contains("DISPIMG("))).map(|d| d.sheet);
-        let Some(destination) = sheets.next() else { return Some(Err("图片历史记录不完整")) };
-        if sheets.any(|si| si != destination) {
-            return Some(Err("协作模式无法一次重做多个工作表中的嵌入图片，原修改已保留"));
-        }
+        let destination = match entry {
+            Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch {
+                deltas, overwritten_spills, .. }, .. }) => {
+                let mut style_changes = Vec::new();
+                for d in deltas.iter() {
+                    let spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
+                    d.replay_with_spill(draft.sheet_mut(d.sheet), true, spill.then_some(false), false, &mut style_changes);
+                }
+                let mut sheets = deltas.iter().filter(|d| d.after.formula.as_deref()
+                    .is_some_and(|f| f.contains("DISPIMG("))).map(|d| d.sheet);
+                let Some(dest) = sheets.next() else { return Some(Err("图片历史记录不完整")) };
+                if sheets.any(|si| si != dest) {
+                    return Some(Err("协作模式无法一次重做多个工作表中的嵌入图片，原修改已保留"));
+                }
+                dest
+            }
+            Entry::CowBatch(_, batch) => match batch.replay_onto_draft_for_image_redo(&mut draft) {
+                Ok(dest) => dest,
+                Err(msg) => return Some(Err(msg)),
+            },
+            _ => unreachable!(),
+        };
         let patch = crate::cell_shift_patch::ConditionalPastePatch::between(wb, &draft, destination, false, false);
         Some(match patch {
             Some(p) if {
@@ -7231,6 +9196,7 @@ impl UndoStack {
         self.push_room_tx_patch(transaction,patch,wb);
         if let Some(accepted) = self.done.last_mut() { accepted.stamp_mut().id = entry; }
         self.undone=future;
+        self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
         true
     }
 
@@ -7275,6 +9241,7 @@ impl UndoStack {
     ) -> bool {
         let Some(Entry::CowBatch(stamp, action)) = self.done.last_mut() else { return false };
         if stamp.id != entry_id || action.sheet != sheet || !action.from_snapshots
+            || !action.extra_sheets.is_empty()
             || action.paste_widths.is_some() || !action.excluded.is_empty() || widths.is_empty()
         {
             return false;
@@ -7320,8 +9287,9 @@ impl UndoStack {
                     None => action.notes = Some(edit),
                 }
             }
-            _ => {}
+            _ => return,
         }
+        self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
     }
 
     /// Register the binding in the same history entry as its imported cells.
@@ -7467,13 +9435,15 @@ impl UndoStack {
     fn trim_history(&mut self, budget: usize) {
         self.undone.clear();
         self.settle_compaction(false);
-        self.trim_done(budget);
+        self.enforce_budget(budget, BudgetAnchor::DoneTop);
     }
 
     /// The worker releases the raw snapshots as soon as compression finishes.
     /// Apply its exact retained size to the existing history position on the UI thread.
     pub fn poll_compaction(&mut self) -> bool {
-        if self.settle_compaction(false) { self.trim_done(HISTORY_PAYLOAD_BUDGET); }
+        if self.settle_compaction(false) {
+            self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
+        }
         self.pending_compaction
     }
 
@@ -7497,19 +9467,103 @@ impl UndoStack {
 
     fn settle_before_replay(&mut self) {
         // Complete accounting before moving entries across the undo/redo boundary.
-        if self.settle_compaction(true) { self.trim_done(HISTORY_PAYLOAD_BUDGET); }
+        if self.settle_compaction(true) {
+            self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
+        }
     }
 
-    fn trim_done(&mut self, budget: usize) {
+    /// Total accounted retained payload bytes across both `done` (undo) and `undone` (redo) stacks.
+    pub fn total_payload_bytes(&self) -> usize {
+        self.done
+            .iter()
+            .chain(&self.undone)
+            .fold(0usize, |acc, e| acc.saturating_add(e.stamp().payload_bytes))
+    }
+
+    /// Enforce entry-count `limit` and combined `done_bytes + undone_bytes <= budget`.
+    /// Evicts oldest `done[0]` / furthest `undone[0]` first while preserving both active
+    /// stack tops (`done.last()` / `undone.last()`) whenever possible, and always retains
+    /// the single active `anchor` entry even if that one operation exceeds `budget`.
+    fn enforce_budget(&mut self, budget: usize, anchor: BudgetAnchor) {
         let limit = if self.limit == 0 { 200 } else { self.limit };
-        let mut keep = 0;
-        let mut bytes = 0usize;
-        for entry in self.done.iter().rev().take(limit) {
-            bytes = bytes.saturating_add(entry.stamp().payload_bytes);
-            if keep > 0 && bytes > budget { break; }
-            keep += 1;
+        if self.done.len() > limit {
+            self.done.drain(..self.done.len() - limit);
         }
-        self.done.drain(..self.done.len() - keep);
+        if self.undone.len() > limit {
+            self.undone.drain(..self.undone.len() - limit);
+        }
+        let mut total: u128 = self
+            .done
+            .iter()
+            .chain(&self.undone)
+            .map(|e| u128::from(e.stamp().payload_bytes as u64))
+            .sum();
+        let cap = u128::from(budget as u64);
+        if total <= cap {
+            return;
+        }
+        let mut drop_done = 0usize;
+        let mut drop_undone = 0usize;
+        while total > cap {
+            let done_rem = self.done.len() - drop_done;
+            let undone_rem = self.undone.len() - drop_undone;
+            match anchor {
+                BudgetAnchor::DoneTop => {
+                    if undone_rem > 1 {
+                        total -= u128::from(self.undone[drop_undone].stamp().payload_bytes as u64);
+                        drop_undone += 1;
+                    } else if done_rem > 1 {
+                        total -= u128::from(self.done[drop_done].stamp().payload_bytes as u64);
+                        drop_done += 1;
+                    } else if done_rem == 1 && undone_rem == 1 {
+                        drop_undone += 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                BudgetAnchor::UndoneTop => {
+                    if done_rem > 1 {
+                        total -= u128::from(self.done[drop_done].stamp().payload_bytes as u64);
+                        drop_done += 1;
+                    } else if undone_rem > 1 {
+                        total -= u128::from(self.undone[drop_undone].stamp().payload_bytes as u64);
+                        drop_undone += 1;
+                    } else if done_rem == 1 && undone_rem == 1 {
+                        drop_done += 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if drop_done > 0 {
+            self.done.drain(..drop_done);
+        }
+        if drop_undone > 0 {
+            self.undone.drain(..drop_undone);
+        }
+    }
+
+    fn commit_undo_entry(&mut self, entry: Option<Entry>) {
+        let anchor = if let Some(e) = entry {
+            self.push_undone(e);
+            BudgetAnchor::UndoneTop
+        } else {
+            BudgetAnchor::DoneTop
+        };
+        self.enforce_budget(HISTORY_PAYLOAD_BUDGET, anchor);
+    }
+
+    fn commit_redo_entry(&mut self, entry: Option<Entry>) {
+        let anchor = if let Some(e) = entry {
+            self.push_done(e);
+            BudgetAnchor::DoneTop
+        } else {
+            BudgetAnchor::UndoneTop
+        };
+        self.enforce_budget(HISTORY_PAYLOAD_BUDGET, anchor);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -7532,11 +9586,15 @@ impl UndoStack {
         let Entry::CowBatch(_, action) = self.done.last()? else {
             return None;
         };
-        if action.cell_mask.len() > max_keys {
+        let total: usize = action.iter_sheets().map(|part| part.cell_mask.len()).sum();
+        if total > max_keys {
             return None;
         }
-        let mut keys = Vec::with_capacity(action.cell_mask.len());
-        keys.extend(action.cell_mask.iter().map(|k| (action.sheet, k.row, k.col)));
+        let mut keys = Vec::with_capacity(total);
+        for part in action.iter_sheets() {
+            let si = part.sheet;
+            keys.extend(part.cell_mask.iter().map(|k| (si, k.row, k.col)));
+        }
         Some(keys)
     }
 
@@ -7570,13 +9628,14 @@ impl UndoStack {
             return;
         }
         if let Some(Entry::Cells(stamp, action, _, _, _)) = self.done.last_mut() {
-            let add_bytes: usize = extra.len() * std::mem::size_of::<CellDelta>()
-                + extra
-                    .iter()
-                    .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
-                    .sum::<usize>();
-            stamp.payload_bytes += add_bytes;
+            let mut arcs = ArcHeapCounter::default();
+            for d in &extra {
+                arcs.add_cell_pair(&d.before, &d.after);
+            }
+            let add_bytes = extra.len() * std::mem::size_of::<CellDelta>() + arcs.bytes();
+            stamp.payload_bytes = stamp.payload_bytes.saturating_add(add_bytes);
             action.deltas.extend(extra);
+            self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
         }
     }
 
@@ -7610,8 +9669,18 @@ impl UndoStack {
             Entry::CowBatch(_, a) if a.permutation.is_none() && a.merges.is_none()
                 && a.notes.is_none() && a.dv.is_none() && a.cf.is_none() => {
                 // Keep page bitmaps shared even for a million-cell format action.
-                result.styles.insert(a.sheet, a.style_mask.clone());
-                result.inputs = a.cell_mask.clone();
+                for part in a.iter_sheets() {
+                    if !part.style_mask.is_empty() {
+                        result.styles.insert(part.sheet, part.style_mask.clone());
+                    }
+                    if !part.cell_mask.is_empty() || !part.cell_rich.is_empty() {
+                        let mut inputs = part.cell_mask.clone();
+                        for rd in &part.cell_rich {
+                            inputs.insert(CellRef::new(rd.row, rd.col));
+                        }
+                        result.inputs.insert(part.sheet, inputs);
+                    }
+                }
                 return result;
             }
             _ => return result,
@@ -7849,6 +9918,10 @@ impl UndoStack {
         Self::inflate_top_pivot_in(from);
         Self::compact_top_pivot_in(to);
         to.push(popped);
+        self.enforce_budget(
+            HISTORY_PAYLOAD_BUDGET,
+            if redo { BudgetAnchor::DoneTop } else { BudgetAnchor::UndoneTop },
+        );
         true
     }
 
@@ -7928,6 +10001,7 @@ impl UndoStack {
         let wanted: HashSet<_> = ids.iter().copied().collect();
         self.done[first..].sort_by_key(|entry| wanted.contains(&entry.id()));
         Self::inflate_top_pivot_in(&mut self.done);
+        self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
         true
     }
 
@@ -7944,12 +10018,18 @@ impl UndoStack {
     }
 
     pub fn reject_sort(&mut self, first_ts: u64) {
+        let mut modified = false;
         for stack in [&mut self.done,&mut self.undone] {
             if let Some(i) = stack.iter().position(|e| e.stamp().sort_created == Some(first_ts)) {
                 stack.remove(i);
                 Self::inflate_top_pivot_in(stack);
-                return;
+                modified = true;
+                break;
             }
+        }
+        if modified {
+            self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
+            return;
         }
         for redo in [false,true] {
             let (from,to) = if redo { (&mut self.done,&mut self.undone) } else { (&mut self.undone,&mut self.done) };
@@ -7963,6 +10043,7 @@ impl UndoStack {
                 }
                 to.insert(at,entry);
                 Self::inflate_top_pivot_in(to);
+                self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
                 return;
             }
         }
@@ -7976,7 +10057,7 @@ impl UndoStack {
                 *slot = Some(order);
                 self.trim_history(HISTORY_PAYLOAD_BUDGET);
             }
-            Some(Entry::CowBatch(stamp, action)) => {
+            Some(Entry::CowBatch(stamp, action)) if action.extra_sheets.is_empty() => {
                 stamp.payload_bytes += order.2.capacity() * size_of::<u32>();
                 action.permutation = Some(order);
                 self.trim_history(HISTORY_PAYLOAD_BUDGET);
@@ -8299,7 +10380,7 @@ impl UndoStack {
             let (applied, needs_recalc) = action.apply_workbook(wb, false, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             let popped = self.pop_done()?;
-            self.push_undone(popped);
+            self.commit_undo_entry(Some(popped));
             return Some(applied);
         }
         if !self.undo_is_structure() {
@@ -8369,14 +10450,14 @@ impl UndoStack {
         if let Some(Entry::ChartDiff(_, diff)) = self.done.last() {
             let applied = diff.apply(wb, false);
             let popped = self.pop_done()?;
-            self.push_undone(popped);
+            self.commit_undo_entry(Some(popped));
             return Some(applied);
         }
         if let Some(Entry::Tx(_, action)) = self.done.last_mut() {
             let (applied, needs_recalc) = action.apply_workbook(wb, false, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             let popped = self.pop_done()?;
-            self.push_undone(popped);
+            self.commit_undo_entry(Some(popped));
             return Some(applied);
         }
         None
@@ -8417,7 +10498,7 @@ impl UndoStack {
             let (applied, needs_recalc) = action.apply_workbook(wb, true, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             let popped = self.pop_undone()?;
-            self.push_done(popped);
+            self.commit_redo_entry(Some(popped));
             return Some(applied);
         }
         if !self.redo_is_structure() {
@@ -8487,14 +10568,14 @@ impl UndoStack {
         if let Some(Entry::ChartDiff(_, diff)) = self.undone.last() {
             let applied = diff.apply(wb, true);
             let popped = self.pop_undone()?;
-            self.push_done(popped);
+            self.commit_redo_entry(Some(popped));
             return Some(applied);
         }
         if let Some(Entry::Tx(_, action)) = self.undone.last_mut() {
             let (applied, needs_recalc) = action.apply_workbook(wb, true, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             let popped = self.pop_undone()?;
-            self.push_done(popped);
+            self.commit_redo_entry(Some(popped));
             return Some(applied);
         }
         None
@@ -8539,7 +10620,7 @@ impl UndoStack {
                     let applied = action.apply_sparse_shift(sheets, false, guard)?;
                     if applied.skipped == 0 {
                         let popped = self.pop_done()?;
-                        self.push_undone(popped);
+                        self.commit_undo_entry(Some(popped));
                     }
                     return Some(applied);
                 }
@@ -8556,9 +10637,7 @@ impl UndoStack {
                     if (has_overwritten_spills || touched_spilled) && !applied.touched.is_empty() {
                         self.last_needs_recalc = true;
                     }
-                    if keep {
-                        self.push_undone(entry);
-                    }
+                    self.commit_undo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
                 crate::tx::TxDelta::Meta(edit) => {
@@ -8571,9 +10650,7 @@ impl UndoStack {
                         action.apply_meta(sheets, false, &mut guard)?;
                     self.last_needs_recalc |= needs_recalc;
                     self.last_meta_sync = syncs;
-                    if keep {
-                        self.push_undone(entry);
-                    }
+                    self.commit_undo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
                 _ => return None,
@@ -8582,14 +10659,15 @@ impl UndoStack {
         if let Some(Entry::ShapeDiff(_, diff)) = self.done.last() {
             let applied = diff.apply(sheets, false);
             let entry = self.pop_done()?;
-            self.push_undone(entry);
+            self.commit_undo_entry(Some(entry));
             return Some(applied);
         }
         if let Some(Entry::NumericSort(stamp, action)) = self.done.last_mut() {
             let (applied, meta_sync) = action.apply(site, stamp, sheets, false, guard);
             self.last_meta_sync = meta_sync;
             let entry = self.pop_done()?;
-            if !applied.touched.is_empty() || !self.last_meta_sync.is_empty() { self.push_undone(entry); }
+            let keep = !applied.touched.is_empty() || !self.last_meta_sync.is_empty();
+            self.commit_undo_entry(keep.then_some(entry));
             return Some(applied);
         }
         if let Some(Entry::CowBatch(stamp, action)) = self.done.last_mut() {
@@ -8602,7 +10680,7 @@ impl UndoStack {
             }
             self.last_meta_sync = meta_sync;
             let entry = self.pop_done()?;
-            if keep { self.push_undone(entry); }
+            self.commit_undo_entry(keep.then_some(entry));
             return Some(applied);
         }
         let Entry::Cells(id, mut action, mut permutation, arrays, mut notes) = self.pop_done()? else { unreachable!() };
@@ -8649,7 +10727,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.push_undone(Entry::Cells(id, action, permutation, arrays, notes));
+            self.commit_undo_entry(Some(Entry::Cells(id, action, permutation, arrays, notes)));
             return Some(applied);
         }
         let merged = action.merges.as_ref().map(|edit| {
@@ -8661,6 +10739,7 @@ impl UndoStack {
             let label = action.label.clone();
             let focus = action.focus;
             self.push_done(Entry::Cells(id, action, permutation, arrays, notes));
+            self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
             return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None, style_only: false });
         }
         if let Some(snap) = action.snap_before.clone() {
@@ -8683,7 +10762,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.push_undone(Entry::Cells(id, action, permutation, arrays, notes));
+            self.commit_undo_entry(Some(Entry::Cells(id, action, permutation, arrays, notes)));
             return Some(applied);
         }
         let mut excluded = std::collections::HashSet::new();
@@ -8785,7 +10864,12 @@ impl UndoStack {
             recalc_journal: None,
             style_only,
         };
-        if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.push_undone(Entry::Cells(id, action, permutation, arrays, notes)); }
+        let keep = !action.is_empty()
+            || arrays.is_some()
+            || notes.is_some()
+            || id.move_refs.is_some()
+            || id.link_source.is_some();
+        self.commit_undo_entry(keep.then_some(Entry::Cells(id, action, permutation, arrays, notes)));
         Some(applied)
     }
 
@@ -8827,7 +10911,7 @@ impl UndoStack {
                     let applied = action.apply_sparse_shift(sheets, true, guard)?;
                     if applied.skipped == 0 {
                         let popped = self.pop_undone()?;
-                        self.push_done(popped);
+                        self.commit_redo_entry(Some(popped));
                     }
                     return Some(applied);
                 }
@@ -8844,9 +10928,7 @@ impl UndoStack {
                     if (has_overwritten_spills || touched_spilled) && !applied.touched.is_empty() {
                         self.last_needs_recalc = true;
                     }
-                    if keep {
-                        self.push_done(entry);
-                    }
+                    self.commit_redo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
                 crate::tx::TxDelta::Meta(edit) => {
@@ -8859,9 +10941,7 @@ impl UndoStack {
                         action.apply_meta(sheets, true, &mut guard)?;
                     self.last_needs_recalc |= needs_recalc;
                     self.last_meta_sync = syncs;
-                    if keep {
-                        self.push_done(entry);
-                    }
+                    self.commit_redo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
                 _ => return None,
@@ -8870,14 +10950,15 @@ impl UndoStack {
         if let Some(Entry::ShapeDiff(_, diff)) = self.undone.last() {
             let applied = diff.apply(sheets, true);
             let entry = self.pop_undone()?;
-            self.push_done(entry);
+            self.commit_redo_entry(Some(entry));
             return Some(applied);
         }
         if let Some(Entry::NumericSort(stamp, action)) = self.undone.last_mut() {
             let (applied, meta_sync) = action.apply(site, stamp, sheets, true, guard);
             self.last_meta_sync = meta_sync;
             let entry = self.pop_undone()?;
-            if !applied.touched.is_empty() || !self.last_meta_sync.is_empty() { self.push_done(entry); }
+            let keep = !applied.touched.is_empty() || !self.last_meta_sync.is_empty();
+            self.commit_redo_entry(keep.then_some(entry));
             return Some(applied);
         }
         if let Some(Entry::CowBatch(stamp, action)) = self.undone.last_mut() {
@@ -8890,7 +10971,7 @@ impl UndoStack {
             }
             self.last_meta_sync = meta_sync;
             let entry = self.pop_undone()?;
-            if keep { self.push_done(entry); }
+            self.commit_redo_entry(keep.then_some(entry));
             return Some(applied);
         }
         let Entry::Cells(id, mut action, mut permutation, arrays, mut notes) = self.pop_undone()? else { unreachable!() };
@@ -8937,7 +11018,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.push_done(Entry::Cells(id, action, permutation, arrays, notes));
+            self.commit_redo_entry(Some(Entry::Cells(id, action, permutation, arrays, notes)));
             return Some(applied);
         }
         let merged = action.merges.as_ref().map(|edit| {
@@ -8949,6 +11030,7 @@ impl UndoStack {
             let label = action.label.clone();
             let focus = action.focus;
             self.push_undone(Entry::Cells(id, action, permutation, arrays, notes));
+            self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::UndoneTop);
             return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None, style_only: false });
         }
         if let Some(snap) = action.snap_after.clone() {
@@ -8971,7 +11053,7 @@ impl UndoStack {
                 recalc_journal: None,
                 style_only: false,
             };
-            self.push_done(Entry::Cells(id, action, permutation, arrays, notes));
+            self.commit_redo_entry(Some(Entry::Cells(id, action, permutation, arrays, notes)));
             return Some(applied);
         }
         let mut excluded = std::collections::HashSet::new();
@@ -9073,7 +11155,12 @@ impl UndoStack {
             recalc_journal: None,
             style_only,
         };
-        if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.push_done(Entry::Cells(id, action, permutation, arrays, notes)); }
+        let keep = !action.is_empty()
+            || arrays.is_some()
+            || notes.is_some()
+            || id.move_refs.is_some()
+            || id.link_source.is_some();
+        self.commit_redo_entry(keep.then_some(Entry::Cells(id, action, permutation, arrays, notes)));
         Some(applied)
     }
 
@@ -10055,20 +12142,23 @@ mod array_edit_tests {
     fn tx_delta_pivot_counts_cell_text_and_model_heap_bytes_and_evicts_over_budget() {
         use std::sync::Arc;
         let mut undo = UndoStack::new();
-        let big_text: Arc<str> = Arc::from("x".repeat(64 * 1024));
         let mut deltas = Vec::with_capacity(16);
         for r in 0..16u32 {
+            // Distinct 64 KiB Arc<str> allocations so deduplicated heap accounting
+            // genuinely reflects 16 * 2 * 64 KiB = 2 MiB of distinct cell text heap.
+            let before_text: Arc<str> = Arc::from(format!("b{r:02}{}", "x".repeat(64 * 1024 - 3)));
+            let after_text: Arc<str> = Arc::from(format!("a{r:02}{}", "y".repeat(64 * 1024 - 3)));
             deltas.push(CellDelta {
                 dynamic: None,
                 sheet: 0,
                 row: r,
                 col: 0,
                 before: Cell {
-                    value: Value::Text(Arc::clone(&big_text).into()),
+                    value: Value::Text(before_text.into()),
                     formula: None,
                 },
                 after: Cell {
-                    value: Value::Text(Arc::clone(&big_text).into()),
+                    value: Value::Text(after_text.into()),
                     formula: None,
                 },
                 before_style: 0,
@@ -10675,5 +12765,1280 @@ mod array_edit_tests {
         // Stationary formula row 0 keeps its post-sort updated cached value (250.0, NOT stale 100.0):
         assert_eq!(wb.sheets[0].formula_of(0, 1), Some("=E1*10"));
         assert_eq!(wb.sheets[0].value(0, 1), Value::Number(250.0));
+    }
+
+    // -------------------------------------------------------------------------
+    // Problem 3 fixes regression tests (3a-1, 3a-2, 3b, 3c, 3d)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn push_tx_large_batch_with_inherited_before_uses_cow_batch_and_roundtrips() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].row_styles.insert(0, 3);
+        wb.sheets[0].col_styles.insert(1, 4);
+        let sid = wb.sheets[0].identity;
+        let count = (COW_BATCH_THRESHOLD + 616) as u32; // 17,000 > 16,384
+
+        let mut deltas = Vec::with_capacity(count as usize);
+        let mut inherited = crate::model::CellJournal::default();
+        for r in 0..count {
+            let col = if r == 5 { 1 } else { 0 };
+            let before_style = wb.sheets[0].style_of(r, col);
+            let is_inherited = wb.sheets[0].explicit_style_of(r, col).is_none() && before_style != 0;
+            let after_style = if is_inherited { 7 } else { before_style };
+            let after = Cell {
+                value: Value::Number(f64::from(r + 1)),
+                formula: None,
+            };
+            wb.sheets[0].set(r, col, after.clone());
+            if after_style != before_style {
+                wb.sheets[0].set_style(r, col, after_style);
+                if is_inherited {
+                    inherited.insert(CellRef::new(r, col));
+                }
+            }
+            deltas.push(CellDelta {
+                sheet: 0,
+                row: r,
+                col,
+                before: Cell::default(),
+                after,
+                before_style,
+                after_style,
+                dynamic: None,
+            });
+        }
+        assert!(inherited.contains(&CellRef::new(0, 0)));
+        assert!(inherited.contains(&CellRef::new(5, 1)));
+
+        let mut undo = UndoStack::new();
+        let commit = crate::tx::TxCommit::from_delta(
+            "large inherited style batch",
+            (0, 0, 0),
+            crate::tx::TxDelta::CellBatch {
+                deltas: std::sync::Arc::new(deltas),
+                sheet_ids: vec![(0, sid)],
+                rich: Vec::new(),
+                overwritten_spills: Vec::new(),
+                inherited_before: vec![(0, inherited)],
+            },
+            crate::tx::TxEffects::default(),
+            0,
+        );
+        undo.push_tx(commit);
+        assert!(
+            matches!(undo.done.last(), Some(Entry::CowBatch(_, _))),
+            "large batch with inherited_before must compress into Entry::CowBatch"
+        );
+
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        assert_eq!(undone.skipped, 0);
+        assert_eq!(wb.sheets[0].explicit_style_of(0, 0), None);
+        assert_eq!(wb.sheets[0].style_of(0, 0), 3);
+        assert_eq!(wb.sheets[0].explicit_style_of(5, 1), None);
+        assert_eq!(wb.sheets[0].style_of(5, 1), 4);
+        assert!(wb.sheets[0].get(0, 0).is_none());
+
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo ok");
+        assert_eq!(redone.skipped, 0);
+        assert_eq!(wb.sheets[0].explicit_style_of(0, 0), Some(7));
+        assert_eq!(wb.sheets[0].explicit_style_of(5, 1), Some(7));
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(1.0));
+
+        // Undo again, then explicitly pin (0, 0) to its inherited style 3; redo must
+        // detect the explicit-vs-inherited CAS mismatch and skip (0, 0) while applying the rest.
+        undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo 2");
+        wb.sheets[0].set_style(0, 0, 3);
+        assert_eq!(wb.sheets[0].explicit_style_of(0, 0), Some(3));
+        let conflict_redo = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("conflict redo");
+        assert_eq!(conflict_redo.skipped, 1);
+        assert_eq!(wb.sheets[0].explicit_style_of(0, 0), Some(3));
+        assert!(wb.sheets[0].get(0, 0).is_none());
+        assert_eq!(wb.sheets[0].explicit_style_of(5, 1), Some(7));
+        assert_eq!(wb.sheets[0].value(5, 1), Value::Number(6.0));
+    }
+
+    #[test]
+    fn push_tx_large_batch_with_rich_text_uses_cow_batch_and_roundtrips() {
+        use crate::richtext::RichRun;
+
+        let mut wb = Workbook::new_blank();
+        let sid = wb.sheets[0].identity;
+        let count = (COW_BATCH_THRESHOLD + 616) as u32;
+
+        // Cell-attached rich cell at (0, 0) + standalone rich-only cell at (25_000, 0).
+        let before_cell_0 = Cell { value: Value::Text("old".into()), formula: None };
+        let after_cell_0 = Cell { value: Value::Text("new".into()), formula: None };
+        let before_runs_0 = vec![RichRun::plain("old")];
+        let mut bold_new = RichRun::plain("new");
+        bold_new.bold = true;
+        let after_runs_0 = vec![bold_new];
+
+        let standalone_row = 25_000u32;
+        let standalone_cell = Cell { value: Value::Text("keep".into()), formula: None };
+        let mut standalone_after_run = RichRun::plain("keep");
+        standalone_after_run.italic = true;
+        let standalone_after_runs = vec![standalone_after_run];
+
+        wb.sheets[0].set(standalone_row, 0, standalone_cell.clone());
+        wb.sheets[0].rich.insert((standalone_row, 0), standalone_after_runs.clone());
+
+        let mut deltas = Vec::with_capacity(count as usize);
+        for r in 0..count {
+            let (before, after) = if r == 0 {
+                (before_cell_0.clone(), after_cell_0.clone())
+            } else {
+                (
+                    Cell::default(),
+                    Cell { value: Value::Number(f64::from(r)), formula: None },
+                )
+            };
+            wb.sheets[0].set(r, 0, after.clone());
+            deltas.push(CellDelta {
+                sheet: 0,
+                row: r,
+                col: 0,
+                before,
+                after,
+                before_style: 0,
+                after_style: 0,
+                dynamic: None,
+            });
+        }
+        wb.sheets[0].rich.insert((0, 0), after_runs_0.clone());
+
+        let rich = vec![
+            crate::tx::CellRichDelta {
+                sheet: 0,
+                row: 0,
+                col: 0,
+                before_cell: before_cell_0.clone(),
+                after_cell: after_cell_0.clone(),
+                before_runs: Some(before_runs_0.clone()),
+                after_runs: Some(after_runs_0.clone()),
+            },
+            crate::tx::CellRichDelta {
+                sheet: 0,
+                row: standalone_row,
+                col: 0,
+                before_cell: standalone_cell.clone(),
+                after_cell: standalone_cell.clone(),
+                before_runs: None,
+                after_runs: Some(standalone_after_runs.clone()),
+            },
+        ];
+
+        let mut undo = UndoStack::new();
+        let commit = crate::tx::TxCommit::from_delta(
+            "large rich batch",
+            (0, 0, 0),
+            crate::tx::TxDelta::CellBatch {
+                deltas: std::sync::Arc::new(deltas),
+                sheet_ids: vec![(0, sid)],
+                rich,
+                overwritten_spills: Vec::new(),
+                inherited_before: Vec::new(),
+            },
+            crate::tx::TxEffects::default(),
+            0,
+        );
+        undo.push_tx(commit);
+        assert!(
+            matches!(undo.done.last(), Some(Entry::CowBatch(_, _))),
+            "large batch with rich deltas must compress into Entry::CowBatch"
+        );
+
+        wb.sheets[0].rich_dirty = false;
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        assert_eq!(undone.skipped, 0);
+        assert_eq!(wb.sheets[0].rich.get(&(0, 0)), Some(&before_runs_0));
+        assert_eq!(wb.sheets[0].rich.get(&(standalone_row, 0)), None);
+        assert!(wb.sheets[0].rich_dirty);
+
+        wb.sheets[0].rich_dirty = false;
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo ok");
+        assert_eq!(redone.skipped, 0);
+        assert_eq!(wb.sheets[0].rich.get(&(0, 0)), Some(&after_runs_0));
+        assert_eq!(wb.sheets[0].rich.get(&(standalone_row, 0)), Some(&standalone_after_runs));
+        assert!(wb.sheets[0].rich_dirty);
+
+        // Mutate standalone rich runs before undo -> standalone rich delta must be skipped.
+        let external_runs = vec![RichRun::plain("peer")];
+        wb.sheets[0].rich.insert((standalone_row, 0), external_runs.clone());
+        let conflict = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("conflict undo");
+        assert_eq!(conflict.skipped, 1);
+        assert_eq!(wb.sheets[0].rich.get(&(standalone_row, 0)), Some(&external_runs));
+        assert_eq!(wb.sheets[0].rich.get(&(0, 0)), Some(&before_runs_0));
+    }
+
+    #[test]
+    fn push_tx_large_batch_with_overwritten_spills_uses_cow_batch_and_roundtrips() {
+        let mut wb = Workbook::new_blank();
+        let sid = wb.sheets[0].identity;
+        let count = (COW_BATCH_THRESHOLD + 616) as u32;
+
+        let mut deltas = Vec::with_capacity(count as usize);
+        let mut overwritten_spills = Vec::new();
+        for r in 0..count {
+            if r == 2 {
+                // Same-value spill overwrite: before was spilled 42.0, after is authored 42.0.
+                let cell = Cell { value: Value::Number(42.0), formula: None };
+                wb.sheets[0].set(r, 0, cell.clone());
+                overwritten_spills.push((0, r, 0));
+                deltas.push(CellDelta {
+                    sheet: 0,
+                    row: r,
+                    col: 0,
+                    before: cell.clone(),
+                    after: cell,
+                    before_style: 0,
+                    after_style: 0,
+                    dynamic: None,
+                });
+            } else if r == 3 {
+                // Value-changing spill overwrite: before was blank (spill tail), after is 99.0.
+                let after = Cell { value: Value::Number(99.0), formula: None };
+                wb.sheets[0].set(r, 0, after.clone());
+                overwritten_spills.push((0, r, 0));
+                deltas.push(CellDelta {
+                    sheet: 0,
+                    row: r,
+                    col: 0,
+                    before: Cell::default(),
+                    after,
+                    before_style: 0,
+                    after_style: 0,
+                    dynamic: None,
+                });
+            } else {
+                let after = Cell { value: Value::Number(f64::from(r)), formula: None };
+                wb.sheets[0].set(r, 0, after.clone());
+                deltas.push(CellDelta {
+                    sheet: 0,
+                    row: r,
+                    col: 0,
+                    before: Cell::default(),
+                    after,
+                    before_style: 0,
+                    after_style: 0,
+                    dynamic: None,
+                });
+            }
+        }
+
+        let mut undo = UndoStack::new();
+        let commit = crate::tx::TxCommit::from_delta(
+            "large spill overwrite",
+            (0, 0, 0),
+            crate::tx::TxDelta::CellBatch {
+                deltas: std::sync::Arc::new(deltas),
+                sheet_ids: vec![(0, sid)],
+                rich: Vec::new(),
+                overwritten_spills,
+                inherited_before: Vec::new(),
+            },
+            crate::tx::TxEffects::default(),
+            0,
+        );
+        undo.push_tx(commit);
+        assert!(
+            matches!(undo.done.last(), Some(Entry::CowBatch(_, _))),
+            "large batch with overwritten_spills must compress into Entry::CowBatch"
+        );
+
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        assert_eq!(undone.skipped, 0);
+        assert!(undo.last_needs_recalc);
+        assert!(wb.sheets[0].spilled.contains(&CellRef::new(2, 0)));
+        assert!(wb.sheets[0].spilled.contains(&CellRef::new(3, 0)));
+        assert!(wb.sheets[0].get(3, 0).is_none());
+
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo ok");
+        assert_eq!(redone.skipped, 0);
+        assert!(undo.last_needs_recalc);
+        assert!(!wb.sheets[0].spilled.contains(&CellRef::new(2, 0)));
+        assert!(!wb.sheets[0].spilled.contains(&CellRef::new(3, 0)));
+        assert_eq!(wb.sheets[0].value(2, 0), Value::Number(42.0));
+        assert_eq!(wb.sheets[0].value(3, 0), Value::Number(99.0));
+    }
+
+    #[test]
+    fn push_tx_large_multisheet_batch_uses_cow_batch_and_roundtrips() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet2"));
+        wb.sheets.push(Sheet::new("Sheet3"));
+        let sids: Vec<(usize, u64)> = wb.sheets.iter().enumerate().map(|(i, s)| (i, s.identity)).collect();
+        let per_sheet = 6_000u32; // 18,000 total > 16,384
+
+        let mut deltas = Vec::with_capacity((per_sheet * 3) as usize);
+        // Interleave sheets to exercise multi-sheet grouping path as well.
+        for r in 0..per_sheet {
+            for si in 0..3usize {
+                let after = Cell {
+                    value: Value::Number(f64::from(r * 10 + si as u32)),
+                    formula: None,
+                };
+                wb.sheets[si].set(r, 0, after.clone());
+                deltas.push(CellDelta {
+                    sheet: si,
+                    row: r,
+                    col: 0,
+                    before: Cell::default(),
+                    after,
+                    before_style: 0,
+                    after_style: 0,
+                    dynamic: None,
+                });
+            }
+        }
+
+        let mut undo = UndoStack::new();
+        let commit = crate::tx::TxCommit::from_delta(
+            "large multisheet batch",
+            (0, 0, 0),
+            crate::tx::TxDelta::CellBatch {
+                deltas: std::sync::Arc::new(deltas),
+                sheet_ids: sids.clone(),
+                rich: Vec::new(),
+                overwritten_spills: Vec::new(),
+                inherited_before: Vec::new(),
+            },
+            crate::tx::TxEffects::default(),
+            0,
+        );
+        undo.push_tx(commit);
+        match undo.done.last() {
+            Some(Entry::CowBatch(_, cow)) => assert_eq!(cow.extra_sheets.len(), 2),
+            other => panic!("expected multi-sheet Entry::CowBatch, got {:?}", other.map(Entry::label)),
+        }
+
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        assert_eq!(undone.skipped, 0);
+        for si in 0..3 {
+            assert!(wb.sheets[si].get(0, 0).is_none());
+            assert!(wb.sheets[si].get(per_sheet - 1, 0).is_none());
+        }
+
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo ok");
+        assert_eq!(redone.skipped, 0);
+        for si in 0..3 {
+            assert_eq!(wb.sheets[si].value(0, 0), Value::Number(si as f64));
+            assert_eq!(
+                wb.sheets[si].value(per_sheet - 1, 0),
+                Value::Number(f64::from((per_sheet - 1) * 10 + si as u32))
+            );
+        }
+
+        // Changing sheet 1 identity skips only sheet 1 while reverting sheets 0 and 2.
+        wb.sheets[1].identity = sids[1].1.wrapping_add(777);
+        let partial = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("partial undo");
+        assert_eq!(partial.skipped, per_sheet as usize);
+        assert!(wb.sheets[0].get(0, 0).is_none());
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(1.0));
+        assert!(wb.sheets[2].get(0, 0).is_none());
+    }
+
+    #[test]
+    fn push_tx_large_dispimg_batch_uses_cow_batch_and_supports_image_redo() {
+        let mut wb = Workbook::new_blank();
+        let sid = wb.sheets[0].identity;
+        let count = (COW_BATCH_THRESHOLD + 616) as u32;
+        let img_id = "ID_LARGE_BATCH_IMG".to_string();
+        let asset = crate::cell_images::CellImage {
+            data: std::sync::Arc::new(vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4]),
+            ext: "png".into(),
+            alt: "logo".into(),
+            width: 1,
+            height: 1,
+        };
+        wb.cell_images.insert(img_id.clone(), asset.clone());
+        wb.cell_image_catalog.insert(img_id.clone());
+
+        let dispimg_cell = Cell {
+            value: Value::Empty,
+            formula: Some(format!("=_xlfn.DISPIMG(\"{img_id}\",1)").into()),
+        };
+        let mut deltas = Vec::with_capacity(count as usize);
+        for r in 0..count {
+            let after = if r == 0 {
+                dispimg_cell.clone()
+            } else {
+                Cell { value: Value::Number(f64::from(r)), formula: None }
+            };
+            wb.sheets[0].set(r, 0, after.clone());
+            deltas.push(CellDelta {
+                sheet: 0,
+                row: r,
+                col: 0,
+                before: Cell::default(),
+                after,
+                before_style: 0,
+                after_style: 0,
+                dynamic: None,
+            });
+        }
+
+        let mut undo = UndoStack::new();
+        let entry_id = undo.push_tx(crate::tx::TxCommit::from_delta(
+            "large dispimg batch",
+            (0, 0, 0),
+            crate::tx::TxDelta::CellBatch {
+                deltas: std::sync::Arc::new(deltas),
+                sheet_ids: vec![(0, sid)],
+                rich: Vec::new(),
+                overwritten_spills: Vec::new(),
+                inherited_before: Vec::new(),
+            },
+            crate::tx::TxEffects::default(),
+            0,
+        ));
+        undo.attach_added_image(entry_id, img_id.clone(), asset);
+        assert!(
+            matches!(undo.done.last(), Some(Entry::CowBatch(_, _))),
+            "large DISPIMG batch must compress into Entry::CowBatch"
+        );
+
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        assert_eq!(undone.skipped, 0);
+        assert!(!wb.cell_images.contains_key(&img_id));
+        assert!(wb.sheets[0].get(0, 0).is_none());
+
+        let pending = undo
+            .pending_local_image_redo(&wb)
+            .expect("pending local image redo")
+            .expect("valid image redo patch");
+        assert_eq!(pending.0, entry_id);
+        assert!(pending.1.image_assets().any(|(id, _)| *id == img_id));
+
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo ok");
+        assert_eq!(redone.skipped, 0);
+        assert!(wb.cell_images.contains_key(&img_id));
+        assert_eq!(
+            wb.sheets[0].formula_of(0, 0),
+            Some("=_xlfn.DISPIMG(\"ID_LARGE_BATCH_IMG\",1)")
+        );
+    }
+
+    #[test]
+    fn cow_batch_col_major_parallel_matches_row_major_exactly() {
+        let rows = 4_000u32;
+        let cols = 6u32; // 24,000 cells across 16 pages x 6 cols -> exercises parallel col_major path
+        let shared_text: std::sync::Arc<str> = std::sync::Arc::from("SharedDepartmentLabel");
+
+        let make_delta = |r: u32, c: u32| -> CellDelta {
+            let before = if r % 11 == 0 {
+                Cell { value: Value::Number(f64::from(r + c)), formula: None }
+            } else {
+                Cell::default()
+            };
+            let after = match c {
+                0 | 1 => Cell { value: Value::Number(f64::from(r * 10 + c)), formula: None },
+                2 => Cell { value: Value::Text(std::sync::Arc::clone(&shared_text).into()), formula: None },
+                3 => Cell { value: Value::Text(format!("row-{r}").into()), formula: None },
+                4 => Cell {
+                    value: Value::Number(f64::from(r)),
+                    formula: Some(format!("=A{}+B{}", r + 1, r + 1).into()),
+                },
+                _ => Cell { value: Value::Bool(r % 2 == 0), formula: None },
+            };
+            let dynamic = if c == 4 && r % 50 == 0 { Some((false, true)) } else { None };
+            CellDelta {
+                sheet: 0,
+                row: r,
+                col: c,
+                before,
+                after,
+                before_style: if r % 5 == 0 { 1 } else { 0 },
+                after_style: if r % 3 == 0 { 2 } else { 0 },
+                dynamic,
+            }
+        };
+
+        let mut row_major = Vec::with_capacity((rows * cols) as usize);
+        for r in 0..rows {
+            for c in 0..cols {
+                row_major.push(make_delta(r, c));
+            }
+        }
+        let mut col_major = Vec::with_capacity((rows * cols) as usize);
+        for c in 0..cols {
+            for r in 0..rows {
+                col_major.push(make_delta(r, c));
+            }
+        }
+
+        let (cow_rm, bytes_rm) = CowBatchAction::from_tx_cell_batch(
+            &row_major,
+            &[(0, 42)],
+            &[],
+            &[],
+            &[],
+            "rm".into(),
+            (0, 0, 0),
+            0,
+        )
+        .expect("row_major cow batch");
+        let (cow_cm, bytes_cm) = CowBatchAction::from_tx_cell_batch(
+            &col_major,
+            &[(0, 42)],
+            &[],
+            &[],
+            &[],
+            "cm".into(),
+            (0, 0, 0),
+            0,
+        )
+        .expect("col_major cow batch");
+
+        assert_eq!(cow_cm.all_mask, cow_rm.all_mask);
+        assert_eq!(cow_cm.cell_mask, cow_rm.cell_mask);
+        assert_eq!(cow_cm.style_mask, cow_rm.style_mask);
+        assert_eq!(cow_cm.before_styles, cow_rm.before_styles);
+        assert_eq!(cow_cm.after_styles, cow_rm.after_styles);
+        assert_eq!(cow_cm.before_dynamic, cow_rm.before_dynamic);
+        assert_eq!(cow_cm.after_dynamic, cow_rm.after_dynamic);
+        assert_eq!(cow_cm.before_cells.len(), cow_rm.before_cells.len());
+        assert_eq!(cow_cm.after_cells.len(), cow_rm.after_cells.len());
+        assert!(cow_cm.before_cells.iter().eq(cow_rm.before_cells.iter()));
+        assert!(cow_cm.after_cells.iter().eq(cow_rm.after_cells.iter()));
+        assert_eq!(bytes_cm, bytes_rm);
+
+        // Verify undo + redo produce identical sheets for both builds.
+        let mut wb_rm = Workbook::new_blank();
+        let mut wb_cm = Workbook::new_blank();
+        wb_rm.sheets[0].identity = 42;
+        wb_cm.sheets[0].identity = 42;
+        for d in &row_major {
+            wb_rm.sheets[0].set(d.row, d.col, d.after.clone());
+            wb_cm.sheets[0].set(d.row, d.col, d.after.clone());
+            if d.after_style != 0 {
+                wb_rm.sheets[0].set_style(d.row, d.col, d.after_style);
+                wb_cm.sheets[0].set_style(d.row, d.col, d.after_style);
+            }
+            if d.dynamic == Some((false, true)) {
+                wb_rm.sheets[0].declared_dynamic_formulas.insert(CellRef::new(d.row, d.col));
+                wb_cm.sheets[0].declared_dynamic_formulas.insert(CellRef::new(d.row, d.col));
+            }
+        }
+        let mut u_rm = UndoStack::new();
+        let mut u_cm = UndoStack::new();
+        u_rm.push_done(Entry::CowBatch(next_entry(bytes_rm), Box::new(cow_rm)));
+        u_cm.push_done(Entry::CowBatch(next_entry(bytes_cm), Box::new(cow_cm)));
+
+        u_rm.undo_workbook(&mut wb_rm, |_, _, _, _| true).unwrap();
+        u_cm.undo_workbook(&mut wb_cm, |_, _, _, _| true).unwrap();
+        assert!(wb_cm.sheets[0].iter().eq(wb_rm.sheets[0].iter()));
+        assert_eq!(wb_cm.sheets[0].styles, wb_rm.sheets[0].styles);
+        assert_eq!(wb_cm.sheets[0].declared_dynamic_formulas, wb_rm.sheets[0].declared_dynamic_formulas);
+
+        u_rm.redo_workbook(&mut wb_rm, |_, _, _, _| true).unwrap();
+        u_cm.redo_workbook(&mut wb_cm, |_, _, _, _| true).unwrap();
+        assert!(wb_cm.sheets[0].iter().eq(wb_rm.sheets[0].iter()));
+        assert_eq!(wb_cm.sheets[0].styles, wb_rm.sheets[0].styles);
+        assert_eq!(wb_cm.sheets[0].declared_dynamic_formulas, wb_rm.sheets[0].declared_dynamic_formulas);
+    }
+
+    #[test]
+    fn history_budget_enforced_across_done_and_undone_on_all_escape_paths() {
+        let dummy_entry = |bytes: usize, label: &str| -> Entry {
+            Entry::Cells(
+                next_entry(bytes),
+                Action {
+                    label: label.into(),
+                    deltas: Vec::new(),
+                    focus: (0, 0, 0),
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    shapes: None,
+                    pictures: None,
+                    merges: None,
+                    refresh_sizes: None,
+                },
+                None,
+                None,
+                None,
+            )
+        };
+
+        // 1) Eviction priority: drops furthest undone[0] / oldest done[0] first while preserving
+        // active tops, and drops non-anchor sole entry only when done.len()==1 && undone.len()==1.
+        let mut stack = UndoStack::new();
+        stack.done.push(dummy_entry(40, "d0"));
+        stack.done.push(dummy_entry(40, "d1"));
+        stack.undone.push(dummy_entry(40, "u0"));
+        stack.undone.push(dummy_entry(40, "u1"));
+        stack.enforce_budget(100, BudgetAnchor::DoneTop);
+        assert!(stack.total_payload_bytes() <= 100);
+        assert_eq!(stack.done.last().map(Entry::label), Some("d1"));
+        assert_eq!(stack.undone.last().map(Entry::label), Some("u1"));
+        assert_eq!(stack.depth(), (1, 1));
+
+        // Now push both sole entries over budget: DoneTop keeps done.last(), drops undone[0].
+        stack.done[0].stamp_mut().payload_bytes = 70;
+        stack.undone[0].stamp_mut().payload_bytes = 70;
+        stack.enforce_budget(100, BudgetAnchor::DoneTop);
+        assert_eq!(stack.depth(), (1, 0));
+        assert_eq!(stack.done.last().map(Entry::label), Some("d1"));
+
+        // Symmetric check with UndoneTop anchor.
+        stack.undone.push(dummy_entry(70, "u_top"));
+        stack.enforce_budget(100, BudgetAnchor::UndoneTop);
+        assert_eq!(stack.depth(), (0, 1));
+        assert_eq!(stack.undone.last().map(Entry::label), Some("u_top"));
+
+        // 2) commit_local_image_redo restores `undone` and must enforce combined budget <= 256 MiB.
+        let mut wb = Workbook::new_blank();
+        let mut stack = UndoStack::new();
+        stack.done.push(dummy_entry(150 * 1024 * 1024, "done_heavy"));
+        stack.undone.push(dummy_entry(150 * 1024 * 1024, "undone_future"));
+        let top_redo = dummy_entry(1024, "redo_img");
+        let top_redo_id = top_redo.id();
+        stack.undone.push(top_redo);
+        let patch = std::sync::Arc::new(crate::tx::TxPatch::DefinedNames(
+            crate::tx::DefinedNamesPatch {
+                sheet_names: Vec::new(),
+                before: Vec::new(),
+                after: vec![("ImgMark".into(), None, "=1".into())],
+            },
+        ));
+        assert!(stack.commit_local_image_redo(top_redo_id, 99, patch, &wb));
+        assert!(
+            stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET,
+            "commit_local_image_redo must enforce done+undone <= 256 MiB, got {}",
+            stack.total_payload_bytes()
+        );
+        assert_eq!(stack.top_undo_id(), Some(top_redo_id));
+
+        // 3) attach_notes_to_last and extend_last_deltas must enforce done+undone <= 256 MiB.
+        let mut stack = UndoStack::new();
+        stack.done.push(dummy_entry(180 * 1024 * 1024, "d_big"));
+        stack.undone.push(dummy_entry(70 * 1024 * 1024, "u_big"));
+        // Currently 250 MiB <= 256 MiB. Adding 10 MiB of notes pushes to 260 MiB -> must trim!
+        let big_note_text = "N".repeat(10 * 1024 * 1024);
+        stack.attach_notes_to_last(NoteUndoEdit {
+            notes: vec![(
+                0,
+                (0, 0),
+                None,
+                Some(crate::notes::Note { r: 0, c: 0, text: big_note_text, author: "a".into() }),
+            )],
+            ..Default::default()
+        });
+        assert!(
+            stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET,
+            "attach_notes_to_last must enforce done+undone <= 256 MiB, got {}",
+            stack.total_payload_bytes()
+        );
+
+        let mut stack = UndoStack::new();
+        stack.done.push(dummy_entry(180 * 1024 * 1024, "d_big"));
+        stack.undone.push(dummy_entry(70 * 1024 * 1024, "u_big"));
+        let extra = vec![CellDelta {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            before: Cell::default(),
+            after: Cell { value: Value::Text("E".repeat(10 * 1024 * 1024).into()), formula: None },
+            before_style: 0,
+            after_style: 0,
+            dynamic: None,
+        }];
+        stack.extend_last_deltas(extra);
+        assert!(
+            stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET,
+            "extend_last_deltas must enforce done+undone <= 256 MiB, got {}",
+            stack.total_payload_bytes()
+        );
+
+        // 4) undo_workbook with CompactPivot inflation on done while undone keeps popped Pivot inflated.
+        let make_heavy_pivot = |tag: &str| -> PivotUndoEdit {
+            let spec = crate::pivot_multi::PivotSpec2 {
+                source: (0, 0, 10, 1),
+                rows: Vec::new(),
+                cols: Vec::new(),
+                values: Vec::new(),
+                filters: Vec::new(),
+                layout: crate::pivot_multi::PivotLayout::default(),
+            };
+            let mut p1 = crate::pivot_engine::PivotTableModel::new(
+                format!("P_{tag}_a"),
+                "Sheet1".into(),
+                None,
+                0,
+                (0, 0),
+                spec.clone(),
+            );
+            p1.last_meta.written_style_ids = vec![1u16; 40 * 1024 * 1024]; // 80 MiB
+            let mut p2 = crate::pivot_engine::PivotTableModel::new(
+                format!("P_{tag}_b"),
+                "Sheet1".into(),
+                None,
+                0,
+                (0, 0),
+                spec,
+            );
+            p2.last_meta.written_style_ids = vec![2u16; 40 * 1024 * 1024]; // 80 MiB (total 160 MiB inflated!)
+            PivotUndoEdit {
+                relocation: None,
+                target_sheet: 0,
+                inserted_sheets: Vec::new(),
+                deltas: Vec::new(),
+                col_widths: Vec::new(),
+                linked_charts: Vec::new(),
+                pivots_before: vec![p1],
+                pivots_after: vec![p2],
+                removed_before: Vec::new(),
+                removed_after: Vec::new(),
+            }
+        };
+        let mut stack = UndoStack::new();
+        let p_old = make_heavy_pivot("old");
+        let p_new = make_heavy_pivot("new");
+        // Push two distinct 160 MiB pivots: p_old compacts when p_new is pushed.
+        stack.push_pivot_edit("p1", (0, 0, 0), p_old);
+        // Compacted p_old shares nothing with p_new; shrink its accounted size to simulate a
+        // compacted pivot whose re-inflation on pop_done pushes done + undone over 256 MiB!
+        stack.done[0].stamp_mut().payload_bytes = 2 * 1024 * 1024;
+        let p_new_entry = Entry::Tx(
+            next_entry(160 * 1024 * 1024),
+            TxAction {
+                label: "p2".into(),
+                focus: (0, 0, 0),
+                by_site: 0,
+                delta: crate::tx::TxDelta::Pivot(Box::new(p_new)),
+            },
+        );
+        stack.push_done(p_new_entry);
+        // Now done[0] is CompactPivot (compacted, 160 MiB when inflated) and done[1] is Tx(Pivot, 160 MiB).
+        assert!(matches!(stack.done[0], Entry::CompactPivot(_, _)));
+        assert!(matches!(stack.done[1], Entry::Tx(_, _)));
+        // Undo p2: pop_done inflates done[0] to ~160 MiB while p2 (160 MiB) lands on undone ->
+        // combined 320 MiB > 256 MiB, so enforce_budget must evict done[0] and keep undone top <= 256 MiB!
+        let _ = stack.undo_workbook(&mut wb, |_, _, _, _| true).expect("pivot undo ok");
+        assert!(
+            stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET,
+            "pivot inflation across undo must stay <= 256 MiB, got {}",
+            stack.total_payload_bytes()
+        );
+        assert_eq!(stack.undone.len(), 1);
+
+        // 5) poll_compaction settling a pending structural entry while `undone` is populated.
+        let mut struct_wb = Workbook::new_blank();
+        for row in 0..=16_500u32 {
+            struct_wb.sheets[0].set(
+                row,
+                0,
+                Cell { value: Value::Number(f64::from(row)), formula: None },
+            );
+        }
+        let op = crate::structural::Structural::DeleteRows { at: 0, n: 100 };
+        let snap_before = snapshot_structure(&struct_wb, 0, &op);
+        crate::structural::apply_structural_wb(&mut struct_wb, 0, &op);
+        let snap_after = snap_before.capture_after(&struct_wb);
+        let mut comp_stack = UndoStack::new();
+        comp_stack.push_structure("del", snap_before, snap_after, (0, 0, 0));
+        // Simulate an already-populated `undone` stack near the 256 MiB budget when compaction finishes.
+        comp_stack.undone.push(dummy_entry(HISTORY_PAYLOAD_BUDGET - 64, "u_old"));
+        comp_stack.undone.push(dummy_entry(HISTORY_PAYLOAD_BUDGET - 64, "u_near"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while comp_stack.poll_compaction() {
+            assert!(std::time::Instant::now() < deadline, "compaction timed out");
+            std::thread::yield_now();
+        }
+        assert!(
+            comp_stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET,
+            "poll_compaction must enforce done+undone <= 256 MiB, got {}",
+            comp_stack.total_payload_bytes()
+        );
+
+        // 6) CowBatch `excluded` growth during partial undo when done+undone approaches 256 MiB.
+        let mut cow_wb = Workbook::new_blank();
+        let mut before_cow = cow_wb.sheets[0].clone();
+        let mut after_cow = cow_wb.sheets[0].clone();
+        for r in 0..1_024u32 {
+            before_cow.set(r, 0, Cell { value: Value::Number(f64::from(r)), formula: None });
+            after_cow.set(r, 0, Cell { value: Value::Number(f64::from(r + 10_000)), formula: None });
+        }
+        cow_wb.sheets[0] = after_cow.clone();
+        let mut cow_stack = UndoStack::new();
+        cow_stack.push_cow_batch("batch", 0, &before_cow, &after_cow, (0, 0, 0));
+        let cow_initial = cow_stack.done[0].stamp().payload_bytes;
+        // Fill `undone` so remaining headroom is smaller than the excluded CellJournal growth!
+        cow_stack.undone.push(dummy_entry(HISTORY_PAYLOAD_BUDGET - cow_initial - 16, "u_full"));
+        // Reject half the cells via guard so `excluded` grows during undo -> must enforce budget!
+        let _ = cow_stack.undo_workbook(&mut cow_wb, |_, r, _, _| r % 2 == 0).expect("partial cow undo");
+        assert!(
+            cow_stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET,
+            "CowBatch excluded growth on undo must stay <= 256 MiB, got {}",
+            cow_stack.total_payload_bytes()
+        );
+    }
+
+    #[test]
+    fn arc_str_dedup_prevents_repeat_and_double_billing_across_undo_paths() {
+        use std::sync::Arc;
+
+        let shared_text: Arc<str> = Arc::from("T".repeat(300));
+        let shared_formula: Arc<str> = Arc::from(format!("=\"{}\"", "F".repeat(200)));
+        let n = 50_000usize;
+
+        // 1) Action::payload_bytes on 50k style-only cells sharing one 300B text + 200B formula.
+        let mut deltas = Vec::with_capacity(n);
+        for r in 0..n as u32 {
+            let cell = Cell {
+                value: Value::Text(Arc::clone(&shared_text).into()),
+                formula: Some(Arc::clone(&shared_formula)),
+            };
+            deltas.push(CellDelta {
+                sheet: 0,
+                row: r,
+                col: 0,
+                before: cell.clone(),
+                after: cell,
+                before_style: 0,
+                after_style: 2,
+                dynamic: None,
+            });
+        }
+        let action = Action {
+            label: "style".into(),
+            deltas: deltas.clone(),
+            focus: (0, 0, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        };
+        let raw_struct = action.deltas.capacity() * std::mem::size_of::<CellDelta>();
+        let action_heap = action.payload_bytes() - raw_struct;
+        assert!(
+            action_heap < 4_096,
+            "50k shared Arc<str> cells must bill ~500 B heap (not 50 MB), got {action_heap}"
+        );
+
+        // 2) CowBatchAction::from_tx_cell_batch on the same 50k style-only cells.
+        let (_, cow_bytes) = CowBatchAction::from_tx_cell_batch(
+            &deltas,
+            &[(0, 1)],
+            &[],
+            &[],
+            &[],
+            "style".into(),
+            (0, 0, 0),
+            0,
+        )
+        .expect("cow batch");
+        assert!(
+            cow_bytes < 4 * 1024 * 1024,
+            "50k style-only CowBatch with shared Arc<str> should be compact, got {cow_bytes}"
+        );
+
+        // 3) CowBatchAction::from_sheets_with on 50k cells sharing one 300B Arc<str> (DictText).
+        let before_sh = Sheet::new("Before");
+        let mut after_sh = before_sh.clone();
+        for r in 0..n as u32 {
+            after_sh.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text(Arc::clone(&shared_text).into()),
+                    formula: None,
+                },
+            );
+        }
+        let prepared = PreparedCowBatch::from_sheets_with(
+            "bulk text",
+            0,
+            &before_sh,
+            &after_sh,
+            (0, 0, 0),
+            0,
+            None,
+        )
+        .expect("prepared cow batch");
+        assert!(
+            prepared.bytes < 2 * 1024 * 1024,
+            "50k shared-string from_sheets_with must dedup Arc<str>/DictText (not 15+ MB), got {}",
+            prepared.bytes
+        );
+
+        // 4) TxDelta::CellBatch + SparseShift + CompactCellDeltas + extend_last_deltas with 64 KiB Arc.
+        let big_shared: Arc<str> = Arc::from("S".repeat(64 * 1024));
+        let shared_deltas: Vec<CellDelta> = (0..500u32)
+            .map(|r| {
+                let c = Cell { value: Value::Text(Arc::clone(&big_shared).into()), formula: None };
+                CellDelta {
+                    sheet: 0,
+                    row: r,
+                    col: 0,
+                    before: c.clone(),
+                    after: c,
+                    before_style: 0,
+                    after_style: 1,
+                    dynamic: None,
+                }
+            })
+            .collect();
+        let tx_batch_bytes = UndoStack::tx_delta_bytes_of(&crate::tx::TxDelta::CellBatch {
+            deltas: Arc::new(shared_deltas.clone()),
+            sheet_ids: vec![(0, 1)],
+            rich: Vec::new(),
+            overwritten_spills: Vec::new(),
+            inherited_before: Vec::new(),
+        });
+        assert!(
+            tx_batch_bytes < 512 * 1024,
+            "500 deltas sharing one 64 KiB Arc must bill ~64 KiB (not 64 MiB), got {tx_batch_bytes}"
+        );
+        let compact = CompactCellDeltas::from_deltas(&shared_deltas).expect("compact deltas");
+        assert!(
+            compact.payload_bytes < 512 * 1024,
+            "CompactCellDeltas must dedup shared Arc<str>, got {}",
+            compact.payload_bytes
+        );
+        let mut undo = UndoStack::new();
+        undo.push(Action {
+            label: "seed".into(),
+            deltas: vec![CellDelta {
+                sheet: 0,
+                row: 999,
+                col: 0,
+                before: Cell::default(),
+                after: Cell { value: Value::Number(1.0), formula: None },
+                before_style: 0,
+                after_style: 0,
+                dynamic: None,
+            }],
+            focus: (0, 999, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        });
+        let before_ext = undo.total_payload_bytes();
+        undo.extend_last_deltas(shared_deltas);
+        let ext_delta = undo.total_payload_bytes() - before_ext;
+        assert!(
+            ext_delta < 512 * 1024,
+            "extend_last_deltas must dedup shared Arc<str>, got {ext_delta}"
+        );
+
+        // 5) End-to-end non-eviction regression: 500k shared-string style-only edit must NOT
+        // prematurely evict prior history (previously billed 500k * 2 * 300 B = 300 MB > 256 MiB!).
+        let mut wb = Workbook::new_blank();
+        let mut big_before = Sheet::new("Big");
+        for r in 0..500_000u32 {
+            big_before.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text(Arc::clone(&shared_text).into()),
+                    formula: None,
+                },
+            );
+        }
+        let mut big_after = big_before.clone();
+        big_after.styles.insert_rect(0, 0, 499_999, 0, 5);
+        wb.sheets[0] = big_after.clone();
+        let mut hist = UndoStack::new();
+        hist.push(Action {
+            label: "prior_edit".into(),
+            deltas: vec![CellDelta {
+                sheet: 0,
+                row: 0,
+                col: 1,
+                before: Cell::default(),
+                after: Cell { value: Value::Number(7.0), formula: None },
+                before_style: 0,
+                after_style: 0,
+                dynamic: None,
+            }],
+            focus: (0, 0, 1),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        });
+        hist.push_cow_batch("style_500k", 0, &big_before, &big_after, (0, 0, 0));
+        assert_eq!(
+            hist.depth().0,
+            2,
+            "500k shared-string style-only edit must NOT prematurely evict prior history"
+        );
+        assert!(
+            hist.total_payload_bytes() < 32 * 1024 * 1024,
+            "500k shared-string style-only edit payload must stay well below 32 MiB, got {}",
+            hist.total_payload_bytes()
+        );
+    }
+
+    #[test]
+    fn direct_structural_byte_estimators_cover_patches_tables_and_move_refs() {
+        use std::sync::Arc;
+
+        // 1) TxDelta::RoomPatch across multiple TxPatch variants
+        let dn_small = crate::tx::TxPatch::DefinedNames(crate::tx::DefinedNamesPatch {
+            sheet_names: vec![(0, "Sheet1".into())],
+            before: Vec::new(),
+            after: vec![("A".into(), Some(0), "=Sheet1!$A$1".into())],
+        });
+        let dn_large = crate::tx::TxPatch::DefinedNames(crate::tx::DefinedNamesPatch {
+            sheet_names: vec![(0, "Sheet1".into())],
+            before: Vec::new(),
+            after: (0..20)
+                .map(|i| (format!("Name_{i}"), Some(0), format!("=SUM(Sheet1!$A$1:$A${})", i + 10)))
+                .collect(),
+        });
+        let dn_small_b = UndoStack::tx_delta_bytes_of(&crate::tx::TxDelta::RoomPatch {
+            transaction: 1,
+            patch: Arc::new(dn_small),
+            sheet_ids: vec![(0, 1)],
+            ownership_conflict: false,
+        });
+        let dn_large_b = UndoStack::tx_delta_bytes_of(&crate::tx::TxDelta::RoomPatch {
+            transaction: 2,
+            patch: Arc::new(dn_large),
+            sheet_ids: vec![(0, 1)],
+            ownership_conflict: false,
+        });
+        assert!(dn_small_b > 0 && dn_large_b > dn_small_b);
+
+        let perm_b = estimate_tx_patch_bytes(&crate::tx::TxPatch::AxisPermute(
+            crate::tx::AxisPermutePatch {
+                sheet: 0,
+                sheet_names: vec![(0, "Sheet1".into())],
+                horizontal: false,
+                from: 0,
+                n: 2,
+                at: 5,
+            },
+        ));
+        assert!(perm_b > 0);
+
+        let del_b = estimate_tx_patch_bytes(&crate::tx::TxPatch::DeleteRowIntervals(
+            crate::tx::DeleteRowIntervalsPatch {
+                sheet: 0,
+                sheet_names: vec![(0, "Sheet1".into())],
+                delete_row_intervals: vec![(1, 3), (7, 10)],
+                label: "删除行".into(),
+            },
+        ));
+        assert!(del_b > 0);
+
+        let tab_b = estimate_tx_patch_bytes(&crate::tx::TxPatch::SheetTab(
+            crate::tx::SheetTabPatch {
+                base_sheets: vec!["Sheet1".into()],
+                after_sheets: vec!["Sheet1".into(), "Report".into()],
+                ops: vec![crate::tx::SheetTabOp::Insert {
+                    index: 1,
+                    sheet: Box::new(crate::tx::PortableNewSheet::blank("Report")),
+                }],
+            },
+        ));
+        assert!(tab_b > 0);
+
+        // 2) TxDelta::Table and TxPatch::Table
+        let mut wb = Workbook::new_blank();
+        for r in 0..4u32 {
+            for c in 0..3u32 {
+                wb.sheets[0].set(
+                    r,
+                    c,
+                    Cell {
+                        value: if r == 0 {
+                            Value::Text(format!("Col{c}").into())
+                        } else {
+                            Value::Number(f64::from(r * 10 + c))
+                        },
+                        formula: None,
+                    },
+                );
+            }
+        }
+        let table_patch = crate::tx::TablePatch::prepare(
+            &wb,
+            &crate::tx::TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 0, 3, 2),
+                style_name: Some("TableStyleMedium2".into()),
+                paint_cells: true,
+            },
+        )
+        .expect("table patch");
+        let table_patch_arc = Arc::new(table_patch);
+        let table_delta_b = UndoStack::tx_delta_bytes_of(&crate::tx::TxDelta::Table {
+            patch: Arc::clone(&table_patch_arc),
+            sheet_ids: vec![(0, wb.sheets[0].identity)],
+        });
+        let table_room_b = estimate_tx_patch_bytes(&crate::tx::TxPatch::Table((*table_patch_arc).clone()));
+        assert!(table_delta_b > 0 && table_room_b > 0);
+        // Verify larger table (more painted cells) estimates strictly more bytes.
+        let mut wb_big_tbl = Workbook::new_blank();
+        for r in 0..20u32 {
+            for c in 0..5u32 {
+                wb_big_tbl.sheets[0].set(
+                    r,
+                    c,
+                    Cell {
+                        value: if r == 0 {
+                            Value::Text(format!("Col{c}").into())
+                        } else {
+                            Value::Number(f64::from(r * 10 + c))
+                        },
+                        formula: None,
+                    },
+                );
+            }
+        }
+        let big_table_patch = crate::tx::TablePatch::prepare(
+            &wb_big_tbl,
+            &crate::tx::TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 0, 19, 4),
+                style_name: Some("TableStyleMedium2".into()),
+                paint_cells: true,
+            },
+        )
+        .expect("big table patch");
+        let big_table_b = estimate_table_patch_bytes(&big_table_patch);
+        assert!(big_table_b > table_room_b);
+
+        // Additional TxPatch variants: CellShift, ConditionalPaste, CanvasObjects, AxisStructural, Subtotal.
+        let cs_patch = crate::cell_shift_patch::CellShiftPatch::prepare(
+            &wb,
+            0,
+            crate::structural::CellShift::new((0, 0, 1, 1), crate::cells::Shift::Vertical, true),
+        )
+        .expect("cell shift patch");
+        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::CellShift(cs_patch)) > 0);
+
+        let mut wb_after_paste = wb.clone();
+        wb_after_paste.sheets[0].set(5, 0, Cell { value: Value::Text("pasted".into()), formula: None });
+        let cp_patch = crate::cell_shift_patch::ConditionalPastePatch::between(&wb, &wb_after_paste, 0, false, false)
+            .expect("conditional paste patch");
+        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::ConditionalPaste(cp_patch)) > 0);
+
+        let mut tb_after = wb.sheets[0].textboxes.to_vec();
+        tb_after.push(crate::textbox::TextBox {
+            id: 2,
+            name: "Box1".into(),
+            text: "Hello canvas".into(),
+            ..Default::default()
+        });
+        let co_patch = crate::tx::CanvasObjectsPatch::prepare_textboxes(&wb, 0, &tb_after, "新增形状")
+            .expect("canvas objects patch");
+        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::CanvasObjects(co_patch)) > 0);
+
+        let ax_patch = crate::tx::AxisStructuralPatch::prepare(
+            &wb,
+            0,
+            crate::structural::Structural::InsertRows { at: 1, n: 2 },
+        )
+        .expect("axis structural patch");
+        assert!(estimate_tx_patch_bytes(&crate::tx::TxPatch::AxisStructural(ax_patch)) > 0);
+
+        // 3) PastedValidation + MoveReferences + TxDelta::Pivot relocation
+        let mut sh = Sheet::new("MoveRef");
+        let dv_before = Vec::new();
+        sh.dv.push(crate::dv::DataValidation {
+            ranges: vec![(0, 0, 10, 0)],
+            kind: crate::dv::DvKind::Whole,
+            op: crate::dv::DvOp::Between,
+            f1: "1".into(),
+            f2: "100".into(),
+            allow_blank: true,
+            show_dropdown: true,
+            multi_select: false,
+            error_style: crate::dv::DvStyle::Stop,
+            show_error: true,
+            show_prompt: false,
+            error_title: "Invalid".into(),
+            error_msg: "Out of range".into(),
+            prompt_title: String::new(),
+            prompt_msg: String::new(),
+        });
+        let mut refs = MoveReferences::default();
+        let b0 = refs.bytes();
+        refs.record_pasted_dv(&sh, dv_before);
+        let b1 = refs.bytes();
+        assert!(b1 > b0, "adding PastedValidation must increase MoveReferences::bytes");
+
+        let cf_before = crate::cf::CfSheet::default();
+        sh.cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(0, 0, 5, 5)],
+            rules: vec![crate::cf::CfRule {
+                kind: crate::cf::CfKind::Expr { formula: "=A1>10".into(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        sh.cf.dxfs.push(crate::cf::Dxf {
+            bold: true,
+            fill: Some([255, 240, 200]),
+            ..Default::default()
+        });
+        refs.record_pasted_cf(&sh, cf_before);
+        let b2 = refs.bytes();
+        assert!(b2 > b1, "adding CfSheet must increase MoveReferences::bytes");
+
+        let t_before = crate::table::Table {
+            name: "Table1".into(),
+            display: "Table1".into(),
+            range: (0, 0, 5, 2),
+            columns: vec!["A".into(), "B".into(), "C".into()],
+            ..Default::default()
+        };
+        let mut t_after = t_before.clone();
+        t_after.range = (0, 0, 6, 2);
+        refs.record_table(sh.identity, t_before, t_after, false);
+        let b3 = refs.bytes();
+        assert!(b3 > b2, "adding Table must increase MoveReferences::bytes");
+
+        let mut wb_rich = Workbook::new_blank();
+        wb_rich.sheets[0].set(0, 0, Cell { value: Value::Text("hello".into()), formula: None });
+        refs.install_cut_rich(
+            &mut wb_rich,
+            vec![crate::tx::CellRichDelta {
+                sheet: 0,
+                row: 0,
+                col: 0,
+                before_cell: Cell::default(),
+                after_cell: Cell::default(),
+                before_runs: None,
+                after_runs: Some(vec![crate::richtext::RichRun::plain("hello")]),
+            }],
+        );
+        let b4 = refs.bytes();
+        assert!(b4 > b3, "adding cut_rich must increase MoveReferences::bytes");
+
+        let pivot_reloc = PivotUndoEdit {
+            relocation: Some(Box::new(PivotMoveEdit {
+                references: refs,
+                annotations: NoteUndoEdit::default(),
+            })),
+            target_sheet: 0,
+            inserted_sheets: Vec::new(),
+            deltas: Vec::new(),
+            col_widths: Vec::new(),
+            linked_charts: Vec::new(),
+            pivots_before: Vec::new(),
+            pivots_after: Vec::new(),
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+        let pivot_reloc_bytes =
+            UndoStack::tx_delta_bytes_of(&crate::tx::TxDelta::Pivot(Box::new(pivot_reloc)));
+        assert!(pivot_reloc_bytes >= b4 + 512);
     }
 }
