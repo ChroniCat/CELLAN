@@ -415,7 +415,10 @@ try {
         "formula::extra::regex::tests::multi_match_and_global_substitute_enforce_cumulative_redos_budget_without_hurting_jit",
         "sync::tests::gen7_compact_encoding_never_emits_v8_overlay_tag_0x0a",
         "backup::recovery_wal::tests::encode_wal_frame_rejects_non_finite_style_instead_of_writing_empty_json",
-        "backup::recovery_wal::tests::append_wal_frame_truncates_partial_write_so_subsequent_frames_remain_replayable")
+        "backup::recovery_wal::tests::append_wal_frame_truncates_partial_write_so_subsequent_frames_remain_replayable",
+        "formula::calc_sheet_tests::dynamic_spill_pass0_local_convergence_preserves_row_major_priority_over_later_anchor",
+        "undo::array_edit_tests::data_table_undo_redo_preserves_peer_arrays_on_collab_conflict_and_sheet_mismatch",
+        "undo::array_edit_tests::multisheet_cow_batch_surviving_live_sheet_notes_replay_after_promotion_and_sheet_delete")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -1425,7 +1428,10 @@ try {
         "ai_agent::turn::tests::non_local_recovery_checkpoint_write_error_fails_round_instead_of_swallowing",
         "ai_agent::turn::tests::style_range_over_cap_rejected_axis_fast_path_and_async_large_non_axis_with_stale_cancel",
         "collaboration::events::ux_safety_collab_tests::prepared_snapshot_done_offloads_post_seed_ops_and_prior_drop_with_exact_m10_parity",
-        "net::integrity_tests::host_periodic_lease_loop_evicts_expired_snapshot_cache_entries")
+        "net::integrity_tests::host_periodic_lease_loop_evicts_expired_snapshot_cache_entries",
+        "small_dialogs::what_if_formula::tests::async_consolidate_scenario_and_data_table_respect_cell_editing_and_sheet_switch_guards",
+        "validation::tests::local_subtotal_validation_refreshes_on_row_hide_and_cell_fn_tracks_workbook",
+        "print_studio::tests::parked_tab_png_export_error_attaches_notice_to_owning_tab_only")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

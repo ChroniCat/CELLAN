@@ -4476,8 +4476,8 @@ impl<'a> Calc<'a> {
             if other == anchor {
                 return false;
             }
-            self.outside_scope((si, other.row, other.col))
-                || (respect_earlier && (other.row, other.col) < (r, c))
+            (other.row, other.col) < (r, c)
+                && (respect_earlier || self.outside_scope((si, other.row, other.col)))
         };
         let area = a.rows.saturating_mul(a.cols);
         // Fast path for small footprints: probe `sheet.spilled` directly in O(area) so sheets with
@@ -26243,5 +26243,36 @@ mod calc_sheet_tests {
         assert_eq!(wb_unblock.sheet(0).value(1, 2), crate::Value::Number(202.0));
         assert_eq!(wb_unblock.sheet(0).value(0, 3), crate::Value::Number(201.0));
         assert_eq!(wb_unblock.sheet(0).value(0, 4), crate::Value::Number(603.0));
+    }
+
+    #[test]
+    fn dynamic_spill_pass0_local_convergence_preserves_row_major_priority_over_later_anchor() {
+        let f = |s: &str| Cell {
+            value: crate::Value::Empty,
+            formula: Some(s.into()),
+        };
+
+        // Pass-0 local convergence (`affected.len() * 2 < formulas.len()`) with 400 unrelated
+        // formulas: earlier anchor B1=(0,1) expands on Pass 0 local after Z2 materializes, while
+        // later anchor A2=(1,0) already spilled A2:B2 outside `affected`. B1 MUST win row-major
+        // priority over A2, triggering Guard 1 fallback to Pass 1 so A2/D1/E1 become #SPILL!.
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(0, 25, f("=SEQUENCE(2,1,3)"));
+        wb.sheet_mut(0).set(0, 1, f("=IF(Z2>0,SEQUENCE(2,1,100,101),100)"));
+        wb.sheet_mut(0).set(1, 0, f("=SEQUENCE(1,2,200,1)"));
+        wb.sheet_mut(0).set(0, 3, f("=A2+1"));
+        wb.sheet_mut(0).set(0, 4, f("=SUM(A2#)"));
+        for r in 0..400u32 {
+            wb.sheet_mut(0).set(r, 6, f("=1+1"));
+        }
+
+        recalc_all_force(&mut wb);
+
+        assert_eq!(wb.sheet(0).value(0, 1), crate::Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(1, 1), crate::Value::Number(201.0));
+        assert_eq!(wb.sheet(0).value(1, 0), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb.sheet(0).value(0, 3), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb.sheet(0).value(0, 4), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb.sheet(0).value(399, 6), crate::Value::Number(2.0));
     }
 }

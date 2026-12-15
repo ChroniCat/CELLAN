@@ -1226,27 +1226,29 @@ impl SheetApp {
         std::thread::spawn(move || drop((update.result, update.before, update.keys)));
     }
 
-    fn handle_png_export_result(
-        &mut self,
+    fn apply_png_export_result(
+        load: &mut crate::doc_session::DocLoadState,
+        status: &mut String,
         target_doc_uid: u64,
         res: Result<(PathBuf, u32), String>,
     ) {
         let en = crate::i18n::is_en();
         match res {
             Ok((path, dpi)) => {
-                self.status = if en {
+                load.clear_notice_tag("png_export_err");
+                *status = if en {
                     format!("Exported {dpi} DPI PNG: {}", path.display())
                 } else {
                     format!("已导出 {dpi} DPI 高清 PNG：{}", path.display())
                 };
             }
             Err(err) => {
-                self.status = if en {
+                *status = if en {
                     format!("PNG export failed: {err}")
                 } else {
                     format!("PNG 导出失败：{err}")
                 };
-                self.set_notice(crate::NoticeBanner {
+                load.push_notice(crate::NoticeBanner {
                     level: crate::NoticeLevel::Error,
                     title: crate::i18n::pick("PNG 导出失败", "PNG Export Failed").into(),
                     detail: err,
@@ -1268,18 +1270,19 @@ impl SheetApp {
         }
         self.tasks.poll_pdf_export(&mut self.status, ctx);
         if let Some(res) = self.tasks.poll_png_export(ctx) {
-            self.handle_png_export_result(self.doc_uid, res);
+            Self::apply_png_export_result(&mut self.doc.load, &mut self.status, self.doc_uid, res);
         }
-        let mut parked_png_results: Vec<(u64, Result<(PathBuf, u32), String>)> = Vec::new();
         for tab in &mut self.workspace.tabs {
             if let crate::doc_session::TabSlot::Parked(doc) = tab
                 && let Some(res) = doc.core.tasks.poll_png_export(ctx)
             {
-                parked_png_results.push((doc.core.doc_uid, res));
+                Self::apply_png_export_result(
+                    &mut doc.state.load,
+                    &mut self.status,
+                    doc.core.doc_uid,
+                    res,
+                );
             }
-        }
-        for (doc_uid, res) in parked_png_results {
-            self.handle_png_export_result(doc_uid, res);
         }
         self.poll_excel_multiselect_copy(ctx);
         if self.app.csv_job.is_none() {

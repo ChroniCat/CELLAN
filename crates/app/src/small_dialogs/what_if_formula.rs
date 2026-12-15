@@ -38,6 +38,7 @@ pub(crate) trait WhatIfFormulaHost {
     fn ctx_mut(&mut self) -> WhatIfFormulaCtx<'_>;
     fn sel_rect(&self) -> (u32, u32, u32, u32);
     fn cell_in_any_pivot(&self, sheet: usize, r: u32, c: u32) -> bool;
+    fn is_editing(&self) -> bool;
     fn commit_edit(&mut self);
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
     fn write_preflight_op(
@@ -1143,10 +1144,11 @@ fn commit_scenario_summary_sheet<H: WhatIfFormulaHost>(
     )?;
     if applied_locally {
         let idx = host.ctx_mut().wb.sheets.len().saturating_sub(1);
-        host.switch_sheet_view(idx);
-        let ctx = host.ctx_mut();
-        *ctx.sel = (0, 0);
-        *ctx.sel_end = (0, 0);
+        if host.switch_sheet_view(idx) {
+            let ctx = host.ctx_mut();
+            *ctx.sel = (0, 0);
+            *ctx.sel_end = (0, 0);
+        }
     }
     Ok(base)
 }
@@ -1318,6 +1320,16 @@ pub(crate) fn poll_bg_scenario_summary<H: WhatIfFormulaHost>(host: &mut H) {
         let msg = tr(
             "工作簿或工作表已变更，已放弃过期的方案摘要结果",
             "Workbook or sheet changed; discarded stale Scenario Summary result",
+        );
+        ctx.what_if.scen_msg = msg.into();
+        *ctx.status = msg.into();
+        return;
+    }
+    if host.is_editing() {
+        let ctx = host.ctx_mut();
+        let msg = tr(
+            "正在编辑单元格，已放弃方案摘要结果",
+            "Cell editing in progress; discarded Scenario Summary result",
         );
         ctx.what_if.scen_msg = msg.into();
         *ctx.status = msg.into();
@@ -1703,6 +1715,16 @@ pub(crate) fn poll_bg_data_table<H: WhatIfFormulaHost>(host: &mut H) {
         let msg = tr(
             "工作簿或工作表已变更，已放弃过期的模拟运算表结果",
             "Workbook or sheet changed; discarded stale Data Table result",
+        );
+        ctx.what_if.dtable_msg = msg.into();
+        *ctx.status = msg.into();
+        return;
+    }
+    if host.is_editing() {
+        let ctx = host.ctx_mut();
+        let msg = tr(
+            "正在编辑单元格，已放弃模拟运算表结果",
+            "Cell editing in progress; discarded Data Table result",
         );
         ctx.what_if.dtable_msg = msg.into();
         *ctx.status = msg.into();
@@ -2809,6 +2831,8 @@ mod tests {
         formula_dlg: FormulaDialogsState,
         what_if: WhatIfDialogsState,
         adaptive_recalc_calls: usize,
+        editing: bool,
+        switch_sheet_ok: bool,
     }
 
     impl MockWhatIfHost {
@@ -2827,6 +2851,8 @@ mod tests {
                 view: DocViewState::new_blank(),
                 analysis: DocAnalysisState::default(),
                 adaptive_recalc_calls: 0,
+                editing: false,
+                switch_sheet_ok: true,
                 formula_dlg: FormulaDialogsState {
                     fn_wizard: None,
                     eval_formula_dlg: None,
@@ -2901,6 +2927,9 @@ mod tests {
         fn cell_in_any_pivot(&self, _sheet: usize, _r: u32, _c: u32) -> bool {
             false
         }
+        fn is_editing(&self) -> bool {
+            self.editing
+        }
         fn commit_edit(&mut self) {}
         fn write_preflight(&mut self, _keys: &[(u32, u32)], _label: &str) -> bool {
             true
@@ -2923,6 +2952,9 @@ mod tests {
         }
         fn broadcast_cells(&mut self, _keys: &[(usize, u32, u32)]) {}
         fn switch_sheet_view(&mut self, idx: usize) -> bool {
+            if !self.switch_sheet_ok {
+                return false;
+            }
             self.sheet_idx = idx;
             true
         }
@@ -3573,5 +3605,174 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(23.0));
         assert_eq!(app.undo.depth().0, undo0.0 + 1);
         assert!(app.wb.dirty);
+    }
+
+    #[test]
+    fn async_consolidate_scenario_and_data_table_respect_cell_editing_and_sheet_switch_guards() {
+        let _env = crate::test_env::TestEnv::new("async-what-if-editing-guards");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(20.0), formula: None });
+        }
+        app.wb.dirty = false;
+        let gen0 = app.doc_gen;
+        let undo0 = app.undo.depth();
+        let sheet_id = app.wb.sheet(0).identity;
+        let sheet_count0 = app.wb.sheets.len();
+
+        // Open Consolidate dialog and enter active inline cell editing.
+        app.dialogs.data.cs_dlg = Some(crate::ConsDlg {
+            funcs: sheetcore::consolidate::ConsFn::Sum,
+            sources: String::new(),
+            row_labels: false,
+            col_labels: false,
+            msg: String::new(),
+            ext_load: None,
+        });
+        app.sel = (2, 2);
+        app.sel_end = (2, 2);
+        app.begin_edit(Some("draft-value".into()));
+        assert!(app.editing.is_some());
+
+        // 1) Async Consolidate completion while editing must discard without mutating cells/undo/dialog.
+        let (tx_cs, rx_cs) = std::sync::mpsc::channel();
+        tx_cs
+            .send(crate::doc_session::BgConsolidateDone {
+                doc_uid: app.doc_uid,
+                wb_epoch: app.workspace.wb_epoch,
+                doc_gen: gen0,
+                sheet_identity: sheet_id,
+                at: (0, 0),
+                func: sheetcore::consolidate::ConsFn::Sum,
+                result: Ok(sheetcore::consolidate::ConsPlan {
+                    report: sheetcore::consolidate::ConsReport { rows: 1, cols: 1 },
+                    writes: vec![(
+                        (0, 0),
+                        Cell { value: Value::Number(999.0), formula: None },
+                    )],
+                }),
+            })
+            .expect("send bg consolidate");
+        app.doc.calc.bg_consolidate_rx = Some(rx_cs);
+
+        // 2) Async Scenario Summary completion while editing must discard without appending a sheet.
+        let (tx_sc, rx_sc) = std::sync::mpsc::channel();
+        tx_sc
+            .send(crate::doc_session::BgScenarioSummaryDone {
+                doc_uid: app.doc_uid,
+                wb_epoch: app.workspace.wb_epoch,
+                doc_gen: gen0,
+                sheet_identity: sheet_id,
+                focus: (0, 0, 0),
+                keys: vec![(0, 0)],
+                result_cells: vec![(0, 1)],
+                scenarios: vec![{
+                    let mut sc = sheetcore::scenarios::Scenario::new("乐观");
+                    sc.cells = vec![((0, 0), "30".into())];
+                    sc
+                }],
+                rows: vec![vec![Value::Number(20.0), Value::Number(60.0)]],
+            })
+            .expect("send bg scenario summary");
+        app.doc.calc.bg_scenario_summary_rx = Some(rx_sc);
+
+        // 3) Async Data Table completion while editing must discard without mutating cells/arrays.
+        let (tx_dt, rx_dt) = std::sync::mpsc::channel();
+        tx_dt
+            .send(crate::doc_session::BgDataTableDone {
+                doc_uid: app.doc_uid,
+                wb_epoch: app.workspace.wb_epoch,
+                doc_gen: gen0,
+                sheet_identity: sheet_id,
+                si: 0,
+                mode: "单变量（列）",
+                out_rect: (1, 1, 1, 1),
+                cells: vec![(
+                    (1, 1),
+                    Cell { value: Value::Number(777.0), formula: Some("{=TABLE(,A1)}".into()) },
+                )],
+            })
+            .expect("send bg data table");
+        app.doc.calc.bg_data_table_rx = Some(rx_dt);
+
+        app.poll_async_ui_jobs();
+
+        assert!(app.doc.calc.bg_consolidate_rx.is_none());
+        assert!(app.doc.calc.bg_scenario_summary_rx.is_none());
+        assert!(app.doc.calc.bg_data_table_rx.is_none());
+        assert!(app.editing.is_some(), "active editor must remain intact");
+        assert_eq!(app.editing.as_ref().unwrap().buf, "draft-value");
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0), "consolidate must not write while editing");
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "data table must not write while editing");
+        assert!(app.wb.sheet(0).arrays.is_empty(), "data table must not register array while editing");
+        assert_eq!(app.wb.sheets.len(), sheet_count0, "scenario summary must not append sheet while editing");
+        assert_eq!(app.doc_gen, gen0, "doc_gen must not advance while editing");
+        assert_eq!(app.undo.depth(), undo0, "undo stack must remain untouched while editing");
+        assert!(!app.wb.dirty, "dirty flag must remain untouched while editing");
+        assert!(
+            app.dialogs.data.cs_dlg.as_ref().is_some_and(|d| d.msg.contains("正在编辑")),
+            "cs_dlg must stay open with editing-guard message"
+        );
+        assert!(
+            app.dialogs.what_if.scen_msg.contains("正在编辑")
+                || app.dialogs.what_if.scen_msg.contains("editing"),
+            "scen_msg={}",
+            app.dialogs.what_if.scen_msg
+        );
+        assert!(
+            app.dialogs.what_if.dtable_msg.contains("正在编辑")
+                || app.dialogs.what_if.dtable_msg.contains("editing"),
+            "dtable_msg={}",
+            app.dialogs.what_if.dtable_msg
+        );
+
+        // Once editing ends, fresh async Consolidate commits normally.
+        app.editing = None;
+        let (tx_cs2, rx_cs2) = std::sync::mpsc::channel();
+        tx_cs2
+            .send(crate::doc_session::BgConsolidateDone {
+                doc_uid: app.doc_uid,
+                wb_epoch: app.workspace.wb_epoch,
+                doc_gen: gen0,
+                sheet_identity: sheet_id,
+                at: (0, 0),
+                func: sheetcore::consolidate::ConsFn::Sum,
+                result: Ok(sheetcore::consolidate::ConsPlan {
+                    report: sheetcore::consolidate::ConsReport { rows: 1, cols: 1 },
+                    writes: vec![(
+                        (0, 0),
+                        Cell { value: Value::Number(999.0), formula: None },
+                    )],
+                }),
+            })
+            .expect("send bg consolidate 2");
+        app.doc.calc.bg_consolidate_rx = Some(rx_cs2);
+        app.poll_async_ui_jobs();
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(999.0));
+        assert!(app.dialogs.data.cs_dlg.is_none());
+        assert_eq!(app.undo.depth().0, undo0.0 + 1);
+
+        // 4) commit_scenario_summary_sheet must not clobber selection if switch_sheet_view returns false.
+        let mut host = MockWhatIfHost::new();
+        host.sel = (4, 3);
+        host.sel_end = (6, 5);
+        host.switch_sheet_ok = false;
+        let mut scen = sheetcore::scenarios::Scenario::new("基准");
+        scen.cells = vec![((0, 0), "1".into())];
+        commit_scenario_summary_sheet(
+            &mut host,
+            (0, 0, 0),
+            &[(0, 0)],
+            &[(0, 1)],
+            &[scen],
+            &[vec![Value::Number(1.0), Value::Number(2.0)]],
+        )
+        .expect("commit summary sheet");
+        assert_eq!(host.sheet_idx, 0, "sheet_idx unchanged when switch_sheet_view refuses");
+        assert_eq!(host.sel, (4, 3), "sel must not be reset when switch_sheet_view returns false");
+        assert_eq!(host.sel_end, (6, 5), "sel_end must not be reset when switch_sheet_view returns false");
     }
 }

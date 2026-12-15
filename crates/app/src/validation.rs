@@ -772,6 +772,102 @@ mod tests {
             "cross-sheet DV must react to source sheet edits"
         );
     }
+
+    #[test]
+    fn local_subtotal_validation_refreshes_on_row_hide_and_cell_fn_tracks_workbook() {
+        let _env = crate::test_env::TestEnv::new("dv-subtotal-hide-and-cell-fn");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // Local Custom DV: =SUBTOTAL(109,$A$1:$A$3)>100 applied to B1 (value 1).
+        // Initially A1=60, A2=60, A3=10 => visible sum = 130 (>100), so B1 is valid.
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(60.0), formula: None });
+        app.wb.sheets[0].set(1, 0, Cell { value: Value::Number(60.0), formula: None });
+        app.wb.sheets[0].set(2, 0, Cell { value: Value::Number(10.0), formula: None });
+        app.wb.sheets[0].set(0, 1, Cell { value: Value::Number(1.0), formula: None });
+        app.wb.sheets[0].dv.push(dv::DataValidation {
+            ranges: vec![(0, 1, 0, 1)],
+            kind: dv::DvKind::Custom,
+            f1: "=SUBTOTAL(109,$A$1:$A$3)>100".into(),
+            ..Default::default()
+        });
+        assert!(
+            !sheet_dv_may_reference_other_sheets(&app.wb, 0),
+            "SUBTOTAL over local range stays local-scoped"
+        );
+
+        app.show_invalid(&ctx);
+        poll_until_checked(&mut app, &ctx);
+        assert!(
+            app.caches.invalid_cells.is_empty(),
+            "B1 should be valid when SUBTOTAL(109, A1:A3)=130 > 100"
+        );
+        let gen0 = app.validation_generation();
+
+        // Manually hide row 1 (value 60) -> SUBTOTAL(109, A1:A3)=70 <= 100 -> B1 becomes invalid!
+        app.wb.sheets[0].hidden_rows_user.insert(1);
+        let gen_manual_hide = app.validation_generation();
+        assert_ne!(
+            gen_manual_hide, gen0,
+            "manual row hide must bump validation_generation for SUBTOTAL(109) DV"
+        );
+        app.refresh_invalid(&ctx);
+        poll_until_checked(&mut app, &ctx);
+        assert_eq!(
+            app.caches.invalid_cells,
+            [(0, 1)].into_iter().collect(),
+            "B1 must be circled invalid after manual hide drops SUBTOTAL(109) below threshold"
+        );
+
+        // Unhide row 1 manually -> valid again, then AutoFilter-hide row 0 -> invalid again.
+        app.wb.sheets[0].hidden_rows_user.remove(&1);
+        let gen_unhide = app.validation_generation();
+        assert_ne!(gen_unhide, gen_manual_hide);
+        app.refresh_invalid(&ctx);
+        poll_until_checked(&mut app, &ctx);
+        assert!(app.caches.invalid_cells.is_empty());
+
+        app.wb.sheets[0].hidden_rows.insert(0);
+        let gen_filter_hide = app.validation_generation();
+        assert_ne!(
+            gen_filter_hide, gen_unhide,
+            "AutoFilter row hide must bump validation_generation for SUBTOTAL/AGGREGATE DV"
+        );
+        app.refresh_invalid(&ctx);
+        poll_until_checked(&mut app, &ctx);
+        assert_eq!(
+            app.caches.invalid_cells,
+            [(0, 1)].into_iter().collect(),
+            "B1 must be circled invalid after AutoFilter hide"
+        );
+
+        // Column hide and zero row-height revisions also invalidate local fingerprint.
+        app.wb.sheets[0].hidden_cols.insert(0);
+        let gen_col_hide = app.validation_generation();
+        assert_ne!(gen_col_hide, gen_filter_hide);
+        app.wb.sheets[0].rows.set(2, 0.0);
+        let gen_zero_row = app.validation_generation();
+        assert_ne!(gen_zero_row, gen_col_hide);
+
+        // CELL("filename") must be classified as workbook/cross-sheet scoped and react to path/doc_gen.
+        app.wb.sheets[0].dv.push(dv::DataValidation {
+            ranges: vec![(1, 1, 1, 1)],
+            kind: dv::DvKind::Custom,
+            f1: r#"=LEN(CELL("filename"))>0"#.into(),
+            ..Default::default()
+        });
+        assert!(
+            sheet_dv_may_reference_other_sheets(&app.wb, 0),
+            "CELL(\"filename\") must stay workbook-scoped so path/sheet metadata changes invalidate circles"
+        );
+        let gen_cell_before = app.validation_generation();
+        app.wb.path = Some(std::path::PathBuf::from("report_v2.xlsx"));
+        assert_ne!(
+            app.validation_generation(),
+            gen_cell_before,
+            "workbook path change must invalidate CELL(\"filename\") DV"
+        );
+    }
 }
 
 fn find_invalid(wb: &Workbook, si: usize, cancel: &AtomicBool) -> Option<Circles> {
@@ -919,6 +1015,7 @@ pub(super) fn sheet_dv_may_reference_other_sheets(wb: &Workbook, si: usize) -> b
             || expr_contains_ident_ci(trimmed, "SHEETS")
             || expr_contains_ident_ci(trimmed, "SHEET")
             || expr_contains_ident_ci(trimmed, "INFO")
+            || expr_contains_ident_ci(trimmed, "CELL")
         {
             return true;
         }
@@ -1031,10 +1128,18 @@ fn validation_scope_fingerprint(wb: &Workbook, si: usize, cross_sheet: bool) -> 
     wb.sheets.len().hash(&mut h);
     wb.date_system.is_1904().hash(&mut h);
     wb.precision_as_displayed.hash(&mut h);
+    if cross_sheet {
+        wb.path.hash(&mut h);
+    }
     if let Some(sh) = wb.sheets.get(si) {
         sh.identity.hash(&mut h);
+        sh.name.hash(&mut h);
         sh.coordinate_revision().hash(&mut h);
         sh.display_style_revision().hash(&mut h);
+        sh.hidden_rows.revision().hash(&mut h);
+        sh.hidden_rows_user.revision().hash(&mut h);
+        sh.hidden_cols.revision().hash(&mut h);
+        sh.rows.zero_size_revision().hash(&mut h);
         sh.dv.hash(&mut h);
         sh.tables.len().hash(&mut h);
         for t in &sh.tables {

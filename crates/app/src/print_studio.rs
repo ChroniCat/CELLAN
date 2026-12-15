@@ -4284,6 +4284,73 @@ mod tests {
     }
 
     #[test]
+    fn parked_tab_png_export_error_attaches_notice_to_owning_tab_only() {
+        let _env = TestEnv::new("parked-png-err-notice-isolation");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("报表A".into()),
+                formula: None,
+            },
+        );
+        let uid_a = app.doc_uid;
+
+        // Enqueue a failing background PNG export on Tab A, then switch to Tab B so Tab A is parked.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("目标目录不可写".into())).expect("send png export error");
+        app.tasks.png_export = Some(rx);
+
+        crate::doc_io::tabs::open_detached_workbook_in_new_tab(
+            &mut app,
+            sheetcore::Workbook::new_blank(),
+            String::new(),
+            None,
+        );
+        let uid_b = app.doc_uid;
+        assert_eq!(app.workspace.tabs.len(), 2, "Tab A must be parked when opening Tab B");
+        assert_ne!(uid_a, uid_b);
+        assert!(app.doc.load.notice.is_none());
+
+        // Poll from active Tab B: parked Tab A's error must attach to Tab A's parked DocLoadState,
+        // NOT leak onto unrelated active Tab B.
+        app.csv_job_ui(&ctx);
+        assert!(
+            app.doc.load.notice.is_none(),
+            "parked Tab A PNG error must NOT leak onto active Tab B: {:?}",
+            app.doc.load.notice
+        );
+        let parked_a_notice = app
+            .workspace
+            .tabs
+            .iter()
+            .find_map(|t| match t {
+                crate::doc_session::TabSlot::Parked(d) if d.core.doc_uid == uid_a => {
+                    d.state.load.notice.clone()
+                }
+                _ => None,
+            })
+            .expect("parked Tab A must record its own png_export_err notice");
+        assert_eq!(parked_a_notice.tag, Some("png_export_err"));
+        assert_eq!(parked_a_notice.target_doc_uid, Some(uid_a));
+        assert!(parked_a_notice.detail.contains("目标目录不可写"));
+
+        // Switching back to Tab A surfaces Tab A's notice cleanly.
+        app.switch_tab(0);
+        assert_eq!(app.doc_uid, uid_a);
+        let restored = app
+            .doc
+            .load
+            .notice
+            .as_ref()
+            .expect("Tab A notice must surface upon switching back");
+        assert_eq!(restored.tag, Some("png_export_err"));
+        assert_eq!(restored.target_doc_uid, Some(uid_a));
+    }
+
+    #[test]
     fn native_print_streaming_renders_one_page_at_a_time_across_mixed_sheets() {
         let mut wb = sheetcore::Workbook::new_blank();
         wb.sheets[0].name = "资产负债表".into();

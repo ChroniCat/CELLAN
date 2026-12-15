@@ -246,7 +246,6 @@ pub(crate) fn transform_references(sheet: &mut Sheet, transform: &crate::transfo
     }
 }
 
-/// Shift the same sheet coordinates as the grid. An input removed by a structural edit cannot
 /// 在隔离的轻量化计算副本上评估所有方案在 `result_cells` 上的结果值。
 /// 优先通过 `shared_deps.fork_isolated()` 复用已有依赖图，避免无条件重调 `Deps::build`。
 pub fn evaluate_summary_rows(
@@ -342,6 +341,7 @@ pub fn build_summary_sheet(
     sh
 }
 
+/// Shift the same sheet coordinates as the grid. An input removed by a structural edit cannot
 /// subsequently overwrite the cell that has moved into its former address.
 pub(crate) fn shift_references(sheet: &mut Sheet, shift: &crate::refs::MappedShift) {
     if sheet.scenarios.is_empty() && sheet.scenario_settings.sqref.is_none() {

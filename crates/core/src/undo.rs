@@ -1031,6 +1031,13 @@ impl NoteUndoEdit {
         self.notes.is_empty() && self.threads.is_empty() && self.links.is_empty() && self.rich.is_empty()
     }
 
+    pub(crate) fn all_on_sheet(&self, sheet: usize) -> bool {
+        self.rich.iter().all(|&(si, ..)| si == sheet)
+            && self.links.iter().all(|&(si, ..)| si == sheet)
+            && self.notes.iter().all(|&(si, ..)| si == sheet)
+            && self.threads.iter().all(|&(si, ..)| si == sheet)
+    }
+
     pub fn payload_bytes(&self) -> usize {
         let note_b: usize = self
             .notes
@@ -4263,8 +4270,55 @@ impl TxAction {
         };
         let si = *sheet;
         let expected_id = *sheet_id;
-        if sheets.get(si).is_none_or(|sh| sh.identity != expected_id) {
-            return None;
+        let Some(target_sh) = sheets.get(si).filter(|sh| sh.identity == expected_id) else {
+            return Some((
+                Applied {
+                    touched: Vec::new(),
+                    label: self.label.clone(),
+                    focus: self.focus,
+                    skipped: deltas.len(),
+                    structural: false,
+                    coord_changed: false,
+                    refresh_sizes: None,
+                    style_changes: Vec::new(),
+                    merge_changes: Vec::new(),
+                    merge_conflict: false,
+                    total_touched: 0,
+                    recalc_journal: None,
+                    style_only: false,
+                },
+                false,
+                None,
+            ));
+        };
+        let arrays_changed = arrays.before != arrays.after;
+        if arrays_changed {
+            let expected_arrays = if redo { &arrays.before } else { &arrays.after };
+            let cur_canonical = crate::peer_meta::canonical_legacy_arrays(&target_sh.arrays);
+            let exp_canonical = crate::peer_meta::canonical_legacy_arrays(expected_arrays);
+            if cur_canonical != exp_canonical {
+                // Another peer modified sheet.arrays (e.g., added/changed a CSE array).
+                // Refuse atomically before mutating cells so we never clobber peer CSE arrays.
+                return Some((
+                    Applied {
+                        touched: Vec::new(),
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: deltas.len().max(1),
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        style_changes: Vec::new(),
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched: 0,
+                        recalc_journal: None,
+                        style_only: false,
+                    },
+                    false,
+                    None,
+                ));
+            }
         }
         let mut touched = Vec::with_capacity(deltas.len());
         let mut style_changes = Vec::new();
@@ -4296,21 +4350,25 @@ impl TxAction {
                 touched.push((d.sheet, d.row, d.col));
             }
         }
-        let before_arr = sheets.get(arrays.sheet).map(|s| s.arrays.clone());
-        arrays.apply(sheets, redo, &mut touched);
-        let array_sync = before_arr.and_then(|b| {
-            let after = sheets.get(arrays.sheet)?.arrays.clone();
-            let cb = crate::peer_meta::canonical_legacy_arrays(&b);
-            let ca = crate::peer_meta::canonical_legacy_arrays(&after);
-            (cb != ca).then_some((
-                arrays.sheet,
-                crate::sync::SheetMetaKind::LegacyArrays {
-                    before: cb,
-                    after: ca,
-                },
-            ))
-        });
         let skipped = excluded.len();
+        let array_sync = if skipped == 0 && arrays_changed {
+            let before_arr = sheets.get(arrays.sheet).map(|s| s.arrays.clone());
+            arrays.apply(sheets, redo, &mut touched);
+            before_arr.and_then(|b| {
+                let after = sheets.get(arrays.sheet)?.arrays.clone();
+                let cb = crate::peer_meta::canonical_legacy_arrays(&b);
+                let ca = crate::peer_meta::canonical_legacy_arrays(&after);
+                (cb != ca).then_some((
+                    arrays.sheet,
+                    crate::sync::SheetMetaKind::LegacyArrays {
+                        before: cb,
+                        after: ca,
+                    },
+                ))
+            })
+        } else {
+            None
+        };
         if skipped != 0 {
             let mut next = Vec::with_capacity(deltas.len().saturating_sub(skipped));
             for (i, d) in deltas.iter().enumerate() {
@@ -4320,7 +4378,7 @@ impl TxAction {
             }
             *deltas = std::sync::Arc::new(next);
         }
-        let keep = !deltas.is_empty() || arrays.before != arrays.after;
+        let keep = !deltas.is_empty() || (skipped == 0 && arrays_changed);
         let total_touched = touched.len();
         Some((
             Applied {
@@ -6128,7 +6186,9 @@ impl CowBatchAction {
         redo: bool,
         mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
     ) -> Option<(Applied, bool, Vec<(usize, crate::sync::SheetMetaKind)>, bool)> {
-        if self.extra_sheets.is_empty() {
+        if self.extra_sheets.is_empty()
+            && self.notes.as_ref().is_none_or(|n| n.all_on_sheet(self.sheet))
+        {
             return self.apply_single(site, stamp, sheets, redo, &mut guard, None);
         }
         let mut combined = Applied {
@@ -11341,10 +11401,13 @@ impl UndoStack {
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let (applied, keep, array_sync) =
                         action.apply_data_table(sheets, false, &mut guard)?;
+                    let changed_arrays = array_sync.is_some();
                     if let Some(sync) = array_sync {
                         self.last_meta_sync.push(sync);
                     }
-                    self.last_needs_recalc = true;
+                    if !applied.touched.is_empty() || changed_arrays {
+                        self.last_needs_recalc = true;
+                    }
                     self.commit_undo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
@@ -11644,10 +11707,13 @@ impl UndoStack {
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let (applied, keep, array_sync) =
                         action.apply_data_table(sheets, true, &mut guard)?;
+                    let changed_arrays = array_sync.is_some();
                     if let Some(sync) = array_sync {
                         self.last_meta_sync.push(sync);
                     }
-                    self.last_needs_recalc = true;
+                    if !applied.touched.is_empty() || changed_arrays {
+                        self.last_needs_recalc = true;
+                    }
                     self.commit_redo_entry(keep.then_some(entry));
                     return Some(applied);
                 }
@@ -15883,5 +15949,186 @@ mod array_edit_tests {
 
         assert_eq!(wb.sheets[0].get(6, 0).expect("row 6 redone").value, Value::Number(90.0));
         assert_eq!(wb.sheets[0].style_of(6, 0), 14);
+    }
+
+    #[test]
+    fn data_table_undo_redo_preserves_peer_arrays_on_collab_conflict_and_sheet_mismatch() {
+        use crate::model::Value;
+
+        // 1) Total collab conflict + peer CSE array added: undo must NOT clobber peer's sheet.arrays
+        //    or report touched cells or retain an empty entry.
+        {
+            let mut wb = Workbook::new_blank();
+            let commit = crate::tx::WorkbookTx::execute(
+                &mut wb,
+                crate::tx::TxIntent::DataTable {
+                    sheet: 0,
+                    out_rect: (1, 1, 2, 2),
+                    cells: vec![
+                        ((1, 1), Cell { value: Value::Number(10.0), formula: Some("=TABLE(A1,)".into()) }),
+                        ((2, 2), Cell { value: Value::Number(20.0), formula: Some("=TABLE(A1,)".into()) }),
+                    ],
+                },
+                (0, 1, 1),
+            )
+            .expect("execute DataTable tx");
+            let mut undo = UndoStack::new();
+            undo.push_tx(commit);
+
+            // Peer B overwrites both cells AND adds a separate CSE array F2:G4.
+            wb.sheets[0].set(1, 1, Cell { value: Value::Number(999.0), formula: None });
+            wb.sheets[0].set(2, 2, Cell { value: Value::Number(888.0), formula: None });
+            let peer_array = (CellRef::new(1, 5), (1, 5, 3, 6));
+            wb.sheets[0].arrays.push(peer_array);
+            let arrays_before_undo = wb.sheets[0].arrays.clone();
+
+            let undone = undo
+                .undo_workbook(&mut wb, |_, _, _, _| true)
+                .expect("conflict must return Applied with skipped count, not None");
+            assert!(undone.skipped >= 2, "skipped={}", undone.skipped);
+            assert!(undone.touched.is_empty(), "zero cells should be mutated on array conflict");
+            assert_eq!(wb.sheets[0].arrays, arrays_before_undo, "peer CSE array must survive intact");
+            assert_eq!(wb.sheets[0].value(1, 1), Value::Number(999.0));
+            assert_eq!(undo.depth(), (0, 0), "conflicted entry must not be pushed to undone");
+        }
+
+        // 2) Total cell conflict with matching sheet.arrays: arrays must still NOT be reverted.
+        {
+            let mut wb = Workbook::new_blank();
+            let commit = crate::tx::WorkbookTx::execute(
+                &mut wb,
+                crate::tx::TxIntent::DataTable {
+                    sheet: 0,
+                    out_rect: (1, 1, 1, 1),
+                    cells: vec![((1, 1), Cell { value: Value::Number(10.0), formula: Some("=TABLE(A1,)".into()) })],
+                },
+                (0, 1, 1),
+            )
+            .expect("execute DataTable tx");
+            let mut undo = UndoStack::new();
+            undo.push_tx(commit);
+
+            wb.sheets[0].set(1, 1, Cell { value: Value::Text("peer".into()), formula: None });
+            let arrays_before_undo = wb.sheets[0].arrays.clone();
+
+            let undone = undo
+                .undo_workbook(&mut wb, |_, _, _, _| true)
+                .expect("cell conflict must return Applied");
+            assert_eq!(undone.skipped, 1);
+            assert!(undone.touched.is_empty());
+            assert_eq!(wb.sheets[0].arrays, arrays_before_undo);
+            assert_eq!(undo.depth(), (0, 0));
+        }
+
+        // 3) Sheet identity mismatch: returns Some(Applied { skipped }) and cleans stack cleanly.
+        {
+            let mut wb = Workbook::new_blank();
+            let commit = crate::tx::WorkbookTx::execute(
+                &mut wb,
+                crate::tx::TxIntent::DataTable {
+                    sheet: 0,
+                    out_rect: (1, 1, 1, 1),
+                    cells: vec![((1, 1), Cell { value: Value::Number(10.0), formula: Some("=TABLE(A1,)".into()) })],
+                },
+                (0, 1, 1),
+            )
+            .expect("execute DataTable tx");
+            let mut undo = UndoStack::new();
+            undo.push_tx(commit);
+
+            wb.sheets[0].identity = wb.sheets[0].identity.wrapping_add(1);
+            let undone = undo
+                .undo_workbook(&mut wb, |_, _, _, _| true)
+                .expect("sheet mismatch must report Applied { skipped } rather than silently dropping with None");
+            assert_eq!(undone.skipped, 1);
+            assert!(undone.touched.is_empty());
+            assert_eq!(undo.depth(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn multisheet_cow_batch_surviving_live_sheet_notes_replay_after_promotion_and_sheet_delete() {
+        use crate::model::Value;
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet2"));
+        let s0_n = 10_000u32;
+        let s1_n = 8_000u32;
+        let before = wb.clone();
+        let mut deltas = Vec::with_capacity((s0_n + s1_n) as usize);
+        for r in 0..s0_n {
+            deltas.push(CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: r,
+                col: 0,
+                before: Cell::default(),
+                after: Cell { value: Value::Number(1.0), formula: None },
+                before_style: 0,
+                after_style: 0,
+            });
+            wb.sheets[0].set(r, 0, Cell { value: Value::Number(1.0), formula: None });
+        }
+        for r in 0..s1_n {
+            deltas.push(CellDelta {
+                dynamic: None,
+                sheet: 1,
+                row: r,
+                col: 0,
+                before: Cell::default(),
+                after: Cell { value: Value::Number(2.0), formula: None },
+                before_style: 0,
+                after_style: 0,
+            });
+            wb.sheets[1].set(r, 0, Cell { value: Value::Number(2.0), formula: None });
+        }
+        let note_after = crate::notes::Note {
+            r: 0,
+            c: 5,
+            text: "sheet0-note".into(),
+            author: "tester".into(),
+        };
+        wb.sheets[0].notes.insert(CellRef::new(0, 5), note_after.clone());
+        let notes = NoteUndoEdit {
+            notes: vec![(0, (0, 5), None, Some(note_after.clone()))],
+            ..Default::default()
+        };
+
+        let mut prepared = Action {
+            label: "多表替换".into(),
+            deltas,
+            focus: (0, 0, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        }
+        .prepare();
+        prepared.precompress_replacement_with_before(&before);
+        let mut undo = UndoStack::new();
+        undo.push_prepared_replacement_with_notes(prepared, &before, Some(notes));
+
+        // Conflict ALL cells on Sheet 0 so Undo drops Sheet 0's cell part and promotes Sheet 1
+        // into `*self` (`extra_sheets` becomes empty) while Sheet 0's note replays and remains in `self.notes`.
+        for r in 0..s0_n {
+            wb.sheets[0].set(r, 0, Cell { value: Value::Number(99.0), formula: None });
+        }
+        let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo");
+        assert_eq!(undone.skipped, s0_n as usize);
+        assert!(wb.sheets[0].notes.get(&CellRef::new(0, 5)).is_none(), "Sheet 0 note must undo");
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Empty, "Sheet 1 cells must undo");
+
+        // Now delete Sheet 1; Redo must STILL replay Sheet 0's surviving note instead of returning early.
+        wb.sheets.pop();
+        let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo");
+        assert_eq!(redone.skipped, s1_n as usize);
+        assert_eq!(
+            wb.sheets[0].notes.get(&CellRef::new(0, 5)),
+            Some(&note_after),
+            "surviving Sheet 0 note must replay even after promoted Sheet 1 is deleted"
+        );
     }
 }

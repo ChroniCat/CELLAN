@@ -4176,6 +4176,12 @@ impl SheetApp {
                         if let Some(d) = self.dialogs.data.cs_dlg.as_mut() {
                             d.msg = msg;
                         }
+                    } else if self.editing.is_some() {
+                        let msg = "正在编辑单元格，已放弃合并计算结果".to_string();
+                        self.status = msg.clone();
+                        if let Some(d) = self.dialogs.data.cs_dlg.as_mut() {
+                            d.msg = msg;
+                        }
                     } else {
                         match done.result {
                             Ok(plan) => match self.commit_consolidate_plan(
@@ -16507,6 +16513,9 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     }
     fn cell_in_any_pivot(&self, sheet: usize, r: u32, c: u32) -> bool {
         SheetApp::cell_in_any_pivot(self, sheet, r, c)
+    }
+    fn is_editing(&self) -> bool {
+        self.editing.is_some()
     }
     fn commit_edit(&mut self) {
         SheetApp::commit_edit(self, None);
