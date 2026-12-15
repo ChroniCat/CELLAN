@@ -7,6 +7,9 @@ use crate::{
         font::{Font, FontImpl},
         Galley, LayoutJob,
     },
+    texture_atlas::{
+        FONT_ATLAS_REBUILD_FILL_RATIO, MAX_FONT_ATLAS_HEIGHT, MAX_FONT_ATLAS_WIDTH,
+    },
     TextureAtlas,
 };
 use emath::{NumExt as _, OrderedFloat};
@@ -455,7 +458,8 @@ impl Fonts {
         let pixels_per_point_changed = fonts_and_cache.fonts.pixels_per_point != pixels_per_point;
         let max_texture_side_changed = fonts_and_cache.fonts.max_texture_side != max_texture_side;
         let backend_mode_changed = fonts_and_cache.fonts.backend_mode != desired_backend;
-        let font_atlas_almost_full = fonts_and_cache.fonts.atlas.lock().fill_ratio() > 0.8;
+        let font_atlas_almost_full =
+            fonts_and_cache.fonts.atlas.lock().fill_ratio() > FONT_ATLAS_REBUILD_FILL_RATIO;
         let needs_recreate = pixels_per_point_changed
             || max_texture_side_changed
             || backend_mode_changed
@@ -671,10 +675,14 @@ impl FontsImpl {
         let backend_mode = dwrite::current_backend_mode();
         dwrite::publish_cleartype_state(backend_mode);
 
-        let texture_width = max_texture_side.at_most(16 * 1024);
+        let texture_width = max_texture_side.at_most(MAX_FONT_ATLAS_WIDTH);
         let initial_height = 32; // Keep initial font atlas small, so it is fast to upload to GPU. This will expand as needed anyways.
-        let atlas = TextureAtlas::new_with_subpixel(
+        let max_height = max_texture_side
+            .at_most(MAX_FONT_ATLAS_HEIGHT)
+            .max(initial_height);
+        let atlas = TextureAtlas::new_with_limits(
             [texture_width, initial_height],
+            max_height,
             backend_mode == TextBackendMode::ClearTypeSubpixel,
         );
 

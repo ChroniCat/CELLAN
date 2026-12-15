@@ -282,11 +282,16 @@ pub struct FontImage {
 
     /// Optional per-texel 3x1 RGB ClearType subpixel coverage (`[r, g, b]` in `0..=255`).
     ///
-    /// When `Some`, `srgba_pixels` outputs linear RGB subpixel masks directly (with solid white
-    /// `[255, 255, 255, 255]` at `(0, 0)` and neutral `[a, a, a, a]` for discs/fallback glyphs)
-    /// for hardware dual-source ClearType blending.
+    /// Stored behind an `Arc` so full-atlas `ImageDelta::full(self.image.clone(), ...)`
+    /// is an O(1) refcount bump instead of cloning tens of MiB on the UI thread; writes
+    /// mutate in place via `Arc::make_mut` once the previous frame's delta is dropped.
+    ///
+    /// When `Some`, `pixels` stays empty (3 B/texel instead of 7 B/texel) and
+    /// `srgba_pixels` / `write_srgba_pixels` output linear RGB subpixel masks directly
+    /// (with solid white `[255, 255, 255, 255]` at `(0, 0)` and neutral `[a, a, a, a]`
+    /// for discs/fallback glyphs) for hardware dual-source ClearType blending.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
-    pub(crate) subpixel_rgb: Option<Vec<[u8; 3]>>,
+    pub(crate) subpixel_rgb: Option<Arc<Vec<[u8; 3]>>>,
 }
 
 impl FontImage {
@@ -302,8 +307,8 @@ impl FontImage {
         let len = size[0] * size[1];
         Self {
             size,
-            pixels: vec![0.0; len],
-            subpixel_rgb: Some(vec![[0, 0, 0]; len]),
+            pixels: Vec::new(),
+            subpixel_rgb: Some(Arc::new(vec![[0, 0, 0]; len])),
         }
     }
 
@@ -312,30 +317,74 @@ impl FontImage {
         self.subpixel_rgb.is_some()
     }
 
-    /// Write a neutral grayscale coverage value `[0.0..=1.0]` into both `pixels` and
-    /// (when active) `subpixel_rgb` as `[a, a, a]`.
+    /// Number of texels stored in the active backing buffer (`subpixel_rgb` in ClearType mode,
+    /// `pixels` in grayscale mode).
+    #[inline]
+    pub fn texel_len(&self) -> usize {
+        if let Some(rgb) = self.subpixel_rgb.as_deref() {
+            rgb.len()
+        } else {
+            self.pixels.len()
+        }
+    }
+
+    /// Write a neutral grayscale coverage value `[0.0..=1.0]` into the active backing buffer
+    /// (`subpixel_rgb` as `[a, a, a]` in ClearType mode, or `pixels` in grayscale mode).
     #[inline]
     pub(crate) fn set_coverage_linear(&mut self, (x, y): (usize, usize), coverage: f32) {
         let [w, h] = self.size;
         assert!(x < w && y < h);
         let idx = y * w + x;
         let clamped = coverage.clamp(0.0, 1.0);
-        self.pixels[idx] = clamped;
         if let Some(rgb) = self.subpixel_rgb.as_mut() {
             let a = fast_round(clamped * 255.0);
-            rgb[idx] = [a, a, a];
+            Arc::make_mut(rgb)[idx] = [a, a, a];
+        } else {
+            self.pixels[idx] = clamped;
         }
     }
 
     /// Write a 3x1 ClearType RGB subpixel coverage triplet `[r, g, b]` in `0..=255`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn set_subpixel_rgb(&mut self, (x, y): (usize, usize), rgb: [u8; 3]) {
         let [w, h] = self.size;
         assert!(x < w && y < h);
         let idx = y * w + x;
-        self.pixels[idx] = subpixel_luma(rgb);
         if let Some(buf) = self.subpixel_rgb.as_mut() {
-            buf[idx] = rgb;
+            Arc::make_mut(buf)[idx] = rgb;
+        } else {
+            self.pixels[idx] = subpixel_luma(rgb);
+        }
+    }
+
+    /// Copy a packed `width × height` 3x1 ClearType RGB glyph bitmap into the atlas at `(x, y)`.
+    pub(crate) fn write_subpixel_rgb_rect(
+        &mut self,
+        (x, y): (usize, usize),
+        width: usize,
+        height: usize,
+        src: &[[u8; 3]],
+    ) {
+        let [w, h] = self.size;
+        assert!(x + width <= w && y + height <= h);
+        assert_eq!(src.len(), width * height);
+        if let Some(buf) = self.subpixel_rgb.as_mut() {
+            let dst = Arc::make_mut(buf);
+            for row in 0..height {
+                let dst_start = (y + row) * w + x;
+                let src_start = row * width;
+                dst[dst_start..dst_start + width]
+                    .copy_from_slice(&src[src_start..src_start + width]);
+            }
+        } else {
+            for row in 0..height {
+                let dst_start = (y + row) * w + x;
+                let src_start = row * width;
+                for col in 0..width {
+                    self.pixels[dst_start + col] = subpixel_luma(src[src_start + col]);
+                }
+            }
         }
     }
 
@@ -351,31 +400,51 @@ impl FontImage {
         let stride = self.width();
         let pad = spread.ceil() as usize;
         let mut maxima = std::collections::VecDeque::new();
-        for row in y..y + height {
-            let start = row * stride + x;
-            let end = start + width + pad;
-            let gray = &mut self.pixels[start..end];
-            if let Some(rgb) = &mut self.subpixel_rgb {
-                let rgb = &mut rgb[start..end];
+        if let Some(rgb_arc) = self.subpixel_rgb.as_mut() {
+            let rgb_buf = Arc::make_mut(rgb_arc);
+            for row in y..y + height {
+                let start = row * stride + x;
+                let end = start + width + pad;
+                let rgb = &mut rgb_buf[start..end];
                 for channel in 0..3 {
                     expand_coverage(
                         rgb.iter_mut().map(|pixel| &mut pixel[channel]),
-                        width, spread, &mut maxima, fast_round,
+                        width,
+                        spread,
+                        &mut maxima,
+                        fast_round,
                     );
                 }
-                for (dst, &src) in gray.iter_mut().zip(rgb.iter()) {
-                    *dst = subpixel_luma(src);
-                }
-            } else {
+            }
+        } else {
+            for row in y..y + height {
+                let start = row * stride + x;
+                let end = start + width + pad;
+                let gray = &mut self.pixels[start..end];
                 expand_coverage(gray.iter_mut(), width, spread, &mut maxima, |v| v);
             }
         }
     }
 
     pub(crate) fn resize_buffers(&mut self, new_len: usize) {
-        self.pixels.resize(new_len, 0.0);
         if let Some(buf) = self.subpixel_rgb.as_mut() {
-            buf.resize(new_len, [0, 0, 0]);
+            if let Some(vec) = Arc::get_mut(buf) {
+                if new_len > vec.len() {
+                    vec.reserve_exact(new_len - vec.len());
+                }
+                vec.resize(new_len, [0, 0, 0]);
+            } else {
+                let mut next = Vec::with_capacity(new_len);
+                let copy_len = buf.len().min(new_len);
+                next.extend_from_slice(&buf[..copy_len]);
+                next.resize(new_len, [0, 0, 0]);
+                *buf = Arc::new(next);
+            }
+        } else {
+            if new_len > self.pixels.len() {
+                self.pixels.reserve_exact(new_len - self.pixels.len());
+            }
+            self.pixels.resize(new_len, 0.0);
         }
     }
 
@@ -399,8 +468,9 @@ impl FontImage {
         // TODO(emilk): this default coverage gamma is a magic constant, chosen by eye. I don't even know why we need it.
         // Maybe we need to implement the ideas in https://hikogui.org/2022/10/24/the-trouble-with-anti-aliasing.html
         let gamma = gamma.unwrap_or(0.55);
-        let subpixel_rgb = self.subpixel_rgb.as_deref();
-        (0..self.pixels.len()).map(move |idx| {
+        let subpixel_rgb = self.subpixel_rgb.as_deref().map(Vec::as_slice);
+        let len = subpixel_rgb.map_or(self.pixels.len(), <[[u8; 3]]>::len);
+        (0..len).map(move |idx| {
             if let Some(rgb) = subpixel_rgb {
                 let [r, g, b] = rgb[idx];
                 let a = r.max(g).max(b);
@@ -414,35 +484,83 @@ impl FontImage {
         })
     }
 
+    /// Convert all texels to `sRGBA` premultiplied [`Color32`] pixels in `out`,
+    /// reserving exact capacity and avoiding per-texel mode branching.
+    pub fn write_srgba_pixels(&self, gamma: Option<f32>, out: &mut Vec<Color32>) {
+        self.write_srgba_rows(0..self.height(), gamma, out);
+    }
+
+    /// Convert a contiguous range of rows `rows` (`0..=self.height()`) into `sRGBA` premultiplied
+    /// [`Color32`] pixels inside `out` (reusing existing capacity across strip uploads).
+    pub fn write_srgba_rows(
+        &self,
+        rows: std::ops::Range<usize>,
+        gamma: Option<f32>,
+        out: &mut Vec<Color32>,
+    ) {
+        let [w, h] = self.size;
+        assert!(rows.start <= rows.end && rows.end <= h);
+        let start = rows.start * w;
+        let end = rows.end * w;
+        let count = end - start;
+        out.clear();
+        out.reserve_exact(count);
+        if let Some(rgb) = self.subpixel_rgb.as_deref() {
+            out.extend(rgb[start..end].iter().map(|&[r, g, b]| {
+                let a = r.max(g).max(b);
+                Color32::from_rgba_premultiplied(r, g, b, a)
+            }));
+        } else {
+            let gamma = gamma.unwrap_or(0.55);
+            out.extend(self.pixels[start..end].iter().map(|&cov| {
+                let a = fast_round(cov.powf(gamma) * 255.0);
+                Color32::from_rgba_premultiplied(a, a, a, a)
+            }));
+        }
+    }
+
     /// Clone a sub-region as a new image.
     pub fn region(&self, [x, y]: [usize; 2], [w, h]: [usize; 2]) -> Self {
         assert!(x + w <= self.width());
         assert!(y + h <= self.height());
 
-        let mut pixels = Vec::with_capacity(w * h);
-        for row in y..y + h {
-            let offset = row * self.width() + x;
-            pixels.extend(&self.pixels[offset..(offset + w)]);
-        }
-        assert_eq!(pixels.len(), w * h);
-
-        let subpixel_rgb = self.subpixel_rgb.as_ref().map(|src| {
+        if let Some(src) = self.subpixel_rgb.as_deref() {
             let mut dst = Vec::with_capacity(w * h);
             for row in y..y + h {
                 let offset = row * self.width() + x;
                 dst.extend_from_slice(&src[offset..(offset + w)]);
             }
             assert_eq!(dst.len(), w * h);
-            dst
-        });
-
-        Self {
-            size: [w, h],
-            pixels,
-            subpixel_rgb,
+            Self {
+                size: [w, h],
+                pixels: Vec::new(),
+                subpixel_rgb: Some(Arc::new(dst)),
+            }
+        } else {
+            let mut pixels = Vec::with_capacity(w * h);
+            for row in y..y + h {
+                let offset = row * self.width() + x;
+                pixels.extend_from_slice(&self.pixels[offset..(offset + w)]);
+            }
+            assert_eq!(pixels.len(), w * h);
+            Self {
+                size: [w, h],
+                pixels,
+                subpixel_rgb: None,
+            }
         }
     }
 }
+
+static SUBPIXEL_LUMA_LUT: [f32; 256] = {
+    let mut lut = [0.0_f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    lut
+};
 
 impl std::ops::Index<(usize, usize)> for FontImage {
     type Output = f32;
@@ -451,7 +569,16 @@ impl std::ops::Index<(usize, usize)> for FontImage {
     fn index(&self, (x, y): (usize, usize)) -> &f32 {
         let [w, h] = self.size;
         assert!(x < w && y < h);
-        &self.pixels[y * w + x]
+        let idx = y * w + x;
+        if let Some(rgb) = self
+            .subpixel_rgb
+            .as_deref()
+            .filter(|_| self.pixels.is_empty())
+        {
+            let luma_u8 = fast_round(subpixel_luma(rgb[idx]) * 255.0);
+            return &SUBPIXEL_LUMA_LUT[usize::from(luma_u8)];
+        }
+        &self.pixels[idx]
     }
 }
 
@@ -460,7 +587,13 @@ impl std::ops::IndexMut<(usize, usize)> for FontImage {
     fn index_mut(&mut self, (x, y): (usize, usize)) -> &mut f32 {
         let [w, h] = self.size;
         assert!(x < w && y < h);
-        &mut self.pixels[y * w + x]
+        let idx = y * w + x;
+        if self.pixels.is_empty() {
+            if let Some(rgb) = self.subpixel_rgb.as_deref() {
+                self.pixels = rgb.iter().copied().map(subpixel_luma).collect();
+            }
+        }
+        &mut self.pixels[idx]
     }
 }
 
@@ -603,6 +736,9 @@ impl ImageDelta {
 }
 
 #[cfg(test)]
+pub(crate) static DUAL_SOURCE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod cleartype_image_tests {
     use super::*;
     use crate::{
@@ -657,6 +793,9 @@ mod cleartype_image_tests {
     #[cfg(windows)]
     #[test]
     fn fonts_begin_pass_rebuilds_atlas_when_dual_source_flips_and_snaps_quads() {
+        let _serial = super::DUAL_SOURCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = dual_source_blending_supported();
         set_dual_source_blending_supported(false);
 
@@ -715,5 +854,125 @@ mod cleartype_image_tests {
 
         // Restore previous state
         set_dual_source_blending_supported(prev);
+    }
+
+    #[test]
+    fn cleartype_font_image_uses_3b_subpixel_only_and_zero_copy_clone_with_cow() {
+        let mut img = FontImage::new_subpixel([64, 16]);
+        assert!(img.pixels.is_empty());
+        assert_eq!(img.pixels.capacity(), 0);
+        assert_eq!(img.texel_len(), 64 * 16);
+        assert_eq!(img.subpixel_rgb.as_ref().unwrap().len(), 64 * 16);
+
+        let src = [[10, 20, 30], [240, 128, 32], [1, 2, 3], [255, 255, 255]];
+        img.write_subpixel_rgb_rect((4, 2), 2, 2, &src);
+
+        // Clone shares the underlying Arc buffer with O(1) zero-copy.
+        let snapshot = img.clone();
+        assert!(snapshot.pixels.is_empty());
+        assert!(Arc::ptr_eq(
+            img.subpixel_rgb.as_ref().unwrap(),
+            snapshot.subpixel_rgb.as_ref().unwrap(),
+        ));
+
+        // Mutating while snapshot is alive triggers copy-on-write and preserves snapshot.
+        img.set_subpixel_rgb((4, 2), [99, 88, 77]);
+        assert!(!Arc::ptr_eq(
+            img.subpixel_rgb.as_ref().unwrap(),
+            snapshot.subpixel_rgb.as_ref().unwrap(),
+        ));
+        assert_eq!(snapshot.subpixel_rgb.as_ref().unwrap()[2 * 64 + 4], [10, 20, 30]);
+        assert_eq!(img.subpixel_rgb.as_ref().unwrap()[2 * 64 + 4], [99, 88, 77]);
+        assert!(img.pixels.is_empty());
+
+        // Dropping snapshot restores unique ownership: subsequent writes mutate in place.
+        drop(snapshot);
+        let ptr_before = Arc::as_ptr(img.subpixel_rgb.as_ref().unwrap());
+        img.set_coverage_linear((5, 3), 0.5);
+        img.embolden_glyph((4, 2), 2, 2, 1.5);
+        assert_eq!(Arc::as_ptr(img.subpixel_rgb.as_ref().unwrap()), ptr_before);
+        assert!(img.pixels.is_empty());
+
+        // Shared resize detaches cleanly without mutating an in-flight clone.
+        let before_resize = img.clone();
+        assert!(Arc::ptr_eq(
+            img.subpixel_rgb.as_ref().unwrap(),
+            before_resize.subpixel_rgb.as_ref().unwrap(),
+        ));
+        img.size[1] = 32;
+        img.resize_buffers(64 * 32);
+        assert_eq!(before_resize.texel_len(), 64 * 16);
+        assert_eq!(img.texel_len(), 64 * 32);
+        assert!(img.pixels.is_empty());
+        assert_eq!(
+            img.subpixel_rgb.as_ref().unwrap()[..64 * 16],
+            before_resize.subpixel_rgb.as_ref().unwrap()[..],
+        );
+    }
+
+    #[test]
+    fn cleartype_and_grayscale_write_srgba_rows_match_srgba_pixels_byte_for_byte() {
+        let mut ct = FontImage::new_subpixel([13, 7]);
+        let mut gray = FontImage::new([13, 7]);
+        for y in 0..7 {
+            for x in 0..13 {
+                let r = ((x * 37 + y * 19) % 256) as u8;
+                let g = ((x * 13 + y * 53) % 256) as u8;
+                let b = ((x * 71 + y * 29) % 256) as u8;
+                ct.set_subpixel_rgb((x, y), [r, g, b]);
+                gray.set_coverage_linear((x, y), (r as f32) / 255.0);
+            }
+        }
+
+        for img in [&ct, &gray] {
+            let expected: Vec<Color32> = img.srgba_pixels(None).collect();
+            let mut full_out = Vec::new();
+            img.write_srgba_pixels(None, &mut full_out);
+            assert_eq!(full_out, expected);
+
+            // Chunked strip conversion (3-row strips over 7 rows -> 3 + 3 + 1) matches identically.
+            let mut chunked = Vec::new();
+            let mut scratch = Vec::new();
+            for y0 in (0..img.height()).step_by(3) {
+                let y1 = (y0 + 3).min(img.height());
+                img.write_srgba_rows(y0..y1, None, &mut scratch);
+                chunked.extend_from_slice(&scratch);
+            }
+            assert_eq!(chunked, expected);
+
+            // Region extraction preserves exact texel output without inflating ClearType pixels.
+            let sub = img.region([2, 1], [5, 4]);
+            if img.is_subpixel() {
+                assert!(sub.pixels.is_empty());
+            }
+            let sub_iter: Vec<Color32> = sub.srgba_pixels(None).collect();
+            let mut sub_out = Vec::new();
+            sub.write_srgba_pixels(None, &mut sub_out);
+            assert_eq!(sub_out, sub_iter);
+            for sy in 0..4 {
+                for sx in 0..5 {
+                    assert_eq!(sub_out[sy * 5 + sx], expected[(1 + sy) * 13 + (2 + sx)]);
+                }
+            }
+        }
+
+        // Empty 0x0 image works cleanly.
+        let empty = FontImage::new([0, 0]);
+        let mut empty_out = Vec::new();
+        empty.write_srgba_pixels(None, &mut empty_out);
+        assert!(empty_out.is_empty());
+    }
+
+    #[test]
+    fn cleartype_font_image_index_reads_luma_without_allocating_pixels() {
+        let mut img = FontImage::new_subpixel([4, 2]);
+        img.set_subpixel_rgb((0, 0), [0, 0, 0]);
+        img.set_subpixel_rgb((1, 0), [255, 255, 255]);
+        img.set_subpixel_rgb((2, 0), [240, 128, 32]);
+        assert_eq!(img[(0, 0)], 0.0);
+        assert_eq!(img[(1, 0)], 1.0);
+        let expected_luma = subpixel_luma([240, 128, 32]);
+        assert!((img[(2, 0)] - expected_luma).abs() < 0.005);
+        assert!(img.pixels.is_empty(), "Index read must not allocate pixels");
     }
 }
