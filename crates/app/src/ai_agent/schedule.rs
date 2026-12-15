@@ -4,7 +4,9 @@ use super::super::checkpoint;
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -188,6 +190,301 @@ impl Progress {
     }
 }
 
+enum IoOp {
+    Save {
+        generation: u64,
+        path: PathBuf,
+        journal: Box<Journal>,
+        wake: Option<egui::Context>,
+    },
+    Load {
+        generation: u64,
+        path: PathBuf,
+        wake: Option<egui::Context>,
+    },
+    Remove {
+        generation: u64,
+        path: PathBuf,
+        wake: Option<egui::Context>,
+    },
+}
+
+enum IoResult {
+    Loaded {
+        generation: u64,
+        path: PathBuf,
+        result: Result<Option<Journal>, String>,
+    },
+    Saved {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    Removed {
+        generation: u64,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Default)]
+struct IoQueueState {
+    ops: VecDeque<IoOp>,
+    active: bool,
+    closed: bool,
+}
+
+/// Dedicated single-thread ordered I/O worker for checkpoint persistence.
+/// Guarantees FIFO save/remove/load ordering, coalesces back-to-back saves to the same
+/// workbook path, and flushes all queued writes cleanly on drop.
+struct CheckpointIoWorker {
+    shared: Arc<(Mutex<IoQueueState>, Condvar)>,
+    tx_fallback: mpsc::Sender<IoResult>,
+    rx: mpsc::Receiver<IoResult>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    executed_saves: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CheckpointIoWorker {
+    fn spawn() -> Self {
+        let shared = Arc::new((Mutex::new(IoQueueState::default()), Condvar::new()));
+        let worker_shared = shared.clone();
+        let (tx, rx) = mpsc::channel();
+        let tx_fallback = tx.clone();
+        #[cfg(test)]
+        let executed_saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let worker_saves = executed_saves.clone();
+        let handle = std::thread::Builder::new()
+            .name("ai-checkpoint-io".into())
+            .spawn(move || {
+                loop {
+                    let op = {
+                        let (lock, cvar) = &*worker_shared;
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while state.ops.is_empty() && !state.closed {
+                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                        match state.ops.pop_front() {
+                            Some(op) => {
+                                if state.closed && matches!(op, IoOp::Load { .. }) {
+                                    if state.ops.is_empty() {
+                                        cvar.notify_all();
+                                    }
+                                    continue;
+                                }
+                                state.active = true;
+                                op
+                            }
+                            None => break,
+                        }
+                    };
+                    match op {
+                        IoOp::Save {
+                            generation,
+                            path,
+                            journal,
+                            wake,
+                        } => {
+                            let result = checkpoint::save(&path, journal.as_ref());
+                            #[cfg(test)]
+                            worker_saves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let _ = tx.send(IoResult::Saved { generation, result });
+                            if let Some(ctx) = wake {
+                                ctx.request_repaint();
+                            }
+                        }
+                        IoOp::Load {
+                            generation,
+                            path,
+                            wake,
+                        } => {
+                            let result = checkpoint::load::<Journal>(&path);
+                            let _ = tx.send(IoResult::Loaded {
+                                generation,
+                                path,
+                                result,
+                            });
+                            if let Some(ctx) = wake {
+                                ctx.request_repaint();
+                            }
+                        }
+                        IoOp::Remove {
+                            generation,
+                            path,
+                            wake,
+                        } => {
+                            let result = checkpoint::remove(&path);
+                            let _ = tx.send(IoResult::Removed { generation, result });
+                            if let Some(ctx) = wake {
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    let (lock, cvar) = &*worker_shared;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.active = false;
+                    if state.ops.is_empty() {
+                        cvar.notify_all();
+                    }
+                }
+            })
+            .ok();
+        Self {
+            shared,
+            tx_fallback,
+            rx,
+            handle,
+            #[cfg(test)]
+            executed_saves,
+        }
+    }
+
+    /// Returns `true` if a new op was enqueued, or `false` if coalesced into a queued save
+    /// for the same path.
+    fn enqueue_save(
+        &self,
+        generation: u64,
+        path: PathBuf,
+        journal: Box<Journal>,
+        wake: Option<egui::Context>,
+    ) -> bool {
+        if self.handle.is_none() {
+            let result = checkpoint::save(&path, journal.as_ref());
+            #[cfg(test)]
+            self.executed_saves
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.tx_fallback.send(IoResult::Saved { generation, result });
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(IoOp::Save {
+            generation: prev_gen,
+            path: prev_path,
+            journal: prev_journal,
+            wake: prev_wake,
+        }) = state.ops.back_mut()
+            && *prev_path == path
+        {
+            *prev_gen = generation;
+            *prev_journal = journal;
+            if wake.is_some() {
+                *prev_wake = wake;
+            }
+            return false;
+        }
+        state.ops.push_back(IoOp::Save {
+            generation,
+            path,
+            journal,
+            wake,
+        });
+        cvar.notify_one();
+        true
+    }
+
+    /// Returns `true` if a new write op was added, or `false` if it replaced a queued save
+    /// for the same path.
+    fn enqueue_remove(
+        &self,
+        generation: u64,
+        path: PathBuf,
+        wake: Option<egui::Context>,
+    ) -> bool {
+        if self.handle.is_none() {
+            let result = checkpoint::remove(&path);
+            let _ = self
+                .tx_fallback
+                .send(IoResult::Removed { generation, result });
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let replaced_save = matches!(
+            state.ops.back(),
+            Some(IoOp::Save { path: prev_path, .. }) if *prev_path == path
+        );
+        if replaced_save {
+            state.ops.pop_back();
+        }
+        state.ops.push_back(IoOp::Remove {
+            generation,
+            path,
+            wake,
+        });
+        cvar.notify_one();
+        !replaced_save
+    }
+
+    fn enqueue_load(&self, generation: u64, path: PathBuf, wake: Option<egui::Context>) {
+        if self.handle.is_none() {
+            let result = checkpoint::load::<Journal>(&path);
+            let _ = self.tx_fallback.send(IoResult::Loaded {
+                generation,
+                path,
+                result,
+            });
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(IoOp::Load {
+            generation: prev_gen,
+            path: prev_path,
+            wake: prev_wake,
+        }) = state.ops.back_mut()
+        {
+            *prev_gen = generation;
+            *prev_path = path;
+            if wake.is_some() {
+                *prev_wake = wake;
+            }
+            return;
+        }
+        state.ops.push_back(IoOp::Load {
+            generation,
+            path,
+            wake,
+        });
+        cvar.notify_one();
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        if self.handle.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.ops.is_empty() || state.active {
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for CheckpointIoWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Board {
     pub(crate) progress: Option<Progress>,
@@ -197,52 +494,148 @@ pub(crate) struct Board {
     digest: Option<mpsc::Receiver<Result<String, String>>>,
     pub(super) notice: String,
     pub(super) discard: bool,
+    generation: u64,
+    loading_gen: Option<u64>,
+    pending_write_ops: usize,
+    wake: Option<egui::Context>,
+    io: Option<CheckpointIoWorker>,
 }
 
 impl Board {
-    pub(crate) fn reload(&mut self, path: Option<&Path>) {
-        if self.path.as_deref() == path {
-            return;
+    fn io_worker(&mut self) -> &CheckpointIoWorker {
+        self.io.get_or_insert_with(CheckpointIoWorker::spawn)
+    }
+
+    fn poll_results(&mut self) {
+        let mut drained = Vec::new();
+        if let Some(io) = &self.io {
+            while let Ok(msg) = io.rx.try_recv() {
+                drained.push(msg);
+            }
         }
-        *self = Self {
-            path: path.map(Path::to_owned),
-            ..Self::default()
-        };
-        if let Some(p) = path {
-            match checkpoint::load(p) {
-                Ok(task) => self.resume = task,
-                Err(e) => self.notice = e,
+        for msg in drained {
+            match msg {
+                IoResult::Loaded {
+                    generation,
+                    path,
+                    result,
+                } => {
+                    if self.loading_gen == Some(generation)
+                        && generation == self.generation
+                        && self.path.as_deref() == Some(path.as_path())
+                    {
+                        self.loading_gen = None;
+                        match result {
+                            Ok(task) => self.resume = task,
+                            Err(e) => self.notice = e,
+                        }
+                    }
+                }
+                IoResult::Saved { generation, result }
+                | IoResult::Removed { generation, result } => {
+                    self.pending_write_ops = self.pending_write_ops.saturating_sub(1);
+                    if generation == self.generation
+                        && let Err(e) = result
+                    {
+                        self.notice = e;
+                    }
+                }
             }
         }
     }
-    pub(super) fn forget(&mut self) {
-        if let Some(p) = &self.path
-            && let Err(e) = checkpoint::remove(p)
-        {
-            self.notice = e;
+
+    pub(super) fn poll(&mut self, ctx: &egui::Context) {
+        self.wake = Some(ctx.clone());
+        self.poll_results();
+    }
+
+    pub(crate) fn reload(&mut self, path: Option<&Path>) {
+        self.poll_results();
+        if self.path.as_deref() == path {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
+        self.progress = None;
+        self.resume = None;
+        self.saved_at = None;
+        self.digest = None;
+        self.notice.clear();
+        self.discard = false;
+        self.path = path.map(Path::to_owned);
+        if let Some(p) = path {
+            let generation = self.generation;
+            self.loading_gen = Some(generation);
+            let wake = self.wake.clone();
+            self.io_worker().enqueue_load(generation, p.to_owned(), wake);
+        } else {
+            self.loading_gen = None;
+        }
+    }
+
+    pub(super) fn reload_with_ctx(&mut self, path: Option<&Path>, ctx: &egui::Context) {
+        self.wake = Some(ctx.clone());
+        self.reload(path);
+        self.poll_results();
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        self.loading_gen.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_io(&mut self) {
+        if let Some(io) = &self.io {
+            io.wait_idle();
+        }
+        self.poll_results();
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.loading_gen = None;
         self.resume = None;
         self.saved_at = None;
         self.digest = None;
         self.discard = false;
         self.notice.clear();
+        if let Some(path) = self.path.clone() {
+            let wake = self.wake.clone();
+            let added = self.io_worker().enqueue_remove(generation, path, wake);
+            if added {
+                self.pending_write_ops += 1;
+            }
+        }
     }
+
     fn store(
         &mut self,
         path: &Path,
         journal: &Journal,
         rev: (u64, u64, u64),
     ) -> Result<(), String> {
-        checkpoint::save(path, journal)?;
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.loading_gen = None;
         self.path = Some(path.to_owned());
         self.resume = Some(journal.clone());
         self.saved_at = Some(rev);
         self.digest = None;
         self.discard = false;
         self.notice.clear();
+        let wake = self.wake.clone();
+        let added = self.io_worker().enqueue_save(
+            generation,
+            path.to_owned(),
+            Box::new(journal.clone()),
+            wake,
+        );
+        if added {
+            self.pending_write_ops += 1;
+        }
         Ok(())
     }
+
     // Only the same unmodified live version going from dirty to saved can
     // advance the durable cursor. Never infer a save just from a path or time.
     pub(super) fn advance_saved_revision(&mut self, old: (u64, u64, u64), new: (u64, u64, u64)) {
@@ -250,24 +643,40 @@ impl Board {
             self.saved_at = Some(new);
         }
     }
+
     pub(super) fn saving(&self) -> bool {
-        self.digest.is_some()
+        self.digest.is_some() || self.pending_write_ops > 0
     }
+
     pub(super) fn observe_save(
         &mut self,
         rev: (u64, u64, u64),
         receipt: Option<(u64, u64)>,
         ctx: &egui::Context,
     ) {
+        self.poll(ctx);
         let Some((start, end)) = receipt else { return };
         if self.saved_at != Some((rev.0, start, rev.2)) || end != rev.1 {
             self.digest = None;
             return;
         }
-        let (Some(path), Some(task)) = (&self.path, &mut self.resume) else {
+        let Some(path) = self.path.clone() else {
             return;
         };
-        if task.durable.items == task.done.items || task.spec.mode == Mode::Export {
+        let Some((done_items, durable_items, total_items, mode, old_hash)) =
+            self.resume.as_ref().map(|t| {
+                (
+                    t.done.items,
+                    t.durable.items,
+                    t.spec.total,
+                    t.spec.mode,
+                    t.disk_hash.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if durable_items == done_items || mode == Mode::Export {
             return;
         }
         if let Some(rx) = &self.digest {
@@ -279,17 +688,25 @@ impl Board {
             self.digest = None;
             self.saved_at = None;
             match result {
-                Ok(hash) if hash != task.disk_hash => {
-                    if task.done.items == task.spec.total {
+                Ok(hash) if hash != old_hash => {
+                    if done_items == total_items {
                         self.forget();
                         return;
                     }
-                    let mut next = task.clone();
-                    next.disk_hash = hash;
-                    next.durable = next.done.clone();
-                    match checkpoint::save(path, &next) {
-                        Ok(()) => *task = next,
-                        Err(e) => self.notice = e,
+                    let Some(task) = self.resume.as_mut() else {
+                        return;
+                    };
+                    task.disk_hash = hash;
+                    task.durable = task.done.clone();
+                    let next = task.clone();
+                    self.generation = self.generation.wrapping_add(1);
+                    let generation = self.generation;
+                    let wake = self.wake.clone();
+                    let added =
+                        self.io_worker()
+                            .enqueue_save(generation, path, Box::new(next), wake);
+                    if added {
+                        self.pending_write_ops += 1;
                     }
                 }
                 Ok(_) => {}
@@ -297,7 +714,6 @@ impl Board {
             }
             return;
         }
-        let path = path.clone();
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.digest = Some(rx);
@@ -813,6 +1229,7 @@ impl Board {
         busy: bool,
         pause: Option<(bool, bool)>,
     ) -> Option<Action> {
+        self.poll(ui.ctx());
         let pal = crate::theme::palette();
         let mut action = None;
         if let Some(p) = self
@@ -869,6 +1286,7 @@ impl Board {
             }
             ui.add_space(4.);
         }
+        let can_recover_io = !self.saving() && !self.loading();
         if !busy && let Some(t) = &self.resume {
             let info = format!(
                 "已运行 {} / {} {}，可恢复进度 {}",
@@ -902,7 +1320,7 @@ impl Board {
                         self.discard = false;
                     }
                 } else {
-                    if ui.add_enabled_ui(!t.uncertain_export && self.digest.is_none(), |ui| {
+                    if ui.add_enabled_ui(!t.uncertain_export && can_recover_io, |ui| {
                         crate::ui_kit::small_action(ui, "核对并恢复…")
                     }).inner
                         .clicked()
@@ -1012,5 +1430,85 @@ mod tests {
         assert_eq!(Spec::parse(&args).unwrap().cap(), 500);
         args["code"] = json!("# batch_start batch_end\n42");
         assert!(Spec::parse(&args).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn board_async_checkpoint_io_orders_coalesces_drops_stale_loads_and_flushes_on_drop() {
+        let env = crate::test_env::TestEnv::new("schedule-async-io");
+        let book_a = env.path("a.xlsx");
+        let book_b = env.path("b.xlsx");
+        std::fs::write(&book_a, b"book-a").unwrap();
+        std::fs::write(&book_b, b"book-b").unwrap();
+
+        let make_journal = |target: &str, done_items: usize| Journal {
+            spec: Spec {
+                total: 10,
+                batch_size: 2,
+                mode: Mode::Workbook,
+                unit: Some("rows".into()),
+                bytes_per_item: 0,
+            },
+            code: "for i in range(batch_start, batch_end): pass".into(),
+            summary: format!("task-{done_items}"),
+            target: target.into(),
+            mounts: vec![],
+            output: None,
+            disk_hash: "h".into(),
+            source_hash: "s".into(),
+            exports: vec![],
+            done: Cursor {
+                items: done_items,
+                ..Default::default()
+            },
+            durable: Cursor::default(),
+            uncertain_export: false,
+            next: 2,
+        };
+
+        // 1) Coalescing & durability on Drop: rapid saves to book_a finish with the latest cursor
+        //    on disk even if Board drops immediately without calling flush_io().
+        {
+            let mut board = Board::default();
+            for step in 1..=8 {
+                board
+                    .store(&book_a, &make_journal("SheetA", step), (1, step as u64, 0))
+                    .unwrap();
+                assert_eq!(board.resume.as_ref().unwrap().done.items, step);
+            }
+            // Drop immediately without flush_io(): Drop must drain remaining writes cleanly.
+        }
+        let persisted = checkpoint::load::<Journal>(&book_a).unwrap().unwrap();
+        assert_eq!(
+            persisted.done.items, 8,
+            "Drop must durably flush the latest coalesced checkpoint to disk"
+        );
+
+        // 2) Stale-generation drop on reload: start async reload(book_a) then immediately switch to
+        //    book_b (which has a different checkpoint); book_a's late load must never overwrite book_b.
+        checkpoint::save(&book_b, &make_journal("SheetB", 4)).unwrap();
+        let mut board = Board::default();
+        board.reload(Some(&book_a));
+        board.reload(Some(&book_b));
+        board.flush_io();
+        assert!(!board.loading());
+        assert_eq!(
+            board.resume.as_ref().map(|j| (j.target.as_str(), j.done.items)),
+            Some(("SheetB", 4)),
+            "stale reload for book_a must be dropped after switching to book_b"
+        );
+
+        // 3) Strict save-then-remove ordering: store followed immediately by forget must leave no file.
+        board
+            .store(&book_b, &make_journal("SheetB", 6), (2, 1, 0))
+            .unwrap();
+        board.forget();
+        assert!(board.resume.is_none());
+        board.flush_io();
+        assert!(!board.saving());
+        assert!(
+            checkpoint::load::<Journal>(&book_b).unwrap().is_none(),
+            "ordered remove after store must delete the checkpoint on disk"
+        );
     }
 }

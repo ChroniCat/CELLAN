@@ -57,6 +57,13 @@ pub(crate) struct AiToolCalculation {
     kind: CalcKind,
 }
 
+const EVAL_PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+type SearchWorkerOutput = Option<(
+    (String, JsonValue),
+    Option<(PreparedSearchQuery, Vec<SheetBandSearchCache>)>,
+)>;
+
 enum CalcKind {
     Verification {
         rx: mpsc::Receiver<(Box<Workbook>, Result<JsonValue, String>)>,
@@ -67,6 +74,18 @@ enum CalcKind {
         rx: mpsc::Receiver<Result<JsonValue,String>>,
         cancel: Arc<AtomicBool>,
         revision: (u64,u64,u64),
+    },
+    SearchWaiting { args: JsonValue, calculation: Box<AiToolCalculation> },
+    Search {
+        rx: mpsc::Receiver<SearchWorkerOutput>,
+        cancel: Arc<AtomicBool>,
+        revision: (u64, u64, u64),
+    },
+    EvalPreviewWaiting { args: JsonValue, calculation: Box<AiToolCalculation> },
+    EvalPreview {
+        rx: mpsc::Receiver<Option<(String, JsonValue)>>,
+        cancel: Arc<AtomicBool>,
+        revision: (u64, u64, u64),
     },
     /// Automatic calculation: the app's background job (incremental where possible)
     /// writes its result into the live workbook, then the tool reads that.
@@ -82,7 +101,11 @@ enum CalcKind {
 
 impl Drop for AiToolCalculation {
     fn drop(&mut self) {
-        if let CalcKind::Snapshot { cancel, .. } | CalcKind::Profile { cancel, .. } = &self.kind {
+        if let CalcKind::Snapshot { cancel, .. }
+            | CalcKind::Profile { cancel, .. }
+            | CalcKind::Search { cancel, .. }
+            | CalcKind::EvalPreview { cancel, .. } = &self.kind
+        {
             cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -167,6 +190,202 @@ impl SheetApp {
         }
         AiToolOutput::Calculating(AiToolCalculation {
             kind: CalcKind::Profile {
+                rx,
+                cancel,
+                revision: self.ai_calc_revision(),
+            },
+        })
+    }
+
+    /// Run `search_cells` off the UI thread against CoW sheet snapshots of the calculated
+    /// workbook, checking cancellation between sheets and 256-row bands.
+    pub(super) fn start_ai_search_cells(
+        &mut self,
+        ctx: &egui::Context,
+        args: &JsonValue,
+    ) -> AiToolOutput {
+        if let Ok(mut g) = self.ai.pending_search_cache.lock() {
+            *g = None;
+        }
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if query.is_empty() {
+            return ("搜索为空".into(), json!({"ok": false, "error": "query 不能为空"})).into();
+        }
+        let Some(wb) = self.ai_calculated_workbook() else {
+            if let AiToolOutput::Calculating(job) =
+                self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)))
+            {
+                return AiToolOutput::Calculating(AiToolCalculation {
+                    kind: CalcKind::SearchWaiting {
+                        args: args.clone(),
+                        calculation: Box::new(job),
+                    },
+                });
+            }
+            return (
+                "搜索失败".into(),
+                json!({"ok": false, "error": "计算结果尚未就绪"}),
+            )
+                .into();
+        };
+        let view = WorkbookToolView {
+            wb,
+            sheet_idx: self.sheet_idx,
+        };
+        let sheet_indices: Vec<usize> = match args.get("sheet").and_then(|v| v.as_str()) {
+            Some(name) => match view.resolve_sheet_index(Some(name)) {
+                Some(i) => vec![i],
+                None => {
+                    return ("搜索失败".into(), json!({"ok": false, "error": "未找到工作表"})).into();
+                }
+            },
+            None => (0..wb.sheets.len()).collect(),
+        };
+        let snapshots: Vec<sheetcore::model::Sheet> = sheet_indices
+            .into_iter()
+            .map(|i| wb.sheet(i).search_snapshot())
+            .collect();
+        let query_owned = query.to_owned();
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("ai-search-cells".into())
+            .spawn(move || {
+                let output = search_snapshots_cached(&query_owned, snapshots, Some(&worker_cancel));
+                let _ = tx.send(output);
+                wake.request_repaint();
+            })
+        {
+            return (
+                "搜索失败".into(),
+                json!({"ok": false, "error": format!("无法启动后台搜索：{error}")}),
+            )
+                .into();
+        }
+        AiToolOutput::Calculating(AiToolCalculation {
+            kind: CalcKind::Search {
+                rx,
+                cancel,
+                revision: self.ai_calc_revision(),
+            },
+        })
+    }
+
+    /// Run `eval_preview` off the UI thread against an immutable calculated workbook snapshot
+    /// with cancellation and a bounded evaluation deadline.
+    pub(super) fn start_ai_eval_preview(
+        &mut self,
+        ctx: &egui::Context,
+        args: &JsonValue,
+    ) -> AiToolOutput {
+        self.start_ai_eval_preview_with_timeout(ctx, args, EVAL_PREVIEW_TIMEOUT)
+    }
+
+    pub(super) fn start_ai_eval_preview_with_timeout(
+        &mut self,
+        ctx: &egui::Context,
+        args: &JsonValue,
+        timeout: std::time::Duration,
+    ) -> AiToolOutput {
+        let formula_str = args
+            .get("formula")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if formula_str.is_empty() {
+            return (
+                "公式试算失败".into(),
+                json!({"ok": false, "error": "formula 不能为空"}),
+            )
+                .into();
+        }
+        let Some(wb) = self.ai_calculated_workbook() else {
+            if let AiToolOutput::Calculating(job) =
+                self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)))
+            {
+                return AiToolOutput::Calculating(AiToolCalculation {
+                    kind: CalcKind::EvalPreviewWaiting {
+                        args: args.clone(),
+                        calculation: Box::new(job),
+                    },
+                });
+            }
+            return (
+                "公式试算失败".into(),
+                json!({"ok": false, "error": "计算结果尚未就绪"}),
+            )
+                .into();
+        };
+        let view = WorkbookToolView {
+            wb,
+            sheet_idx: self.sheet_idx,
+        };
+        let Some(si) = view.resolve_sheet_index(args.get("sheet").and_then(|v| v.as_str())) else {
+            return (
+                "公式试算失败".into(),
+                json!({"ok": false, "error": "未找到工作表"}),
+            )
+                .into();
+        };
+        let snapshot: Arc<Workbook> = if !self.ai_values_calculated()
+            && let Some(base) = self.ai.calc_base.as_ref()
+            && self.wb.calc_manual
+            && base.revision == self.ai_calc_revision()
+            && base.replay.is_empty()
+        {
+            base.wb.clone()
+        } else {
+            let mut snap = sheetcore::sync::calc_snapshot_workbook(&self.wb);
+            if !self.wb.pivots.is_empty()
+                && formula_str
+                    .as_bytes()
+                    .windows(12)
+                    .any(|w| w.eq_ignore_ascii_case(b"getpivotdata"))
+            {
+                snap.pivots = self.wb.pivots.clone();
+            }
+            Arc::new(snap)
+        };
+        let formula_owned = formula_str.to_owned();
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("ai-eval-preview".into())
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + timeout;
+                let output = match formula::eval_formula_cancelable(
+                    &snapshot,
+                    si,
+                    &formula_owned,
+                    Some(&worker_cancel),
+                    Some(deadline),
+                ) {
+                    Some(fv) => Some((
+                        format!("试算 {formula_owned} = {}", fv.display()),
+                        json!({"ok": !matches!(fv, FValue::Error(_)), "result": fv.display()}),
+                    )),
+                    None if worker_cancel.load(Ordering::Relaxed) => None,
+                    None => Some((
+                        "公式试算超时".into(),
+                        json!({"ok": false, "error": "公式试算超时，请简化公式或缩小引用范围"}),
+                    )),
+                };
+                let _ = tx.send(output);
+                wake.request_repaint();
+            })
+        {
+            return (
+                "公式试算失败".into(),
+                json!({"ok": false, "error": format!("无法启动后台试算：{error}")}),
+            )
+                .into();
+        }
+        AiToolOutput::Calculating(AiToolCalculation {
+            kind: CalcKind::EvalPreview {
                 rx,
                 cancel,
                 revision: self.ai_calc_revision(),
@@ -405,6 +624,61 @@ impl SheetApp {
                     Err(mpsc::TryRecvError::Disconnected) => CalcPoll::Failed("列统计任务中断".into()),
                 }
             }
+            CalcKind::SearchWaiting { args, calculation } => {
+                match self.poll_ai_calculation(calculation, ctx) {
+                    CalcPoll::Ready(_, _) => match self.start_ai_search_cells(ctx, &args.clone()) {
+                        AiToolOutput::Calculating(next) => {
+                            *job = next;
+                            CalcPoll::Pending(None)
+                        }
+                        AiToolOutput::Ready(label, result) => CalcPoll::Ready(label, result),
+                        AiToolOutput::Reordering { .. } => unreachable!(),
+                    },
+                    state => state,
+                }
+            }
+            CalcKind::Search { rx, revision, .. } => {
+                if *revision != self.ai_calc_revision() {
+                    return CalcPoll::Failed("搜索期间工作簿已变化，请重新读取".into());
+                }
+                match rx.try_recv() {
+                    Ok(Some(((label, result), built_cache))) => {
+                        if let Ok(mut slot) = self.ai.pending_search_cache.lock() {
+                            *slot = built_cache;
+                        }
+                        CalcPoll::Ready(label, result)
+                    }
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                        CalcPoll::Failed("搜索任务中断或已取消".into())
+                    }
+                    Err(mpsc::TryRecvError::Empty) => CalcPoll::Pending(None),
+                }
+            }
+            CalcKind::EvalPreviewWaiting { args, calculation } => {
+                match self.poll_ai_calculation(calculation, ctx) {
+                    CalcPoll::Ready(_, _) => match self.start_ai_eval_preview(ctx, &args.clone()) {
+                        AiToolOutput::Calculating(next) => {
+                            *job = next;
+                            CalcPoll::Pending(None)
+                        }
+                        AiToolOutput::Ready(label, result) => CalcPoll::Ready(label, result),
+                        AiToolOutput::Reordering { .. } => unreachable!(),
+                    },
+                    state => state,
+                }
+            }
+            CalcKind::EvalPreview { rx, revision, .. } => {
+                if *revision != self.ai_calc_revision() {
+                    return CalcPoll::Failed("公式试算期间工作簿已变化，请重新读取".into());
+                }
+                match rx.try_recv() {
+                    Ok(Some((label, result))) => CalcPoll::Ready(label, result),
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                        CalcPoll::Failed("公式试算任务中断或已取消".into())
+                    }
+                    Err(mpsc::TryRecvError::Empty) => CalcPoll::Pending(None),
+                }
+            }
             CalcKind::Live(read) => {
                 if self.wb.calc_manual {
                     return CalcPoll::Failed("计算模式在核对期间已切换为手动".into());
@@ -467,6 +741,86 @@ impl SheetApp {
             },
         }
     }
+}
+
+pub(super) const FILL_FORMULA_ASYNC_THRESHOLD: u64 = 2_000;
+
+pub(super) struct FillFormulaSpec {
+    pub si: usize,
+    pub sheet_id: u64,
+    pub sh_name: String,
+    pub rect: (u32, u32, u32, u32),
+    pub body: String,
+    pub fmt: Option<String>,
+}
+
+pub(super) struct PreparedFillFormulaRange {
+    pub si: usize,
+    pub sheet_id: u64,
+    pub sh_name: String,
+    pub rect: (u32, u32, u32, u32),
+    pub fmt: Option<String>,
+    pub writes: Vec<sheetcore::tx::CellWrite>,
+    pub keys: Vec<(u32, u32)>,
+    pub style_sids: Option<(Vec<u16>, Vec<u16>)>,
+}
+
+pub(super) fn build_fill_formula_writes(
+    spec: &FillFormulaSpec,
+    sheet_snap: Option<&sheetcore::model::Sheet>,
+    cancel: Option<&AtomicBool>,
+) -> Option<PreparedFillFormulaRange> {
+    let (r1, c1, r2, c2) = spec.rect;
+    let count = ((r2 - r1 + 1) as usize).saturating_mul((c2 - c1 + 1) as usize);
+    let mut fill_formulas = sheetcore::refs::FillFormulas::default();
+    let mut writes = Vec::with_capacity(count);
+    let mut keys = Vec::with_capacity(count);
+    let mut cell_sids = sheet_snap.map(|_| Vec::with_capacity(count));
+    let mut unique_sids = Vec::new();
+    let mut seen_sids = std::collections::HashSet::new();
+    let mut idx = 0usize;
+    for r in r1..=r2 {
+        for c in c1..=c2 {
+            if (idx & 511) == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return None;
+            }
+            idx += 1;
+            keys.push((r, c));
+            let dr = r as i64 - r1 as i64;
+            let dc = c as i64 - c1 as i64;
+            let translated = if dr == 0 && dc == 0 {
+                spec.body.clone()
+            } else {
+                fill_formulas.translate(&spec.body, dr, dc)
+            };
+            if let (Some(snap), Some(sids)) = (sheet_snap, cell_sids.as_mut()) {
+                let sid = snap.style_of(r, c);
+                sids.push(sid);
+                if seen_sids.insert(sid) {
+                    unique_sids.push(sid);
+                }
+            }
+            writes.push(sheetcore::tx::CellWrite {
+                row: r,
+                col: c,
+                cell: Some(sheetcore::Cell {
+                    value: Value::Empty,
+                    formula: Some(translated.into()),
+                }),
+                style: None,
+            });
+        }
+    }
+    Some(PreparedFillFormulaRange {
+        si: spec.si,
+        sheet_id: spec.sheet_id,
+        sh_name: spec.sh_name.clone(),
+        rect: spec.rect,
+        fmt: spec.fmt.clone(),
+        writes,
+        keys,
+        style_sids: cell_sids.map(|sids| (sids, unique_sids)),
+    })
 }
 
 pub(super) struct WrittenCells {
@@ -726,8 +1080,6 @@ impl WorkbookToolView<'_> {
         (String, JsonValue),
         Option<(PreparedSearchQuery, Vec<SheetBandSearchCache>)>,
     ) {
-        const HIT_LIMIT: usize = 30;
-        const BAND_ROWS: u32 = sheetcore::store::PAGE_ROWS;
         let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
         if query.is_empty() {
             return (
@@ -735,7 +1087,6 @@ impl WorkbookToolView<'_> {
                 None,
             );
         }
-        let prepared = PreparedSearchQuery::new(query);
         let sheets: Vec<usize> = match args.get("sheet").and_then(|v| v.as_str()) {
             Some(name) => match self.resolve_sheet_index(Some(name)) {
                 Some(i) => vec![i],
@@ -748,74 +1099,28 @@ impl WorkbookToolView<'_> {
             },
             None => (0..self.wb.sheets.len()).collect(),
         };
-        let mut hits = Vec::with_capacity(HIT_LIMIT);
+        let prepared = PreparedSearchQuery::new(query);
+        let mut hits = Vec::with_capacity(SEARCH_HIT_LIMIT);
         let mut has_more = false;
         let mut cached_sheets = Vec::with_capacity(sheets.len());
-        'search: for si in sheets {
+        for si in sheets {
             let sh = self.wb.sheet(si);
-            let mut bands = std::collections::BTreeMap::new();
-            let Some((_, _, r2, _)) = sh.used_bounds() else {
-                cached_sheets.push(SheetBandSearchCache {
-                    identity: sh.identity,
-                    snapshot: sh.search_snapshot(),
-                    scanned_bands: u32::MAX,
-                    bands,
-                });
-                continue;
+            let Some((bands, scanned_bands, stopped_early)) =
+                scan_sheet_search_bands(sh, &prepared, &mut hits, &mut has_more, None)
+            else {
+                unreachable!("non-cancelable sync search cannot abort");
             };
-            let last_band = r2 / BAND_ROWS;
-            let mut b = 0u32;
-            let mut stopped_early = false;
-            while b <= last_band {
-                let band_start = b * BAND_ROWS;
-                let band_end = band_start.saturating_add(BAND_ROWS - 1);
-                let mut band_hits = Vec::new();
-                for (cr, cell) in
-                    sheetcore::sync::iter_sheet_rect(sh, (band_start, 0, band_end, u32::MAX))
-                {
-                    if prepared.matches_cell(cell.as_ref()) {
-                        let val_str = cell.value.display();
-                        let form_str = cell.formula.as_deref().map(|s| format!("={s}"));
-                        if hits.len() < HIT_LIMIT {
-                            hits.push(json!({
-                                "sheet": sh.name,
-                                "cell": cell_name(cr.row, cr.col),
-                                "value": val_str.clone(),
-                                "formula": form_str.clone(),
-                            }));
-                        } else {
-                            has_more = true;
-                            stopped_early = true;
-                        }
-                        band_hits.push((cr.row, cr.col, val_str, form_str));
-                        if band_hits.len() > HIT_LIMIT || stopped_early {
-                            break;
-                        }
-                    }
-                }
-                if !band_hits.is_empty() {
-                    bands.insert(b, band_hits);
-                }
-                b += 1;
-                if stopped_early {
-                    break;
-                }
-            }
             cached_sheets.push(SheetBandSearchCache {
                 identity: sh.identity,
                 snapshot: sh.search_snapshot(),
-                scanned_bands: if stopped_early { b } else { u32::MAX },
+                scanned_bands,
                 bands,
             });
             if stopped_early {
-                break 'search;
+                break;
             }
         }
-        let label = if has_more {
-            format!("搜索「{query}」（仅显示前 {HIT_LIMIT} 处）")
-        } else {
-            format!("搜索「{query}」（命中 {} 处）", hits.len())
-        };
+        let label = format_search_label(query, hits.len(), has_more);
         (
             (label, json!({"ok": true, "has_more": has_more, "hits": hits})),
             Some((prepared, cached_sheets)),
@@ -836,6 +1141,110 @@ impl WorkbookToolView<'_> {
             json!({"ok": !matches!(fv, FValue::Error(_)), "result": fv.display()}),
         )
     }
+}
+
+const SEARCH_HIT_LIMIT: usize = 30;
+const SEARCH_BAND_ROWS: u32 = sheetcore::store::PAGE_ROWS;
+
+fn format_search_label(query: &str, hit_count: usize, has_more: bool) -> String {
+    if has_more {
+        format!("搜索「{query}」（仅显示前 {SEARCH_HIT_LIMIT} 处）")
+    } else {
+        format!("搜索「{query}」（命中 {hit_count} 处）")
+    }
+}
+
+type SearchBandMap = std::collections::BTreeMap<u32, Vec<(u32, u32, String, Option<String>)>>;
+
+fn scan_sheet_search_bands(
+    sh: &sheetcore::model::Sheet,
+    prepared: &PreparedSearchQuery,
+    hits: &mut Vec<JsonValue>,
+    has_more: &mut bool,
+    cancel: Option<&AtomicBool>,
+) -> Option<(SearchBandMap, u32, bool)> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
+    let mut bands = SearchBandMap::new();
+    let Some((_, _, r2, _)) = sh.used_bounds() else {
+        return Some((bands, u32::MAX, false));
+    };
+    let last_band = r2 / SEARCH_BAND_ROWS;
+    let mut b = 0u32;
+    let mut stopped_early = false;
+    while b <= last_band {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let band_start = b * SEARCH_BAND_ROWS;
+        let band_end = band_start.saturating_add(SEARCH_BAND_ROWS - 1);
+        let mut band_hits = Vec::new();
+        for (cr, cell) in
+            sheetcore::sync::iter_sheet_rect(sh, (band_start, 0, band_end, u32::MAX))
+        {
+            if prepared.matches_cell(cell.as_ref()) {
+                let val_str = cell.value.display();
+                let form_str = cell.formula.as_deref().map(|s| format!("={s}"));
+                if hits.len() < SEARCH_HIT_LIMIT {
+                    hits.push(json!({
+                        "sheet": sh.name,
+                        "cell": cell_name(cr.row, cr.col),
+                        "value": val_str.clone(),
+                        "formula": form_str.clone(),
+                    }));
+                } else {
+                    *has_more = true;
+                    stopped_early = true;
+                }
+                band_hits.push((cr.row, cr.col, val_str, form_str));
+                if band_hits.len() > SEARCH_HIT_LIMIT || stopped_early {
+                    break;
+                }
+            }
+        }
+        if !band_hits.is_empty() {
+            bands.insert(b, band_hits);
+        }
+        b += 1;
+        if stopped_early {
+            break;
+        }
+    }
+    Some((
+        bands,
+        if stopped_early { b } else { u32::MAX },
+        stopped_early,
+    ))
+}
+
+fn search_snapshots_cached(
+    query: &str,
+    snapshots: Vec<sheetcore::model::Sheet>,
+    cancel: Option<&AtomicBool>,
+) -> SearchWorkerOutput {
+    let prepared = PreparedSearchQuery::new(query);
+    let mut hits = Vec::with_capacity(SEARCH_HIT_LIMIT);
+    let mut has_more = false;
+    let mut cached_sheets = Vec::with_capacity(snapshots.len());
+    for sh in snapshots {
+        let (bands, scanned_bands, stopped_early) =
+            scan_sheet_search_bands(&sh, &prepared, &mut hits, &mut has_more, cancel)?;
+        cached_sheets.push(SheetBandSearchCache {
+            identity: sh.identity,
+            snapshot: sh,
+            scanned_bands,
+            bands,
+        });
+        if stopped_early {
+            break;
+        }
+    }
+    let label = format_search_label(query, hits.len(), has_more);
+    Some((
+        (label, json!({"ok": true, "has_more": has_more, "hits": hits})),
+        Some((prepared, cached_sheets)),
+    ))
 }
 
 #[cfg(test)]
@@ -1081,6 +1490,122 @@ mod tests {
                 let miss = PreparedSearchQuery::new("not-a-number");
                 assert!(!miss.matches_cell(&cell));
             }
+        }
+    }
+
+    #[test]
+    fn async_search_cells_runs_off_ui_thread_respects_limit_cancel_and_stale_revision() {
+        let _env = crate::test_env::TestEnv::new("ai_async_search_cells");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.add_sheet();
+        let entry = Cell {
+            value: Value::Text("Target-Row".into()),
+            formula: None,
+        };
+        for row in 0..35u32 {
+            app.wb.sheet_mut(0).set(row * 16, 0, entry.clone());
+        }
+
+        // 1) Normal background search returns Calculating, enforces HIT_LIMIT=30, has_more=true,
+        //    and populates pending_search_cache.
+        let out = app.start_ai_search_cells(&ctx, &json!({"query": "target-row"}));
+        assert!(
+            matches!(out, AiToolOutput::Calculating(_)),
+            "start_ai_search_cells must run off the UI thread"
+        );
+        let result = calculated(&mut app, &ctx, out);
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["has_more"], true);
+        assert_eq!(result["hits"].as_array().unwrap().len(), SEARCH_HIT_LIMIT);
+        assert!(
+            app.ai.pending_search_cache.lock().unwrap().is_some(),
+            "completed async search must populate pending_search_cache"
+        );
+
+        // 2) Cancellation flag aborts multi-band search promptly.
+        let cancel = AtomicBool::new(true);
+        let snaps = vec![app.wb.sheet(0).search_snapshot()];
+        assert!(
+            search_snapshots_cached("target-row", snaps, Some(&cancel)).is_none(),
+            "pre-cancelled search must abort before scanning bands"
+        );
+
+        // 3) Stale workbook revision discards late async search results without touching cache.
+        *app.ai.pending_search_cache.lock().unwrap() = None;
+        let AiToolOutput::Calculating(mut stale_job) =
+            app.start_ai_search_cells(&ctx, &json!({"query": "target-row"}))
+        else {
+            panic!("expected async Calculating job");
+        };
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        match app.poll_ai_calculation(&mut stale_job, &ctx) {
+            CalcPoll::Failed(msg) => assert!(msg.contains("变化"), "{msg}"),
+            CalcPoll::Ready(_, _) => panic!("stale search result must not be accepted"),
+            CalcPoll::Pending(_) => panic!("stale revision check must reject immediately"),
+        }
+        assert!(app.ai.pending_search_cache.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn async_eval_preview_runs_off_ui_thread_honors_deadline_cancel_and_stale_revision() {
+        let _env = crate::test_env::TestEnv::new("ai_async_eval_preview");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(21.0),
+                formula: None,
+            },
+        );
+
+        // 1) Normal background eval_preview returns exact JSON off the UI thread.
+        let out = app.start_ai_eval_preview(&ctx, &json!({"formula": "=A1*2"}));
+        assert!(
+            matches!(out, AiToolOutput::Calculating(_)),
+            "start_ai_eval_preview must run off the UI thread"
+        );
+        let result = calculated(&mut app, &ctx, out);
+        assert_eq!(result, json!({"ok": true, "result": "42"}));
+
+        // 2) Core eval_formula_cancelable respects both pre-set cancel and expired deadline.
+        let cancel = AtomicBool::new(true);
+        assert!(
+            formula::eval_formula_cancelable(&app.wb, 0, "=A1*2", Some(&cancel), None).is_none()
+        );
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert!(
+            formula::eval_formula_cancelable(&app.wb, 0, "=A1*2", None, Some(expired)).is_none()
+        );
+
+        // 3) Zero-duration timeout surfaces clean timeout JSON error without hanging.
+        let timed_out = app.start_ai_eval_preview_with_timeout(
+            &ctx,
+            &json!({"formula": "=SUM(A1:A1000)"}),
+            Duration::ZERO,
+        );
+        let timeout_res = calculated(&mut app, &ctx, timed_out);
+        assert_eq!(timeout_res["ok"], false, "{timeout_res}");
+        assert!(
+            timeout_res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("超时")),
+            "{timeout_res}"
+        );
+
+        // 4) Stale revision rejects late async eval_preview result cleanly.
+        let AiToolOutput::Calculating(mut stale_job) =
+            app.start_ai_eval_preview(&ctx, &json!({"formula": "=A1+1"}))
+        else {
+            panic!("expected async Calculating job");
+        };
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        match app.poll_ai_calculation(&mut stale_job, &ctx) {
+            CalcPoll::Failed(msg) => assert!(msg.contains("变化"), "{msg}"),
+            CalcPoll::Ready(_, _) => panic!("stale eval_preview result must not be accepted"),
+            CalcPoll::Pending(_) => panic!("stale revision check must reject immediately"),
         }
     }
 }

@@ -1528,11 +1528,10 @@ impl SheetApp {
         ))
     }
 
-    fn tool_fill_formula_range(
+    fn parse_and_preflight_fill_formula_range(
         &mut self,
         args: &JsonValue,
-        defer_recalc: bool,
-    ) -> Result<(WrittenCells, Vec<(usize, u32, u32)>), (String, JsonValue)> {
+    ) -> Result<sheet_results::FillFormulaSpec, (String, JsonValue)> {
         let Some(si) = self.resolve_sheet_index(args.get("sheet").and_then(|v| v.as_str())) else {
             return Err(("填充公式失败".into(), json!({"ok": false, "error": "未找到工作表"})));
         };
@@ -1556,52 +1555,127 @@ impl SheetApp {
             return Err(("填充公式失败".into(), json!({"ok": false, "error": "缺少 top_left_formula"})));
         }
         let fmt = args.get("format").and_then(|v| v.as_str()).map(str::to_string);
-        let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
-        if self.preflight_cell_write_access(
-            si,
-            "AI 填充公式",
-            keys.iter().map(|&pos| (pos, true, fmt.is_some())),
-        ).is_err() {
+        // O(1) rectangle preflight via sparse protection & lock indexes before translating
+        // formulas or interning styles, avoiding a duplicate 50k-cell coordinate expansion.
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+        req.content_rects.push((r1, c1, r2, c2));
+        if fmt.is_some() {
+            req.format_cell_rects.push((r1, c1, r2, c2));
+        }
+        if self.preflight_access(&req, "AI 填充公式").is_err() {
             return Err(("填充被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
         }
+        let sh = self.wb.sheet(si);
+        Ok(sheet_results::FillFormulaSpec {
+            si,
+            sheet_id: sh.identity,
+            sh_name: sh.name.clone(),
+            rect: (r1, c1, r2, c2),
+            body: body.to_owned(),
+            fmt,
+        })
+    }
 
-        let sh_name = self.wb.sheet(si).name.clone();
-        let mut fill_formulas = refs::FillFormulas::default();
-        let mut style_cache: std::collections::HashMap<u16, u16> =
-            std::collections::HashMap::new();
-        let mut writes = Vec::with_capacity(keys.len());
-        for r in r1..=r2 {
-            for c in c1..=c2 {
-                let dr = r as i64 - r1 as i64;
-                let dc = c as i64 - c1 as i64;
-                let translated = if dr == 0 && dc == 0 {
-                    body.to_string()
-                } else {
-                    fill_formulas.translate(body, dr, dc)
-                };
-                let style = if let Some(ref fstr) = fmt {
-                    let sid = self.wb.sheet(si).style_of(r, c);
-                    let nsid = *style_cache.entry(sid).or_insert_with(|| {
-                        let mut st = self.wb.styles.get(sid).clone();
-                        st.format = fstr.clone();
-                        self.wb.styles.intern(st)
-                    });
-                    Some(nsid)
-                } else {
-                    None
-                };
-                writes.push(sheetcore::tx::CellWrite {
-                    row: r,
-                    col: c,
-                    cell: Some(Cell {
-                        value: Value::Empty,
-                        formula: Some(translated.into()),
-                    }),
-                    style,
-                });
+    fn fill_formula_range_needs_async(args: &JsonValue) -> bool {
+        args.get("range")
+            .and_then(|v| v.as_str())
+            .and_then(checked_ai_range)
+            .is_some_and(|(r1, c1, r2, c2)| {
+                let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
+                area > sheet_results::FILL_FORMULA_ASYNC_THRESHOLD && area <= 50_000
+            })
+    }
+
+    fn start_ai_fill_formula_prep(
+        &mut self,
+        args: &JsonValue,
+        ctx: &egui::Context,
+    ) -> Result<
+        (
+            mpsc::Receiver<Option<sheet_results::PreparedFillFormulaRange>>,
+            Arc<std::sync::atomic::AtomicBool>,
+            u64,
+        ),
+        (String, JsonValue),
+    > {
+        let spec = self.parse_and_preflight_fill_formula_range(args)?;
+        let sheet_id = spec.sheet_id;
+        let sheet_snap = spec
+            .fmt
+            .as_ref()
+            .map(|_| self.wb.sheet(spec.si).search_snapshot());
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let wake = ctx.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("ai-fill-formula-prep".into())
+            .spawn(move || {
+                let prepared = sheet_results::build_fill_formula_writes(
+                    &spec,
+                    sheet_snap.as_ref(),
+                    Some(&worker_cancel),
+                );
+                let _ = tx.send(prepared);
+                wake.request_repaint();
+            })
+        {
+            return Err((
+                "填充公式失败".into(),
+                json!({"ok": false, "error": format!("无法启动后台公式准备：{error}")}),
+            ));
+        }
+        Ok((rx, cancel, sheet_id))
+    }
+
+    fn commit_prepared_fill_formula_range(
+        &mut self,
+        mut prepared: sheet_results::PreparedFillFormulaRange,
+        defer_recalc: bool,
+        recheck_rect_preflight: bool,
+    ) -> Result<(WrittenCells, Vec<(usize, u32, u32)>), (String, JsonValue)> {
+        let si = prepared.si;
+        if self.wb.sheets.get(si).map(|s| s.identity) != Some(prepared.sheet_id) {
+            return Err(("填充公式失败".into(), json!({"ok": false, "error": "目标工作表已变更"})));
+        }
+        let (r1, c1, r2, c2) = prepared.rect;
+        if recheck_rect_preflight && prepared.fmt.is_some() {
+            let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+            req.content_rects.push((r1, c1, r2, c2));
+            req.format_cell_rects.push((r1, c1, r2, c2));
+            if self.preflight_access(&req, "AI 填充公式").is_err() {
+                return Err(("填充被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
             }
         }
-        let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
+        if let (Some(fstr), Some((cell_sids, unique_sids))) =
+            (prepared.fmt.as_ref(), prepared.style_sids.take())
+        {
+            if unique_sids.len() == 1 {
+                let sid = unique_sids[0];
+                let mut st = self.wb.styles.get(sid).clone();
+                st.format = fstr.clone();
+                let nsid = self.wb.styles.intern(st);
+                for w in &mut prepared.writes {
+                    w.style = Some(nsid);
+                }
+            } else {
+                let mut style_map: std::collections::HashMap<u16, u16> =
+                    std::collections::HashMap::with_capacity(unique_sids.len());
+                for sid in unique_sids {
+                    let mut st = self.wb.styles.get(sid).clone();
+                    st.format = fstr.clone();
+                    let nsid = self.wb.styles.intern(st);
+                    style_map.insert(sid, nsid);
+                }
+                for (w, sid) in prepared.writes.iter_mut().zip(cell_sids) {
+                    w.style = style_map.get(&sid).copied();
+                }
+            }
+        }
+        let intent = sheetcore::tx::CellBatchIntent {
+            sheet: si,
+            writes: prepared.writes,
+        };
         let outcome = match self.execute_cell_batch_tx_detailed(
             intent,
             Some("AI 填充公式".into()),
@@ -1622,14 +1696,29 @@ impl SheetApp {
         let span = range_label((r1, c1), (r2, c2));
         Ok((
             WrittenCells {
-                sheet_id: self.wb.sheet(si).identity,
-                label: format!("填充公式 {sh_name}!{span}"),
-                metadata: json!({"ok": true, "range": span, "count": keys.len()}),
+                sheet_id: prepared.sheet_id,
+                label: format!("填充公式 {}!{span}", prepared.sh_name),
+                metadata: json!({"ok": true, "range": span, "count": prepared.keys.len()}),
                 sample_limit: 8,
-                keys,
+                keys: prepared.keys,
             },
             touched,
         ))
+    }
+
+    fn tool_fill_formula_range(
+        &mut self,
+        args: &JsonValue,
+        defer_recalc: bool,
+    ) -> Result<(WrittenCells, Vec<(usize, u32, u32)>), (String, JsonValue)> {
+        let spec = self.parse_and_preflight_fill_formula_range(args)?;
+        let sheet_snap = spec
+            .fmt
+            .as_ref()
+            .map(|_| self.wb.sheet(spec.si).search_snapshot());
+        let prepared = sheet_results::build_fill_formula_writes(&spec, sheet_snap.as_ref(), None)
+            .expect("sync fill formula prep cannot cancel");
+        self.commit_prepared_fill_formula_range(prepared, defer_recalc, false)
     }
 
     fn tool_style_range(&mut self, args: &JsonValue) -> (String, JsonValue) {
