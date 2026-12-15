@@ -38,6 +38,8 @@ use crate::{
 pub(crate) struct OutlineGroups {
     pub(crate) rows: Vec<(u32, u32, u8)>,
     pub(crate) cols: Vec<(u32, u32, u8)>,
+    row_level_ranges: Vec<(usize, usize)>,
+    col_level_ranges: Vec<(usize, usize)>,
     row_buttons_below: HashMap<u32, Vec<(u32, u32, u8)>>,
     row_buttons_above: HashMap<u32, Vec<(u32, u32, u8)>>,
     col_buttons_right: HashMap<u32, Vec<(u32, u32, u8)>>,
@@ -48,6 +50,8 @@ impl OutlineGroups {
     pub(crate) fn from_sheet(sheet: &Sheet) -> Self {
         let rows = Self::axis(&sheet.row_levels);
         let cols = Self::axis(&sheet.col_levels);
+        let row_level_ranges = Self::level_ranges(&rows);
+        let col_level_ranges = Self::level_ranges(&cols);
         let mut row_buttons_below: HashMap<u32, Vec<(u32, u32, u8)>> = HashMap::new();
         let mut row_buttons_above: HashMap<u32, Vec<(u32, u32, u8)>> = HashMap::new();
         for &(gs, ge, glv) in &rows {
@@ -75,11 +79,142 @@ impl OutlineGroups {
         Self {
             rows,
             cols,
+            row_level_ranges,
+            col_level_ranges,
             row_buttons_below,
             row_buttons_above,
             col_buttons_right,
             col_buttons_left,
         }
+    }
+
+    fn level_ranges(groups: &[(u32, u32, u8)]) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        while start < groups.len() {
+            let lv = groups[start].2;
+            let mut end = start + 1;
+            while end < groups.len() && groups[end].2 == lv {
+                end += 1;
+            }
+            ranges.push((start, end));
+            start = end;
+        }
+        ranges
+    }
+
+    #[inline]
+    fn visible_slice_for_level(
+        level_slice: &[(u32, u32, u8)],
+        vis_min: u32,
+        vis_max: u32,
+        summary_after: bool,
+        max_idx: u32,
+    ) -> &[(u32, u32, u8)] {
+        if level_slice.is_empty() || vis_min > vis_max {
+            return &[];
+        }
+        let lo = if summary_after {
+            level_slice.partition_point(|&(_, ge, _)| ge.saturating_add(1).min(max_idx) < vis_min)
+        } else {
+            level_slice.partition_point(|&(_, ge, _)| ge < vis_min)
+        };
+        if lo >= level_slice.len() {
+            return &[];
+        }
+        let rel_hi = if summary_after {
+            level_slice[lo..].partition_point(|&(gs, _, _)| gs <= vis_max)
+        } else {
+            level_slice[lo..].partition_point(|&(gs, _, _)| gs.saturating_sub(1) <= vis_max)
+        };
+        &level_slice[lo..lo + rel_hi]
+    }
+
+    /// 按层级升序（与 `&self.rows` 顺序严格一致）迭代所有与 `[vis_min, vis_max]` 相交
+    /// 或汇总按钮落入其中的行大纲组，复杂度 `O(levels * log(N_level) + 可见组数)`。
+    #[inline]
+    pub(crate) fn visible_rows(
+        &self,
+        vis_min: u32,
+        vis_max: u32,
+        summary_below: bool,
+    ) -> impl Iterator<Item = (u32, u32, u8)> + '_ {
+        self.row_level_ranges.iter().flat_map(move |&(lo, hi)| {
+            Self::visible_slice_for_level(
+                &self.rows[lo..hi],
+                vis_min,
+                vis_max,
+                summary_below,
+                MAX_ROWS - 1,
+            )
+            .iter()
+            .copied()
+        })
+    }
+
+    /// 按层级倒序（与 `self.rows.iter().rev()` 顺序严格一致，深层嵌套优先命中）迭代可见行大纲组。
+    #[inline]
+    pub(crate) fn visible_rows_rev(
+        &self,
+        vis_min: u32,
+        vis_max: u32,
+        summary_below: bool,
+    ) -> impl Iterator<Item = (u32, u32, u8)> + '_ {
+        self.row_level_ranges.iter().rev().flat_map(move |&(lo, hi)| {
+            Self::visible_slice_for_level(
+                &self.rows[lo..hi],
+                vis_min,
+                vis_max,
+                summary_below,
+                MAX_ROWS - 1,
+            )
+            .iter()
+            .rev()
+            .copied()
+        })
+    }
+
+    /// 按层级升序（与 `&self.cols` 顺序严格一致）迭代可见列大纲组。
+    #[inline]
+    pub(crate) fn visible_cols(
+        &self,
+        vis_min: u32,
+        vis_max: u32,
+        summary_right: bool,
+    ) -> impl Iterator<Item = (u32, u32, u8)> + '_ {
+        self.col_level_ranges.iter().flat_map(move |&(lo, hi)| {
+            Self::visible_slice_for_level(
+                &self.cols[lo..hi],
+                vis_min,
+                vis_max,
+                summary_right,
+                MAX_COLS - 1,
+            )
+            .iter()
+            .copied()
+        })
+    }
+
+    /// 按层级倒序（与 `self.cols.iter().rev()` 顺序严格一致，深层嵌套优先命中）迭代可见列大纲组。
+    #[inline]
+    pub(crate) fn visible_cols_rev(
+        &self,
+        vis_min: u32,
+        vis_max: u32,
+        summary_right: bool,
+    ) -> impl Iterator<Item = (u32, u32, u8)> + '_ {
+        self.col_level_ranges.iter().rev().flat_map(move |&(lo, hi)| {
+            Self::visible_slice_for_level(
+                &self.cols[lo..hi],
+                vis_min,
+                vis_max,
+                summary_right,
+                MAX_COLS - 1,
+            )
+            .iter()
+            .rev()
+            .copied()
+        })
     }
 
     #[inline]

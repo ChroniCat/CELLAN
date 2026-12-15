@@ -43,6 +43,68 @@ fn advance_smooth_scroll(scroll: &mut Vec2, target: &mut Option<Vec2>, limit: Ve
     target.is_some()
 }
 
+/// 分页符拖拽命中热区单侧外扩像素（与绘制交互的 `.expand(4.)` 严格一致）。
+const PAGE_BREAK_HIT_PAD: f32 = 4.0;
+
+/// 分页预览（`pg.is_some()`）下，分页线坐标为 `first_edge + i * stride`（严格单调线性递增），
+/// 以 O(1) 算术计算可能落在 `[clip_lo - gap - hit_pad, clip_hi + hit_pad]` 内的半开索引区间。
+#[inline]
+fn visible_paged_break_range(
+    len: usize,
+    first_edge: f32,
+    stride: f32,
+    clip_lo: f32,
+    clip_hi: f32,
+    gap: f32,
+    hit_pad: f32,
+) -> std::ops::Range<usize> {
+    if len == 0
+        || !stride.is_finite()
+        || stride <= 0.0
+        || !first_edge.is_finite()
+        || clip_hi < clip_lo
+    {
+        return 0..0;
+    }
+    let min_edge = clip_lo - gap - hit_pad;
+    let max_edge = clip_hi + hit_pad;
+    let lo_f = ((min_edge - first_edge) / stride).floor() - 1.0;
+    let hi_f = ((max_edge - first_edge) / stride).ceil() + 2.0;
+    if hi_f <= 0.0 {
+        return 0..0;
+    }
+    let start = if lo_f <= 0.0 {
+        0
+    } else if lo_f >= len as f32 {
+        return 0..0;
+    } else {
+        (lo_f as usize).min(len)
+    };
+    let end = if hi_f >= len as f32 {
+        len
+    } else {
+        (hi_f as usize).min(len)
+    };
+    if start >= end { 0..0 } else { start..end }
+}
+
+/// 普通视图 `show_pages` 下，`positions` 按内容距离升序且 `edge_of(distance)` 单调非减；
+/// 用 O(log N) `partition_point` 定位首个可能落在 `[clip_lo - hit_pad, clip_hi + hit_pad]` 内的索引。
+#[inline]
+fn visible_normal_break_start(
+    positions: &[f32],
+    clip_lo: f32,
+    clip_hi: f32,
+    hit_pad: f32,
+    mut edge_of: impl FnMut(f32) -> f32,
+) -> usize {
+    if positions.is_empty() || clip_hi < clip_lo {
+        return positions.len();
+    }
+    let min_edge = clip_lo - hit_pad;
+    positions.partition_point(|&distance| edge_of(distance) < min_edge)
+}
+
 /// 上一帧网格视口的轻量命中快照（O(1) 拷贝），供帧首 OS 文件拖放把落点坐标精确映射到目标单元格。
 pub(crate) struct GridHitSnapshot {
     pub(crate) doc_uid: u64,
@@ -2120,38 +2182,93 @@ impl SheetApp {
             } else {
                 grid_pal.info_fg.lerp_to_gamma(grid_pal.text_muted, 0.45)
             };
+            let zoom = self.doc.view.zoom;
+            let gap = if page_mode { PAGE_GAP } else { 0. };
             let mut dragging_page_break = false;
             for horizontal in [false, true] {
                 let positions = if horizontal { &breaks.1 } else { &breaks.0 };
-                for (i, distance) in positions.iter().enumerate() {
-                    let (index, edge) = if horizontal {
-                        let index = rows.index_at(rows.pos(r1) + distance * self.doc.view.zoom + 0.25);
-                        let edge = pg.as_ref().map_or_else(|| view.y.body(index), |g| {
+                if positions.is_empty() {
+                    continue;
+                }
+                let (clip_lo, clip_hi) = if horizontal {
+                    (clip.top(), clip.bottom())
+                } else {
+                    (clip.left(), clip.right())
+                };
+                if clip_hi < clip_lo {
+                    continue;
+                }
+                let base_pos = if horizontal { rows.pos(r1) } else { cols.pos(c1) };
+                let range = if let Some(g) = pg.as_ref() {
+                    let (first_edge, stride) = if horizontal {
+                        (body_y + PAGE_PAD + g.paper_h - off_y, g.paper_h + PAGE_GAP)
+                    } else {
+                        (body_x + PAGE_PAD + g.paper_w - off_x, g.paper_w + PAGE_GAP)
+                    };
+                    visible_paged_break_range(
+                        positions.len(),
+                        first_edge,
+                        stride,
+                        clip_lo,
+                        clip_hi,
+                        gap,
+                        PAGE_BREAK_HIT_PAD,
+                    )
+                } else {
+                    let start = visible_normal_break_start(
+                        positions,
+                        clip_lo,
+                        clip_hi,
+                        PAGE_BREAK_HIT_PAD,
+                        |distance| {
+                            if horizontal {
+                                let index = rows.index_at(base_pos + distance * zoom + 0.25);
+                                view.y.body(index)
+                            } else {
+                                let index = cols.index_at(base_pos + distance * zoom + 0.25);
+                                view.x.body(index)
+                            }
+                        },
+                    );
+                    start..positions.len()
+                };
+                let max_edge = clip_hi + PAGE_BREAK_HIT_PAD;
+                for i in range {
+                    let distance = positions[i];
+                    let (cached_index, edge) = if let Some(g) = pg.as_ref() {
+                        let edge = if horizontal {
                             body_y + PAGE_PAD + (i + 1) as f32 * (g.paper_h + PAGE_GAP) - PAGE_GAP - off_y
-                        });
-                        (index, edge)
-                    } else {
-                        let index = cols.index_at(cols.pos(c1) + distance * self.doc.view.zoom + 0.25);
-                        let edge = pg.as_ref().map_or_else(|| view.x.body(index), |g| {
+                        } else {
                             body_x + PAGE_PAD + (i + 1) as f32 * (g.paper_w + PAGE_GAP) - PAGE_GAP - off_x
-                        });
-                        (index, edge)
-                    };
-                    let in_clip = if horizontal {
-                        edge >= clip.top() && edge <= clip.bottom()
+                        };
+                        (None, edge)
+                    } else if horizontal {
+                        let index = rows.index_at(base_pos + distance * zoom + 0.25);
+                        (Some(index), view.y.body(index))
                     } else {
-                        edge >= clip.left() && edge <= clip.right()
+                        let index = cols.index_at(base_pos + distance * zoom + 0.25);
+                        (Some(index), view.x.body(index))
                     };
+                    if edge > max_edge {
+                        break;
+                    }
+                    let in_clip = edge >= clip_lo && edge <= clip_hi;
                     let pos = if horizontal { egui::pos2(clip.left(), edge) } else { egui::pos2(edge, clip.top()) };
                     let end = if horizontal { egui::pos2(clip.right(), edge) } else { egui::pos2(edge, clip.bottom()) };
                     if !page_mode && in_clip {
                         pb_painter.extend(egui::Shape::dashed_line(&[pos, end], Stroke::new(1_f32, pb_dash_col), 4., 3.));
                     }
                     if readonly || self.chrome.dialog_modal { continue; }
-                    let gap = if page_mode { PAGE_GAP } else { 0. };
                     let far = if horizontal { end + Vec2::new(0., gap) } else { end + Vec2::new(gap, 0.) };
-                    let hit = Rect::from_two_pos(pos, far).expand(4.).intersect(clip);
+                    let hit = Rect::from_two_pos(pos, far).expand(PAGE_BREAK_HIT_PAD).intersect(clip);
                     if hit.width() <= 0.0 || hit.height() <= 0.0 { continue; }
+                    let index = cached_index.unwrap_or_else(|| {
+                        if horizontal {
+                            rows.index_at(base_pos + distance * zoom + 0.25)
+                        } else {
+                            cols.index_at(base_pos + distance * zoom + 0.25)
+                        }
+                    });
                     let id = ui.make_persistent_id(("page_break", sh_id_for_break, horizontal, index));
                     let drag = ui.interact(hit, id, Sense::drag());
                     if drag.hovered() || drag.dragged() {
@@ -3859,5 +3976,137 @@ mod tests {
             "dump 应包含 dv-prompt：{prompt_content}"
         );
         assert!(app.probes.dump_accum.is_empty(), "flush_dump 后应清空 dump_accum");
+    }
+
+    #[test]
+    fn page_break_visible_range_matches_bruteforce_at_million_rows() {
+        // 构造 100 万行级坐标轴（含超高 240px 行、连续隐藏行区间、默认 18px 行）与约 2.2 万条水平分页符
+        let mut rows = sheetcore::layout::Axis::new(18.0);
+        rows.set(500, 240.0);
+        rows.set(500_000, 240.0);
+        rows.hide_ranges(&[(1000, 1500), (600_000, 602_000)]);
+        let breaks_count = 22_000usize;
+        let step_px = 810.0f32; // ~45 行/页（100 万行 ≈ 2.2 万分页符）
+        let positions: Vec<f32> = (1..=breaks_count).map(|k| k as f32 * step_px).collect();
+
+        let clip_lo = 60.0f32;
+        let clip_hi = 760.0f32;
+
+        // 1) 分页预览模式（O(1) 算术区间）对照暴力全量遍历
+        let paper_h = 980.0f32;
+        let stride = paper_h + PAGE_GAP;
+        let body_y = 40.0f32;
+        for off_y in [
+            0.0f32,
+            450.0,
+            stride * 10_000.0 - 200.0,
+            stride * 21_999.0 - 100.0,
+            stride * 25_000.0,
+        ] {
+            let first_edge = body_y + PAGE_PAD + paper_h - off_y;
+            let brute: Vec<(usize, f32)> = positions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, _)| {
+                    let edge = body_y + PAGE_PAD + (i + 1) as f32 * stride - PAGE_GAP - off_y;
+                    let in_clip = edge >= clip_lo && edge <= clip_hi;
+                    let hit_lo = (edge - PAGE_BREAK_HIT_PAD).max(clip_lo);
+                    let hit_hi = (edge + PAGE_GAP + PAGE_BREAK_HIT_PAD).min(clip_hi);
+                    (in_clip || hit_hi > hit_lo).then_some((i, edge))
+                })
+                .collect();
+
+            let range = visible_paged_break_range(
+                positions.len(),
+                first_edge,
+                stride,
+                clip_lo,
+                clip_hi,
+                PAGE_GAP,
+                PAGE_BREAK_HIT_PAD,
+            );
+            let mut visited = 0usize;
+            let mut fast = Vec::new();
+            for i in range {
+                visited += 1;
+                let edge = body_y + PAGE_PAD + (i + 1) as f32 * stride - PAGE_GAP - off_y;
+                if edge > clip_hi + PAGE_BREAK_HIT_PAD {
+                    break;
+                }
+                let in_clip = edge >= clip_lo && edge <= clip_hi;
+                let hit_lo = (edge - PAGE_BREAK_HIT_PAD).max(clip_lo);
+                let hit_hi = (edge + PAGE_GAP + PAGE_BREAK_HIT_PAD).min(clip_hi);
+                if in_clip || hit_hi > hit_lo {
+                    fast.push((i, edge));
+                }
+            }
+            assert_eq!(fast, brute, "分页预览可见分页符集合必须与全量遍历一致 (off_y={off_y})");
+            assert!(
+                visited <= brute.len() + 4,
+                "分页预览仅应访问 O(可见数) 条分页符，实际 visited={visited}，可见={}",
+                brute.len()
+            );
+        }
+
+        // 2) 普通视图 show_pages（O(log N) 二分 + 早停）对照暴力全量遍历（覆盖高行、隐藏行、缩放与打印起始行）
+        for (zoom, r1, frozen_h) in [(1.0f32, 0u32, 0.0f32), (1.25, 10, 54.0), (0.75, 0, 0.0)] {
+            let scaled_rows = rows.scaled(zoom);
+            let base_pos = scaled_rows.pos(r1);
+            let tall_row_scroll = (scaled_rows.pos(500_000) - frozen_h - 120.0).max(0.0);
+            for scroll_y in [0.0f32, 8_000.0, tall_row_scroll, scaled_rows.pos(995_000), 1.0e8] {
+                let edge_for = |distance: f32| -> (u32, f32) {
+                    let index = scaled_rows.index_at(base_pos + distance * zoom + 0.25);
+                    let edge = body_y + scaled_rows.pos(index) - frozen_h - scroll_y;
+                    (index, edge)
+                };
+                let brute: Vec<(usize, u32, f32)> = positions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &distance)| {
+                        let (index, edge) = edge_for(distance);
+                        let in_clip = edge >= clip_lo && edge <= clip_hi;
+                        let hit_lo = (edge - PAGE_BREAK_HIT_PAD).max(clip_lo);
+                        let hit_hi = (edge + PAGE_BREAK_HIT_PAD).min(clip_hi);
+                        (in_clip || hit_hi > hit_lo).then_some((i, index, edge))
+                    })
+                    .collect();
+
+                let mut evals = 0usize;
+                let start = visible_normal_break_start(
+                    &positions,
+                    clip_lo,
+                    clip_hi,
+                    PAGE_BREAK_HIT_PAD,
+                    |distance| {
+                        evals += 1;
+                        edge_for(distance).1
+                    },
+                );
+                let mut fast = Vec::new();
+                for (offset, &distance) in positions[start..].iter().enumerate() {
+                    let i = start + offset;
+                    evals += 1;
+                    let (index, edge) = edge_for(distance);
+                    if edge > clip_hi + PAGE_BREAK_HIT_PAD {
+                        break;
+                    }
+                    let in_clip = edge >= clip_lo && edge <= clip_hi;
+                    let hit_lo = (edge - PAGE_BREAK_HIT_PAD).max(clip_lo);
+                    let hit_hi = (edge + PAGE_BREAK_HIT_PAD).min(clip_hi);
+                    if in_clip || hit_hi > hit_lo {
+                        fast.push((i, index, edge));
+                    }
+                }
+                assert_eq!(
+                    fast, brute,
+                    "普通视图可见分页符集合必须与全量遍历一致 (zoom={zoom}, r1={r1}, scroll_y={scroll_y})"
+                );
+                assert!(
+                    evals <= 24 + brute.len(),
+                    "普通视图应仅执行 O(log N + 可见数) 次 Axis 查询，实际 evals={evals}，可见={}",
+                    brute.len()
+                );
+            }
+        }
     }
 }
