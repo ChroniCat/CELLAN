@@ -91,6 +91,12 @@ impl TableEdit {
             }
         }
     }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + crate::undo::estimate_table_bytes(&self.before)
+            + crate::undo::estimate_table_bytes(&self.after)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,6 +119,49 @@ pub struct ConditionalPastePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declarations: Option<Vec<(u32, bool, bool)>>,
     pub sheets: Vec<PasteSheet>,
+}
+
+impl ConditionalPastePatch {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let images_bytes: usize = self
+            .images
+            .iter()
+            .map(|(id, asset)| {
+                size_of::<(String, crate::cell_images::CellImage)>()
+                    + id.len()
+                    + asset.data.len()
+                    + asset.alt.len()
+                    + asset.ext.len()
+            })
+            .sum();
+        let added_bytes: usize = self
+            .added_images
+            .iter()
+            .map(|s| size_of::<String>() + s.len())
+            .sum();
+        size_of::<Self>()
+            + self.reorder.as_ref().map_or(0, ReorderGuard::estimated_bytes)
+            + images_bytes
+            + added_bytes
+            + self.references.estimated_bytes()
+            + self.cells.capacity().saturating_sub(self.cells.len()) * size_of::<ShiftCell>()
+            + self
+                .cells
+                .iter()
+                .map(ShiftCell::estimated_bytes)
+                .sum::<usize>()
+            + self
+                .declarations
+                .as_ref()
+                .map_or(0, |d| d.capacity() * size_of::<(u32, bool, bool)>())
+            + self.sheets.capacity().saturating_sub(self.sheets.len()) * size_of::<PasteSheet>()
+            + self
+                .sheets
+                .iter()
+                .map(PasteSheet::estimated_bytes)
+                .sum::<usize>()
+    }
 }
 
 fn style_parts(
@@ -249,6 +298,67 @@ fn resolve_image_ids(
 impl PasteSheet {
     pub fn changes_rich_text(&self) -> bool {
         !self.rich.is_empty()
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.name.len()
+            + self.table_edit.as_ref().map_or(0, TableEdit::estimated_bytes)
+            + self.rules.as_ref().map_or(0, |(a, b)| {
+                crate::undo::estimate_cf_sheet_bytes(a) + crate::undo::estimate_cf_sheet_bytes(b)
+            })
+            + self.validations.as_ref().map_or(0, |(a, b)| {
+                crate::undo::estimate_dv_slice_bytes(a) + crate::undo::estimate_dv_slice_bytes(b)
+            })
+            + self.merges.as_ref().map_or(0, |(a, b)| {
+                (a.capacity() + b.capacity()) * size_of::<Rect>()
+            })
+            + self.notes.capacity() * size_of::<ShiftPoint<Option<Note>>>()
+            + self
+                .notes
+                .iter()
+                .map(|p| {
+                    p.before.as_ref().map_or(0, crate::undo::estimate_note_bytes)
+                        + p.after.as_ref().map_or(0, crate::undo::estimate_note_bytes)
+                })
+                .sum::<usize>()
+            + self.threads.capacity() * size_of::<ShiftPoint<Option<ThreadedComment>>>()
+            + self
+                .threads
+                .iter()
+                .map(|p| {
+                    p.before
+                        .as_ref()
+                        .map_or(0, crate::undo::estimate_thread_bytes)
+                        + p.after
+                            .as_ref()
+                            .map_or(0, crate::undo::estimate_thread_bytes)
+                })
+                .sum::<usize>()
+            + self.rich.capacity() * size_of::<ShiftPoint<Option<Vec<RichRun>>>>()
+            + self
+                .rich
+                .iter()
+                .map(|p| {
+                    crate::undo::estimate_rich_runs_opt_bytes(&p.before)
+                        + crate::undo::estimate_rich_runs_opt_bytes(&p.after)
+                })
+                .sum::<usize>()
+            + self.hyperlinks.capacity() * size_of::<ShiftPoint<Option<Hyperlink>>>()
+            + self
+                .hyperlinks
+                .iter()
+                .map(|p| {
+                    p.before
+                        .as_ref()
+                        .map_or(0, crate::undo::estimate_hyperlink_bytes)
+                        + p.after
+                            .as_ref()
+                            .map_or(0, crate::undo::estimate_hyperlink_bytes)
+                })
+                .sum::<usize>()
+            + self.widths.capacity() * size_of::<(u32, f32, f32)>()
     }
 
     pub fn changed_format_ranges(&self) -> Vec<Rect> {

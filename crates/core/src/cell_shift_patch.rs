@@ -112,6 +112,15 @@ impl ShiftValue {
             formula: self.formula.as_deref().map(Into::into),
         }
     }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.value.text_payload_len()
+            + match &self.value {
+                ValueWire::Error(e) => e.len(),
+                _ => 0,
+            }
+            + self.formula.as_ref().map_or(0, String::len)
+    }
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,6 +137,10 @@ impl StyleExtras {
             pattern: wb.styles.pattern_of(id).cloned(),
             quote: wb.styles.quote_of(id),
         }
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.pattern.as_ref().map_or(0, |p| p.kind.len())
     }
 }
 
@@ -151,6 +164,28 @@ impl ShiftCell {
 
     pub fn changes_input(&self) -> bool {
         self.before != self.after
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.before.estimated_bytes()
+            + self.after.estimated_bytes()
+            + self
+                .before_style
+                .as_ref()
+                .map_or(0, crate::undo::estimate_cell_style_bytes)
+            + self
+                .after_style
+                .as_ref()
+                .map_or(0, crate::undo::estimate_cell_style_bytes)
+            + self
+                .before_extras
+                .as_ref()
+                .map_or(0, StyleExtras::estimated_bytes)
+            + self
+                .after_extras
+                .as_ref()
+                .map_or(0, StyleExtras::estimated_bytes)
     }
 
     pub(crate) fn capture_authored_between(
@@ -423,6 +458,12 @@ impl SourceGeometry {
                 .as_ref()
                 .is_none_or(|(n, r)| n.len() <= crate::sync::MAX_SHORT_TEXT && valid_rect(r))
     }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.target.as_ref().map_or(0, String::len)
+            + self.internal.as_ref().map_or(0, |(n, _)| n.len())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -548,6 +589,18 @@ impl ChartRefsSnapshot {
         }
         changed
     }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.part.len()
+            + self.source_range.len()
+            + self.series.capacity() * std::mem::size_of::<ChartSeriesRefs>()
+            + self
+                .series
+                .iter()
+                .map(|s| s.name_ref.len() + s.cat_ref.len() + s.val_ref.len() + s.size_ref.len())
+                .sum::<usize>()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,6 +684,119 @@ impl CellShiftPatch {
 
     pub fn is_empty(&self) -> bool {
         self.entries() == 0
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut total = size_of::<Self>()
+            + self.sheet_names.capacity() * size_of::<(usize, String)>()
+            + self.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
+            + self.cells.capacity().saturating_sub(self.cells.len()) * size_of::<ShiftCell>()
+            + self
+                .cells
+                .iter()
+                .map(ShiftCell::estimated_bytes)
+                .sum::<usize>()
+            + self.notes.capacity() * size_of::<ShiftPoint<Option<Note>>>()
+            + self
+                .notes
+                .iter()
+                .map(|p| {
+                    p.before.as_ref().map_or(0, crate::undo::estimate_note_bytes)
+                        + p.after.as_ref().map_or(0, crate::undo::estimate_note_bytes)
+                })
+                .sum::<usize>()
+            + self.threads.capacity() * size_of::<ShiftPoint<Option<ThreadedComment>>>()
+            + self
+                .threads
+                .iter()
+                .map(|p| {
+                    p.before
+                        .as_ref()
+                        .map_or(0, crate::undo::estimate_thread_bytes)
+                        + p.after
+                            .as_ref()
+                            .map_or(0, crate::undo::estimate_thread_bytes)
+                })
+                .sum::<usize>()
+            + self.merges.capacity() * size_of::<ShiftPoint<Option<Rect>>>()
+            + self.merge_history.estimated_bytes()
+            + self.rich.capacity() * size_of::<ShiftPoint<Option<Vec<RichRun>>>>()
+            + self
+                .rich
+                .iter()
+                .map(|p| {
+                    crate::undo::estimate_rich_runs_opt_bytes(&p.before)
+                        + crate::undo::estimate_rich_runs_opt_bytes(&p.after)
+                })
+                .sum::<usize>()
+            + self.links.capacity() * size_of::<ShiftPoint<Option<Hyperlink>>>()
+            + self
+                .links
+                .iter()
+                .map(|p| {
+                    p.before
+                        .as_ref()
+                        .map_or(0, crate::undo::estimate_hyperlink_bytes)
+                        + p.after
+                            .as_ref()
+                            .map_or(0, crate::undo::estimate_hyperlink_bytes)
+                })
+                .sum::<usize>()
+            + self.ignored_errors.capacity() * size_of::<ShiftPoint<bool>>()
+            + self.cf.capacity() * size_of::<RuleChange<crate::cf::CfBlock>>()
+            + self
+                .cf
+                .iter()
+                .map(|r| {
+                    crate::undo::estimate_cf_block_bytes(&r.before)
+                        + crate::undo::estimate_cf_block_bytes(&r.after)
+                })
+                .sum::<usize>()
+            + self.dv.capacity() * size_of::<RuleChange<DataValidation>>()
+            + self
+                .dv
+                .iter()
+                .map(|r| {
+                    crate::undo::estimate_dv_bytes(&r.before)
+                        + crate::undo::estimate_dv_bytes(&r.after)
+                })
+                .sum::<usize>()
+            + self.charts.capacity() * size_of::<ChartRefChange>()
+            + self
+                .charts
+                .iter()
+                .map(|c| c.before.estimated_bytes() + c.after.estimated_bytes())
+                .sum::<usize>()
+            + self.sparklines.capacity() * size_of::<SparklinePointChange>()
+            + self
+                .sparklines
+                .iter()
+                .map(|s| {
+                    s.before
+                        .as_ref()
+                        .map_or(0, crate::undo::estimate_sparkline_bytes)
+                        + s.after
+                            .as_ref()
+                            .map_or(0, crate::undo::estimate_sparkline_bytes)
+                })
+                .sum::<usize>()
+            + self.sources.capacity() * size_of::<SourceChange>()
+            + self
+                .sources
+                .iter()
+                .map(|s| s.name.len() + s.before.estimated_bytes() + s.after.estimated_bytes())
+                .sum::<usize>()
+            + self.names.capacity() * size_of::<NameChange>()
+            + self
+                .names
+                .iter()
+                .map(|n| n.name.len() + n.before.len() + n.after.len())
+                .sum::<usize>();
+        if total == 0 {
+            total = size_of::<Self>();
+        }
+        total
     }
 
     fn entries(&self) -> usize {

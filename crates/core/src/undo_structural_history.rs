@@ -1,6 +1,6 @@
 //! Large structural edits reserve their stack position before their immutable snapshots are
 //! compressed. A single worker and one queued job bound transient retention across workbooks.
-use super::{StructureSnapshot, cell_heap_bytes, structural_cells::CellHistory};
+use super::{ArcHeapCounter, StructureSnapshot, structural_cells::CellHistory};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 
 const ASYNC_CELLS: usize = 16_384;
@@ -27,26 +27,27 @@ impl Snapshots {
         after.sources = after_sources;
         let (undo, redo) =
             CellHistory::pair(&before.target, &after.target, &before.storage_shift(), &after.storage_shift());
-        let foreign_bytes = before
+        let mut arcs = ArcHeapCounter::default();
+        let foreign_slice_bytes = before
             .foreign
             .iter()
             .chain(&after.foreign)
             .fold(0usize, |acc, f| {
-                let slice_bytes = std::mem::size_of_val(f.cells.as_slice());
-                let heap_bytes = f
-                    .cells
-                    .iter()
-                    .fold(0usize, |sum, (_, c, _)| sum.saturating_add(cell_heap_bytes(c)));
-                acc.saturating_add(slice_bytes).saturating_add(heap_bytes)
+                for (_, c, _) in &f.cells {
+                    arcs.add_cell(c);
+                }
+                acc.saturating_add(std::mem::size_of_val(f.cells.as_slice()))
             });
-        let bytes = undo
-            .bytes()
-            .saturating_add(redo.bytes())
+        let undo_bytes = undo.structural_bytes(&mut arcs);
+        let redo_bytes = redo.structural_bytes(&mut arcs);
+        let bytes = undo_bytes
+            .saturating_add(redo_bytes)
+            .saturating_add(arcs.bytes())
             .saturating_add(before.reference_uses.bytes())
             .saturating_add(after.reference_uses.bytes())
             .saturating_add(std::mem::size_of_val(before.sources.as_slice()))
             .saturating_add(std::mem::size_of_val(after.sources.as_slice()))
-            .saturating_add(foreign_bytes);
+            .saturating_add(foreign_slice_bytes);
         before.compact = Some(undo);
         after.compact = Some(redo);
         for side in [before, after] {

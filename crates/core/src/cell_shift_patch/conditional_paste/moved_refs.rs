@@ -102,6 +102,23 @@ impl PasteReferences {
         self.names.is_empty() && self.charts.is_empty()
     }
 
+    pub(super) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let names_bytes = self.names.capacity() * size_of::<NameChange>()
+            + self
+                .names
+                .iter()
+                .map(|n| n.name.len() + n.before.len() + n.after.len())
+                .sum::<usize>();
+        let charts_bytes = self.charts.capacity() * size_of::<ChartChange>()
+            + self
+                .charts
+                .iter()
+                .map(|c| c.part.len() + c.before.len() + c.after.len())
+                .sum::<usize>();
+        names_bytes.saturating_add(charts_bytes)
+    }
+
     pub(super) fn valid(&self) -> bool {
         let mut names = HashSet::new();
         let mut charts = HashSet::new();

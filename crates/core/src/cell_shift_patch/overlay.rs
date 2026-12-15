@@ -663,6 +663,37 @@ impl OverlayFilter {
         }
     }
 
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut total = size_of::<Self>()
+            + self.allows.capacity() * size_of::<(u32, Vec<String>)>()
+            + self.criteria.capacity() * size_of::<(u32, Criterion)>()
+            + self.date_groups.capacity() * size_of::<(u32, Vec<DateGroupItem>)>()
+            + self.color_filters.capacity() * size_of::<(u32, ColorFilter)>()
+            + self.multi_color_filters.capacity() * size_of::<(u32, Vec<ColorFilter>)>()
+            + self.top_filters.capacity() * size_of::<(u32, TopFilter)>()
+            + self.dynamic_filters.capacity() * size_of::<(u32, DynamicFilter)>();
+        for (_, vals) in &self.allows {
+            total = total.saturating_add(vals.capacity() * size_of::<String>());
+            for s in vals {
+                total = total.saturating_add(s.len());
+            }
+        }
+        for (_, cr) in &self.criteria {
+            total = total
+                .saturating_add(cr.val.len())
+                .saturating_add(cr.val2.as_ref().map_or(0, String::len))
+                .saturating_add(cr.second.as_ref().map_or(0, |(_, _, v)| v.len()));
+        }
+        for (_, dg) in &self.date_groups {
+            total = total.saturating_add(dg.capacity() * size_of::<DateGroupItem>());
+        }
+        for (_, mc) in &self.multi_color_filters {
+            total = total.saturating_add(mc.capacity() * size_of::<ColorFilter>());
+        }
+        total
+    }
+
     pub fn item_count(&self) -> usize {
         1usize
             .saturating_add(self.allows.iter().map(|(_, v)| 1 + v.len()).sum())

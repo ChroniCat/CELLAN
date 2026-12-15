@@ -42,9 +42,9 @@ impl PastedValidation {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        let mut size = super::CountBytes(0);
-        let _ = serde_json::to_writer(&mut size, &(&self.before, &self.after));
-        size.0
+        std::mem::size_of::<Self>()
+            + super::estimate_dv_slice_bytes(&self.before)
+            + super::estimate_dv_slice_bytes(&self.after)
     }
 }
 
@@ -155,15 +155,32 @@ impl MoveReferences {
             && self.pasted_dv.is_empty() && self.cut_rich.is_empty()
     }
     pub(super) fn bytes(&self) -> usize {
-        let mut cf_bytes = super::CountBytes(0);
-        if let Some(table) = &self.table { let _ = serde_json::to_writer(&mut cf_bytes, table); }
-        if !self.pasted_cf.is_empty() {
-            let _ = serde_json::to_writer(&mut cf_bytes, &self.pasted_cf);
+        let table_bytes = self.table.as_ref().map_or(0, |(_, before, after, _)| {
+            std::mem::size_of::<(u64, crate::table::Table, crate::table::Table, bool)>()
+                + super::estimate_table_bytes(before)
+                + super::estimate_table_bytes(after)
+        });
+        let cf_bytes: usize = self
+            .pasted_cf
+            .iter()
+            .map(|(_, before, after)| {
+                std::mem::size_of::<(u64, crate::cf::CfSheet, crate::cf::CfSheet)>()
+                    + super::estimate_cf_sheet_bytes(before)
+                    + super::estimate_cf_sheet_bytes(after)
+            })
+            .sum();
+        let mut arcs = super::ArcHeapCounter::default();
+        let mut cut_rich_runs = 0usize;
+        for (_, d) in &self.cut_rich {
+            arcs.add_cell_pair(&d.before_cell, &d.after_cell);
+            cut_rich_runs = cut_rich_runs
+                .saturating_add(super::estimate_rich_runs_opt_bytes(&d.before_runs))
+                .saturating_add(super::estimate_rich_runs_opt_bytes(&d.after_runs));
         }
-        for (_,d) in &self.cut_rich {
-            let _=serde_json::to_writer(&mut cf_bytes,&(&d.before_runs,&d.after_runs));
-        }
-        cf_bytes.0
+        table_bytes
+            + cf_bytes
+            + cut_rich_runs
+            + arcs.bytes()
             + self.pasted_dv.iter().map(PastedValidation::bytes).sum::<usize>()
             + self.cut_rich.capacity()*std::mem::size_of::<(u64,crate::tx::CellRichDelta)>()
             + self.names.capacity() * std::mem::size_of::<(String, Option<usize>, String, String)>()
