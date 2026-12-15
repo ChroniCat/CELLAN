@@ -588,10 +588,11 @@ impl std::ops::IndexMut<(usize, usize)> for FontImage {
         let [w, h] = self.size;
         assert!(x < w && y < h);
         let idx = y * w + x;
-        if self.pixels.is_empty() {
-            if let Some(rgb) = self.subpixel_rgb.as_deref() {
-                self.pixels = rgb.iter().copied().map(subpixel_luma).collect();
-            }
+        if let Some(rgb) = self.subpixel_rgb.take() {
+            // Demote out of subpixel-only storage into canonical grayscale `pixels` so writes
+            // through `&mut f32` reach `srgba_pixels`/`write_srgba_rows`/`region` (GPU uploads),
+            // stay consistent with `resize_buffers`, and never retain both buffers (7 B/texel).
+            self.pixels = rgb.iter().copied().map(subpixel_luma).collect();
         }
         &mut self.pixels[idx]
     }
@@ -974,5 +975,42 @@ mod cleartype_image_tests {
         let expected_luma = subpixel_luma([240, 128, 32]);
         assert!((img[(2, 0)] - expected_luma).abs() < 0.005);
         assert!(img.pixels.is_empty(), "Index read must not allocate pixels");
+    }
+
+    #[test]
+    fn cleartype_font_image_index_mut_demotes_cleanly_for_gpu_uploads_without_dual_buffer_bloat() {
+        let mut img = FontImage::new_subpixel([4, 2]);
+        img.set_subpixel_rgb((0, 0), [255, 255, 255]);
+        img.set_subpixel_rgb((1, 0), [240, 128, 32]);
+
+        // External write via `IndexMut` must drop `subpixel_rgb` and become visible to GPU upload
+        // iterators/strip writers/regions instead of silently staying shadowed by `subpixel_rgb`.
+        img[(2, 1)] = 0.75;
+        assert!(
+            !img.is_subpixel() && img.subpixel_rgb.is_none(),
+            "IndexMut must release subpixel_rgb instead of keeping both buffers (7 B/texel)"
+        );
+        assert_eq!(img.pixels.len(), 8);
+        assert_eq!(img.texel_len(), 8);
+        assert_eq!(img[(0, 0)], 1.0);
+        assert!((img[(1, 0)] - subpixel_luma([240, 128, 32])).abs() < 1e-6);
+        assert_eq!(img[(2, 1)], 0.75);
+
+        let expected_a = fast_round(0.75 * 255.0);
+        let expected_px = Color32::from_rgba_premultiplied(expected_a, expected_a, expected_a, expected_a);
+        let srgba: Vec<Color32> = img.srgba_pixels(Some(1.0)).collect();
+        assert_eq!(srgba[1 * 4 + 2], expected_px);
+        let mut rows_out = Vec::new();
+        img.write_srgba_rows(0..2, Some(1.0), &mut rows_out);
+        assert_eq!(rows_out, srgba);
+        let sub = img.region([2, 1], [1, 1]);
+        assert_eq!(sub.srgba_pixels(Some(1.0)).collect::<Vec<_>>(), vec![expected_px]);
+
+        // Subsequent atlas growth must resize `pixels` cleanly without panicking.
+        img.size = [4, 4];
+        img.resize_buffers(16);
+        assert_eq!(img.texel_len(), 16);
+        assert_eq!(img[(2, 1)], 0.75);
+        assert_eq!(img[(2, 3)], 0.0);
     }
 }

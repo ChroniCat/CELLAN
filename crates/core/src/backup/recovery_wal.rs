@@ -97,12 +97,21 @@ fn err_kind_from_u8(code: u8) -> Option<crate::formula::ErrKind> {
     })
 }
 
+fn cell_style_is_json_finite(style: &CellStyle) -> bool {
+    style.size.is_finite()
+        && style
+            .diagonal
+            .as_ref()
+            .and_then(|d| d.color_theme)
+            .is_none_or(|(_, tint)| tint.is_finite())
+}
+
 pub fn encode_wal_frame(
     wal_epoch: u64,
     saved_unix_secs: u64,
     base_sha256: [u8; 32],
     ops: &[WalOp],
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let mut payload = Vec::with_capacity(4 + ops.len() * 24);
     payload.extend_from_slice(&(ops.len() as u32).to_le_bytes());
     for op in ops {
@@ -168,7 +177,13 @@ pub fn encode_wal_frame(
                 payload.extend_from_slice(&row.to_le_bytes());
                 payload.extend_from_slice(&col.to_le_bytes());
                 if let Some((cell_style, quote)) = style {
-                    let json = serde_json::to_vec(cell_style.as_ref()).unwrap_or_default();
+                    if !cell_style_is_json_finite(cell_style.as_ref()) {
+                        return None;
+                    }
+                    let json = serde_json::to_vec(cell_style.as_ref()).ok()?;
+                    if json.is_empty() {
+                        return None;
+                    }
                     payload.push(1);
                     payload.push(u8::from(*quote));
                     payload.extend_from_slice(&(json.len() as u32).to_le_bytes());
@@ -197,7 +212,7 @@ pub fn encode_wal_frame(
     frame.extend_from_slice(&header);
     frame.extend_from_slice(&digest);
     frame.extend_from_slice(&payload);
-    frame
+    Some(frame)
 }
 
 fn decode_wal_payload(payload: &[u8]) -> Option<Vec<WalOp>> {
@@ -621,19 +636,36 @@ pub fn compute_wal_delta(prev: &Workbook, cur: &Workbook) -> DeltaOutcome {
     }
 }
 
-pub fn append_wal_frame(wal_path: &Path, frame: &[u8], fresh: bool) -> std::io::Result<()> {
-    use std::io::Write;
+fn append_wal_frame_with<F>(wal_path: &Path, fresh: bool, write_fn: F) -> std::io::Result<()>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
+    use std::io::{Seek, SeekFrom};
     let mut opts = std::fs::OpenOptions::new();
+    // Avoid `OpenOptions::append(true)`: on Windows it opens with `FILE_APPEND_DATA`
+    // only (without `FILE_WRITE_DATA`), causing `File::set_len(prior_len)` to fail with
+    // `PermissionDenied` when rolling back a partial write.
     opts.write(true).create(true);
     if fresh {
         opts.truncate(true);
-    } else {
-        opts.append(true);
     }
     let mut file = opts.open(wal_path)?;
-    file.write_all(frame)?;
-    file.sync_all()?;
+    let prior_len = if fresh {
+        0
+    } else {
+        file.seek(SeekFrom::End(0))?
+    };
+    if let Err(err) = write_fn(&mut file).and_then(|()| file.sync_all()) {
+        let _ = file.set_len(prior_len);
+        let _ = file.sync_all();
+        return Err(err);
+    }
     Ok(())
+}
+
+pub fn append_wal_frame(wal_path: &Path, frame: &[u8], fresh: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    append_wal_frame_with(wal_path, fresh, |file| file.write_all(frame))
 }
 
 /// Replay all valid, checksum-verified WAL frames matching `base_path` (and optional
@@ -756,4 +788,168 @@ pub fn latest_valid_wal_timestamp(
         offset = frame.next_offset;
     }
     latest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn encode_wal_frame_rejects_non_finite_style_instead_of_writing_empty_json() {
+        let nan_style = CellStyle {
+            size: f32::NAN,
+            ..Default::default()
+        };
+        let inf_diag_style = CellStyle {
+            diagonal: Some(crate::style_ext::DiagBorder {
+                style: "thin".into(),
+                color: [0, 0, 0],
+                color_theme: Some((1, f32::INFINITY)),
+                up: true,
+                down: false,
+            }),
+            ..Default::default()
+        };
+        for bad_style in [nan_style, inf_diag_style] {
+            let ops = [WalOp::SetCellStyle {
+                sheet_idx: 0,
+                row: 0,
+                col: 0,
+                style: Some((Box::new(bad_style), false)),
+            }];
+            assert!(
+                encode_wal_frame(1, 100, [7u8; 32], &ops).is_none(),
+                "non-finite CellStyle must fail WAL encoding so caller falls back to full snapshot"
+            );
+        }
+
+        let good_ops = [WalOp::SetCellStyle {
+            sheet_idx: 0,
+            row: 0,
+            col: 0,
+            style: Some((
+                Box::new(CellStyle {
+                    bold: true,
+                    size: 12.0,
+                    ..Default::default()
+                }),
+                true,
+            )),
+        }];
+        let encoded = encode_wal_frame(1, 100, [7u8; 32], &good_ops)
+            .expect("valid finite CellStyle must encode cleanly");
+        let parsed = parse_wal_frame_at(&encoded, 0).expect("valid frame header/checksum");
+        let decoded = decode_wal_payload(parsed.payload).expect("valid payload must decode");
+        assert_eq!(decoded.len(), 1);
+    }
+
+    #[test]
+    fn append_wal_frame_truncates_partial_write_so_subsequent_frames_remain_replayable() {
+        let dir = std::env::temp_dir().join(format!(
+            "cellan-wal-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.xlsx");
+        let wal_path = dir.join("base.wal");
+
+        let mut base_wb = Workbook::new_blank();
+        base_wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: None,
+            },
+        );
+        crate::xlsx::save(&base_path, &base_wb).unwrap();
+        let base_sha = sha256_file(&base_path).unwrap();
+
+        let frame1 = encode_wal_frame(
+            1,
+            1000,
+            base_sha,
+            &[WalOp::SetCell {
+                sheet_idx: 0,
+                row: 0,
+                col: 0,
+                cell: Cell {
+                    value: Value::Number(2.0),
+                    formula: None,
+                },
+            }],
+        )
+        .unwrap();
+        append_wal_frame(&wal_path, &frame1, true).unwrap();
+        let len_after_frame1 = std::fs::metadata(&wal_path).unwrap().len();
+        assert_eq!(len_after_frame1, frame1.len() as u64);
+
+        // Simulate a mid-write I/O failure that writes half of frame2 before erroring.
+        let frame2 = encode_wal_frame(
+            1,
+            1001,
+            base_sha,
+            &[WalOp::SetCell {
+                sheet_idx: 0,
+                row: 1,
+                col: 0,
+                cell: Cell {
+                    value: Value::Number(99.0),
+                    formula: None,
+                },
+            }],
+        )
+        .unwrap();
+        let err = append_wal_frame_with(&wal_path, false, |file| {
+            file.write_all(&frame2[..frame2.len() / 2])?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "simulated mid-frame disk full",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            len_after_frame1,
+            "failed append_wal_frame must truncate partial bytes back to prior_len"
+        );
+
+        // A subsequent valid frame appended later must NOT sit behind corrupt partial bytes
+        // and must replay cleanly alongside frame1 with 0 data loss.
+        let frame3 = encode_wal_frame(
+            1,
+            1002,
+            base_sha,
+            &[WalOp::SetCell {
+                sheet_idx: 0,
+                row: 2,
+                col: 0,
+                cell: Cell {
+                    value: Value::Text("after-rollback".into()),
+                    formula: None,
+                },
+            }],
+        )
+        .unwrap();
+        append_wal_frame(&wal_path, &frame3, false).unwrap();
+
+        let loaded = crate::xlsx::load(&base_path).unwrap();
+        let (replayed, applied) =
+            replay_wal_onto_workbook(&base_path, &wal_path, Some(1), loaded).unwrap();
+        assert_eq!(applied, 2, "both frame1 and frame3 must replay after rolled-back frame2");
+        assert_eq!(replayed.sheet(0).value(0, 0), Value::Number(2.0));
+        assert_eq!(replayed.sheet(0).value(1, 0), Value::Empty);
+        assert_eq!(
+            replayed.sheet(0).value(2, 0),
+            Value::Text("after-rollback".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

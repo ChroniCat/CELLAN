@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -571,6 +571,26 @@ pub(crate) struct AppRuntimeState {
     pub(crate) last_collab_exit: Option<crate::collab_outbox::SessionExitReport>,
     /// 当前占据单槽位的非 AI 侧边栏单一真源（仅允许 AI 助手 + 最多 1 个非 AI 侧边栏）。
     pub(crate) active_non_ai_sidebar: NonAiSidebarSlot,
+}
+
+/// 按当前 `recent_entries` 收敛首页缩略图缓存，及时释放已轮出或移除条目的 GPU 纹理句柄。
+pub(crate) fn prune_home_thumbs(
+    home_thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    recent_entries: &[HomeRecentEntry],
+) {
+    if home_thumbs.is_empty() {
+        return;
+    }
+    if recent_entries.is_empty() {
+        home_thumbs.clear();
+        return;
+    }
+    if recent_entries.len() <= 32 {
+        home_thumbs.retain(|path, _| recent_entries.iter().any(|e| e.path == *path));
+    } else {
+        let keep: HashSet<&Path> = recent_entries.iter().map(|e| e.path.as_path()).collect();
+        home_thumbs.retain(|path, _| keep.contains(path.as_path()));
+    }
 }
 
 impl AppRuntimeState {

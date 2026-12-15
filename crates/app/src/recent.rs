@@ -83,14 +83,17 @@ pub(crate) fn load_thumbnail_rgba(path: &Path) -> Option<DecodedThumbnail> {
     })
 }
 
-/// 首页最近文件缩略图后台解码器：单工作线程、有界队列、去重，并支持 `Drop` 干净退出。
+/// 首页最近文件缩略图后台解码器：单工作线程、有界队列、去重，并在 `Drop` 时非阻塞发信号退出。
 #[derive(Default)]
 pub(crate) struct ThumbnailWorker {
     tx: Option<std::sync::mpsc::SyncSender<(PathBuf, eframe::egui::Context)>>,
     rx: Option<std::sync::mpsc::Receiver<(PathBuf, Option<DecodedThumbnail>)>>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     in_flight: std::collections::HashSet<PathBuf>,
     ready: std::collections::VecDeque<(PathBuf, Option<DecodedThumbnail>)>,
+    ready_paths: std::collections::HashSet<PathBuf>,
+    #[cfg(test)]
+    submitted_count: usize,
 }
 
 impl ThumbnailWorker {
@@ -102,22 +105,32 @@ impl ThumbnailWorker {
             std::sync::mpsc::sync_channel::<(PathBuf, eframe::egui::Context)>(THUMB_QUEUE_CAP);
         let (res_tx, res_rx) =
             std::sync::mpsc::channel::<(PathBuf, Option<DecodedThumbnail>)>();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = std::sync::Arc::clone(&cancel);
         let spawned = std::thread::Builder::new()
             .name("cellan-home-thumbs".into())
             .spawn(move || {
-                while let Ok((path, wake)) = work_rx.recv() {
+                while !worker_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    let Ok((path, wake)) = work_rx.recv() else {
+                        break;
+                    };
+                    if worker_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     let decoded = load_thumbnail_rgba(&path);
-                    if res_tx.send((path, decoded)).is_err() {
+                    if worker_cancel.load(std::sync::atomic::Ordering::Acquire)
+                        || res_tx.send((path, decoded)).is_err()
+                    {
                         break;
                     }
                     wake.request_repaint();
                 }
             });
         match spawned {
-            Ok(handle) => {
+            Ok(_handle) => {
                 self.tx = Some(work_tx);
                 self.rx = Some(res_rx);
-                self.handle = Some(handle);
+                self.cancel = Some(cancel);
                 true
             }
             Err(_) => false,
@@ -131,7 +144,10 @@ impl ThumbnailWorker {
         path: &Path,
         thumbs: &mut std::collections::HashMap<PathBuf, Option<eframe::egui::TextureHandle>>,
     ) {
-        if thumbs.contains_key(path) || self.in_flight.contains(path) {
+        if thumbs.contains_key(path)
+            || self.in_flight.contains(path)
+            || self.ready_paths.contains(path)
+        {
             return;
         }
         if !is_thumbnail_supported_ext(path) {
@@ -148,6 +164,10 @@ impl ThumbnailWorker {
         match tx.try_send((path.to_path_buf(), ctx.clone())) {
             Ok(()) => {
                 self.in_flight.insert(path.to_path_buf());
+                #[cfg(test)]
+                {
+                    self.submitted_count += 1;
+                }
             }
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                 // 队列满时不写缓存，待在途任务完成并唤醒重绘后由下一可见帧补发。
@@ -169,7 +189,9 @@ impl ThumbnailWorker {
         if let Some(rx) = &self.rx {
             for item in rx.try_iter() {
                 self.in_flight.remove(&item.0);
-                self.ready.push_back(item);
+                if self.ready_paths.insert(item.0.clone()) {
+                    self.ready.push_back(item);
+                }
             }
         }
         let budget = max_uploads.max(1);
@@ -178,6 +200,7 @@ impl ThumbnailWorker {
             let Some((path, decoded)) = self.ready.pop_front() else {
                 break;
             };
+            self.ready_paths.remove(&path);
             match decoded {
                 Some(d) => {
                     let color = eframe::egui::ColorImage::from_rgba_unmultiplied(d.size, &d.rgba);
@@ -202,7 +225,7 @@ impl ThumbnailWorker {
 
     #[cfg(test)]
     pub(crate) fn has_worker_thread(&self) -> bool {
-        self.handle.is_some()
+        self.tx.is_some()
     }
 
     #[cfg(test)]
@@ -216,11 +239,18 @@ impl ThumbnailWorker {
     }
 
     #[cfg(test)]
+    pub(crate) fn submitted_count(&self) -> usize {
+        self.submitted_count
+    }
+
+    #[cfg(test)]
     pub(crate) fn drain_decoded_without_upload(&mut self) {
         if let Some(rx) = &self.rx {
             for item in rx.try_iter() {
                 self.in_flight.remove(&item.0);
-                self.ready.push_back(item);
+                if self.ready_paths.insert(item.0.clone()) {
+                    self.ready.push_back(item);
+                }
             }
         }
     }
@@ -241,11 +271,13 @@ pub(crate) fn write_synthetic_xlsx_with_thumbnail(path: &Path) {
 
 impl Drop for ThumbnailWorker {
     fn drop(&mut self) {
+        // 与 `MetadataWorker` 一致：发取消信号并关闭通道让后台线程自行退出，
+        // 绝不在 UI 退出路径同步阻塞 `handle.join()`（防杀软/慢盘 I/O 导致退出卡死）。
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.tx.take();
         self.rx.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -894,12 +926,81 @@ mod tests {
             assert_eq!(tex.size(), [160, 120]);
         }
 
-        // 显式 Drop：必须关闭通道并干净 join 退出后台线程，不挂起、不泄漏。
+        // 显式 Drop：发取消信号并立即返回，不在 UI 线程阻塞等待。
         let t_drop = std::time::Instant::now();
         drop(worker);
         assert!(
             t_drop.elapsed() < std::time::Duration::from_secs(2),
-            "ThumbnailWorker::drop 应立即干净退出后台线程"
+            "ThumbnailWorker::drop 应非阻塞立即退出"
+        );
+    }
+
+    #[test]
+    fn thumbnail_worker_never_resubmits_decoded_items_waiting_in_ready_queue() {
+        let env = TestEnv::new("recent-thumb-no-ready-resubmit");
+        let ctx = eframe::egui::Context::default();
+        let mut thumbs = std::collections::HashMap::new();
+        let mut worker = ThumbnailWorker::default();
+
+        let mut xlsx_paths = Vec::new();
+        for i in 0..8 {
+            let p = env.path(&format!("ready_book_{i}.xlsx"));
+            write_synthetic_xlsx_with_thumbnail(&p);
+            xlsx_paths.push(p);
+        }
+
+        // Frame 1: request all 8 visible thumbnails once.
+        for p in &xlsx_paths {
+            worker.request(&ctx, p, &mut thumbs);
+        }
+        assert_eq!(worker.submitted_count(), 8);
+
+        // Wait until all 8 finish decoding into `self.ready`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.ready_len() < 8 && std::time::Instant::now() < deadline {
+            worker.drain_decoded_without_upload();
+            if worker.ready_len() < 8 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert_eq!(worker.ready_len(), 8);
+        assert_eq!(worker.in_flight_len(), 0);
+
+        // Frame 2: upload budget (4/frame) uploads items #0..#3, leaving #4..#7 in `self.ready`.
+        // Re-running paint's `request()` for all 8 rows must NOT re-submit #4..#7!
+        assert_eq!(
+            worker.poll_uploads(&ctx, &mut thumbs, THUMB_UPLOAD_BUDGET_PER_FRAME),
+            4
+        );
+        assert_eq!(worker.ready_len(), 4);
+        for p in &xlsx_paths {
+            worker.request(&ctx, p, &mut thumbs);
+        }
+        assert_eq!(
+            worker.in_flight_len(),
+            0,
+            "items #5..#8 sitting in `ready` must never be re-submitted to the decode worker"
+        );
+        assert_eq!(
+            worker.submitted_count(),
+            8,
+            "total worker submissions must remain exactly 8 with zero duplicate decodes"
+        );
+
+        // Frame 3: remaining 4 items upload cleanly and `ready` empties.
+        assert_eq!(
+            worker.poll_uploads(&ctx, &mut thumbs, THUMB_UPLOAD_BUDGET_PER_FRAME),
+            4
+        );
+        assert_eq!(worker.ready_len(), 0);
+        assert_eq!(thumbs.len(), 8);
+
+        // Verify cancel flag is signaled on Drop without blocking.
+        let cancel_flag = worker.cancel.as_ref().expect("cancel flag exists").clone();
+        drop(worker);
+        assert!(
+            cancel_flag.load(std::sync::atomic::Ordering::Acquire),
+            "Drop must signal the atomic cancel flag"
         );
     }
 }

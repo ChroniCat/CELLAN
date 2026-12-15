@@ -164,14 +164,23 @@ pub(crate) fn parked_tab_needs_repaint(doc: &DocSession) -> bool {
     parked_tab_repaint_delay(doc, std::time::Instant::now()).is_some()
 }
 
+/// 当前协作会话是否存在可立即继续排空的协作发件箱分片；
+/// 访客重连后尚未收到 Host `Welcome` 时返回 `false`，避免等待握手期间触发满帧空转。
+pub(crate) fn has_drainable_pending_outbox(
+    net: Option<&net::Net>,
+    collab: &DocCollabState,
+) -> bool {
+    !collab.outbox.is_empty()
+        && !collab.room_lost
+        && net.is_some_and(|n| {
+            n.is_live()
+                && (n.hosting || !collab.outbox.waiting_for_welcome(&n.outbox_session_id()))
+        })
+}
+
 /// 后台挂起标签页是否存在可立即继续排空的协作发件箱分片。
 pub(crate) fn parked_tab_has_pending_outbox(doc: &DocSession) -> bool {
-    !doc.state.collab.outbox.is_empty()
-        && doc
-            .core
-            .net
-            .as_ref()
-            .is_some_and(|n| n.is_live() && !doc.state.collab.room_lost)
+    has_drainable_pending_outbox(doc.core.net.as_ref(), &doc.state.collab)
 }
 
 /// 后台挂起标签页是否需要由 `SessionMonitor` 持续跟踪无感故障转移。
@@ -1111,5 +1120,227 @@ mod tests {
         );
         mark_sheet_axis_styles_synced(doc_uid, &wb.sheets[0], &mut collab, true, col_ok);
         assert!(doc_host_receipt_covers_workbook(doc_uid, doc_gen, &wb, &collab));
+    }
+
+    #[test]
+    fn guest_waiting_for_welcome_does_not_busy_spin_active_or_parked_outbox_repaint() {
+        use std::time::{Duration, Instant};
+
+        let _env = crate::test_env::TestEnv::new("guest-waiting-welcome-no-spin");
+        let ctx = eframe::egui::Context::default();
+
+        let mut host = crate::SheetApp::new_with_context(&ctx, None);
+        host.workspace.show_start = false;
+        host.workspace.has_open_workbook = true;
+        host.app.autosave = false;
+        host.app.prefs.autosave = false;
+        host.app.prefs.autorecover = false;
+        let (host_net, port) = crate::net::host_for_test(1, "Host", "welcome.xlsx", "pw");
+        host_net.set_wake_ctx(&ctx);
+        host.net = Some(host_net);
+        host.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
+
+        let mut guest = crate::SheetApp::new_with_context(&ctx, None);
+        guest.workspace.show_start = false;
+        guest.workspace.has_open_workbook = true;
+        guest.app.autosave = false;
+        guest.app.prefs.autosave = false;
+        guest.app.prefs.autorecover = false;
+        let guest_net = crate::net::join(
+            2,
+            "Guest".into(),
+            "welcome.xlsx".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw".into(),
+        )
+        .unwrap();
+        guest_net.set_wake_ctx(&ctx);
+        guest.net = Some(guest_net);
+        guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            host.poll_net();
+            guest.poll_net();
+            if guest.doc.collab.joined_doc
+                && !guest.doc.collab.in_snapshot
+                && guest.net.as_ref().is_some_and(|n| n.is_live())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot);
+
+        // Simulate Guest reconnecting with queued outbox edits from an earlier session while
+        // still waiting for the Host's `Welcome` on the new connection (`waiting_for_welcome == true`).
+        let old_session = "guest:prior-epoch-before-reconnect";
+        let coord = crate::cell_shift::OutboxCoord::default();
+        guest
+            .doc
+            .collab
+            .outbox
+            .begin_guest_session(guest.doc_uid, old_session, &coord);
+        let op = guest
+            .doc
+            .collab
+            .peer
+            .as_mut()
+            .unwrap()
+            .local_set_shared(
+                0,
+                0,
+                0,
+                &sheetcore::Cell {
+                    value: sheetcore::Value::Number(123.0),
+                    formula: None,
+                },
+            );
+        guest
+            .doc
+            .collab
+            .outbox
+            .enqueue_cells(guest.doc_uid, old_session, vec![op.clone()]);
+        let live_sid = guest.net.as_ref().unwrap().outbox_session_id();
+        assert!(
+            guest.doc.collab.outbox.waiting_for_welcome(&live_sid),
+            "precondition: guest outbox must be waiting for Welcome on the new session"
+        );
+
+        // 1. Active tab predicate must return false -> Phase 2 must NOT request 0ms repaint.
+        assert!(
+            !has_drainable_pending_outbox(guest.net.as_ref(), &guest.doc.collab),
+            "active guest awaiting Welcome must not trigger drainable-outbox busy spin"
+        );
+        let screen = eframe::egui::Rect::from_min_size(
+            eframe::egui::Pos2::ZERO,
+            eframe::egui::Vec2::new(800.0, 600.0),
+        );
+        let mut active_delay = Duration::ZERO;
+        for _ in 0..3 {
+            let out = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::frame_pipeline::update_phase2_floating_dialogs_and_popups(
+                        &mut guest,
+                        ctx,
+                    );
+                },
+            );
+            active_delay = out.viewport_output[&eframe::egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert_eq!(
+            active_delay,
+            Duration::MAX,
+            "Phase 2 must not schedule 0ms busy-spin repaint while active guest waits for Welcome"
+        );
+
+        // 2. Parked tab predicate must ALSO return false -> Phase 2 must NOT busy-spin.
+        guest.open_in_new_tab(PathBuf::new());
+        assert_eq!(guest.workspace.tabs.len(), 2);
+        let parked_pending = match &guest.workspace.tabs[0] {
+            crate::doc_session::TabSlot::Parked(doc) => parked_tab_has_pending_outbox(doc),
+            crate::doc_session::TabSlot::Active => panic!("tab 0 should be parked"),
+        };
+        assert!(
+            !parked_pending,
+            "parked guest awaiting Welcome must not trigger drainable-outbox busy spin"
+        );
+        let mut parked_delay = Duration::ZERO;
+        for _ in 0..3 {
+            let out = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::frame_pipeline::update_phase2_floating_dialogs_and_popups(
+                        &mut guest,
+                        ctx,
+                    );
+                },
+            );
+            parked_delay = out.viewport_output[&eframe::egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert_eq!(
+            parked_delay,
+            Duration::MAX,
+            "Phase 2 must not schedule 0ms busy-spin repaint while parked guest waits for Welcome"
+        );
+
+        // 3. Once Welcome aligns the session, both active and parked tabs report drainable = true
+        //    and Phase 2 schedules an immediate `Duration::ZERO` repaint when ops exceed one frame budget.
+        let multi_frame_ops: Vec<_> = (0..=crate::collab_outbox::COLLAB_OUTBOX_FRAME_BUDGET)
+            .map(|i| {
+                let mut item = (*op).clone();
+                item.ts += 1 + i as u64;
+                std::sync::Arc::new(item)
+            })
+            .collect();
+        if let crate::doc_session::TabSlot::Parked(doc) = &mut guest.workspace.tabs[0] {
+            doc.state
+                .collab
+                .outbox
+                .begin_guest_session(doc.core.doc_uid, &live_sid, &coord);
+            doc.state
+                .collab
+                .outbox
+                .enqueue_cells(doc.core.doc_uid, &live_sid, multi_frame_ops);
+            assert!(!doc.state.collab.outbox.waiting_for_welcome(&live_sid));
+            assert!(
+                parked_tab_has_pending_outbox(doc),
+                "parked guest with aligned session and pending outbox must drain immediately"
+            );
+        } else {
+            panic!("tab 0 should be parked");
+        }
+        let parked_ready_out = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                crate::frame_pipeline::update_phase2_floating_dialogs_and_popups(&mut guest, ctx);
+            },
+        );
+        assert_eq!(
+            parked_ready_out.viewport_output[&eframe::egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO,
+            "Phase 2 must immediately wake to drain a parked guest tab once Welcome aligns the session"
+        );
+
+        guest.switch_tab(0);
+        guest
+            .doc
+            .collab
+            .outbox
+            .begin_guest_session(guest.doc_uid, &live_sid, &coord);
+        guest
+            .doc
+            .collab
+            .outbox
+            .enqueue_cells(guest.doc_uid, &live_sid, vec![op.clone()]);
+        assert!(!guest.doc.collab.outbox.waiting_for_welcome(&live_sid));
+        assert!(has_drainable_pending_outbox(
+            guest.net.as_ref(),
+            &guest.doc.collab
+        ));
+
+        // 4. Host with pending outbox always drains immediately (never blocked by waiting_for_welcome).
+        let host_sid = host.net.as_ref().unwrap().outbox_session_id();
+        host.doc
+            .collab
+            .outbox
+            .enqueue_cells(host.doc_uid, &host_sid, vec![op]);
+        assert!(has_drainable_pending_outbox(
+            host.net.as_ref(),
+            &host.doc.collab
+        ));
+
+        guest.leave_session();
+        host.leave_session();
     }
 }
