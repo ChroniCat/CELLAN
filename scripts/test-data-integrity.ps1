@@ -408,7 +408,12 @@ try {
         "data_tools::wave5_data_tools_tests::remove_duplicates_with_sample_matches_plan_remove_duplicates_with_styles_formulas_dynamic_and_notes",
         "consolidate::tests::all_functions_handle_negatives_duplicates_and_missing_combinations",
         "consolidate::tests::online_accumulator_welford_precision_and_all_stats",
-        "consolidate::tests::sparse_large_sources_consolidate_without_dense_3d_allocation")
+        "consolidate::tests::sparse_large_sources_consolidate_without_dense_3d_allocation",
+        "refs::cell_shift_tests::unquoted_underscore_sheet_qualifiers_shift_and_permute_accurately",
+        "undo::array_edit_tests::cow_batch_ingest_general_deltas_preserves_duplicate_coord_content_style_dynamic_and_spill",
+        "formula::calc_sheet_tests::dynamic_vs_dynamic_spill_collision_propagates_to_downstream_readers_and_unblocks",
+        "formula::extra::regex::tests::multi_match_and_global_substitute_enforce_cumulative_redos_budget_without_hurting_jit",
+        "sync::tests::gen7_compact_encoding_never_emits_v8_overlay_tag_0x0a")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",

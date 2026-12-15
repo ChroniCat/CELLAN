@@ -4139,8 +4139,8 @@ pub fn peek_compact_update_slice_target(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// 按目标对端代际将任意 `Msg` 编码为紧凑二进制内层帧并写入 `out`：
-/// - `allow_v8 == true`：启用 Gen 8 紧凑扩展（`value_tag = 6` UTF-16 代理对、`0x0E` MergeOp、空 `CellShiftOverlayPart` 走 `0x0A`）；
-/// - `allow_v8 == false`：对 Gen 7 共享消息严格保持 `0x00..=0x09` 线缆兼容（Gen 8 专用消息 `StylePaletteDef`/`StylePaletteRefs`/`MergeSnapshot` 及含 `raw_data` 的 `CellShiftOverlayPart` 仍走 `0x0A..=0x0D`）。
+/// - `allow_v8 == true`：启用 Gen 8 紧凑扩展（`value_tag = 6` UTF-16 代理对、`0x0E` MergeOp、二进制 `CellShiftOverlayPart` 走 `0x0A`）；
+/// - `allow_v8 == false`：对 Gen 7 共享消息（含 `CellShiftOverlayPart` 与 `MergeOp`）严格保持 `0x00..=0x09` 线缆兼容，不发出 `0x0A`/`0x0E`（仅 Gen 8 专用消息 `StylePaletteDef`/`StylePaletteRefs`/`MergeSnapshot` 走 `0x0B..=0x0D`）。
 pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<u8>) {
     out.clear();
     match msg {
@@ -4250,8 +4250,32 @@ pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<
             last,
             data,
             raw_data,
-        } if !raw_data.is_empty() || (allow_v8 && data.is_empty()) => {
-            *out = encode_overlay_part_compact(*seq, *index, *last, raw_data);
+        } => {
+            if allow_v8 && (!raw_data.is_empty() || data.is_empty()) {
+                *out = encode_overlay_part_compact(*seq, *index, *last, raw_data);
+            } else if !allow_v8 && !raw_data.is_empty() {
+                let hex_data = if data.is_empty() {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let mut s = String::with_capacity(raw_data.len() * 2);
+                    for &b in raw_data {
+                        s.push(HEX[(b >> 4) as usize] as char);
+                        s.push(HEX[(b & 0x0f) as usize] as char);
+                    }
+                    s
+                } else {
+                    data.clone()
+                };
+                let legacy = Msg::CellShiftOverlayPart {
+                    seq: *seq,
+                    index: *index,
+                    last: *last,
+                    data: hex_data,
+                    raw_data: Vec::new(),
+                };
+                write_compact_json(out, &legacy);
+            } else {
+                write_compact_json(out, msg);
+            }
         }
         Msg::CursorMsg(cur) => {
             let nb = cur.name.as_bytes();
@@ -10618,5 +10642,97 @@ mod tests {
         bad_unit_len[26..30].copy_from_slice(&too_many_units.to_le_bytes());
         assert!(decode_msg_compact(&bad_unit_len).is_none());
         assert!(decode_msg_compact(&single_utf16[..single_utf16.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn gen7_compact_encoding_never_emits_v8_overlay_tag_0x0a() {
+        // 1) Non-empty raw_data with allow_v8 == false must NOT emit 0x0A; it must fall back
+        //    to Gen 7 JSON with hex-encoded `data` and omitted `raw_data`.
+        let raw_msg = Msg::CellShiftOverlayPart {
+            seq: 19,
+            index: 2,
+            last: true,
+            data: String::new(),
+            raw_data: vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x7f],
+        };
+        let v7_raw = encode_msg_compact_for_gen(&raw_msg, false);
+        assert_eq!(v7_raw[0], COMPACT_TAG_JSON);
+        assert_ne!(v7_raw[0], COMPACT_TAG_OVERLAY_PART);
+        let json_str = std::str::from_utf8(&v7_raw[1..]).expect("valid UTF-8 JSON");
+        assert!(
+            !json_str.contains("raw_data"),
+            "Gen 7 JSON fallback must omit raw_data field: {json_str}"
+        );
+        match decode_msg_compact(&v7_raw) {
+            Some(Msg::CellShiftOverlayPart {
+                seq,
+                index,
+                last,
+                data,
+                raw_data,
+            }) => {
+                assert_eq!(seq, 19);
+                assert_eq!(index, 2);
+                assert!(last);
+                assert_eq!(data, "deadbeef007f");
+                assert!(raw_data.is_empty());
+            }
+            other => panic!("expected Gen 7 JSON CellShiftOverlayPart, got {other:?}"),
+        }
+
+        // Same message with allow_v8 == true MUST use Gen 8 compact binary tag 0x0A.
+        let v8_raw = encode_msg_compact_for_gen(&raw_msg, true);
+        assert_eq!(v8_raw[0], COMPACT_TAG_OVERLAY_PART);
+        match decode_msg_compact(&v8_raw) {
+            Some(Msg::CellShiftOverlayPart {
+                seq,
+                index,
+                last,
+                data,
+                raw_data,
+            }) => {
+                assert_eq!(seq, 19);
+                assert_eq!(index, 2);
+                assert!(last);
+                assert!(data.is_empty());
+                assert_eq!(raw_data, vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x7f]);
+            }
+            other => panic!("expected Gen 8 0x0A CellShiftOverlayPart, got {other:?}"),
+        }
+
+        // 2) Empty data + empty raw_data: allow_v8 == false -> JSON, allow_v8 == true -> 0x0A.
+        let empty_msg = Msg::CellShiftOverlayPart {
+            seq: 20,
+            index: 0,
+            last: true,
+            data: String::new(),
+            raw_data: Vec::new(),
+        };
+        let v7_empty = encode_msg_compact_for_gen(&empty_msg, false);
+        assert_eq!(v7_empty[0], COMPACT_TAG_JSON);
+        assert_ne!(v7_empty[0], COMPACT_TAG_OVERLAY_PART);
+        let v8_empty = encode_msg_compact_for_gen(&empty_msg, true);
+        assert_eq!(v8_empty[0], COMPACT_TAG_OVERLAY_PART);
+
+        // 3) Both data and raw_data present: allow_v8 == false stays JSON preserving `data` without `raw_data`.
+        let both_msg = Msg::CellShiftOverlayPart {
+            seq: 21,
+            index: 1,
+            last: false,
+            data: "cafebabe".into(),
+            raw_data: vec![0xca, 0xfe, 0xba, 0xbe],
+        };
+        let v7_both = encode_msg_compact_for_gen(&both_msg, false);
+        assert_eq!(v7_both[0], COMPACT_TAG_JSON);
+        assert!(!std::str::from_utf8(&v7_both[1..]).unwrap().contains("raw_data"));
+        match decode_msg_compact(&v7_both) {
+            Some(Msg::CellShiftOverlayPart {
+                data, raw_data, ..
+            }) => {
+                assert_eq!(data, "cafebabe");
+                assert!(raw_data.is_empty());
+            }
+            other => panic!("expected CellShiftOverlayPart, got {other:?}"),
+        }
     }
 }

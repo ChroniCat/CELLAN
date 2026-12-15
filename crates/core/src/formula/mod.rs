@@ -2013,6 +2013,10 @@ pub(crate) struct SharedCalcCaches {
     static_name_ranges: std::sync::OnceLock<std::sync::Arc<Vec<Option<StaticNameRange>>>>,
     /// Recalc-scoped bounded sharded L2 interner unifying short formula text results across workers.
     pub(super) text_interner: crate::cell_text::SharedTextInterner,
+    /// True during multi-pass full recalculation (`_pass > 0`) so dynamic array evaluation
+    /// respects materialized spill tails of strictly earlier (row-major) anchors and propagates
+    /// `#SPILL!` to downstream readers (`=A2+1`, `=SUM(A2#)`) instead of oscillating with stale values.
+    respect_earlier_spills: std::sync::atomic::AtomicBool,
 }
 
 impl Default for SharedCalcCaches {
@@ -2030,6 +2034,7 @@ impl Default for SharedCalcCaches {
             name_index: std::sync::OnceLock::new(),
             static_name_ranges: std::sync::OnceLock::new(),
             text_interner: crate::cell_text::SharedTextInterner::new(),
+            respect_earlier_spills: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -4318,7 +4323,7 @@ impl<'a> Calc<'a> {
         let is_legacy_cse = self.array_anchor_rect(si, anchor).is_some();
         if !is_legacy_cse
             && let FValue::Array(a) = &v
-            && array_blocked(self.wb, si, r, c, a, true)
+            && self.is_array_blocked(si, r, c, a)
         {
             v = FValue::Error(ErrKind::Spill);
         }
@@ -4435,6 +4440,115 @@ impl<'a> Calc<'a> {
             .is_some_and(crate::formula_needs_dynamic_meta)
     }
 
+    fn is_array_blocked(&self, si: usize, r: u32, c: u32, a: &value::Array) -> bool {
+        if array_blocked(self.wb, si, r, c, a, true) {
+            return true;
+        }
+        if a.rows <= 1 && a.cols <= 1 {
+            return false;
+        }
+        let sheet = &self.wb.sheets[si];
+        if sheet.spilled.is_empty() {
+            return false;
+        }
+        let respect_earlier = self
+            .shared
+            .is_some_and(|s| s.respect_earlier_spills.load(std::sync::atomic::Ordering::Relaxed));
+        if !respect_earlier && self.scope.is_none() && self.fast_scope.is_none() {
+            return false;
+        }
+        let anchor = CellRef::new(r, c);
+        let (own_h, own_w) = match sheet.spill_shapes.get(&anchor) {
+            Some(&(oh, ow)) if oh > 0 && ow > 0 => (oh, ow),
+            _ => (0, 0),
+        };
+        if own_h > 0 && own_w > 0 && (a.rows as u32) <= own_h && (a.cols as u32) <= own_w {
+            // Active spill rectangles in `sheet.spill_shapes` are pairwise disjoint; staying
+            // within our own previously materialized footprint cannot hit another anchor's tails.
+            return false;
+        }
+        let r2 = r + a.rows as u32 - 1;
+        let c2 = c + a.cols as u32 - 1;
+        let in_own = |rr: u32, cc: u32| -> bool {
+            own_h > 0 && own_w > 0 && rr >= r && rr < r + own_h && cc >= c && cc < c + own_w
+        };
+        let owner_blocks = |other: CellRef| -> bool {
+            if other == anchor {
+                return false;
+            }
+            self.outside_scope((si, other.row, other.col))
+                || (respect_earlier && (other.row, other.col) < (r, c))
+        };
+        let area = a.rows.saturating_mul(a.cols);
+        // Fast path for small footprints: probe `sheet.spilled` directly in O(area) so sheets with
+        // many non-colliding dynamic arrays never scan `sheet.spill_shapes`.
+        if area <= 64 {
+            for rr in r..=r2 {
+                for cc in c..=c2 {
+                    if (rr == r && cc == c) || in_own(rr, cc) {
+                        continue;
+                    }
+                    let key = CellRef::new(rr, cc);
+                    if !sheet.spilled.contains(&key) {
+                        continue;
+                    }
+                    if sheet.spill_shapes.iter().any(|(&other, &(oh, ow))| {
+                        oh > 0
+                            && ow > 0
+                            && (oh > 1 || ow > 1)
+                            && rr >= other.row
+                            && rr < other.row.saturating_add(oh)
+                            && cc >= other.col
+                            && cc < other.col.saturating_add(ow)
+                            && owner_blocks(other)
+                    }) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        // Larger footprints: check rectangle intersection against active anchors in `spill_shapes`,
+        // confirming at least one colliding cell is still live in `sheet.spilled`.
+        for (&other, &(oh, ow)) in &sheet.spill_shapes {
+            if oh == 0 || ow == 0 || (oh == 1 && ow == 1) || !owner_blocks(other) {
+                continue;
+            }
+            let or2 = other.row.saturating_add(oh - 1);
+            let oc2 = other.col.saturating_add(ow - 1);
+            let ir1 = r.max(other.row);
+            let ir2 = r2.min(or2);
+            let ic1 = c.max(other.col);
+            let ic2 = c2.min(oc2);
+            if ir1 > ir2 || ic1 > ic2 {
+                continue;
+            }
+            let inter_area = ((ir2 - ir1) as usize + 1).saturating_mul((ic2 - ic1) as usize + 1);
+            if inter_area <= sheet.spilled.len() {
+                for rr in ir1..=ir2 {
+                    for cc in ic1..=ic2 {
+                        if (rr == r && cc == c) || in_own(rr, cc) {
+                            continue;
+                        }
+                        if sheet.spilled.contains(&CellRef::new(rr, cc)) {
+                            return true;
+                        }
+                    }
+                }
+            } else if sheet.spilled.iter().any(|k| {
+                *k != anchor
+                    && !in_own(k.row, k.col)
+                    && k.row >= ir1
+                    && k.row <= ir2
+                    && k.col >= ic1
+                    && k.col <= ic2
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn spill_value(&mut self, si: usize, r: u32, c: u32) -> FValue {
         if self.wb.sheets.get(si).is_none() {
             return FValue::Error(ErrKind::Ref);
@@ -4456,7 +4570,7 @@ impl<'a> Calc<'a> {
             FValue::Array(a) => {
                 let anchor = CellRef::new(r, c);
                 if self.array_anchor_rect(si, anchor).is_none()
-                    && array_blocked(self.wb, si, r, c, &a, true)
+                    && self.is_array_blocked(si, r, c, &a)
                 {
                     FValue::Error(ErrKind::Spill)
                 } else {
@@ -19684,7 +19798,7 @@ impl<'a> Calc<'a> {
                     FValue::Array(a) if a.rows > 0 && a.cols > 0 => {
                         if let Some((r1, c1, r2, c2)) = self.array_anchor_rect(idx, anchor) {
                             Ok((idx, r1 as i64, c1 as i64, r2 as i64, c2 as i64))
-                        } else if array_blocked(self.wb, idx, r as u32, c as u32, &a, true) {
+                        } else if self.is_array_blocked(idx, r as u32, c as u32, &a) {
                             Err(ErrKind::Spill)
                         } else {
                             Ok((idx, r, c, r + a.rows as i64 - 1, c + a.cols as i64 - 1))
@@ -23442,6 +23556,28 @@ fn spill_values(wb: &Workbook, selected: Option<&[bool]>) -> HashMap<deps::CellK
     }).collect()
 }
 
+fn spill_shapes_snapshot(
+    wb: &Workbook,
+    selected: Option<&[bool]>,
+) -> Vec<(usize, CellRef, (u32, u32))> {
+    let mut out = Vec::new();
+    for (si, sheet) in wb
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| selected.is_none_or(|s| s[*i]))
+    {
+        if sheet.spill_shapes.is_empty() {
+            continue;
+        }
+        out.extend(sheet.spill_shapes.iter().map(|(&k, &sh)| (si, k, sh)));
+    }
+    if out.len() > 1 {
+        out.sort_unstable_by_key(|&(si, k, _)| (si, k.row, k.col));
+    }
+    out
+}
+
 fn normalize_displayed_seeds(wb: &mut Workbook, seeds: &[deps::CellKey]) {
     if !wb.precision_as_displayed { return; }
     for &(si, r, c) in seeds {
@@ -23594,7 +23730,7 @@ fn recalc_selected(
     let passes = if wb.calc_iterate {
         (wb.calc_max_iterations.max(2)) as usize
     } else {
-        formula_count.saturating_add(1).max(2)
+        formula_count.saturating_add(2).max(3)
     };
     let force_two = std::env::var("SC_TWOPASS").is_ok();
     let mut volatile_values: FxHashMap<VolatileKey, FValue> = FxHashMap::default();
@@ -23608,8 +23744,12 @@ fn recalc_selected(
         if _pass > 0 {
             shared_caches.clear_all();
         }
+        shared_caches
+            .respect_earlier_spills
+            .store(_pass > 0, Ordering::Relaxed);
         pass_done += 1;
         let before_spills = spill_values(wb,selected);
+        let before_shapes = spill_shapes_snapshot(wb, selected);
         mark!("收集公式");
         if let Some((done, total)) = progress {
             total.store(formulas.len(), Ordering::Relaxed);
@@ -23782,9 +23922,21 @@ fn recalc_selected(
             eprintln!("[checksum] pass {} 数值格 {} 合计 {:.6}", _pass + 1, cnt, sum);
         }
         let after_spills = spill_values(wb,selected);
-        // 普通模式：溢出块稳定即停。迭代模式不能在这里停——环上格子没有溢出，
+        let after_shapes = spill_shapes_snapshot(wb, selected);
+        let any_newly_blocked_array = arrays.keys().any(|&(si, r, c)| {
+            wb.sheets[si]
+                .spill_shapes
+                .get(&CellRef::new(r, c))
+                == Some(&(0, 0))
+        });
+        // 普通模式：溢出块、溢出形状及动态阻断状态均稳定即停。迭代模式不能在这里停——环上格子没有溢出，
         // 一停就只跑一遍，永远到不了不动点。
-        if !wb.calc_iterate && before_spills == after_spills && (!force_two || _pass > 0) {
+        if !wb.calc_iterate
+            && !any_newly_blocked_array
+            && before_spills == after_spills
+            && before_shapes == after_shapes
+            && (!force_two || _pass > 0)
+        {
             shared_caches.commit_vertical_lookups(wb, selected);
             break;
         }
@@ -25962,5 +26114,134 @@ mod calc_sheet_tests {
         assert_eq!(wb_dyn.sheet(0).value(499, 6), oracle.sheet(0).value(499, 6));
         assert_eq!(wb_dyn.sheet(0).value(0, 8), oracle.sheet(0).value(0, 8));
         assert!(wb_dyn.sheet(0).get(500, 2).is_none());
+    }
+
+    #[test]
+    fn dynamic_vs_dynamic_spill_collision_propagates_to_downstream_readers_and_unblocks() {
+        let f = |s: &str| Cell {
+            value: crate::Value::Empty,
+            formula: Some(s.into()),
+        };
+
+        // 1) Small 4-formula sheet (Pass-0 local convergence skipped, Pass 1 serial Calc):
+        //    B1=SEQUENCE(3,1,100) spills B1:B3; A2=SEQUENCE(1,3,200) collides at B2 -> #SPILL!;
+        //    D1=A2+1 and E1=SUM(A2#) must BOTH converge to #SPILL!, never stale 201 / 603.
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(0, 1, f("=SEQUENCE(3,1,100)"));
+        wb.sheet_mut(0).set(1, 0, f("=SEQUENCE(1,3,200)"));
+        wb.sheet_mut(0).set(0, 3, f("=A2+1"));
+        wb.sheet_mut(0).set(0, 4, f("=SUM(A2#)"));
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 1), crate::Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(1, 1), crate::Value::Number(101.0));
+        assert_eq!(wb.sheet(0).value(2, 1), crate::Value::Number(102.0));
+        assert_eq!(wb.sheet(0).value(1, 0), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb.sheet(0).value(0, 3), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb.sheet(0).value(0, 4), crate::Value::Error(ErrKind::Spill));
+
+        // Removing the blocker must cleanly unblock A2 and restore D1=201, E1=603 (both dirty & full).
+        let deps_small = deps::Deps::build_after_recalc(&wb);
+        wb.sheet_mut(0).set(0, 1, Cell::default());
+        recalc_dirty(&mut wb, &deps_small, &[(0, 0, 1)]);
+        assert_eq!(wb.sheet(0).value(1, 0), crate::Value::Number(200.0));
+        assert_eq!(wb.sheet(0).value(1, 1), crate::Value::Number(201.0));
+        assert_eq!(wb.sheet(0).value(1, 2), crate::Value::Number(202.0));
+        assert_eq!(wb.sheet(0).value(0, 3), crate::Value::Number(201.0));
+        assert_eq!(wb.sheet(0).value(0, 4), crate::Value::Number(603.0));
+
+        // 2) Blocker shrinks dynamically via recalc_dirty (Z1: 3 -> 1) -> A2 unblocks!
+        let mut wb_shrink = Workbook::new_blank();
+        wb_shrink.sheet_mut(0).set(0, 25, Cell { value: crate::Value::Number(3.0), formula: None });
+        wb_shrink.sheet_mut(0).set(0, 1, f("=SEQUENCE(Z1,1,100)"));
+        wb_shrink.sheet_mut(0).set(1, 0, f("=SEQUENCE(1,3,200)"));
+        wb_shrink.sheet_mut(0).set(0, 3, f("=A2+1"));
+        wb_shrink.sheet_mut(0).set(0, 4, f("=SUM(A2#)"));
+        recalc_all_force(&mut wb_shrink);
+        assert_eq!(wb_shrink.sheet(0).value(1, 0), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb_shrink.sheet(0).value(0, 3), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb_shrink.sheet(0).value(0, 4), crate::Value::Error(ErrKind::Spill));
+
+        let deps_shrink = deps::Deps::build_after_recalc(&wb_shrink);
+        wb_shrink.sheet_mut(0).set(0, 25, Cell { value: crate::Value::Number(1.0), formula: None });
+        recalc_dirty(&mut wb_shrink, &deps_shrink, &[(0, 0, 25)]);
+        assert_eq!(wb_shrink.sheet(0).value(0, 1), crate::Value::Number(100.0));
+        assert_eq!(wb_shrink.sheet(0).value(1, 0), crate::Value::Number(200.0));
+        assert_eq!(wb_shrink.sheet(0).value(1, 1), crate::Value::Number(201.0));
+        assert_eq!(wb_shrink.sheet(0).value(1, 2), crate::Value::Number(202.0));
+        assert_eq!(wb_shrink.sheet(0).value(0, 3), crate::Value::Number(201.0));
+        assert_eq!(wb_shrink.sheet(0).value(0, 4), crate::Value::Number(603.0));
+
+        // 3) Large parallel sheet A: Pass-0 local convergence path (`affected.len() * 2 < formulas.len()`).
+        let mut wb_local = Workbook::new_blank();
+        wb_local.sheet_mut(0).set(0, 1, f("=SEQUENCE(3,1,100)"));
+        wb_local.sheet_mut(0).set(1, 0, f("=SEQUENCE(1,3,200)"));
+        wb_local.sheet_mut(0).set(0, 3, f("=A2+1"));
+        wb_local.sheet_mut(0).set(0, 4, f("=SUM(A2#)"));
+        for r in 0..400u32 {
+            wb_local.sheet_mut(0).set(r, 6, f("=1+1"));
+        }
+        recalc_all_force(&mut wb_local);
+        assert_eq!(wb_local.sheet(0).value(1, 0), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb_local.sheet(0).value(0, 3), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb_local.sheet(0).value(0, 4), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb_local.sheet(0).value(399, 6), crate::Value::Number(2.0));
+
+        // 4) Large parallel sheet B: Pass-0 local skipped (`affected.len() * 2 >= formulas.len()`),
+        //    forcing parallel `dependency_batch::evaluate` on Pass 1 with 320 downstream readers.
+        let mut wb_par = Workbook::new_blank();
+        wb_par.sheet_mut(0).set(0, 1, f("=SEQUENCE(3,1,100)"));
+        wb_par.sheet_mut(0).set(1, 0, f("=SEQUENCE(1,3,200)"));
+        for r in 0..160u32 {
+            wb_par.sheet_mut(0).set(r, 3, f("=A2+1"));
+            wb_par.sheet_mut(0).set(r, 4, f("=SUM(A2#)"));
+        }
+        recalc_all_force(&mut wb_par);
+        assert_eq!(wb_par.sheet(0).value(1, 0), crate::Value::Error(ErrKind::Spill));
+        for r in 0..160u32 {
+            assert_eq!(wb_par.sheet(0).value(r, 3), crate::Value::Error(ErrKind::Spill), "row {r} scalar reader");
+            assert_eq!(wb_par.sheet(0).value(r, 4), crate::Value::Error(ErrKind::Spill), "row {r} spill# reader");
+        }
+        // Unblock on large parallel sheet
+        wb_par.sheet_mut(0).set(0, 1, Cell::default());
+        recalc_all_force(&mut wb_par);
+        assert_eq!(wb_par.sheet(0).value(1, 0), crate::Value::Number(200.0));
+        assert_eq!(wb_par.sheet(0).value(1, 1), crate::Value::Number(201.0));
+        assert_eq!(wb_par.sheet(0).value(1, 2), crate::Value::Number(202.0));
+        for r in 0..160u32 {
+            assert_eq!(wb_par.sheet(0).value(r, 3), crate::Value::Number(201.0));
+            assert_eq!(wb_par.sheet(0).value(r, 4), crate::Value::Number(603.0));
+        }
+
+        // 5) Multi-pass row-major priority flip with identical tail value (B2=201 before and after):
+        //    Pass 0: A2 spills A2:B2=[200,201], Z1 spills Z1:Z2=[3,4].
+        //    Pass 1: B1 reads Z2=4 -> spills B1:B2=[100,201] (wins row-major over A2!), blocking A2.
+        //    Pass 2: D1 and E1 must converge to #SPILL! even though B2 value stayed 201!
+        let mut wb_flip = Workbook::new_blank();
+        wb_flip.sheet_mut(0).set(0, 25, f("=SEQUENCE(2,1,3)"));
+        wb_flip.sheet_mut(0).set(0, 1, f("=IF(Z2>0,SEQUENCE(2,1,100,101),100)"));
+        wb_flip.sheet_mut(0).set(1, 0, f("=SEQUENCE(1,2,200,1)"));
+        wb_flip.sheet_mut(0).set(0, 3, f("=A2+1"));
+        wb_flip.sheet_mut(0).set(0, 4, f("=SUM(A2#)"));
+        recalc_all_force(&mut wb_flip);
+        assert_eq!(wb_flip.sheet(0).value(0, 1), crate::Value::Number(100.0));
+        assert_eq!(wb_flip.sheet(0).value(1, 1), crate::Value::Number(201.0));
+        assert_eq!(wb_flip.sheet(0).value(1, 0), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb_flip.sheet(0).value(0, 3), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb_flip.sheet(0).value(0, 4), crate::Value::Error(ErrKind::Spill));
+
+        // 6) Multi-pass unblock inside a single recalc_all_force when earlier blocker shrinks on Pass 1:
+        let mut wb_unblock = Workbook::new_blank();
+        wb_unblock.sheet_mut(0).set(0, 25, f("=SEQUENCE(2,1,3)"));
+        wb_unblock.sheet_mut(0).set(0, 1, f("=IF(Z2>0,100,SEQUENCE(3,1,100))"));
+        wb_unblock.sheet_mut(0).set(1, 0, f("=SEQUENCE(1,3,200)"));
+        wb_unblock.sheet_mut(0).set(0, 3, f("=A2+1"));
+        wb_unblock.sheet_mut(0).set(0, 4, f("=SUM(A2#)"));
+        recalc_all_force(&mut wb_unblock);
+        assert_eq!(wb_unblock.sheet(0).value(0, 1), crate::Value::Number(100.0));
+        assert_eq!(wb_unblock.sheet(0).value(1, 0), crate::Value::Number(200.0));
+        assert_eq!(wb_unblock.sheet(0).value(1, 1), crate::Value::Number(201.0));
+        assert_eq!(wb_unblock.sheet(0).value(1, 2), crate::Value::Number(202.0));
+        assert_eq!(wb_unblock.sheet(0).value(0, 3), crate::Value::Number(201.0));
+        assert_eq!(wb_unblock.sheet(0).value(0, 4), crate::Value::Number(603.0));
     }
 }
