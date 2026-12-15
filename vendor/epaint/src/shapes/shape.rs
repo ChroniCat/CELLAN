@@ -420,6 +420,10 @@ impl Shape {
     /// If using a [`PaintCallback`], note that only the rect is scaled as opposed
     /// to other shapes where the stroke is also scaled.
     pub fn transform(&mut self, transform: TSTransform) {
+        if transform.scaling == 1.0 && transform.translation == Vec2::ZERO {
+            return;
+        }
+        let pure_translation = transform.scaling == 1.0;
         match self {
             Self::Noop => {}
             Self::Vec(shapes) => {
@@ -428,65 +432,117 @@ impl Shape {
                 }
             }
             Self::Circle(circle_shape) => {
-                circle_shape.center = transform * circle_shape.center;
-                circle_shape.radius *= transform.scaling;
-                circle_shape.stroke.width *= transform.scaling;
+                if pure_translation {
+                    circle_shape.center += transform.translation;
+                } else {
+                    circle_shape.center = transform * circle_shape.center;
+                    circle_shape.radius *= transform.scaling;
+                    circle_shape.stroke.width *= transform.scaling;
+                }
             }
             Self::Ellipse(ellipse_shape) => {
-                ellipse_shape.center = transform * ellipse_shape.center;
-                ellipse_shape.radius *= transform.scaling;
-                ellipse_shape.stroke.width *= transform.scaling;
+                if pure_translation {
+                    ellipse_shape.center += transform.translation;
+                } else {
+                    ellipse_shape.center = transform * ellipse_shape.center;
+                    ellipse_shape.radius *= transform.scaling;
+                    ellipse_shape.stroke.width *= transform.scaling;
+                }
             }
             Self::LineSegment { points, stroke } => {
-                for p in points {
-                    *p = transform * *p;
+                if pure_translation {
+                    for p in points {
+                        *p += transform.translation;
+                    }
+                } else {
+                    for p in points {
+                        *p = transform * *p;
+                    }
+                    stroke.width *= transform.scaling;
                 }
-                stroke.width *= transform.scaling;
             }
             Self::Path(path_shape) => {
-                for p in &mut path_shape.points {
-                    *p = transform * *p;
+                if pure_translation {
+                    for p in &mut path_shape.points {
+                        *p += transform.translation;
+                    }
+                } else {
+                    for p in &mut path_shape.points {
+                        *p = transform * *p;
+                    }
+                    path_shape.stroke.width *= transform.scaling;
                 }
-                path_shape.stroke.width *= transform.scaling;
             }
             Self::Rect(rect_shape) => {
-                rect_shape.rect = transform * rect_shape.rect;
-                rect_shape.corner_radius *= transform.scaling;
-                rect_shape.stroke.width *= transform.scaling;
-                rect_shape.blur_width *= transform.scaling;
+                if pure_translation {
+                    rect_shape.rect = rect_shape.rect.translate(transform.translation);
+                } else {
+                    rect_shape.rect = transform * rect_shape.rect;
+                    rect_shape.corner_radius *= transform.scaling;
+                    rect_shape.stroke.width *= transform.scaling;
+                    rect_shape.blur_width *= transform.scaling;
+                }
             }
             Self::Text(text_shape) => {
-                text_shape.pos = transform * text_shape.pos;
+                if pure_translation {
+                    // `TextShape::visual_bounding_rect` and `Tessellator::tessellate_text` both
+                    // offset galley vertices/bounds by `text_shape.pos`, so pure translation
+                    // (`scaling == 1.0`) must NOT call `Arc::make_mut` to deep-clone the `Galley`.
+                    text_shape.pos += transform.translation;
+                } else {
+                    text_shape.pos = transform * text_shape.pos;
 
-                // Scale text:
-                let galley = Arc::make_mut(&mut text_shape.galley);
-                for row in &mut galley.rows {
-                    row.visuals.mesh_bounds = transform.scaling * row.visuals.mesh_bounds;
-                    for v in &mut row.visuals.mesh.vertices {
-                        v.pos = Pos2::new(transform.scaling * v.pos.x, transform.scaling * v.pos.y);
+                    // Scale text:
+                    let galley = Arc::make_mut(&mut text_shape.galley);
+                    for row in &mut galley.rows {
+                        row.visuals.mesh_bounds = transform.scaling * row.visuals.mesh_bounds;
+                        for v in &mut row.visuals.mesh.vertices {
+                            v.pos =
+                                Pos2::new(transform.scaling * v.pos.x, transform.scaling * v.pos.y);
+                        }
                     }
-                }
 
-                galley.mesh_bounds = transform.scaling * galley.mesh_bounds;
-                galley.rect = transform.scaling * galley.rect;
+                    galley.mesh_bounds = transform.scaling * galley.mesh_bounds;
+                    galley.rect = transform.scaling * galley.rect;
+                }
             }
             Self::Mesh(mesh) => {
-                Arc::make_mut(mesh).transform(transform);
+                if pure_translation {
+                    Arc::make_mut(mesh).translate(transform.translation);
+                } else {
+                    Arc::make_mut(mesh).transform(transform);
+                }
             }
             Self::QuadraticBezier(bezier) => {
-                for p in &mut bezier.points {
-                    *p = transform * *p;
+                if pure_translation {
+                    for p in &mut bezier.points {
+                        *p += transform.translation;
+                    }
+                } else {
+                    for p in &mut bezier.points {
+                        *p = transform * *p;
+                    }
+                    bezier.stroke.width *= transform.scaling;
                 }
-                bezier.stroke.width *= transform.scaling;
             }
             Self::CubicBezier(bezier) => {
-                for p in &mut bezier.points {
-                    *p = transform * *p;
+                if pure_translation {
+                    for p in &mut bezier.points {
+                        *p += transform.translation;
+                    }
+                } else {
+                    for p in &mut bezier.points {
+                        *p = transform * *p;
+                    }
+                    bezier.stroke.width *= transform.scaling;
                 }
-                bezier.stroke.width *= transform.scaling;
             }
             Self::Callback(shape) => {
-                shape.rect = transform * shape.rect;
+                if pure_translation {
+                    shape.rect = shape.rect.translate(transform.translation);
+                } else {
+                    shape.rect = transform * shape.rect;
+                }
             }
         }
     }
@@ -561,5 +617,211 @@ fn dashes_from_line(
         }
 
         position_on_segment -= segment_length;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translate_preserves_shared_galley_arc_and_matches_tessellation() {
+        let mut row_mesh = Mesh::default();
+        row_mesh.add_colored_rect(
+            Rect::from_min_max(pos2(1.0, 2.0), pos2(25.0, 14.0)),
+            Color32::WHITE,
+        );
+        let row_bounds = row_mesh.calc_bounds();
+        let galley = Arc::new(Galley {
+            job: Arc::default(),
+            rows: vec![crate::text::Row {
+                section_index_at_start: 0,
+                glyphs: Vec::new(),
+                rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(26.0, 16.0)),
+                visuals: crate::text::RowVisuals {
+                    mesh: row_mesh,
+                    mesh_bounds: row_bounds,
+                    glyph_index_start: 0,
+                    glyph_vertex_range: 0..4,
+                },
+                ends_with_newline: false,
+            }],
+            elided: false,
+            rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(26.0, 16.0)),
+            mesh_bounds: row_bounds,
+            num_vertices: 4,
+            num_indices: 6,
+            pixels_per_point: 1.0,
+        });
+
+        let cached = Shape::galley(pos2(10.0, 20.0), Arc::clone(&galley), Color32::WHITE);
+        let delta = Vec2::new(135.5, -42.25);
+
+        let mut translated = cached.clone();
+        translated.translate(delta);
+
+        let Shape::Text(ts) = &translated else {
+            panic!("expected TextShape");
+        };
+        assert!(
+            Arc::ptr_eq(&ts.galley, &galley),
+            "Shape::translate must preserve shared Arc<Galley> without Arc::make_mut deep copy"
+        );
+        assert_eq!(ts.pos, pos2(145.5, -22.25));
+        assert_eq!(
+            translated.visual_bounding_rect(),
+            cached.visual_bounding_rect().translate(delta)
+        );
+
+        let expected = Shape::galley(pos2(145.5, -22.25), Arc::clone(&galley), Color32::WHITE);
+        let mut tess_a = crate::Tessellator::new(1.0, Default::default(), [1024, 1024], Vec::new());
+        let mut tess_b = crate::Tessellator::new(1.0, Default::default(), [1024, 1024], Vec::new());
+        let mut out_a = Mesh::default();
+        let mut out_b = Mesh::default();
+        tess_a.tessellate_shape(translated, &mut out_a);
+        tess_b.tessellate_shape(expected, &mut out_b);
+        assert_eq!(out_a, out_b);
+
+        // Non-unit scaling must still clone-on-write and scale the galley vertices/bounds.
+        let mut scaled = cached.clone();
+        scaled.scale(2.0);
+        let Shape::Text(scaled_ts) = &scaled else {
+            panic!("expected TextShape");
+        };
+        assert!(
+            !Arc::ptr_eq(&scaled_ts.galley, &galley),
+            "scaling != 1.0 must still clone-on-write and scale the Galley"
+        );
+        assert_eq!(scaled_ts.pos, pos2(20.0, 40.0));
+        assert_eq!(scaled_ts.galley.rect, galley.rect * 2.0);
+        assert_eq!(scaled_ts.galley.mesh_bounds, galley.mesh_bounds * 2.0);
+        assert_eq!(
+            scaled_ts.galley.rows[0].visuals.mesh.vertices[0].pos,
+            pos2(2.0, 4.0)
+        );
+    }
+
+    #[test]
+    fn translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants() {
+        let mut m = Mesh::default();
+        m.add_colored_rect(
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 12.0)),
+            Color32::RED,
+        );
+        let shared_mesh = Arc::new(m);
+        let cached_mesh = Shape::Mesh(Arc::clone(&shared_mesh));
+
+        let mut noop = cached_mesh.clone();
+        noop.translate(Vec2::ZERO);
+        let Shape::Mesh(noop_arc) = &noop else {
+            panic!("expected Mesh");
+        };
+        assert!(
+            Arc::ptr_eq(noop_arc, &shared_mesh),
+            "identity translate must not deep-copy shared Mesh"
+        );
+
+        let delta = Vec2::new(30.0, 45.0);
+        let mut moved = cached_mesh.clone();
+        moved.translate(delta);
+        let Shape::Mesh(moved_arc) = &moved else {
+            panic!("expected Mesh");
+        };
+        assert!(!Arc::ptr_eq(moved_arc, &shared_mesh));
+        assert_eq!(
+            moved_arc.calc_bounds(),
+            shared_mesh.calc_bounds().translate(delta)
+        );
+
+        let mut path = Shape::line(
+            vec![pos2(1.0, 2.0), pos2(5.0, 9.0)],
+            Stroke::new(2.5_f32, Color32::BLUE),
+        );
+        path.translate(delta);
+        let Shape::Path(ps) = path else {
+            panic!("expected Path");
+        };
+        assert_eq!(ps.points, vec![pos2(31.0, 47.0), pos2(35.0, 54.0)]);
+        assert_eq!(ps.stroke.width, 2.5);
+
+        let mut rect = Shape::rect_filled(
+            Rect::from_min_max(pos2(2.0, 3.0), pos2(12.0, 15.0)),
+            4.0,
+            Color32::GREEN,
+        );
+        rect.translate(delta);
+        let Shape::Rect(rs) = rect else {
+            panic!("expected Rect");
+        };
+        assert_eq!(
+            rs.rect,
+            Rect::from_min_max(pos2(32.0, 48.0), pos2(42.0, 60.0))
+        );
+        assert_eq!(rs.corner_radius, CornerRadius::same(4));
+
+        let mut circle = Shape::circle_stroke(pos2(4.0, 5.0), 8.0, Stroke::new(1.5_f32, Color32::RED));
+        circle.translate(delta);
+        let Shape::Circle(cs) = circle else {
+            panic!("expected Circle");
+        };
+        assert_eq!(cs.center, pos2(34.0, 50.0));
+        assert_eq!(cs.radius, 8.0);
+        assert_eq!(cs.stroke.width, 1.5);
+
+        let mut ellipse = Shape::ellipse_stroke(
+            pos2(6.0, 7.0),
+            Vec2::new(9.0, 3.0),
+            Stroke::new(2.0_f32, Color32::YELLOW),
+        );
+        ellipse.translate(delta);
+        let Shape::Ellipse(es) = ellipse else {
+            panic!("expected Ellipse");
+        };
+        assert_eq!(es.center, pos2(36.0, 52.0));
+        assert_eq!(es.radius, Vec2::new(9.0, 3.0));
+        assert_eq!(es.stroke.width, 2.0);
+
+        let mut seg = Shape::line_segment(
+            [pos2(1.0, 1.0), pos2(2.0, 3.0)],
+            Stroke::new(1.25_f32, Color32::WHITE),
+        );
+        seg.translate(delta);
+        let Shape::LineSegment { points, stroke } = seg else {
+            panic!("expected LineSegment");
+        };
+        assert_eq!(points, [pos2(31.0, 46.0), pos2(32.0, 48.0)]);
+        assert_eq!(stroke.width, 1.25);
+
+        let mut qbez = Shape::QuadraticBezier(QuadraticBezierShape::from_points_stroke(
+            [pos2(0.0, 0.0), pos2(5.0, 10.0), pos2(10.0, 0.0)],
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(1.0_f32, Color32::WHITE),
+        ));
+        qbez.translate(delta);
+        let Shape::QuadraticBezier(qb) = qbez else {
+            panic!("expected QuadraticBezier");
+        };
+        assert_eq!(qb.points, [pos2(30.0, 45.0), pos2(35.0, 55.0), pos2(40.0, 45.0)]);
+
+        let mut cbez = Shape::CubicBezier(CubicBezierShape::from_points_stroke(
+            [pos2(0.0, 0.0), pos2(2.0, 4.0), pos2(6.0, 8.0), pos2(10.0, 0.0)],
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(1.0_f32, Color32::WHITE),
+        ));
+        cbez.translate(delta);
+        let Shape::CubicBezier(cb) = cbez else {
+            panic!("expected CubicBezier");
+        };
+        assert_eq!(
+            cb.points,
+            [
+                pos2(30.0, 45.0),
+                pos2(32.0, 49.0),
+                pos2(36.0, 53.0),
+                pos2(40.0, 45.0),
+            ]
+        );
     }
 }
