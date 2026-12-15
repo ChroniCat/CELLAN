@@ -329,44 +329,95 @@ impl SortBatch {
 }
 
 fn digest(ops: &[Arc<Op>], styles: &SortStyles) -> [u8; 32] {
-    fn bytes(hash: &mut Sha256, value: &[u8]) {
-        hash.update((value.len() as u64).to_le_bytes());
-        hash.update(value);
+    const FLUSH_AT: usize = 8 * 1024;
+    struct ChunkHasher {
+        hash: Sha256,
+        buf: Vec<u8>,
     }
-    let mut hash = Sha256::new();
-    hash.update((ops.len() as u64).to_le_bytes());
+    impl ChunkHasher {
+        fn new() -> Self {
+            Self {
+                hash: Sha256::new(),
+                buf: Vec::with_capacity(FLUSH_AT + 256),
+            }
+        }
+        #[inline]
+        fn flush_if_full(&mut self) {
+            if self.buf.len() >= FLUSH_AT {
+                self.hash.update(&self.buf);
+                self.buf.clear();
+            }
+        }
+        #[inline]
+        fn write(&mut self, data: &[u8]) {
+            if self.buf.len() + data.len() > FLUSH_AT {
+                if !self.buf.is_empty() {
+                    self.hash.update(&self.buf);
+                    self.buf.clear();
+                }
+                if data.len() >= FLUSH_AT {
+                    self.hash.update(data);
+                    return;
+                }
+            }
+            self.buf.extend_from_slice(data);
+        }
+        #[inline]
+        fn write_bytes(&mut self, value: &[u8]) {
+            self.write(&(value.len() as u64).to_le_bytes());
+            self.write(value);
+        }
+        fn finalize(mut self) -> [u8; 32] {
+            if !self.buf.is_empty() {
+                self.hash.update(&self.buf);
+            }
+            self.hash.finalize().into()
+        }
+    }
+
+    let mut hasher = ChunkHasher::new();
+    hasher.write(&(ops.len() as u64).to_le_bytes());
     for op in ops {
-        hash.update((op.sheet as u64).to_le_bytes());
-        hash.update(op.row.to_le_bytes());
-        hash.update(op.col.to_le_bytes());
-        hash.update(op.site.to_le_bytes());
-        hash.update(op.ts.to_le_bytes());
+        let mut hdr = [0u8; 28];
+        hdr[0..8].copy_from_slice(&(op.sheet as u64).to_le_bytes());
+        hdr[8..12].copy_from_slice(&op.row.to_le_bytes());
+        hdr[12..16].copy_from_slice(&op.col.to_le_bytes());
+        hdr[16..20].copy_from_slice(&op.site.to_le_bytes());
+        hdr[20..28].copy_from_slice(&op.ts.to_le_bytes());
+        hasher.write(&hdr);
         match &op.value {
-            ValueWire::Empty => hash.update([0]),
+            ValueWire::Empty => hasher.write(&[0]),
             ValueWire::Number(n) => {
-                hash.update([1]);
-                hash.update(n.to_bits().to_le_bytes());
+                let mut nb = [0u8; 9];
+                nb[0] = 1;
+                nb[1..9].copy_from_slice(&n.to_bits().to_le_bytes());
+                hasher.write(&nb);
             }
             ValueWire::Text(s) => {
                 if let Some(units) = s.unpaired_units() {
-                    hash.update([5]);
-                    hash.update((units.len() as u64).to_le_bytes());
-                    for unit in units { hash.update(unit.to_le_bytes()); }
+                    hasher.write(&[5]);
+                    hasher.write(&(units.len() as u64).to_le_bytes());
+                    for unit in units {
+                        hasher.write(&unit.to_le_bytes());
+                    }
                 } else {
-                    hash.update([2]);
-                    bytes(&mut hash, s.as_bytes());
+                    hasher.write(&[2]);
+                    hasher.write_bytes(s.as_bytes());
                 }
             }
-            ValueWire::Bool(b) => hash.update([3, *b as u8]),
+            ValueWire::Bool(b) => hasher.write(&[3, *b as u8]),
             ValueWire::Error(s) => {
-                hash.update([4]);
-                bytes(&mut hash, s.as_bytes());
+                hasher.write(&[4]);
+                hasher.write_bytes(s.as_bytes());
             }
         }
-        hash.update([u8::from(op.formula.is_some())]);
         if let Some(f) = &op.formula {
-            bytes(&mut hash, f.as_bytes());
+            hasher.write(&[1]);
+            hasher.write_bytes(f.as_bytes());
+        } else {
+            hasher.write(&[0]);
         }
+        hasher.flush_if_full();
     }
     // 调色板已按唯一 CellStyle 去重：每条唯一样式仅序列化一次 JSON，零哈希/零克隆，摘要与逐格完全一致。
     let palette_json: Vec<Vec<u8>> = styles
@@ -375,11 +426,22 @@ fn digest(ops: &[Arc<Op>], styles: &SortStyles) -> [u8; 32] {
         .map(|s| serde_json::to_vec(s.as_ref()).expect("serializable style"))
         .collect();
     for &(r, c, idx) in styles.entries() {
-        hash.update(r.to_le_bytes());
-        hash.update(c.to_le_bytes());
-        bytes(&mut hash, &palette_json[idx as usize]);
+        let mut rc = [0u8; 8];
+        rc[0..4].copy_from_slice(&r.to_le_bytes());
+        rc[4..8].copy_from_slice(&c.to_le_bytes());
+        hasher.write(&rc);
+        hasher.write_bytes(&palette_json[idx as usize]);
+        hasher.flush_if_full();
     }
-    hash.finalize().into()
+    hasher.finalize()
+}
+
+#[inline]
+fn same_value_wire(a: &sheetcore::Value, b: &sheetcore::Value) -> bool {
+    match (a, b) {
+        (sheetcore::Value::Error(ea), sheetcore::Value::Error(eb)) => ea.text() == eb.text(),
+        _ => a == b,
+    }
 }
 
 pub(crate) fn from_sheet(
@@ -388,6 +450,9 @@ pub(crate) fn from_sheet(
     plan: &SortPermutation,
     pending: impl Fn() -> bool,
 ) -> Option<SortBatch> {
+    if !plan.valid() {
+        return None;
+    }
     let (r1, c1, r2, c2) = plan.region;
     let active_offsets: Option<Vec<u32>> = if !plan.horizontal
         && sh.row_styles.keys().all(|&r| !(r1..=r2).contains(&r))
@@ -429,32 +494,168 @@ pub(crate) fn from_sheet(
     } else {
         None
     };
+
+    let (first, start, end) = if plan.horizontal {
+        (c1, r1, r2)
+    } else {
+        (r1, c1, c2)
+    };
+    let coords = |line, offset| {
+        if plan.horizontal {
+            (offset, line)
+        } else {
+            (line, offset)
+        }
+    };
     let no_spills = sh.spilled.is_empty();
-    let mut styles = std::collections::HashMap::new();
-    SortBatch::expand_while(
-        plan,
-        active_offsets.as_deref(),
-        |r, c| {
-            let style = styles
-                .entry(sh.style_of(r, c))
-                .or_insert_with_key(|id| Arc::new(palette.get(*id).clone()));
-            if no_spills {
-                if let Some(v) = sh.get_view(r, c) {
-                    let val = ValueWire::from(&*v.value());
-                    let formula = v.formula_arc().cloned();
-                    return (val, formula, style.clone());
-                }
-                return (ValueWire::Empty, None, style.clone());
+    let has_row_styles = !sh.row_styles.is_empty();
+    let has_col_styles = !sh.col_styles.is_empty();
+    let style_of_fast = |r: u32, c: u32| -> u16 {
+        if !has_row_styles && !has_col_styles {
+            sh.styles
+                .get(&sheetcore::CellRef::new(r, c))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            sh.style_of(r, c)
+        }
+    };
+
+    let moved_lines = plan
+        .order
+        .iter()
+        .enumerate()
+        .filter(|&(i, &src)| first + i as u32 != src)
+        .count();
+    let width = active_offsets
+        .as_ref()
+        .map_or((end - start + 1) as usize, Vec::len);
+    let mut ops = Vec::with_capacity(moved_lines.saturating_mul(width).min(2_000_000));
+    let mut styles = SortStyles::new();
+    let mut sid_to_palette: Vec<u32> = vec![u32::MAX; palette.len().max(1)];
+    let empty_val = sheetcore::Value::Empty;
+
+    for (i, &src) in plan.order.iter().enumerate() {
+        if i % 64 == 0 && !pending() {
+            return None;
+        }
+        let dst = first + i as u32;
+        if dst == src {
+            continue;
+        }
+        let shift = i64::from(dst) - i64::from(src);
+        let mut visit_offset = |step: usize, offset: u32| -> Option<()> {
+            if step != 0 && step % 2048 == 0 && !pending() {
+                return None;
             }
-            let cell = sh.authored_input(r, c);
-            (
-                cell.as_deref().map_or(ValueWire::Empty, |v| (&v.value).into()),
-                cell.as_deref().and_then(|v| v.formula.clone()),
-                style.clone(),
-            )
-        },
-        pending,
-    )
+            let (r, c) = coords(src, offset);
+            let (row, col) = coords(dst, offset);
+            let src_sid = style_of_fast(r, c);
+            let dst_sid = style_of_fast(row, col);
+            let same_style =
+                src_sid == dst_sid || palette.get(src_sid) == palette.get(dst_sid);
+
+            let (value, formula) = if no_spills {
+                let src_view = sh.get_view(r, c);
+                let dst_view = sh.get_view(row, col);
+                let src_formula_arc = src_view.as_ref().and_then(|v| v.formula_arc());
+                let dst_formula_str = dst_view.as_ref().and_then(|v| v.formula());
+                let translated_formula: Option<Arc<str>> = src_formula_arc.map(|f| {
+                    let translated = sheetcore::refs::translate(
+                        f,
+                        if plan.horizontal { 0 } else { shift },
+                        if plan.horizontal { shift } else { 0 },
+                        &plan.name,
+                    );
+                    if translated == **f {
+                        f.clone()
+                    } else {
+                        Arc::<str>::from(translated)
+                    }
+                });
+                let same_formula = translated_formula.as_deref() == dst_formula_str;
+                let src_val = src_view.as_ref().map(|v| v.value());
+                let dst_val = dst_view.as_ref().map(|v| v.value());
+                let src_vref = src_val.as_deref().unwrap_or(&empty_val);
+                let dst_vref = dst_val.as_deref().unwrap_or(&empty_val);
+                let same_v = same_value_wire(src_vref, dst_vref);
+                if same_v && same_formula && same_style {
+                    return Some(());
+                }
+                (ValueWire::from(src_vref), translated_formula)
+            } else {
+                let src_cell = sh.authored_input(r, c);
+                let dst_cell = sh.authored_input(row, col);
+                let src_formula = src_cell.as_deref().and_then(|v| v.formula.clone());
+                let dst_formula = dst_cell.as_deref().and_then(|v| v.formula.as_deref());
+                let translated_formula = src_formula.map(|f| {
+                    let translated = sheetcore::refs::translate(
+                        &f,
+                        if plan.horizontal { 0 } else { shift },
+                        if plan.horizontal { shift } else { 0 },
+                        &plan.name,
+                    );
+                    if translated == *f {
+                        f
+                    } else {
+                        Arc::<str>::from(translated)
+                    }
+                });
+                let same_formula = translated_formula.as_deref() == dst_formula;
+                let src_vref = src_cell.as_deref().map_or(&empty_val, |v| &v.value);
+                let dst_vref = dst_cell.as_deref().map_or(&empty_val, |v| &v.value);
+                let same_v = same_value_wire(src_vref, dst_vref);
+                if same_v && same_formula && same_style {
+                    return Some(());
+                }
+                (ValueWire::from(src_vref), translated_formula)
+            };
+
+            if !same_style {
+                let sid_idx = src_sid as usize;
+                if sid_idx >= sid_to_palette.len() {
+                    sid_to_palette.resize(sid_idx + 1, u32::MAX);
+                }
+                let pidx = if sid_to_palette[sid_idx] != u32::MAX {
+                    sid_to_palette[sid_idx]
+                } else {
+                    let idx = styles.intern_style(palette.get(src_sid).clone());
+                    sid_to_palette[sid_idx] = idx;
+                    idx
+                };
+                styles.push_indexed(row, col, pidx);
+            }
+            let ts = plan.first_ts.checked_add(ops.len() as u64)?;
+            if ts > sheetcore::sync::MAX_LOGICAL_TS {
+                return None;
+            }
+            ops.push(Arc::new(Op {
+                sheet: plan.sheet,
+                row,
+                col,
+                value,
+                formula,
+                ts,
+                site: plan.site,
+            }));
+            Some(())
+        };
+        if let Some(offsets) = active_offsets.as_deref() {
+            for (step, &offset) in offsets.iter().enumerate() {
+                visit_offset(step, offset)?;
+            }
+        } else {
+            for (step, offset) in (start..=end).enumerate() {
+                visit_offset(step, offset)?;
+            }
+        }
+    }
+    (digest(&ops, &styles) == plan.digest).then(|| SortBatch {
+        plan: plan.clone(),
+        ops,
+        styles,
+        checksum: plan.digest.into(),
+    })
 }
 
 // Persistent ordered maps give sort workers a stable view in constant time.
@@ -601,8 +802,8 @@ impl RoomGrids {
             .filter_map(|(i, used)| used.then_some(offset_start + i as u32))
             .collect();
 
-        let mut style_id_cache: std::collections::HashMap<u16, Arc<CellStyle>> =
-            std::collections::HashMap::new();
+        let style_cap = self.baseline.as_ref().map_or(0, |b| b.styles.len());
+        let mut style_id_cache: Vec<Option<Arc<CellStyle>>> = vec![None; style_cap];
 
         SortBatch::expand_while(
             plan,
@@ -631,9 +832,12 @@ impl RoomGrids {
                 } else if let Some(base) = &self.baseline
                     && let Some(sid) = base.cell_style_id(plan.sheet, r, c)
                 {
-                    style_id_cache
-                        .entry(sid)
-                        .or_insert_with(|| Arc::new(base.styles.get(sid).clone()))
+                    let idx = sid as usize;
+                    if idx >= style_id_cache.len() {
+                        style_id_cache.resize(idx + 1, None);
+                    }
+                    style_id_cache[idx]
+                        .get_or_insert_with(|| Arc::new(base.styles.get(sid).clone()))
                         .clone()
                 } else if let Some(axis_st) = sheet_axis.and_then(|ax| ax.get(r, c)) {
                     axis_st.clone()
@@ -648,17 +852,57 @@ impl RoomGrids {
 
     pub fn apply(&self, batch: &SortBatch) -> Self {
         let mut next = self.clone();
+        let sheet = batch.plan.sheet;
+        let ops = &batch.ops;
+        let palette = batch.styles.palette();
+        let style_entries = batch.styles.entries();
+        if ops.len() + style_entries.len() >= 4_096 {
+            let cells = &mut next.cells;
+            let delta = &mut next.delta;
+            let styles = &mut next.styles;
+            let delta_styles = &mut next.delta_styles;
+            std::thread::scope(|s| {
+                if !ops.is_empty() {
+                    s.spawn(move || {
+                        let map = Arc::make_mut(cells);
+                        for op in ops {
+                            upsert(map, op);
+                        }
+                    });
+                    s.spawn(move || {
+                        let map = Arc::make_mut(delta);
+                        for op in ops {
+                            upsert(map, op);
+                        }
+                    });
+                }
+                if !style_entries.is_empty() {
+                    s.spawn(move || {
+                        let map = Arc::make_mut(styles);
+                        for &(r, c, pidx) in style_entries {
+                            map.insert_cow((sheet, r, c), palette[pidx as usize].clone());
+                        }
+                    });
+                    s.spawn(move || {
+                        let map = Arc::make_mut(delta_styles);
+                        for &(r, c, pidx) in style_entries {
+                            map.insert_cow((sheet, r, c), palette[pidx as usize].clone());
+                        }
+                    });
+                }
+            });
+            return next;
+        }
         let cells = Arc::make_mut(&mut next.cells);
         let delta = Arc::make_mut(&mut next.delta);
-        for op in &batch.ops {
+        for op in ops {
             upsert(cells, op);
             upsert(delta, op);
         }
         let styles = Arc::make_mut(&mut next.styles);
         let delta_styles = Arc::make_mut(&mut next.delta_styles);
-        let palette = batch.styles.palette();
-        for &(r, c, pidx) in batch.styles.entries() {
-            let key = (batch.plan.sheet, r, c);
+        for &(r, c, pidx) in style_entries {
+            let key = (sheet, r, c);
             let style = palette[pidx as usize].clone();
             styles.insert_cow(key, style.clone());
             delta_styles.insert_cow(key, style);
@@ -918,5 +1162,293 @@ mod tests {
             .flat_map(|c| c.iter().cloned())
             .collect();
         assert_eq!(chunked, flat_styles);
+    }
+
+    #[test]
+    fn sort_batch_chunked_digest_direct_from_sheet_parallel_grids_and_single_pass_apply_match_reference() {
+        use super::{Grid, RoomGrids, SortBatch, SortStyles};
+        use sheetcore::style::CellStyle;
+        use sheetcore::sync::{Op, SortPermutation, ValueWire};
+        use sheetcore::{Cell, Value, Workbook};
+        use std::sync::Arc;
+
+        let mut wb = Workbook::new_blank();
+        let palette_defs = [
+            CellStyle { bold: true, ..Default::default() },
+            CellStyle { italic: true, fill: Some([0xF1, 0xF5, 0xF9]), ..Default::default() },
+            CellStyle { format: "#,##0.00".into(), color: [0x1D, 0x4E, 0xD8], ..Default::default() },
+            CellStyle { underline: true, fill: Some([0xFE, 0xF3, 0xC7]), ..Default::default() },
+        ];
+        let sids: Vec<u16> = std::iter::once(0u16)
+            .chain(palette_defs.iter().cloned().map(|s| wb.styles.intern(s)))
+            .collect();
+
+        // 2,400 rows × 3 cols = 7,200 cells (exceeds 4,096 threshold for parallel RoomGrids::apply
+        // and exceeds 256 threshold for columnar single-pass apply_remote_sort_batch).
+        let n_rows = 2_400u32;
+        for r in 0..n_rows {
+            let sh = wb.sheet_mut(0);
+            sh.set(r, 0, Cell { value: Value::Number((n_rows - r) as f64), formula: None });
+            if r % 5 != 0 {
+                sh.set(r, 1, Cell { value: Value::Text(format!("t-{r}").into()), formula: None });
+            }
+            sh.set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number((n_rows - r) as f64 * 3.0),
+                    formula: Some(format!("=A{}*3", r + 1).into()),
+                },
+            );
+            let sid = sids[(r as usize) % sids.len()];
+            if sid != 0 {
+                sh.set_style(r, 0, sid);
+                sh.set_style(r, 1, sid);
+            }
+        }
+
+        let order: Vec<u32> = (0..n_rows).rev().collect();
+        let mut plan = SortPermutation {
+            structural_revision: 0,
+            sheet: 0,
+            name: wb.sheet(0).name.clone(),
+            region: (0, 0, n_rows - 1, 2),
+            horizontal: false,
+            order: order.clone(),
+            first_ts: 100,
+            site: 2,
+            digest: [0; 32],
+        };
+
+        // Reference expansion via `SortBatch::expand` closure
+        let ref_ops_and_styles = {
+            let sh = wb.sheet(0);
+            let mut st_cache: std::collections::HashMap<u16, Arc<CellStyle>> = Default::default();
+            let mut ops = Vec::new();
+            let mut styles = SortStyles::new();
+            for (i, &src) in order.iter().enumerate() {
+                let dst = i as u32;
+                if dst == src {
+                    continue;
+                }
+                let shift = i64::from(dst) - i64::from(src);
+                for col in 0..=2u32 {
+                    let s_cell = sh.authored_input(src, col);
+                    let d_cell = sh.authored_input(dst, col);
+                    let s_sid = sh.style_of(src, col);
+                    let d_sid = sh.style_of(dst, col);
+                    let s_st = st_cache
+                        .entry(s_sid)
+                        .or_insert_with(|| Arc::new(wb.styles.get(s_sid).clone()))
+                        .clone();
+                    let d_st = st_cache
+                        .entry(d_sid)
+                        .or_insert_with(|| Arc::new(wb.styles.get(d_sid).clone()))
+                        .clone();
+                    let value = s_cell.as_deref().map_or(ValueWire::Empty, |c| (&c.value).into());
+                    let before = d_cell.as_deref().map_or(ValueWire::Empty, |c| (&c.value).into());
+                    let formula = s_cell.as_deref().and_then(|c| c.formula.clone()).map(|f| {
+                        Arc::<str>::from(sheetcore::refs::translate(&f, shift, 0, &plan.name))
+                    });
+                    let prev_formula = d_cell.as_deref().and_then(|c| c.formula.clone());
+                    let same_style = s_st == d_st;
+                    if value == before && formula == prev_formula && same_style {
+                        continue;
+                    }
+                    if !same_style {
+                        let pidx = styles.intern_arc(&s_st);
+                        styles.push_indexed(dst, col, pidx);
+                    }
+                    let ts = plan.first_ts + ops.len() as u64;
+                    ops.push(Arc::new(Op {
+                        sheet: 0,
+                        row: dst,
+                        col,
+                        value,
+                        formula,
+                        ts,
+                        site: plan.site,
+                    }));
+                }
+            }
+            SortBatch::new(plan.clone(), ops, styles)
+        };
+        let offer = ref_ops_and_styles.offer();
+        plan.digest = offer.digest;
+
+        // 1. Direct zero-HashMap `from_sheet` produces identical ops, styles, and chunked digest!
+        let direct = super::from_sheet(wb.sheet(0), &wb.styles, &plan, || true)
+            .expect("direct from_sheet must match reference digest");
+        assert_eq!(direct.ops.len(), ref_ops_and_styles.ops.len());
+        assert_eq!(direct.ops, ref_ops_and_styles.ops);
+        assert_eq!(direct.styles, ref_ops_and_styles.styles);
+        assert_eq!(direct.offer().digest, offer.digest);
+
+        // 2. Parallel `RoomGrids::apply` (>= 4,096 items) populates all 4 CoW trees identically.
+        assert!(direct.ops.len() + direct.styles.len() >= 4_096);
+        let grids = RoomGrids {
+            baseline: None,
+            axis_styles: Default::default(),
+            cells: Arc::new(Grid::new()),
+            delta: Arc::new(Grid::new()),
+            styles: Arc::new(Grid::new()),
+            delta_styles: Arc::new(Grid::new()),
+        };
+        let applied_grids = grids.apply(&direct);
+        assert_eq!(applied_grids.cells.len(), direct.ops.len());
+        assert_eq!(applied_grids.delta.len(), direct.ops.len());
+        assert_eq!(applied_grids.styles.len(), direct.styles.len());
+        assert_eq!(applied_grids.delta_styles.len(), direct.styles.len());
+        for op in direct.ops.iter().step_by(97) {
+            let k = (0, op.row, op.col);
+            assert_eq!(applied_grids.cells.get(&k).map(Arc::as_ref), Some(op.as_ref()));
+            assert_eq!(applied_grids.delta.get(&k).map(Arc::as_ref), Some(op.as_ref()));
+        }
+        for &(r, c, pidx) in direct.styles.entries().iter().step_by(97) {
+            let k = (0, r, c);
+            let expected = &direct.styles.palette()[pidx as usize];
+            assert!(Arc::ptr_eq(applied_grids.styles.get(&k).unwrap(), expected));
+            assert!(Arc::ptr_eq(applied_grids.delta_styles.get(&k).unwrap(), expected));
+        }
+
+        // 3. Single-pass columnar `Workbook::apply_remote_sort_batch` matches cell-by-cell replay
+        //    bit-for-bit (including out-of-order rows + duplicate target coords).
+        let mut wb_batch = wb.clone();
+        let mut wb_ref = wb.clone();
+        let mut shuffled_ops = direct.ops.clone();
+        shuffled_ops.reverse(); // force unsorted column-bucket sort path
+        let (batch_changes, batch_sample, batch_seeds) = wb_batch.apply_remote_sort_batch(
+            0,
+            &shuffled_ops,
+            direct.styles.palette(),
+            direct.styles.entries(),
+            16,
+            64,
+        );
+        // Reference cell-by-cell replay on `wb_ref`
+        let mut ref_sample = Vec::new();
+        let mut ref_seeds = Vec::new();
+        for op in &shuffled_ops {
+            let cell = Cell {
+                value: (&op.value).into(),
+                formula: op.formula.clone(),
+            };
+            if ref_sample.len() < 16 {
+                let old = wb_ref.sheet(0).get(op.row, op.col).map(|c| c.into_owned()).unwrap_or_default();
+                ref_sample.push(sheetcore::revision::Change {
+                    r: op.row,
+                    c: op.col,
+                    before: sheetcore::revision::Snap::from_cell(&old),
+                    after: sheetcore::revision::Snap::from_cell(&cell),
+                    before_style: None,
+                    after_style: None,
+                });
+            }
+            if ref_seeds.len() < 64 {
+                ref_seeds.push((0, op.row, op.col));
+            }
+            wb_ref.sheet_mut(0).set(op.row, op.col, cell);
+        }
+        for &(r, c, pidx) in direct.styles.entries() {
+            let sid = wb_ref.styles.intern((*direct.styles.palette()[pidx as usize]).clone());
+            wb_ref.sheet_mut(0).set_style(r, c, sid);
+        }
+        assert_eq!(batch_changes, shuffled_ops.len());
+        assert_eq!(batch_sample.len(), ref_sample.len());
+        assert_eq!(batch_seeds, ref_seeds);
+        for r in 0..n_rows {
+            for c in 0..=2u32 {
+                assert_eq!(
+                    wb_batch.sheet(0).get(r, c).map(|v| v.into_owned()),
+                    wb_ref.sheet(0).get(r, c).map(|v| v.into_owned()),
+                    "batch vs ref cell mismatch at ({r},{c})"
+                );
+                assert_eq!(
+                    wb_batch.styles.get(wb_batch.sheet(0).style_of(r, c)),
+                    wb_ref.styles.get(wb_ref.sheet(0).style_of(r, c)),
+                    "batch vs ref style mismatch at ({r},{c})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn from_sheet_matches_expand_when_swapping_circular_and_ref_errors() {
+        use super::{SortBatch, SortStyles};
+        use sheetcore::formula::ErrKind;
+        use sheetcore::sync::{Op, SortPermutation, ValueWire};
+        use sheetcore::{Cell, CellRef, Value, Workbook};
+        use std::sync::Arc;
+
+        for with_spill in [false, true] {
+            let mut wb = Workbook::new_blank();
+            {
+                let sh = wb.sheet_mut(0);
+                // Row 0 & Row 1 differ in col 0 (sort key), while col 1 holds ErrKind::Circular
+                // vs ErrKind::Ref (both serialize to ValueWire::Error("#REF!")).
+                sh.set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+                sh.set(0, 1, Cell { value: Value::Error(ErrKind::Circular), formula: None });
+                sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+                sh.set(1, 1, Cell { value: Value::Error(ErrKind::Ref), formula: None });
+                if with_spill {
+                    // Exercise both `no_spills == true` and `no_spills == false` branches in `from_sheet`.
+                    sh.spilled.insert(CellRef::new(10, 10));
+                }
+            }
+
+            // Build reference offer matching `SortBatch::expand` / `RoomGrids::expand` wire semantics:
+            // col 1 maps both Circular and Ref to ValueWire::Error("#REF!"), so ONLY col 0 emits ops.
+            let base_plan = SortPermutation {
+                structural_revision: 0,
+                sheet: 0,
+                name: wb.sheet(0).name.clone(),
+                region: (0, 0, 1, 1),
+                horizontal: false,
+                order: vec![1, 0],
+                first_ts: 50,
+                site: 1,
+                digest: [0; 32],
+            };
+            let ref_ops = vec![
+                Arc::new(Op {
+                    sheet: 0,
+                    row: 0,
+                    col: 0,
+                    value: ValueWire::Number(10.0),
+                    formula: None,
+                    ts: 50,
+                    site: 1,
+                }),
+                Arc::new(Op {
+                    sheet: 0,
+                    row: 1,
+                    col: 0,
+                    value: ValueWire::Number(20.0),
+                    formula: None,
+                    ts: 51,
+                    site: 1,
+                }),
+            ];
+            let offer = SortBatch::new(base_plan, ref_ops.clone(), SortStyles::new()).offer();
+
+            let via_expand = SortBatch::expand(&offer, |r, c| {
+                let sh = wb.sheet(0);
+                let cell = sh.authored_input(r, c);
+                (
+                    cell.as_deref().map_or(ValueWire::Empty, |v| (&v.value).into()),
+                    cell.as_deref().and_then(|v| v.formula.clone()),
+                    Arc::new(wb.styles.get(sh.style_of(r, c)).clone()),
+                )
+            })
+            .expect("SortBatch::expand must match offer");
+
+            let via_from_sheet = super::from_sheet(wb.sheet(0), &wb.styles, &offer, || true)
+                .expect("from_sheet must treat ErrKind::Circular and ErrKind::Ref as ValueWire-equal");
+
+            assert_eq!(via_from_sheet.ops, ref_ops, "with_spill={with_spill}");
+            assert_eq!(via_from_sheet.ops, via_expand.ops, "with_spill={with_spill}");
+            assert_eq!(via_from_sheet.styles, via_expand.styles, "with_spill={with_spill}");
+            assert_eq!(via_from_sheet.offer().digest, offer.digest, "with_spill={with_spill}");
+        }
     }
 }

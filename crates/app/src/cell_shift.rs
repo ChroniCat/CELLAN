@@ -182,15 +182,22 @@ pub(super) struct ShiftIntro {
     pub(crate) applying_room_axis_structural: bool,
     /// True only while applying a host-confirmed `RoomTxPatch::Subtotal` through `execute_local_tx`.
     pub(crate) applying_room_subtotal: bool,
-    /// Single-slot Host-local cache of the just-prepared `RoomTxPatch::AxisStructural` so
-    /// loopback `NetEvent::CheckRoomTx` skips a redundant second `AxisStructuralPatch::prepare`
-    /// when `self.wb` has not mutated in between (M9 bounded: 1 slot per doc).
-    pub(super) host_prepared_axis_structural:
-        Option<crate::collab_session::HostPreparedAxisStructuralCache>,
+    /// Single-slot Host-local cache of the just-prepared or just-validated `RoomTxPatch`
+    /// (`AxisStructural` Forward/Undo/Redo and `ConditionalPaste` Forward/Undo/Redo) so
+    /// immediate loopback `NetEvent::CheckRoomTx` (and inline `queue_room_paste` self-check)
+    /// skips redundant `canonical_forward` / `matches` scans when `self.wb` has not mutated
+    /// in between (M9 bounded: 1 slot per doc).
+    pub(super) host_validated_room_tx:
+        Option<crate::collab_session::HostValidatedRoomTxCache>,
+    /// True only across a single `finish_room_tx_history` call whose patch just passed
+    /// `can_install` inside `commit_room_tx` (avoids a duplicate `wire_valid()` walk).
+    pub(super) history_patch_preverified: bool,
     #[cfg(test)]
     pub(crate) host_prepared_axis_cache_hits: usize,
     #[cfg(test)]
     pub(crate) host_prepared_axis_cache_misses: usize,
+    #[cfg(test)]
+    pub(crate) host_check_tx_matches_skipped: std::sync::atomic::AtomicUsize,
 }
 
 impl ShiftIntro {
@@ -217,7 +224,8 @@ impl ShiftIntro {
         self.applying_room_delete_row_intervals = false;
         self.applying_room_axis_structural = false;
         self.applying_room_subtotal = false;
-        self.host_prepared_axis_structural = None;
+        self.host_validated_room_tx = None;
+        self.history_patch_preverified = false;
         self.clear_peer_shift_tracking();
     }
 
@@ -225,7 +233,8 @@ impl ShiftIntro {
         self.pre_shift_stale_ts = 0;
         self.pre_shift_seq = 0;
         self.committed_shift_ts_ranges.clear();
-        self.host_prepared_axis_structural = None;
+        self.host_validated_room_tx = None;
+        self.history_patch_preverified = false;
     }
 
     pub(super) fn sync_struct_rev(&mut self, rev: usize) {
@@ -1796,6 +1805,64 @@ impl SheetApp {
             || sh.styles.iter_rect(deleted_rect).take(limit + 1).count() > limit
     }
 
+    pub(super) fn clear_host_validated_room_tx_cache(&mut self) {
+        self.doc.collab.shift_intro.host_validated_room_tx = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cache_host_validated_room_tx(
+        &mut self,
+        tx_id: u64,
+        site: u32,
+        phase: CellShiftPhase,
+        doc_uid: u64,
+        doc_gen: u64,
+        coord_epoch: u64,
+        sheet_revs_fingerprint: u64,
+        patch: Arc<RoomTxPatch>,
+    ) {
+        self.doc.collab.shift_intro.host_validated_room_tx = Some(
+            crate::collab_session::HostValidatedRoomTxCache {
+                tx_id,
+                site,
+                phase,
+                doc_uid,
+                doc_gen,
+                coord_epoch,
+                sheet_revs_fingerprint,
+                patch,
+            },
+        );
+    }
+
+    /// Pre-populate the single-slot cache for a freshly built `ConditionalPastePatch::between_reorder`
+    /// right before `queue_room_paste` so both the inline `check_room_tx` self-check and (on Host)
+    /// the immediate loopback `CheckRoomTx` skip redundant full-region `matches`/`canonical_forward`
+    /// scans when `self.wb` has not changed.
+    pub(super) fn precache_fresh_reorder_paste(&mut self, tx_id: u64, patch: &Arc<RoomTxPatch>) {
+        self.clear_host_validated_room_tx_cache();
+        let Some(site) = self.net.as_ref().map(|n| n.site) else {
+            return;
+        };
+        if !matches!(
+            &**patch,
+            RoomTxPatch::ConditionalPaste(p) if p.image_assets().next().is_none()
+        ) {
+            return;
+        }
+        let fp = self.workbook_mutation_fingerprint();
+        self.cache_host_validated_room_tx(
+            tx_id,
+            site,
+            CellShiftPhase::Forward,
+            self.doc_uid,
+            self.doc_gen,
+            self.wb.coord_epoch(),
+            fp,
+            Arc::clone(patch),
+        );
+    }
+
     /// Submit a reversible Gen 6 whole-row / whole-column insert or delete via
     /// `RoomTxPatch::AxisStructural` when all room members support Gen 6.
     ///
@@ -1809,7 +1876,7 @@ impl SheetApp {
         sheet: usize,
         op: &sheetcore::structural::Structural,
     ) -> Result<bool, String> {
-        self.doc.collab.shift_intro.host_prepared_axis_structural = None;
+        self.clear_host_validated_room_tx_cache();
         let Some(net) = self.net.as_ref() else {
             return Ok(false);
         };
@@ -1822,6 +1889,7 @@ impl SheetApp {
         if Self::axis_delete_exceeds_undo_cap(&self.wb, sheet, op) {
             return Ok(false);
         }
+        self.flush_before_ordered_change()?;
         let pre_doc_uid = self.doc_uid;
         let pre_doc_gen = self.doc_gen;
         let pre_coord_epoch = self.wb.coord_epoch();
@@ -1835,19 +1903,18 @@ impl SheetApp {
         };
         let wait_label = patch.label().to_owned();
         let patch_arc = Arc::new(RoomTxPatch::AxisStructural(patch));
-        match self.request_room_tx_arc(patch_arc.clone()) {
+        match self.request_room_tx_arc_inner(patch_arc.clone(), true, true) {
             Ok(tx_id) => {
-                if let Some(net) = self.net.as_ref().filter(|n| n.hosting) {
-                    self.doc.collab.shift_intro.host_prepared_axis_structural = Some(
-                        crate::collab_session::HostPreparedAxisStructuralCache {
-                            tx_id,
-                            site: net.site,
-                            doc_uid: pre_doc_uid,
-                            doc_gen: pre_doc_gen,
-                            coord_epoch: pre_coord_epoch,
-                            sheet_revs_fingerprint: pre_fp,
-                            patch: patch_arc,
-                        },
+                if let Some(site) = self.net.as_ref().filter(|n| n.hosting).map(|n| n.site) {
+                    self.cache_host_validated_room_tx(
+                        tx_id,
+                        site,
+                        CellShiftPhase::Forward,
+                        pre_doc_uid,
+                        pre_doc_gen,
+                        pre_coord_epoch,
+                        pre_fp,
+                        patch_arc,
                     );
                 }
                 self.status = format!("正在等待主持人确认{wait_label}");
@@ -2017,15 +2084,18 @@ impl SheetApp {
 
     fn apply_room_axis_structural_locally(
         &mut self,
-        patch: &sheetcore::room_tx::AxisStructuralPatch,
+        patch: &Arc<RoomTxPatch>,
         forward: bool,
         label: &str,
     ) -> bool {
+        let RoomTxPatch::AxisStructural(ap) = &**patch else {
+            return false;
+        };
         let focus = (self.sheet_idx, self.sel.0, self.sel.1);
-        let updates = self.plan_axis_structural_recalc(patch, forward);
+        let updates = self.plan_axis_structural_recalc(ap, forward);
         self.doc.collab.shift_intro.applying_room_axis_structural = true;
         let res = self.execute_local_tx_with_recalc(
-            TxIntent::from_axis_structural_patch(Arc::new(patch.clone()), forward),
+            TxIntent::from_committed_room_axis_structural(Arc::clone(patch), forward),
             Some(label.to_string()),
             focus,
             Some(updates),
@@ -2109,8 +2179,19 @@ impl SheetApp {
     }
 
     fn request_room_tx_arc(&mut self, patch: Arc<RoomTxPatch>) -> Result<u64, String> {
-        self.doc.collab.shift_intro.host_prepared_axis_structural = None;
-        self.flush_before_ordered_change()?;
+        self.request_room_tx_arc_inner(patch, false, false)
+    }
+
+    fn request_room_tx_arc_inner(
+        &mut self,
+        patch: Arc<RoomTxPatch>,
+        already_flushed: bool,
+        skip_wb_matches: bool,
+    ) -> Result<u64, String> {
+        self.clear_host_validated_room_tx_cache();
+        if !already_flushed {
+            self.flush_before_ordered_change()?;
+        }
         let Some(net) = &self.net else {
             return Err("当前未处于协作会话".into());
         };
@@ -2137,7 +2218,7 @@ impl SheetApp {
                 patch.label()
             ));
         }
-        self.check_room_tx(net.site, CellShiftPhase::Forward, &patch)?;
+        self.check_room_tx_inner(net.site, CellShiftPhase::Forward, &patch, skip_wb_matches)?;
         let Ok(id) = getrandom::u64() else {
             return Err("无法创建本次协作操作，请重试".into());
         };
@@ -2151,6 +2232,7 @@ impl SheetApp {
         patch: Arc<RoomTxPatch>,
         redo: bool,
     ) -> bool {
+        self.clear_host_validated_room_tx_cache();
         if !self
             .undo
             .room_shift_history_matches(&self.wb, redo, self.net.is_none())
@@ -2164,15 +2246,15 @@ impl SheetApp {
             CellShiftPhase::Undo
         };
         let Some(net) = &self.net else {
-            let label = patch.label();
+            let label = patch.label().to_owned();
             if let RoomTxPatch::SheetTab(st) = &*patch {
                 if !st.matches_replica(&self.wb, redo)
-                    || !self.apply_room_sheet_tab_locally(st, redo, label)
+                    || !self.apply_room_sheet_tab_locally(st, redo, &label)
                 {
                     self.status = "关联工作表已更改，已保留历史记录".into();
                     return false;
                 }
-                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.finish_room_tx_history_owned(id, phase, patch, false);
                 self.status = if redo {
                     format!("已重做{label}")
                 } else {
@@ -2192,14 +2274,14 @@ impl SheetApp {
                     any_pics,
                 );
                 if !co.matches_replica(&self.wb, redo)
-                    || !self.apply_room_canvas_objects_locally(co, redo, label)
+                    || !self.apply_room_canvas_objects_locally(co, redo, &label)
                 {
                     self.reconcile_canvas_ui_after_remote_mutation(ui_guard, None, redo, false);
                     self.status = "关联画布对象已更改，已保留历史记录".into();
                     return false;
                 }
                 self.reconcile_canvas_ui_after_remote_mutation(ui_guard, Some(co), redo, true);
-                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.finish_room_tx_history_owned(id, phase, patch, false);
                 self.status = if redo {
                     format!("已重做{label}")
                 } else {
@@ -2213,12 +2295,12 @@ impl SheetApp {
                     return false;
                 }
                 if !tp.matches_replica(&self.wb, redo)
-                    || !self.apply_room_table_locally(tp, redo, label)
+                    || !self.apply_room_table_locally(tp, redo, &label)
                 {
                     self.status = "关联表格或单元格已更改，已保留历史记录".into();
                     return false;
                 }
-                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.finish_room_tx_history_owned(id, phase, patch, false);
                 self.status = if redo {
                     format!("已重做{label}")
                 } else {
@@ -2230,18 +2312,12 @@ impl SheetApp {
                 self.status = "批量删行不支持历史回放".into();
                 return false;
             }
-            if let RoomTxPatch::AxisStructural(ap) = &*patch {
-                if let Err(reason) = ap.check_protection_and_conflicts(&self.wb, redo) {
-                    self.status = reason;
-                    return false;
-                }
-                if !ap.matches_replica(&self.wb, redo)
-                    || !self.apply_room_axis_structural_locally(ap, redo, label)
-                {
+            if matches!(*patch, RoomTxPatch::AxisStructural(_)) {
+                if !self.apply_room_axis_structural_locally(&patch, redo, &label) {
                     self.status = "关联行列或公式已更改，已保留历史记录".into();
                     return false;
                 }
-                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.finish_room_tx_history_owned(id, phase, patch, true);
                 self.status = if redo {
                     format!("已重做{label}")
                 } else {
@@ -2255,12 +2331,12 @@ impl SheetApp {
                     return false;
                 }
                 if !sp.matches_replica(&self.wb, redo)
-                    || !self.apply_room_subtotal_locally(sp, redo, label)
+                    || !self.apply_room_subtotal_locally(sp, redo, &label)
                 {
                     self.status = "分类汇总区域或关联内容已更改，已保留历史记录".into();
                     return false;
                 }
-                self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                self.finish_room_tx_history_owned(id, phase, patch, false);
                 self.status = if redo {
                     format!("已重做{label}")
                 } else {
@@ -2283,9 +2359,9 @@ impl SheetApp {
                     invalidate_render_caches: true,
                     ..TxEffects::default()
                 };
-                self.apply_tx_effects(label, &effects);
+                self.apply_tx_effects(&label, &effects);
             }
-            self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+            self.finish_room_tx_history_owned(id, phase, patch, false);
             self.status = if redo {
                 format!("已重做{label}")
             } else {
@@ -2293,16 +2369,64 @@ impl SheetApp {
             };
             return true;
         };
-        if matches!(*patch,RoomTxPatch::ConditionalPaste(_)) {
-            return self.queue_room_paste(id,phase,patch,None);
+        if matches!(*patch, RoomTxPatch::ConditionalPaste(_)) {
+            let host_submit = (net.hosting
+                && net.is_live()
+                && !self.doc.collab.room_lost
+                && self.doc.collab.shift_intro.conditional_queue.is_empty())
+            .then_some(net.site);
+            let pre_cache = host_submit.map(|site| {
+                (
+                    site,
+                    self.doc_uid,
+                    self.doc_gen,
+                    self.wb.coord_epoch(),
+                    self.workbook_mutation_fingerprint(),
+                )
+            });
+            let ok = self.queue_room_paste(id, phase, patch.clone(), None);
+            if ok
+                && let Some((site, du, dg, ce, fp)) = pre_cache
+                && self.doc_uid == du
+                && self.doc_gen == dg
+                && self.wb.coord_epoch() == ce
+                && matches!(
+                    &*patch,
+                    RoomTxPatch::ConditionalPaste(p) if p.image_assets().next().is_none()
+                )
+            {
+                self.cache_host_validated_room_tx(id, site, phase, du, dg, ce, fp, patch);
+            }
+            return ok;
         }
         let site = net.site;
+        let is_hosting = net.hosting;
+        let is_axis_structural = matches!(*patch, RoomTxPatch::AxisStructural(_));
+        let pre_cache = (is_hosting && is_axis_structural).then(|| {
+            (
+                self.doc_uid,
+                self.doc_gen,
+                self.wb.coord_epoch(),
+                self.workbook_mutation_fingerprint(),
+            )
+        });
+        // `room_shift_history_matches` above already validated `ap.matches(&self.wb, redo)`
+        // (including `ap.check_protection_and_conflicts`) for `AxisStructural`, so skip the
+        // duplicate workbook scan here while still checking `deps_pending`, locks, and LWW.
         let result = self
-            .check_room_tx(site, phase, &patch)
-            .and_then(|()| self.net.as_ref().unwrap().request_room_tx(id, phase, patch));
+            .check_room_tx_inner(site, phase, &patch, is_axis_structural)
+            .and_then(|()| {
+                self.net
+                    .as_ref()
+                    .unwrap()
+                    .request_room_tx(id, phase, patch.clone())
+            });
         if let Err(reason) = result {
             self.status = reason;
             return false;
+        }
+        if let Some((du, dg, ce, fp)) = pre_cache {
+            self.cache_host_validated_room_tx(id, site, phase, du, dg, ce, fp, patch);
         }
         // A manual retry must never inherit a previous AI undo chain.
         self.doc.collab.shift_intro.sheet_ai_undo = None;
@@ -2316,7 +2440,64 @@ impl SheetApp {
         phase: CellShiftPhase,
         patch: Arc<RoomTxPatch>,
     ) -> Result<Arc<RoomTxPatch>, String> {
-        let canonical = if matches!(phase, CellShiftPhase::Forward) {
+        let my_host_site = self
+            .net
+            .as_ref()
+            .filter(|n| n.hosting)
+            .map(|n| n.site);
+        let cache_eligible = my_host_site == Some(site)
+            && match &*patch {
+                RoomTxPatch::AxisStructural(_) => true,
+                RoomTxPatch::ConditionalPaste(p) => p.image_assets().next().is_none(),
+                _ => false,
+            };
+        let mut skip_wb_matches = false;
+        let canonical = if cache_eligible {
+            let fp = self.workbook_mutation_fingerprint();
+            let cached = self.doc.collab.shift_intro.host_validated_room_tx.take();
+            if let Some(entry) = cached
+                && entry.matches_request(
+                    site,
+                    phase,
+                    self.doc_uid,
+                    self.doc_gen,
+                    self.wb.coord_epoch(),
+                    fp,
+                    &patch,
+                )
+            {
+                #[cfg(test)]
+                {
+                    self.doc.collab.shift_intro.host_prepared_axis_cache_hits += 1;
+                }
+                skip_wb_matches = true;
+                entry.patch
+            } else {
+                #[cfg(test)]
+                {
+                    self.doc.collab.shift_intro.host_prepared_axis_cache_misses += 1;
+                }
+                if matches!(phase, CellShiftPhase::Forward) {
+                    match &*patch {
+                        RoomTxPatch::AxisStructural(ap) => {
+                            if let Some(next) = ap.canonical_forward(&self.wb) {
+                                Arc::new(RoomTxPatch::AxisStructural(next))
+                            } else {
+                                ap.check_protection_and_conflicts(&self.wb, true)?;
+                                return Err("目标行列或关联内容已由其他成员修改，请重新操作".into());
+                            }
+                        }
+                        _ => Arc::new(
+                            patch
+                                .canonical_forward(&self.wb)
+                                .ok_or("工作簿状态已变更，请重新执行操作")?,
+                        ),
+                    }
+                } else {
+                    patch
+                }
+            }
+        } else if matches!(phase, CellShiftPhase::Forward) {
             match &*patch {
                 RoomTxPatch::Table(tp) => {
                     if let Some(next) = tp.canonical_forward(&self.wb) {
@@ -2335,56 +2516,7 @@ impl SheetApp {
                     )
                 }
                 RoomTxPatch::AxisStructural(ap) => {
-                    let my_host_site = self
-                        .net
-                        .as_ref()
-                        .filter(|n| n.hosting)
-                        .map(|n| n.site);
-                    if my_host_site == Some(site) {
-                        let fp = self.workbook_mutation_fingerprint();
-                        let cached = self
-                            .doc
-                            .collab
-                            .shift_intro
-                            .host_prepared_axis_structural
-                            .take();
-                        if let Some(entry) = cached
-                            && entry.matches_request(
-                                site,
-                                self.doc_uid,
-                                self.doc_gen,
-                                self.wb.coord_epoch(),
-                                fp,
-                                &patch,
-                            )
-                        {
-                            if ap.matches(&self.wb, true) {
-                                #[cfg(test)]
-                                {
-                                    self.doc.collab.shift_intro.host_prepared_axis_cache_hits += 1;
-                                }
-                                entry.patch
-                            } else {
-                                #[cfg(test)]
-                                {
-                                    self.doc.collab.shift_intro.host_prepared_axis_cache_misses += 1;
-                                }
-                                ap.check_protection_and_conflicts(&self.wb, true)?;
-                                return Err("目标行列或关联内容已由其他成员修改，请重新操作".into());
-                            }
-                        } else {
-                            #[cfg(test)]
-                            {
-                                self.doc.collab.shift_intro.host_prepared_axis_cache_misses += 1;
-                            }
-                            if let Some(next) = ap.canonical_forward(&self.wb) {
-                                Arc::new(RoomTxPatch::AxisStructural(next))
-                            } else {
-                                ap.check_protection_and_conflicts(&self.wb, true)?;
-                                return Err("目标行列或关联内容已由其他成员修改，请重新操作".into());
-                            }
-                        }
-                    } else if let Some(next) = ap.canonical_forward(&self.wb) {
+                    if let Some(next) = ap.canonical_forward(&self.wb) {
                         Arc::new(RoomTxPatch::AxisStructural(next))
                     } else {
                         ap.check_protection_and_conflicts(&self.wb, true)?;
@@ -2408,7 +2540,7 @@ impl SheetApp {
         } else {
             patch
         };
-        self.check_room_tx(site, phase, &canonical)?;
+        self.check_room_tx_inner(site, phase, &canonical, skip_wb_matches)?;
         Ok(canonical)
     }
 
@@ -2417,6 +2549,36 @@ impl SheetApp {
         site: u32,
         phase: CellShiftPhase,
         patch: &RoomTxPatch,
+    ) -> Result<(), String> {
+        let skip_wb_matches = matches!(
+            patch,
+            RoomTxPatch::ConditionalPaste(p) if p.image_assets().next().is_none()
+        ) && self
+            .doc
+            .collab
+            .shift_intro
+            .host_validated_room_tx
+            .as_ref()
+            .is_some_and(|entry| {
+                entry.matches_ptr(
+                    site,
+                    phase,
+                    self.doc_uid,
+                    self.doc_gen,
+                    self.wb.coord_epoch(),
+                    self.workbook_mutation_fingerprint(),
+                    patch,
+                )
+            });
+        self.check_room_tx_inner(site, phase, patch, skip_wb_matches)
+    }
+
+    fn check_room_tx_inner(
+        &self,
+        site: u32,
+        phase: CellShiftPhase,
+        patch: &RoomTxPatch,
+        skip_wb_matches: bool,
     ) -> Result<(), String> {
         if self.doc.calc.deps_pending {
             return Err("工作簿正在建立依赖关系，请稍后重试".into());
@@ -2436,7 +2598,7 @@ impl SheetApp {
                         return Err("数据重排选区包含受保护单元格".into());
                     }
                     if phase == CellShiftPhase::Forward && (self.reorder_formula_results_pending(p.destination, rect)
-                        || !p.reorder_formula_values_match(&self.wb)) {
+                        || (!skip_wb_matches && !p.reorder_formula_values_match(&self.wb))) {
                         return Err("数据重排所依据的公式结果已改变，请重新执行".into());
                     }
                 }
@@ -2448,8 +2610,17 @@ impl SheetApp {
                 if !p.references_allowed(&self.wb) {
                     return Err("工作簿或图表受保护，无法更新其引用".into());
                 }
-                if !p.matches(&self.wb, forward) {
-                    return Err("粘贴或编辑所依据的内容已更改，请核对后重试".into());
+                if !skip_wb_matches {
+                    if !p.matches(&self.wb, forward) {
+                        return Err("粘贴或编辑所依据的内容已更改，请核对后重试".into());
+                    }
+                } else {
+                    #[cfg(test)]
+                    self.doc
+                        .collab
+                        .shift_intro
+                        .host_check_tx_matches_skipped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 for s in &p.sheets {
                     if let Some(protection) = &self.wb.sheet(s.sheet).protection {
@@ -2683,13 +2854,22 @@ impl SheetApp {
                 Ok(())
             }
             RoomTxPatch::AxisStructural(ap) => {
-                ap.check_protection_and_conflicts(&self.wb, forward)?;
-                if !ap.matches(&self.wb, forward) {
-                    return Err(if forward {
-                        "目标行列或关联内容已由其他成员修改，请重新操作".into()
-                    } else {
-                        "关联行列或插入区域已由其他成员修改，无法撤销，已保留历史记录".into()
-                    });
+                if !skip_wb_matches {
+                    ap.check_protection_and_conflicts(&self.wb, forward)?;
+                    if !ap.matches(&self.wb, forward) {
+                        return Err(if forward {
+                            "目标行列或关联内容已由其他成员修改，请重新操作".into()
+                        } else {
+                            "关联行列或插入区域已由其他成员修改，无法撤销，已保留历史记录".into()
+                        });
+                    }
+                } else {
+                    #[cfg(test)]
+                    self.doc
+                        .collab
+                        .shift_intro
+                        .host_check_tx_matches_skipped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let eff = ap.effective_structural(forward);
                 let now = self.lock_now();
@@ -2804,13 +2984,86 @@ impl SheetApp {
         pre_clock: u64,
         first_ts: u64,
     ) -> bool {
-        self.doc.collab.shift_intro.host_prepared_axis_structural = None;
+        self.clear_host_validated_room_tx_cache();
         let forward = !matches!(phase, CellShiftPhase::Undo);
-        if !patch.can_install(&self.wb) {
+        if !matches!(&*patch, RoomTxPatch::AxisStructural(_)) && !patch.can_install(&self.wb) {
             self.resync_room_cell_shift();
             return false;
         }
         let local = self.net.as_ref().is_some_and(|n| n.site == site);
+        if matches!(&*patch, RoomTxPatch::AxisStructural(_)) {
+            let label = patch.label().to_owned();
+            let (sheet, op_count, eff) = {
+                let RoomTxPatch::AxisStructural(ap) = &*patch else {
+                    unreachable!()
+                };
+                (
+                    ap.sheet(),
+                    ap.cell_op_count_for_phase(forward),
+                    ap.effective_structural(forward),
+                )
+            };
+            let pre_cov = self.capture_pre_structural_coverage();
+            let names_before: Vec<String> =
+                self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let biff8 = self.wb.biff8_source.is_some();
+            if !self.apply_room_axis_structural_locally(&patch, forward, &label) {
+                self.resync_room_cell_shift();
+                return false;
+            }
+            let ops = if op_count > 0 && first_ts > 0 {
+                let RoomTxPatch::AxisStructural(ap) = &*patch else {
+                    unreachable!()
+                };
+                ap.cell_ops(site, first_ts, phase)
+            } else {
+                Vec::new()
+            };
+            let cancelled_edit = self.on_live_reversible_structural_committed(
+                site,
+                sheet,
+                &[eff.clone()],
+                ops,
+                &names_before,
+                biff8,
+                first_ts,
+                seq,
+                old_seq,
+                pre_clock,
+            );
+            self.record_post_structural_coverage(pre_cov);
+            if local {
+                if let Some(net) = &self.net {
+                    net.finish_structure();
+                }
+                self.finish_room_tx_history_owned(id, phase, patch, true);
+                let undo_id = self.undo.top_undo_id();
+                if matches!(phase, CellShiftPhase::Forward) {
+                    self.audit_note_structural(None, sheet, &eff, undo_id);
+                }
+                self.status = match phase {
+                    CellShiftPhase::Forward => format!("已{label}（可 Ctrl+Z 撤销）"),
+                    CellShiftPhase::Undo => format!("已撤销{label}"),
+                    CellShiftPhase::Redo => format!("已重做{label}"),
+                };
+            } else {
+                let (u_depth, r_depth) = self.undo.depth();
+                let cleared_local_undo = u_depth > 0 || r_depth > 0;
+                self.undo.clear();
+                self.audit_note_structural(Some(site), sheet, &eff, None);
+                self.record_remote_note_revision(site, "远端结构改动", sheet, label.clone());
+                let who = self.peer_display_name(site);
+                if cleared_local_undo {
+                    self.set_status_warn(format!("{who}：{label}（本地撤销记录已清空）"));
+                } else {
+                    self.set_status_info(format!("{who}：{label}"));
+                }
+            }
+            if cancelled_edit {
+                self.status.push_str("；当前编辑单元格所在行列已被删除，已取消编辑");
+            }
+            return true;
+        }
         let label = patch.label();
         match &*patch {
             RoomTxPatch::ConditionalPaste(p) => {
@@ -2890,7 +3143,12 @@ impl SheetApp {
                     if let Some(net) = &self.net {
                         net.finish_structure();
                     }
-                    self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                    if matches!(phase, CellShiftPhase::Forward) {
+                        self.doc.collab.shift_intro.history_patch_preverified = true;
+                        self.finish_room_tx_history(id, phase, Arc::new(patch.to_tx_patch()));
+                    } else {
+                        self.finish_room_tx_history_replay_only(id, phase, false);
+                    }
                 } else {
                     self.record_remote_note_revision(site, label, p.destination, label.into());
                 }
@@ -3237,71 +3495,7 @@ impl SheetApp {
                 }
                 true
             }
-            RoomTxPatch::AxisStructural(ap) => {
-                let pre_cov = self.capture_pre_structural_coverage();
-                let names_before: Vec<String> =
-                    self.wb.sheets.iter().map(|s| s.name.clone()).collect();
-                let biff8 = self.wb.biff8_source.is_some();
-                let op_count = ap.cell_op_count_for_phase(forward);
-                let eff = ap.effective_structural(forward);
-                let ops = if op_count > 0 && first_ts > 0 {
-                    ap.cell_ops(site, first_ts, phase)
-                } else {
-                    Vec::new()
-                };
-                if !self.apply_room_axis_structural_locally(ap, forward, label) {
-                    self.resync_room_cell_shift();
-                    return false;
-                }
-                let cancelled_edit = self.on_live_reversible_structural_committed(
-                    site,
-                    ap.sheet(),
-                    &[eff.clone()],
-                    ops,
-                    &names_before,
-                    biff8,
-                    first_ts,
-                    seq,
-                    old_seq,
-                    pre_clock,
-                );
-                self.record_post_structural_coverage(pre_cov);
-                if local {
-                    if let Some(net) = &self.net {
-                        net.finish_structure();
-                    }
-                    self.finish_room_tx_history(
-                        id,
-                        phase,
-                        Arc::new(TxPatch::AxisStructural(ap.clone())),
-                    );
-                    let undo_id = self.undo.top_undo_id();
-                    if matches!(phase, CellShiftPhase::Forward) {
-                        self.audit_note_structural(None, ap.sheet(), &eff, undo_id);
-                    }
-                    self.status = match phase {
-                        CellShiftPhase::Forward => format!("已{label}（可 Ctrl+Z 撤销）"),
-                        CellShiftPhase::Undo => format!("已撤销{label}"),
-                        CellShiftPhase::Redo => format!("已重做{label}"),
-                    };
-                } else {
-                    let (u_depth, r_depth) = self.undo.depth();
-                    let cleared_local_undo = u_depth > 0 || r_depth > 0;
-                    self.undo.clear();
-                    self.audit_note_structural(Some(site), ap.sheet(), &eff, None);
-                    self.record_remote_note_revision(site, "远端结构改动", ap.sheet(), label.into());
-                    let who = self.peer_display_name(site);
-                    if cleared_local_undo {
-                        self.set_status_warn(format!("{who}：{label}（本地撤销记录已清空）"));
-                    } else {
-                        self.set_status_info(format!("{who}：{label}"));
-                    }
-                }
-                if cancelled_edit {
-                    self.status.push_str("；当前编辑单元格所在行列已被删除，已取消编辑");
-                }
-                true
-            }
+            RoomTxPatch::AxisStructural(_) => unreachable!("handled above"),
             RoomTxPatch::Subtotal(sp) => {
                 let pre_cov = self.capture_pre_structural_coverage();
                 let names_before: Vec<String> =
@@ -4108,12 +4302,85 @@ impl SheetApp {
         cancelled_edit
     }
 
+    fn finish_room_tx_history_owned(
+        &mut self,
+        id: u64,
+        phase: CellShiftPhase,
+        patch: Arc<RoomTxPatch>,
+        preverified: bool,
+    ) {
+        if !matches!(phase, CellShiftPhase::Forward) {
+            let is_sheet_or_canvas = matches!(
+                &*patch,
+                RoomTxPatch::SheetTab(_) | RoomTxPatch::CanvasObjects(_)
+            );
+            self.finish_room_tx_history_replay_only(id, phase, is_sheet_or_canvas);
+            return;
+        }
+        let tx_patch = match Arc::try_unwrap(patch) {
+            Ok(owned) => TxPatch::from(owned),
+            Err(shared) => shared.to_tx_patch(),
+        };
+        self.doc.collab.shift_intro.history_patch_preverified = preverified;
+        self.finish_room_tx_history(id, phase, Arc::new(tx_patch));
+    }
+
+    fn finish_room_tx_history_replay_only(
+        &mut self,
+        id: u64,
+        phase: CellShiftPhase,
+        is_sheet_or_canvas: bool,
+    ) {
+        let ai_undo = if phase == CellShiftPhase::Undo && is_sheet_or_canvas {
+            self.doc
+                .collab
+                .shift_intro
+                .sheet_ai_undo
+                .take()
+                .filter(|(tx, _, _)| *tx == id)
+                .map(|(_, message, entry)| (message, entry))
+        } else {
+            self.queued_ai_undo(id, phase)
+        };
+        self.finish_queued_paste(id, phase);
+        let redo = matches!(phase, CellShiftPhase::Redo);
+        let entry = if redo {
+            self.undo.top_redo_id()
+        } else {
+            self.undo.top_undo_id()
+        };
+        if !self.undo.confirm_room_tx_patch(id, redo) {
+            return;
+        }
+        if let Some(entry) = entry {
+            if redo {
+                self.audit_on_redo(entry);
+            } else {
+                self.audit_on_undo(entry);
+                if let Some((idx, expected)) = ai_undo
+                    && expected == entry
+                    && self.ai.bound_doc_uid == Some(self.doc_uid)
+                    && let Some(message) = self.ai.messages.get_mut(idx)
+                    && message.undo_ids.last() == Some(&entry)
+                {
+                    message.undo_ids.pop();
+                    if let Some(&next) = message.undo_ids.last() {
+                        self.doc.collab.shift_intro.resume_ai_undo = Some((idx, next));
+                    } else {
+                        self.ai.status_hint = "已撤销本轮记录的表格编辑".into();
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn finish_room_tx_history(
         &mut self,
         id: u64,
         phase: CellShiftPhase,
         patch: Arc<TxPatch>,
     ) {
+        let preverified = std::mem::take(&mut self.doc.collab.shift_intro.history_patch_preverified);
         let image_redo = self.queued_local_image_redo(id);
         let ai_undo = if phase == CellShiftPhase::Undo
             && matches!(&*patch, TxPatch::SheetTab(_) | TxPatch::CanvasObjects(_))
@@ -4131,7 +4398,7 @@ impl SheetApp {
                 self.audit_on_redo(entry);
                 return;
             }
-            if patch.can_install(&self.wb) {
+            if preverified || patch.can_install(&self.wb) {
                 self.undo.push_room_tx_patch(id, patch, &self.wb);
             }
             return;
@@ -4288,7 +4555,7 @@ mod track_d_tests {
             .doc
             .collab
             .shift_intro
-            .host_prepared_axis_structural
+            .host_validated_room_tx
             .as_ref()
             .expect("host prepare cache slot should be populated");
         assert_ne!(cached.tx_id, 0);
@@ -4303,7 +4570,7 @@ mod track_d_tests {
         assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 1);
         assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_misses, 0);
         assert!(
-            host.doc.collab.shift_intro.host_prepared_axis_structural.is_none(),
+            host.doc.collab.shift_intro.host_validated_room_tx.is_none(),
             "cache slot must be consumed on hit / cleared on commit"
         );
 
@@ -4316,10 +4583,11 @@ mod track_d_tests {
             AxisStructuralPatch::prepare(&host.wb, 0, del.clone()).unwrap(),
         ));
         let fp = host.workbook_mutation_fingerprint();
-        host.doc.collab.shift_intro.host_prepared_axis_structural = Some(
-            crate::collab_session::HostPreparedAxisStructuralCache {
+        host.doc.collab.shift_intro.host_validated_room_tx = Some(
+            crate::collab_session::HostValidatedRoomTxCache {
                 tx_id: 9001,
                 site: host_site,
+                phase: CellShiftPhase::Forward,
                 doc_uid: host.doc_uid,
                 doc_gen: host.doc_gen,
                 coord_epoch: host.wb.coord_epoch(),
@@ -4332,7 +4600,7 @@ mod track_d_tests {
             .validate_room_tx_request(guest_site, CellShiftPhase::Forward, prepared.clone())
             .expect("guest validation succeeds");
         assert!(!Arc::ptr_eq(&guest_res, &prepared));
-        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_some());
+        assert!(host.doc.collab.shift_intro.host_validated_room_tx.is_some());
 
         // Host's own loopback request hits the cache and returns the exact same `Arc`.
         let host_res = host
@@ -4340,15 +4608,16 @@ mod track_d_tests {
             .expect("host cache hit validation succeeds");
         assert!(Arc::ptr_eq(&host_res, &prepared));
         assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 2);
-        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_none());
+        assert!(host.doc.collab.shift_intro.host_validated_room_tx.is_none());
 
         // 3a. Intervening edit OUTSIDE deleted slice invalidates cache (even if doc_gen unchanged!)
         //     and falls back cleanly to full `canonical_forward`.
         let fp2 = host.workbook_mutation_fingerprint();
-        host.doc.collab.shift_intro.host_prepared_axis_structural = Some(
-            crate::collab_session::HostPreparedAxisStructuralCache {
+        host.doc.collab.shift_intro.host_validated_room_tx = Some(
+            crate::collab_session::HostValidatedRoomTxCache {
                 tx_id: 9002,
                 site: host_site,
+                phase: CellShiftPhase::Forward,
                 doc_uid: host.doc_uid,
                 doc_gen: host.doc_gen,
                 coord_epoch: host.wb.coord_epoch(),
@@ -4363,14 +4632,15 @@ mod track_d_tests {
         assert!(!Arc::ptr_eq(&fallback_res, &prepared));
         assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 2);
         assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_misses, 1);
-        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_none());
+        assert!(host.doc.collab.shift_intro.host_validated_room_tx.is_none());
 
         // 3b. Intervening edit INSIDE deleted slice (CAS conflict!) invalidates cache and REJECTS!
         let fp3 = host.workbook_mutation_fingerprint();
-        host.doc.collab.shift_intro.host_prepared_axis_structural = Some(
-            crate::collab_session::HostPreparedAxisStructuralCache {
+        host.doc.collab.shift_intro.host_validated_room_tx = Some(
+            crate::collab_session::HostValidatedRoomTxCache {
                 tx_id: 9003,
                 site: host_site,
+                phase: CellShiftPhase::Forward,
                 doc_uid: host.doc_uid,
                 doc_gen: host.doc_gen,
                 coord_epoch: host.wb.coord_epoch(),
@@ -4385,13 +4655,14 @@ mod track_d_tests {
         assert!(conflict_err.contains("已由其他成员修改"));
         assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 2);
         assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_misses, 2);
-        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_none());
+        assert!(host.doc.collab.shift_intro.host_validated_room_tx.is_none());
 
         // 4. `begin_welcome` clears any stale slot (M9 bounded = 1 slot per doc).
-        host.doc.collab.shift_intro.host_prepared_axis_structural = Some(
-            crate::collab_session::HostPreparedAxisStructuralCache {
+        host.doc.collab.shift_intro.host_validated_room_tx = Some(
+            crate::collab_session::HostValidatedRoomTxCache {
                 tx_id: 9004,
                 site: host_site,
+                phase: CellShiftPhase::Forward,
                 doc_uid: host.doc_uid,
                 doc_gen: host.doc_gen,
                 coord_epoch: host.wb.coord_epoch(),
@@ -4400,7 +4671,7 @@ mod track_d_tests {
             },
         );
         host.doc.collab.shift_intro.begin_welcome("new-room".into());
-        assert!(host.doc.collab.shift_intro.host_prepared_axis_structural.is_none());
+        assert!(host.doc.collab.shift_intro.host_validated_room_tx.is_none());
 
         // 5. Early-bail undo cap check skips `prepare` on unprotected >200k-cell deletes.
         let mut big = sheetcore::Workbook::new_blank();
@@ -4474,7 +4745,8 @@ mod track_d_tests {
             app.plan_axis_structural_recalc(&p_ins_rows, true),
             crate::StructuralRecalc::Local(_)
         ));
-        assert!(app.apply_room_axis_structural_locally(&p_ins_rows, true, "插入行"));
+        let p_ins_rows_arc = Arc::new(RoomTxPatch::AxisStructural(p_ins_rows.clone()));
+        assert!(app.apply_room_axis_structural_locally(&p_ins_rows_arc, true, "插入行"));
         assert!(app.doc.calc.deps_built, "InsertRows forward must preserve DepGraph");
         assert!(!app.doc.calc.deps_pending);
         assert_values_match_full_recalc(&app, "after InsertRows forward");
@@ -4493,7 +4765,7 @@ mod track_d_tests {
             app.doc.calc.deps.supports_structural(&app.wb),
             p_ins_rows.undo,
         );
-        assert!(app.apply_room_axis_structural_locally(&p_ins_rows, false, "撤销插入行"));
+        assert!(app.apply_room_axis_structural_locally(&p_ins_rows_arc, false, "撤销插入行"));
         assert!(app.doc.calc.deps_built, "Undo InsertRows must preserve DepGraph");
         assert!(!app.doc.calc.deps_pending);
         assert_values_match_full_recalc(&app, "after InsertRows undo");
@@ -4502,12 +4774,13 @@ mod track_d_tests {
         let p_del_rows =
             AxisStructuralPatch::prepare(&app.wb, 0, Structural::DeleteRows { at: 4, n: 2 })
                 .unwrap();
+        let p_del_rows_arc = Arc::new(RoomTxPatch::AxisStructural(p_del_rows.clone()));
         assert!(!p_del_rows.undo.restored_cells.is_empty());
         assert!(matches!(
             app.plan_axis_structural_recalc(&p_del_rows, true),
             crate::StructuralRecalc::Local(_)
         ));
-        assert!(app.apply_room_axis_structural_locally(&p_del_rows, true, "删除行"));
+        assert!(app.apply_room_axis_structural_locally(&p_del_rows_arc, true, "删除行"));
         assert!(app.doc.calc.deps_built, "DeleteRows forward must preserve DepGraph");
         assert!(!app.doc.calc.deps_pending);
         assert_values_match_full_recalc(&app, "after DeleteRows forward");
@@ -4518,7 +4791,7 @@ mod track_d_tests {
             app.plan_axis_structural_recalc(&p_del_rows, false),
             crate::StructuralRecalc::Local(_)
         ));
-        assert!(app.apply_room_axis_structural_locally(&p_del_rows, false, "撤销删除行"));
+        assert!(app.apply_room_axis_structural_locally(&p_del_rows_arc, false, "撤销删除行"));
         assert!(app.doc.calc.deps_built, "Undo small DeleteRows must preserve DepGraph");
         assert!(!app.doc.calc.deps_pending);
         assert_values_match_full_recalc(&app, "after DeleteRows undo");
@@ -4527,11 +4800,12 @@ mod track_d_tests {
         let p_ins_cols =
             AxisStructuralPatch::prepare(&app.wb, 0, Structural::InsertCols { at: 1, n: 1 })
                 .unwrap();
+        let p_ins_cols_arc = Arc::new(RoomTxPatch::AxisStructural(p_ins_cols.clone()));
         assert!(matches!(
             app.plan_axis_structural_recalc(&p_ins_cols, true),
             crate::StructuralRecalc::Local(_)
         ));
-        assert!(app.apply_room_axis_structural_locally(&p_ins_cols, true, "插入列"));
+        assert!(app.apply_room_axis_structural_locally(&p_ins_cols_arc, true, "插入列"));
         assert!(app.doc.calc.deps_built, "InsertCols forward must preserve DepGraph");
         assert_values_match_full_recalc(&app, "after InsertCols forward");
 
@@ -4539,7 +4813,7 @@ mod track_d_tests {
             app.plan_axis_structural_recalc(&p_ins_cols, false),
             crate::StructuralRecalc::Local(_)
         ));
-        assert!(app.apply_room_axis_structural_locally(&p_ins_cols, false, "撤销插入列"));
+        assert!(app.apply_room_axis_structural_locally(&p_ins_cols_arc, false, "撤销插入列"));
         assert!(app.doc.calc.deps_built, "Undo InsertCols must preserve DepGraph");
         assert_values_match_full_recalc(&app, "after InsertCols undo");
 
@@ -4595,7 +4869,8 @@ mod track_d_tests {
             large.plan_axis_structural_recalc(&p_large_ins, true),
             crate::StructuralRecalc::Local(_)
         ));
-        assert!(large.apply_room_axis_structural_locally(&p_large_ins, true, "插入行"));
+        let p_large_ins_arc = Arc::new(RoomTxPatch::AxisStructural(p_large_ins));
+        assert!(large.apply_room_axis_structural_locally(&p_large_ins_arc, true, "插入行"));
         assert!(
             large.doc.calc.deps_built,
             "large workbook InsertRows with <=2000 affected formulas must NOT wipe DepGraph"
@@ -4618,5 +4893,279 @@ mod track_d_tests {
                 "large workbook formula mismatch at row {r}"
             );
         }
+    }
+
+    #[test]
+    fn host_validated_room_tx_cache_covers_axis_undo_redo_live_locks_and_zero_clone_commit() {
+        use std::sync::atomic::Ordering;
+        let env = crate::test_env::TestEnv::new("stage25b-axis-cache-undo-redo");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            for r in 0..12u32 {
+                wb.sheets[0].set(r, 0, num_cell((r + 1) as f64 * 10.0));
+                wb.sheets[0].set(r, 1, formula_cell(&format!("=A{}*2", r + 1)));
+            }
+            sheetcore::formula::recalc_all(wb);
+        });
+
+        let skipped_before = host
+            .doc
+            .collab
+            .shift_intro
+            .host_check_tx_matches_skipped
+            .load(Ordering::Relaxed);
+
+        // 1. Forward DeleteRows: HostEditUi + Host CheckRoomTx BOTH skip redundant `matches`
+        //    and cache hit skips `canonical_forward`.
+        let del = Structural::DeleteRows { at: 2, n: 3 };
+        assert!(host.try_request_room_axis_structural(0, &del).unwrap());
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(2, 0) == Value::Number(60.0)
+                && g.wb.sheet(0).value(2, 0) == Value::Number(60.0)
+                && h.doc.collab.shift_intro.applied_seq > 0
+                && g.doc.collab.shift_intro.applied_seq == h.doc.collab.shift_intro.applied_seq
+        });
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 1);
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_misses, 0);
+        assert_eq!(
+            host.doc
+                .collab
+                .shift_intro
+                .host_check_tx_matches_skipped
+                .load(Ordering::Relaxed),
+            skipped_before + 2,
+            "Forward AxisStructural must skip matches in both HostEditUi and HostCheckRoomTx"
+        );
+        assert_values_match_full_recalc(&host, "after DeleteRows forward");
+        assert_values_match_full_recalc(&guest, "guest after DeleteRows forward");
+
+        // 2. Host Undo: request_room_tx_replay skips duplicate matches after history check
+        //    AND caches for Host loopback CheckRoomTx.
+        let seq_after_fwd = host.doc.collab.shift_intro.applied_seq;
+        host.do_undo(false);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(2, 0) == Value::Number(30.0)
+                && g.wb.sheet(0).value(2, 0) == Value::Number(30.0)
+                && h.doc.collab.shift_intro.applied_seq > seq_after_fwd
+                && g.doc.collab.shift_intro.applied_seq == h.doc.collab.shift_intro.applied_seq
+        });
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 2);
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_misses, 0);
+        assert_eq!(
+            host.doc
+                .collab
+                .shift_intro
+                .host_check_tx_matches_skipped
+                .load(Ordering::Relaxed),
+            skipped_before + 4,
+            "Undo AxisStructural must skip duplicate matches in replay and CheckRoomTx"
+        );
+        assert_values_match_full_recalc(&host, "after DeleteRows undo");
+        assert_values_match_full_recalc(&guest, "guest after DeleteRows undo");
+
+        // 3. Host Redo: cache hit + both matches skipped, exact convergence.
+        let seq_after_undo = host.doc.collab.shift_intro.applied_seq;
+        host.do_undo(true);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(2, 0) == Value::Number(60.0)
+                && g.wb.sheet(0).value(2, 0) == Value::Number(60.0)
+                && h.doc.collab.shift_intro.applied_seq > seq_after_undo
+                && g.doc.collab.shift_intro.applied_seq == h.doc.collab.shift_intro.applied_seq
+        });
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_hits, 3);
+        assert_eq!(host.doc.collab.shift_intro.host_prepared_axis_cache_misses, 0);
+        assert_eq!(
+            host.doc
+                .collab
+                .shift_intro
+                .host_check_tx_matches_skipped
+                .load(Ordering::Relaxed),
+            skipped_before + 6,
+            "Redo AxisStructural must skip duplicate matches in replay and CheckRoomTx"
+        );
+        assert_values_match_full_recalc(&host, "after DeleteRows redo");
+        assert_values_match_full_recalc(&guest, "guest after DeleteRows redo");
+
+        // 4. Live lock MUST still reject even when Host cache hits with matching fingerprint!
+        let host_site = host.net.as_ref().unwrap().site;
+        let guest_site = guest.net.as_ref().unwrap().site;
+        let del2 = Structural::DeleteRows { at: 1, n: 2 };
+        let prepared = Arc::new(RoomTxPatch::AxisStructural(
+            AxisStructuralPatch::prepare(&host.wb, 0, del2).unwrap(),
+        ));
+        let fp = host.workbook_mutation_fingerprint();
+        host.cache_host_validated_room_tx(
+            7701,
+            host_site,
+            CellShiftPhase::Forward,
+            host.doc_uid,
+            host.doc_gen,
+            host.wb.coord_epoch(),
+            fp,
+            prepared.clone(),
+        );
+        let now = host.lock_now();
+        host.doc
+            .collab
+            .locks
+            .request(0, 1, 0, guest_site, "Guest", now);
+        let lock_err = host
+            .validate_room_tx_request(host_site, CellShiftPhase::Forward, prepared.clone())
+            .expect_err("live lock held by guest must reject even on Host cache hit");
+        assert!(lock_err.contains("正在编辑"), "got: {lock_err}");
+        host.doc.collab.locks.release(0, 1, 0, guest_site);
+
+        // 5. `TxIntent::CommittedRoomAxisStructural` commits without cloning, reports `!is_noop()`,
+        //    never records local undo / outbound sync, and rejects cleanly when un-installable.
+        let mut wb = host.wb.clone();
+        let commit = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_committed_room_axis_structural(prepared.clone(), true),
+            (0, 0, 0),
+        )
+        .expect("CommittedRoomAxisStructural execute succeeds");
+        assert!(!commit.is_noop());
+        assert!(!commit.should_record_undo());
+        assert!(!commit.should_broadcast());
+        assert!(commit.effects.structural);
+        // Sheet rename makes `can_install` false -> must fail atomically without mutating `wb`.
+        let mut renamed = host.wb.clone();
+        renamed.sheets[0].name = "RenamedSheet".into();
+        let before_v = renamed.sheet(0).value(1, 0);
+        let err = WorkbookTx::execute(
+            &mut renamed,
+            TxIntent::from_committed_room_axis_structural(prepared, true),
+            (0, 0, 0),
+        )
+        .expect_err("sheet mismatch must reject atomically");
+        assert_eq!(err, TxError::CollabRejected);
+        assert_eq!(renamed.sheet(0).value(1, 0), before_v);
+    }
+
+    #[test]
+    fn host_conditional_paste_reorder_cache_skips_matches_and_preserves_cas() {
+        use std::sync::atomic::Ordering;
+        let env = crate::test_env::TestEnv::new("stage25b-cond-paste-reorder-cache");
+        let s_accent = sheetcore::style::CellStyle {
+            bold: true,
+            fill: Some([0xE8, 0xF0, 0xFE]),
+            ..Default::default()
+        };
+        let base_row = 2u32;
+        let n_rows = 40u32;
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            let sid = wb.styles.intern(s_accent.clone());
+            let sh = wb.sheet_mut(0);
+            sh.set(base_row, 0, text_cell("Key"));
+            sh.set(base_row, 1, text_cell("Label"));
+            for i in 1..=n_rows {
+                let r = base_row + i;
+                sh.set(r, 0, num_cell((n_rows + 1 - i) as f64));
+                sh.set(r, 1, text_cell(&format!("row-{i}")));
+                if i % 2 == 0 {
+                    sh.set_style(r, 0, sid);
+                }
+            }
+        });
+
+        let hits_before = host.doc.collab.shift_intro.host_prepared_axis_cache_hits;
+        let skipped_before = host
+            .doc
+            .collab
+            .shift_intro
+            .host_check_tx_matches_skipped
+            .load(Ordering::Relaxed);
+
+        // 1. Live Host shared sort (`ConditionalPaste`): skips redundant `matches` in BOTH
+        //    inline `queue_room_paste` AND Host loopback `CheckRoomTx` (and skips `canonical_forward` clone).
+        let rect = (base_row, 0, base_row + n_rows, 1);
+        host.run_reorder(
+            rect,
+            crate::data_reorder::Operation::Rows {
+                col: 0,
+                asc: true,
+                detect_header: true,
+            },
+        );
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(base_row + 1, 0) == Value::Number(1.0)
+                && g.wb.sheet(0).value(base_row + 1, 0) == Value::Number(1.0)
+                && h.wb.sheet(0).value(base_row + n_rows, 0) == Value::Number(n_rows as f64)
+                && g.wb.sheet(0).value(base_row + n_rows, 0) == Value::Number(n_rows as f64)
+                && h.doc.collab.shift_intro.conditional_queue.is_empty()
+        });
+        assert_eq!(
+            host.doc.collab.shift_intro.host_prepared_axis_cache_hits,
+            hits_before + 1,
+            "Host ConditionalPaste CheckRoomTx must hit cache"
+        );
+        assert_eq!(
+            host.doc
+                .collab
+                .shift_intro
+                .host_check_tx_matches_skipped
+                .load(Ordering::Relaxed),
+            skipped_before + 2,
+            "Host ConditionalPaste Forward must skip matches in queue_room_paste and CheckRoomTx"
+        );
+        for r in base_row..=(base_row + n_rows) {
+            for c in 0..=1u32 {
+                assert_eq!(host.wb.sheet(0).get(r, c), guest.wb.sheet(0).get(r, c));
+                assert_eq!(
+                    host.wb.styles.get(host.wb.sheet(0).style_of(r, c)),
+                    guest.wb.styles.get(guest.wb.sheet(0).style_of(r, c)),
+                );
+            }
+        }
+
+        // 2. Host Undo & Redo of ConditionalPaste sort hit Host CheckRoomTx cache and converge.
+        host.do_undo(false);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(base_row + 1, 0) == Value::Number(n_rows as f64)
+                && g.wb.sheet(0).value(base_row + 1, 0) == Value::Number(n_rows as f64)
+                && h.doc.collab.shift_intro.conditional_queue.is_empty()
+        });
+        assert_eq!(
+            host.doc.collab.shift_intro.host_prepared_axis_cache_hits,
+            hits_before + 2,
+            "Host ConditionalPaste Undo CheckRoomTx must hit cache"
+        );
+
+        host.do_undo(true);
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(base_row + 1, 0) == Value::Number(1.0)
+                && g.wb.sheet(0).value(base_row + 1, 0) == Value::Number(1.0)
+                && h.doc.collab.shift_intro.conditional_queue.is_empty()
+        });
+        assert_eq!(
+            host.doc.collab.shift_intro.host_prepared_axis_cache_hits,
+            hits_before + 3,
+            "Host ConditionalPaste Redo CheckRoomTx must hit cache"
+        );
+
+        // 3. Intervening edit inside sort rect MUST invalidate ConditionalPaste cache and REJECT!
+        let mut draft = host.wb.clone();
+        draft.sheet_mut(0).set(base_row + 1, 0, num_cell(999.0));
+        let cp = sheetcore::cell_shift_patch::ConditionalPastePatch::between_reorder(
+            &host.wb,
+            &draft,
+            0,
+            rect,
+            false,
+        )
+        .expect("between_reorder");
+        let cp_arc = Arc::new(RoomTxPatch::ConditionalPaste(cp));
+        host.precache_fresh_reorder_paste(8801, &cp_arc);
+        // Mutate a cell inside the sort rect -> fingerprint changes -> cache misses -> CAS rejects!
+        host.wb.sheet_mut(0).set(base_row + 2, 0, num_cell(777.0));
+        let host_site = host.net.as_ref().unwrap().site;
+        let misses_before = host.doc.collab.shift_intro.host_prepared_axis_cache_misses;
+        let err = host
+            .validate_room_tx_request(host_site, CellShiftPhase::Forward, cp_arc)
+            .expect_err("intervening edit in sort rect must invalidate cache and reject");
+        assert!(err.contains("已变更") || err.contains("已更改"), "got: {err}");
+        assert_eq!(
+            host.doc.collab.shift_intro.host_prepared_axis_cache_misses,
+            misses_before + 1
+        );
     }
 }

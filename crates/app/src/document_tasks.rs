@@ -18,8 +18,137 @@ pub(crate) struct StructuralCalculation {
 }
 
 impl StructuralCalculation {
+    /// For a massive single-dominant-sheet formula workbook where a structural edit shifts
+    /// a broad fraction of lightweight row/point formulas (e.g. `InsertRows` near the top of
+    /// a 200k–500k row sheet), `Deps::recalc_structural` Regime 3 spends more time building
+    /// single-threaded `FxHashSet`s + sorting + CSR-merging than parallel
+    /// `recalc_all_force_impl + Deps::build_after_recalc_cancellable`.
+    ///
+    /// Returning `true` lets the background recalc/save worker fall straight through to the
+    /// parallel full rebuild while preserving `recalc_structural` for multi-sheet workbooks,
+    /// bottom-of-sheet shifts, small/medium workbooks, and heavy lookup/range-formula sheets.
+    pub(crate) fn prefers_full_rebuild(&self, wb: &Workbook) -> bool {
+        const BROAD_SHIFT_MIN_FORMULAS: usize = 80_000;
+        const SAMPLE_LIMIT: usize = 64;
+        const CELL_SCAN_BUDGET: usize = 16_384;
+        const HEAVY_AREA_MAX_CELLS: u64 = 64;
+
+        let total_formulas = self.graph.refs.len();
+        if total_formulas < BROAD_SHIFT_MIN_FORMULAS {
+            return false;
+        }
+        let Some(sh) = wb.sheets.get(self.sheet) else {
+            return false;
+        };
+        if !sh.has_formulas() {
+            return false;
+        }
+        let Some((_, _, max_r, max_c)) = sh.used_bounds() else {
+            return false;
+        };
+        let formula_sheets_cells: usize = wb
+            .sheets
+            .iter()
+            .filter(|s| s.has_formulas())
+            .map(sheetcore::model::Sheet::len)
+            .sum();
+        if sh.len().saturating_mul(4) < formula_sheets_cells.saturating_mul(3) {
+            return false;
+        }
+        let broad_shift = match self.op {
+            sheetcore::structural::Structural::InsertRows { at, n }
+            | sheetcore::structural::Structural::DeleteRows { at, n } => {
+                n > 0 && at.saturating_mul(2) <= max_r
+            }
+            sheetcore::structural::Structural::InsertCols { at, n }
+            | sheetcore::structural::Structural::DeleteCols { at, n } => {
+                n > 0 && at.saturating_mul(2) <= max_c
+            }
+        };
+        if !broad_shift {
+            return false;
+        }
+        let scan_rect = match self.op {
+            sheetcore::structural::Structural::InsertRows { at, n } => {
+                let start = at.saturating_add(n);
+                if start > max_r {
+                    return false;
+                }
+                (start, 0, max_r, max_c)
+            }
+            sheetcore::structural::Structural::DeleteRows { at, .. } => {
+                if at > max_r {
+                    return false;
+                }
+                (at, 0, max_r, max_c)
+            }
+            sheetcore::structural::Structural::InsertCols { at, n } => {
+                let start = at.saturating_add(n);
+                if start > max_c {
+                    return false;
+                }
+                (0, start, max_r, max_c)
+            }
+            sheetcore::structural::Structural::DeleteCols { at, .. } => {
+                if at > max_c {
+                    return false;
+                }
+                (0, at, max_r, max_c)
+            }
+        };
+        let mut sampled = 0usize;
+        let mut visited = 0usize;
+        for (pos, view) in sh.iter_rect_views(scan_rect) {
+            visited += 1;
+            if visited > CELL_SCAN_BUDGET {
+                break;
+            }
+            if view.formula().is_none() {
+                continue;
+            }
+            let old_coord = match self.op {
+                sheetcore::structural::Structural::InsertRows { at, n }
+                    if pos.row >= at.saturating_add(n) =>
+                {
+                    Some((pos.row - n, pos.col))
+                }
+                sheetcore::structural::Structural::DeleteRows { at, n } if pos.row >= at => {
+                    pos.row.checked_add(n).map(|r| (r, pos.col))
+                }
+                sheetcore::structural::Structural::InsertCols { at, n }
+                    if pos.col >= at.saturating_add(n) =>
+                {
+                    Some((pos.row, pos.col - n))
+                }
+                sheetcore::structural::Structural::DeleteCols { at, n } if pos.col >= at => {
+                    pos.col.checked_add(n).map(|c| (pos.row, c))
+                }
+                _ => None,
+            };
+            if let Some((old_r, old_c)) = old_coord
+                && let Some(refs) = self.graph.refs.get(&(self.sheet, old_r, old_c))
+            {
+                for rect in refs.as_slice() {
+                    let h = u64::from(rect.r2.saturating_sub(rect.r1)) + 1;
+                    let w = u64::from(rect.c2.saturating_sub(rect.c1)) + 1;
+                    if h.saturating_mul(w) > HEAVY_AREA_MAX_CELLS {
+                        return false;
+                    }
+                }
+                sampled += 1;
+                if sampled >= SAMPLE_LIMIT {
+                    break;
+                }
+            }
+        }
+        sampled > 0
+    }
+
     pub fn apply(&self, wb: &mut Workbook, cancel: &std::sync::atomic::AtomicBool)
         -> Option<sheetcore::formula::deps::Deps> {
+        if !self.complex && self.prefers_full_rebuild(wb) {
+            return None;
+        }
         if self.complex {
             self.graph.recalc_structural_sheets(wb, self.sheet, cancel)
         } else {
@@ -4525,6 +4654,146 @@ mod partial_calc_tests {
         assert!(
             crate::recalc_sched::workload().disposed > disposed_before,
             "disposal worker must execute background drop of first-save SaveReceipt"
+        );
+    }
+
+    #[test]
+    fn structural_calculation_prefers_full_rebuild_only_for_broad_huge_lightweight_shifts() {
+        use sheetcore::{
+            formula::deps::Deps,
+            structural::{Structural, apply_structural_wb},
+            Cell, Sheet, Value,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        // 1. Small workbook (<80k formulas): keeps `recalc_structural` incremental path.
+        let mut small = Workbook::new_blank();
+        for r in 0..200u32 {
+            small.sheets[0].set(r, 0, Cell { value: Value::Number((r + 1) as f64), formula: None });
+            small.sheets[0].set(
+                r,
+                1,
+                Cell {
+                    value: Value::Number((r + 1) as f64 * 2.0),
+                    formula: Some(format!("=A{}*2", r + 1).into()),
+                },
+            );
+        }
+        let small_deps = Arc::new(Deps::build_after_recalc(&small));
+        let op_top = Structural::InsertRows { at: 2, n: 50 };
+        apply_structural_wb(&mut small, 0, &op_top);
+        let small_calc = StructuralCalculation {
+            generation: 1,
+            sheet: 0,
+            op: op_top.clone(),
+            complex: false,
+            graph: small_deps,
+        };
+        assert!(!small_calc.prefers_full_rebuild(&small));
+        assert!(small_calc.apply(&mut small, &AtomicBool::new(false)).is_some());
+
+        // 2. Huge single-dominant-sheet workbook (>=80k lightweight row formulas):
+        //    top-half InsertRows(50) yields immediately to parallel full rebuild.
+        let mut huge = Workbook::new_blank();
+        let rows = 40_050u32;
+        for r in 0..rows {
+            huge.sheets[0].set(r, 0, Cell { value: Value::Number((r + 1) as f64), formula: None });
+            huge.sheets[0].set(
+                r,
+                1,
+                Cell {
+                    value: Value::Number((r + 1) as f64 * 2.0),
+                    formula: Some(format!("=A{}*2", r + 1).into()),
+                },
+            );
+            huge.sheets[0].set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number((r + 1) as f64 * 2.0 + 1.0),
+                    formula: Some(format!("=B{}+1", r + 1).into()),
+                },
+            );
+        }
+        let huge_deps = Arc::new(Deps::build_after_recalc(&huge));
+        assert!(huge_deps.refs.len() >= 80_000);
+
+        let mut huge_top = huge.clone();
+        apply_structural_wb(&mut huge_top, 0, &op_top);
+        let calc_top = StructuralCalculation {
+            generation: 1,
+            sheet: 0,
+            op: op_top,
+            complex: false,
+            graph: huge_deps.clone(),
+        };
+        assert!(
+            calc_top.prefers_full_rebuild(&huge_top),
+            "broad top-half shift on >=80k lightweight formulas must prefer parallel full rebuild"
+        );
+        assert!(
+            calc_top.apply(&mut huge_top, &AtomicBool::new(false)).is_none(),
+            "apply() must return None immediately so worker takes parallel full rebuild"
+        );
+
+        // 3. Bottom-of-sheet shift (at > max_r / 2): keeps `recalc_structural`.
+        let op_bot = Structural::InsertRows { at: 35_000, n: 50 };
+        let mut huge_bot = huge.clone();
+        apply_structural_wb(&mut huge_bot, 0, &op_bot);
+        let calc_bot = StructuralCalculation {
+            generation: 1,
+            sheet: 0,
+            op: op_bot,
+            complex: false,
+            graph: huge_deps.clone(),
+        };
+        assert!(
+            !calc_bot.prefers_full_rebuild(&huge_bot),
+            "bottom-half shift must preserve recalc_structural"
+        );
+
+        // 4. Multi-sheet workbook where another formula sheet holds >25% of cells: keeps `recalc_structural`.
+        let mut multi = huge_top.clone();
+        let mut other = Sheet::new("Summary");
+        for r in 0..45_000u32 {
+            other.set(r, 0, Cell { value: Value::Number(1.0), formula: Some("=1+0".into()) });
+        }
+        multi.sheets.push(other);
+        assert!(
+            !calc_top.prefers_full_rebuild(&multi),
+            "multi-sheet workbook with large untouched formula sheet must preserve recalc_structural"
+        );
+
+        // 5. Heavy range/lookup formulas in shifted rows (area > 64 cells): keeps `recalc_structural`.
+        let mut heavy = Workbook::new_blank();
+        for r in 0..rows {
+            heavy.sheets[0].set(r, 0, Cell { value: Value::Number((r + 1) as f64), formula: None });
+            let f1 = if (2..100).contains(&r) {
+                "=SUM(A$1:A$40000)".to_string()
+            } else {
+                format!("=A{}*2", r + 1)
+            };
+            heavy.sheets[0].set(r, 1, Cell { value: Value::Number(1.0), formula: Some(f1.into()) });
+            heavy.sheets[0].set(
+                r,
+                2,
+                Cell { value: Value::Number(1.0), formula: Some(format!("=B{}+1", r + 1).into()) },
+            );
+        }
+        let heavy_deps = Arc::new(Deps::build_after_recalc(&heavy));
+        let op_heavy = Structural::InsertRows { at: 2, n: 10 };
+        apply_structural_wb(&mut heavy, 0, &op_heavy);
+        let calc_heavy = StructuralCalculation {
+            generation: 1,
+            sheet: 0,
+            op: op_heavy,
+            complex: false,
+            graph: heavy_deps,
+        };
+        assert!(
+            !calc_heavy.prefers_full_rebuild(&heavy),
+            "heavy range-formula sheets must preserve recalc_structural"
         );
     }
 }
