@@ -362,16 +362,9 @@ fn parse_a1(s: &str) -> Option<(u32, u32)> {
     Some((r - 1, c - 1))
 }
 
-/// 读工作表 rels：rId → (Target, 是否外部)
-pub fn read_rels(path: &Path, sheet_part: &str) -> HashMap<String, (String, bool)> {
+fn parse_rels_xml(xml: &str) -> HashMap<String, (String, bool)> {
     let mut map = HashMap::new();
-    let Some(body) = crate::fixups::read_part(path, &rels_part(sheet_part)) else {
-        return map;
-    };
-    let Ok(xml) = crate::xlsx::patch_xml_text(&body,sheet_part) else {
-        return map;
-    };
-    if let Ok(doc) = roxmltree::Document::parse(&xml) {
+    if let Ok(doc) = roxmltree::Document::parse(xml) {
         for tag in doc.root_element().children().filter(|tag| tag.tag_name().name() == "Relationship") {
             if let (Some(id), Some(target)) = (tag.attribute("Id"), tag.attribute("Target")) {
                 map.insert(id.to_owned(), (target.to_owned(), tag.attribute("TargetMode") == Some("External")));
@@ -381,6 +374,31 @@ pub fn read_rels(path: &Path, sheet_part: &str) -> HashMap<String, (String, bool
     map
 }
 
+/// 读工作表 rels：rId → (Target, 是否外部)
+pub fn read_rels(path: &Path, sheet_part: &str) -> HashMap<String, (String, bool)> {
+    let Some(body) = crate::fixups::read_part(path, &rels_part(sheet_part)) else {
+        return HashMap::new();
+    };
+    let Ok(xml) = crate::xlsx::patch_xml_text(&body, sheet_part) else {
+        return HashMap::new();
+    };
+    parse_rels_xml(&xml)
+}
+
+pub(crate) fn read_rels_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    sheet_part: &str,
+) -> HashMap<String, (String, bool)> {
+    let rels = rels_part(sheet_part);
+    if zip.index_for_name(&rels).is_none() {
+        return HashMap::new();
+    }
+    let Ok(xml) = crate::xlsx::read_zip_text(zip, &rels) else {
+        return HashMap::new();
+    };
+    parse_rels_xml(&xml)
+}
+
 pub fn rels_part(sheet_part: &str) -> String {
     match sheet_part.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
@@ -388,11 +406,7 @@ pub fn rels_part(sheet_part: &str) -> String {
     }
 }
 
-pub(crate) fn load_sheet(path: &Path, part: &str, xml: &str) -> HashMap<(u32, u32), Hyperlink> {
-    let raw = parse_sheet(xml);
-    let rels = if raw.iter().any(|link| link.rid.is_some()) {
-        read_rels(path, part)
-    } else { HashMap::new() };
+fn resolve_links(raw: Vec<RawLink>, rels: HashMap<String, (String, bool)>) -> HashMap<(u32, u32), Hyperlink> {
     raw.into_iter().filter_map(|link| {
         let (target, external) = link.rid.as_ref().and_then(|id| rels.get(id))
             .cloned().unwrap_or_default();
@@ -402,6 +416,26 @@ pub(crate) fn load_sheet(path: &Path, part: &str, xml: &str) -> HashMap<(u32, u3
             span: link.span, attributes: link.attributes,
         }))
     }).collect()
+}
+
+pub(crate) fn load_sheet(path: &Path, part: &str, xml: &str) -> HashMap<(u32, u32), Hyperlink> {
+    let raw = parse_sheet(xml);
+    let rels = if raw.iter().any(|link| link.rid.is_some()) {
+        read_rels(path, part)
+    } else { HashMap::new() };
+    resolve_links(raw, rels)
+}
+
+pub(crate) fn load_sheet_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    part: &str,
+    xml: &str,
+) -> HashMap<(u32, u32), Hyperlink> {
+    let raw = parse_sheet(xml);
+    let rels = if raw.iter().any(|link| link.rid.is_some()) {
+        read_rels_from_zip(zip, part)
+    } else { HashMap::new() };
+    resolve_links(raw, rels)
 }
 
 /// 把模型里的链接写回工作表（只处理 dirty 的表）

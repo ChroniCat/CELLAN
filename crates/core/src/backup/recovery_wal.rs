@@ -1,0 +1,759 @@
+//! Incremental AutoRecover Write-Ahead Log (`CLNWAL01`).
+//!
+//! Stores compact, SHA-256-checksummed cell and explicit-style delta frames alongside a base
+//! `.xlsx`/`.xlsm` AutoRecover snapshot, avoiding repeated full ZIP rewrites on every checkpoint.
+//! Every frame binds to the base snapshot's exact SHA-256 digest and monotonic `wal_epoch`, so
+//! compaction and torn-tail crashes are atomic without multi-file rename hazards.
+
+use crate::model::{Cell, Value, Workbook};
+use crate::style::CellStyle;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub const WAL_MAGIC: &[u8; 8] = b"CLNWAL01";
+pub const WAL_VERSION: u32 = 1;
+pub const WAL_HEADER_LEN: usize = 96;
+pub const MAX_WAL_DELTA_OPS: usize = 8_192;
+pub const MAX_WAL_FRAMES: u32 = 32;
+pub const MAX_WAL_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_WAL_READ_BYTES: u64 = 32 * 1024 * 1024;
+
+pub fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[derive(Debug, Clone)]
+pub enum WalOp {
+    SetCell {
+        sheet_idx: u32,
+        row: u32,
+        col: u32,
+        cell: Cell,
+    },
+    ClearCell {
+        sheet_idx: u32,
+        row: u32,
+        col: u32,
+    },
+    SetCellStyle {
+        sheet_idx: u32,
+        row: u32,
+        col: u32,
+        /// `None` clears explicit cell style (style ID 0); `Some((style, quote))` interns the
+        /// exact `CellStyle` on replay so `styles.xml` pruning/renumbering can never shift IDs.
+        style: Option<(Box<CellStyle>, bool)>,
+    },
+}
+
+pub enum DeltaOutcome {
+    NoChange,
+    Delta(Vec<WalOp>),
+    FullSnapshot,
+}
+
+fn err_kind_to_u8(kind: crate::formula::ErrKind) -> u8 {
+    use crate::formula::ErrKind;
+    match kind {
+        ErrKind::Null => 0,
+        ErrKind::Div0 => 1,
+        ErrKind::Value => 2,
+        ErrKind::Ref => 3,
+        ErrKind::Name => 4,
+        ErrKind::Num => 5,
+        ErrKind::Na => 6,
+        ErrKind::Circular => 7,
+        ErrKind::Spill => 8,
+        ErrKind::Calc => 9,
+        ErrKind::Field => 10,
+    }
+}
+
+fn err_kind_from_u8(code: u8) -> Option<crate::formula::ErrKind> {
+    use crate::formula::ErrKind;
+    Some(match code {
+        0 => ErrKind::Null,
+        1 => ErrKind::Div0,
+        2 => ErrKind::Value,
+        3 => ErrKind::Ref,
+        4 => ErrKind::Name,
+        5 => ErrKind::Num,
+        6 => ErrKind::Na,
+        7 => ErrKind::Circular,
+        8 => ErrKind::Spill,
+        9 => ErrKind::Calc,
+        10 => ErrKind::Field,
+        _ => return None,
+    })
+}
+
+pub fn encode_wal_frame(
+    wal_epoch: u64,
+    saved_unix_secs: u64,
+    base_sha256: [u8; 32],
+    ops: &[WalOp],
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + ops.len() * 24);
+    payload.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+    for op in ops {
+        match op {
+            WalOp::SetCell {
+                sheet_idx,
+                row,
+                col,
+                cell,
+            } => {
+                payload.push(1);
+                payload.extend_from_slice(&sheet_idx.to_le_bytes());
+                payload.extend_from_slice(&row.to_le_bytes());
+                payload.extend_from_slice(&col.to_le_bytes());
+                match &cell.value {
+                    Value::Empty => payload.push(0),
+                    Value::Number(n) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&n.to_bits().to_le_bytes());
+                    }
+                    Value::Text(t) => {
+                        let bytes = t.as_bytes();
+                        payload.push(2);
+                        payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                        payload.extend_from_slice(bytes);
+                    }
+                    Value::Bool(b) => {
+                        payload.push(3);
+                        payload.push(u8::from(*b));
+                    }
+                    Value::Error(e) => {
+                        payload.push(4);
+                        payload.push(err_kind_to_u8(*e));
+                    }
+                }
+                if let Some(formula) = cell.formula.as_deref() {
+                    let bytes = formula.as_bytes();
+                    payload.push(1);
+                    payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(bytes);
+                } else {
+                    payload.push(0);
+                }
+            }
+            WalOp::ClearCell {
+                sheet_idx,
+                row,
+                col,
+            } => {
+                payload.push(2);
+                payload.extend_from_slice(&sheet_idx.to_le_bytes());
+                payload.extend_from_slice(&row.to_le_bytes());
+                payload.extend_from_slice(&col.to_le_bytes());
+            }
+            WalOp::SetCellStyle {
+                sheet_idx,
+                row,
+                col,
+                style,
+            } => {
+                payload.push(3);
+                payload.extend_from_slice(&sheet_idx.to_le_bytes());
+                payload.extend_from_slice(&row.to_le_bytes());
+                payload.extend_from_slice(&col.to_le_bytes());
+                if let Some((cell_style, quote)) = style {
+                    let json = serde_json::to_vec(cell_style.as_ref()).unwrap_or_default();
+                    payload.push(1);
+                    payload.push(u8::from(*quote));
+                    payload.extend_from_slice(&(json.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(&json);
+                } else {
+                    payload.push(0);
+                }
+            }
+        }
+    }
+    let mut header = Vec::with_capacity(WAL_HEADER_LEN);
+    header.extend_from_slice(WAL_MAGIC);
+    header.extend_from_slice(&WAL_VERSION.to_le_bytes());
+    header.extend_from_slice(&wal_epoch.to_le_bytes());
+    header.extend_from_slice(&saved_unix_secs.to_le_bytes());
+    header.extend_from_slice(&base_sha256);
+    header.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    debug_assert_eq!(header.len(), 64);
+
+    let mut hasher = Sha256::new();
+    hasher.update(&header);
+    hasher.update(&payload);
+    let digest: [u8; 32] = hasher.finalize().into();
+
+    let mut frame = Vec::with_capacity(WAL_HEADER_LEN + payload.len());
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(&digest);
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+fn decode_wal_payload(payload: &[u8]) -> Option<Vec<WalOp>> {
+    let mut pos = 0usize;
+    let take_bytes = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = payload.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+    let take_u8 = |pos: &mut usize| -> Option<u8> {
+        let b = *payload.get(*pos)?;
+        *pos += 1;
+        Some(b)
+    };
+    let take_u32 = |pos: &mut usize| -> Option<u32> {
+        let b: [u8; 4] = take_bytes(pos, 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(b))
+    };
+    let take_u64 = |pos: &mut usize| -> Option<u64> {
+        let b: [u8; 8] = take_bytes(pos, 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(b))
+    };
+
+    let op_count = take_u32(&mut pos)? as usize;
+    if op_count > MAX_WAL_DELTA_OPS * 2 {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(op_count.min(1024));
+    for _ in 0..op_count {
+        let tag = take_u8(&mut pos)?;
+        let sheet_idx = take_u32(&mut pos)?;
+        let row = take_u32(&mut pos)?;
+        let col = take_u32(&mut pos)?;
+        if row >= crate::sync::MAX_ROWS || col >= crate::sync::MAX_COLS {
+            return None;
+        }
+        match tag {
+            1 => {
+                let value = match take_u8(&mut pos)? {
+                    0 => Value::Empty,
+                    1 => Value::Number(f64::from_bits(take_u64(&mut pos)?)),
+                    2 => {
+                        let len = take_u32(&mut pos)? as usize;
+                        let s = std::str::from_utf8(take_bytes(&mut pos, len)?).ok()?;
+                        Value::Text(s.into())
+                    }
+                    3 => Value::Bool(match take_u8(&mut pos)? {
+                        0 => false,
+                        1 => true,
+                        _ => return None,
+                    }),
+                    4 => Value::Error(err_kind_from_u8(take_u8(&mut pos)?)?),
+                    _ => return None,
+                };
+                let formula = match take_u8(&mut pos)? {
+                    0 => None,
+                    1 => {
+                        let len = take_u32(&mut pos)? as usize;
+                        let s = std::str::from_utf8(take_bytes(&mut pos, len)?).ok()?;
+                        Some(std::sync::Arc::<str>::from(s))
+                    }
+                    _ => return None,
+                };
+                ops.push(WalOp::SetCell {
+                    sheet_idx,
+                    row,
+                    col,
+                    cell: Cell { value, formula },
+                });
+            }
+            2 => ops.push(WalOp::ClearCell {
+                sheet_idx,
+                row,
+                col,
+            }),
+            3 => {
+                let style = match take_u8(&mut pos)? {
+                    0 => None,
+                    1 => {
+                        let quote = match take_u8(&mut pos)? {
+                            0 => false,
+                            1 => true,
+                            _ => return None,
+                        };
+                        let len = take_u32(&mut pos)? as usize;
+                        let json = take_bytes(&mut pos, len)?;
+                        let parsed: CellStyle = serde_json::from_slice(json).ok()?;
+                        Some((Box::new(parsed), quote))
+                    }
+                    _ => return None,
+                };
+                ops.push(WalOp::SetCellStyle {
+                    sheet_idx,
+                    row,
+                    col,
+                    style,
+                });
+            }
+            _ => return None,
+        }
+    }
+    (pos == payload.len()).then_some(ops)
+}
+
+struct ParsedWalFrame<'a> {
+    wal_epoch: u64,
+    saved_unix_secs: u64,
+    base_sha256: [u8; 32],
+    payload: &'a [u8],
+    next_offset: usize,
+}
+
+fn parse_wal_frame_at(data: &[u8], offset: usize) -> Option<ParsedWalFrame<'_>> {
+    let header_end = offset.checked_add(WAL_HEADER_LEN)?;
+    if header_end > data.len() {
+        return None;
+    }
+    let hdr = &data[offset..header_end];
+    if &hdr[0..8] != WAL_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
+    if version != WAL_VERSION {
+        return None;
+    }
+    let wal_epoch = u64::from_le_bytes(hdr[12..20].try_into().ok()?);
+    let saved_unix_secs = u64::from_le_bytes(hdr[20..28].try_into().ok()?);
+    let base_sha256: [u8; 32] = hdr[28..60].try_into().ok()?;
+    let payload_len = u32::from_le_bytes(hdr[60..64].try_into().ok()?) as usize;
+    let expected_digest: [u8; 32] = hdr[64..96].try_into().ok()?;
+
+    let payload_end = header_end.checked_add(payload_len)?;
+    if payload_end > data.len() {
+        return None;
+    }
+    let payload = &data[header_end..payload_end];
+    let mut hasher = Sha256::new();
+    hasher.update(&hdr[0..64]);
+    hasher.update(payload);
+    let actual_digest: [u8; 32] = hasher.finalize().into();
+    if actual_digest != expected_digest {
+        return None;
+    }
+    Some(ParsedWalFrame {
+        wal_epoch,
+        saved_unix_secs,
+        base_sha256,
+        payload,
+        next_offset: payload_end,
+    })
+}
+
+fn audit_unchanged(
+    prev: &crate::audit::WorkbookAudit,
+    cur: &crate::audit::WorkbookAudit,
+) -> bool {
+    if prev.strip_on_save != cur.strip_on_save
+        || prev.stripped_marker != cur.stripped_marker
+        || prev.parse_error != cur.parse_error
+    {
+        return false;
+    }
+    match (&prev.log, &cur.log) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a == b,
+        _ => false,
+    }
+}
+
+fn workbook_wal_eligible(prev: &Workbook, cur: &Workbook) -> bool {
+    // Never write plaintext WAL frames for encrypted or digitally signed workbooks.
+    if prev.encryption.is_some()
+        || cur.encryption.is_some()
+        || prev.source_encryption.is_some()
+        || cur.source_encryption.is_some()
+        || prev.document_signature_source.is_some()
+        || cur.document_signature_source.is_some()
+    {
+        return false;
+    }
+    // Style table must either be untouched or append-only (no in-place mutation of prior style IDs).
+    let styles_append_only =
+        prev.styles.ptr_eq(&cur.styles) || cur.styles.unchanged_prefix_len(&prev.styles) == prev.styles.len();
+    if !styles_append_only
+        || prev.coord_epoch() != cur.coord_epoch()
+        || prev.sheets.len() != cur.sheets.len()
+        || prev.has_vba != cur.has_vba
+        || prev.load_incomplete != cur.load_incomplete
+        || prev.date_system != cur.date_system
+        || prev.compatibility_version != cur.compatibility_version
+        || prev.precision_as_displayed != cur.precision_as_displayed
+        || prev.calc_manual != cur.calc_manual
+        || prev.calc_iterate != cur.calc_iterate
+        || prev.calc_max_iterations != cur.calc_max_iterations
+        || prev.calc_max_change.to_bits() != cur.calc_max_change.to_bits()
+        || prev.names_dirty != cur.names_dirty
+        || prev.names != cur.names
+        || prev.hidden_names != cur.hidden_names
+        || prev.protection_dirty != cur.protection_dirty
+        || prev.protection != cur.protection
+        || prev.file_sharing != cur.file_sharing
+        || prev.sources != cur.sources
+        || prev.links_removed != cur.links_removed
+        || prev.links != cur.links
+        || prev.pivot_shifts != cur.pivot_shifts
+        || prev.pivots != cur.pivots
+        || prev.pivots_removed_parts != cur.pivots_removed_parts
+        || prev.pivot_calc_fields != cur.pivot_calc_fields
+        || prev.chart_edits != cur.chart_edits
+        || prev.cell_image_catalog != cur.cell_image_catalog
+        || prev.retired_cell_images != cur.retired_cell_images
+        || prev.biff8_row_ops != cur.biff8_row_ops
+        || prev.draft_title != cur.draft_title
+        || !audit_unchanged(&prev.audit, &cur.audit)
+    {
+        return false;
+    }
+    prev.sheets.iter().zip(&cur.sheets).all(|(p, c)| {
+        p.identity == c.identity
+            && p.name == c.name
+            && p.coordinate_revision() == c.coordinate_revision()
+            && p.merges.revision() == c.merges.revision()
+            && p.spilled == c.spilled
+            && p.spill_shapes == c.spill_shapes
+            && p.arrays == c.arrays
+            && p.dynamic_formula_declarations() == c.dynamic_formula_declarations()
+            && p.tables == c.tables
+            && p.pictures == c.pictures
+            && p.textboxes == c.textboxes
+            && p.display_shapes == c.display_shapes
+            && p.foreign_anchors == c.foreign_anchors
+            && p.cols == c.cols
+            && p.rows == c.rows
+            && p.col_styles == c.col_styles
+            && p.row_styles == c.row_styles
+            && p.cf == c.cf
+            && p.dv == c.dv
+            && p.notes == c.notes
+            && p.threads == c.threads
+            && p.freeze == c.freeze
+            && p.filter == c.filter
+            && p.hidden_rows == c.hidden_rows
+            && p.hidden_rows_user == c.hidden_rows_user
+            && p.hidden_cols == c.hidden_cols
+            && p.scenarios == c.scenarios
+            && p.scenario_settings == c.scenario_settings
+            && p.ignored_errors == c.ignored_errors
+            && p.outline_summary_below == c.outline_summary_below
+            && p.outline_summary_right == c.outline_summary_right
+            && p.outline_symbols == c.outline_symbols
+            && p.row_levels == c.row_levels
+            && p.col_levels == c.col_levels
+            && p.page == c.page
+            && p.charts == c.charts
+            && p.deleted_charts == c.deleted_charts
+            && p.tab_color == c.tab_color
+            && p.protection == c.protection
+            && p.protected_ranges == c.protected_ranges
+            && p.rich == c.rich
+            && p.hyperlinks == c.hyperlinks
+            && p.sparklines == c.sparklines
+            && p.hidden == c.hidden
+            && p.very_hidden == c.very_hidden
+            && p.zoom_scale == c.zoom_scale
+            && p.show_gridlines == c.show_gridlines
+            && p.show_headings == c.show_headings
+    })
+}
+
+pub fn compute_wal_delta(prev: &Workbook, cur: &Workbook) -> DeltaOutcome {
+    if !workbook_wal_eligible(prev, cur) {
+        return DeltaOutcome::FullSnapshot;
+    }
+    const PAGE_ROWS: u32 = 256;
+    let max_col = crate::sync::MAX_COLS - 1;
+    let mut ops: Vec<WalOp> = Vec::new();
+    for (si, (p, c)) in prev.sheets.iter().zip(&cur.sheets).enumerate() {
+        let si_u32 = si as u32;
+        if p.cell_version() != c.cell_version() {
+            let max_row = match (p.used_bounds(), c.used_bounds()) {
+                (Some(a), Some(b)) => Some(a.2.max(b.2)),
+                (Some(a), None) => Some(a.2),
+                (None, Some(b)) => Some(b.2),
+                (None, None) => None,
+            };
+            if let Some(max_row) = max_row {
+                let max_page = max_row / PAGE_ROWS;
+                for page_idx in 0..=max_page {
+                    if p.same_page(c, page_idx) {
+                        continue;
+                    }
+                    let r1 = page_idx * PAGE_ROWS;
+                    let r2 = r1
+                        .saturating_add(PAGE_ROWS - 1)
+                        .min(crate::sync::MAX_ROWS - 1);
+                    let rect = (r1, 0, r2, max_col);
+                    let mut pi = p.iter_rect_views(rect).peekable();
+                    let mut ci = c.iter_rect_views(rect).peekable();
+                    loop {
+                        match (pi.peek(), ci.peek()) {
+                            (None, None) => break,
+                            (Some(&(pk, _)), None) => {
+                                pi.next();
+                                ops.push(WalOp::ClearCell {
+                                    sheet_idx: si_u32,
+                                    row: pk.row,
+                                    col: pk.col,
+                                });
+                            }
+                            (None, Some(&(ck, cv))) => {
+                                ci.next();
+                                ops.push(WalOp::SetCell {
+                                    sheet_idx: si_u32,
+                                    row: ck.row,
+                                    col: ck.col,
+                                    cell: cv.to_cell(),
+                                });
+                            }
+                            (Some(&(pk, pv)), Some(&(ck, cv))) => {
+                                match (pk.row, pk.col).cmp(&(ck.row, ck.col)) {
+                                    std::cmp::Ordering::Less => {
+                                        pi.next();
+                                        ops.push(WalOp::ClearCell {
+                                            sheet_idx: si_u32,
+                                            row: pk.row,
+                                            col: pk.col,
+                                        });
+                                    }
+                                    std::cmp::Ordering::Greater => {
+                                        ci.next();
+                                        ops.push(WalOp::SetCell {
+                                            sheet_idx: si_u32,
+                                            row: ck.row,
+                                            col: ck.col,
+                                            cell: cv.to_cell(),
+                                        });
+                                    }
+                                    std::cmp::Ordering::Equal => {
+                                        pi.next();
+                                        ci.next();
+                                        if !pv.same_cell(&cv) {
+                                            ops.push(WalOp::SetCell {
+                                                sheet_idx: si_u32,
+                                                row: ck.row,
+                                                col: ck.col,
+                                                cell: cv.to_cell(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if ops.len() > MAX_WAL_DELTA_OPS {
+                            return DeltaOutcome::FullSnapshot;
+                        }
+                    }
+                }
+            }
+        }
+        if p.styles.version() != c.styles.version() {
+            // Bound explicit style diff work; massive style maps fall back cleanly to compaction.
+            if p.styles.len().max(c.styles.len()) > 16_384 {
+                return DeltaOutcome::FullSnapshot;
+            }
+            let style_op = |id: u16| -> Option<Option<(Box<CellStyle>, bool)>> {
+                if id == 0 {
+                    return Some(None);
+                }
+                let theme = cur.styles.theme_of(id);
+                if theme.font.is_some()
+                    || theme.fill.is_some()
+                    || cur.styles.pattern_of(id).is_some()
+                {
+                    return None;
+                }
+                Some(Some((
+                    Box::new(cur.styles.get(id).clone()),
+                    cur.styles.quote_of(id),
+                )))
+            };
+            for (k, &old_id) in p.styles.iter() {
+                let new_id = c.styles.get(&k).copied().unwrap_or(0);
+                if old_id != new_id {
+                    let Some(style) = style_op(new_id) else {
+                        return DeltaOutcome::FullSnapshot;
+                    };
+                    ops.push(WalOp::SetCellStyle {
+                        sheet_idx: si_u32,
+                        row: k.row,
+                        col: k.col,
+                        style,
+                    });
+                    if ops.len() > MAX_WAL_DELTA_OPS {
+                        return DeltaOutcome::FullSnapshot;
+                    }
+                }
+            }
+            for (k, &new_id) in c.styles.iter() {
+                if p.styles.get(&k).is_none() && new_id != 0 {
+                    let Some(style) = style_op(new_id) else {
+                        return DeltaOutcome::FullSnapshot;
+                    };
+                    ops.push(WalOp::SetCellStyle {
+                        sheet_idx: si_u32,
+                        row: k.row,
+                        col: k.col,
+                        style,
+                    });
+                    if ops.len() > MAX_WAL_DELTA_OPS {
+                        return DeltaOutcome::FullSnapshot;
+                    }
+                }
+            }
+        }
+    }
+    if ops.is_empty() {
+        DeltaOutcome::NoChange
+    } else {
+        DeltaOutcome::Delta(ops)
+    }
+}
+
+pub fn append_wal_frame(wal_path: &Path, frame: &[u8], fresh: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    if fresh {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let mut file = opts.open(wal_path)?;
+    file.write_all(frame)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Replay all valid, checksum-verified WAL frames matching `base_path` (and optional
+/// `expected_epoch`) onto an owned `Workbook`. A torn or corrupted tail frame is gracefully
+/// ignored without corrupting prior committed frames.
+pub fn replay_wal_onto_workbook(
+    base_path: &Path,
+    wal_path: &Path,
+    expected_epoch: Option<u64>,
+    mut wb: Workbook,
+) -> anyhow::Result<(Workbook, usize)> {
+    let meta = match std::fs::metadata(wal_path) {
+        Ok(m) if m.is_file() => m,
+        _ => return Ok((wb, 0)),
+    };
+    if meta.len() == 0 || meta.len() > MAX_WAL_READ_BYTES {
+        return Ok((wb, 0));
+    }
+    let data = std::fs::read(wal_path)?;
+    let actual_base_sha256 = sha256_file(base_path)?;
+    let mut offset = 0usize;
+    let mut applied = 0usize;
+    let mut active_epoch: Option<u64> = expected_epoch;
+    while offset < data.len() {
+        let Some(frame) = parse_wal_frame_at(&data, offset) else {
+            break;
+        };
+        if frame.base_sha256 != actual_base_sha256 {
+            break;
+        }
+        if let Some(ep) = active_epoch
+            && frame.wal_epoch != ep
+        {
+            break;
+        }
+        let Some(ops) = decode_wal_payload(frame.payload) else {
+            break;
+        };
+        if ops.iter().any(|op| match op {
+            WalOp::SetCell { sheet_idx, .. }
+            | WalOp::ClearCell { sheet_idx, .. }
+            | WalOp::SetCellStyle { sheet_idx, .. } => (*sheet_idx as usize) >= wb.sheets.len(),
+        }) {
+            break;
+        }
+        if active_epoch.is_none() {
+            active_epoch = Some(frame.wal_epoch);
+        }
+        for op in ops {
+            match op {
+                WalOp::SetCell {
+                    sheet_idx,
+                    row,
+                    col,
+                    cell,
+                } => {
+                    wb.sheets[sheet_idx as usize].set(row, col, cell);
+                }
+                WalOp::ClearCell {
+                    sheet_idx,
+                    row,
+                    col,
+                } => {
+                    wb.sheets[sheet_idx as usize].remove(row, col);
+                }
+                WalOp::SetCellStyle {
+                    sheet_idx,
+                    row,
+                    col,
+                    style,
+                } => {
+                    let style_id = match style {
+                        None => 0,
+                        Some((cell_style, quote)) => {
+                            wb.styles.intern_with_quote(*cell_style, quote)
+                        }
+                    };
+                    wb.sheets[sheet_idx as usize].set_style(row, col, style_id);
+                }
+            }
+        }
+        applied += 1;
+        offset = frame.next_offset;
+    }
+    Ok((wb, applied))
+}
+
+pub fn latest_valid_wal_timestamp(
+    base_path: &Path,
+    wal_path: &Path,
+    expected_epoch: Option<u64>,
+) -> Option<u64> {
+    let meta = std::fs::metadata(wal_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WAL_READ_BYTES {
+        return None;
+    }
+    let base_sha256 = sha256_file(base_path).ok()?;
+    let data = std::fs::read(wal_path).ok()?;
+    let mut offset = 0usize;
+    let mut latest: Option<u64> = None;
+    let mut active_epoch = expected_epoch;
+    while offset < data.len() {
+        let Some(frame) = parse_wal_frame_at(&data, offset) else {
+            break;
+        };
+        if frame.base_sha256 != base_sha256 {
+            break;
+        }
+        if let Some(ep) = active_epoch
+            && frame.wal_epoch != ep
+        {
+            break;
+        }
+        if active_epoch.is_none() {
+            active_epoch = Some(frame.wal_epoch);
+        }
+        latest = Some(latest.map_or(frame.saved_unix_secs, |prev| {
+            prev.max(frame.saved_unix_secs)
+        }));
+        offset = frame.next_offset;
+    }
+    latest
+}

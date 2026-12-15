@@ -3,10 +3,11 @@ use super::{alloc_global, cf_html, wide};
 use std::cell::RefCell;
 use std::ptr::null_mut;
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU8, Ordering},
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU8, AtomicU32, Ordering},
 };
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{DataExchange::*, LibraryLoader::GetModuleHandleW},
@@ -19,12 +20,30 @@ pub fn is_full_columns((first_row, _, last_row, _): (u32, u32, u32, u32)) -> boo
     first_row == 0 && last_row == sheetcore::sync::MAX_ROWS - 1
 }
 
+/// Total wall-clock budget for persisting delayed clipboard formats after GUI exit
+/// (well below `update.rs`'s 5,000 ms `WaitForSingleObject` restart timeout).
+pub(crate) const EXIT_PERSIST_BUDGET: Duration = Duration::from_millis(1_200);
+/// Maximum time to retry `OpenClipboard` on GUI exit when another process holds the clipboard lock.
+const EXIT_OPEN_RETRY_BUDGET: Duration = Duration::from_millis(450);
+const EXIT_RETRY_INTERVAL_MS: u32 = 30;
+/// Skip heavy XMLSS/TSV serialization on GUI exit when the copied range exceeds these bounds.
+pub(crate) const MAX_EXIT_PERSIST_OCCUPIED_CELLS: usize = 50_000;
+const MAX_EXIT_PERSIST_TEXT_AREA: u64 = 100_000;
+
+struct RawSnapshot {
+    source: sheetcore::Sheet,
+    styles: sheetcore::style::StyleTable,
+    date_system: sheetcore::model::DateSystem,
+}
+
 pub struct Range {
-    book: sheetcore::Workbook,
+    raw: Mutex<Option<RawSnapshot>>,
+    book: OnceLock<sheetcore::Workbook>,
     rect: (u32, u32, u32, u32),
     visible_rows: Option<Vec<u32>>,
     source_used_bounds: Option<(u32, u32, u32, u32)>,
-    cells: std::sync::OnceLock<Matrix>,
+    source_has_formulas: bool,
+    cells: OnceLock<Matrix>,
 }
 
 /// Returns `true` when `rect` already covers every occupied cell, style and metadata item in
@@ -69,12 +88,11 @@ fn rect_covers_sheet(source: &sheetcore::Sheet, (r1, c1, r2, c2): (u32, u32, u32
 /// when filtered) so closing a large workbook does not pin uncopied rows/columns in Win32 TLS.
 /// Keeps CoW page sharing inside the copied rectangle while dropping exterior slabs & metadata.
 fn cropped_clipboard_sheet(
-    source: &sheetcore::Sheet,
+    mut snap: sheetcore::Sheet,
     rect: (u32, u32, u32, u32),
     visible_rows: Option<&[u32]>,
 ) -> sheetcore::Sheet {
-    let mut snap = source.clipboard_snapshot();
-    if visible_rows.is_none() && rect_covers_sheet(source, rect) {
+    if visible_rows.is_none() && rect_covers_sheet(&snap, rect) {
         return snap;
     }
     let (r1, c1, r2, c2) = rect;
@@ -124,39 +142,41 @@ fn cropped_clipboard_sheet(
     let row_in_scope = |r: u32| -> bool {
         r >= r1 && r <= r2 && vis_set.as_ref().is_none_or(|s| s.contains(&r))
     };
-    snap.col_styles = source
-        .col_styles
-        .iter()
-        .filter(|&(&col, _)| col >= c1 && col <= c2)
-        .map(|(&col, &sid)| (col, sid))
-        .collect();
-    snap.row_styles = source
-        .row_styles
-        .iter()
-        .filter(|&(&row, _)| row_in_scope(row))
-        .map(|(&row, &sid)| (row, sid))
-        .collect();
-    let mut merges = sheetcore::merges::Merges::default();
-    for &m @ (a, b, c, d) in &source.merges {
-        if a <= r2 && b <= c2 && c >= r1 && d >= c1 {
-            merges.push(m);
-        }
+    if !snap.col_styles.is_empty() {
+        snap.col_styles = snap
+            .col_styles
+            .iter()
+            .filter(|&(&col, _)| col >= c1 && col <= c2)
+            .map(|(&col, &sid)| (col, sid))
+            .collect();
     }
-    snap.merges = merges;
-    snap.rich = if source.rich.is_empty() {
-        Default::default()
-    } else {
-        source
+    if !snap.row_styles.is_empty() {
+        snap.row_styles = snap
+            .row_styles
+            .iter()
+            .filter(|&(&row, _)| row_in_scope(row))
+            .map(|(&row, &sid)| (row, sid))
+            .collect();
+    }
+    if !snap.merges.is_empty() {
+        let mut merges = sheetcore::merges::Merges::default();
+        for &m @ (a, b, c, d) in &snap.merges {
+            if a <= r2 && b <= c2 && c >= r1 && d >= c1 {
+                merges.push(m);
+            }
+        }
+        snap.merges = merges;
+    }
+    if !snap.rich.is_empty() {
+        snap.rich = snap
             .rich
             .iter()
             .filter(|&(&(r, c), _)| row_in_scope(r) && c >= c1 && c <= c2)
             .map(|(&pos, runs)| (pos, runs.clone()))
-            .collect()
-    };
-    snap.hyperlinks = if source.hyperlinks.is_empty() {
-        Default::default()
-    } else {
-        source
+            .collect();
+    }
+    if !snap.hyperlinks.is_empty() {
+        snap.hyperlinks = snap
             .hyperlinks
             .iter()
             .filter(|&(&pos, link)| {
@@ -164,8 +184,8 @@ fn cropped_clipboard_sheet(
                 a <= r2 && b <= c2 && c >= r1 && d >= c1
             })
             .map(|(&pos, link)| (pos, link.clone()))
-            .collect()
-    };
+            .collect();
+    }
     snap
 }
 
@@ -189,17 +209,21 @@ impl Range {
         rect: (u32, u32, u32, u32),
         visible_rows: Option<Vec<u32>>,
     ) -> Self {
-        let mut book = sheetcore::Workbook::new_blank();
         let source = wb.sheet(si);
         let source_used_bounds = source.used_bounds();
-        book.sheets[0] = cropped_clipboard_sheet(source, rect, visible_rows.as_deref());
-        book.styles = wb.styles.clone();
-        book.date_system = wb.date_system;
+        let source_has_formulas = source.has_formulas();
+        let raw = RawSnapshot {
+            source: source.clipboard_snapshot(),
+            styles: wb.styles.clone(),
+            date_system: wb.date_system,
+        };
         Self {
-            book,
+            raw: Mutex::new(Some(raw)),
+            book: OnceLock::new(),
             rect,
             visible_rows,
             source_used_bounds,
+            source_has_formulas,
             cells: Default::default(),
         }
     }
@@ -212,8 +236,31 @@ impl Range {
         self.visible_rows.as_deref()
     }
 
+    /// Returns whether the raw CoW snapshot has already been cropped to `self.rect`.
+    pub fn is_cropped(&self) -> bool {
+        self.book.get().is_some()
+    }
+
+    /// Crop the raw CoW snapshot to `self.rect` if not already cropped, dropping exterior pages.
+    pub fn ensure_cropped(&self) {
+        let _ = self.book();
+    }
+
     pub fn book(&self) -> &sheetcore::Workbook {
-        &self.book
+        self.book.get_or_init(|| {
+            let raw = self
+                .raw
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("clipboard snapshot must only be cropped once");
+            let mut book = sheetcore::Workbook::new_blank();
+            book.sheets[0] =
+                cropped_clipboard_sheet(raw.source, self.rect, self.visible_rows.as_deref());
+            book.styles = raw.styles;
+            book.date_system = raw.date_system;
+            book
+        })
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -225,23 +272,174 @@ impl Range {
         (rows, c2 - c1 + 1)
     }
 
-    pub fn xmlss(&self) -> Option<String> {
-        if let Some(rows) = &self.visible_rows {
-            Some(super::selection_xmlss_filtered(&self.book, 0, self.rect, rows))
-        } else if is_full_columns(self.rect) {
-            super::sparse_column_xmlss(&self.book, 0, self.rect)
+    /// O(1) eligibility check for offering `"HTML Format"` on the delayed clipboard.
+    /// Oversized selections and unfiltered full columns omit HTML so Win+V / RDP / exit
+    /// persistence never trigger a dense multi-hundred-MB HTML expansion or 500k formula scan.
+    pub fn allows_html(&self) -> bool {
+        if !self.is_filtered() && is_full_columns(self.rect) {
+            return false;
+        }
+        let (rows, cols) = self.dimensions();
+        u64::from(rows).saturating_mul(u64::from(cols))
+            <= super::MAX_CLIPBOARD_HTML_EXPORT_CELLS as u64
+    }
+
+    /// Check whether any copied cell in scope carries a formula, short-circuiting in O(1)
+    /// when the source sheet has no formulas, and scanning the uncropped CoW snapshot without
+    /// forcing `cropped_clipboard_sheet` on the critical Ctrl+C handshake path.
+    pub fn has_formula_in_scope(&self) -> bool {
+        if !self.source_has_formulas {
+            return false;
+        }
+        let scan = |sh: &sheetcore::Sheet| -> bool {
+            match &self.visible_rows {
+                Some(rows) => {
+                    let vis: std::collections::HashSet<u32> = rows.iter().copied().collect();
+                    sh.iter_rect_views(self.rect)
+                        .any(|(k, view)| view.formula().is_some() && vis.contains(&k.row))
+                }
+                None => sh
+                    .iter_rect_views(self.rect)
+                    .any(|(_, view)| view.formula().is_some()),
+            }
+        };
+        if let Some(book) = self.book.get() {
+            return scan(book.sheet(0));
+        }
+        let guard = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = guard.as_ref() {
+            return scan(&raw.source);
+        }
+        drop(guard);
+        scan(self.book().sheet(0))
+    }
+
+    fn exceeds_exit_persist_cap(&self) -> bool {
+        if let Some(book) = self.book.get() {
+            let sh = book.sheet(0);
+            return sh.len() > MAX_EXIT_PERSIST_OCCUPIED_CELLS
+                || sh.styles.len() > MAX_EXIT_PERSIST_OCCUPIED_CELLS;
+        }
+        let (rows, cols) = self.dimensions();
+        let rect_area = u64::from(rows).saturating_mul(u64::from(cols));
+        if rect_area <= MAX_EXIT_PERSIST_OCCUPIED_CELLS as u64 {
+            return false;
+        }
+        let guard = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = guard.as_ref() {
+            if raw.source.len() <= MAX_EXIT_PERSIST_OCCUPIED_CELLS
+                && raw.source.styles.len() <= MAX_EXIT_PERSIST_OCCUPIED_CELLS
+            {
+                return false;
+            }
+            let cells_over = raw
+                .source
+                .iter_rect_views(self.rect)
+                .take(MAX_EXIT_PERSIST_OCCUPIED_CELLS + 1)
+                .count()
+                > MAX_EXIT_PERSIST_OCCUPIED_CELLS;
+            if cells_over {
+                return true;
+            }
+            let styles_over = raw
+                .source
+                .styles
+                .iter_rect(self.rect)
+                .take(MAX_EXIT_PERSIST_OCCUPIED_CELLS + 1)
+                .count()
+                > MAX_EXIT_PERSIST_OCCUPIED_CELLS;
+            return styles_over;
+        }
+        drop(guard);
+        let sh = self.book().sheet(0);
+        sh.len() > MAX_EXIT_PERSIST_OCCUPIED_CELLS
+            || sh.styles.len() > MAX_EXIT_PERSIST_OCCUPIED_CELLS
+    }
+
+    fn trimmed_text_area(&self) -> u64 {
+        let (r1, c1, r2, c2) = self.rect;
+        let area = match &self.visible_rows {
+            Some(rows) => (rows.len() as u64).saturating_mul(u64::from(c2 - c1 + 1)),
+            None => u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1)),
+        };
+        if area <= 4_096 && r2 < 1_000_000 && c2 < 16_000 {
+            return area;
+        }
+        let sh = self.book().sheet(0);
+        let Some((_, _, ur2, uc2)) = self.source_used_bounds.or_else(|| sh.used_bounds()) else {
+            return 0;
+        };
+        let er = r2.min(ur2);
+        let ec = c2.min(uc2);
+        if er < r1 || ec < c1 {
+            return 0;
+        }
+        let eff_r2 = if self.visible_rows.is_none() && (er - r1) >= 256 && (ec - c1) <= 64 {
+            let mut tight_r: Option<u32> = None;
+            for col in c1..=ec {
+                let hit = if sh.get(er, col).is_some() {
+                    Some(er)
+                } else {
+                    sh.next_occupied_in_col(col, er, false).filter(|&r| r >= r1)
+                };
+                if let Some(r) = hit {
+                    tight_r = Some(tight_r.map_or(r, |m| m.max(r)));
+                }
+            }
+            match tight_r {
+                Some(tr) => tr,
+                None => return 0,
+            }
         } else {
-            Some(super::selection_xmlss(&self.book, 0, self.rect))
+            er
+        };
+        let eff_rows = match &self.visible_rows {
+            Some(rows) => rows
+                .iter()
+                .rposition(|&r| r <= eff_r2)
+                .map_or(0u64, |idx| (idx + 1) as u64),
+            None => u64::from(eff_r2 - r1 + 1),
+        };
+        eff_rows.saturating_mul(u64::from(ec - c1 + 1))
+    }
+
+    pub(crate) fn should_persist_format_on_exit(&self, format: u32, xml: u32, html: u32) -> bool {
+        if self.exceeds_exit_persist_cap() {
+            return false;
+        }
+        if format == html {
+            return self.allows_html();
+        }
+        if format == xml {
+            return true;
+        }
+        // CF_UNICODETEXT
+        self.trimmed_text_area() <= MAX_EXIT_PERSIST_TEXT_AREA
+    }
+
+    pub fn xmlss(&self) -> Option<String> {
+        let book = self.book();
+        if let Some(rows) = &self.visible_rows {
+            Some(super::selection_xmlss_filtered(book, 0, self.rect, rows))
+        } else if is_full_columns(self.rect) {
+            super::sparse_column_xmlss(book, 0, self.rect)
+        } else {
+            Some(super::selection_xmlss(book, 0, self.rect))
         }
     }
 
     pub fn html(&self) -> String {
-        crate::SheetApp::clipboard_html_filtered(&self.book, 0, self.rect, self.visible_rows.as_deref())
+        crate::SheetApp::clipboard_html_filtered(
+            self.book(),
+            0,
+            self.rect,
+            self.visible_rows.as_deref(),
+        )
     }
 
     pub fn matches_cut_source(&self, live: &sheetcore::model::Sheet) -> bool {
         use std::collections::HashSet;
-        let source = self.book.sheet(0);
+        let source = self.book().sheet(0);
         if source.identity != live.identity {
             return false;
         }
@@ -353,7 +551,7 @@ impl Range {
     /// full columns into 1,048,576 per-cell entries.
     pub fn col_styles(&self) -> Vec<(u32, u16)> {
         let (_, c1, _, c2) = self.rect;
-        let sh = self.book.sheet(0);
+        let sh = self.book().sheet(0);
         let mut out: Vec<(u32, u16)> = sh
             .col_styles
             .iter()
@@ -383,7 +581,7 @@ impl Range {
         use std::collections::HashMap;
         const OVER_LIMIT_ERR: &str = "粘贴内容过大（实际非空或带格式单元格超过 50 万个）";
         let (r1, c1, r2, c2) = self.rect;
-        let sh = self.book.sheet(0);
+        let sh = self.book().sheet(0);
         let vis_map: Option<HashMap<u32, u32>> = self.visible_rows.as_ref().map(|rows| {
             rows.iter()
                 .enumerate()
@@ -506,7 +704,7 @@ impl Range {
     pub fn sparse_cut_source_keys(&self) -> Result<Vec<(u32, u32)>, &'static str> {
         use std::collections::{BTreeSet, HashSet};
         let (r1, _, r2, _) = self.rect;
-        let sh = self.book.sheet(0);
+        let sh = self.book().sheet(0);
         let vis_set: Option<HashSet<u32>> = self
             .visible_rows
             .as_ref()
@@ -537,7 +735,7 @@ impl Range {
     pub fn cells(&self) -> &Matrix {
         self.cells.get_or_init(|| {
             let (r1, c1, r2, c2) = self.rect;
-            let sh = self.book.sheet(0);
+            let sh = self.book().sheet(0);
             let build_row = |r: u32| -> Vec<(sheetcore::Cell, u16)> {
                 (c1..=c2)
                     .map(|c| (sh.get(r, c).map(|cell| cell.into_owned()).unwrap_or_default(), sh.style_of(r, c)))
@@ -553,7 +751,8 @@ impl Range {
     pub fn text(&self) -> String {
         let mut text = String::new();
         let (r1, c1, r2, c2) = self.rect;
-        let sh = self.book.sheet(0);
+        let book = self.book();
+        let sh = book.sheet(0);
         let area = match &self.visible_rows {
             Some(rows) => (rows.len() as u64).saturating_mul(u64::from(c2 - c1 + 1)),
             None => u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1)),
@@ -597,10 +796,10 @@ impl Range {
                     text.push('\t');
                 }
                 if let Some(cell) = sh.get_view(r, c) {
-                    let style = self.book.styles.get(sh.style_of(r, c));
+                    let style = book.styles.get(sh.style_of(r, c));
                     let val = cell.value();
                     text.push_str(&sheetcore::style::format_value_in(
-                        self.book.date_system,
+                        book.date_system,
                         val.as_ref(),
                         &style.format,
                     ));
@@ -636,7 +835,7 @@ impl Range {
     fn clipboard_text(&self) -> String {
         if !self.is_filtered() && is_full_columns(self.rect) {
             let (r1, c1, r2, c2) = self.rect;
-            let sh = self.book.sheet(0);
+            let sh = self.book().sheet(0);
             let Some((_, _, ur2, uc2)) = sh.used_bounds() else {
                 return "\n".into();
             };
@@ -696,7 +895,12 @@ impl Selection {
             bytes.push(0);
             bytes
         } else if format == self.html {
-            cf_html(&self.range.html())
+            let html = self.range.html();
+            if html.is_empty() {
+                Vec::new()
+            } else {
+                cf_html(&html)
+            }
         } else {
             let text = self.range.clipboard_text();
             let mut out = Vec::with_capacity(text.len().saturating_mul(2) + 2);
@@ -714,6 +918,9 @@ impl Selection {
         };
         let bytes = self.bytes(format);
         if bytes.is_empty() {
+            // Format was skipped/capped or unrenderable; drop it from pending so exit
+            // persistence never retries it in an infinite timer loop.
+            self.pending.swap_remove(i);
             return;
         }
         let mem = alloc_global(&bytes);
@@ -727,6 +934,21 @@ impl Selection {
             }
         }
     }
+
+    fn render_for_exit(&mut self, format: u32, deadline: Instant) {
+        let Some(i) = self.pending.iter().position(|f| *f == format) else {
+            return;
+        };
+        if Instant::now() >= deadline
+            || !self
+                .range
+                .should_persist_format_on_exit(format, self.xml, self.html)
+        {
+            self.pending.swap_remove(i);
+            return;
+        }
+        self.render(format);
+    }
 }
 
 thread_local! { static SELECTION: RefCell<Option<Selection>> = const { RefCell::new(None) }; }
@@ -737,7 +959,7 @@ const PUBLISHED: u8 = 0;
 const AFTER_REPLACEMENT: u8 = 1;
 const FINISH: u8 = 2;
 
-unsafe fn persist_formats(hwnd: HWND) -> bool {
+unsafe fn persist_formats_with_deadline(hwnd: HWND, deadline: Instant) -> bool {
     unsafe {
         if GetClipboardOwner() != hwnd {
             return true;
@@ -745,17 +967,22 @@ unsafe fn persist_formats(hwnd: HWND) -> bool {
         if OpenClipboard(hwnd) == 0 {
             return false;
         }
-        let done = GetClipboardOwner() != hwnd
+        let _ = GetClipboardOwner() != hwnd
             || SELECTION.with_borrow_mut(|state| {
                 state.as_mut().is_none_or(|s| {
                     for format in s.pending.clone() {
-                        s.render(format);
+                        if Instant::now() >= deadline {
+                            s.pending.clear();
+                            break;
+                        }
+                        s.render_for_exit(format, deadline);
                     }
-                    s.pending.is_empty()
+                    s.pending.clear();
+                    true
                 })
             });
         CloseClipboard();
-        done
+        true
     }
 }
 
@@ -768,7 +995,7 @@ unsafe extern "system" fn messages(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }),
             WM_RENDERALLFORMATS => {
-                persist_formats(hwnd);
+                let _ = persist_formats_with_deadline(hwnd, Instant::now() + EXIT_PERSIST_BUDGET);
             }
             WM_DESTROYCLIPBOARD => {
                 SELECTION.with_borrow_mut(|s| *s = None);
@@ -784,6 +1011,7 @@ unsafe extern "system" fn messages(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 struct Worker {
     window: usize,
     request: Arc<AtomicU8>,
+    exit_budget_ms: Arc<AtomicU32>,
     thread: JoinHandle<()>,
 }
 
@@ -800,10 +1028,18 @@ impl Worker {
 static RETIRING: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
 
 /// Called after run_native returns and has destroyed the GUI and dropped its
-/// document locks. Keep the owning process alive until Win32 owns the bytes.
+/// document locks. Persist bounded formats within a strict exit budget so
+/// process shutdown and self-update restarts never hang on giant selections
+/// or locked clipboards.
 pub fn finish_after_gui_exit() {
+    finish_after_gui_exit_with_budget(EXIT_PERSIST_BUDGET);
+}
+
+pub(crate) fn finish_after_gui_exit_with_budget(budget: Duration) {
     let retiring = std::mem::take(&mut *RETIRING.lock().unwrap_or_else(|e| e.into_inner()));
+    let budget_ms = budget.as_millis().min(u32::MAX as u128) as u32;
     for worker in &retiring {
+        worker.exit_budget_ms.store(budget_ms, Ordering::Release);
         worker.request(FINISH);
     }
     for worker in retiring {
@@ -846,26 +1082,14 @@ impl Owner {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let request = Arc::new(AtomicU8::new(PUBLISHED));
         let mode = request.clone();
+        let exit_budget_ms = Arc::new(AtomicU32::new(EXIT_PERSIST_BUDGET.as_millis() as u32));
+        let budget_ref = exit_budget_ms.clone();
         let thread = std::thread::spawn(move || unsafe {
-            let sh = range.book.sheet(0);
-            let full_cols = !range.is_filtered() && is_full_columns(range.rect);
-            // The XMLSS table preserves the complete dimensions and sparse row indices
-            // of full columns and formulas without losing structure in HTML/TSV.
-            // Full columns always emit XMLSS only, so skip scanning up to millions of cells for formulas.
-            let has_formula = if full_cols {
-                false
-            } else {
-                match &range.visible_rows {
-                    Some(rows) => {
-                        let vis: std::collections::HashSet<u32> = rows.iter().copied().collect();
-                        sh.iter_rect_views(range.rect)
-                            .any(|(k, view)| view.formula().is_some() && vis.contains(&k.row))
-                    }
-                    None => sh
-                        .iter_rect_views(range.rect)
-                        .any(|(_, view)| view.formula().is_some()),
-                }
-            };
+            let allow_html = range.allows_html();
+            // Skip scanning formulas entirely in O(1) when HTML will not be offered (full columns
+            // or selections exceeding MAX_CLIPBOARD_HTML_EXPORT_CELLS) or when the sheet has no
+            // formulas at all. Only bounded HTML-eligible ranges scan the raw CoW snapshot.
+            let has_formula = allow_html && range.has_formula_in_scope();
             let class = wide("CellanDelayedClipboard");
             let instance = GetModuleHandleW(std::ptr::null());
             let wc = WNDCLASSW {
@@ -898,11 +1122,9 @@ impl Owner {
                 DestroyWindow(hwnd);
                 return;
             }
-            let pending = if full_cols {
-                // 整列复制保留 XMLSS 与 CF_UNICODETEXT（延迟按需裁剪渲染），避免系统文本剪贴板缺失导致 Ctrl+V 被吞
-                vec![xml, 13]
-            } else if has_formula {
-                // 含公式选区：省略 HTML 以防 WPS 优先用 HTML 丢公式，但保留 CF_UNICODETEXT 供纯文本应用粘贴显示值
+            let pending = if !allow_html || has_formula {
+                // 整列、超大选区与含公式选区：省略 HTML（防 WPS 优先用 HTML 丢公式，且避免 50 万格
+                // 稠密 HTML 展开），保留 XMLSS 与 CF_UNICODETEXT
                 vec![xml, 13]
             } else {
                 vec![xml, html, 13]
@@ -925,26 +1147,58 @@ impl Owner {
             }
             CloseClipboard();
             if !ready || tx.send(hwnd as usize).is_err() {
+                SELECTION.with_borrow_mut(|s| *s = None);
                 DestroyWindow(hwnd);
                 return;
             }
+            // UI thread is already unblocked: drop exterior uncopied CoW pages off the UI thread
+            // so closing a large workbook never pins uncopied cells in Win32 TLS.
+            if mode.load(Ordering::Acquire) == PUBLISHED {
+                SELECTION.with_borrow(|s| {
+                    if let Some(sel) = s {
+                        sel.range.ensure_cropped();
+                    }
+                });
+            }
             let mut msg = MSG::default();
+            let mut finish_started: Option<Instant> = None;
+            let mut timer_active = false;
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 DispatchMessageW(&msg);
                 match mode.load(Ordering::Acquire) {
                     AFTER_REPLACEMENT if GetClipboardOwner() != hwnd => {
+                        if timer_active {
+                            KillTimer(hwnd, 1);
+                            timer_active = false;
+                        }
+                        SELECTION.with_borrow_mut(|s| *s = None);
                         DestroyWindow(hwnd);
                     }
                     FINISH => {
-                        if persist_formats(hwnd) {
+                        let now = Instant::now();
+                        let start = *finish_started.get_or_insert(now);
+                        let budget = Duration::from_millis(u64::from(budget_ref.load(Ordering::Acquire)));
+                        let total_deadline = start + budget;
+                        let open_deadline = start + budget.min(EXIT_OPEN_RETRY_BUDGET);
+                        if now >= total_deadline
+                            || persist_formats_with_deadline(hwnd, total_deadline)
+                            || Instant::now() >= open_deadline
+                        {
+                            if timer_active {
+                                KillTimer(hwnd, 1);
+                                timer_active = false;
+                            }
+                            SELECTION.with_borrow_mut(|s| *s = None);
                             DestroyWindow(hwnd);
-                        } else {
-                            SetTimer(hwnd, 1, 100, None);
+                        } else if !timer_active {
+                            SetTimer(hwnd, 1, EXIT_RETRY_INTERVAL_MS, None);
+                            timer_active = true;
                         }
                     }
                     _ => {}
                 }
             }
+            SELECTION.with_borrow_mut(|s| *s = None);
         });
         let window = rx.recv().ok()?;
         Some(Self {
@@ -953,6 +1207,7 @@ impl Owner {
                 window,
                 thread,
                 request,
+                exit_budget_ms,
             }),
         })
     }
@@ -1621,5 +1876,195 @@ mod tests {
         assert_eq!(fsnap.len(), 2, "filtered snapshot must retain only visible rows 0 and 4");
         assert!(fsnap.get(2, 0).is_none(), "hidden row 2 must not be retained in filtered snapshot");
         assert_eq!(fsnap.value(4, 1), Value::Number(99.0));
+    }
+
+    #[test]
+    fn perf_4a_large_delayed_range_skips_sync_crop_and_formula_scan_on_copy() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        for r in 0..25_000u32 {
+            sh.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+        }
+        sh.set(
+            10,
+            0,
+            Cell {
+                value: Value::Number(20.0),
+                formula: Some("=A1*2".into()),
+            },
+        );
+        // Exterior cells outside the copied selection.
+        sh.set(0, 5, Cell { value: Value::Text("outside-col".into()), formula: None });
+        sh.set(50_000, 0, Cell { value: Value::Text("outside-row".into()), formula: None });
+
+        let range = Range::new(&wb, 0, (0, 0, 24_999, 0));
+        assert!(
+            !range.is_cropped(),
+            "Range::new must not synchronously crop the sheet on the UI thread"
+        );
+        assert!(
+            !range.allows_html(),
+            "25,000-cell selection exceeds HTML export cap so copy skips HTML registration & formula scan"
+        );
+        // Formula check inspects raw CoW snapshot without forcing eager crop.
+        assert!(range.has_formula_in_scope());
+        assert!(!range.is_cropped());
+
+        // Background crop strips exterior cells while keeping all copied entries intact.
+        range.ensure_cropped();
+        assert!(range.is_cropped());
+        let cropped = range.book().sheet(0);
+        assert_eq!(cropped.value(0, 0), Value::Number(0.0));
+        assert_eq!(cropped.value(24_999, 0), Value::Number(24_999.0));
+        assert!(cropped.get(0, 5).is_none());
+        assert!(cropped.get(50_000, 0).is_none());
+
+        // Formula-free sheet short-circuits has_formula_in_scope in O(1) without cropping.
+        let mut no_formula_wb = Workbook::new_blank();
+        for r in 0..200u32 {
+            no_formula_wb.sheets[0].set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+        }
+        let small = Range::new(&no_formula_wb, 0, (0, 0, 199, 0));
+        assert!(small.allows_html());
+        assert!(!small.has_formula_in_scope());
+        assert!(!small.is_cropped());
+    }
+
+    #[test]
+    fn perf_4b_oversized_html_export_is_capped_and_exit_persist_bounded_under_locked_clipboard() {
+        const CHILD_FLAG: &str = "CELLAN_LOCKED_EXIT_CLIPBOARD_TEST";
+        const TEST: &str = "office_clipboard::delayed::tests::perf_4b_oversized_html_export_is_capped_and_exit_persist_bounded_under_locked_clipboard";
+        if std::env::var_os(CHILD_FLAG).is_none() || !std::env::args().any(|arg| arg == TEST) {
+            // 1) HTML export cell cap (> MAX_CLIPBOARD_HTML_EXPORT_CELLS = 20,000) returns empty.
+            let mut wb = Workbook::new_blank();
+            for r in 0..700u32 {
+                for c in 0..30u32 {
+                    wb.sheets[0].set(r, c, Cell { value: Value::Number((r * 30 + c) as f64), formula: None });
+                }
+            }
+            let over_cells = Range::new(&wb, 0, (0, 0, 699, 29));
+            assert!(!over_cells.allows_html());
+            assert!(
+                over_cells.html().is_empty(),
+                "21,000-cell range must not expand dense HTML"
+            );
+            let small = Range::new(&wb, 0, (0, 0, 4, 9));
+            assert!(small.allows_html());
+            assert!(small.html().contains("<table"));
+
+            // 2) HTML export byte cap (> MAX_CLIPBOARD_HTML_EXPORT_BYTES = 4 MiB) aborts cleanly.
+            let mut big_text_wb = Workbook::new_blank();
+            let big_chunk = "X".repeat(10_000);
+            for r in 0..500u32 {
+                big_text_wb.sheets[0].set(
+                    r,
+                    0,
+                    Cell { value: Value::Text(big_chunk.as_str().into()), formula: None },
+                );
+            }
+            let over_bytes = Range::new(&big_text_wb, 0, (0, 0, 499, 0));
+            assert!(
+                over_bytes.html().is_empty(),
+                "5 MB HTML payload must abort instead of truncating or allocating unboundedly"
+            );
+
+            // 3) Exit persistence caps skip huge occupied sets and huge sparse CF_UNICODETEXT grids.
+            let mut huge_wb = Workbook::new_blank();
+            for r in 0..55_000u32 {
+                huge_wb.sheets[0].set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            }
+            let huge = Range::new(&huge_wb, 0, (0, 0, 54_999, 0));
+            assert!(huge.exceeds_exit_persist_cap());
+            assert!(!huge.should_persist_format_on_exit(13, 999, 998));
+            assert!(!huge.should_persist_format_on_exit(999, 999, 998));
+
+            let mut sparse_wb = Workbook::new_blank();
+            sparse_wb.sheets[0].set(0, 0, Cell { value: Value::Text("top".into()), formula: None });
+            sparse_wb.sheets[0].set(250_000, 0, Cell { value: Value::Text("bottom".into()), formula: None });
+            let sparse = Range::new(&sparse_wb, 0, (0, 0, 250_000, 0));
+            assert!(!sparse.exceeds_exit_persist_cap());
+            assert!(
+                !sparse.should_persist_format_on_exit(13, 999, 998),
+                "250k-row sparse text expansion must be skipped on exit"
+            );
+            assert!(
+                sparse.should_persist_format_on_exit(999, 999, 998),
+                "sparse XMLSS with only 2 populated cells remains cheap to persist on exit"
+            );
+
+            // 4) Run native Win32 locked-clipboard bounded exit + oversized HTML skip in a private window station.
+            let _env = crate::test_env::TestEnv::new("locked-exit-clipboard");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD_FLAG, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use std::ptr::null;
+        use windows_sys::Win32::System::StationsAndDesktops::*;
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        let name = wide(&format!("CellanLockExit{}", std::process::id()));
+        unsafe {
+            let station = CreateWindowStationW(name.as_ptr(), 0, MAXIMUM_ALLOWED, null());
+            assert!(!station.is_null(), "{}", std::io::Error::last_os_error());
+            assert_ne!(SetProcessWindowStation(station), 0);
+            let desktop = CreateDesktopW(
+                wide("Default").as_ptr(),
+                null(),
+                null(),
+                0,
+                MAXIMUM_ALLOWED,
+                null(),
+            );
+            assert!(!desktop.is_null(), "{}", std::io::Error::last_os_error());
+            assert_ne!(SetThreadDesktop(desktop), 0);
+        }
+
+        let xml_format = unsafe { RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr()) };
+        let html_format = unsafe { RegisterClipboardFormatW(wide("HTML Format").as_ptr()) };
+
+        // Oversized >20k selection must NOT register HTML Format on the OS clipboard.
+        let mut big_wb = Workbook::new_blank();
+        big_wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        big_wb.sheets[0].set(25_000, 0, Cell { value: Value::Number(2.0), formula: None });
+        let big_range = Arc::new(Range::new(&big_wb, 0, (0, 0, 25_000, 0)));
+        let big_owner = Owner::publish_native(big_range).expect("publish oversized delayed range");
+        assert_ne!(unsafe { IsClipboardFormatAvailable(xml_format) }, 0);
+        assert_ne!(unsafe { IsClipboardFormatAvailable(13) }, 0);
+        assert_eq!(
+            unsafe { IsClipboardFormatAvailable(html_format) },
+            0,
+            "oversized selection must omit HTML Format registration"
+        );
+        drop(big_owner);
+        finish_after_gui_exit();
+
+        // Permanently locked clipboard must NEVER hang finish_after_gui_exit_with_budget.
+        let mut small_wb = Workbook::new_blank();
+        small_wb.sheets[0].set(0, 0, Cell { value: Value::Text("lock-test".into()), formula: None });
+        let range = Arc::new(Range::new(&small_wb, 0, (0, 0, 20, 10)));
+        let owner = Owner::publish_native(range).expect("publish normal delayed range");
+        assert_ne!(unsafe { OpenClipboard(null_mut()) }, 0);
+        let t0 = Instant::now();
+        let exit_thread = std::thread::spawn(move || {
+            drop(owner);
+            finish_after_gui_exit_with_budget(Duration::from_millis(250));
+        });
+        exit_thread.join().unwrap();
+        let elapsed = t0.elapsed();
+        unsafe {
+            CloseClipboard();
+        }
+        assert!(
+            elapsed < Duration::from_millis(2_000),
+            "locked-clipboard exit must return within budget, took {elapsed:?}"
+        );
     }
 }

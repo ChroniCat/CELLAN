@@ -33,11 +33,12 @@ impl WorkbookBridge {
             self.analyzed_workbook = true;
             let request = HostRequest {
                 name: "wb_read_range".into(),
-                args: vec![json!(source.sheet), json!(source.range)],
+                args: vec![json!(source.sheet), json!(source.range), json!(true)],
                 kwargs: Default::default(),
             };
             match self.op_wb_read_range(&request) {
                 HostResponse::Ok { value } => value,
+                HostResponse::RangeData(data) => data.into_json(),
                 error => return Err(error),
             }
         };

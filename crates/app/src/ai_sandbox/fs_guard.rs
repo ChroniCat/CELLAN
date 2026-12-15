@@ -255,6 +255,10 @@ pub struct ReadOnlyMounts {
     /// Registration order (used for `specs()` and deterministic synthetic directory listings).
     specs: Vec<MountSpec>,
     scrub_prefixes: Vec<String>,
+    #[cfg(windows)]
+    scrub_prefixes_lower: Vec<String>,
+    min_scrub_prefix_len: usize,
+    all_scrub_prefixes_have_sep: bool,
 }
 
 impl ReadOnlyMounts {
@@ -325,13 +329,30 @@ impl ReadOnlyMounts {
             });
         }
 
-        let mut scrub_prefixes: Vec<String> = scrub_set.into_iter().collect();
+        let mut scrub_prefixes: Vec<String> =
+            scrub_set.into_iter().filter(|p| !p.is_empty()).collect();
         scrub_prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        let min_scrub_prefix_len = scrub_prefixes
+            .iter()
+            .map(String::len)
+            .min()
+            .unwrap_or(usize::MAX);
+        let all_scrub_prefixes_have_sep = !scrub_prefixes.is_empty()
+            && scrub_prefixes
+                .iter()
+                .all(|p| p.contains('\\') || p.contains('/'));
+        #[cfg(windows)]
+        let scrub_prefixes_lower: Vec<String> =
+            scrub_prefixes.iter().map(|p| p.to_lowercase()).collect();
 
         Ok(Self {
             mounts,
             specs: normalized_specs,
             scrub_prefixes,
+            #[cfg(windows)]
+            scrub_prefixes_lower,
+            min_scrub_prefix_len,
+            all_scrub_prefixes_have_sep,
         })
     }
 
@@ -445,11 +466,108 @@ impl ReadOnlyMounts {
         MountCallOutcome::Handled(self.execute_on_mount(mount_idx, &norm, call, progress, cancel))
     }
 
+    /// Returns `true` when at least one host path prefix must be scrubbed from
+    /// strings returned to the worker or surfaced in error messages.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_scrub_prefixes(&self) -> bool {
+        !self.scrub_prefixes.is_empty()
+    }
+
+    #[inline]
+    fn might_match_scrub_prefix(&self, s: &str) -> bool {
+        if self.scrub_prefixes.is_empty() || s.len() < self.min_scrub_prefix_len {
+            return false;
+        }
+        if self.all_scrub_prefixes_have_sep
+            && !s.as_bytes().iter().any(|&b| b == b'\\' || b == b'/')
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `true` if `s` contains any mounted host path prefix that would be scrubbed.
+    #[must_use]
+    pub(crate) fn needs_sanitize(&self, s: &str) -> bool {
+        if !self.might_match_scrub_prefix(s) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let hay_lower = s.to_lowercase();
+            self.scrub_prefixes
+                .iter()
+                .zip(&self.scrub_prefixes_lower)
+                .any(|(prefix, prefix_lower)| {
+                    if s.len() < prefix.len() || !hay_lower.contains(prefix_lower.as_str()) {
+                        return false;
+                    }
+                    if hay_lower.len() != s.len() || prefix_lower.len() != prefix.len() {
+                        s.contains(prefix.as_str())
+                    } else {
+                        true
+                    }
+                })
+        }
+        #[cfg(not(windows))]
+        {
+            self.scrub_prefixes
+                .iter()
+                .any(|prefix| s.len() >= prefix.len() && s.contains(prefix.as_str()))
+        }
+    }
+
+    /// Scrubs all mounted host path prefixes from `s` in place without allocating
+    /// when `s` does not match any prefix. Returns `true` if `s` was modified.
+    pub(crate) fn sanitize_str_in_place(&self, s: &mut String) -> bool {
+        if !self.might_match_scrub_prefix(s) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let mut modified = false;
+            let mut hay_lower = s.to_lowercase();
+            for (prefix, prefix_lower) in self.scrub_prefixes.iter().zip(&self.scrub_prefixes_lower)
+            {
+                if s.len() < prefix.len() || !hay_lower.contains(prefix_lower.as_str()) {
+                    continue;
+                }
+                let replaced = replace_with_precomputed_lower(
+                    s,
+                    &hay_lower,
+                    prefix,
+                    prefix_lower,
+                    "<redacted>",
+                );
+                if replaced != *s {
+                    *s = replaced;
+                    hay_lower = s.to_lowercase();
+                    modified = true;
+                }
+            }
+            modified
+        }
+        #[cfg(not(windows))]
+        {
+            let mut modified = false;
+            for prefix in &self.scrub_prefixes {
+                if s.len() >= prefix.len() && s.contains(prefix.as_str()) {
+                    *s = s.replace(prefix.as_str(), "<redacted>");
+                    modified = true;
+                }
+            }
+            modified
+        }
+    }
+
     /// Scrubs all mounted host paths (raw, canonical, UNC, slash-variant, case-insensitive
     /// on Windows) from an error or output string so host paths never leak.
     #[must_use]
     pub fn sanitize_error(&self, msg: &str) -> String {
-        scrub_host_paths(msg, &self.scrub_prefixes)
+        let mut out = msg.to_owned();
+        self.sanitize_str_in_place(&mut out);
+        out
     }
 
     /// Normalize an expected manifest name without reopening its file. A listed
@@ -2706,12 +2824,22 @@ pub(crate) fn collect_scrub_variants(path: &Path, out: &mut BTreeSet<String>) {
 fn scrub_host_paths(msg: &str, prefixes: &[String]) -> String {
     let mut result = msg.to_owned();
     for prefix in prefixes {
-        if prefix.is_empty() {
+        if prefix.is_empty() || result.len() < prefix.len() {
             continue;
         }
         #[cfg(windows)]
         {
-            result = replace_ascii_case_insensitive(&result, prefix, "<redacted>");
+            let hay_lower = result.to_lowercase();
+            let needle_lower = prefix.to_lowercase();
+            if hay_lower.contains(&needle_lower) {
+                result = replace_with_precomputed_lower(
+                    &result,
+                    &hay_lower,
+                    prefix,
+                    &needle_lower,
+                    "<redacted>",
+                );
+            }
         }
         #[cfg(not(windows))]
         {
@@ -2724,22 +2852,20 @@ fn scrub_host_paths(msg: &str, prefixes: &[String]) -> String {
 }
 
 #[cfg(windows)]
-fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return haystack.to_owned();
-    }
-    let hay_lower = haystack.to_lowercase();
-    let needle_lower = needle.to_lowercase();
-    if !hay_lower.contains(&needle_lower) {
-        return haystack.to_owned();
-    }
+fn replace_with_precomputed_lower(
+    haystack: &str,
+    hay_lower: &str,
+    needle: &str,
+    needle_lower: &str,
+    replacement: &str,
+) -> String {
     // Safe fallback when lowercasing changes UTF-8 byte lengths: try exact replace.
     if hay_lower.len() != haystack.len() || needle_lower.len() != needle.len() {
         return haystack.replace(needle, replacement);
     }
     let mut out = String::with_capacity(haystack.len());
     let mut start = 0usize;
-    while let Some(rel) = hay_lower[start..].find(&needle_lower) {
+    while let Some(rel) = hay_lower[start..].find(needle_lower) {
         let idx = start + rel;
         out.push_str(&haystack[start..idx]);
         out.push_str(replacement);

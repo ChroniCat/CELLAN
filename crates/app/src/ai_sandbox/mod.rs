@@ -51,7 +51,9 @@ pub use protocol::{
 };
 pub use worker::run_worker_stdio;
 
-use protocol::{ParentMsg, StartRequest, WorkerMsg, read_frame, write_frame};
+use protocol::{
+    ParentMsg, RangeCellValue, RangeData, StartRequest, WorkerMsg, read_frame, write_frame,
+};
 
 const MAX_CODE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
@@ -647,7 +649,7 @@ impl SandboxSession {
         cancel: &SandboxCancel,
     ) -> Result<SandboxResult, SandboxError> {
         with_host_timing(config, |timing| {
-            self.exec_timed(config, host, cancel, timing, None)
+            self.exec_timed(config, host, cancel, timing, None, true)
         })
     }
 
@@ -658,6 +660,7 @@ impl SandboxSession {
         cancel: &SandboxCancel,
         timing: &mut HostTiming,
         preflight: Option<std::collections::BTreeSet<String>>,
+        capture_checkpoint: bool,
     ) -> Result<SandboxResult, SandboxError> {
         validate_config(config)?;
         if cancel.is_cancelled() {
@@ -731,7 +734,7 @@ impl SandboxSession {
             Arc::clone(&kill_reason),
         );
 
-        let exec_req = build_exec_request(config, host);
+        let exec_req = build_exec_request(config, host, capture_checkpoint);
         let request = if let Some(shadowed) = preflight {
             ParentMsg::Preflight { code: exec_req.code, shadowed }
         } else if std::mem::take(&mut self.rollback_pending) {
@@ -875,7 +878,7 @@ impl SandboxSession {
                         }
                         WorkerMsg::Finished {
                             ok,
-                            value_json,
+                            mut value_json,
                             stdout,
                             error,
                             mut stats,
@@ -885,7 +888,7 @@ impl SandboxSession {
                             stats.elapsed_ms = started.elapsed().as_millis() as u64;
                             stats.peak_process_memory_bytes = guard.peak_memory_bytes();
 
-                            let sanitized_value = sanitize_json_strings(value_json, mounts);
+                            sanitize_json_strings(&mut value_json, mounts);
                             let sanitized_stdout = mounts.sanitize_error(&stdout);
                             let sanitized_error = error.map(|e| mounts.sanitize_error(&e));
 
@@ -907,7 +910,7 @@ impl SandboxSession {
                             }
                             return Ok(classify_finished(
                                 ok,
-                                sanitized_value,
+                                value_json,
                                 sanitized_stdout,
                                 sanitized_error,
                                 stats,
@@ -1158,7 +1161,7 @@ pub fn run_sandbox_subprocess(
             &config.worker_args,
             Some(cancel),
         )?;
-        let outcome = session.exec_timed(config, host, cancel, timing, None);
+        let outcome = session.exec_timed(config, host, cancel, timing, None, false);
         // Explicitly reap before returning so the worker PID is guaranteed dead.
         drop(session);
         outcome
@@ -1320,19 +1323,19 @@ fn run_in_process_timed(
                 }
                 WorkerMsg::Finished {
                     ok,
-                    value_json,
+                    mut value_json,
                     stdout,
                     error,
                     mut stats,
                 } => {
                     progress.touch_activity();
                     stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                    let sanitized_value = sanitize_json_strings(value_json, &mounts);
+                    sanitize_json_strings(&mut value_json, &mounts);
                     let sanitized_stdout = mounts.sanitize_error(&stdout);
                     let sanitized_error = error.map(|e| mounts.sanitize_error(&e));
                     return classify_finished(
                         ok,
-                        sanitized_value,
+                        value_json,
                         sanitized_stdout,
                         sanitized_error,
                         stats,
@@ -1485,49 +1488,82 @@ fn sanitize_monty_exception(exc: MontyException, mounts: &ReadOnlyMounts) -> Mon
     MontyException::new(exc.exc_type(), sanitized_msg)
 }
 
-fn sanitize_json_strings(val: JsonValue, mounts: &ReadOnlyMounts) -> JsonValue {
+fn sanitize_json_strings(val: &mut JsonValue, mounts: &ReadOnlyMounts) {
+    if !mounts.has_scrub_prefixes() {
+        return;
+    }
+    sanitize_json_strings_inner(val, mounts);
+}
+
+fn sanitize_json_strings_inner(val: &mut JsonValue, mounts: &ReadOnlyMounts) {
     match val {
-        JsonValue::String(s) => JsonValue::String(mounts.sanitize_error(&s)),
-        JsonValue::Array(items) => JsonValue::Array(
-            items
-                .into_iter()
-                .map(|v| sanitize_json_strings(v, mounts))
-                .collect(),
-        ),
-        JsonValue::Object(map) => JsonValue::Object(
-            map.into_iter()
-                .map(|(k, v)| (mounts.sanitize_error(&k), sanitize_json_strings(v, mounts)))
-                .collect(),
-        ),
-        other => other,
+        JsonValue::String(s) => {
+            mounts.sanitize_str_in_place(s);
+        }
+        JsonValue::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_json_strings_inner(item, mounts);
+            }
+        }
+        JsonValue::Object(map) => {
+            if map.keys().any(|k| mounts.needs_sanitize(k)) {
+                let old_map = std::mem::take(map);
+                for (mut k, mut v) in old_map {
+                    mounts.sanitize_str_in_place(&mut k);
+                    sanitize_json_strings_inner(&mut v, mounts);
+                    map.insert(k, v);
+                }
+            } else {
+                for v in map.values_mut() {
+                    sanitize_json_strings_inner(v, mounts);
+                }
+            }
+        }
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
     }
 }
 
-fn sanitize_host_response(resp: HostResponse, mounts: &ReadOnlyMounts) -> HostResponse {
+fn sanitize_range_data(data: &mut RangeData, mounts: &ReadOnlyMounts) {
+    if !mounts.has_scrub_prefixes() {
+        return;
+    }
+    mounts.sanitize_str_in_place(&mut data.sheet);
+    mounts.sanitize_str_in_place(&mut data.range);
+    for row in &mut data.values {
+        for cell in row {
+            if let RangeCellValue::Str(s) = cell {
+                mounts.sanitize_str_in_place(s);
+            }
+        }
+    }
+    for (_, _, formula) in &mut data.sparse_formulas {
+        mounts.sanitize_str_in_place(formula);
+    }
+}
+
+fn sanitize_host_response(resp: &mut HostResponse, mounts: &ReadOnlyMounts) {
+    if !mounts.has_scrub_prefixes() {
+        return;
+    }
     match resp {
-        HostResponse::Ok { value } => HostResponse::Ok {
-            value: sanitize_json_strings(value, mounts),
-        },
-        HostResponse::Err { exc_type, message } => HostResponse::Err {
-            exc_type,
-            message: mounts.sanitize_error(&message),
-        },
+        HostResponse::Ok { value } => sanitize_json_strings(value, mounts),
+        HostResponse::RangeData(data) => sanitize_range_data(data, mounts),
+        HostResponse::Err { message, .. } => {
+            mounts.sanitize_str_in_place(message);
+        }
     }
 }
 
 fn send_host_reply<W: Write>(
     writer: &mut W,
     id: u64,
-    result: HostResponse,
+    mut result: HostResponse,
     mounts: &ReadOnlyMounts,
 ) -> io::Result<()> {
-    let sanitized = sanitize_host_response(result, mounts);
+    sanitize_host_response(&mut result, mounts);
     match write_frame(
         writer,
-        &ParentMsg::HostReply {
-            id,
-            result: sanitized,
-        },
+        &ParentMsg::HostReply { id, result },
     ) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => write_frame(
@@ -1603,11 +1639,16 @@ fn validate_config(config: &SandboxConfig) -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn build_exec_request(config: &SandboxConfig, host: &dyn SandboxHost) -> ExecRequest {
+fn build_exec_request(
+    config: &SandboxConfig,
+    host: &dyn SandboxHost,
+    capture_checkpoint: bool,
+) -> ExecRequest {
     ExecRequest {
         code: config.code.clone(),
         limits: config.limits.clone(),
         host_functions: host.exported_functions(),
+        capture_checkpoint,
     }
 }
 
@@ -2482,6 +2523,30 @@ except BaseException:
         }))
         .unwrap();
         assert_eq!(legacy_stats.host_elapsed_ms, 0);
+        assert_eq!(legacy_stats.checkpoint_dumps, 0);
+
+        // ExecRequest backward compatibility: missing `capture_checkpoint` defaults to true.
+        let legacy_exec: ExecRequest = serde_json::from_value(json!({
+            "code": "1 + 1",
+            "limits": SandboxLimits::default(),
+            "host_functions": []
+        }))
+        .unwrap();
+        assert!(legacy_exec.capture_checkpoint);
+
+        // RangeData backward compatibility: omitted `sparse_formulas` and `include_formulas`.
+        let legacy_range: RangeData = serde_json::from_value(json!({
+            "sheet": "S1",
+            "range": "A1:A1",
+            "start_row": 1,
+            "start_col": 1,
+            "rows": 1,
+            "cols": 1,
+            "values": [[42]]
+        }))
+        .unwrap();
+        assert!(legacy_range.sparse_formulas.is_empty());
+        assert!(legacy_range.include_formulas);
 
         let limits = SandboxLimits::default();
         assert_eq!(limits.wall_timeout_ms, 300_000);
@@ -3027,5 +3092,210 @@ total
                 "header_rows": 2,
             })
         );
+    }
+
+    #[test]
+    fn core_checkpoint_dump_policy_single_shot_pristine_and_hot_session() {
+        let _env = TestEnv::new("sbx_core_dump_policy");
+        let mut host = EchoHost { calls: 0 };
+        let cancel = SandboxCancel::new();
+
+        // 1. Single-shot subprocess & in-process runners perform 0 monty::dump calls.
+        let sub_out =
+            run_sandbox_subprocess(&SandboxConfig::new("echo_add(10, 5)['sum']"), &mut host, &cancel)
+                .expect("single-shot subprocess");
+        assert_eq!(sub_out.value, json!(15));
+        assert_eq!(
+            sub_out.stats.checkpoint_dumps, 0,
+            "single-shot run_sandbox_subprocess must perform 0 monty::dump calls"
+        );
+
+        let inproc_out =
+            run_sandbox_in_process(&SandboxConfig::new("echo_add(3, 4)['sum']"), &mut host, &cancel)
+                .expect("single-shot in-process");
+        assert_eq!(inproc_out.value, json!(7));
+        assert_eq!(
+            inproc_out.stats.checkpoint_dumps, 0,
+            "single-shot run_sandbox_in_process must perform 0 monty::dump calls"
+        );
+
+        // 2. Fresh warm session: Pristine first Exec + Pristine rollbacks perform 0 dumps.
+        let mut sess = SandboxSession::spawn(vec![], 192 * 1024 * 1024).unwrap();
+
+        let err1 = sess
+            .exec(&SandboxConfig::new("leaked = 999\n1 / 0"), &mut host, &cancel)
+            .expect_err("first exec should raise ZeroDivisionError");
+        let SandboxError::ScriptError { stats: stats1, .. } = err1 else {
+            panic!("expected ScriptError, got {err1:?}");
+        };
+        assert_eq!(
+            stats1.checkpoint_dumps, 0,
+            "pristine first Exec must not call monty::dump"
+        );
+
+        // RollbackAndExec from Pristine reconstructs a fresh REPL with 0 dumps.
+        let r2 = sess
+            .exec(
+                &SandboxConfig::new(
+                    "try:\n    leaked\n    state = 'leaked'\nexcept NameError:\n    state = 'clean'\ncommitted = [1]\nstate",
+                ),
+                &mut host,
+                &cancel,
+            )
+            .expect("pristine rollback exec should succeed");
+        assert_eq!(r2.value, json!("clean"));
+        assert_eq!(r2.stats.checkpoint_dumps, 0);
+
+        // Host rejects that first successful exec while checkpoint is still Pristine.
+        sess.reject_last_exec();
+        let r3 = sess
+            .exec(
+                &SandboxConfig::new(
+                    "try:\n    committed\n    state = 'leaked'\nexcept NameError:\n    state = 'clean'\nbase = [10]\nstate",
+                ),
+                &mut host,
+                &cancel,
+            )
+            .expect("second pristine rollback should also restore clean namespace");
+        assert_eq!(r3.value, json!("clean"));
+        assert_eq!(r3.stats.checkpoint_dumps, 0);
+
+        // 3. Now `base = [10]` is committed: next Exec captures 1 full dump so rollback stays sound.
+        let err4 = sess
+            .exec(
+                &SandboxConfig::new("base.append(20)\nraise ValueError('rollback me')"),
+                &mut host,
+                &cancel,
+            )
+            .expect_err("fourth exec should raise ValueError");
+        let SandboxError::ScriptError { stats: stats4, .. } = err4 else {
+            panic!("expected ScriptError, got {err4:?}");
+        };
+        assert_eq!(
+            stats4.checkpoint_dumps, 1,
+            "non-pristine hot-session Exec must capture 1 checkpoint dump"
+        );
+
+        // RollbackAndExec restores [10] with 0 new dumps.
+        let r5 = sess
+            .exec(&SandboxConfig::new("base.append(30)\nlist(base)"), &mut host, &cancel)
+            .expect("fifth exec after ScriptError rollback");
+        assert_eq!(r5.value, json!([10, 30]));
+        assert_eq!(r5.stats.checkpoint_dumps, 0);
+
+        // reject_last_exec() after Finished rolls back [10, 30] to [10] again using the same immutable dump.
+        sess.reject_last_exec();
+        let r6 = sess
+            .exec(&SandboxConfig::new("base.append(40)\nlist(base)"), &mut host, &cancel)
+            .expect("sixth exec after reject_last_exec rollback");
+        assert_eq!(r6.value, json!([10, 40]));
+        assert_eq!(r6.stats.checkpoint_dumps, 0);
+
+        // Committed follow-up Exec captures updated [10, 40] checkpoint (1 dump).
+        let r7 = sess
+            .exec(&SandboxConfig::new("list(base)"), &mut host, &cancel)
+            .expect("seventh exec");
+        assert_eq!(r7.value, json!([10, 40]));
+        assert_eq!(r7.stats.checkpoint_dumps, 1);
+    }
+
+    #[test]
+    fn core_sanitize_json_strings_in_place_scrubs_paths_without_cloning_untouched() {
+        let env = TestEnv::new("sbx_core_sanitize_inplace");
+        let mounted = env.path("secret_folder_abc");
+        std::fs::create_dir_all(&mounted).unwrap();
+        let mounts = ReadOnlyMounts::from_specs(&mount_specs_from_paths(&[mounted.clone()])).unwrap();
+
+        let host_raw = mounted.to_string_lossy().to_string();
+        let host_slash = host_raw.replace('\\', "/");
+        let host_upper = host_raw.to_uppercase();
+
+        let mut val = json!({
+            "clean_str": "普通数据单元格-2026",
+            "dirty_raw": format!("err at {host_raw}\\book.xlsx"),
+            "dirty_slash": format!("url {host_slash}/sub/a.csv"),
+            "dirty_case": format!("win {host_upper}\\DATA.XLSX"),
+            "nums": [null, true, false, 42, 3.5, "short"],
+            "nested": {
+                format!("{host_raw}\\key"): format!("val {host_raw}\\v")
+            }
+        });
+
+        let clean_str_ptr = val["clean_str"].as_str().unwrap().as_ptr();
+        let nums_arr_ptr = val["nums"].as_array().unwrap().as_ptr();
+
+        sanitize_json_strings(&mut val, &mounts);
+
+        // Untouched String and Array buffers must NOT be reallocated/cloned.
+        assert_eq!(
+            val["clean_str"].as_str().unwrap().as_ptr(),
+            clean_str_ptr,
+            "untouched String should keep its original heap buffer"
+        );
+        assert_eq!(
+            val["nums"].as_array().unwrap().as_ptr(),
+            nums_arr_ptr,
+            "Array container should be mutated in place without rebuilding Vec"
+        );
+        assert_eq!(val["nums"], json!([null, true, false, 42, 3.5, "short"]));
+
+        for field in ["dirty_raw", "dirty_slash", "dirty_case"] {
+            let s = val[field].as_str().unwrap();
+            assert!(
+                s.contains("<redacted>") && !s.to_lowercase().contains(&host_raw.to_lowercase()),
+                "field `{field}` leaked host path: {s}"
+            );
+        }
+        let nested_obj = val["nested"].as_object().unwrap();
+        assert_eq!(nested_obj.len(), 1);
+        let (k, v) = nested_obj.iter().next().unwrap();
+        assert!(k.contains("<redacted>") && !k.to_lowercase().contains(&host_raw.to_lowercase()));
+        let vs = v.as_str().unwrap();
+        assert!(vs.contains("<redacted>") && !vs.to_lowercase().contains(&host_raw.to_lowercase()));
+
+        // RangeData in-place sanitization scrubs sheet, cell strings, and sparse formulas.
+        let mut resp = HostResponse::range_data(RangeData {
+            sheet: format!("Sheet-{host_raw}"),
+            range: "A1:B2".into(),
+            start_row: 1,
+            start_col: 1,
+            rows: 2,
+            cols: 2,
+            values: vec![
+                vec![
+                    RangeCellValue::Str("unchanged_cell".into()),
+                    RangeCellValue::Str(format!("path:{host_slash}/x.xlsx")),
+                ],
+                vec![RangeCellValue::Int(123), RangeCellValue::Null],
+            ],
+            sparse_formulas: vec![(0, 1, format!("='{host_raw}'!A1"))],
+            include_formulas: true,
+        });
+        let untouched_cell_ptr = match &resp {
+            HostResponse::RangeData(d) => match &d.values[0][0] {
+                RangeCellValue::Str(s) => s.as_ptr(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        sanitize_host_response(&mut resp, &mounts);
+        let HostResponse::RangeData(d) = resp else {
+            panic!("expected RangeData");
+        };
+        assert!(d.sheet.contains("<redacted>"));
+        match &d.values[0][0] {
+            RangeCellValue::Str(s) => {
+                assert_eq!(s, "unchanged_cell");
+                assert_eq!(s.as_ptr(), untouched_cell_ptr);
+            }
+            other => panic!("expected Str, got {other:?}"),
+        }
+        match &d.values[0][1] {
+            RangeCellValue::Str(s) => {
+                assert!(s.contains("<redacted>") && !s.to_lowercase().contains(&host_slash.to_lowercase()));
+            }
+            other => panic!("expected Str, got {other:?}"),
+        }
+        assert!(d.sparse_formulas[0].2.contains("<redacted>"));
     }
 }

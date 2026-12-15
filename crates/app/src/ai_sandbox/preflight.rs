@@ -45,7 +45,7 @@ fn signature(name: &str) -> Option<(&'static [&'static str], usize)> {
         "analyze_tables" => (&["left", "right", "reconcile", "limit"], 1),
         "match_keys" => (&["keys", "candidates"], 2),
         "wb_sheets" => (&[], 0),
-        "wb_read_range" => (&["sheet", "range"], 0),
+        "wb_read_range" => (&["sheet", "range", "values_only"], 0),
         "wb_set_cell" => (
             &[
                 "row", "col", "value", "sheet", "formula", "format", "bold", "fill_hex", "font_hex",
@@ -340,7 +340,9 @@ impl Report {
         if name == "wb_read_range" {
             let mut range = arg("range").and_then(text);
             if a.args.len() == 1
-                && a.keywords.is_empty()
+                && !a.keywords
+                    .iter()
+                    .any(|kw| matches!(kw.arg.as_deref(), Some("sheet" | "range")))
                 && sheet.as_ref().is_some_and(|s| s.contains(':'))
             {
                 range = sheet.take();
@@ -502,6 +504,7 @@ pub(crate) fn check(
             cancel,
             &mut super::HostTiming::default(),
             Some(prior.unwrap_or_default()),
+            false,
         )
     };
     let result = run().map_err(|e| format!("预检进程未能完成，{e}"))?.value;
@@ -570,6 +573,8 @@ mod tests {
             "wb_set_cells(editz=[])",
             "wb_insert_image(1, 1)",
             "wb_read_range('A1:XFD10')",
+            "wb_read_range('A1:XFD10', values_only=True)",
+            "wb_read_range('A1:B5', bad_kw=True)",
             "reconcile_ledgers(a,b,mode='guess')",
             "reconcile_ledgers(a,b,limit=21)",
             "combine_tables(tables,report='wrong.csv')",
@@ -595,6 +600,8 @@ mod tests {
             "False and wb_set_cell(0,1,1)",
             "[wb_manage_sheet('create','Out'), wb_set_cell(1,1,42,sheet='Out')]",
             "wb_read_range('A1:B5')",
+            "wb_read_range('A1:B5', values_only=True)",
+            "wb_read_range(range='used', values_only=True)",
             "list_files(dir='/files',extensions=['png'])",
             "def wb_custom():\n    pass\nwb_custom()",
             "wb_set_cell = lambda x: x\nwb_set_cell(0)",
@@ -626,7 +633,7 @@ mod tests {
             )
         };
         verify(
-            "read_table('/input/a.csv', sheet='External')\nwb_read_range(sheet='sheet1')",
+            "read_table('/input/a.csv', sheet='External')\nwb_read_range(sheet='sheet1')\nwb_read_range('A1:B5', values_only=True)\nwb_read_range('sheet1', 'A1:B5', True)",
             false,
         )
         .unwrap();

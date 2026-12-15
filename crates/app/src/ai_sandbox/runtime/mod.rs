@@ -67,31 +67,92 @@ pub(crate) fn compile_check(code: &str) -> Result<(), String> {
     })
 }
 
+const CHECKPOINT_SHRINK_SLACK_BYTES: usize = 64 * 1024;
+
 #[derive(Default)]
-pub(super) struct Checkpoint(Option<Vec<u8>>);
+enum CheckpointState {
+    #[default]
+    None,
+    /// The REPL had not executed any committed snippet when this checkpoint was recorded.
+    /// Restoring drops the rejected REPL and builds a fresh `new_repl()` with zero CBOR dump/load.
+    Pristine,
+    /// Full CBOR dump of a previously committed non-pristine `MontyRepl`.
+    Dumped(Vec<u8>),
+}
+
+#[derive(Default)]
+pub(super) struct Checkpoint {
+    state: CheckpointState,
+    dump_count: usize,
+}
 
 impl Checkpoint {
+    pub(super) fn mark_pristine(&mut self) {
+        self.state = CheckpointState::Pristine;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.state = CheckpointState::None;
+    }
+
     pub(super) fn capture(&mut self, repl: &MontyRepl) -> Result<(), String> {
         // Keep at most one encoded heap alive, even during a large new dump.
-        drop(self.0.take());
-        self.0 = Some(
-            dump(SCRIPT_NAME, None, &[], SessionRef::Idle(repl))
-                .map_err(|e| format!("failed to checkpoint Python session: {e}"))?,
-        );
+        self.state = CheckpointState::None;
+        let mut bytes = dump(SCRIPT_NAME, None, &[], SessionRef::Idle(repl))
+            .map_err(|e| format!("failed to checkpoint Python session: {e}"))?;
+        // Trim excess geometric-growth capacity so a 33 MiB dump doesn't pin 64 MiB
+        // inside the worker's 192 MiB Windows Job Object.
+        if bytes.capacity().saturating_sub(bytes.len()) > CHECKPOINT_SHRINK_SLACK_BYTES {
+            bytes.shrink_to_fit();
+        }
+        self.dump_count += 1;
+        self.state = CheckpointState::Dumped(bytes);
         Ok(())
     }
 
     pub(super) fn restore(&self, rejected: MontyRepl) -> Result<MontyRepl, String> {
-        let bytes = self.0.as_deref().ok_or("missing Python checkpoint")?;
-        // Release the rejected state before decoding the previous one. A
-        // second rejection must be able to load the same immutable bytes.
-        drop(rejected);
-        let saved =
-            Dump::load(bytes).map_err(|e| format!("failed to restore Python session: {e}"))?;
-        let Session::Idle(previous) = saved.state else {
-            return Err("expected an idle Python checkpoint".into());
-        };
-        Ok(*previous)
+        match &self.state {
+            CheckpointState::None => Err("missing Python checkpoint".into()),
+            CheckpointState::Pristine => {
+                // Release the rejected state before constructing a fresh empty REPL.
+                drop(rejected);
+                Ok(new_repl())
+            }
+            CheckpointState::Dumped(bytes) => {
+                // Release the rejected state before decoding the previous one. A
+                // second rejection must be able to load the same immutable bytes.
+                drop(rejected);
+                let saved = Dump::load(bytes)
+                    .map_err(|e| format!("failed to restore Python session: {e}"))?;
+                let Session::Idle(previous) = saved.state else {
+                    return Err("expected an idle Python checkpoint".into());
+                };
+                Ok(*previous)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn dump_count(&self) -> usize {
+        self.dump_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pristine(&self) -> bool {
+        matches!(self.state, CheckpointState::Pristine)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(self.state, CheckpointState::None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn dumped_bytes_len(&self) -> usize {
+        match &self.state {
+            CheckpointState::Dumped(bytes) => bytes.len(),
+            _ => 0,
+        }
     }
 }
 

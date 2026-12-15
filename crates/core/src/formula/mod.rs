@@ -8519,7 +8519,7 @@ impl<'a> Calc<'a> {
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
         // The first evaluation has no spill_shapes entry. Check the resolved
         // dimensions before allocating the array, even when nested in SUM.
-        if self.deadline.is_some() && name.as_str() == "SEQUENCE"
+        if self.deadline.is_some() && self.cancel.is_none() && name.as_str() == "SEQUENCE"
             && array::sequence_shape(&args).is_ok_and(|(_, _, n)| n > INTERACTIVE_SPILL_CELLS)
         {
             self.aborted = true;
@@ -24401,6 +24401,37 @@ pub fn eval_formula(wb: &Workbook, si: usize, formula: &str) -> FValue {
             calc.eval_node(&node, si)
         }
         Err(e) => FValue::Error(e),
+    }
+}
+
+/// 可取消、带截止时间的单条公式求值；若在求值期间被取消或超过截止时间则返回 `None`。
+pub fn eval_formula_cancelable(
+    wb: &Workbook,
+    si: usize,
+    formula: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
+) -> Option<FValue> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    {
+        return None;
+    }
+    let raw = formula.strip_prefix('=').unwrap_or(formula);
+    let expanded = crate::table::expand_structured(wb, si, raw);
+    match compile_at(expanded.as_deref().unwrap_or(raw), 0, 0) {
+        Ok(node) => {
+            let mut calc = Calc::new(wb);
+            calc.cancel = cancel;
+            calc.deadline = deadline;
+            let value = calc.eval_node(&node, si);
+            if calc.aborted {
+                None
+            } else {
+                Some(value)
+            }
+        }
+        Err(e) => Some(FValue::Error(e)),
     }
 }
 

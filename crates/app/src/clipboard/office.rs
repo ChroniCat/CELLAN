@@ -547,6 +547,18 @@ impl SheetApp {
                     }
                     sty_map.push(styles.intern(st));
                 }
+                for &(rel_col, style_idx) in &sb.col_styles {
+                    let cc = rel_col as usize;
+                    if cc >= w {
+                        continue;
+                    }
+                    let sid = sty_map.get(style_idx as usize).copied().unwrap_or(0);
+                    if sid != 0 {
+                        for row in &mut grid {
+                            row[cc].1 = sid;
+                        }
+                    }
+                }
                 for sc in &sb.cells {
                     let (rr, cc) = (sc.row as usize, sc.col as usize);
                     if rr >= h || cc >= w { continue; }

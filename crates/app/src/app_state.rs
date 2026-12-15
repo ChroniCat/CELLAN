@@ -547,6 +547,7 @@ pub(crate) struct AppRuntimeState {
     pub(crate) recovery_saved_gen: HashMap<u64, u64>,
     pub(crate) recovery_inflight_gen: HashMap<u64, u64>,
     pub(crate) recovery_orphans: Vec<recovery::RecoveryEntry>,
+    pub(crate) recovery_scan: recovery::OrphanScanState,
     /// 恢复加密草稿时的内联密码输入：(token, password, err)
     pub(crate) recovery_pw: Option<(String, String, String)>,
     pub(crate) recovery_open: Option<recovery::PendingRestore>,

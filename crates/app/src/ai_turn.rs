@@ -890,9 +890,32 @@ pub(super) fn preflight_error(error: &str) -> (String, JsonValue) {
         json!({"ok":false,"error_code":"python_preflight","error":error,"hint":hint,"executed":false}))
 }
 
+struct FillFormulaPrepJob {
+    rx: mpsc::Receiver<Option<sheet_results::PreparedFillFormulaRange>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    expected_revision: (u64, u64, u64),
+    sheet_id: u64,
+    started: std::time::Instant,
+}
+
+impl Drop for FillFormulaPrepJob {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 enum PendingCalculation {
     Preflight { call: WireToolCall, job: PythonPreflight },
     Schedule { job: AiToolCalculation },
+    ScheduleLoad { call: WireToolCall },
+    ScheduleRecover,
+    ScheduleIo,
+    FillFormulaPrep {
+        call: WireToolCall,
+        sheet: Option<u64>,
+        job: FillFormulaPrepJob,
+    },
     PrepareObject { job: AiToolCalculation },
     Tool {
         call: WireToolCall,
@@ -1064,6 +1087,32 @@ fn bounded(mut text: String, bytes: usize) -> String {
         text.push_str("…（已截短）");
     }
     text
+}
+
+fn eval_preview_is_self_contained(wb: &sheetcore::Workbook, si: usize, f: &str) -> bool {
+    if f.is_empty() || !wb.names.is_empty() || f.contains('!') {
+        return false;
+    }
+    let sh = wb.sheet(si);
+    let other_tables = wb
+        .sheets
+        .iter()
+        .enumerate()
+        .any(|(j, s)| j != si && !s.tables.is_empty());
+    let fb = f.as_bytes();
+    let icase = |n: &[u8]| {
+        fb.len() >= n.len() && fb.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    };
+    (!other_tables || !f.contains('['))
+        && !icase(b"indirect")
+        && !icase(b"rand")
+        && !icase(b"today")
+        && !icase(b"now")
+        && !icase(b"cell")
+        && !icase(b"info")
+        && sh.tables.is_empty()
+        && sh.hidden_rows.is_empty()
+        && sh.hidden_rows_user.is_empty()
 }
 
 fn read_hash(result: &JsonValue) -> u64 {
@@ -1875,6 +1924,7 @@ impl SheetApp {
 
     pub(crate) fn poll_ai(&mut self, ctx: &egui::Context) {
         self.ai.ui_ctx = Some(ctx.clone());
+        self.ai.schedule_board.poll(ctx);
         self.ai.record_live_python_exports();
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         if self.ai.schedule_board.resume.is_some() && self.tasks.saving.is_none() {
@@ -2005,6 +2055,127 @@ impl SheetApp {
         }
         let calculation = self.ai.active_round.as_mut().and_then(|t| t.calculation.take());
         if let Some(mut calculation) = calculation {
+            if matches!(calculation, PendingCalculation::ScheduleIo) {
+                if self.ai.schedule_board.saving() {
+                    if let Some(turn) = self.ai.active_round.as_mut() {
+                        turn.calculation = Some(PendingCalculation::ScheduleIo);
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else if let Some(err) = self.ai.schedule_board.take_write_error() {
+                    self.fail_ai_round(format!("保存任务进度失败：{err}"), false);
+                } else {
+                    self.continue_ai_tools(ctx, false);
+                }
+                return;
+            }
+            if matches!(calculation, PendingCalculation::ScheduleRecover) {
+                if self.ai.schedule_board.loading() {
+                    if let Some(turn) = self.ai.active_round.as_mut() {
+                        turn.calculation = Some(PendingCalculation::ScheduleRecover);
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else {
+                    self.ai.active_round = None;
+                    self.ai.busy = false;
+                    self.finish_ai_schedule_recover(ctx);
+                }
+                return;
+            }
+            if let PendingCalculation::ScheduleLoad { call } = calculation {
+                if self.ai.schedule_board.loading() {
+                    if let Some(turn) = self.ai.active_round.as_mut() {
+                        turn.calculation = Some(PendingCalculation::ScheduleLoad { call });
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else {
+                    self.continue_ai_tools_checked(ctx, false, Some(call));
+                }
+                return;
+            }
+            if let PendingCalculation::FillFormulaPrep { call, sheet, job } = calculation {
+                if self.ai_calc_revision() != job.expected_revision
+                    || self.ai_sheet_by_identity(job.sheet_id).is_none()
+                {
+                    self.fail_ai_round(
+                        "填充公式期间工作簿已变更，已取消写入以保护数据。".into(),
+                        false,
+                    );
+                    return;
+                }
+                match job.rx.try_recv() {
+                    Err(TryRecvError::Empty) => {
+                        self.ai.status_hint = "正在后台准备批量公式…".into();
+                        if let Some(turn) = self.ai.active_round.as_mut() {
+                            turn.calculation = Some(PendingCalculation::FillFormulaPrep {
+                                call,
+                                sheet,
+                                job,
+                            });
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) | Ok(None) => {
+                        self.fail_ai_round("批量公式准备中断，当前工作簿未被修改。".into(), false);
+                        return;
+                    }
+                    Ok(Some(prepared)) => {
+                        let before_rev = self.ai_calc_revision();
+                        let commit_start = std::time::Instant::now();
+                        let checkpoint = self.undo.checkpoint();
+                        let outcome = self.commit_prepared_fill_formula_range(prepared, true, true);
+                        if outcome.is_ok()
+                            && let Some(last) = self.ai.messages.last_mut()
+                        {
+                            last.undo_ids.extend(self.undo.ids_since(checkpoint));
+                        }
+                        if let Some(turn) = self.ai.active_round.as_mut() {
+                            turn.execution.time.commit += commit_start.elapsed();
+                        }
+                        let (written, touched) = match outcome {
+                            Ok(ok) => ok,
+                            Err((label, result)) => {
+                                self.record_ai_tool_result(&call, label, result);
+                                self.continue_ai_tools(ctx, false);
+                                return;
+                            }
+                        };
+                        let recalc_start = std::time::Instant::now();
+                        self.fast_recalc_cells(&touched);
+                        if let Some(turn) = self.ai.active_round.as_mut() {
+                            turn.execution.time.recalc += recalc_start.elapsed();
+                        }
+                        self.note_ai_written_cells(before_rev, written.sheet_id, &written.keys);
+                        match self.with_calculated_ai_view(
+                            ctx,
+                            Box::new(move |view| written.result(view.wb)),
+                        ) {
+                            AiToolOutput::Ready(label, result) => {
+                                self.record_ai_tool_result(&call, label, result);
+                                self.continue_ai_tools(ctx, false);
+                            }
+                            AiToolOutput::Calculating(calc_job) => {
+                                self.note_ai_footprint(&call.spec, &JsonValue::Null);
+                                self.refresh_ai_baseline();
+                                let sheet_revs = self.ai_sheet_revs_now();
+                                if let Some(turn) = self.ai.active_round.as_mut() {
+                                    turn.awaiting_write_results = true;
+                                    turn.calculation = Some(PendingCalculation::Tool {
+                                        call,
+                                        job: calc_job,
+                                        sheet,
+                                        sheet_revs,
+                                    });
+                                }
+                                self.ai.status_hint = "正在核对表格计算结果…".into();
+                            }
+                            AiToolOutput::Reordering { .. } => unreachable!(),
+                        }
+                        let _ = job.started;
+                        return;
+                    }
+                }
+            }
             if let PendingCalculation::Preflight { call, job } = calculation {
                 if job.revision != self.ai_calc_revision() || job.mounts != self.ai.sandbox_mounts {
                     self.fail_ai_round("预检期间工作簿或附件已变化，脚本未执行。".into(), false);
@@ -2349,7 +2520,13 @@ impl SheetApp {
                 | PendingCalculation::PrepareObject { job } => job,
                 PendingCalculation::Reorder { .. }
                 | PendingCalculation::Structure { .. }
-                | PendingCalculation::Preflight { .. } | PendingCalculation::Room { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
+                | PendingCalculation::Preflight { .. }
+                | PendingCalculation::ScheduleLoad { .. }
+                | PendingCalculation::ScheduleRecover
+                | PendingCalculation::ScheduleIo
+                | PendingCalculation::FillFormulaPrep { .. }
+                | PendingCalculation::Room { .. }
+                | PendingCalculation::PythonSandbox { .. } => unreachable!(),
             };
             match self.poll_ai_calculation(job, ctx) {
                 CalcPoll::Pending(progress) => {
@@ -2397,7 +2574,13 @@ impl SheetApp {
                     }
                     PendingCalculation::Reorder { .. }
                     | PendingCalculation::Structure { .. }
-                    | PendingCalculation::Preflight { .. } | PendingCalculation::Room { .. } | PendingCalculation::PythonSandbox { .. } => unreachable!(),
+                    | PendingCalculation::Preflight { .. }
+                    | PendingCalculation::ScheduleLoad { .. }
+                    | PendingCalculation::ScheduleRecover
+                    | PendingCalculation::ScheduleIo
+                    | PendingCalculation::FillFormulaPrep { .. }
+                    | PendingCalculation::Room { .. }
+                    | PendingCalculation::PythonSandbox { .. } => unreachable!(),
                 },
             }
             return;
@@ -2722,10 +2905,27 @@ impl SheetApp {
             };
             let view = turn.view;
             if turn.local_recovery && checked.is_none() && turn.pending_calls.is_empty() {
+                if self.ai.schedule_board.saving() {
+                    turn.calculation = Some(PendingCalculation::ScheduleIo);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    return;
+                }
+                if let Some(err) = self.ai.schedule_board.take_write_error() {
+                    self.fail_ai_round(format!("保存任务进度失败：{err}"), false);
+                    return;
+                }
                 let summary = self.ai.schedule_board.progress.as_ref()
                     .map(|p| format!("{}，已执行 {} / {} {}。请核对工作簿和输出文件。",p.stage,p.done,p.total,p.unit))
                     .unwrap_or_else(|| "未恢复，请核对任务记录。".to_owned());
                 self.apply_ai_round(summary, None, Ok(Vec::new()), ctx);
+                return;
+            }
+            if checked.is_none()
+                && turn.pending_calls.is_empty()
+                && self.ai.schedule_board.write_pending()
+            {
+                turn.calculation = Some(PendingCalculation::ScheduleIo);
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
                 return;
             }
             let preflighted = checked.is_some();
@@ -2845,6 +3045,14 @@ impl SheetApp {
                     }
                 })();
                 if staged.is_ok() && call.spec.name == "run_python" && call.spec.arguments.get("repeat").is_some() {
+                    self.ai.schedule_board.reload_with_ctx(self.wb.path.as_deref(), ctx);
+                    if self.ai.schedule_board.loading() {
+                        self.ai.active_round.as_mut().unwrap().calculation =
+                            Some(PendingCalculation::ScheduleLoad { call });
+                        self.ai.status_hint = "正在加载本机任务进度…".into();
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
                     staged = self.stage_ai_schedule(&call).map(Some);
                 }
                 match staged {
@@ -2964,6 +3172,34 @@ impl SheetApp {
             if matches!(call.spec.name.as_str(), "set_cells" | "fill_formula_range") {
                 let first_sheet = self.ai_read_sheet(&call.spec);
                 let before_rev = self.ai_calc_revision();
+                if call.spec.name == "fill_formula_range"
+                    && Self::fill_formula_range_needs_async(&call.spec.arguments)
+                {
+                    match self.start_ai_fill_formula_prep(&call.spec.arguments, ctx) {
+                        Ok((rx, cancel, sheet_id)) => {
+                            if let Some(turn) = self.ai.active_round.as_mut() {
+                                turn.calculation = Some(PendingCalculation::FillFormulaPrep {
+                                    call,
+                                    sheet: first_sheet,
+                                    job: FillFormulaPrepJob {
+                                        rx,
+                                        cancel,
+                                        expected_revision: before_rev,
+                                        sheet_id,
+                                        started: std::time::Instant::now(),
+                                    },
+                                });
+                            }
+                            self.ai.status_hint = "正在后台准备批量公式…".into();
+                            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                            return;
+                        }
+                        Err((label, result)) => {
+                            self.record_ai_tool_result(&call, label, result);
+                            continue;
+                        }
+                    }
+                }
                 let commit_start = std::time::Instant::now();
                 let (first_written, mut all_touched) =
                     match self.apply_ai_write_tool(&call.spec, true) {
@@ -2982,6 +3218,8 @@ impl SheetApp {
                         .and_then(|t| t.pending_calls.front())
                         .filter(|c| {
                             matches!(c.spec.name.as_str(), "set_cells" | "fill_formula_range")
+                                && !(c.spec.name == "fill_formula_range"
+                                    && Self::fill_formula_range_needs_async(&c.spec.arguments))
                         })
                         .map(|c| c.spec.clone())
                     else {
@@ -3110,7 +3348,11 @@ impl SheetApp {
             let sheet = self.ai_read_sheet(&call.spec);
             let before = self.doc_gen;
             let started = std::time::Instant::now();
-            let output = self.execute_ai_tool(&call.spec, ctx);
+            let output = match call.spec.name.as_str() {
+                "search_cells" => self.start_ai_search_cells(ctx, &call.spec.arguments),
+                "eval_preview" => self.start_ai_eval_preview(ctx, &call.spec.arguments),
+                _ => self.execute_ai_tool(&call.spec, ctx),
+            };
             if before != self.doc_gen && let Some(turn) = self.ai.active_round.as_mut() {
                 turn.execution.time.commit += started.elapsed();
             }
@@ -3661,29 +3903,7 @@ impl SheetApp {
                     .resolve_sheet_index(read.call.arguments.get("sheet").and_then(|v| v.as_str()))
                 {
                     let sh = wb.sheet(si);
-                    let other_tables = wb
-                        .sheets
-                        .iter()
-                        .enumerate()
-                        .any(|(j, s)| j != si && !s.tables.is_empty());
-                    let fb = f.as_bytes();
-                    let icase = |n: &[u8]| {
-                        fb.len() >= n.len()
-                            && fb.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-                    };
-                    let self_contained = !f.is_empty()
-                        && wb.names.is_empty()
-                        && !f.contains('!')
-                        && (!other_tables || !f.contains('['))
-                        && !icase(b"indirect")
-                        && !icase(b"rand")
-                        && !icase(b"today")
-                        && !icase(b"now")
-                        && !icase(b"cell")
-                        && !icase(b"info")
-                        && sh.tables.is_empty()
-                        && sh.hidden_rows.is_empty()
-                        && sh.hidden_rows_user.is_empty();
+                    let self_contained = eval_preview_is_self_contained(wb, si, f);
                     let date_1904 = wb.date_system.is_1904();
                     if self_contained
                         && let ReadCache::EvalPreview {
@@ -3945,6 +4165,37 @@ impl SheetApp {
         } else {
             None
         };
+        let eval_preview_cache = if call.spec.name == "eval_preview" {
+            let f = call
+                .spec
+                .arguments
+                .get("formula")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            self.ai_calculated_workbook().and_then(|wb| {
+                let view = WorkbookToolView {
+                    wb,
+                    sheet_idx: self.sheet_idx,
+                };
+                let si = view.resolve_sheet_index(
+                    call.spec.arguments.get("sheet").and_then(|v| v.as_str()),
+                )?;
+                if !eval_preview_is_self_contained(wb, si, f) {
+                    return None;
+                }
+                let sh = wb.sheet(si);
+                Some(ReadCache::EvalPreview {
+                    sheet_id: sh.identity,
+                    sheet_ver: sh.cell_version().clone(),
+                    styles_rev: sh.display_style_revision(),
+                    date_1904: wb.date_system.is_1904(),
+                    hash: read_hash(&result),
+                })
+            })
+        } else {
+            None
+        };
         if let Some(turn) = self.ai.active_round.as_mut() {
             turn.awaiting_write_results = false;
             if matches!(
@@ -3954,7 +4205,9 @@ impl SheetApp {
                 || (call.spec.name == "verify_workbook_result" && result["ok"] == true)
             {
                 let hash = Some(if profile_cache.is_some() { 0 } else { read_hash(&result) });
-                let initial_search_cache = profile_cache.or(initial_search_cache);
+                let initial_search_cache = profile_cache
+                    .or(initial_search_cache)
+                    .or(eval_preview_cache);
                 if let Some(read) = turn.reads.iter_mut().find(|r| {
                     r.call.name == call.spec.name && r.call.arguments == call.spec.arguments
                 }) {
@@ -4244,12 +4497,28 @@ impl SheetApp {
             return true;
         }
         if plan.path.is_some() && (self.tasks.saving.is_some() || self.ai.schedule_board.saving()) {
-            self.ai.status_hint = "正在核对已保存批次…".into();
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            let waiting_prelaunch = plan.waiting_prelaunch_checkpoint();
+            self.ai.status_hint = if waiting_prelaunch {
+                "正在写入本批任务进度…"
+            } else {
+                "正在核对已保存批次…"
+            }
+            .into();
+            ctx.request_repaint_after(std::time::Duration::from_millis(if waiting_prelaunch {
+                16
+            } else {
+                60
+            }));
             return true;
         }
         if plan.running || self.ai.active_round.as_ref().is_some_and(|turn| turn.calculation.is_some()) {
             return false;
+        }
+        if plan.path.is_some()
+            && let Some(err) = self.ai.schedule_board.take_write_error()
+        {
+            self.fail_ai_round(format!("无法继续执行：{err}"), false);
+            return true;
         }
         if !self.wb.calc_manual && self.ai_calculated_workbook().is_none()
             && let AiToolOutput::Calculating(job) = self.with_calculated_ai_view(
@@ -4268,7 +4537,14 @@ impl SheetApp {
             .as_mut()
             .unwrap();
         match plan.poll_check(&mut self.ai.schedule_board) {
-            Ok(None) => ctx.request_repaint_after(std::time::Duration::from_millis(80)),
+            Ok(None) => {
+                if plan.waiting_prelaunch_checkpoint() {
+                    self.ai.status_hint = "正在写入本批任务进度…".into();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                }
+            }
             Ok(Some(call)) => {
                 self.ai.schedule_board.progress = Some(plan.progress("执行中"));
                 self.start_ai_python_sandbox(call, ctx);
@@ -4294,6 +4570,12 @@ impl SheetApp {
                         self.ai.status_hint = "请等待工作簿保存和进度核对完成".into();
                         return;
                     }
+                    if plan.path.is_some()
+                        && let Some(err) = self.ai.schedule_board.take_write_error()
+                    {
+                        self.fail_ai_round(format!("无法继续执行：{err}"), false);
+                        return;
+                    }
                     plan.resume_after_pause(&self.ai.schedule_board);
                     self.advance_ai_schedule(ctx);
                 }
@@ -4307,44 +4589,85 @@ impl SheetApp {
                     return;
                 }
                 self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
-                self.ai.schedule_board.reload(self.wb.path.as_deref());
-                let Some(task) = self.ai.schedule_board.resume.as_ref() else {
-                    return;
-                };
-                let output = self.effective_ai_output_dir().map(|(p, _)| p);
-                let ready = task.ready(&self.ai.sandbox_mounts, output.as_deref(), self.wb.dirty);
-                if let Err(e) = ready {
-                    self.ai.schedule_board.notice = e;
+                self.ai
+                    .schedule_board
+                    .reload_with_ctx(self.wb.path.as_deref(), ctx);
+                if self.ai.schedule_board.loading() {
+                    self.ai.bound_doc_uid = Some(self.doc_uid);
+                    self.ai.busy = true;
+                    self.ai.status_hint = "正在加载本机任务进度…".into();
+                    self.ai.active_round = Some(ActiveTurn {
+                        prompt: String::new(),
+                        cfg: self.ai.cfg.clone(),
+                        messages: Vec::new(),
+                        turn_start_idx: 0,
+                        folded_rounds: 0,
+                        folded_tool_counts: Default::default(),
+                        overflow_compactions: 0,
+                        guard: TurnGuard::default(),
+                        execution: Default::default(),
+                        plan: None,
+                        local_recovery: true,
+                        pending_calls: VecDeque::new(),
+                        calculation: Some(PendingCalculation::ScheduleRecover),
+                        sandbox_session: None,
+                        python_snapshot: None,
+                        python_tabs: None,
+                        python_reads: Vec::new(),
+                        python_reset_pending: false,
+                        view: self.ai_view_now(),
+                        footprint: Vec::new(),
+                        reads: Vec::new(),
+                        awaiting_write_results: false,
+                        retry_check: Default::default(),
+                        revision: (self.doc_gen, self.workspace.wb_epoch),
+                        gate: crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb),
+                        content_start: 0,
+                        reasoning_start: 0,
+                    });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
                     return;
                 }
-                if self.wb.sheet(self.sheet_idx).name != task.target() {
-                    self.ai.schedule_board.notice =
-                        format!("请先切换到「{}」再恢复", task.target());
-                    return;
-                }
-                let args = task.args();
-                let prompt = "恢复本机未完成的分批任务".to_owned();
-                self.ai.schedule_board.notice.clear();
-                if self.ai.bound_doc_uid != Some(self.doc_uid) {
-                    self.ai.wire_history.clear();
-                    self.ai.business_rules = None;
-                }
-                self.ai.bound_doc_uid = Some(self.doc_uid);
-                self.ai.calc_base = None;
-                self.init_ai_turn(prompt.clone(), prompt, None);
-                self.ai.busy = true;
-                self.ai.active_round.as_mut().unwrap().local_recovery = true;
-                let call = WireToolCall {
-                    id: "local_resume".into(),
-                    spec: ToolCallSpec {
-                        name: "run_python".into(),
-                        arguments: args,
-                    },
-                };
-                self.apply_ai_round(String::new(), None, Ok(vec![call]), ctx);
+                self.finish_ai_schedule_recover(ctx);
             }
             _ => {}
         }
+    }
+
+    fn finish_ai_schedule_recover(&mut self, ctx: &egui::Context) {
+        let Some(task) = self.ai.schedule_board.resume.as_ref() else {
+            return;
+        };
+        let output = self.effective_ai_output_dir().map(|(p, _)| p);
+        let ready = task.ready(&self.ai.sandbox_mounts, output.as_deref(), self.wb.dirty);
+        if let Err(e) = ready {
+            self.ai.schedule_board.notice = e;
+            return;
+        }
+        if self.wb.sheet(self.sheet_idx).name != task.target() {
+            self.ai.schedule_board.notice = format!("请先切换到「{}」再恢复", task.target());
+            return;
+        }
+        let args = task.args();
+        let prompt = "恢复本机未完成的分批任务".to_owned();
+        self.ai.schedule_board.notice.clear();
+        if self.ai.bound_doc_uid != Some(self.doc_uid) {
+            self.ai.wire_history.clear();
+            self.ai.business_rules = None;
+        }
+        self.ai.bound_doc_uid = Some(self.doc_uid);
+        self.ai.calc_base = None;
+        self.init_ai_turn(prompt.clone(), prompt, None);
+        self.ai.busy = true;
+        self.ai.active_round.as_mut().unwrap().local_recovery = true;
+        let call = WireToolCall {
+            id: "local_resume".into(),
+            spec: ToolCallSpec {
+                name: "run_python".into(),
+                arguments: args,
+            },
+        };
+        self.apply_ai_round(String::new(), None, Ok(vec![call]), ctx);
     }
 
     fn start_ai_python_sandbox(&mut self, call: WireToolCall, ctx: &egui::Context) {
@@ -5182,6 +5505,7 @@ mod tests {
             app.finish_ai_round(String::new(), None, Ok(vec![call("search", "search_cells",
                 json!({"query":"invoice 17"}),
             )]), &ctx);
+            finish_calculations(&mut app, &ctx);
             app.wb.sheet_mut(0).set(300, 0, if matching_edit { invoice } else { number(3.0) });
             app.doc_gen += 1;
             app.finish_ai_round(String::new(), None, Ok(vec![call("write", "set_cells",
@@ -5203,6 +5527,7 @@ mod tests {
             app.finish_ai_round(String::new(), None, Ok(vec![call("preview", "eval_preview",
                 json!({"formula":"=A1*2"}),
             )]), &ctx);
+            finish_calculations(&mut app, &ctx);
             app.wb.sheet_mut(0).set(0, column, number(10.0));
             app.doc_gen += 1;
             app.finish_ai_round(String::new(), None, Ok(vec![call("write", "set_cells",
@@ -5281,6 +5606,7 @@ mod tests {
             let replacement = app.sheet_idx;
             let args = json!({"sheet":name, "query":"unmatched invoice", "formula":"=1"});
             app.finish_ai_round(String::new(), None, Ok(vec![call("read", tool, args)]), &ctx);
+            finish_calculations(&mut app, &ctx);
             assert!(app.set_sheet_name(target, "Archive"));
             assert!(app.set_sheet_name(replacement, &name));
             app.finish_ai_round(String::new(), None, Ok(vec![call("write", "set_cells",
@@ -5369,6 +5695,7 @@ mod tests {
         app.finish_ai_round(String::new(), None, Ok(vec![call("search", "search_cells",
             json!({"query":"17"}),
         )]), &ctx);
+        finish_calculations(&mut app, &ctx);
         app.wb.sheet_mut(0).set(30, 0, number(17.0));
         app.doc_gen += 1;
         app.finish_ai_round(String::new(), None, Ok(vec![call("write", "set_cells",
@@ -6324,6 +6651,114 @@ mod tests {
                 .is_some_and(|h| h.contains("list_files('/input', recursive=True, include_dirs=True)")),
             "sync run_python error should include steering hint: {sync_err}"
         );
+    }
+
+    #[test]
+    fn fill_formula_range_permission_denial_has_zero_side_effects_and_large_range_runs_async_with_atomic_undo() {
+        let _env = crate::test_env::TestEnv::new("ai_fill_formula_async");
+        let ctx = egui::Context::default();
+
+        // 1) Protected sheet denial leaves cells, style table, doc_gen, and undo untouched.
+        {
+            let mut app = pending_app(&ctx);
+            app.wb.sheet_mut(0).protection = Some(Default::default());
+            let styles_before = app.wb.styles.len();
+            let gen_before = app.doc_gen;
+            let res = app.apply_ai_write_tool_for_test(
+                &ToolCallSpec {
+                    name: "fill_formula_range".into(),
+                    arguments: json!({
+                        "range": "B1:B2500",
+                        "top_left_formula": "=A1*2",
+                        "format": "0.00%"
+                    }),
+                },
+                false,
+            );
+            assert!(res.is_err(), "protected sheet must reject fill_formula_range");
+            assert_eq!(app.wb.styles.len(), styles_before, "denied fill must not intern styles");
+            assert_eq!(app.doc_gen, gen_before, "denied fill must not bump doc_gen");
+            assert!(!app.undo.can_undo(), "denied fill must not push undo entry");
+            assert_eq!(app.wb.sheet(0).formula_of(0, 1), None);
+        }
+
+        // 2) Large fill_formula_range (> 2,000 cells) prepares formulas off the UI thread,
+        //    commits atomically with one undo entry, formats & recalculates accurately, and
+        //    reverts completely on single-step undo.
+        {
+            let mut app = pending_app(&ctx);
+            app.set_ai_execution_mode_with_persist(AiExecutionMode::Turbo, false, &ctx);
+            for r in 0..2_500u32 {
+                app.wb.sheet_mut(0).set(r, 0, number(f64::from(r + 1)));
+            }
+            app.refresh_ai_baseline();
+            app.finish_ai_round(
+                String::new(),
+                None,
+                Ok(vec![call(
+                    "fill_big",
+                    "fill_formula_range",
+                    json!({
+                        "range": "B1:B2500",
+                        "top_left_formula": "=A1*10",
+                        "format": "#,##0"
+                    }),
+                )]),
+                &ctx,
+            );
+            assert!(
+                matches!(
+                    app.ai.active_round.as_ref().and_then(|t| t.calculation.as_ref()),
+                    Some(PendingCalculation::FillFormulaPrep { .. })
+                ),
+                "large fill_formula_range (> 2,000 cells) must launch async FillFormulaPrep"
+            );
+            finish_calculations(&mut app, &ctx);
+            assert_eq!(app.wb.sheet(0).formula_of(0, 1), Some("A1*10"));
+            assert_eq!(app.wb.sheet(0).formula_of(2_499, 1), Some("A2500*10"));
+            assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(10.0));
+            assert_eq!(app.wb.sheet(0).value(2_499, 1), Value::Number(25_000.0));
+            let fmt = &app.wb.styles.get(app.wb.sheet(0).style_of(2_499, 1)).format;
+            assert_eq!(fmt, "#,##0");
+            assert_eq!(app.undo.depth(), (1, 0), "entire 2,500-cell fill must be one atomic undo");
+
+            app.stop_ai_generation();
+            assert!(app.apply_undo(false));
+            assert_eq!(app.wb.sheet(0).formula_of(0, 1), None);
+            assert_eq!(app.wb.sheet(0).formula_of(2_499, 1), None);
+            assert_eq!(app.wb.sheet(0).value(2_499, 1), Value::Empty);
+        }
+
+        // 3) Stale-revision guard: mutating the workbook while FillFormulaPrep is in flight
+        //    aborts commit cleanly with zero cells modified and zero undo entries.
+        {
+            let mut app = pending_app(&ctx);
+            app.set_ai_execution_mode_with_persist(AiExecutionMode::Turbo, false, &ctx);
+            app.refresh_ai_baseline();
+            app.finish_ai_round(
+                String::new(),
+                None,
+                Ok(vec![call(
+                    "fill_stale",
+                    "fill_formula_range",
+                    json!({
+                        "range": "B1:B2500",
+                        "top_left_formula": "=A1+1"
+                    }),
+                )]),
+                &ctx,
+            );
+            assert!(matches!(
+                app.ai.active_round.as_ref().and_then(|t| t.calculation.as_ref()),
+                Some(PendingCalculation::FillFormulaPrep { .. })
+            ));
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            app.poll_ai(&ctx);
+            assert!(!app.ai.busy);
+            assert!(app.ai.messages.last().unwrap().error.is_some());
+            assert_eq!(app.wb.sheet(0).formula_of(0, 1), None);
+            assert!(!app.undo.can_undo());
+        }
     }
 }
 

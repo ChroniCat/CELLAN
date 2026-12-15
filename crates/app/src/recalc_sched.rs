@@ -688,6 +688,12 @@ pub(crate) const BG_RECALC_MAX_DEBOUNCE: Duration = Duration::from_millis(600);
 /// full-workbook recalculation.
 pub(crate) const BULK_DEP_REBUILD_MIN_UPDATES: usize = 50_000;
 
+/// Largest formula dependency batch updated synchronously on the UI thread during
+/// `fast_recalc_cells`. Larger batches either rebuild in full off the UI thread (when
+/// replacing at least half of all workbook formulas) or apply incrementally on the
+/// background recalculation worker so UI frames never stall.
+pub(crate) const SYNC_DEP_UPDATE_MAX_CELLS: usize = 4_096;
+
 /// Largest edited-cell set still recalculated incrementally (seeding the dependency closure)
 /// after a CoW batch, sort, or undo. Beyond it the commit falls back to a full recalculation.
 /// Constants without dependents cost almost nothing as seeds, so this is generous.
@@ -748,7 +754,7 @@ pub(crate) fn update_dependency(host: &mut impl RecalcSchedHost, key: CellKey) {
     if !ctx.calc.deps.cell_needs_update(ctx.wb, key) {
         return;
     }
-    if Arc::strong_count(&ctx.calc.deps) > 1 {
+    if Arc::strong_count(&ctx.calc.deps) > 1 || !ctx.calc.pending_dep_updates.is_empty() {
         ctx.calc.pending_dep_updates.push(key);
     } else {
         Arc::make_mut(&mut ctx.calc.deps).update_cell(ctx.wb, key);
@@ -801,7 +807,7 @@ pub(crate) fn update_dependencies_batch(host: &mut impl RecalcSchedHost, keys: &
     if changed.is_empty() {
         return;
     }
-    if Arc::strong_count(&ctx.calc.deps) > 1 {
+    if Arc::strong_count(&ctx.calc.deps) > 1 || !ctx.calc.pending_dep_updates.is_empty() {
         ctx.calc.pending_dep_updates.append(&mut changed);
         return;
     }
@@ -811,7 +817,8 @@ pub(crate) fn update_dependencies_batch(host: &mut impl RecalcSchedHost, keys: &
 }
 
 /// Flush queued incremental dependency updates once no background worker shares `Arc<Deps>`.
-/// Returns `true` when `calc.deps` is fully up to date (or empty), `false` if a worker still holds it.
+/// Returns `true` when `calc.deps` is fully up to date (or empty), `false` if a worker still holds it
+/// or if a large deferred batch is intentionally left for the background recalculation worker.
 pub(crate) fn flush_pending_dep_updates(host: &mut impl RecalcSchedHost) -> bool {
     let ctx = host.ctx_mut();
     if ctx.calc.pending_dep_updates.is_empty() {
@@ -822,6 +829,14 @@ pub(crate) fn flush_pending_dep_updates(host: &mut impl RecalcSchedHost) -> bool
         return true;
     }
     if Arc::strong_count(&ctx.calc.deps) > 1 {
+        return false;
+    }
+    if ctx.calc.pending_dep_updates.len() > SYNC_DEP_UPDATE_MAX_CELLS
+        && !ctx.wb.calc_manual
+        && !ctx.calc.manual_calc
+        && !ctx.tasks.needs_full
+        && !ctx.tasks.dirty_recalc_seeds.is_empty()
+    {
         return false;
     }
     let mut pending = std::mem::take(&mut ctx.calc.pending_dep_updates);
@@ -1228,13 +1243,14 @@ pub(crate) fn spawn_silent_recalc_worker(
     let revisions = wb_now.sheets.iter().map(|sh| sh.cell_revision()).collect();
     let incremental = (!ctx.tasks.needs_full && ctx.calc.deps_built).then(|| {
         let seeds: Vec<_> = ctx.tasks.dirty_recalc_seeds.iter().copied().collect();
-        (ctx.calc.deps.clone(), seeds)
+        let deferred_deps = ctx.calc.pending_dep_updates.clone();
+        (ctx.calc.deps.clone(), deferred_deps, seeds)
     });
     // A full pass certifies TODAY() inside `Deps::build_after_recalc*`; an incremental pass
     // that owes the day's refresh is certified when its result is adopted in full.
     ctx.calc.bg_recalc_today_serial = incremental
         .as_ref()
-        .filter(|(deps, _)| deps.today_refresh_due(ctx.wb))
+        .filter(|(deps, _, _)| deps.today_refresh_due(ctx.wb))
         .map(|_| Deps::today_clock_serial(ctx.wb));
     let structure = ctx
         .tasks
@@ -1259,11 +1275,63 @@ pub(crate) fn spawn_silent_recalc_worker(
         let _permit = permit;
         if cancel.load(Ordering::Relaxed) { return; }
         let mut wb2 = wb_now;
-        let rebuilt = if let Some((deps, seeds)) = incremental {
-            if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
-                return;
+        let rebuilt = if let Some((deps, mut deferred_deps, seeds)) = incremental {
+            if deferred_deps.is_empty() {
+                if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
+                    return;
+                }
+                None
+            } else {
+                let mut deps_owned = (*deps).clone();
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                deferred_deps.sort_unstable();
+                deferred_deps.dedup();
+                let changed: Vec<CellKey> = deferred_deps
+                    .iter()
+                    .copied()
+                    .filter(|&k| deps_owned.cell_needs_update(&wb2, k))
+                    .collect();
+                deps_update_cells_batch(&mut deps_owned, &wb2, &changed);
+                for key in deferred_deps {
+                    let has_spill = wb2
+                        .sheets
+                        .get(key.0)
+                        .is_some_and(|sh| sh.spill_shapes.contains_key(&CellRef::new(key.1, key.2)));
+                    if has_spill || deps_owned.tracks_spill(key) {
+                        deps_owned.refresh_spill_watch(&wb2, key);
+                    }
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if deps_owned.requires_full_recalc() {
+                    let (done, total): &(AtomicUsize, AtomicUsize) = &progress;
+                    if !sheetcore::formula::recalc_all_force_impl(
+                        &mut wb2,
+                        Some(&cancel),
+                        Some((done, total)),
+                    ) || cancel.load(Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    let Some(graph) = Deps::build_after_recalc_cancellable(&wb2, &cancel) else {
+                        return;
+                    };
+                    Some(Box::new(graph))
+                } else {
+                    if !sheetcore::formula::recalc_dirty_cancelable(
+                        &mut wb2,
+                        &deps_owned,
+                        &seeds,
+                        &cancel,
+                    ) {
+                        return;
+                    }
+                    Some(Box::new(deps_owned))
+                }
             }
-            None
         } else if let Some(structure) = structure {
             match structure.apply(&mut wb2, &cancel) {
                 Some(index) => Some(Box::new(index)),
@@ -1391,10 +1459,18 @@ pub(crate) fn start_silent_recalc(host: &mut impl RecalcSchedHost, egui_ctx: &eg
 
     if should_spawn {
         if needs_flush_check && !flush_pending_dep_updates(host) {
-            // Previous cancelled worker is still unwinding its `Arc<Deps>`; wait briefly so
-            // pending incremental updates apply in-place without cloning `Deps` on UI thread.
-            egui_ctx.request_repaint_after(Duration::from_millis(50));
-            return;
+            let offload_dep_batch = {
+                let ctx = host.ctx_mut();
+                ctx.calc.pending_dep_updates.len() > SYNC_DEP_UPDATE_MAX_CELLS
+                    && !ctx.tasks.needs_full
+                    && ctx.calc.deps_built
+            };
+            if !offload_dep_batch {
+                // Previous cancelled worker is still unwinding its `Arc<Deps>`; wait briefly so
+                // pending incremental updates apply in-place without cloning `Deps` on UI thread.
+                egui_ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
         }
         spawn_silent_recalc_worker(host, Some(egui_ctx.clone()));
     } else if let Some(wait) = repaint_wait {
@@ -1501,31 +1577,40 @@ pub(crate) fn fast_recalc_cells_with_deadline(
     if keys.len() > 2_000 {
         let mut dep_update_keys: Vec<CellKey> = Vec::new();
         let mut run_interactive_bulk = false;
+        let mut defer_bulk_dep_updates = false;
         let needs_adaptive = {
             let ctx = host.ctx_mut();
             let mut too_many_dep_updates = false;
             if ctx.calc.deps_built && !ctx.calc.deps.requires_full_recalc()
                 && !ctx.calc.deps.no_cell_updates_possible(ctx.wb)
             {
-                // Pasting/filling tens of thousands of VLOOKUPs stays incremental: dependencies are
-                // batch-updated and only the edited closure is recalculated. Throwing the graph
-                // away is reserved for edits that replace most formulas of the workbook.
-                let mut rebuild_limit: Option<usize> = None;
+                // Pasting/filling formulas past `SYNC_DEP_UPDATE_MAX_CELLS` must never block
+                // the UI thread with synchronous dependency graph mutation:
+                // - When replacing >= half of all workbook formulas (or reaching the exact
+                //   `BULK_DEP_REBUILD_MIN_UPDATES` threshold, fixed off-by-one by checking after
+                //   push), fall back to `recalc_all_and_deps_adaptive` off the UI thread.
+                // - Otherwise keep the graph incremental, but hand the batch update off to the
+                //   background recalculation worker.
+                let mut total_formulas: Option<usize> = None;
                 for &k in keys {
                     if ctx.calc.deps.cell_needs_update(ctx.wb, k) {
-                        if dep_update_keys.len() >= BULK_DEP_REBUILD_MIN_UPDATES {
-                            let limit = *rebuild_limit.get_or_insert_with(|| {
-                                let total: usize =
-                                    ctx.wb.sheets.iter().map(|s| s.formula_count()).sum();
-                                BULK_DEP_REBUILD_MIN_UPDATES.max(total / 2)
+                        dep_update_keys.push(k);
+                        if dep_update_keys.len() > SYNC_DEP_UPDATE_MAX_CELLS {
+                            let total = *total_formulas.get_or_insert_with(|| {
+                                ctx.wb.sheets.iter().map(|s| s.formula_count()).sum()
                             });
-                            if dep_update_keys.len() >= limit {
+                            let half = total / 2;
+                            if dep_update_keys.len() >= half
+                                || dep_update_keys.len() >= BULK_DEP_REBUILD_MIN_UPDATES
+                            {
                                 too_many_dep_updates = true;
                                 break;
                             }
                         }
-                        dep_update_keys.push(k);
                     }
+                }
+                if !too_many_dep_updates && dep_update_keys.len() > SYNC_DEP_UPDATE_MAX_CELLS {
+                    defer_bulk_dep_updates = true;
                 }
             }
             let needs_full_for_spills_or_formulas = !ctx.calc.deps_built
@@ -1542,6 +1627,17 @@ pub(crate) fn fast_recalc_cells_with_deadline(
         };
         if needs_adaptive {
             recalc_all_and_deps_adaptive(host);
+        } else if defer_bulk_dep_updates {
+            {
+                let ctx = host.ctx_mut();
+                ctx.calc.pending_dep_updates.append(&mut dep_update_keys);
+                if !ctx.tasks.needs_full {
+                    ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
+                    ctx.wb.calc_pending = true;
+                    note_bg_recalc_edit_activity(ctx.tasks);
+                }
+            }
+            cancel_silent_recalc(host);
         } else {
             update_dependencies_batch(host, &dep_update_keys);
             enum BulkAction {
@@ -4003,5 +4099,196 @@ mod tests {
                 "disconnected room_lost Guest must never advance shared_cell_generation"
             );
         }
+    }
+
+    #[test]
+    fn bulk_50k_formula_fill_triggers_adaptive_bg_rebuild_without_off_by_one() {
+        // Exactly BULK_DEP_REBUILD_MIN_UPDATES (50,000) newly filled formulas must trigger
+        // `too_many_dep_updates` -> `recalc_all_and_deps_adaptive`, instead of missing the
+        // boundary by 1 and synchronously running `update_dependencies_batch` on the UI thread.
+        let mut host = MockRecalcHost::new();
+        host.calc.deps = Arc::new(Deps::build(&host.wb));
+        host.calc.deps_built = true;
+
+        let keys: Vec<CellKey> = (0..BULK_DEP_REBUILD_MIN_UPDATES as u32)
+            .map(|r| (0, r, 1))
+            .collect();
+        for &(_, r, c) in &keys {
+            host.wb.sheet_mut(0).set(
+                r,
+                c,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=A{}+1", r + 1).as_str().into()),
+                },
+            );
+        }
+
+        fast_recalc_cells(&mut host, &keys);
+        assert!(
+            !host.calc.deps_built,
+            "exact 50,000 formula fill must hand graph rebuild off the UI thread"
+        );
+        assert!(
+            host.tasks.needs_full,
+            "exact 50,000 formula fill must schedule background full recalc + deps build"
+        );
+        assert!(host.calc.pending_dep_updates.is_empty());
+    }
+
+    #[test]
+    fn bulk_50k_formula_fill_in_large_120k_formula_workbook_hits_50k_threshold_without_off_by_one() {
+        // Pre-populate 120,000 existing formulas so `total = 170,000` and `half = 85,000 > 50,000`.
+        // - 49,999 new formulas (< 50,000 and < half) stay incremental with deferred bg dep batch.
+        // - Exact 50,000 new formulas (== BULK_DEP_REBUILD_MIN_UPDATES) trigger adaptive full bg rebuild.
+        let mut host = MockRecalcHost::new();
+        {
+            let sh = host.wb.sheet_mut(0);
+            for r in 0..120_000u32 {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Number(1.0),
+                        formula: Some("1".into()),
+                    },
+                );
+            }
+        }
+        host.calc.deps = Arc::new(Deps::build(&host.wb));
+        host.calc.deps_built = true;
+
+        let keys_below: Vec<CellKey> = (0..(BULK_DEP_REBUILD_MIN_UPDATES - 1) as u32)
+            .map(|r| (0, r, 1))
+            .collect();
+        {
+            let sh = host.wb.sheet_mut(0);
+            for &(_, r, c) in &keys_below {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=A{}+1", r + 1).as_str().into()),
+                    },
+                );
+            }
+        }
+        fast_recalc_cells(&mut host, &keys_below);
+        assert!(
+            host.calc.deps_built && !host.tasks.needs_full,
+            "49,999 formulas (< BULK_DEP_REBUILD_MIN_UPDATES and < half) must stay incremental"
+        );
+        assert_eq!(
+            host.calc.pending_dep_updates.len(),
+            BULK_DEP_REBUILD_MIN_UPDATES - 1,
+            "49,999 dep updates must defer off the UI thread"
+        );
+
+        // Now test exact 50,000 formulas on the same 120k-formula workbook (half = 85,000 > 50,000).
+        host.calc.pending_dep_updates.clear();
+        host.tasks.dirty_recalc_seeds.clear();
+        let last_row = (BULK_DEP_REBUILD_MIN_UPDATES - 1) as u32;
+        host.wb.sheet_mut(0).set(
+            last_row,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("=A{}+1", last_row + 1).as_str().into()),
+            },
+        );
+        let mut keys_exact = keys_below;
+        keys_exact.push((0, last_row, 1));
+        assert_eq!(keys_exact.len(), BULK_DEP_REBUILD_MIN_UPDATES);
+
+        fast_recalc_cells(&mut host, &keys_exact);
+        assert!(
+            !host.calc.deps_built,
+            "exact 50,000 formula fill must hit BULK_DEP_REBUILD_MIN_UPDATES even when half > 50,000"
+        );
+        assert!(
+            host.tasks.needs_full,
+            "exact 50,000 formula fill must schedule adaptive background rebuild"
+        );
+        assert!(host.calc.pending_dep_updates.is_empty());
+    }
+
+    #[test]
+    fn large_partial_formula_fill_above_sync_cap_defers_dep_batch_to_background_worker() {
+        // Workbook already has 12,000 formulas (`half = 6,000`). Filling 4,500 new formulas
+        // (> SYNC_DEP_UPDATE_MAX_CELLS = 4,096, < half = 6,000) must stay incremental without
+        // blocking the UI thread in `update_dependencies_batch`, then finish both dep updates
+        // and formula recalculation on the background worker.
+        let ctx = egui::Context::default();
+        let mut host = MockRecalcHost::new();
+        for r in 0..12_000u32 {
+            host.wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(f64::from(r + 1)),
+                    formula: None,
+                },
+            );
+            host.wb.sheet_mut(0).set(
+                r,
+                1,
+                Cell {
+                    value: Value::Number(f64::from(r + 1) * 2.0),
+                    formula: Some(format!("=A{}*2", r + 1).as_str().into()),
+                },
+            );
+        }
+        host.calc.deps = Arc::new(Deps::build(&host.wb));
+        host.calc.deps_built = true;
+
+        let new_count = (SYNC_DEP_UPDATE_MAX_CELLS + 404) as u32; // 4,500
+        let keys: Vec<CellKey> = (0..new_count).map(|r| (0, r, 2)).collect();
+        for &(_, r, c) in &keys {
+            host.wb.sheet_mut(0).set(
+                r,
+                c,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=A{}*3", r + 1).as_str().into()),
+                },
+            );
+        }
+
+        fast_recalc_cells(&mut host, &keys);
+        assert!(host.calc.deps_built, "partial large fill must keep incremental graph");
+        assert!(!host.tasks.needs_full, "partial large fill must not force full recalc");
+        assert_eq!(
+            host.calc.pending_dep_updates.len(),
+            new_count as usize,
+            "dep batch above SYNC_DEP_UPDATE_MAX_CELLS must defer off the UI thread"
+        );
+        // Calling flush_pending_dep_updates on the UI thread must NOT synchronously flush it.
+        assert!(!flush_pending_dep_updates(&mut host));
+
+        host.tasks.last_edit = Some(Instant::now() - Duration::from_secs(1));
+        start_silent_recalc(&mut host, &ctx);
+        assert!(host.calc.bg_recalc_rx.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while (host.tasks.recalc_pending() || host.calc.bg_recalc_rx.is_some())
+            && Instant::now() < deadline
+        {
+            poll_silent_recalc(&mut host);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(host.calc.pending_dep_updates.is_empty());
+        assert_eq!(host.wb.sheet(0).value(0, 2), Value::Number(3.0));
+        assert_eq!(
+            host.wb.sheet(0).value(new_count - 1, 2),
+            Value::Number(f64::from(new_count) * 3.0)
+        );
+        // Background-updated dependency graph tracks the newly filled formulas.
+        assert!(
+            host.calc
+                .deps
+                .edit_closure(&[(0, new_count - 1, 0)])
+                .contains(&(0, new_count - 1, 2))
+        );
     }
 }

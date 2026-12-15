@@ -123,24 +123,43 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
             // The next request carries the parent's commit decision. Keep one
             // pre-feed snapshot, so a rejected patch and a Python exception
             // both undo in-place mutations, without replaying any host calls.
+            // While the REPL is pristine (zero snippets executed yet), record
+            // `Pristine` instead of running `monty::dump`; single-shot runs with
+            // `capture_checkpoint == false` skip checkpointing altogether.
             let mut checkpoint = Checkpoint::default();
+            let mut repl_pristine = true;
             loop {
                 let next_msg = read_frame::<_, ParentMsg>(&mut reader, false)
                     .map_err(|e| format!("failed to read session ParentMsg: {e}"))?;
-                let req = match next_msg {
+                let (req, checkpoint_dumps) = match next_msg {
                     Some(ParentMsg::Preflight { code, shadowed }) => {
-                        let stats = SandboxStats { worker_pid: Some(pid), ..Default::default() };
+                        let stats = SandboxStats {
+                            worker_pid: Some(pid),
+                            ..Default::default()
+                        };
                         let report = super::preflight::inspect(&code, shadowed);
                         send_finished(&mut writer, true, report, String::new(), None, stats)?;
                         continue;
                     }
                     Some(ParentMsg::Exec(req)) => {
-                        checkpoint.capture(&repl)?;
-                        req
+                        let dumps = if !req.capture_checkpoint {
+                            checkpoint.clear();
+                            0
+                        } else if repl_pristine {
+                            checkpoint.mark_pristine();
+                            0
+                        } else {
+                            checkpoint.capture(&repl)?;
+                            1
+                        };
+                        (req, dumps)
                     }
                     Some(ParentMsg::RollbackAndExec(req)) => {
                         repl = checkpoint.restore(repl)?;
-                        req
+                        if !req.capture_checkpoint {
+                            checkpoint.clear();
+                        }
+                        (req, 0)
                     }
                     Some(ParentMsg::Shutdown) | None => {
                         return Ok(());
@@ -159,10 +178,12 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
                         return Err(msg);
                     }
                 };
+                repl_pristine = false;
                 repl = execute_repl_request(
                     repl,
                     req,
                     pid,
+                    checkpoint_dumps,
                     &mut next_call_id,
                     &mut reader,
                     &mut writer,
@@ -176,11 +197,13 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
                 code: start_req.code,
                 limits: start_req.limits,
                 host_functions: start_req.host_functions,
+                capture_checkpoint: false,
             };
             let _repl = execute_repl_request(
                 repl,
                 exec_req,
                 pid,
+                0,
                 &mut next_call_id,
                 &mut reader,
                 &mut writer,
@@ -234,6 +257,7 @@ fn execute_repl_request<R: BufRead, W: Write>(
     mut repl: MontyRepl,
     req: ExecRequest,
     pid: u32,
+    checkpoint_dumps: usize,
     next_call_id: &mut u64,
     reader: &mut R,
     writer: &mut W,
@@ -241,6 +265,7 @@ fn execute_repl_request<R: BufRead, W: Write>(
     let started = Instant::now();
     let mut stats = SandboxStats {
         worker_pid: Some(pid),
+        checkpoint_dumps,
         ..SandboxStats::default()
     };
 

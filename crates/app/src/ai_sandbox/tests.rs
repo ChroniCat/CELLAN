@@ -3585,6 +3585,7 @@ fn security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_pr
         code: "1 + 1".into(),
         limits: SandboxLimits::default(),
         host_functions: vec!["list_files".into()],
+        capture_checkpoint: true,
     }))
     .unwrap();
     for (label, wire) in [("Start", &start_json), ("Exec", &exec_json)] {
