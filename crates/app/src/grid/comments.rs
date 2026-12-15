@@ -2,6 +2,169 @@ use super::*;
 
 const SHOW_ALL_COMMENTS_CAP: usize = 64;
 const SHOW_ALL_COMMENTS_CACHE_ID: &str = "grid_show_all_comment_keys_cache";
+const COMMENT_LAYOUT_CACHE_ID: &str = "grid_comment_callout_layout_cache";
+const COMMENT_LAYOUT_CACHE_CAP: usize = 96;
+const COMMENT_FOOTER_BTN_CACHE_CAP: usize = 16;
+
+#[derive(Clone, PartialEq)]
+struct CommentLayoutEpoch {
+    ppp_bits: u32,
+    fonts_gen: u64,
+    font_atlas: grid_render_cache::FontAtlasId,
+    is_en: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CommentCardLayoutKey {
+    doc_uid: u64,
+    sheet_identity: u64,
+    row: u32,
+    col: u32,
+    content_fp: u64,
+    zoom_bits: u32,
+    max_card_w_bits: u32,
+    max_body_h_bits: u32,
+    edit_blocked: bool,
+    body_color: [u8; 4],
+    hdr_color: [u8; 4],
+}
+
+#[derive(Clone)]
+struct CachedCommentCardLayout {
+    last_used_gen: u64,
+    avatar_author: std::sync::Arc<str>,
+    text: std::sync::Arc<str>,
+    hdr_galley: std::sync::Arc<egui::Galley>,
+    body_galley: std::sync::Arc<egui::Galley>,
+    footer_label_galley: Option<std::sync::Arc<egui::Galley>>,
+    box_w: f32,
+    est_box_h: f32,
+    footer_h: f32,
+    needs_scroll: bool,
+}
+
+#[derive(Default)]
+struct CommentCalloutLayoutCache {
+    epoch: Option<CommentLayoutEpoch>,
+    frame_gen: u64,
+    entries: std::collections::HashMap<CommentCardLayoutKey, CachedCommentCardLayout>,
+    footer_btns: std::collections::HashMap<(&'static str, [u8; 4]), std::sync::Arc<egui::Galley>>,
+    resolves: u64,
+    layouts: u64,
+}
+
+impl CommentCalloutLayoutCache {
+    fn sync_epoch(&mut self, epoch: CommentLayoutEpoch) {
+        if self.epoch.as_ref() != Some(&epoch) {
+            self.entries.clear();
+            self.footer_btns.clear();
+            self.epoch = Some(epoch);
+        }
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+    }
+
+    fn get_card(&mut self, key: &CommentCardLayoutKey) -> Option<CachedCommentCardLayout> {
+        let cur_gen = self.frame_gen;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used_gen = cur_gen;
+        Some(entry.clone())
+    }
+
+    fn insert_card(&mut self, key: CommentCardLayoutKey, mut entry: CachedCommentCardLayout, layout_calls: u64) {
+        entry.last_used_gen = self.frame_gen;
+        self.entries.insert(key, entry);
+        self.resolves = self.resolves.saturating_add(1);
+        self.layouts = self.layouts.saturating_add(layout_calls);
+        while self.entries.len() > COMMENT_LAYOUT_CACHE_CAP {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_gen)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn get_footer_btn(
+        &self,
+        tag: &'static str,
+        hdr_color: [u8; 4],
+    ) -> Option<std::sync::Arc<egui::Galley>> {
+        self.footer_btns.get(&(tag, hdr_color)).cloned()
+    }
+
+    fn insert_footer_btn(
+        &mut self,
+        tag: &'static str,
+        hdr_color: [u8; 4],
+        galley: std::sync::Arc<egui::Galley>,
+    ) {
+        if self.footer_btns.len() >= COMMENT_FOOTER_BTN_CACHE_CAP {
+            self.footer_btns.clear();
+        }
+        self.footer_btns.insert((tag, hdr_color), galley);
+        self.layouts = self.layouts.saturating_add(1);
+    }
+}
+
+fn comment_layout_cache(
+    ctx: &egui::Context,
+) -> std::sync::Arc<std::sync::Mutex<CommentCalloutLayoutCache>> {
+    let id = egui::Id::new(COMMENT_LAYOUT_CACHE_ID);
+    if let Some(arc) = ctx.data(|d| {
+        d.get_temp::<std::sync::Arc<std::sync::Mutex<CommentCalloutLayoutCache>>>(id)
+    }) {
+        return arc;
+    }
+    let arc = std::sync::Arc::new(std::sync::Mutex::new(CommentCalloutLayoutCache::default()));
+    ctx.data_mut(|d| {
+        d.insert_temp(id, std::sync::Arc::clone(&arc));
+    });
+    arc
+}
+
+/// 零堆分配计算单元格批注/线程内容指纹、卡片类型与是否为长卡片，用于在缓存命中时跳过所有字符串克隆。
+fn comment_fingerprint_and_kind(
+    sh: &sheetcore::model::Sheet,
+    key: sheetcore::model::CellRef,
+) -> Option<(u64, crate::comments_panel::CommentCardKind, bool)> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(tc) = sh.threads.get(&key) {
+        1u8.hash(&mut h);
+        tc.resolved.hash(&mut h);
+        tc.entries.len().hash(&mut h);
+        let mut lines = usize::from(tc.resolved);
+        let mut chars = if tc.resolved { 5 } else { 0 };
+        for (i, e) in tc.entries.iter().enumerate() {
+            e.author.hash(&mut h);
+            e.text.hash(&mut h);
+            lines += e.text.bytes().filter(|&b| b == b'\n').count() + 1;
+            chars += e.text.chars().count();
+            if i > 0 && !e.author.is_empty() {
+                chars += e.author.chars().count() + 1;
+            }
+        }
+        let is_long = lines.max(1) > 10 || chars > 260;
+        let kind = if tc.resolved {
+            crate::comments_panel::CommentCardKind::ThreadedResolved
+        } else {
+            crate::comments_panel::CommentCardKind::ThreadedOpen
+        };
+        return Some((h.finish(), kind, is_long));
+    }
+    let n = sh.notes.get(&key)?;
+    0u8.hash(&mut h);
+    n.author.hash(&mut h);
+    n.text.hash(&mut h);
+    let lines = n.text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let is_long = lines > 10 || n.text.chars().count() > 260;
+    Some((h.finish(), crate::comments_panel::CommentCardKind::LegacyNote, is_long))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ShowAllCommentKeysKey {
@@ -261,16 +424,11 @@ impl SheetApp {
                 !self.wb.sheet(self.sheet_idx).threads.is_empty()
             };
         if has_any_comments && !self.chrome.dialog_modal && self.interaction.ctx_menu.is_none() && self.dialogs.note.note_edit.is_none() {
-            struct CalloutCard {
+            struct VisibleCommentSlot {
                 mr1: u32,
                 mc1: u32,
-                mr2: u32,
-                mc2: u32,
-                author: String,
-                text: String,
-                is_thread: bool,
-                resolved: bool,
-                reply_count: usize,
+                cell_rect: Rect,
+                clip_rect: Rect,
                 pinned: bool,
                 ephemeral: bool,
             }
@@ -290,7 +448,8 @@ impl SheetApp {
                 self.wb.sheet(self.sheet_idx).identity
             };
 
-            let resolve_card = |hr: u32, hc: u32, ephemeral: bool| -> Option<CalloutCard> {
+            // 仅查存在性与合并锚点，零字符串克隆；先做视口可见裁剪，离屏批注完全不触发 resolve 与排版。
+            let find_comment_anchor = |hr: u32, hc: u32| -> Option<(u32, u32, u32, u32)> {
                 let sh_ref = if readonly {
                     self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s))?
                 } else {
@@ -298,60 +457,52 @@ impl SheetApp {
                 };
                 let (mr1, mc1, mr2, mc2) = sh_ref.merge_at(hr, hc).unwrap_or((hr, hc, hr, hc));
                 let key = sheetcore::model::CellRef::new(mr1, mc1);
-                let pinned = !readonly && self.doc.comments.pinned_comments.contains(&(sh_ref.identity, key));
-                if let Some(tc) = sh_ref.threads.get(&key) {
-                    return Some(CalloutCard {
-                        mr1,
-                        mc1,
-                        mr2,
-                        mc2,
-                        author: tc.root_author().to_string(),
-                        text: tc.summary_text(),
-                        is_thread: true,
-                        resolved: tc.resolved,
-                        reply_count: tc.entries.len(),
-                        pinned,
-                        ephemeral,
-                    });
+                if sh_ref.threads.contains_key(&key) || sh_ref.notes.contains_key(&key) {
+                    Some((mr1, mc1, mr2, mc2))
+                } else {
+                    None
                 }
-                let n = sh_ref.notes.get(&key)?;
-                Some(CalloutCard {
-                    mr1,
-                    mc1,
-                    mr2,
-                    mc2,
-                    author: n.author.clone(),
-                    text: n.text.clone(),
-                    is_thread: false,
-                    resolved: false,
-                    reply_count: 0,
-                    pinned,
-                    ephemeral,
-                })
             };
 
-            let mut cards: Vec<CalloutCard> = Vec::new();
+            let mut slots: Vec<VisibleCommentSlot> = Vec::new();
             let mut seen_keys = std::collections::HashSet::new();
             if self.app.show_all_comments && !readonly {
                 let keys = self.cached_show_all_comment_keys(ctx);
                 for &(kr, kc) in keys.iter() {
-                    if let Some(card) = resolve_card(kr, kc, false) {
-                        let card_key = sheetcore::model::CellRef::new(card.mr1, card.mc1);
-                        if self
-                            .doc
-                            .comments
-                            .hidden_in_show_all
-                            .contains(&(cur_sheet_id, card_key))
-                        {
-                            continue;
-                        }
-                        if seen_keys.insert((card.mr1, card.mc1)) {
-                            cards.push(card);
-                        }
+                    let Some((mr1, mc1, mr2, mc2)) = find_comment_anchor(kr, kc) else {
+                        continue;
+                    };
+                    let card_key = sheetcore::model::CellRef::new(mr1, mc1);
+                    if self
+                        .doc
+                        .comments
+                        .hidden_in_show_all
+                        .contains(&(cur_sheet_id, card_key))
+                    {
+                        continue;
                     }
+                    if !seen_keys.insert((mr1, mc1)) {
+                        continue;
+                    }
+                    let Some((cell_rect, clip_rect)) = cell_screen_bounds(mr1, mc1, mr2, mc2) else {
+                        continue;
+                    };
+                    let pinned = self
+                        .doc
+                        .comments
+                        .pinned_comments
+                        .contains(&(cur_sheet_id, card_key));
+                    slots.push(VisibleCommentSlot {
+                        mr1,
+                        mc1,
+                        cell_rect,
+                        clip_rect,
+                        pinned,
+                        ephemeral: false,
+                    });
                 }
             } else {
-                // 1) 单格固定常显批注
+                // 1) 单格固定常显批注（先裁剪可见性，再入槽）
                 if !readonly && !self.doc.comments.pinned_comments.is_empty() {
                     let mut pin_keys: Vec<(u32, u32)> = self
                         .doc.comments.pinned_comments
@@ -361,23 +512,38 @@ impl SheetApp {
                         .collect();
                     pin_keys.sort_unstable();
                     for (kr, kc) in pin_keys.into_iter().take(32) {
-                        if let Some(card) = resolve_card(kr, kc, false) {
-                            if seen_keys.insert((card.mr1, card.mc1)) {
-                                cards.push(card);
-                            }
+                        let Some((mr1, mc1, mr2, mc2)) = find_comment_anchor(kr, kc) else {
+                            continue;
+                        };
+                        if !seen_keys.insert((mr1, mc1)) {
+                            continue;
                         }
+                        let Some((cell_rect, clip_rect)) = cell_screen_bounds(mr1, mc1, mr2, mc2)
+                        else {
+                            continue;
+                        };
+                        slots.push(VisibleCommentSlot {
+                            mr1,
+                            mc1,
+                            cell_rect,
+                            clip_rect,
+                            pinned: true,
+                            ephemeral: false,
+                        });
                     }
                 }
                 // 2) 动态悬停（含 360ms 移出宽限，便于鼠标跨缝滑入卡片滚轮翻阅/复制/点击编辑）
                 let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-                let raw_hovered_cell_card = resp
+                let raw_hovered_anchor = resp
                     .hover_pos()
                     .filter(|pos| pos.x > origin.x + head_w && pos.y > origin.y + hh)
-                    .and_then(|pos| resolve_card(view.y.index_at(pos.y), view.x.index_at(pos.x), true));
-                let hovered_cell_card = match raw_hovered_cell_card {
-                    Some(hc)
+                    .and_then(|pos| {
+                        find_comment_anchor(view.y.index_at(pos.y), view.x.index_at(pos.x))
+                    });
+                let hovered_anchor = match raw_hovered_anchor {
+                    Some((mr1, mc1, _, _))
                         if self.interaction.dismissed_hover_comment
-                            == Some((cur_sheet_id, sheetcore::model::CellRef::new(hc.mr1, hc.mc1))) =>
+                            == Some((cur_sheet_id, sheetcore::model::CellRef::new(mr1, mc1))) =>
                     {
                         None
                     }
@@ -391,22 +557,22 @@ impl SheetApp {
                     }
                 };
                 let now = std::time::Instant::now();
-                let mut dynamic_card: Option<CalloutCard> = None;
-                if let Some(hc) = hovered_cell_card {
+                let mut dynamic_anchor: Option<(u32, u32, u32, u32)> = None;
+                if let Some(ha) = hovered_anchor {
                     self.interaction.note_hover_hold = Some((
                         cur_sheet_id,
-                        sheetcore::model::CellRef::new(hc.mr1, hc.mc1),
+                        sheetcore::model::CellRef::new(ha.0, ha.1),
                         now,
                     ));
-                    dynamic_card = Some(hc);
+                    dynamic_anchor = Some(ha);
                 } else if let Some((hold_sid, hold_key, last_at)) = self.interaction.note_hover_hold {
                     if hold_sid == cur_sheet_id
                         && pointer_pos.is_some()
                         && now.saturating_duration_since(last_at)
                             <= std::time::Duration::from_millis(360)
                     {
-                        if let Some(hc) = resolve_card(hold_key.row, hold_key.col, true) {
-                            dynamic_card = Some(hc);
+                        if let Some(ha) = find_comment_anchor(hold_key.row, hold_key.col) {
+                            dynamic_anchor = Some(ha);
                             ctx.request_repaint_after(std::time::Duration::from_millis(45));
                         } else {
                             self.interaction.note_hover_hold = None;
@@ -416,7 +582,7 @@ impl SheetApp {
                     }
                 }
                 // 3) 若无悬停批注，按偏好自动展开当前选中格批注
-                if dynamic_card.is_none()
+                if dynamic_anchor.is_none()
                     && !readonly
                     && self.editing.is_none()
                     && self.app.auto_show_selected_comment
@@ -424,61 +590,91 @@ impl SheetApp {
                         self.interaction.dismissed_selected_comment != Some((cur_sheet_id, a))
                     })
                 {
-                    dynamic_card = resolve_card(self.sel.0, self.sel.1, true);
+                    dynamic_anchor = find_comment_anchor(self.sel.0, self.sel.1);
                 }
-                if let Some(dc) = dynamic_card {
-                    if seen_keys.insert((dc.mr1, dc.mc1)) {
-                        cards.push(dc);
+                if let Some((mr1, mc1, mr2, mc2)) = dynamic_anchor {
+                    if seen_keys.insert((mr1, mc1)) {
+                        if let Some((cell_rect, clip_rect)) = cell_screen_bounds(mr1, mc1, mr2, mc2)
+                        {
+                            let key = sheetcore::model::CellRef::new(mr1, mc1);
+                            let pinned = !readonly
+                                && self
+                                    .doc
+                                    .comments
+                                    .pinned_comments
+                                    .contains(&(cur_sheet_id, key));
+                            slots.push(VisibleCommentSlot {
+                                mr1,
+                                mc1,
+                                cell_rect,
+                                clip_rect,
+                                pinned,
+                                ephemeral: true,
+                            });
+                        }
                     }
                 }
             }
 
-            let multi_mode = cards.len() > 1;
+            if slots.is_empty() {
+                return;
+            }
+
+            let multi_mode = slots.len() > 1;
             let screen = ctx.screen_rect();
             let pal = theme::palette();
             let body_color = pal.text;
-            let mut occupied: Vec<Rect> = Vec::with_capacity(cards.len());
+            let screen_max_w = (screen.width() - 32.0).max(220.0);
+            let screen_body_cap = (screen.height() - 108.0).max(110.0);
+            let max_body_h = if multi_mode {
+                (screen.height() * 0.30).clamp(150.0, 240.0).min(screen_body_cap)
+            } else {
+                (screen.height() * 0.48).clamp(200.0, 420.0).min(screen_body_cap)
+            };
+            let edit_blocked_now = readonly || self.is_edit_blocked();
+            let tr = crate::i18n::pick;
+            let cache_doc_uid = if readonly { 0 } else { self.doc_uid };
+            let zoom_bits = self.doc.view.zoom.to_bits();
+            let layout_cache_arc = comment_layout_cache(ctx);
+            {
+                let epoch = CommentLayoutEpoch {
+                    ppp_bits: ctx.pixels_per_point().to_bits(),
+                    fonts_gen: system_fonts::generation(),
+                    font_atlas: grid_render_cache::FontAtlasId::current(ctx),
+                    is_en: crate::i18n::is_en(),
+                };
+                if let Ok(mut guard) = layout_cache_arc.lock() {
+                    guard.sync_epoch(epoch);
+                }
+            }
+
+            // 浮签和引线属于工作表，不能覆盖查找栏等非模态前景窗口。
+            let callout_order = egui::Order::Middle;
+            let measure_p = ctx.layer_painter(egui::LayerId::new(
+                callout_order,
+                egui::Id::new("note_callout_leader_layer"),
+            ));
+
+            let mut occupied: Vec<Rect> = Vec::with_capacity(slots.len());
             let mut actions: Vec<CalloutAction> = Vec::new();
             let mut hovered_card_key: Option<sheetcore::model::CellRef> = None;
-            let edit_blocked_now = readonly || self.is_edit_blocked();
 
-            for card in cards {
-                let Some((cell_rect, clip_rect)) =
-                    cell_screen_bounds(card.mr1, card.mc1, card.mr2, card.mc2)
-                else {
-                    continue;
+            for slot in slots {
+                let (cell_rect, clip_rect) = (slot.cell_rect, slot.clip_rect);
+                let key = sheetcore::model::CellRef::new(slot.mr1, slot.mc1);
+                let (content_fp, card_kind, is_long_card) = {
+                    let Some(sh_ref) = (if readonly {
+                        self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s))
+                    } else {
+                        Some(self.wb.sheet(self.sheet_idx))
+                    }) else {
+                        continue;
+                    };
+                    let Some(res) = comment_fingerprint_and_kind(sh_ref, key) else {
+                        continue;
+                    };
+                    res
                 };
-                let key = sheetcore::model::CellRef::new(card.mr1, card.mc1);
-                let tr = crate::i18n::pick;
-                let avatar_author = if card.author.trim().is_empty() {
-                    "CELLAN"
-                } else {
-                    card.author.trim()
-                };
-                let mut hdr = if card.author.trim().is_empty() {
-                    cell_name(card.mr1, card.mc1)
-                } else {
-                    format!("{} · {}", cell_name(card.mr1, card.mc1), card.author.trim())
-                };
-                if card.reply_count > 1 {
-                    hdr.push_str(&format!(" ({})", card.reply_count));
-                }
-                if card.resolved {
-                    hdr.push_str(tr(" [已解决]", " [Resolved]"));
-                }
-                let card_kind = if card.is_thread && card.resolved {
-                    crate::comments_panel::CommentCardKind::ThreadedResolved
-                } else if card.is_thread {
-                    crate::comments_panel::CommentCardKind::ThreadedOpen
-                } else {
-                    crate::comments_panel::CommentCardKind::LegacyNote
-                };
-                let surf = crate::comments_panel::comment_surface_palette(pal, card_kind);
-                let (bg_col, hdr_bg, border_col, hdr_color) =
-                    (surf.body_bg, surf.header_bg, surf.border, surf.header_fg);
-                let line_count = card.text.split('\n').count().max(1);
-                let is_long_card = line_count > 10 || card.text.chars().count() > 260;
-                let screen_max_w = (screen.width() - 32.0).max(220.0);
                 let max_card_w = if multi_mode {
                     320.0f32.min(screen_max_w)
                 } else if is_long_card {
@@ -486,55 +682,170 @@ impl SheetApp {
                 } else {
                     380.0f32.min(screen_max_w)
                 };
-                let min_card_w = (if edit_blocked_now { 200.0f32 } else { 236.0f32 }).min(max_card_w);
-                let screen_body_cap = (screen.height() - 108.0).max(110.0);
-                let max_body_h = if multi_mode {
-                    (screen.height() * 0.30).clamp(150.0, 240.0).min(screen_body_cap)
-                } else {
-                    (screen.height() * 0.48).clamp(200.0, 420.0).min(screen_body_cap)
+                let surf = crate::comments_panel::comment_surface_palette(pal, card_kind);
+                let (bg_col, hdr_bg, border_col, hdr_color) =
+                    (surf.body_bg, surf.header_bg, surf.border, surf.header_fg);
+                let layout_key = CommentCardLayoutKey {
+                    doc_uid: cache_doc_uid,
+                    sheet_identity: cur_sheet_id,
+                    row: slot.mr1,
+                    col: slot.mc1,
+                    content_fp,
+                    zoom_bits,
+                    max_card_w_bits: max_card_w.to_bits(),
+                    max_body_h_bits: max_body_h.to_bits(),
+                    edit_blocked: edit_blocked_now,
+                    body_color: body_color.to_array(),
+                    hdr_color: hdr_color.to_array(),
                 };
-                // 浮签和引线属于工作表，不能覆盖查找栏等非模态前景窗口。
-                let callout_order = egui::Order::Middle;
-                let measure_p = ctx.layer_painter(egui::LayerId::new(
-                    callout_order,
-                    egui::Id::new("note_callout_leader_layer"),
-                ));
-                let body_g_initial = measure_p.layout(
-                    card.text.clone(),
-                    FontId::proportional(12.0),
-                    body_color,
-                    (max_card_w - 22.0).max(120.0),
-                );
-                let hdr_g = measure_p.layout_no_wrap(
-                    hdr.clone(),
-                    ui_kit::medium_in(ctx, 12.0),
-                    hdr_color,
-                );
-                // 预留头像(22px) + 右侧 14px 图标按钮组(编辑态 4×22px，只读态 2×22px)与左右内边距
-                let toolbar_extra = if edit_blocked_now { 88.0 } else { 134.0 };
-                let box_w = (hdr_g.size().x + toolbar_extra)
-                    .max(body_g_initial.size().x + 26.0)
-                    .clamp(min_card_w, max_card_w);
-                let body_g_fit = measure_p.layout(
-                    card.text.clone(),
-                    FontId::proportional(12.0),
-                    body_color,
-                    (box_w - 20.0).max(100.0),
-                );
-                let needs_scroll = body_g_fit.size().y > max_body_h + 1.0;
-                let body_g = if needs_scroll {
-                    measure_p.layout(
-                        card.text.clone(),
+                let cached = if let Some(hit) = layout_cache_arc
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.get_card(&layout_key))
+                {
+                    hit
+                } else {
+                    let resolved_content = {
+                        let Some(sh_ref) = (if readonly {
+                            self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s))
+                        } else {
+                            Some(self.wb.sheet(self.sheet_idx))
+                        }) else {
+                            continue;
+                        };
+                        if let Some(tc) = sh_ref.threads.get(&key) {
+                            Some((
+                                tc.root_author().trim().to_owned(),
+                                tc.summary_text(),
+                                tc.entries.len(),
+                                tc.resolved,
+                            ))
+                        } else {
+                            sh_ref.notes.get(&key).map(|n| {
+                                (n.author.trim().to_owned(), n.text.clone(), 0usize, false)
+                            })
+                        }
+                    };
+                    let Some((trimmed_author, text_owned, reply_count, resolved)) = resolved_content
+                    else {
+                        continue;
+                    };
+                    let avatar_author: std::sync::Arc<str> = if trimmed_author.is_empty() {
+                        std::sync::Arc::from("CELLAN")
+                    } else {
+                        std::sync::Arc::from(trimmed_author.as_str())
+                    };
+                    let mut hdr = if trimmed_author.is_empty() {
+                        cell_name(slot.mr1, slot.mc1)
+                    } else {
+                        format!("{} · {}", cell_name(slot.mr1, slot.mc1), trimmed_author)
+                    };
+                    if reply_count > 1 {
+                        hdr.push_str(&format!(" ({})", reply_count));
+                    }
+                    if resolved {
+                        hdr.push_str(tr(" [已解决]", " [Resolved]"));
+                    }
+                    let line_count = text_owned.split('\n').count().max(1);
+                    let min_card_w =
+                        (if edit_blocked_now { 200.0f32 } else { 236.0f32 }).min(max_card_w);
+                    // 预留头像(22px) + 右侧 14px 图标按钮组(编辑态 4×22px，只读态 2×22px)与左右内边距
+                    let toolbar_extra = if edit_blocked_now { 88.0 } else { 134.0 };
+                    let text_arc: std::sync::Arc<str> = std::sync::Arc::from(text_owned.as_str());
+                    let max_body_w = (max_card_w - 20.0).max(100.0).floor();
+                    let mut layout_calls = 0u64;
+
+                    // 统一按卡片正文内宽 (max_card_w - 20) 排版一次正文；
+                    // 对短卡片 w0 <= box_w - 20 <= max_body_w，无需再做二次 fit 排版。
+                    let body_g_initial = measure_p.layout(
+                        text_owned,
                         FontId::proportional(12.0),
                         body_color,
-                        (box_w - 30.0).max(96.0),
-                    )
-                } else {
-                    body_g_fit
+                        max_body_w,
+                    );
+                    layout_calls += 1;
+
+                    let hdr_font = ui_kit::medium_in(ctx, 12.0);
+                    let hdr_g_full = measure_p.layout_no_wrap(hdr, hdr_font.clone(), hdr_color);
+                    layout_calls += 1;
+
+                    let box_w = (hdr_g_full.size().x + toolbar_extra)
+                        .max(body_g_initial.size().x + 26.0)
+                        .clamp(min_card_w, max_card_w)
+                        .ceil()
+                        .min(max_card_w);
+
+                    let hdr_max_w = (box_w - toolbar_extra).max(24.0).floor();
+                    let hdr_galley = if hdr_g_full.size().x > hdr_max_w {
+                        let mut job = egui::text::LayoutJob::single_section(
+                            hdr_g_full.text().to_owned(),
+                            egui::TextFormat::simple(hdr_font, hdr_color),
+                        );
+                        job.wrap.max_width = hdr_max_w;
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = true;
+                        job.wrap.overflow_character = Some('…');
+                        layout_calls += 1;
+                        measure_p.layout_job(job)
+                    } else {
+                        hdr_g_full
+                    };
+
+                    let needs_scroll = body_g_initial.size().y > max_body_h + 1.0;
+                    let scroll_body_w = (box_w - 30.0).max(96.0).floor();
+                    let body_galley = if needs_scroll && body_g_initial.size().x > scroll_body_w {
+                        layout_calls += 1;
+                        measure_p.layout(
+                            text_arc.as_ref().to_owned(),
+                            FontId::proportional(12.0),
+                            body_color,
+                            scroll_body_w,
+                        )
+                    } else {
+                        body_g_initial
+                    };
+
+                    let footer_label_galley = if needs_scroll {
+                        let footer_txt = if crate::i18n::is_en() {
+                            format!("{line_count} lines · Scroll")
+                        } else {
+                            format!("共 {line_count} 行 · 滚轮翻阅")
+                        };
+                        layout_calls += 1;
+                        Some(measure_p.layout_no_wrap(
+                            footer_txt,
+                            FontId::proportional(11.0),
+                            hdr_color,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    let footer_h = if needs_scroll { 26.0 } else { 0.0 };
+                    let est_body_h = body_galley.size().y.min(max_body_h);
+                    let est_box_h = (est_body_h + 52.0 + footer_h).max(58.0);
+                    let built = CachedCommentCardLayout {
+                        last_used_gen: 0,
+                        avatar_author,
+                        text: text_arc,
+                        hdr_galley,
+                        body_galley,
+                        footer_label_galley,
+                        box_w,
+                        est_box_h,
+                        footer_h,
+                        needs_scroll,
+                    };
+                    if let Ok(mut g) = layout_cache_arc.lock() {
+                        g.insert_card(layout_key, built.clone(), layout_calls);
+                    }
+                    built
                 };
-                let footer_h = if needs_scroll { 26.0 } else { 0.0 };
-                let est_body_h = body_g.size().y.min(max_body_h);
-                let est_box_h = (est_body_h + 52.0 + footer_h).max(58.0);
+                let box_w = cached.box_w;
+                let est_box_h = cached.est_box_h;
+                let footer_h = cached.footer_h;
+                let needs_scroll = cached.needs_scroll;
+                let avatar_author = cached.avatar_author.as_ref();
 
                 let user_offset = self
                     .doc.comments.comment_card_offsets
@@ -572,7 +883,7 @@ impl SheetApp {
                     by = (by + user_offset.y).clamp(screen.top() + 8.0, (screen.bottom() - est_box_h - 8.0).max(screen.top() + 8.0));
                 }
 
-                let area_id = egui::Id::new(("note_callout_card", cur_sheet_id, card.mr1, card.mc1));
+                let area_id = egui::Id::new(("note_callout_card", cur_sheet_id, slot.mr1, slot.mc1));
                 let area_first_frame = egui::AreaState::load(ctx, area_id).is_none();
                 let area_resp = egui::Area::new(area_id)
                     .order(callout_order)
@@ -625,12 +936,9 @@ impl SheetApp {
                                             );
                                             let title_resp = ui
                                                 .add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&hdr)
-                                                            .font(ui_kit::medium_in(ctx, 12.0))
-                                                            .color(hdr_color),
-                                                    )
-                                                    .truncate()
+                                                    egui::Label::new(egui::WidgetText::Galley(
+                                                        std::sync::Arc::clone(&cached.hdr_galley),
+                                                    ))
                                                     .sense(Sense::click_and_drag()),
                                                 )
                                                 .on_hover_text(tr(
@@ -728,7 +1036,7 @@ impl SheetApp {
                                                     actions.push(CalloutAction::Close(cur_sheet_id, key));
                                                 }
                                                 if !edit_blocked_now {
-                                                    let pin_col = if card.pinned {
+                                                    let pin_col = if slot.pinned {
                                                         pal.accent
                                                     } else {
                                                         hdr_color
@@ -739,8 +1047,8 @@ impl SheetApp {
                                                         crate::ui_icons::Icon::Pin,
                                                         pin_col,
                                                         subtle_hover,
-                                                        Some(card.pinned),
-                                                        if card.pinned {
+                                                        Some(slot.pinned),
+                                                        if slot.pinned {
                                                             tr("取消固定显示", "Unpin comment")
                                                         } else {
                                                             tr("固定常显此批注", "Pin comment visible")
@@ -748,7 +1056,7 @@ impl SheetApp {
                                                     )
                                                     .clicked()
                                                     {
-                                                        actions.push(CalloutAction::TogglePin(card.mr1, card.mc1));
+                                                        actions.push(CalloutAction::TogglePin(slot.mr1, slot.mc1));
                                                     }
                                                     if icon_btn(
                                                         ui,
@@ -762,8 +1070,8 @@ impl SheetApp {
                                                     .clicked()
                                                     {
                                                         actions.push(CalloutAction::Edit(
-                                                            card.mr1,
-                                                            card.mc1,
+                                                            slot.mr1,
+                                                            slot.mc1,
                                                             cell_rect.right_top(),
                                                         ));
                                                     }
@@ -780,16 +1088,16 @@ impl SheetApp {
                                                 .clicked()
                                                 {
                                                     actions.push(CalloutAction::Copy(
-                                                        card.mr1,
-                                                        card.mc1,
-                                                        card.text.clone(),
+                                                        slot.mr1,
+                                                        slot.mc1,
+                                                        cached.text.as_ref().to_owned(),
                                                     ));
                                                 }
                                             });
                                         });
                                     });
                                 let _ = hdr_frame;
-                                // 正文区：支持选中复制；超长内容启用随视口自适应上限与清晰暖色调常驻滚动条
+                                // 正文区：直接复用缓存 Galley，保持选中复制且稳态帧零重复排版/零克隆
                                 let scroll_cmd = if needs_scroll {
                                     self.interaction.callout_scroll_cmds.remove(&(cur_sheet_id, key))
                                 } else {
@@ -800,18 +1108,15 @@ impl SheetApp {
                                     .show(ui, |ui| {
                                         let mut show_body_label = |ui: &mut egui::Ui| -> Rect {
                                             let body_resp = ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&card.text)
-                                                        .size(12.0)
-                                                        .color(body_color),
-                                                )
-                                                .selectable(true)
-                                                .wrap(),
+                                                egui::Label::new(egui::WidgetText::Galley(
+                                                    std::sync::Arc::clone(&cached.body_galley),
+                                                ))
+                                                .selectable(true),
                                             );
                                             if !edit_blocked_now && body_resp.double_clicked() {
                                                 actions.push(CalloutAction::Edit(
-                                                    card.mr1,
-                                                    card.mc1,
+                                                    slot.mr1,
+                                                    slot.mc1,
                                                     cell_rect.right_top(),
                                                 ));
                                             }
@@ -824,8 +1129,8 @@ impl SheetApp {
                                                 let body_scroll_id = egui::Id::new((
                                                     "note_callout_scroll",
                                                     cur_sheet_id,
-                                                    card.mr1,
-                                                    card.mc1,
+                                                    slot.mr1,
+                                                    slot.mc1,
                                                 ));
                                                 let mut sa = egui::ScrollArea::vertical()
                                                     .id_salt(body_scroll_id)
@@ -863,6 +1168,7 @@ impl SheetApp {
                                     });
                                 // 超长批注底栏提示：显式告知行数并支持一键回顶/到底或打开大窗编辑
                                 if needs_scroll {
+                                    let hdr_color_key = hdr_color.to_array();
                                     let foot_frame = egui::Frame::new()
                                         .fill(hdr_bg)
                                         .corner_radius(egui::CornerRadius {
@@ -875,29 +1181,41 @@ impl SheetApp {
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                                ui.label(
-                                                    egui::RichText::new(if crate::i18n::is_en() {
-                                                        format!("{line_count} lines · Scroll")
-                                                    } else {
-                                                        format!("共 {line_count} 行 · 滚轮翻阅")
-                                                    })
-                                                    .size(11.0)
-                                                    .color(hdr_color),
-                                                );
+                                                if let Some(fg) = cached.footer_label_galley.as_ref() {
+                                                    ui.label(egui::WidgetText::Galley(
+                                                        std::sync::Arc::clone(fg),
+                                                    ));
+                                                }
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
                                                         ui.spacing_mut().item_spacing.x = 4.0;
                                                         let foot_btn = |ui: &mut egui::Ui,
-                                                                        tag: &str,
+                                                                        tag: &'static str,
                                                                         lbl: &str,
                                                                         tip: &str|
                                                          -> egui::Response {
-                                                            let g = ui.painter().layout_no_wrap(
-                                                                lbl.to_owned(),
-                                                                FontId::proportional(11.0),
-                                                                hdr_color,
-                                                            );
+                                                            let g = if let Some(hit) = layout_cache_arc
+                                                                .lock()
+                                                                .ok()
+                                                                .and_then(|g| g.get_footer_btn(tag, hdr_color_key))
+                                                            {
+                                                                hit
+                                                            } else {
+                                                                let built = ui.painter().layout_no_wrap(
+                                                                    lbl.to_owned(),
+                                                                    FontId::proportional(11.0),
+                                                                    hdr_color,
+                                                                );
+                                                                if let Ok(mut g) = layout_cache_arc.lock() {
+                                                                    g.insert_footer_btn(
+                                                                        tag,
+                                                                        hdr_color_key,
+                                                                        std::sync::Arc::clone(&built),
+                                                                    );
+                                                                }
+                                                                built
+                                                            };
                                                             let (r, resp) = ui.allocate_exact_size(
                                                                 Vec2::new(g.size().x + 8.0, 18.0),
                                                                 Sense::click(),
@@ -959,8 +1277,8 @@ impl SheetApp {
                                                             .clicked()
                                                         {
                                                             actions.push(CalloutAction::Edit(
-                                                                card.mr1,
-                                                                card.mc1,
+                                                                slot.mr1,
+                                                                slot.mc1,
                                                                 cell_rect.right_top(),
                                                             ));
                                                         }
@@ -1059,8 +1377,11 @@ impl SheetApp {
                         pal,
                     );
                     card_p.galley(
-                        egui::pos2(actual_rect.left() + 31.0, hdr_rect.center().y - hdr_g.size().y * 0.5),
-                        hdr_g,
+                        egui::pos2(
+                            actual_rect.left() + 31.0,
+                            hdr_rect.center().y - cached.hdr_galley.size().y * 0.5,
+                        ),
+                        std::sync::Arc::clone(&cached.hdr_galley),
                         hdr_color,
                     );
                     let body_clip = Rect::from_min_max(
@@ -1070,13 +1391,13 @@ impl SheetApp {
                     if body_clip.is_positive() {
                         measure_p.with_clip_rect(body_clip).galley(
                             egui::pos2(actual_rect.left() + 10.0, hdr_rect.bottom() + 6.0),
-                            body_g,
+                            std::sync::Arc::clone(&cached.body_galley),
                             body_color,
                         );
                     }
                 }
 
-                if card.ephemeral {
+                if slot.ephemeral {
                     if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
                         if actual_rect.expand(6.0).contains(p) {
                             hovered_card_key = Some(key);
@@ -1306,5 +1627,174 @@ mod tests {
         app.doc_uid = app.doc_uid.wrapping_add(1);
         let _ = app.cached_show_all_comment_keys(&ctx);
         assert_eq!(cache_builds(&ctx), 7);
+    }
+
+    fn layout_cache_stats(ctx: &egui::Context) -> (u64, u64, usize) {
+        let id = egui::Id::new(COMMENT_LAYOUT_CACHE_ID);
+        ctx.data(|d| {
+            d.get_temp::<std::sync::Arc<std::sync::Mutex<CommentCalloutLayoutCache>>>(id)
+                .and_then(|arc| {
+                    arc.lock()
+                        .ok()
+                        .map(|g| (g.resolves, g.layouts, g.entries.len()))
+                })
+                .unwrap_or((0, 0, 0))
+        })
+    }
+
+    #[test]
+    fn comment_callout_culls_offscreen_before_resolve_and_caches_layout() {
+        let _env = crate::test_env::TestEnv::new("comments-cull-and-layout-cache");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.show_all_comments = true;
+
+        // 1) 全为离屏批注（第 500..540 行）：应先做视口裁剪，零 resolve/克隆/排版
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 500..540u32 {
+                sh.notes.insert(
+                    CellRef::new(r, 0),
+                    Note {
+                        r,
+                        c: 0,
+                        text: format!("离屏批注正文 {r}"),
+                        author: "离屏作者".into(),
+                    },
+                );
+            }
+        }
+        let run_pane = |app: &mut SheetApp, ctx: &egui::Context, size: egui::Vec2| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+                },
+            )
+        };
+        let screen_1200 = egui::vec2(1200.0, 760.0);
+        for _ in 0..3 {
+            let _ = run_pane(&mut app, &ctx, screen_1200);
+        }
+        assert!(app.interaction.last_comment_callout_rects.is_empty(), "离屏批注不应绘制卡片");
+        assert_eq!(
+            layout_cache_stats(&ctx),
+            (0, 0, 0),
+            "离屏批注必须在 resolve/克隆/排版之前就被视口裁剪拦截"
+        );
+
+        // 2) 插入 1 张可见短批注 + 1 张可见长滚动批注：冷帧仅做必要排版，稳态帧零重复 resolve 与排版
+        let long_body = (1..=30)
+            .map(|i| format!("第 {i:02} 行：这是一段用于触发长批注滚动条与底栏缓存的财务复核说明文本。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note {
+                    r: 0,
+                    c: 0,
+                    text: "短批注内容".into(),
+                    author: "甲".into(),
+                },
+            );
+            sh.notes.insert(
+                CellRef::new(2, 0),
+                Note {
+                    r: 2,
+                    c: 0,
+                    text: long_body,
+                    author: "乙".into(),
+                },
+            );
+        }
+        let _ = run_pane(&mut app, &ctx, screen_1200);
+        assert_eq!(app.interaction.last_comment_callout_rects.len(), 2, "应仅渲染 2 张可见批注卡");
+        let (res_cold, lay_cold, entries_cold) = layout_cache_stats(&ctx);
+        assert_eq!(res_cold, 2, "仅 2 张可见卡片应触发 resolve（40 张离屏卡片保持零 resolve）");
+        assert_eq!(entries_cold, 2);
+        assert!(lay_cold > 0);
+
+        // 连续 4 帧稳态渲染：resolves 与 layouts 必须严格零增长
+        for _ in 0..4 {
+            let _ = run_pane(&mut app, &ctx, screen_1200);
+            assert_eq!(app.interaction.last_comment_callout_rects.len(), 2);
+        }
+        let (res_steady, lay_steady, _) = layout_cache_stats(&ctx);
+        assert_eq!(res_steady, res_cold, "稳态帧命中缓存后不得重复 resolve/克隆");
+        assert_eq!(lay_steady, lay_cold, "稳态帧命中缓存后不得重复执行文本排版测量");
+
+        // 3) 正文变更 -> 仅受影响卡片失效重建
+        app.wb
+            .sheet_mut(0)
+            .notes
+            .get_mut(&CellRef::new(0, 0))
+            .unwrap()
+            .text = "短批注已修订".into();
+        let _ = run_pane(&mut app, &ctx, screen_1200);
+        let (res_after_edit, lay_after_edit, _) = layout_cache_stats(&ctx);
+        assert_eq!(res_after_edit, res_steady + 1, "修改单格批注正文应仅重建该卡片");
+        assert!(lay_after_edit > lay_steady);
+
+        // 4) 缩放变更 -> 失效重建
+        app.doc.view.zoom = 1.25;
+        let _ = run_pane(&mut app, &ctx, screen_1200);
+        let (res_after_zoom, lay_after_zoom, _) = layout_cache_stats(&ctx);
+        assert_eq!(res_after_zoom, res_after_edit + 2, "缩放变更应使 2 张可见卡片缓存失效");
+        assert!(lay_after_zoom > lay_after_edit);
+
+        // 5) 视口宽裕缩放不抖动缓存；缩窄至改变 max_card_w 时正确失效重建
+        let screen_1100 = egui::vec2(1100.0, 760.0);
+        let _ = run_pane(&mut app, &ctx, screen_1100);
+        assert_eq!(
+            layout_cache_stats(&ctx).0,
+            res_after_zoom,
+            "宽屏微调不改变 max_card_w 时应继续命中缓存"
+        );
+        let screen_narrow = egui::vec2(290.0, 760.0);
+        let _ = run_pane(&mut app, &ctx, screen_narrow);
+        let (res_after_width, lay_after_width, _) = layout_cache_stats(&ctx);
+        assert_eq!(res_after_width, res_after_zoom + 2, "缩窄视口改变 max_card_w 应使卡片缓存失效");
+        assert!(lay_after_width > lay_after_zoom);
+
+        // 6) FontAtlasId 变更（替换字体定义触发新图集）-> 整表缓存清空重建
+        let mut defs = ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone());
+        let fam = defs.families[&egui::FontFamily::Proportional].clone();
+        defs.families
+            .insert(egui::FontFamily::Name("comment-cache-atlas-test".into()), fam);
+        ctx.set_fonts(defs);
+        let _ = run_pane(&mut app, &ctx, screen_narrow);
+        let (res_after_atlas, lay_after_atlas, entries_after_atlas) = layout_cache_stats(&ctx);
+        assert_eq!(res_after_atlas, res_after_width + 2, "字体图集切换应清空并重建 2 张可见卡片");
+        assert!(lay_after_atlas > lay_after_width);
+        assert_eq!(entries_after_atlas, 2, "字体图集切换后旧缓存项应已清空");
+
+        // 7) M9 容量上限约束：写入超过 COMMENT_LAYOUT_CACHE_CAP 项后仍严格收敛在上限内
+        let cache_arc = comment_layout_cache(&ctx);
+        {
+            let mut guard = cache_arc.lock().unwrap();
+            let sample = guard.entries.values().next().unwrap().clone();
+            let base_key = *guard.entries.keys().next().unwrap();
+            for i in 0..(COMMENT_LAYOUT_CACHE_CAP as u32 + 40) {
+                let mut k = base_key;
+                k.row = 10_000 + i;
+                guard.frame_gen = guard.frame_gen.wrapping_add(1);
+                guard.insert_card(k, sample.clone(), 0);
+            }
+            assert!(
+                guard.entries.len() <= COMMENT_LAYOUT_CACHE_CAP,
+                "批注排版缓存必须严格受限于 COMMENT_LAYOUT_CACHE_CAP={COMMENT_LAYOUT_CACHE_CAP}，实际={}",
+                guard.entries.len()
+            );
+        }
     }
 }

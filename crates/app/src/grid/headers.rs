@@ -195,6 +195,25 @@ fn format_outline_level_tooltip(is_cols: bool, k: u8, max_lv: u8) -> String {
     }
 }
 
+/// 同帧大纲轨道悬停与点击命中去重：当 `click_pos == hover_pos` 时复用悬停命中结果，
+/// 避免点击帧对同一坐标重复调用两次命中测试。
+#[inline]
+fn resolve_outline_hover_and_click<T: Copy>(
+    hover_pos: Option<egui::Pos2>,
+    click_pos: Option<egui::Pos2>,
+    mut test_hit: impl FnMut(egui::Pos2) -> Option<T>,
+) -> (Option<(egui::Pos2, T)>, Option<T>) {
+    let hover_hit = hover_pos.and_then(|p| test_hit(p).map(|h| (p, h)));
+    let click_hit = click_pos.and_then(|p| {
+        if hover_pos == Some(p) {
+            hover_hit.map(|(_, h)| h)
+        } else {
+            test_hit(p)
+        }
+    });
+    (hover_hit, click_hit)
+}
+
 fn snap_px(v: f32, ppp: f32) -> f32 {
     (v * ppp).round() / ppp
 }
@@ -1020,6 +1039,146 @@ mod tests {
     }
 
     #[test]
+    fn outline_visible_binary_search_matches_full_scan_and_dedups_click_hit() {
+        let mut sh = sheetcore::model::Sheet::new("OutlineBinSearch");
+        // 构造跨 1..=7 级嵌套的大规模行大纲（含第 0 行、大行号与 MAX_ROWS-1 边界）
+        for blk in 0..400u32 {
+            let base = blk * 40;
+            for lv in 1..=7u8 {
+                let off = u32::from(lv - 1) * 2;
+                let end = base + 34 - off;
+                for r in (base + off)..=end {
+                    let e = sh.row_levels.entry(r).or_insert(0);
+                    *e = (*e).max(lv);
+                }
+            }
+        }
+        sh.row_levels.insert(sheetcore::sync::MAX_ROWS - 2, 1);
+        sh.row_levels.insert(sheetcore::sync::MAX_ROWS - 1, 1);
+
+        // 对称构造跨 1..=7 级嵌套的列大纲（含 0 列与 MAX_COLS-1 边界）
+        for blk in 0..120u32 {
+            let base = blk * 40;
+            for lv in 1..=7u8 {
+                let off = u32::from(lv - 1) * 2;
+                let end = base + 34 - off;
+                for c in (base + off)..=end {
+                    let e = sh.col_levels.entry(c).or_insert(0);
+                    *e = (*e).max(lv);
+                }
+            }
+        }
+        sh.col_levels.insert(sheetcore::sync::MAX_COLS - 2, 1);
+        sh.col_levels.insert(sheetcore::sync::MAX_COLS - 1, 1);
+
+        let outline = OutlineGroups::from_sheet(&sh);
+        assert_eq!(outline.max_row_level(), 7);
+        assert_eq!(outline.max_col_level(), 7);
+        assert!(outline.rows.len() > 2_500);
+        assert!(outline.cols.len() > 800);
+
+        let brute_filter = |all: &[(u32, u32, u8)], vis_min: u32, vis_max: u32, summary_after: bool, max_idx: u32| -> Vec<(u32, u32, u8)> {
+            if vis_min > vis_max {
+                return Vec::new();
+            }
+            all.iter()
+                .copied()
+                .filter(|&(gs, ge, _)| {
+                    let sum_idx = if summary_after {
+                        ge.saturating_add(1).min(max_idx)
+                    } else {
+                        gs.saturating_sub(1)
+                    };
+                    !((ge < vis_min || gs > vis_max) && (sum_idx < vis_min || sum_idx > vis_max))
+                })
+                .collect()
+        };
+
+        let row_windows = [
+            (0, 5),                                                  // 冻结区窗口
+            (35, 35),                                                // 仅命中汇总行 ge+1 的边界
+            (39, 39),                                                // 仅命中下一组 gs-1 的边界
+            (8_000, 8_060),                                          // 中段正文窗口
+            (15_960, 16_010),                                        // 尾段边界
+            (sheetcore::sync::MAX_ROWS - 3, sheetcore::sync::MAX_ROWS - 1), // 最大行边界
+            (500_000, 500_050),                                      // 空区间
+            (100, 50),                                               // 反转空窗口
+        ];
+        for summary_below in [true, false] {
+            for &(vmin, vmax) in &row_windows {
+                let want = brute_filter(&outline.rows, vmin, vmax, summary_below, sheetcore::sync::MAX_ROWS - 1);
+                let got: Vec<_> = outline.visible_rows(vmin, vmax, summary_below).collect();
+                assert_eq!(got, want, "行大纲正向二分结果与全量扫描不等价: below={summary_below} win={vmin}..={vmax}");
+                let mut want_rev = want;
+                want_rev.reverse();
+                let got_rev: Vec<_> = outline.visible_rows_rev(vmin, vmax, summary_below).collect();
+                assert_eq!(got_rev, want_rev, "行大纲倒序二分结果（深层优先）与全量扫描不等价: below={summary_below} win={vmin}..={vmax}");
+            }
+        }
+
+        let col_windows = [
+            (0, 4),
+            (35, 35),
+            (39, 39),
+            (2_000, 2_040),
+            (sheetcore::sync::MAX_COLS - 3, sheetcore::sync::MAX_COLS - 1),
+            (10_000, 10_020),
+            (20, 10),
+        ];
+        for summary_right in [true, false] {
+            for &(vmin, vmax) in &col_windows {
+                let want = brute_filter(&outline.cols, vmin, vmax, summary_right, sheetcore::sync::MAX_COLS - 1);
+                let got: Vec<_> = outline.visible_cols(vmin, vmax, summary_right).collect();
+                assert_eq!(got, want, "列大纲正向二分结果与全量扫描不等价: right={summary_right} win={vmin}..={vmax}");
+                let mut want_rev = want;
+                want_rev.reverse();
+                let got_rev: Vec<_> = outline.visible_cols_rev(vmin, vmax, summary_right).collect();
+                assert_eq!(got_rev, want_rev, "列大纲倒序二分结果与全量扫描不等价: right={summary_right} win={vmin}..={vmax}");
+            }
+        }
+
+        // 点击帧命中去重：同坐标 hover + click 仅调用一次 test_hit（含命中与未命中两种情况）
+        let pt = egui::pos2(12.0, 88.0);
+        let mut calls = 0usize;
+        let (hov, clk) = resolve_outline_hover_and_click(Some(pt), Some(pt), |_| {
+            calls += 1;
+            Some((1u32, 5u32, 2u8, false))
+        });
+        assert_eq!(calls, 1, "同坐标 hover+click 命中时应仅执行一次命中测试");
+        assert_eq!(hov, Some((pt, (1, 5, 2, false))));
+        assert_eq!(clk, Some((1, 5, 2, false)));
+
+        let mut miss_calls = 0usize;
+        let (hov_m, clk_m) = resolve_outline_hover_and_click::<u32>(Some(pt), Some(pt), |_| {
+            miss_calls += 1;
+            None
+        });
+        assert_eq!(miss_calls, 1, "同坐标 hover+click 未命中时也应仅执行一次命中测试");
+        assert_eq!(hov_m, None);
+        assert_eq!(clk_m, None);
+
+        // 仅 click 无 hover（如 dumping 模式）仍正常命中；异坐标 hover+click 分别测试
+        let mut click_only_calls = 0usize;
+        let (hov_c, clk_c) = resolve_outline_hover_and_click(None, Some(pt), |_| {
+            click_only_calls += 1;
+            Some(42u32)
+        });
+        assert_eq!(click_only_calls, 1);
+        assert_eq!(hov_c, None);
+        assert_eq!(clk_c, Some(42));
+
+        let pt2 = egui::pos2(24.0, 120.0);
+        let mut diff_calls = 0usize;
+        let (hov_d, clk_d) = resolve_outline_hover_and_click(Some(pt), Some(pt2), |p| {
+            diff_calls += 1;
+            Some(p.x as i32)
+        });
+        assert_eq!(diff_calls, 2);
+        assert_eq!(hov_d, Some((pt, 12)));
+        assert_eq!(clk_d, Some(24));
+    }
+
+    #[test]
     fn hidden_header_gaps_cover_leading_middle_trailing_and_scrolled() {
         let mut cols = sheetcore::layout::Axis::new(72.0);
         cols.hide_many([0, 2, 3, 4]);
@@ -1666,16 +1825,8 @@ impl SheetApp {
                 let Some((&vis_min, &vis_max)) = pane_cols.first().zip(pane_cols.last()) else {
                     return None;
                 };
-                // 优先命中按钮，再命中括号线（倒序确保嵌套更深层优先）
-                for &(gs, ge, glv) in outline.cols.iter().rev() {
-                    let sum_idx = if sum_right {
-                        ge.saturating_add(1).min(16_383)
-                    } else {
-                        gs.saturating_sub(1)
-                    };
-                    if (ge < vis_min || gs > vis_max) && (sum_idx < vis_min || sum_idx > vis_max) {
-                        continue;
-                    }
+                // 优先命中按钮，再命中括号线（按层级倒序二分可见区间，确保嵌套更深层优先）
+                for (gs, ge, glv) in outline.visible_cols_rev(vis_min, vis_max, sum_right) {
                     let all_hidden = sh.hidden_cols.covers_range(gs, ge);
                     let ty = outline_metrics.col_track_y(origin.y, glv);
                     let span = compute_outline_group_span(
@@ -1709,9 +1860,9 @@ impl SheetApp {
                 }
                 None
             };
-            if let Some(p) = outline_hover_pos
-                && let Some((gs, ge, glv, all_hidden)) = test_col_hit(p)
-            {
+            let (hover_hit, click_hit) =
+                resolve_outline_hover_and_click(outline_hover_pos, outline_click_pos, test_col_hit);
+            if let Some((p, (gs, ge, glv, all_hidden))) = hover_hit {
                 hovered_col_group = Some((gs, ge, glv));
                 outline_tooltip = Some((
                     egui::pos2(p.x + 8.0, origin.y + hh + 4.0),
@@ -1719,9 +1870,7 @@ impl SheetApp {
                 ));
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if let Some(p) = outline_click_pos
-                && let Some((gs, ge, _, _)) = test_col_hit(p)
-            {
+            if let Some((gs, ge, _, _)) = click_hit {
                 pending_col_toggle.push((gs, ge));
             }
         }
@@ -1737,15 +1886,7 @@ impl SheetApp {
                 let Some((&vis_min, &vis_max)) = pane_rows.first().zip(pane_rows.last()) else {
                     return None;
                 };
-                for &(gs, ge, glv) in outline.rows.iter().rev() {
-                    let sum_idx = if sum_below {
-                        ge.saturating_add(1).min(1_048_575)
-                    } else {
-                        gs.saturating_sub(1)
-                    };
-                    if (ge < vis_min || gs > vis_max) && (sum_idx < vis_min || sum_idx > vis_max) {
-                        continue;
-                    }
+                for (gs, ge, glv) in outline.visible_rows_rev(vis_min, vis_max, sum_below) {
                     let all_hidden = sh.hidden_rows_user.covers_range(gs, ge);
                     let tx = outline_metrics.row_track_x(origin.x, glv);
                     let span = compute_outline_group_span(
@@ -1779,9 +1920,9 @@ impl SheetApp {
                 }
                 None
             };
-            if let Some(p) = outline_hover_pos
-                && let Some((gs, ge, glv, all_hidden)) = test_row_hit(p)
-            {
+            let (hover_hit, click_hit) =
+                resolve_outline_hover_and_click(outline_hover_pos, outline_click_pos, test_row_hit);
+            if let Some((p, (gs, ge, glv, all_hidden))) = hover_hit {
                 hovered_row_group = Some((gs, ge, glv));
                 outline_tooltip = Some((
                     egui::pos2(origin.x + head_w + 6.0, p.y - 10.0),
@@ -1789,9 +1930,7 @@ impl SheetApp {
                 ));
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if let Some(p) = outline_click_pos
-                && let Some((gs, ge, _, _)) = test_row_hit(p)
-            {
+            if let Some((gs, ge, _, _)) = click_hit {
                 pending_toggle.push((gs, ge));
             }
         }
@@ -2302,22 +2441,10 @@ impl SheetApp {
                     let pos_of = |c: u32| if frozen { view.x.frozen(c) } else { view.x.body(c) };
                     let size_of = |c: u32| cols.size(c) * size_scale;
 
-                    let vis_col_bounds = pane_cols.first().copied().zip(pane_cols.last().copied());
-                    for &(gs, ge, glv) in &outline.cols {
-                        if let Some((vis_min, vis_max)) = vis_col_bounds {
-                            let sum_idx = if sum_right {
-                                ge.saturating_add(1).min(16_383)
-                            } else {
-                                gs.saturating_sub(1)
-                            };
-                            if (ge < vis_min || gs > vis_max)
-                                && (sum_idx < vis_min || sum_idx > vis_max)
-                            {
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
+                    let Some((&vis_min, &vis_max)) = pane_cols.first().zip(pane_cols.last()) else {
+                        return;
+                    };
+                    for (gs, ge, glv) in outline.visible_cols(vis_min, vis_max, sum_right) {
                         let all_hidden = sh.hidden_cols.covers_range(gs, ge);
                         let span = compute_outline_group_span(
                             gs, ge, sum_right, 16_383, all_hidden, pmin, pmax, clo, chi, pos_of, size_of,
@@ -2425,22 +2552,10 @@ impl SheetApp {
                     let pos_of = |r: u32| if frozen { view.y.frozen(r) } else { view.y.body(r) };
                     let size_of = |r: u32| rows.size(r) * size_scale;
 
-                    let vis_row_bounds = pane_rows.first().copied().zip(pane_rows.last().copied());
-                    for &(gs, ge, glv) in &outline.rows {
-                        if let Some((vis_min, vis_max)) = vis_row_bounds {
-                            let sum_idx = if sum_below {
-                                ge.saturating_add(1).min(1_048_575)
-                            } else {
-                                gs.saturating_sub(1)
-                            };
-                            if (ge < vis_min || gs > vis_max)
-                                && (sum_idx < vis_min || sum_idx > vis_max)
-                            {
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
+                    let Some((&vis_min, &vis_max)) = pane_rows.first().zip(pane_rows.last()) else {
+                        return;
+                    };
+                    for (gs, ge, glv) in outline.visible_rows(vis_min, vis_max, sum_below) {
                         let all_hidden = sh.hidden_rows_user.covers_range(gs, ge);
                         let span = compute_outline_group_span(
                             gs, ge, sum_below, 1_048_575, all_hidden, pmin, pmax, clo, chi, pos_of, size_of,
