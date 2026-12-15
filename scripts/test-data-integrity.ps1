@@ -316,7 +316,17 @@ try {
         "sync::tests::peer_apply_restores_and_lazy_baseline_lww_semantics",
         "tx::tests::apply_remote_sort_batch_matches_cell_by_cell_replay_bit_for_bit",
         "axis_structural_sync::tests::stage25_portable_undo_delta_batch_apply_bit_for_bit_parity",
-        "sync::tests::stage25_peer_and_baseline_batch_restore_and_split_off_shift_parity")
+        "sync::tests::stage25_peer_and_baseline_batch_restore_and_split_off_shift_parity",
+        "print::wave5_print_tests::paginate_empty_page_pruning_index_matches_naive_across_all_content_types_and_modes",
+        "print::wave5_print_tests::paginate_many_row_styles_empty_page_pruning_avoids_quadratic_scan",
+        "search::wave5_search_tests::compiled_wildcard_replace_matches_dp_exhaustively_and_avoids_quadratic_blowup",
+        "undo::array_edit_tests::precompressed_spill_and_multi_sheet_cow_batch_roundtrip_and_trim_offload",
+        "data_tools::wave5_data_tools_tests::split_plan_early_aborts_on_large_column_and_streaming_width_and_applies_once",
+        "data_tools::wave5_data_tools_tests::distinct_rows_zero_overflow_buckets_and_forced_hash_collision_parity",
+        "data_tools::wave5_data_tools_tests::remove_duplicates_with_sample_matches_plan_remove_duplicates_with_styles_formulas_dynamic_and_notes",
+        "consolidate::tests::all_functions_handle_negatives_duplicates_and_missing_combinations",
+        "consolidate::tests::online_accumulator_welford_precision_and_all_stats",
+        "consolidate::tests::sparse_large_sources_consolidate_without_dense_3d_allocation")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -1215,7 +1225,31 @@ try {
         "cell_shift::track_d_tests::host_conditional_paste_reorder_cache_skips_matches_and_preserves_cas",
         "document_tasks::partial_calc_tests::structural_calculation_prefers_full_rebuild_only_for_broad_huge_lightweight_shifts",
         "net_sort::tests::sort_batch_chunked_digest_direct_from_sheet_parallel_grids_and_single_pass_apply_match_reference",
-        "net_sort::tests::from_sheet_matches_expand_when_swapping_circular_and_ref_errors")
+        "net_sort::tests::from_sheet_matches_expand_when_swapping_circular_and_ref_errors",
+        "page_setup::tests::page_setup_dialog_caches_pagination_across_redraws_and_invalidates_on_change",
+        "print_studio::tests::print_studio_reuses_sheet_renderer_and_lru_evicts_past_64_pages",
+        "print_studio::tests::print_studio_margin_drag_and_watermark_slider_commit_only_once_on_release",
+        "print_studio::tests::print_studio_png_export_runs_in_background_and_reuses_preview_cache",
+        "print_studio::tests::native_print_streaming_renders_one_page_at_a_time_across_mixed_sheets",
+        "native_print::tests::streaming_gdi_print_rejects_empty_and_unavailable_printer_before_pulling_pages",
+        "fill_ops::tests::offline_fill_cmd_rejects_whole_column_ctrl_a_and_dense_partial_col_without_side_effects",
+        "tx_exec::tests::check_content_coverage_multi_pivot_and_cse_arrays_equivalence_and_complexity",
+        "find_navigation::tests::spill_and_multi_sheet_large_replace_precompresses_off_thread_and_roundtrips_undo",
+        "find_navigation::tests::select_all_find_hits_truncates_over_2000_with_exact_sheet_and_other_counts",
+        "find_navigation::tests::step_find_result_list_binary_search_row_and_column_major",
+        "data_reorder::integrity_tests::async_dedup_uses_prepared_cow_batch_with_undo_redo_styles_formulas_and_concurrent_edit",
+        "data_reorder::integrity_tests::run_split_fast_rejects_oversized_and_allows_sparse_whole_column_and_applies_once",
+        "structural_ops::tests::auto_outline_sparse_matches_dense_and_handles_wide_span_and_case_insensitive_formulas",
+        "structural_ops::tests::ungroup_rows_full_sheet_selection_is_sparse_and_group_rows_enforces_100k_boundary",
+        "cell_shift::track_d_tests::axis_delete_union_cap_and_guest_forward_skips_duplicate_matches",
+        "solver::tests::consolidate_async_external_workbook_commits_and_discards_stale_doc_changes",
+        "small_dialogs::what_if_formula::tests::goal_seek_bg_defers_deps_build_off_ui_thread_and_converges",
+        "small_dialogs::what_if_formula::tests::scenario_summary_reuses_deps_and_offloads_large_workbook_with_stale_guard",
+        "small_dialogs::what_if_formula::tests::data_table_uses_adaptive_recalc_and_offloads_large_workbook_with_stale_guard",
+        "validation::tests::local_validation_ignores_unrelated_sheet_edits_and_uses_lightweight_snapshot",
+        "pivot_ui::slicer_ui::tests::timeline_slicer_caches_buckets_and_virtualizes_horizontal_tiles",
+        "recent::tests::same_path_pure_memory_normalization_handles_case_slashes_and_verbatim_prefixes",
+        "recent::tests::prune_missing_manual_does_not_hold_io_lock_during_probe_and_async_updates_app")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
