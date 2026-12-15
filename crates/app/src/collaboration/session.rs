@@ -1796,6 +1796,11 @@ impl SheetApp {
                     n.broadcast_audit_sync(log);
                 }
                 self.doc.collab.outbox.clear();
+                if let Some(ctx) = wake_ctx.as_ref() {
+                    n.set_wake_ctx(ctx);
+                } else if let Some(ctx) = self.async_host_start_wake_ctx() {
+                    n.set_wake_ctx(&ctx);
+                }
                 self.net = Some(n);
                 self.undo.begin_host_history(site);
                 let ips = session_lock::local_lan_ips();
@@ -2063,6 +2068,9 @@ impl SheetApp {
                     n.takeover = prior.takeover.for_replacement();
                 }
                 self.doc.collab.outbox.clear();
+                if let Some(ctx) = self.async_host_start_wake_ctx() {
+                    n.set_wake_ctx(&ctx);
+                }
                 self.net = Some(n);
                 self.dialogs.collab_chart_app.join_addr = info.host.clone();
                 self.status = format!("正在与 {} 实时协作…", who);
@@ -2355,7 +2363,10 @@ impl SheetApp {
         }
         for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab {
-                if doc.core.net.is_some() || doc.state.collab.pending_host_start.is_some() {
+                if doc.core.net.is_some()
+                    || doc.state.collab.room_lost
+                    || doc.state.collab.pending_host_start.is_some()
+                {
                     doc.state.collab.host_start_wake_ctx = Some(ctx.clone());
                 }
                 if let Some(retry_at) = doc.state.collab.failover_retry_at {
@@ -2747,9 +2758,13 @@ impl SheetApp {
         } else {
             self.doc.collab.room_password.clone()
         };
+        let join_wake_ctx = self.async_host_start_wake_ctx();
         let mut pending_home_join: Option<(u64, bool, bool)> = None;
         if !self.workspace.has_open_workbook {
             self.new_document();
+            if self.doc.collab.host_start_wake_ctx.is_none() {
+                self.doc.collab.host_start_wake_ctx = join_wake_ctx.clone();
+            }
             self.doc.collab.room_password = inherited_pw;
             // 鉴权（Welcome）完成前停留在首页与加入面板，避免口令错误或连接失败后把用户丢在空白表
             self.workspace.has_open_workbook = false;
@@ -2763,6 +2778,9 @@ impl SheetApp {
         {
             // 无论输入 cellan:// 邀请码还是普通 IP:端口，只要当前标签是已有工作簿或正在协作就开新标签，绝不覆盖或断开原会话
             self.open_in_new_tab(PathBuf::new());
+            if self.doc.collab.host_start_wake_ctx.is_none() {
+                self.doc.collab.host_start_wake_ctx = join_wake_ctx.clone();
+            }
             self.doc.collab.room_password = inherited_pw;
             if started_from_home {
                 self.workspace.show_start = true;
@@ -2847,6 +2865,14 @@ impl SheetApp {
                     n.takeover = prior.takeover.for_replacement();
                 }
                 self.doc.collab.outbox.clear();
+                if let Some(ctx) = join_wake_ctx
+                    .as_ref()
+                    .or(self.doc.collab.host_start_wake_ctx.as_ref())
+                {
+                    n.set_wake_ctx(ctx);
+                } else if let Some(ctx) = self.async_host_start_wake_ctx() {
+                    n.set_wake_ctx(&ctx);
+                }
                 self.net = Some(n);
                 self.status = format!("正在后台连接 {addr} …");
             }
@@ -3946,5 +3972,120 @@ mod collab_outbox_session_tests {
         assert!(app.doc.collab.auto_share);
         assert!(app.status.contains("已标记为协作目录"), "status={}", app.status);
         app.leave_session();
+    }
+
+    #[test]
+    fn new_net_sessions_bind_wake_ctx_immediately_on_host_join_lock_and_join_room() {
+        let env = TestEnv::new("net-immediate-wake-ctx");
+        let file = env.path("shared.xlsx");
+        let wb = Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&file, &wb).unwrap();
+
+        fn wait_flag(timeout: std::time::Duration, mut pred: impl FnMut() -> bool) -> bool {
+            let dl = std::time::Instant::now() + timeout;
+            while std::time::Instant::now() < dl {
+                if pred() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            pred()
+        }
+
+        let host_wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let host_wakes_cb = Arc::clone(&host_wakes);
+        let host_ctx = egui::Context::default();
+        host_ctx.set_request_repaint_callback(move |_| {
+            host_wakes_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        });
+
+        // 1. start_host_with_options：创建 Host Net 后必须立刻绑定 wake_ctx（无需等到下一帧 Phase 1）
+        let mut host = SheetApp::new_with_context(&host_ctx, None);
+        host.workspace.show_start = false;
+        host.workspace.has_open_workbook = true;
+        host.wb.path = Some(file.clone());
+        host.doc.collab.host_start_wake_ctx = Some(host_ctx.clone());
+        host.start_host_with_options(None, false);
+        assert!(
+            wait_flag(std::time::Duration::from_secs(5), || {
+                host.poll_pending_host_start(Some(&host_ctx));
+                host.net.is_some()
+            }),
+            "host 应完成预检并创建 Net"
+        );
+        assert!(
+            host.net.as_ref().is_some_and(|n| n.has_wake_ctx()),
+            "start_host_with_options 创建的 Host Net 必须立即绑定 wake_ctx"
+        );
+        session_lock::flush_io_queue();
+        let mut lock_info = session_lock::read(&file).expect("host 应写出占用卡");
+        let port = host.net.as_ref().unwrap().port;
+        lock_info.host = format!("127.0.0.1:{port}");
+        lock_info.hosts = vec![lock_info.host.clone()];
+
+        // 2. join_lock：创建 Guest Net 后必须立即绑定 wake_ctx，并在首包 Welcome 到达时主动唤醒 UI
+        let g1_wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g1_wakes_cb = Arc::clone(&g1_wakes);
+        let g1_ctx = egui::Context::default();
+        g1_ctx.set_request_repaint_callback(move |_| {
+            g1_wakes_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        });
+        let mut g1 = SheetApp::new_with_context(&g1_ctx, None);
+        g1.workspace.show_start = false;
+        g1.workspace.has_open_workbook = true;
+        g1.wb.path = Some(file.clone());
+        g1.doc.collab.host_start_wake_ctx = Some(g1_ctx.clone());
+        g1.join_lock(&lock_info);
+        assert!(
+            g1.net.as_ref().is_some_and(|n| n.has_wake_ctx()),
+            "join_lock 创建的 Guest Net 必须立即绑定 wake_ctx"
+        );
+        assert!(
+            wait_flag(std::time::Duration::from_secs(5), || {
+                g1_wakes.load(std::sync::atomic::Ordering::Acquire) > 0
+            }),
+            "join_lock 后无需任何 Phase 6 轮询即可被到达事件主动唤醒"
+        );
+
+        // 3. join_shared_in_new_tab（跨越 open_in_new_tab）：仍须立刻绑定 wake_ctx 并主动唤醒
+        let g2_wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g2_wakes_cb = Arc::clone(&g2_wakes);
+        let g2_ctx = egui::Context::default();
+        g2_ctx.set_request_repaint_callback(move |_| {
+            g2_wakes_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        });
+        let mut g2 = SheetApp::new_with_context(&g2_ctx, None);
+        g2.workspace.show_start = false;
+        g2.workspace.has_open_workbook = true;
+        g2.wb.sheets[0].set(0, 0, text("existing-local-doc"));
+        g2.doc.collab.host_start_wake_ctx = Some(g2_ctx.clone());
+        let invite = host
+            .net
+            .as_ref()
+            .map(|n| format!("cellan://127.0.0.1:{}#{}", n.port, n.share_secret))
+            .unwrap();
+        g2.dialogs.collab_chart_app.join_addr = invite;
+        g2.join_shared_in_new_tab();
+        assert_eq!(g2.workspace.tabs.len(), 2, "已有本地内容时应在新标签加入");
+        assert!(
+            g2.net.as_ref().is_some_and(|n| n.has_wake_ctx()),
+            "join_shared_in_new_tab 新建标签后的 Guest Net 也必须立即绑定 wake_ctx"
+        );
+        assert!(
+            wait_flag(std::time::Duration::from_secs(5), || {
+                g2_wakes.load(std::sync::atomic::Ordering::Acquire) > 0
+            }),
+            "join_shared_in_new_tab 新建标签后应被首包到达主动唤醒"
+        );
+        assert!(
+            wait_flag(std::time::Duration::from_secs(5), || {
+                host_wakes.load(std::sync::atomic::Ordering::Acquire) > 0
+            }),
+            "访客加入时 Host Net 应立即通过 wake_ctx 唤醒 UI"
+        );
+
+        g2.leave_session();
+        g1.leave_session();
+        host.leave_session();
     }
 }
