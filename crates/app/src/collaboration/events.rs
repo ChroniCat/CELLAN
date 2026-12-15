@@ -33,6 +33,19 @@ impl NetFrameBudget<'_> {
 }
 
 #[inline]
+fn pivots_digest_fast(wb: &sheetcore::Workbook) -> [u8; 32] {
+    if wb.pivots.is_empty()
+        && wb.pivots_removed_parts.is_empty()
+        && wb.pivot_calc_fields.is_empty()
+        && wb.pivot_shifts.is_empty()
+    {
+        static EMPTY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        return *EMPTY.get_or_init(|| sheetcore::pivot_sync::pivots_digest(wb));
+    }
+    sheetcore::pivot_sync::pivots_digest(wb)
+}
+
+#[inline]
 fn cell_meta_unchanged<K, V>(
     cached: &sheetcore::model::CellMetadata<K, V>,
     live: &sheetcore::model::CellMetadata<K, V>,
@@ -2322,6 +2335,17 @@ impl SheetApp {
                         && self.doc.collab.rejoin_outbox.is_none()
                         && !self.has_doc_rejoin_pivot_outbox();
                     let prev_sheet_id = self.wb.sheets.get(self.sheet_idx).map(|s| s.identity);
+                    let pre_reconcile_wb_pages: Vec<sheetcore::Sheet> =
+                        if !self.doc.collab.snapshot_is_delta {
+                            self.wb
+                                .sheets
+                                .iter()
+                                .filter(|sh| !sh.is_empty() || !sh.styles.is_empty())
+                                .map(sheetcore::Sheet::search_snapshot)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     if !self.doc.collab.snapshot_is_delta
                         && let Some((_, ref overlay)) = pending_overlay
                     {
@@ -2331,35 +2355,57 @@ impl SheetApp {
                             self.sheet_idx = self.wb.sheets.len() - 1;
                         }
                     }
-                    fn resolve_axis_styles<'a>(
+                    fn resolve_axis_style_spans(
                         styles: &sheetcore::style::StyleTable,
-                        iter: impl IntoIterator<Item = (&'a u32, &'a u16)>,
-                    ) -> std::collections::BTreeMap<u32, sheetcore::style::CellStyle> {
-                        iter.into_iter()
-                            .filter_map(|(&idx, &sid)| (sid != 0).then(|| (idx, styles.get(sid).clone())))
-                            .collect()
+                        axis: &sheetcore::layout::AxisStyles,
+                    ) -> Vec<(u32, u32, sheetcore::style::CellStyle)> {
+                        let mut out: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
+                        for span in axis.spans() {
+                            if span.style_id == 0 {
+                                continue;
+                            }
+                            let st = styles.get(span.style_id);
+                            if let Some(last) = out.last_mut()
+                                && last.1.saturating_add(1) == span.start
+                                && last.2 == *st
+                            {
+                                last.1 = span.end;
+                            } else {
+                                out.push((span.start, span.end, st.clone()));
+                            }
+                        }
+                        out
                     }
                     let pre_snap_axis_styles: std::collections::HashMap<
                         String,
                         (
                             bool,
                             bool,
-                            std::collections::BTreeMap<u32, sheetcore::style::CellStyle>,
-                            std::collections::BTreeMap<u32, sheetcore::style::CellStyle>,
+                            Vec<(u32, u32, sheetcore::style::CellStyle)>,
+                            Vec<(u32, u32, sheetcore::style::CellStyle)>,
                         ),
                     > = if pending_overlay.is_some() {
                         let styles = &self.wb.styles;
                         self.wb
                             .sheets
                             .iter()
+                            .filter(|s| !s.col_styles_dirty || !s.row_styles_dirty)
                             .map(|s| {
                                 (
                                     s.name.clone(),
                                     (
                                         s.col_styles_dirty,
                                         s.row_styles_dirty,
-                                        resolve_axis_styles(styles, &s.col_styles),
-                                        resolve_axis_styles(styles, &s.row_styles),
+                                        if s.col_styles_dirty {
+                                            Vec::new()
+                                        } else {
+                                            resolve_axis_style_spans(styles, &s.col_styles)
+                                        },
+                                        if s.row_styles_dirty {
+                                            Vec::new()
+                                        } else {
+                                            resolve_axis_style_spans(styles, &s.row_styles)
+                                        },
                                     ),
                                 )
                             })
@@ -2373,6 +2419,9 @@ impl SheetApp {
                         } else if let Some(peer) = self.doc.collab.peer.as_ref() {
                             peer.apply_all_to_workbook(&mut self.wb);
                         }
+                    }
+                    if !pre_reconcile_wb_pages.is_empty() {
+                        crate::recalc_sched::dispose_large_value(pre_reconcile_wb_pages);
                     }
                     let pre_snap_shared_only = !adopt_host_sheets
                         && self.net.as_ref().is_some_and(|n| !n.hosting)
@@ -2435,13 +2484,13 @@ impl SheetApp {
                                     {
                                         if !*was_col_dirty
                                             && sh.col_styles_dirty
-                                            && resolve_axis_styles(styles, &sh.col_styles) == *old_cols
+                                            && resolve_axis_style_spans(styles, &sh.col_styles) == *old_cols
                                         {
                                             sh.col_styles_dirty = false;
                                         }
                                         if !*was_row_dirty
                                             && sh.row_styles_dirty
-                                            && resolve_axis_styles(styles, &sh.row_styles) == *old_rows
+                                            && resolve_axis_style_spans(styles, &sh.row_styles) == *old_rows
                                         {
                                             sh.row_styles_dirty = false;
                                         }
@@ -2454,7 +2503,7 @@ impl SheetApp {
                             }
                             if overlay.has_pivot_models() {
                                 self.discard_superseded_pivot_refreshes();
-                                let d = sheetcore::pivot_sync::pivots_digest(&self.wb);
+                                let d = pivots_digest_fast(&self.wb);
                                 self.doc.collab.shift_intro.synced_pivots_digest = Some(d);
                                 self.doc.collab.shift_intro.last_known_pivots_digest = Some(d);
                                 self.sync_pivot_auto_refresh_markers();
@@ -2777,7 +2826,7 @@ impl SheetApp {
                     self.doc.collab.shift_intro.needs_delta_resync_for_stale = false;
                     if self.doc.collab.shift_intro.last_known_pivots_digest.is_none() {
                         self.doc.collab.shift_intro.last_known_pivots_digest =
-                            Some(sheetcore::pivot_sync::pivots_digest(&self.wb));
+                            Some(pivots_digest_fast(&self.wb));
                     }
                     self.replay_rejoin_outbox();
                     let cancelled = std::mem::take(&mut self.doc.collab.shift_intro.pending_cancelled_edits);
@@ -3931,7 +3980,7 @@ mod frame_budget_tests {
             sheet.set(0, 0, Cell { value: Value::Number(20.0), formula: None });
             net::PreparedGuestSnapshot {
                 sheets: vec![sheet], styles: Default::default(), has_seed_styles: false,
-                merge_ops: vec![], overlay_ops: vec![], max_ts: 2, host_site: 2,
+                merge_ops: vec![], overlay_ops: vec![], prepared_cells: None, max_ts: 2, host_site: 2,
             }
         })));
         let expired = std::time::Instant::now();
@@ -5528,6 +5577,220 @@ mod ux_safety_collab_tests {
             "unconfirmed local-only edit must stay dirty=true even after subsequent remote style & Host Saved"
         );
         assert_eq!(guest.wb.sheet(0).value(12, 0), Value::Number(555.0));
+
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn prepared_snapshot_done_offloads_post_seed_ops_and_prior_drop_with_exact_m10_parity() {
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+        use std::sync::atomic::Ordering;
+
+        let env = crate::test_env::TestEnv::new("prepared-snap-offload-m10");
+        let ctx = egui::Context::default();
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let path = env.path("room/prepared_offload.xlsx");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Build a 2-sheet workbook ("总表", "明细") with 2,500 initial rows + a 110k-row axis style span
+        // so both prior-workbook offload AND span-level axis style checks are exercised.
+        let mut initial = Workbook::new_blank();
+        initial.sheets[0].name = "总表".into();
+        initial.sheets.push(sheetcore::Sheet::new("明细"));
+        let bold_sid = initial.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        initial.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Text("序号".into()),
+                formula: None,
+            },
+        );
+        initial.sheets[0].set(
+            0,
+            1,
+            sheetcore::model::Cell {
+                value: Value::Text("标签".into()),
+                formula: None,
+            },
+        );
+        for r in 1..=2_500u32 {
+            initial.sheets[0].set(
+                r,
+                0,
+                sheetcore::model::Cell {
+                    value: Value::Number(f64::from(2_501 - r)),
+                    formula: None,
+                },
+            );
+            initial.sheets[0].set(
+                r,
+                1,
+                sheetcore::model::Cell {
+                    value: Value::Text(format!("seed-{r:04}").into()),
+                    formula: None,
+                },
+            );
+            if r % 5 == 0 {
+                initial.sheets[0].set_style(r, 0, bold_sid);
+            }
+        }
+        initial.sheets[1].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: Value::Empty,
+                formula: Some("'总表'!A2*10".into()),
+            },
+        );
+        initial.sheets[0].set_row_styles_ranges([(10_000, 120_000, bold_sid)]);
+        sheetcore::formula::recalc_all(&mut initial);
+        sheetcore::xlsx::save_atomic(&path, &initial).unwrap();
+        session_lock::set_dir_marked_shared(&path, true).unwrap();
+
+        let open_peer = |name: &str| {
+            let mut p = SheetApp::new_with_context(&ctx, None);
+            p.app.my_name = name.into();
+            p.workspace.has_open_workbook = true;
+            p.workspace.show_start = false;
+            p.app.autosave = false;
+            p.app.prefs.autosave = false;
+            p.wb = sheetcore::xlsx::load(&path).unwrap();
+            p.doc.calc.deps = sheetcore::formula::deps::Deps::build(&p.wb).into();
+            p.doc.calc.deps_built = true;
+            p.try_auto_join();
+            p
+        };
+
+        // 1) Host opens and starts hosting.
+        let mut host = open_peer("host");
+        assert!(host.net.as_ref().is_some_and(|n| n.hosting));
+
+        // 2) Host executes a post-seed 2,500-row bulk edit + sort BEFORE Guest joins,
+        //    so the full snapshot delivered to Guest carries 5,000+ post-seed `ts > 1` overlay ops!
+        let mut writes = Vec::with_capacity(2_500);
+        for r in 1..=2_500u32 {
+            writes.push(CellWrite::cell(
+                r,
+                0,
+                sheetcore::model::Cell {
+                    value: Value::Number(f64::from(2_501 - r) * 2.0),
+                    formula: None,
+                },
+            ));
+        }
+        host.execute_cell_batch_edit(
+            CellBatchIntent::new(0, writes),
+            "post-seed batch",
+            (0, 1, 0),
+        )
+        .unwrap();
+        let recalc_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        if host.wb.calc_pending && !host.tasks.recalc_pending() {
+            host.request_silent_bg_recalc();
+        }
+        while host.tasks.recalc_pending() || host.wb.calc_pending {
+            host.start_silent_recalc(&ctx);
+            host.poll_silent_recalc();
+            if host.wb.calc_pending && !host.tasks.recalc_pending() {
+                host.request_silent_bg_recalc();
+            }
+            assert!(std::time::Instant::now() < recalc_deadline, "host recalc timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        host.drain_collab_outbox_frame();
+        host.sort_region_data_only((1, 0, 2_500, 1), 0, true);
+        let sort_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.tasks.reorder.is_some() || host.wb.sheet(0).value(1, 0) != Value::Number(2.0) {
+            host.poll_reorder();
+            host.poll_net();
+            host.drain_collab_outbox_frame();
+            assert!(
+                std::time::Instant::now() < sort_deadline,
+                "host sort timed out (status={}, A2={:?})",
+                host.status,
+                host.wb.sheet(0).value(1, 0)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert_eq!(host.wb.sheet(0).value(2_500, 0), Value::Number(5_000.0));
+        host.drain_collab_outbox_frame();
+
+        // 3) Guest joins the room while holding its 2,500-row prior workbook from disk.
+        let fast_before = net::PREPARED_PEER_FAST_INSTALLS.load(Ordering::Relaxed);
+        let offload_before = net::SNAPSHOT_PRIOR_OFFLOADS.load(Ordering::Relaxed);
+        let mut guest = open_peer("guest");
+        pump_pair_until(&mut host, &mut guest, "guest completes PreparedSnapshotDone", |h, g| {
+            h.net.as_ref().is_some_and(|n| n.host_peer_count() == Some(2))
+                && g.is_delegated_collab_client()
+                && g.doc.collab.joined_doc
+                && !g.doc.collab.in_snapshot
+        });
+
+        assert!(
+            net::PREPARED_PEER_FAST_INSTALLS.load(Ordering::Relaxed) > fast_before,
+            "PreparedGuestSnapshot must install pre-built BaselineBook + post-seed overlay ops in O(1) on UI thread"
+        );
+        assert!(
+            net::SNAPSHOT_PRIOR_OFFLOADS.load(Ordering::Relaxed) > offload_before,
+            "PreparedGuestSnapshot must offload prior workbook/peer disposal off UI thread"
+        );
+
+        // 4) Exact M10 parity between Host and Guest across sorted rows, styles, names, and Peer::cells!
+        assert_eq!(guest.wb.sheets.len(), 2);
+        assert_eq!(guest.wb.sheets[0].name, "总表");
+        assert_eq!(guest.wb.sheets[1].name, "明细");
+        for r in [1u32, 2, 125, 1_250, 2_499, 2_500] {
+            assert_eq!(
+                guest.wb.sheet(0).value(r, 0),
+                host.wb.sheet(0).value(r, 0),
+                "row {r} col 0 mismatch"
+            );
+            assert_eq!(
+                guest.wb.sheet(0).value(r, 1),
+                host.wb.sheet(0).value(r, 1),
+                "row {r} col 1 mismatch"
+            );
+            assert_eq!(
+                guest.wb.styles.get(guest.wb.sheet(0).style_of(r, 0)).bold,
+                host.wb.styles.get(host.wb.sheet(0).style_of(r, 0)).bold,
+                "row {r} style mismatch"
+            );
+            let h_op = host.doc.collab.peer.as_ref().unwrap().cells.get(&(0, r, 0)).unwrap();
+            let g_op = guest.doc.collab.peer.as_ref().unwrap().cells.get(&(0, r, 0)).unwrap();
+            assert_eq!((g_op.ts, g_op.site), (h_op.ts, h_op.site), "Peer::cells LWW stamp mismatch at row {r}");
+        }
+        assert_eq!(
+            guest.wb.sheet(1).formula_of(0, 0),
+            host.wb.sheet(1).formula_of(0, 0)
+        );
+        assert!(guest.wb.styles.get(guest.wb.sheet(0).style_of(50_000, 0)).bold);
+
+        // 5) Subsequent live edit immediately after PreparedSnapshotDone preserves strict FIFO ordering.
+        host.execute_cell_batch_edit(
+            CellBatchIntent::new(
+                0,
+                vec![CellWrite::cell(
+                    1,
+                    2,
+                    sheetcore::model::Cell {
+                        value: Value::Text("live-after-prepared".into()),
+                        formula: None,
+                    },
+                )],
+            ),
+            "live-after-prepared",
+            (0, 1, 2),
+        )
+        .unwrap();
+        pump_pair_until(&mut host, &mut guest, "live op after PreparedSnapshotDone", |_, g| {
+            g.wb.sheet(0).value(1, 2) == Value::Text("live-after-prepared".into())
+        });
 
         guest.leave_session();
         host.leave_session();

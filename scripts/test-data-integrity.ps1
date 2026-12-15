@@ -1420,7 +1420,12 @@ try {
         "collab_session::tests::guest_waiting_for_welcome_does_not_busy_spin_active_or_parked_outbox_repaint",
         "grid_render_cache::tests::chart_shapes_quantizes_rkey_so_scroll_float_jitter_never_thrashes_cache",
         "chart_view::tests::plot_layers_cache_invalidates_when_dark_canvas_toggles_in_dark_theme",
-        "clipboard::sparse::tests::background_paste_cancels_cleanly_when_user_enters_cell_edit_mode")
+        "clipboard::sparse::tests::background_paste_cancels_cleanly_when_user_enters_cell_edit_mode",
+        "ai_agent::turn::tests::eval_preview_cache_excludes_getpivotdata_and_keys_on_precision_as_displayed",
+        "ai_agent::turn::tests::non_local_recovery_checkpoint_write_error_fails_round_instead_of_swallowing",
+        "ai_agent::turn::tests::style_range_over_cap_rejected_axis_fast_path_and_async_large_non_axis_with_stale_cancel",
+        "collaboration::events::ux_safety_collab_tests::prepared_snapshot_done_offloads_post_seed_ops_and_prior_drop_with_exact_m10_parity",
+        "net::integrity_tests::host_periodic_lease_loop_evicts_expired_snapshot_cache_entries")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

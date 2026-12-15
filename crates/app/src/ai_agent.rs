@@ -24,7 +24,7 @@ mod markdown;
 mod pasted_paths;
 mod profile;
 mod style;
-use style::ai_style_modifier;
+use style::{ai_style_modifier, AiStyleSpec, AI_STYLE_RANGE_MAX_CELLS};
 mod workbook_commands;
 #[cfg(test)]
 mod workflow_tests;
@@ -953,6 +953,47 @@ fn checked_ai_range(range: &str) -> Option<(u32, u32, u32, u32)> {
     Some((ra.min(rb), ca.min(cb), ra.max(rb), ca.max(cb)))
 }
 
+fn parse_ai_col_letters(s: &str) -> Option<u32> {
+    let s = s.trim();
+    let s = s.strip_prefix('$').unwrap_or(s);
+    if !(1..=3).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut col = 0u32;
+    for b in s.bytes() {
+        col = col * 26 + u32::from(b.to_ascii_uppercase() - b'A') + 1;
+    }
+    let idx = col.checked_sub(1)?;
+    (idx < 16_384).then_some(idx)
+}
+
+fn parse_ai_row_digits(s: &str) -> Option<u32> {
+    let s = s.trim();
+    let s = s.strip_prefix('$').unwrap_or(s);
+    if s.is_empty() || s.len() > 7 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let row: u32 = s.parse().ok()?;
+    let idx = row.checked_sub(1)?;
+    (idx < 1_048_576).then_some(idx)
+}
+
+/// Range parser for `style_range`: supports standard A1 ranges (`A1:D10`, `A1:A1048576`,
+/// `A1:XFD1`) as well as whole-column (`A:A`, `A:C`) and whole-row (`1:1`, `2:10`) axis syntax.
+pub(super) fn checked_ai_style_range(range: &str) -> Option<(u32, u32, u32, u32)> {
+    if let Some(rect) = checked_ai_range(range) {
+        return Some(rect);
+    }
+    let (a, b) = range.split_once(':')?;
+    if let (Some(ca), Some(cb)) = (parse_ai_col_letters(a), parse_ai_col_letters(b)) {
+        return Some((0, ca.min(cb), 1_048_575, ca.max(cb)));
+    }
+    if let (Some(ra), Some(rb)) = (parse_ai_row_digits(a), parse_ai_row_digits(b)) {
+        return Some((ra.min(rb), 0, ra.max(rb), 16_383));
+    }
+    None
+}
+
 /// `sheet_idx` and `selection` are the view the model was given when the question was asked.
 fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32, u32, u32)) -> String {
     let mut out = String::new();
@@ -1721,6 +1762,267 @@ impl SheetApp {
         self.commit_prepared_fill_formula_range(prepared, defer_recalc, false)
     }
 
+    fn parse_and_preflight_style_range(
+        &mut self,
+        args: &JsonValue,
+    ) -> Result<sheet_results::StyleRangeSpec, (String, JsonValue)> {
+        let Some(si) = self.resolve_sheet_index(args.get("sheet").and_then(|v| v.as_str())) else {
+            return Err(("设置样式失败".into(), json!({"ok": false, "error": "未找到工作表"})));
+        };
+        let Some(range_str) = args.get("range").and_then(|v| v.as_str()) else {
+            return Err(("设置样式失败".into(), json!({"ok": false, "error": "缺少 range"})));
+        };
+        let Some(rect) = checked_ai_style_range(range_str) else {
+            return Err(("设置样式失败".into(), json!({"ok": false, "error": "range 格式无效"})));
+        };
+        let style = AiStyleSpec::parse(args, rect)?;
+        let (r1, c1, r2, c2) = rect;
+        let visible_rects = {
+            let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
+            let vis = scoped.app.visible_rects_for_filter(&[rect]);
+            if !crate::cell_edit_ops::preflight_style_non_axis_rects(scoped.app, &vis) {
+                return Err((
+                    "设置样式被保护/锁定拒绝".into(),
+                    json!({"ok": false, "error": scoped.app.status}),
+                ));
+            }
+            vis
+        };
+        let sheet_id = self.wb.sheet(si).identity;
+        Ok(sheet_results::StyleRangeSpec {
+            si,
+            sheet_id,
+            rect,
+            visible_rects,
+            style,
+        })
+    }
+
+    fn style_range_needs_async(args: &JsonValue) -> bool {
+        args.get("range")
+            .and_then(|v| v.as_str())
+            .and_then(checked_ai_style_range)
+            .is_some_and(|rect @ (r1, c1, r2, c2)| {
+                if crate::cell_edit_ops::is_axis_rect(rect) {
+                    return false;
+                }
+                let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+                area > sheet_results::STYLE_RANGE_ASYNC_THRESHOLD && area <= AI_STYLE_RANGE_MAX_CELLS
+            })
+    }
+
+    fn start_ai_style_range_prep(
+        &mut self,
+        args: &JsonValue,
+        ctx: &egui::Context,
+    ) -> Result<
+        (
+            mpsc::Receiver<Option<sheet_results::PreparedStyleRange>>,
+            Arc<std::sync::atomic::AtomicBool>,
+            u64,
+            bool,
+        ),
+        (String, JsonValue),
+    > {
+        let spec = self.parse_and_preflight_style_range(args)?;
+        let sheet_id = spec.sheet_id;
+        let has_net = self.net.is_some();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let wake = ctx.clone();
+        let spawned = if !has_net {
+            let sheet_clone = self.wb.sheet(spec.si).clone();
+            let styles_clone = self.wb.styles.clone();
+            std::thread::Builder::new()
+                .name("ai-style-range-prep".into())
+                .spawn(move || {
+                    let prepared = sheet_results::build_style_range_prep_offline(
+                        spec,
+                        sheet_clone,
+                        styles_clone,
+                        Some(&worker_cancel),
+                    );
+                    let _ = tx.send(prepared);
+                    wake.request_repaint();
+                })
+        } else {
+            let sheet_snap = self.wb.sheet(spec.si).search_snapshot();
+            std::thread::Builder::new()
+                .name("ai-style-range-prep".into())
+                .spawn(move || {
+                    let prepared = sheet_results::build_style_range_prep_lan(
+                        spec,
+                        sheet_snap,
+                        Some(&worker_cancel),
+                    );
+                    let _ = tx.send(prepared);
+                    wake.request_repaint();
+                })
+        };
+        if let Err(error) = spawned {
+            return Err((
+                "设置样式失败".into(),
+                json!({"ok": false, "error": format!("无法启动后台样式准备：{error}")}),
+            ));
+        }
+        Ok((rx, cancel, sheet_id, has_net))
+    }
+
+    fn commit_prepared_style_range(
+        &mut self,
+        prepared: sheet_results::PreparedStyleRange,
+    ) -> (String, JsonValue) {
+        let Some(si) = self.wb.sheets.iter().position(|s| s.identity == prepared.sheet_id) else {
+            return ("设置样式失败".into(), json!({"ok": false, "error": "目标工作表已变更"}));
+        };
+        let (r1, c1, r2, c2) = prepared.rect;
+        let span = range_label((r1, c1), (r2, c2));
+        match prepared.payload {
+            sheet_results::PreparedStylePayload::OfflineSheet {
+                sheet,
+                styles,
+                changed,
+            } => {
+                if !changed {
+                    let ok = {
+                        let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
+                        crate::cell_edit_ops::preflight_style_non_axis_rects(
+                            scoped.app,
+                            &prepared.visible_rects,
+                        )
+                    };
+                    crate::recalc_sched::dispose_large_value((sheet, styles));
+                    if !ok {
+                        return (
+                            format!("设置样式 {span} 未执行"),
+                            json!({"ok": false, "error": self.status}),
+                        );
+                    }
+                    return (
+                        format!("设置样式 {span}"),
+                        json!({"ok": true, "range": span, "changed": false}),
+                    );
+                }
+                let applied = {
+                    let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
+                    crate::cell_edit_ops::commit_prepared_offline_style_sheet(
+                        scoped.app,
+                        si,
+                        sheet,
+                        styles,
+                        &prepared.visible_rects,
+                        (si, r1, c1),
+                        "AI 设置样式",
+                    )
+                };
+                if !applied {
+                    return (
+                        format!("设置样式 {span} 未执行"),
+                        json!({"ok": false, "error": self.status}),
+                    );
+                }
+                (format!("设置样式 {span}"), json!({"ok": true, "range": span}))
+            }
+            sheet_results::PreparedStylePayload::LanBatch { cells, unique_keys } => {
+                let preflight_ok = {
+                    let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
+                    crate::cell_edit_ops::preflight_style_non_axis_rects(
+                        scoped.app,
+                        &prepared.visible_rects,
+                    )
+                };
+                if !preflight_ok {
+                    return (
+                        format!("设置样式 {span} 未执行"),
+                        json!({"ok": false, "error": self.status}),
+                    );
+                }
+                let protected_without_fmt_perm = self
+                    .wb
+                    .sheet(si)
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells));
+                if protected_without_fmt_perm {
+                    let spec = prepared.style;
+                    let applied = {
+                        let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
+                        if !spec.is_edge_dependent() {
+                            crate::cell_edit_ops::apply_style_uniform(scoped.app, |st| {
+                                spec.apply_uniform(st);
+                            })
+                        } else {
+                            crate::cell_edit_ops::apply_style_rect_edges(scoped.app, |st, edges| {
+                                spec.apply_with_edges(st, edges);
+                            })
+                        }
+                    };
+                    if !applied {
+                        return (
+                            format!("设置样式 {span} 未执行"),
+                            json!({"ok": false, "error": self.status}),
+                        );
+                    }
+                    return (format!("设置样式 {span}"), json!({"ok": true, "range": span}));
+                }
+                let mut style_map: std::collections::HashMap<(u16, u8), u16> =
+                    std::collections::HashMap::with_capacity(unique_keys.len());
+                for (old_sid, mask) in unique_keys {
+                    let mut st = self.wb.styles.get(old_sid).clone();
+                    if prepared.style.is_edge_dependent() {
+                        let edges = [
+                            (mask & 1) != 0,
+                            (mask & 2) != 0,
+                            (mask & 4) != 0,
+                            (mask & 8) != 0,
+                        ];
+                        prepared.style.apply_with_edges(&mut st, edges);
+                    } else {
+                        prepared.style.apply_uniform(&mut st);
+                    }
+                    let new_sid = self.wb.styles.intern_derived(old_sid, st);
+                    style_map.insert((old_sid, mask), new_sid);
+                }
+                let mut writes = Vec::new();
+                for (r, c, old_sid, mask) in cells {
+                    if let Some(&new_sid) = style_map.get(&(old_sid, mask))
+                        && new_sid != old_sid
+                    {
+                        writes.push(sheetcore::tx::CellWrite::style(r, c, new_sid));
+                    }
+                }
+                if writes.is_empty() {
+                    return (
+                        format!("设置样式 {span}"),
+                        json!({"ok": true, "range": span, "changed": false}),
+                    );
+                }
+                let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
+                match self.execute_cell_batch_tx_detailed(
+                    intent,
+                    Some("AI 设置样式".into()),
+                    (si, r1, c1),
+                    false,
+                    true,
+                ) {
+                    Ok(_) => (format!("设置样式 {span}"), json!({"ok": true, "range": span})),
+                    Err(
+                        sheetcore::tx::TxError::CollabRejected
+                        | sheetcore::tx::TxError::WriteBlocked,
+                    ) => (
+                        "设置样式被保护/锁定拒绝".into(),
+                        json!({"ok": false, "error": self.status}),
+                    ),
+                    Err(err) => (
+                        "设置样式失败".into(),
+                        json!({"ok": false, "error": err.message()}),
+                    ),
+                }
+            }
+        }
+    }
+
     fn tool_style_range(&mut self, args: &JsonValue) -> (String, JsonValue) {
         let Some(si) = self.resolve_sheet_index(args.get("sheet").and_then(|v| v.as_str())) else {
             return ("设置样式失败".into(), json!({"ok": false, "error": "未找到工作表"}));
@@ -1728,25 +2030,42 @@ impl SheetApp {
         let Some(range_str) = args.get("range").and_then(|v| v.as_str()) else {
             return ("设置样式失败".into(), json!({"ok": false, "error": "缺少 range"}));
         };
-        let Some((r1, c1, r2, c2)) = checked_ai_range(range_str) else {
+        let Some(rect) = checked_ai_style_range(range_str) else {
             return ("设置样式失败".into(), json!({"ok": false, "error": "range 格式无效"}));
         };
+        let (r1, c1, r2, c2) = rect;
 
-        let change = match ai_style_modifier(args, (r1,c1,r2,c2)) {
-            Ok(change) => change,
+        let spec = match AiStyleSpec::parse(args, rect) {
+            Ok(spec) => spec,
             Err(error) => return error,
         };
         let generation = self.doc_gen;
-        {
+        let applied = {
             let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
-            scoped.app.apply_style_xy(change);
-        }
+            if !spec.is_edge_dependent() {
+                crate::cell_edit_ops::apply_style_uniform(scoped.app, |st| {
+                    spec.apply_uniform(st);
+                })
+            } else {
+                crate::cell_edit_ops::apply_style_rect_edges(scoped.app, |st, edges| {
+                    spec.apply_with_edges(st, edges);
+                })
+            }
+        };
 
         let span = range_label((r1, c1), (r2, c2));
-        if self.doc_gen == generation {
+        if !applied {
             return (format!("设置样式 {span} 未执行"), json!({"ok": false, "error": self.status}));
         }
-        (format!("设置样式 {span}"), json!({"ok": true, "range": span}))
+        if self.doc_gen != generation {
+            self.ai.calc_base = None;
+            (format!("设置样式 {span}"), json!({"ok": true, "range": span}))
+        } else {
+            (
+                format!("设置样式 {span}"),
+                json!({"ok": true, "range": span, "changed": false}),
+            )
+        }
     }
 
     pub(super) fn tool_inspect_comments(&self, args: &JsonValue) -> (String, JsonValue) {

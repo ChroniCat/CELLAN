@@ -574,6 +574,8 @@ enum ReadCache {
         sheet_ver: sheetcore::store::CellVersion,
         styles_rev: u64,
         date_1904: bool,
+        precision_as_displayed: bool,
+        default_format: String,
         hash: u64,
     },
 }
@@ -905,6 +907,22 @@ impl Drop for FillFormulaPrepJob {
     }
 }
 
+struct StyleRangePrepJob {
+    rx: mpsc::Receiver<Option<sheet_results::PreparedStyleRange>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    expected_revision: (u64, u64, u64),
+    sheet_id: u64,
+    expected_has_net: bool,
+    started: std::time::Instant,
+}
+
+impl Drop for StyleRangePrepJob {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 enum PendingCalculation {
     Preflight { call: WireToolCall, job: PythonPreflight },
     Schedule { job: AiToolCalculation },
@@ -915,6 +933,11 @@ enum PendingCalculation {
         call: WireToolCall,
         sheet: Option<u64>,
         job: FillFormulaPrepJob,
+    },
+    StyleRangePrep {
+        call: WireToolCall,
+        sheet: Option<u64>,
+        job: StyleRangePrepJob,
     },
     PrepareObject { job: AiToolCalculation },
     Tool {
@@ -1104,6 +1127,7 @@ fn eval_preview_is_self_contained(wb: &sheetcore::Workbook, si: usize, f: &str) 
         fb.len() >= n.len() && fb.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
     };
     (!other_tables || !f.contains('['))
+        && !icase(b"getpivotdata")
         && !icase(b"indirect")
         && !icase(b"rand")
         && !icase(b"today")
@@ -2176,6 +2200,55 @@ impl SheetApp {
                     }
                 }
             }
+            if let PendingCalculation::StyleRangePrep { call, sheet, job } = calculation {
+                if self.ai_calc_revision() != job.expected_revision
+                    || self.ai_sheet_by_identity(job.sheet_id).is_none()
+                    || self.net.is_some() != job.expected_has_net
+                {
+                    self.fail_ai_round(
+                        "设置样式期间工作簿已变更，已取消写入以保护数据。".into(),
+                        false,
+                    );
+                    return;
+                }
+                match job.rx.try_recv() {
+                    Err(TryRecvError::Empty) => {
+                        self.ai.status_hint = "正在后台准备批量样式…".into();
+                        if let Some(turn) = self.ai.active_round.as_mut() {
+                            turn.calculation = Some(PendingCalculation::StyleRangePrep {
+                                call,
+                                sheet,
+                                job,
+                            });
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) | Ok(None) => {
+                        self.fail_ai_round("批量样式准备中断，当前工作簿未被修改。".into(), false);
+                        return;
+                    }
+                    Ok(Some(prepared)) => {
+                        let before_gen = self.doc_gen;
+                        let commit_start = std::time::Instant::now();
+                        let checkpoint = self.undo.checkpoint();
+                        let (label, result) = self.commit_prepared_style_range(prepared);
+                        if self.doc_gen != before_gen {
+                            self.ai.calc_base = None;
+                            if let Some(last) = self.ai.messages.last_mut() {
+                                last.undo_ids.extend(self.undo.ids_since(checkpoint));
+                            }
+                        }
+                        if let Some(turn) = self.ai.active_round.as_mut() {
+                            turn.execution.time.commit += commit_start.elapsed();
+                        }
+                        let _ = (sheet, job.started);
+                        self.record_ai_tool_result(&call, label, result);
+                        self.continue_ai_tools(ctx, false);
+                        return;
+                    }
+                }
+            }
             if let PendingCalculation::Preflight { call, job } = calculation {
                 if job.revision != self.ai_calc_revision() || job.mounts != self.ai.sandbox_mounts {
                     self.fail_ai_round("预检期间工作簿或附件已变化，脚本未执行。".into(), false);
@@ -2525,6 +2598,7 @@ impl SheetApp {
                 | PendingCalculation::ScheduleRecover
                 | PendingCalculation::ScheduleIo
                 | PendingCalculation::FillFormulaPrep { .. }
+                | PendingCalculation::StyleRangePrep { .. }
                 | PendingCalculation::Room { .. }
                 | PendingCalculation::PythonSandbox { .. } => unreachable!(),
             };
@@ -2579,6 +2653,7 @@ impl SheetApp {
                     | PendingCalculation::ScheduleRecover
                     | PendingCalculation::ScheduleIo
                     | PendingCalculation::FillFormulaPrep { .. }
+                    | PendingCalculation::StyleRangePrep { .. }
                     | PendingCalculation::Room { .. }
                     | PendingCalculation::PythonSandbox { .. } => unreachable!(),
                 },
@@ -2905,6 +2980,7 @@ impl SheetApp {
             };
             let view = turn.view;
             if turn.local_recovery && checked.is_none() && turn.pending_calls.is_empty() {
+                self.ai.schedule_board.poll(ctx);
                 if self.ai.schedule_board.saving() {
                     turn.calculation = Some(PendingCalculation::ScheduleIo);
                     ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -2920,13 +2996,17 @@ impl SheetApp {
                 self.apply_ai_round(summary, None, Ok(Vec::new()), ctx);
                 return;
             }
-            if checked.is_none()
-                && turn.pending_calls.is_empty()
-                && self.ai.schedule_board.write_pending()
-            {
-                turn.calculation = Some(PendingCalculation::ScheduleIo);
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
-                return;
+            if checked.is_none() && turn.pending_calls.is_empty() {
+                self.ai.schedule_board.poll(ctx);
+                if self.ai.schedule_board.write_pending() {
+                    turn.calculation = Some(PendingCalculation::ScheduleIo);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    return;
+                }
+                if let Some(err) = self.ai.schedule_board.take_write_error() {
+                    self.fail_ai_round(format!("保存任务进度失败：{err}"), false);
+                    return;
+                }
             }
             let preflighted = checked.is_some();
             let Some(mut call) = checked.take().or_else(|| turn.pending_calls.pop_front()) else {
@@ -3146,7 +3226,38 @@ impl SheetApp {
                     self.fail_ai_round("预览内容已变化，请重新确认".into(),false);
                     return;
                 }
-                if call.spec.name == "edit_structure" { self.approve_ai_native_structure(&call.spec); }
+                if call.spec.name == "style_range"
+                && Self::style_range_needs_async(&call.spec.arguments)
+            {
+                let first_sheet = self.ai_read_sheet(&call.spec);
+                let before_rev = self.ai_calc_revision();
+                match self.start_ai_style_range_prep(&call.spec.arguments, ctx) {
+                    Ok((rx, cancel, sheet_id, expected_has_net)) => {
+                        if let Some(turn) = self.ai.active_round.as_mut() {
+                            turn.calculation = Some(PendingCalculation::StyleRangePrep {
+                                call,
+                                sheet: first_sheet,
+                                job: StyleRangePrepJob {
+                                    rx,
+                                    cancel,
+                                    expected_revision: before_rev,
+                                    sheet_id,
+                                    expected_has_net,
+                                    started: std::time::Instant::now(),
+                                },
+                            });
+                        }
+                        self.ai.status_hint = "正在后台准备批量样式…".into();
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
+                    Err((label, result)) => {
+                        self.record_ai_tool_result(&call, label, result);
+                        continue;
+                    }
+                }
+            }
+            if call.spec.name == "edit_structure" { self.approve_ai_native_structure(&call.spec); }
                 if let Some(plan) = self.ai.pending_object.take() {
                     let checkpoint = self.undo.checkpoint();
                     let (label,result) = plan.apply(self);
@@ -3339,6 +3450,37 @@ impl SheetApp {
                     }
                 }
                 continue;
+            }
+            if call.spec.name == "style_range"
+                && Self::style_range_needs_async(&call.spec.arguments)
+            {
+                let first_sheet = self.ai_read_sheet(&call.spec);
+                let before_rev = self.ai_calc_revision();
+                match self.start_ai_style_range_prep(&call.spec.arguments, ctx) {
+                    Ok((rx, cancel, sheet_id, expected_has_net)) => {
+                        if let Some(turn) = self.ai.active_round.as_mut() {
+                            turn.calculation = Some(PendingCalculation::StyleRangePrep {
+                                call,
+                                sheet: first_sheet,
+                                job: StyleRangePrepJob {
+                                    rx,
+                                    cancel,
+                                    expected_revision: before_rev,
+                                    sheet_id,
+                                    expected_has_net,
+                                    started: std::time::Instant::now(),
+                                },
+                            });
+                        }
+                        self.ai.status_hint = "正在后台准备批量样式…".into();
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
+                    Err((label, result)) => {
+                        self.record_ai_tool_result(&call, label, result);
+                        continue;
+                    }
+                }
             }
             if call.spec.name == "edit_structure"
                 && self.ai.cfg.execution_mode == AiExecutionMode::Turbo
@@ -3905,18 +4047,24 @@ impl SheetApp {
                     let sh = wb.sheet(si);
                     let self_contained = eval_preview_is_self_contained(wb, si, f);
                     let date_1904 = wb.date_system.is_1904();
+                    let precision_as_displayed = wb.precision_as_displayed;
+                    let default_format = wb.styles.get(0).format.as_str();
                     if self_contained
                         && let ReadCache::EvalPreview {
                             sheet_id,
                             ref sheet_ver,
                             styles_rev,
                             date_1904: prev_1904,
+                            precision_as_displayed: prev_pad,
+                            default_format: ref prev_default_fmt,
                             hash,
                         } = *read.cache.borrow()
                         && sheet_id == sh.identity
                         && sheet_ver == sh.cell_version()
                         && styles_rev == sh.display_style_revision()
                         && prev_1904 == date_1904
+                        && prev_pad == precision_as_displayed
+                        && prev_default_fmt == default_format
                     {
                         return Some(hash);
                     }
@@ -3928,8 +4076,12 @@ impl SheetApp {
                             sheet_ver: sh.cell_version().clone(),
                             styles_rev: sh.display_style_revision(),
                             date_1904,
+                            precision_as_displayed,
+                            default_format: default_format.to_owned(),
                             hash: h,
                         };
+                    } else {
+                        *read.cache.borrow_mut() = ReadCache::None;
                     }
                     return Some(h);
                 }
@@ -4190,6 +4342,8 @@ impl SheetApp {
                     sheet_ver: sh.cell_version().clone(),
                     styles_rev: sh.display_style_revision(),
                     date_1904: wb.date_system.is_1904(),
+                    precision_as_displayed: wb.precision_as_displayed,
+                    default_format: wb.styles.get(0).format.clone(),
                     hash: read_hash(&result),
                 })
             })
@@ -4215,6 +4369,8 @@ impl SheetApp {
                     read.sheet = sheet;
                     if let Some(cache) = initial_search_cache {
                         *read.cache.borrow_mut() = cache;
+                    } else if call.spec.name == "eval_preview" {
+                        *read.cache.borrow_mut() = ReadCache::None;
                     }
                 } else {
                     turn.reads.push(ReadObservation {
@@ -6757,6 +6913,463 @@ mod tests {
             assert!(!app.ai.busy);
             assert!(app.ai.messages.last().unwrap().error.is_some());
             assert_eq!(app.wb.sheet(0).formula_of(0, 1), None);
+            assert!(!app.undo.can_undo());
+        }
+    }
+
+    #[test]
+    fn eval_preview_cache_excludes_getpivotdata_and_keys_on_precision_as_displayed() {
+        use sheetcore::pivot::Agg;
+        use sheetcore::pivot_engine::PivotTableModel;
+        use sheetcore::pivot_multi::{AxisField, PivotSpec2 as PivotSpec, ShowAs, ValueField};
+
+        let _env = crate::test_env::TestEnv::new("ai_eval_preview_cache_keys");
+        let ctx = egui::Context::default();
+
+        // 1) GETPIVOTDATA (case-insensitive) must NEVER be treated as self-contained or cached,
+        //    so a pivot refresh on another source sheet invalidates the observed eval_preview!
+        {
+            let mut app = pending_app(&ctx);
+            app.wb.sheets[0].name = "Data".into();
+            app.wb.sheets[0].set(0, 0, Cell { value: Value::Text("区域".into()), formula: None });
+            app.wb.sheets[0].set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            app.wb.sheets[0].set(1, 0, Cell { value: Value::Text("华东".into()), formula: None });
+            app.wb.sheets[0].set(1, 1, number(100.0));
+            app.wb.sheets.push(sheetcore::Sheet::new("Report"));
+            let source_id = app.wb.sheets[0].identity;
+            let spec = PivotSpec {
+                source: (0, 0, 1, 1),
+                rows: vec![AxisField::plain(0)],
+                cols: vec![],
+                values: vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                filters: vec![],
+                layout: Default::default(),
+            };
+            let pivot = PivotTableModel::new(
+                "Sales".into(),
+                "Data".into(),
+                Some(source_id),
+                1,
+                (0, 0),
+                spec,
+            );
+            let pid = pivot.id;
+            app.wb.pivots.push(pivot);
+            app.sheet_idx = 1;
+            app.recompute_pivot_by_id(pid, "init pivot", false);
+            assert!(!eval_preview_is_self_contained(
+                &app.wb,
+                1,
+                r#"=GETPIVOTDATA("金额",$A$1)"#
+            ));
+            assert!(!eval_preview_is_self_contained(
+                &app.wb,
+                1,
+                r#"=getpivotdata("金额",$A$1)"#
+            ));
+
+            app.ai.active_round.as_mut().unwrap().view = app.ai_view_now();
+            app.refresh_ai_baseline();
+            app.finish_ai_round(
+                String::new(),
+                None,
+                Ok(vec![call(
+                    "pv_preview",
+                    "eval_preview",
+                    json!({"sheet": "Report", "formula": r#"=getpivotdata("金额",$A$1)"#}),
+                )]),
+                &ctx,
+            );
+            finish_calculations(&mut app, &ctx);
+            if let Some(c) = app.ai.cancel.take() {
+                c.cancel();
+            }
+            app.ai.rx = None;
+            let turn = app.ai.active_round.as_ref().unwrap();
+            let obs = turn
+                .reads
+                .iter()
+                .find(|r| r.call.name == "eval_preview")
+                .expect("eval_preview read observation");
+            assert!(
+                matches!(*obs.cache.borrow(), ReadCache::None),
+                "GETPIVOTDATA eval_preview must not populate ReadCache::EvalPreview"
+            );
+
+            // Change source data on Data sheet and refresh pivot (Report sheet's cells update via pivot).
+            // Even if only wb.pivots model cache changed without touching Report cell_version,
+            // excluding GETPIVOTDATA forces re-evaluation and detects the stale observation.
+            app.wb.sheets[0].set(1, 1, number(250.0));
+            app.recompute_pivot_by_id(pid, "refresh pivot", false);
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            app.finish_ai_round(
+                String::new(),
+                None,
+                Ok(vec![call(
+                    "pv_write",
+                    "set_cells",
+                    json!({"sheet": "Report", "edits": [{"cell": "E1", "value": 100}]}),
+                )]),
+                &ctx,
+            );
+            assert!(
+                app.ai.messages.last().unwrap().error.is_some(),
+                "pivot refresh must invalidate prior GETPIVOTDATA eval_preview observation"
+            );
+            assert_eq!(app.wb.sheet(1).value(0, 4), Value::Empty);
+            app.stop_ai_generation();
+        }
+
+        // 2) Toggling `wb.precision_as_displayed` must invalidate `ReadCache::EvalPreview`
+        //    even when sheet cells & styles_rev did not change!
+        //    Put a formula `=1234/1000` (formatted as `0.00`) in A1: under `precision_as_displayed = false`,
+        //    `=A1*10` evaluates to 12.34; flipping `wb.precision_as_displayed = true` rounds A1 to 1.23 -> 12.3
+        //    without mutating A1's cell_version or display_style_revision!
+        {
+            let mut app = pending_app(&ctx);
+            app.wb.sheet_mut(0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(1.234),
+                    formula: Some("1234/1000".into()),
+                },
+            );
+            let mut st = app.wb.styles.get(0).clone();
+            st.format = "0.00".into();
+            let sid = app.wb.styles.intern(st);
+            app.wb.sheet_mut(0).set_style(0, 0, sid);
+            app.wb.precision_as_displayed = false;
+            app.refresh_ai_baseline();
+
+            app.finish_ai_round(
+                String::new(),
+                None,
+                Ok(vec![call(
+                    "pad_preview",
+                    "eval_preview",
+                    json!({"formula": "=A1*10"}),
+                )]),
+                &ctx,
+            );
+            finish_calculations(&mut app, &ctx);
+            if let Some(c) = app.ai.cancel.take() {
+                c.cancel();
+            }
+            app.ai.rx = None;
+            {
+                let turn = app.ai.active_round.as_ref().unwrap();
+                let obs = turn
+                    .reads
+                    .iter()
+                    .find(|r| r.call.name == "eval_preview")
+                    .expect("self-contained eval_preview observation");
+                assert!(
+                    matches!(
+                        *obs.cache.borrow(),
+                        ReadCache::EvalPreview {
+                            precision_as_displayed: false,
+                            ..
+                        }
+                    ),
+                    "self-contained eval_preview must record precision_as_displayed in cache key"
+                );
+            }
+
+            // Flip precision_as_displayed WITHOUT touching A1 or styles_rev -> =A1*10 changes 12.34 -> 12.3!
+            app.wb.precision_as_displayed = true;
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            app.finish_ai_round(
+                String::new(),
+                None,
+                Ok(vec![call(
+                    "pad_write",
+                    "set_cells",
+                    json!({"edits": [{"cell": "C1", "value": 12.34}]}),
+                )]),
+                &ctx,
+            );
+            assert!(
+                app.ai.messages.last().unwrap().error.is_some(),
+                "changing wb.precision_as_displayed must invalidate ReadCache::EvalPreview"
+            );
+            assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
+            app.stop_ai_generation();
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn non_local_recovery_checkpoint_write_error_fails_round_instead_of_swallowing() {
+        let env = crate::test_env::TestEnv::new("ai_non_recovery_ckpt_err");
+        let book = env.path("book.xlsx");
+        std::fs::write(&book, b"book").unwrap();
+
+        // Force checkpoint::save to fail inside isolated TestEnv.
+        let local_app = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        let cellan_dir = local_app.join("CELLAN");
+        std::fs::create_dir_all(&cellan_dir).unwrap();
+        std::fs::write(cellan_dir.join("ai_checkpoints"), b"not-a-directory").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = pending_app(&ctx);
+        app.ai.active_round.as_mut().unwrap().local_recovery = false;
+        app.ai.active_round.as_mut().unwrap().pending_calls.clear();
+
+        // Enqueue a checkpoint save and flush so the failure has already completed
+        // (`write_pending() == false`, `last_write_error == Some(...)`).
+        let rev = app.ai_calc_revision();
+        app.ai
+            .schedule_board
+            .enqueue_dummy_save_for_test(&book, rev)
+            .expect("initial enqueue succeeds asynchronously");
+        app.ai.schedule_board.flush_io();
+        assert!(
+            !app.ai.schedule_board.write_pending(),
+            "fast/completed write must already have write_pending() == false"
+        );
+
+        app.continue_ai_tools(&ctx, false);
+
+        assert!(
+            !app.ai.busy && app.ai.active_round.is_none(),
+            "non-local_recovery round must fail cleanly instead of advancing to next_ai_round"
+        );
+        assert!(
+            app.ai.rx.is_none(),
+            "must not launch a follow-up LLM request after checkpoint write failure"
+        );
+        let err = app
+            .ai
+            .messages
+            .last()
+            .and_then(|m| m.error.as_deref())
+            .expect("round error must be recorded");
+        assert!(
+            err.contains("保存任务进度失败"),
+            "unexpected checkpoint failure message: {err}"
+        );
+        assert!(app.ai.schedule_board.take_write_error().is_none());
+    }
+
+    #[test]
+    fn style_range_over_cap_rejected_axis_fast_path_and_async_large_non_axis_with_stale_cancel() {
+        let _env = crate::test_env::TestEnv::new("ai_style_range_cap_and_async");
+        let ctx = egui::Context::default();
+
+        // 1) Over-cap non-axis ranges (A1:Z50000 = 1.3M cells, A1:B25001 = 50,002 cells) are
+        //    rejected immediately with structured error & zero side effects.
+        {
+            let mut app = pending_app(&ctx);
+            let styles_before = app.wb.styles.len();
+            let gen_before = app.doc_gen;
+            for (range, expected_cells) in [("A1:Z50000", 1_300_000u64), ("A1:B25001", 50_002u64)] {
+                let (_, res) = app.tool_style_range(&json!({
+                    "range": range,
+                    "bold": true,
+                    "fill_hex": "#FFF2CC"
+                }));
+                assert_eq!(res["ok"], false, "{range}: {res}");
+                assert_eq!(res["error_code"], "range_too_large", "{range}: {res}");
+                assert_eq!(res["max_cells"], 50_000, "{range}: {res}");
+                assert_eq!(res["requested_cells"], expected_cells, "{range}: {res}");
+                let err_msg = res["error"].as_str().unwrap_or("");
+                assert!(
+                    err_msg.contains("拆分") && err_msg.contains("整列/整行"),
+                    "error should guide model to split or use axis range: {err_msg}"
+                );
+            }
+            assert_eq!(app.wb.styles.len(), styles_before);
+            assert_eq!(app.doc_gen, gen_before);
+            assert!(!app.undo.can_undo());
+            assert!(app.wb.sheet(0).styles.is_empty());
+
+            // Confirmation staging also rejects over-cap non-axis ranges before previewing.
+            let mut over_cap_call = ToolCallSpec {
+                name: "style_range".into(),
+                arguments: json!({"range": "A1:Z50000", "bold": true}),
+            };
+            assert!(app.stage_ai_confirmation(&mut over_cap_call).is_err());
+        }
+
+        // 2) Whole-column ("B:C") & whole-row ("2:4") axis ranges route through O(spans/pages)
+        //    AxisStyles with zero 1M cell expansion and full single-step undo/redo.
+        {
+            let mut app = pending_app(&ctx);
+            let (_, col_res) = app.tool_style_range(&json!({
+                "range": "B:C",
+                "bold": true,
+                "fill_hex": "#DDEEFF"
+            }));
+            assert_eq!(col_res["ok"], true, "{col_res}");
+            let (_, row_res) = app.tool_style_range(&json!({
+                "range": "2:4",
+                "italic": true,
+                "format": "#,##0.00"
+            }));
+            assert_eq!(row_res["ok"], true, "{row_res}");
+
+            let sh = app.wb.sheet(0);
+            assert!(app.wb.styles.get(sh.style_of(500_000, 1)).bold);
+            assert_eq!(app.wb.styles.get(sh.style_of(500_000, 2)).fill, Some([0xDD, 0xEE, 0xFF]));
+            assert!(app.wb.styles.get(sh.style_of(2, 10_000)).italic);
+            assert_eq!(app.wb.styles.get(sh.style_of(3, 10_000)).format, "#,##0.00");
+            assert!(
+                sh.styles.len() <= 16,
+                "axis styling must not expand 1M cell styles (got {})",
+                sh.styles.len()
+            );
+
+            // Outer border on whole-column axis is cleanly rejected by AiStyleSpec.
+            let (_, outer_axis) = app.tool_style_range(&json!({
+                "range": "A:A",
+                "borders": "outer"
+            }));
+            assert_eq!(outer_axis["ok"], false);
+            assert!(
+                outer_axis["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("outer")),
+                "A:A with outer border must hit outer-border validation: {outer_axis}"
+            );
+
+            // Undo row style then col style, then redo both.
+            assert!(app.apply_undo(false));
+            assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(2, 10_000)).italic);
+            assert!(app.apply_undo(false));
+            assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(500_000, 1)).bold);
+            assert!(app.apply_undo(true));
+            assert!(app.wb.styles.get(app.wb.sheet(0).style_of(500_000, 1)).bold);
+            assert!(app.apply_undo(true));
+            assert!(app.wb.styles.get(app.wb.sheet(0).style_of(2, 10_000)).italic);
+        }
+
+        // 3) Large non-axis range (> 2,000 cells, e.g. A1:B1500 = 3,000 cells) with edge borders
+        //    runs off the UI thread via PendingCalculation::StyleRangePrep and commits atomically
+        //    with single-step undo & redo.
+        {
+            let mut app = pending_app(&ctx);
+            app.set_ai_execution_mode_with_persist(AiExecutionMode::Turbo, false, &ctx);
+            app.refresh_ai_baseline();
+            app.finish_ai_round(
+                String::new(),
+                None,
+                Ok(vec![call(
+                    "style_big",
+                    "style_range",
+                    json!({
+                        "range": "A1:B1500",
+                        "bold": true,
+                        "fill_hex": "#FFF2CC",
+                        "borders": "outer"
+                    }),
+                )]),
+                &ctx,
+            );
+            assert!(
+                matches!(
+                    app.ai.active_round.as_ref().and_then(|t| t.calculation.as_ref()),
+                    Some(PendingCalculation::StyleRangePrep { .. })
+                ),
+                "large non-axis style_range (> 2,000 cells) must launch async StyleRangePrep"
+            );
+            finish_calculations(&mut app, &ctx);
+
+            let sh = app.wb.sheet(0);
+            let tl = app.wb.styles.get(sh.style_of(0, 0));
+            let br = app.wb.styles.get(sh.style_of(1_499, 1));
+            let mid_left = app.wb.styles.get(sh.style_of(750, 0));
+            assert!(tl.bold && tl.fill == Some([0xFF, 0xF2, 0xCC]));
+            assert!(tl.border[0].style == 1 && tl.border[2].style == 1 && tl.border[1].style == 0 && tl.border[3].style == 0);
+            assert!(br.bold && br.fill == Some([0xFF, 0xF2, 0xCC]));
+            assert!(br.border[1].style == 1 && br.border[3].style == 1 && br.border[0].style == 0 && br.border[2].style == 0);
+            assert!(mid_left.bold && mid_left.border[0].style == 1 && mid_left.border[1].style == 0 && mid_left.border[2].style == 0 && mid_left.border[3].style == 0);
+            assert!(!app.wb.styles.get(sh.style_of(1_500, 0)).bold);
+            assert_eq!(app.undo.depth(), (1, 0), "entire 3,000-cell style must be one atomic undo");
+
+            app.stop_ai_generation();
+            assert!(app.apply_undo(false));
+            assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold);
+            assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(1_499, 1)).bold);
+            assert!(app.apply_undo(true));
+            assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold);
+            assert!(app.wb.styles.get(app.wb.sheet(0).style_of(1_499, 1)).bold);
+        }
+
+        // 4) Stale cancellation fence: editing the workbook (doc_gen) OR switching workbook tabs
+        //    (doc_uid) while StyleRangePrep is in flight aborts commit cleanly with zero changes.
+        {
+            // 4a) Concurrent edit bumps doc_gen.
+            let mut app = pending_app(&ctx);
+            app.set_ai_execution_mode_with_persist(AiExecutionMode::Turbo, false, &ctx);
+            app.refresh_ai_baseline();
+            app.finish_ai_round(
+                String::new(),
+                None,
+                Ok(vec![call(
+                    "style_stale_edit",
+                    "style_range",
+                    json!({"range": "C1:D1500", "bold": true}),
+                )]),
+                &ctx,
+            );
+            assert!(matches!(
+                app.ai.active_round.as_ref().and_then(|t| t.calculation.as_ref()),
+                Some(PendingCalculation::StyleRangePrep { .. })
+            ));
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            app.poll_ai(&ctx);
+            assert!(!app.ai.busy);
+            assert!(app.ai.messages.last().unwrap().error.is_some());
+            assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(0, 2)).bold);
+            assert!(!app.undo.can_undo());
+
+            // 4b) Switching workbook tabs changes doc_uid.
+            let mut app = pending_app(&ctx);
+            app.set_ai_execution_mode_with_persist(AiExecutionMode::Turbo, false, &ctx);
+            app.refresh_ai_baseline();
+            app.finish_ai_round(
+                String::new(),
+                None,
+                Ok(vec![call(
+                    "style_stale_tab",
+                    "style_range",
+                    json!({"range": "C1:D1500", "bold": true}),
+                )]),
+                &ctx,
+            );
+            assert!(matches!(
+                app.ai.active_round.as_ref().and_then(|t| t.calculation.as_ref()),
+                Some(PendingCalculation::StyleRangePrep { .. })
+            ));
+            app.doc_uid = app.doc_uid.wrapping_add(100);
+            app.poll_ai(&ctx);
+            assert!(!app.ai.busy);
+            assert!(app.ai.messages.last().unwrap().error.is_some());
+            assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(0, 2)).bold);
+            assert!(!app.undo.can_undo());
+        }
+
+        // 5) Protected sheet denial leaves styles, doc_gen, and undo untouched.
+        {
+            let mut app = pending_app(&ctx);
+            app.wb.sheet_mut(0).protection = Some(Default::default());
+            let styles_before = app.wb.styles.len();
+            let gen_before = app.doc_gen;
+            let (_, denied) = app.tool_style_range(&json!({
+                "range": "A1:B1500",
+                "bold": true,
+                "fill_hex": "#FFEEEE"
+            }));
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(app.wb.styles.len(), styles_before);
+            assert_eq!(app.doc_gen, gen_before);
             assert!(!app.undo.can_undo());
         }
     }
