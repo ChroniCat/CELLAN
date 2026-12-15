@@ -1321,7 +1321,10 @@ try {
         "ai_sandbox::host_ops::unit_tests::wb_read_range_50k_pure_data_wire_has_zero_formula_nulls_and_full_python_compat",
         "ai_sandbox::host_ops::unit_tests::wb_read_range_mixed_formulas_values_only_and_host_path_sanitization",
         "ai_sandbox::runtime::tests::checkpoint_pristine_avoids_dump_and_restores_fresh_repl",
-        "ai_sandbox::runtime::tests::range_data_direct_monty_graph_shares_none_and_respects_include_formulas")
+        "ai_sandbox::runtime::tests::range_data_direct_monty_graph_shares_none_and_respects_include_formulas",
+        "ai_agent::turn::schedule::tests::plan_poll_check_gates_export_launch_on_prelaunch_checkpoint_durability",
+        "ai_agent::turn::schedule::tests::board_retains_checkpoint_write_error_across_generation_bumps_and_halts_schedule",
+        "recalc_sched::tests::bulk_50k_formula_fill_in_large_120k_formula_workbook_hits_50k_threshold_without_off_by_one")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",
