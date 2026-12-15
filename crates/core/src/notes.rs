@@ -395,12 +395,8 @@ pub fn write_sheet_threaded_comments(
     let all_entries: std::collections::HashSet<String> = {
         let mut set = std::collections::HashSet::new();
         if let Ok(f) = std::fs::File::open(path) {
-            if let Ok(mut z) = zip::ZipArchive::new(f) {
-                for i in 0..z.len() {
-                    if let Ok(e) = z.by_index(i) {
-                        set.insert(e.name().to_string());
-                    }
-                }
+            if let Ok(z) = zip::ZipArchive::new(f) {
+                set.extend(z.file_names().map(str::to_owned));
             }
         }
         set
@@ -663,21 +659,26 @@ pub fn load_notes(path: &Path) -> Result<HashMap<String, Vec<Note>>> {
     let targets = crate::patch::sheet_targets(path)?;
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(file)?;
+    load_notes_from_zip(&mut zip, &targets)
+}
 
-    // 读取新版 Excel 线程批注作者表（xl/persons/person.xml，若存在）
+pub(crate) fn load_notes_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    targets: &HashMap<String, String>,
+) -> Result<HashMap<String, Vec<Note>>> {
+    // 读取新版 Excel 线程批注作者表（xl/persons/person.xml，若存在）：仅扫中央目录，零 seek/解压无关条目
+    let person_names: Vec<String> = zip
+        .file_names()
+        .filter(|pname| pname.starts_with("xl/persons/") && pname.ends_with(".xml"))
+        .map(str::to_owned)
+        .collect();
     let mut persons: HashMap<String, String> = HashMap::new();
-    for i in 0..zip.len() {
-        let pname = match zip.by_index(i) {
-            Ok(zf) => zf.name().to_string(),
-            Err(_) => continue,
-        };
-        if pname.starts_with("xl/persons/") && pname.ends_with(".xml") {
-            if let Ok(mut f) = zip.by_name(&pname) {
-                let mut px = String::new();
-                if f.read_to_string(&mut px).is_ok() {
-                    for (id, disp) in parse_persons(&px) {
-                        persons.insert(id, disp);
-                    }
+    for pname in person_names {
+        if let Ok(mut f) = zip.by_name(&pname) {
+            let mut px = String::new();
+            if f.read_to_string(&mut px).is_ok() {
+                for (id, disp) in parse_persons(&px) {
+                    persons.insert(id, disp);
                 }
             }
         }
@@ -690,12 +691,18 @@ pub fn load_notes(path: &Path) -> Result<HashMap<String, Vec<Note>>> {
             None => ("xl/worksheets", sheet_path.as_str()),
         };
         let rels = format!("{dir}/_rels/{base}.rels");
+        let Some(rels_idx) = zip.index_for_name(&rels) else {
+            continue;
+        };
         let mut xml = String::new();
         {
-            let Ok(mut f) = zip.by_name(&rels) else { continue };
+            let Ok(mut f) = zip.by_index(rels_idx) else { continue };
             let _ = f.read_to_string(&mut xml);
         }
         let (legacy_targets, threaded_targets) = find_comment_targets(&xml);
+        if legacy_targets.is_empty() && threaded_targets.is_empty() {
+            continue;
+        }
         let mut by_cell: HashMap<(u32, u32), Note> = HashMap::new();
         let mut order: Vec<(u32, u32)> = Vec::new();
 
@@ -1404,6 +1411,86 @@ mod tests {
         assert_eq!((notes[0].r, notes[0].c), (4, 3));
         assert_eq!(notes[0].author, "王五");
         assert_eq!(notes[0].text, "请确认含税单价\n赵六：已与供应商核实无误");
+    }
+
+    #[test]
+    fn load_notes_from_zip_and_write_threaded_comments_resolve_persons_without_by_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("persons-no-by-index.xlsx");
+        let wb = crate::Workbook::new_blank();
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+        let mut threads = HashMap::new();
+        threads.insert(
+            crate::model::CellRef::new(1, 2),
+            ThreadedComment {
+                r: 1,
+                c: 2,
+                resolved: false,
+                entries: vec![
+                    ThreadEntry {
+                        id: "{E-1}".into(),
+                        author: "财务甲".into(),
+                        timestamp: "2026-03-01T10:00:00Z".into(),
+                        text: "核对税金".into(),
+                    },
+                    ThreadEntry {
+                        id: "{E-2}".into(),
+                        author: "审计乙".into(),
+                        timestamp: "2026-03-01T11:00:00Z".into(),
+                        text: "已确认无误".into(),
+                    },
+                ],
+            },
+        );
+        // Exercises `write_sheet_threaded_comments` (`z.file_names()` instead of `z.by_index(i)`).
+        write_sheet_threaded_comments(&path, "Sheet1", &threads).unwrap();
+
+        // Inject a secondary `xl/persons/person2.xml` plus extra non-person entries to verify
+        // central-directory `file_names()` scanning picks up all `xl/persons/*.xml` parts.
+        crate::fixups::write_parts(
+            &path,
+            &[
+                (
+                    "xl/persons/person2.xml".into(),
+                    r#"<?xml version="1.0" encoding="UTF-8"?><personList><person id="{EXTRA-P}" displayName="复核丙"/></personList>"#.as_bytes().to_vec(),
+                ),
+                ("xl/customExtra/dummy.bin".into(), vec![0u8; 256]),
+            ],
+        )
+        .unwrap();
+
+        let from_path = load_notes(&path).unwrap();
+        let targets = crate::patch::sheet_targets(&path).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let from_zip = load_notes_from_zip(&mut zip, &targets).unwrap();
+
+        assert_eq!(from_path, from_zip);
+        let sheet_notes = &from_zip["Sheet1"];
+        assert_eq!(sheet_notes.len(), 1);
+        assert_eq!((sheet_notes[0].r, sheet_notes[0].c), (1, 2));
+        assert_eq!(sheet_notes[0].author, "财务甲");
+        assert_eq!(sheet_notes[0].text, "核对税金\n审计乙：已确认无误");
+
+        // Second write-back with an appended reply must round-trip cleanly.
+        let mut updated = load_threaded_comments(&path).unwrap().remove("Sheet1").unwrap();
+        updated[0].entries.push(ThreadEntry {
+            id: "{E-3}".into(),
+            author: "经理丁".into(),
+            timestamp: "2026-03-01T12:00:00Z".into(),
+            text: "同意入账".into(),
+        });
+        let map: HashMap<_, _> = updated
+            .into_iter()
+            .map(|tc| (crate::model::CellRef::new(tc.r, tc.c), tc))
+            .collect();
+        write_sheet_threaded_comments(&path, "Sheet1", &map).unwrap();
+
+        let reopened = load_notes(&path).unwrap();
+        assert_eq!(
+            reopened["Sheet1"][0].text,
+            "核对税金\n审计乙：已确认无误\n经理丁：同意入账"
+        );
     }
 
     #[test]

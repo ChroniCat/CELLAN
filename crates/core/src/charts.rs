@@ -1314,12 +1314,13 @@ pub fn load_charts(path: &Path, sheet_name: &str) -> Result<Vec<Chart>> {
         return Ok(Vec::new());
     };
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    load_charts_for_part(&mut zip, sheet_path)
+    load_charts_for_part(&mut zip, sheet_path, None)
 }
 
-fn load_charts_for_part(
-    zip: &mut zip::ZipArchive<std::fs::File>,
+fn load_charts_for_part<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
     sheet_path: &str,
+    drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
 ) -> Result<Vec<Chart>> {
     let dbg = std::env::var("SC_CHART_DBG").is_ok();
     let rels_path = match sheet_path.rsplit_once('/') {
@@ -1341,18 +1342,25 @@ fn load_charts_for_part(
         None => "xl/".into(),
     };
     let drawing_path = normalize(&sheet_dir, &drawing_target);
-    let drawing_xml = crate::xlsx::read_zip_text(zip, &drawing_path)?;
+    let drawing_xml: std::sync::Arc<str> = match drawing_cache {
+        Some(cache) => cache.get_or_read_result(zip, &drawing_path)?,
+        None => crate::xlsx::read_zip_text(zip, &drawing_path)?.into(),
+    };
+
+    let anchors = parse_drawing_anchors(&drawing_xml);
+    if anchors.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let d_rels = match drawing_path.rsplit_once('/') {
         Some((dir, base)) => format!("{dir}/_rels/{base}.rels"),
         None => return Ok(Vec::new()),
     };
     let d_rels_ok = zip.index_for_name(&d_rels).is_some();
-    let d_rels_xml = if d_rels_ok {
-        crate::xlsx::read_zip_text(zip, &d_rels)?
-    } else {
-        String::new()
-    };
+    if !d_rels_ok {
+        anyhow::bail!("drawing 部件 {drawing_path} 有图表引用，但缺少关系部件 {d_rels}");
+    }
+    let d_rels_xml = crate::xlsx::read_zip_text(zip, &d_rels)?;
     let mut chart_targets: HashMap<String, (String, bool)> = HashMap::new();
     {
         let mut r = Reader::from_str(&d_rels_xml);
@@ -1393,11 +1401,7 @@ fn load_charts_for_part(
 
     if dbg {
         eprintln!("[chart] drawing={drawing_path} 关系={:?}", chart_targets);
-        eprintln!("[chart] 锚点={:?}", parse_drawing_anchors(&drawing_xml));
-    }
-    let anchors = parse_drawing_anchors(&drawing_xml);
-    if !anchors.is_empty() && !d_rels_ok {
-        anyhow::bail!("drawing 部件 {drawing_path} 有图表引用，但缺少关系部件 {d_rels}");
+        eprintln!("[chart] 锚点={:?}", anchors);
     }
     let mut out = Vec::new();
     let frames = crate::chart_write::chart_frame_layouts(&drawing_xml);
@@ -1471,13 +1475,24 @@ pub fn load_charts_all_in(
 ) -> Result<std::collections::HashMap<u32, crate::model::SharedList<Chart>>> {
     let targets = crate::patch::sheet_targets(path)?;
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    load_charts_all_from_zip(&mut zip, &targets, None, sheets, styles, sys)
+}
+
+pub(crate) fn load_charts_all_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    targets: &HashMap<String, String>,
+    drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
+    sheets: &[Sheet],
+    styles: Option<&crate::style::StyleTable>,
+    sys: crate::model::DateSystem,
+) -> Result<std::collections::HashMap<u32, crate::model::SharedList<Chart>>> {
     let mut out = std::collections::HashMap::new();
     for (idx, sheet) in sheets.iter().enumerate() {
         let name = &sheet.name;
         let Some(part) = targets.get(name) else {
             continue;
         };
-        let mut list = load_charts_for_part(&mut zip, part)
+        let mut list = load_charts_for_part(zip, part, drawing_cache)
             .map_err(|e| anyhow::anyhow!("读取工作表 {name} 的图表失败：{e:#}"))?;
         for chart in &mut list {
             resolve_series_in(chart, sheet, styles, sys);
@@ -1538,28 +1553,38 @@ fn find_rel_target(xml: &str, type_suffix: &str) -> Option<String> {
 
 /// twoCellAnchor / oneCellAnchor：取 from 的 col/row、to 的 col/row 与内部 chart 的 r:id
 pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), String)> {
+    if !xml.contains("chart") {
+        return Vec::new();
+    }
+    const OPEN_PATS: [&str; 6] = [
+        "<xdr:twoCellAnchor",
+        "<twoCellAnchor",
+        "<xdr:oneCellAnchor",
+        "<oneCellAnchor",
+        "<xdr:absoluteAnchor",
+        "<absoluteAnchor",
+    ];
+    const CLOSE_PATS: [(&str, &str); 3] = [
+        ("</xdr:twoCellAnchor>", "</twoCellAnchor>"),
+        ("</xdr:oneCellAnchor>", "</oneCellAnchor>"),
+        ("</xdr:absoluteAnchor>", "</absoluteAnchor>"),
+    ];
     let mut out = Vec::new();
     let mut rest = xml;
     loop {
         let mut start = None;
-        for tag in ["twoCellAnchor", "oneCellAnchor", "absoluteAnchor"] {
-            for pat in [format!("<xdr:{tag}"), format!("<{tag}")] {
-                if let Some(i) = rest.find(&pat) {
-                    if start.map(|s: usize| i < s).unwrap_or(true) {
-                        start = Some(i);
-                    }
+        for pat in OPEN_PATS {
+            if let Some(i) = rest.find(pat) {
+                if start.map(|s: usize| i < s).unwrap_or(true) {
+                    start = Some(i);
                 }
             }
         }
         let Some(b) = start else { break };
         let chunk_rest = &rest[b..];
-        let end_pos = ["twoCellAnchor", "oneCellAnchor", "absoluteAnchor"]
+        let end_pos = CLOSE_PATS
             .iter()
-            .filter_map(|t| {
-                chunk_rest
-                    .find(&format!("</xdr:{t}>"))
-                    .or_else(|| chunk_rest.find(&format!("</{t}>")))
-            })
+            .filter_map(|&(xdr_c, plain_c)| chunk_rest.find(xdr_c).or_else(|| chunk_rest.find(plain_c)))
             .min()
             .unwrap_or(chunk_rest.len());
         let chunk = &chunk_rest[..end_pos];

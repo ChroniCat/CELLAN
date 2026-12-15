@@ -3,9 +3,12 @@
 //! 正常保存或显式放弃更改后清理对应草稿；下次启动时自动发现崩溃残留草稿并提示恢复。
 
 use sheetcore::Workbook;
+use sheetcore::backup::recovery_wal::{
+    self, DeltaOutcome, MAX_WAL_BYTES, MAX_WAL_FRAMES,
+};
 mod panel;
 pub(crate) use panel::PendingRestore;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, mpsc};
@@ -22,6 +25,12 @@ static WRITTEN_RECOVERY_DOCS: LazyLock<Mutex<HashSet<(PathBuf, u64)>>> =
 
 #[cfg(test)]
 pub(crate) static RETIRE_DISK_REMOVALS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static RECOVERY_FULL_SNAPSHOT_WRITES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static RECOVERY_WAL_FRAME_WRITES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 fn note_written_recovery_doc(dir: PathBuf, pid: u32, doc_uid: u64) {
@@ -68,14 +77,25 @@ impl RecoveryEntry {
         recovery_dir().join(format!("{}.meta", self.token))
     }
 
-    fn encode_meta(&self) -> String {
+    pub fn wal_path(&self) -> PathBuf {
+        recovery_dir().join(format!("{}.wal", self.token))
+    }
+
+    fn encode_meta_with_epoch(&self, wal_epoch: u64) -> String {
         let orig = self.original_path.as_deref().unwrap_or("").replace('\n', " ");
         let title = self.title.replace('\n', " ");
         let ext = if self.ext.is_empty() { "xlsx" } else { self.ext.as_str() };
-        format!(
-            "token={}\ntitle={}\noriginal_path={}\nsaved_unix_secs={}\npid={}\ndoc_uid={}\next={}\n",
-            self.token, title, orig, self.saved_unix_secs, self.pid, self.doc_uid, ext
-        )
+        if wal_epoch != 0 {
+            format!(
+                "token={}\ntitle={}\noriginal_path={}\nsaved_unix_secs={}\npid={}\ndoc_uid={}\next={}\nwal_epoch={}\n",
+                self.token, title, orig, self.saved_unix_secs, self.pid, self.doc_uid, ext, wal_epoch
+            )
+        } else {
+            format!(
+                "token={}\ntitle={}\noriginal_path={}\nsaved_unix_secs={}\npid={}\ndoc_uid={}\next={}\n",
+                self.token, title, orig, self.saved_unix_secs, self.pid, self.doc_uid, ext
+            )
+        }
     }
 
     fn decode_meta(text: &str) -> Option<Self> {
@@ -239,12 +259,116 @@ fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 同步写入一份恢复草稿（供单测调用；后台线程使用 `write_recovery_snapshot_owned`）。
-#[cfg(test)]
-pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::Result<()> {
-    let dir = recovery_dir();
-    note_written_recovery_doc(dir.clone(), entry.pid, entry.doc_uid);
-    sheetcore::backup::timeline::protect_directory(&dir)?;
+const MAX_CACHED_BASELINES: usize = 8;
+
+fn read_meta_wal_epoch(meta_path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(meta_path).ok()?;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim() == "wal_epoch" {
+            return v.trim().parse::<u64>().ok().filter(|&e| e != 0);
+        }
+    }
+    None
+}
+
+fn latest_valid_wal_timestamp(entry: &RecoveryEntry) -> Option<u64> {
+    let expected_epoch = read_meta_wal_epoch(&entry.meta_path());
+    recovery_wal::latest_valid_wal_timestamp(
+        &entry.snapshot_path(),
+        &entry.wal_path(),
+        expected_epoch,
+    )
+}
+
+pub(crate) enum LoadRecoveryOutcome {
+    Password(String),
+    Ready(Workbook),
+}
+
+/// Load a recovery draft (base `.xlsx`/`.xlsm` + any valid checksummed `.wal` delta frames).
+/// Fully backwards-compatible with legacy drafts that have no `.wal` file.
+pub(crate) fn load_recovery_workbook(
+    entry: &RecoveryEntry,
+    password: Option<&str>,
+) -> anyhow::Result<LoadRecoveryOutcome> {
+    let path = entry.snapshot_path();
+    let encrypted = sheetcore::crypto::needs_password(&path);
+    let loaded = if encrypted {
+        let Some(pw) = password.filter(|p| !p.is_empty()) else {
+            return Ok(LoadRecoveryOutcome::Password(String::new()));
+        };
+        match sheetcore::xlsx::load_with_password(&path, pw) {
+            Ok(wb) => wb,
+            Err(e) => return Ok(LoadRecoveryOutcome::Password(format!("解密失败：{e:#}"))),
+        }
+    } else {
+        sheetcore::xlsx::load(&path)?
+    };
+    anyhow::ensure!(!loaded.load_incomplete, "恢复副本未能完整读取，已保留原草稿");
+    let wb = if !encrypted {
+        let expected_epoch = read_meta_wal_epoch(&entry.meta_path());
+        let (replayed, _applied) = recovery_wal::replay_wal_onto_workbook(
+            &path,
+            &entry.wal_path(),
+            expected_epoch,
+            loaded,
+        )?;
+        replayed
+    } else {
+        loaded
+    };
+    Ok(LoadRecoveryOutcome::Ready(wb))
+}
+
+/// If a crash draft snapshot has an accompanying valid `.wal` delta journal, materialize
+/// the merged workbook to `dest` (creating a new file without overwriting) and return `Ok(true)`.
+/// Returns `Ok(false)` when no `.wal` exists (or encrypted), letting the caller copy the raw file.
+pub(crate) fn export_crash_draft_if_wal(
+    source_snapshot: &Path,
+    dest: &Path,
+) -> Result<bool, String> {
+    let wal_path = source_snapshot.with_extension("wal");
+    if !wal_path.is_file() || sheetcore::crypto::needs_password(source_snapshot) {
+        return Ok(false);
+    }
+    let meta_path = source_snapshot.with_extension("meta");
+    let expected_epoch = read_meta_wal_epoch(&meta_path);
+    let loaded = sheetcore::xlsx::load(source_snapshot)
+        .map_err(|e| format!("读取恢复草稿基准失败：{e:#}"))?;
+    if loaded.load_incomplete {
+        return Err("恢复草稿未能完整读取，无法导出".into());
+    }
+    let (wb, applied) = recovery_wal::replay_wal_onto_workbook(
+        source_snapshot,
+        &wal_path,
+        expected_epoch,
+        loaded,
+    )
+    .map_err(|e| format!("重放恢复增量日志失败：{e:#}"))?;
+    if applied == 0 {
+        return Ok(false);
+    }
+    let target = sheetcore::xlsx::SaveTarget::new_file(dest)
+        .map_err(|e| format!("无法创建导出文件（目标可能已存在）：{e:#}"))?;
+    let (_receipt, _wb) = sheetcore::xlsx::save_autosave_snapshot_to_target(&target, wb)
+        .map_err(|e| format!("导出恢复副本失败：{e:#}"))?;
+    Ok(true)
+}
+
+struct DraftJournalState {
+    baseline: Workbook,
+    base_sha256: [u8; 32],
+    wal_epoch: u64,
+    wal_frames: u32,
+    wal_bytes: u64,
+    ext: String,
+    title: String,
+    original_path: Option<String>,
+    last_used_seq: u64,
+}
+
+fn resolve_entry_provenance(entry: &RecoveryEntry) -> RecoveryEntry {
     let mut entry = entry.clone();
     if entry.original_path.is_none()
         && let Ok(text) = std::fs::read_to_string(entry.meta_path())
@@ -255,8 +379,20 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
         // provenance and macro extension through every subsequent checkpoint.
         entry.original_path = previous.original_path;
         entry.title = previous.title;
-        if previous.ext == "xlsm" { entry.ext = previous.ext; }
+        if previous.ext == "xlsm" {
+            entry.ext = previous.ext;
+        }
     }
+    entry
+}
+
+/// 同步写入一份恢复草稿（供单测调用；后台线程使用 `write_recovery_checkpoint_owned`）。
+#[cfg(test)]
+pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::Result<()> {
+    let dir = recovery_dir();
+    note_written_recovery_doc(dir.clone(), entry.pid, entry.doc_uid);
+    sheetcore::backup::timeline::protect_directory(&dir)?;
+    let entry = resolve_entry_provenance(entry);
     let snap = entry.snapshot_path();
     if wb.document_signature_source.is_some() {
         // A signed workbook exports an unsigned copy only to a new path. Publish
@@ -271,48 +407,157 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     } else {
         sheetcore::xlsx::save_atomic(&snap, wb)?;
     }
+    let _ = std::fs::remove_file(entry.wal_path());
     publish_metadata(&entry)
 }
 
-/// 后台自动恢复线程专用写盘入口：持有工作簿所有权并在 `save_autosave_snapshot_to_target`
-/// 低核预算（单核压缩）下写出恢复草稿，避免定时恢复抢占 8–16 核影响前台交互。
-fn write_recovery_snapshot_owned(entry: &RecoveryEntry, wb: Workbook) -> anyhow::Result<()> {
+/// 后台自动恢复线程专用增量写盘入口：
+/// - 首次落盘或结构/样式表/加密/签名/WAL 超限时，使用低核预算 `save_autosave_snapshot_to_target`
+///   写出完整基准 `.xlsx`/`.xlsm`，并绑定 `(base_sha256, wal_epoch)`；
+/// - 后续仅改动单元格值/公式/已有样式的周期，基于 CoW `Sheet` 快照 O(变更页) 增量差分，
+///   仅向 `<token>.wal` 追加一条带 SHA-256 校验和的紧凑帧并单次 `sync_all()`，免除全量重建 ZIP 与双 `sync_all()`。
+fn write_recovery_checkpoint_owned(
+    entry: &RecoveryEntry,
+    wb: Workbook,
+    journals: &mut HashMap<String, DraftJournalState>,
+    seq_counter: &mut u64,
+) -> anyhow::Result<()> {
     let dir = recovery_dir();
     sheetcore::backup::timeline::protect_directory(&dir)?;
-    let mut entry = entry.clone();
-    if entry.original_path.is_none()
-        && let Ok(text) = std::fs::read_to_string(entry.meta_path())
-        && let Some(previous) = RecoveryEntry::decode_meta(&text)
-        && previous.token == entry.token
+    let entry = resolve_entry_provenance(entry);
+    let snap = entry.snapshot_path();
+    let wal = entry.wal_path();
+
+    // Fast path: incremental checksummed WAL append when an eligible base snapshot is active.
+    if let Some(state) = journals.get_mut(&entry.token)
+        && snap.is_file()
+        && (state.wal_frames == 0 || wal.is_file())
+        && state.ext == entry.ext
+        && state.title == entry.title
+        && state.original_path == entry.original_path
+        && state.wal_frames < MAX_WAL_FRAMES
+        && state.wal_bytes < MAX_WAL_BYTES
     {
-        entry.original_path = previous.original_path;
-        entry.title = previous.title;
-        if previous.ext == "xlsm" {
-            entry.ext = previous.ext;
+        match recovery_wal::compute_wal_delta(&state.baseline, &wb) {
+            DeltaOutcome::NoChange => {
+                *seq_counter = seq_counter.wrapping_add(1);
+                state.last_used_seq = *seq_counter;
+                return Ok(());
+            }
+            DeltaOutcome::Delta(ops) => {
+                let frame = recovery_wal::encode_wal_frame(
+                    state.wal_epoch,
+                    entry.saved_unix_secs,
+                    state.base_sha256,
+                    &ops,
+                );
+                if state.wal_bytes.saturating_add(frame.len() as u64) <= MAX_WAL_BYTES {
+                    let fresh = state.wal_frames == 0;
+                    recovery_wal::append_wal_frame(&wal, &frame, fresh)?;
+                    #[cfg(test)]
+                    RECOVERY_WAL_FRAME_WRITES.fetch_add(1, Ordering::Relaxed);
+                    *seq_counter = seq_counter.wrapping_add(1);
+                    state.baseline = wb;
+                    state.wal_frames += 1;
+                    state.wal_bytes = state.wal_bytes.saturating_add(frame.len() as u64);
+                    state.last_used_seq = *seq_counter;
+                    return Ok(());
+                }
+            }
+            DeltaOutcome::FullSnapshot => {}
         }
     }
-    let snap = entry.snapshot_path();
-    if wb.document_signature_source.is_some() {
+
+    // Full base snapshot / compaction path.
+    let prior_state = journals.remove(&entry.token);
+    let old_base_sha256 = prior_state.as_ref().map(|s| s.base_sha256);
+    let next_epoch = prior_state
+        .as_ref()
+        .map_or_else(
+            || read_meta_wal_epoch(&entry.meta_path()).unwrap_or(0).wrapping_add(1).max(1),
+            |s| s.wal_epoch.wrapping_add(1).max(1),
+        );
+    drop(prior_state);
+
+    let cacheable = wb.encryption.is_none()
+        && wb.source_encryption.is_none()
+        && wb.document_signature_source.is_none();
+    let returned_wb = if wb.document_signature_source.is_some() {
         let nonce = getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?;
         let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", entry.token, entry.ext));
         let target = sheetcore::xlsx::SaveTarget::for_workbook(&wb, &draft)?;
-        let (_receipt, _wb) = sheetcore::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
+        let (_receipt, saved_wb) = sheetcore::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
         if let Err(error) = replace_file_atomic(&draft, &snap) {
             let _ = std::fs::remove_file(draft);
             return Err(error.into());
         }
+        saved_wb
     } else {
         let target = sheetcore::xlsx::SaveTarget::for_workbook(&wb, &snap)?;
-        let (_receipt, _wb) = sheetcore::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
+        let (_receipt, saved_wb) = sheetcore::xlsx::save_autosave_snapshot_to_target(&target, wb)?;
+        saved_wb
+    };
+    #[cfg(test)]
+    RECOVERY_FULL_SNAPSHOT_WRITES.fetch_add(1, Ordering::Relaxed);
+
+    let new_base_sha256 = if cacheable || old_base_sha256.is_some() {
+        Some(recovery_wal::sha256_file(&snap)?)
+    } else {
+        None
+    };
+
+    // Crash-atomic compaction ordering:
+    // - If new base bytes happen to match the old base hash (e.g. reverted edits), publish the
+    //   bumped `wal_epoch` in `.meta` BEFORE deleting `.wal` so a crash in between ignores the
+    //   stale `.wal` via epoch mismatch.
+    // - When base hashes differ (normal case), the old `.wal` is already invalidated by
+    //   `base_sha256` mismatch the instant `snap` is atomically replaced; remove `.wal` and
+    //   publish updated `.meta`.
+    if old_base_sha256.is_some() && old_base_sha256 == new_base_sha256 {
+        publish_metadata_with_epoch(&entry, next_epoch)?;
+        let _ = std::fs::remove_file(&wal);
+    } else {
+        let _ = std::fs::remove_file(&wal);
+        publish_metadata_with_epoch(&entry, next_epoch)?;
     }
-    publish_metadata(&entry)
+
+    if cacheable && let Some(base_sha256) = new_base_sha256 {
+        *seq_counter = seq_counter.wrapping_add(1);
+        journals.insert(
+            entry.token.clone(),
+            DraftJournalState {
+                baseline: returned_wb,
+                base_sha256,
+                wal_epoch: next_epoch,
+                wal_frames: 0,
+                wal_bytes: 0,
+                ext: entry.ext,
+                title: entry.title,
+                original_path: entry.original_path,
+                last_used_seq: *seq_counter,
+            },
+        );
+        if journals.len() > MAX_CACHED_BASELINES
+            && let Some(oldest_key) = journals
+                .iter()
+                .min_by_key(|(_, st)| st.last_used_seq)
+                .map(|(k, _)| k.clone())
+        {
+            journals.remove(&oldest_key);
+        }
+    }
+    Ok(())
 }
 
 fn publish_metadata(entry: &RecoveryEntry) -> anyhow::Result<()> {
+    publish_metadata_with_epoch(entry, 0)
+}
+
+fn publish_metadata_with_epoch(entry: &RecoveryEntry, wal_epoch: u64) -> anyhow::Result<()> {
     use std::io::Write;
     let tmp = entry.meta_path().with_extension("meta.tmp");
     let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(entry.encode_meta().as_bytes())?;
+    file.write_all(entry.encode_meta_with_epoch(wal_epoch).as_bytes())?;
     file.sync_all()?;
     drop(file);
     replace_file_atomic(&tmp, &entry.meta_path())?;
@@ -328,6 +573,29 @@ pub fn adopt_draft(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::Re
     Ok(())
 }
 
+fn link_or_copy_exclusive(from: &Path, to: &Path) -> anyhow::Result<()> {
+    // A private local volume normally supports hard links. Copy to an
+    // exclusively-created file on volumes where hard links are unavailable.
+    if let Err(error) = std::fs::hard_link(from, to) {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(error.into());
+        }
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        let copied = std::fs::File::open(from)
+            .and_then(|mut input| std::io::copy(&mut input, &mut output))
+            .and_then(|_| output.sync_all());
+        drop(output);
+        if let Err(error) = copied {
+            let _ = std::fs::remove_file(to);
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
 fn publish_successor(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::Result<()> {
     let dir = recovery_dir();
     note_written_recovery_doc(dir.clone(), pid, doc_uid);
@@ -338,22 +606,26 @@ fn publish_successor(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::
     anyhow::ensure!(source.token != adopted.token, "恢复草稿标识冲突");
     let from = source.snapshot_path();
     let to = adopted.snapshot_path();
-    // A private local volume normally supports hard links. Copy to an
-    // exclusively-created file on volumes where hard links are unavailable.
-    if let Err(error) = std::fs::hard_link(&from, &to) {
-        if error.kind() == std::io::ErrorKind::AlreadyExists { return Err(error.into()) }
-        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
-        let copied = std::fs::File::open(&from)
-            .and_then(|mut input| std::io::copy(&mut input, &mut output))
-            .and_then(|_| output.sync_all());
-        drop(output);
-        if let Err(error) = copied {
+    link_or_copy_exclusive(&from, &to)?;
+
+    let from_wal = source.wal_path();
+    let to_wal = adopted.wal_path();
+    let copied_wal = if from_wal.is_file() {
+        if let Err(error) = link_or_copy_exclusive(&from_wal, &to_wal) {
             let _ = std::fs::remove_file(&to);
-            return Err(error.into());
+            return Err(error);
         }
-    }
-    if let Err(error) = publish_metadata(&adopted) {
+        true
+    } else {
+        false
+    };
+
+    let source_epoch = read_meta_wal_epoch(&source.meta_path()).unwrap_or(0);
+    if let Err(error) = publish_metadata_with_epoch(&adopted, source_epoch) {
         let _ = std::fs::remove_file(&to);
+        if copied_wal {
+            let _ = std::fs::remove_file(&to_wal);
+        }
         return Err(error);
     }
     Ok(())
@@ -364,6 +636,8 @@ pub fn remove_recovery(token: &str) {
     let dir = recovery_dir();
     let _ = std::fs::remove_file(dir.join(format!("{token}.xlsx")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.xlsm")));
+    let _ = std::fs::remove_file(dir.join(format!("{token}.wal")));
+    let _ = std::fs::remove_file(dir.join(format!("{token}.wal.tmp")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.meta")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.meta.json")));
     let _ = std::fs::remove_file(dir.join(format!("{token}.meta.tmp")));
@@ -415,20 +689,125 @@ pub fn scan_orphaned_entries() -> Vec<RecoveryEntry> {
         let Ok(text) = std::fs::read_to_string(&p) else {
             continue;
         };
-        let Some(entry) = RecoveryEntry::decode_meta(&text) else {
+        let Some(mut entry) = RecoveryEntry::decode_meta(&text) else {
             continue;
         };
         if entry.meta_path() != p || draft_owner_alive(&entry) {
             continue;
         }
         if entry.snapshot_path().is_file() {
+            if let Some(wal_ts) = latest_valid_wal_timestamp(&entry) {
+                entry.saved_unix_secs = entry.saved_unix_secs.max(wal_ts);
+            }
             out.push(entry);
         } else {
             let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(entry.wal_path());
         }
     }
     out.sort_by(|a, b| b.saved_unix_secs.cmp(&a.saved_unix_secs));
     out
+}
+
+pub(crate) struct OrphanScanResult {
+    pub entries: Vec<RecoveryEntry>,
+    pub open_on_found: bool,
+}
+
+struct PendingOrphanScan {
+    rx: mpsc::Receiver<Vec<RecoveryEntry>>,
+    open_on_found: bool,
+    scan_gen: u64,
+}
+
+/// 异步孤儿恢复草稿扫描状态（驻留在 `AppRuntimeState` 内，避免启动或打开备份中心时阻塞 UI 线程）。
+#[derive(Default)]
+pub(crate) struct OrphanScanState {
+    pending: Option<PendingOrphanScan>,
+    wake_ctx: Option<eframe::egui::Context>,
+    scan_gen: u64,
+}
+
+impl OrphanScanState {
+    pub(crate) fn set_wake_ctx(&mut self, ctx: &eframe::egui::Context) {
+        if self.wake_ctx.is_none() {
+            self.wake_ctx = Some(ctx.clone());
+        }
+    }
+
+    pub(crate) fn start_startup_scan(&mut self, ctx: &eframe::egui::Context) {
+        self.wake_ctx = Some(ctx.clone());
+        self.spawn(Some(ctx.clone()), true);
+    }
+
+    pub(crate) fn request_async_refresh(&mut self, ctx: Option<&eframe::egui::Context>) {
+        if let Some(c) = ctx {
+            self.wake_ctx = Some(c.clone());
+        }
+        if let Some(pending) = &mut self.pending {
+            // A scan is already running (e.g. startup scan); reuse it and suppress redundant auto-open.
+            pending.open_on_found = false;
+            return;
+        }
+        let wake = self.wake_ctx.clone();
+        self.spawn(wake, false);
+    }
+
+    /// Call whenever the user explicitly restores or deletes an orphan on the UI thread so any
+    /// older in-flight scan result cannot resurrect an already-consumed draft.
+    pub(crate) fn invalidate_inflight(&mut self) {
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.pending = None;
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<OrphanScanResult> {
+        let pending = self.pending.as_ref()?;
+        match pending.rx.try_recv() {
+            Ok(entries) => {
+                let done = self.pending.take().unwrap();
+                if done.scan_gen != self.scan_gen {
+                    return None;
+                }
+                Some(OrphanScanResult {
+                    entries,
+                    open_on_found: done.open_on_found,
+                })
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                None
+            }
+        }
+    }
+
+    fn spawn(&mut self, wake: Option<eframe::egui::Context>, open_on_found: bool) {
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        let scan_gen = self.scan_gen;
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("cellan-recovery-scan".into())
+            .spawn(move || {
+                let _prio = crate::recalc_sched::ThreadPriorityGuard::automatic_backup();
+                let entries = scan_orphaned_entries();
+                drop(_prio);
+                let _ = tx.send(entries);
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+            });
+        if spawned.is_ok() {
+            self.pending = Some(PendingOrphanScan {
+                rx,
+                open_on_found,
+                scan_gen,
+            });
+        }
+    }
 }
 
 pub fn build_entry(
@@ -477,13 +856,20 @@ impl RecoveryWorker {
         let _ = std::thread::Builder::new()
             .name("cellan-recovery".into())
             .spawn(move || {
+                let mut journals: HashMap<String, DraftJournalState> = HashMap::new();
+                let mut seq_counter: u64 = 0;
                 while let Ok(cmd) = rx_cmd.recv() {
                     match cmd {
                         WorkerCmd::Save(entry, wb, doc_gen) => {
                             let doc_uid = entry.doc_uid;
                             let _prio = crate::recalc_sched::ThreadPriorityGuard::automatic_backup();
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                write_recovery_snapshot_owned(&entry, wb)
+                                write_recovery_checkpoint_owned(
+                                    &entry,
+                                    wb,
+                                    &mut journals,
+                                    &mut seq_counter,
+                                )
                             }));
                             drop(_prio);
                             crate::recalc_sched::collect_current_thread_heap();
@@ -500,6 +886,7 @@ impl RecoveryWorker {
                             if let Some(ctx) = &wake { ctx.request_repaint(); }
                         }
                         WorkerCmd::Remove(token) => {
+                            journals.remove(&token);
                             remove_recovery(&token);
                         }
                     }
@@ -801,5 +1188,299 @@ mod tests {
         retire(None, 50_004);
         assert_eq!(RETIRE_DISK_REMOVALS.load(Ordering::Relaxed), before4 + 1);
         assert!(!entry4.snapshot_path().exists() && !entry4.meta_path().exists());
+    }
+
+    #[test]
+    fn incremental_wal_write_replay_torn_tail_structural_fallback_compaction_and_legacy() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let env = TestEnv::new("recovery-incremental-wal");
+        let worker = RecoveryWorker::new(None);
+        let wait_save = |worker: &RecoveryWorker| {
+            let dl = Instant::now() + Duration::from_secs(15);
+            loop {
+                let results = worker.poll_results();
+                if let Some(r) = results.into_iter().last() {
+                    assert!(r.err.is_none(), "recovery worker failed: {:?}", r.err);
+                    return;
+                }
+                assert!(Instant::now() < dl, "recovery worker timed out");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        // 1. Tick 1: writes full base `.xlsx` snapshot (no `.wal` yet).
+        let mut wb = Workbook::new_blank();
+        let bold_id = wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        wb.sheet_mut(0).set(0, 1, Cell { value: Value::Text("delete-me".into()), formula: None });
+        let entry = build_entry(60_001, "wal-draft.xlsx", None, false);
+
+        let full_before = RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed);
+        let wal_before = RECOVERY_WAL_FRAME_WRITES.load(Ordering::Relaxed);
+        assert!(worker.enqueue_save(entry.clone(), wb.clone(), 1));
+        wait_save(&worker);
+        assert_eq!(RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed), full_before + 1);
+        assert_eq!(RECOVERY_WAL_FRAME_WRITES.load(Ordering::Relaxed), wal_before);
+        assert!(entry.snapshot_path().is_file());
+        assert!(!entry.wal_path().exists());
+        let base_bytes = std::fs::read(entry.snapshot_path()).unwrap();
+
+        // 2. No-change tick: skips BOTH full snapshot and WAL append!
+        assert!(worker.enqueue_save(entry.clone(), wb.clone(), 2));
+        wait_save(&worker);
+        assert_eq!(RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed), full_before + 1);
+        assert_eq!(RECOVERY_WAL_FRAME_WRITES.load(Ordering::Relaxed), wal_before);
+        assert!(!entry.wal_path().exists());
+
+        // 3. Ticks 2 & 3: cell values, formulas, errors, clears, and existing style_id -> WAL frames!
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(25.5), formula: None });
+        wb.sheet_mut(0).remove(0, 1);
+        wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Text("财务增量快照".into()),
+                formula: None,
+            },
+        );
+        wb.sheet_mut(0).set(1, 1, Cell { value: Value::Bool(true), formula: None });
+        assert!(worker.enqueue_save(entry.clone(), wb.clone(), 3));
+        wait_save(&worker);
+
+        wb.sheet_mut(0).set(
+            2,
+            0,
+            Cell {
+                value: Value::Number(51.0),
+                formula: Some("=A1*2".into()),
+            },
+        );
+        wb.sheet_mut(0).set(
+            2,
+            1,
+            Cell {
+                value: Value::Error(sheetcore::formula::ErrKind::Div0),
+                formula: Some("=1/0".into()),
+            },
+        );
+        wb.sheet_mut(0).set_style(1, 0, bold_id);
+        assert!(worker.enqueue_save(entry.clone(), wb.clone(), 4));
+        wait_save(&worker);
+
+        assert_eq!(
+            RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed),
+            full_before + 1,
+            "cell-only ticks must NOT rewrite the full base .xlsx"
+        );
+        assert_eq!(RECOVERY_WAL_FRAME_WRITES.load(Ordering::Relaxed), wal_before + 2);
+        assert!(entry.wal_path().is_file());
+        assert_eq!(
+            std::fs::read(entry.snapshot_path()).unwrap(),
+            base_bytes,
+            "base .xlsx must remain untouched while WAL frames append"
+        );
+
+        // Load via `load_recovery_workbook` and verify every single WAL edit replayed identically.
+        let LoadRecoveryOutcome::Ready(replayed) =
+            load_recovery_workbook(&entry, None).unwrap()
+        else {
+            panic!("expected unencrypted recovery workbook");
+        };
+        assert_eq!(replayed.sheet(0).value(0, 0), Value::Number(25.5));
+        assert_eq!(replayed.sheet(0).value(0, 1), Value::Empty);
+        assert_eq!(replayed.sheet(0).value(1, 0), Value::Text("财务增量快照".into()));
+        assert_eq!(replayed.sheet(0).value(1, 1), Value::Bool(true));
+        assert_eq!(replayed.sheet(0).value(2, 0), Value::Number(51.0));
+        assert_eq!(replayed.sheet(0).formula_of(2, 0), Some("=A1*2"));
+        assert_eq!(
+            replayed.sheet(0).value(2, 1),
+            Value::Error(sheetcore::formula::ErrKind::Div0)
+        );
+        let replayed_sid = replayed.sheet(0).style_of(1, 0);
+        assert!(replayed_sid != 0 && replayed.styles.get(replayed_sid).bold);
+
+        // Export crash draft must materialize WAL edits into the exported `.xlsx`.
+        let exported = env.path("exported_crash_draft.xlsx");
+        assert!(export_crash_draft_if_wal(&entry.snapshot_path(), &exported).unwrap());
+        let exported_wb = sheetcore::xlsx::load(&exported).unwrap();
+        assert_eq!(exported_wb.sheet(0).value(0, 0), Value::Number(25.5));
+        assert_eq!(exported_wb.sheet(0).value(1, 0), Value::Text("财务增量快照".into()));
+
+        // 4. Torn-tail resilience: append truncated garbage + corrupted frame to `.wal` tail.
+        let valid_wal = std::fs::read(entry.wal_path()).unwrap();
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(entry.wal_path())
+                .unwrap();
+            f.write_all(b"CLNWAL01\x01\x00\x00\x00corrupt-torn-tail-bytes")
+                .unwrap();
+        }
+        let LoadRecoveryOutcome::Ready(torn_ok) =
+            load_recovery_workbook(&entry, None).unwrap()
+        else {
+            panic!("expected torn-tail recovery to succeed");
+        };
+        assert_eq!(torn_ok.sheet(0).value(0, 0), Value::Number(25.5));
+        assert_eq!(torn_ok.sheet(0).value(2, 0), Value::Number(51.0));
+        // Restore clean WAL before continuing worker test.
+        std::fs::write(entry.wal_path(), &valid_wal).unwrap();
+
+        // 5. Second-crash adoption preserves `.wal` alongside base `.xlsx`.
+        let orphan_wal = RecoveryEntry {
+            token: make_token(0, 60_002),
+            title: "orphan-wal.xlsx".into(),
+            original_path: None,
+            saved_unix_secs: 100,
+            pid: 0,
+            doc_uid: 60_002,
+            ext: "xlsx".into(),
+        };
+        std::fs::copy(entry.snapshot_path(), orphan_wal.snapshot_path()).unwrap();
+        std::fs::copy(entry.wal_path(), orphan_wal.wal_path()).unwrap();
+        publish_metadata_with_epoch(
+            &orphan_wal,
+            read_meta_wal_epoch(&entry.meta_path()).unwrap_or(1),
+        )
+        .unwrap();
+        adopt_draft(&orphan_wal, 0, 60_003).unwrap();
+        let adopted_entry = RecoveryEntry {
+            token: make_token(0, 60_003),
+            pid: 0,
+            doc_uid: 60_003,
+            ..orphan_wal.clone()
+        };
+        assert!(adopted_entry.wal_path().is_file());
+        let LoadRecoveryOutcome::Ready(adopted_wb) =
+            load_recovery_workbook(&adopted_entry, None).unwrap()
+        else {
+            panic!("expected adopted WAL recovery");
+        };
+        assert_eq!(adopted_wb.sheet(0).value(0, 0), Value::Number(25.5));
+        remove_entry(&adopted_entry);
+        assert!(!adopted_entry.wal_path().exists());
+
+        // 6. Structural fallback: adding a second sheet falls back cleanly to a full base snapshot
+        //    and removes `.wal`.
+        wb.sheets.push(sheetcore::model::Sheet::new("Sheet2"));
+        wb.sheet_mut(1).set(0, 0, Cell { value: Value::Number(777.0), formula: None });
+        let full_pre_struct = RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed);
+        assert!(worker.enqueue_save(entry.clone(), wb.clone(), 5));
+        wait_save(&worker);
+        assert_eq!(
+            RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed),
+            full_pre_struct + 1,
+            "structural change must fall back to a full base snapshot"
+        );
+        assert!(!entry.wal_path().exists(), "full snapshot must remove superseded .wal");
+        let LoadRecoveryOutcome::Ready(after_struct) =
+            load_recovery_workbook(&entry, None).unwrap()
+        else {
+            panic!("expected structural fallback recovery");
+        };
+        assert_eq!(after_struct.sheets.len(), 2);
+        assert_eq!(after_struct.sheet(1).value(0, 0), Value::Number(777.0));
+
+        // 7. Compaction: MAX_WAL_FRAMES cell edits stay in `.wal`; tick MAX_WAL_FRAMES + 1 compacts!
+        let full_pre_compact = RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed);
+        let wal_pre_compact = RECOVERY_WAL_FRAME_WRITES.load(Ordering::Relaxed);
+        for step in 1..=(MAX_WAL_FRAMES as u64) {
+            wb.sheet_mut(0)
+                .set(5, 0, Cell { value: Value::Number(step as f64), formula: None });
+            assert!(worker.enqueue_save(entry.clone(), wb.clone(), 10 + step));
+            wait_save(&worker);
+        }
+        assert_eq!(
+            RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed),
+            full_pre_compact,
+            "frames 1..=MAX_WAL_FRAMES must all stay incremental"
+        );
+        assert_eq!(
+            RECOVERY_WAL_FRAME_WRITES.load(Ordering::Relaxed),
+            wal_pre_compact + MAX_WAL_FRAMES as usize
+        );
+        assert!(entry.wal_path().is_file());
+
+        // Tick MAX_WAL_FRAMES + 1 triggers compaction into fresh base `.xlsx` and deletes `.wal`.
+        wb.sheet_mut(0)
+            .set(5, 0, Cell { value: Value::Number(999.0), formula: None });
+        assert!(worker.enqueue_save(entry.clone(), wb.clone(), 100));
+        wait_save(&worker);
+        assert_eq!(
+            RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed),
+            full_pre_compact + 1,
+            "exceeding MAX_WAL_FRAMES must compact into a fresh base snapshot"
+        );
+        assert!(!entry.wal_path().exists(), "compaction must delete old .wal");
+        let LoadRecoveryOutcome::Ready(compacted) =
+            load_recovery_workbook(&entry, None).unwrap()
+        else {
+            panic!("expected compacted recovery");
+        };
+        assert_eq!(compacted.sheet(0).value(5, 0), Value::Number(999.0));
+
+        // 8. Retire removes `.xlsx`, `.wal`, and `.meta`.
+        wb.sheet_mut(0)
+            .set(5, 0, Cell { value: Value::Number(1001.0), formula: None });
+        assert!(worker.enqueue_save(entry.clone(), wb.clone(), 101));
+        wait_save(&worker);
+        assert!(entry.wal_path().is_file());
+        retire(Some(&worker), 60_001);
+        let dl_retire = Instant::now() + Duration::from_secs(10);
+        while entry.snapshot_path().exists() || entry.wal_path().exists() || entry.meta_path().exists() {
+            assert!(Instant::now() < dl_retire, "retire did not remove .xlsx/.wal/.meta");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 9. Encrypted workbook never writes plaintext `.wal`.
+        let mut enc_wb = Workbook::new_blank();
+        enc_wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+            password: "pw".into(),
+            spin: 1000,
+        });
+        enc_wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let enc_entry = build_entry(60_004, "secret.xlsx", None, false);
+        assert!(worker.enqueue_save(enc_entry.clone(), enc_wb.clone(), 1));
+        wait_save(&worker);
+        enc_wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        assert!(worker.enqueue_save(enc_entry.clone(), enc_wb.clone(), 2));
+        wait_save(&worker);
+        assert!(!enc_entry.wal_path().exists(), "encrypted workbook must never write plaintext .wal");
+        let LoadRecoveryOutcome::Ready(enc_loaded) =
+            load_recovery_workbook(&enc_entry, Some("pw")).unwrap()
+        else {
+            panic!("expected encrypted recovery load");
+        };
+        assert_eq!(enc_loaded.sheet(0).value(0, 0), Value::Number(2.0));
+        retire(Some(&worker), 60_004);
+
+        // 10. Legacy `.xlsx`-only draft (no `wal_epoch`, no `.wal`) remains 100% compatible.
+        let mut legacy_wb = Workbook::new_blank();
+        legacy_wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("legacy-ok".into()), formula: None });
+        let legacy_entry = RecoveryEntry {
+            token: "rec-0-60005".into(),
+            title: "legacy.xlsx".into(),
+            original_path: None,
+            saved_unix_secs: 1_700_000_000,
+            pid: 0,
+            doc_uid: 60_005,
+            ext: "xlsx".into(),
+        };
+        write_recovery_snapshot(&legacy_entry, &legacy_wb).unwrap();
+        assert!(!legacy_entry.wal_path().exists());
+        let found = scan_orphaned_entries();
+        assert!(found.iter().any(|e| e.token == legacy_entry.token));
+        let LoadRecoveryOutcome::Ready(leg_loaded) =
+            load_recovery_workbook(&legacy_entry, None).unwrap()
+        else {
+            panic!("expected legacy recovery load");
+        };
+        assert_eq!(leg_loaded.sheet(0).value(0, 0), Value::Text("legacy-ok".into()));
+        remove_entry(&legacy_entry);
     }
 }

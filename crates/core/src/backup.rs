@@ -3,6 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+pub mod recovery_wal;
 pub mod timeline;
 pub mod vault;
 

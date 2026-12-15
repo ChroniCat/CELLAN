@@ -1012,7 +1012,11 @@ fn handle_cmd(
             BackupWorkerResult::ExportDone { dest, result }
         }
         BackupWorkerCmd::ExportCrashDraft { source_path, dest } => {
-            let result = export_new_file_safe(&source_path, &dest);
+            let result = match crate::recovery::export_crash_draft_if_wal(&source_path, &dest) {
+                Ok(true) => Ok(()),
+                Ok(false) => export_new_file_safe(&source_path, &dest),
+                Err(err) => Err(err),
+            };
             BackupWorkerResult::ExportDone { dest, result }
         }
         BackupWorkerCmd::SetPinned {

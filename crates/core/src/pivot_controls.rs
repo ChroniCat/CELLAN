@@ -53,6 +53,7 @@ pub(super) fn load<R: Read + Seek>(
     sheets: &[(String, String)],
     rels: &[(String, String, String)],
     models: &mut [PivotTableModel],
+    drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
 ) {
     if !rels
         .iter()
@@ -139,7 +140,19 @@ pub(super) fn load<R: Read + Seek>(
             if !kind.ends_with("/drawing") {
                 continue;
             }
-            let Some(s) = xml(zip, p) else { continue };
+            let s: std::sync::Arc<str> = match drawing_cache {
+                Some(cache) => {
+                    let Some(cached) = cache.get_or_read(zip, p) else { continue };
+                    cached
+                }
+                None => {
+                    let Some(raw) = xml(zip, p) else { continue };
+                    raw.into()
+                }
+            };
+            if !s.contains("slicer") && !s.contains("timeslicer") {
+                continue;
+            }
             let Ok(d) = roxmltree::Document::parse(&s) else {
                 continue;
             };

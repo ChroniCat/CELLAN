@@ -1049,6 +1049,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     copy.encryption = None;
     copy.source_encryption = None;
     copy.xlsb_source = None;
+    copy.xlsb_baseline = None;
     copy.biff8_source = None;
     let mut copy = Cow::Owned(copy);
     let write = save_plain_base(&normalized, &mut copy, None)?;

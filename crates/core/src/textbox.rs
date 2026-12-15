@@ -1435,6 +1435,163 @@ pub fn parse_drawing(xml: &str) -> Vec<TextBox> {
     parse_drawing_with_theme(xml, &crate::style_theme::DEFAULT_THEME_PALETTE)
 }
 
+fn parse_textbox_anchor(chunk: &str, palette: &[[u8; 3]]) -> Option<TextBox> {
+    if !(chunk.starts_with("<xdr:twoCellAnchor") || chunk.starts_with("<twoCellAnchor")) {
+        return None;
+    }
+    if !(has_tag(chunk, "xdr:sp") || has_tag(chunk, "sp")) {
+        return None;
+    }
+    // 图表是 graphicFrame，图片是 xdr:pic；组合里的子形状、连接线与 AlternateContent 不归文本框管。
+    if is_non_textbox_container(chunk) {
+        return None;
+    }
+    let (f, t) = anchor_pair(chunk)?;
+    let mut tb = TextBox {
+        id: attr(chunk, "id")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2),
+        name: attr(chunk, "name").unwrap_or_else(|| "文本框".into()),
+        from: f,
+        to: t,
+        ..Default::default()
+    };
+    // 文字：拼接所有 a:t（段落之间换行）
+    tb.text = extract_paragraphs_text(chunk);
+    // 字号/粗斜体/下划线：取第一个 run 的属性（回退 endParaRPr / defRPr）
+    if let Some(rpr) = find_tag(chunk, "a:rPr")
+        .or_else(|| find_tag(chunk, "a:endParaRPr"))
+        .or_else(|| find_tag(chunk, "a:defRPr"))
+    {
+        if let Some(sz) = attr(&rpr, "sz").and_then(|v| v.parse::<i64>().ok()) {
+            tb.size = sz_to_pt(sz);
+        }
+        tb.bold = matches!(attr(&rpr, "b").as_deref(), Some("1") | Some("true"));
+        tb.italic = matches!(attr(&rpr, "i").as_deref(), Some("1") | Some("true"));
+        tb.underline = attr(&rpr, "u")
+            .is_some_and(|u| !u.is_empty() && !u.eq_ignore_ascii_case("none"));
+    }
+    let sp_pr_block = find_block(chunk, "xdr:spPr").or_else(|| find_block(chunk, "spPr"));
+    // 旋转与翻转：<a:xfrm rot="..." flipH="1" flipV="1">
+    if let Some(xfrm) = sp_pr_block
+        .as_deref()
+        .and_then(|sp| find_tag(sp, "a:xfrm").or_else(|| find_tag(sp, "xfrm")))
+    {
+        if let Some(rot) = attr(&xfrm, "rot").and_then(|v| v.trim().parse::<f64>().ok()) {
+            tb.rot_deg = ((rot / 60000.0).rem_euclid(360.0)) as f32;
+        }
+        tb.flip_h = matches!(attr(&xfrm, "flipH").as_deref(), Some("1") | Some("true"));
+        tb.flip_v = matches!(attr(&xfrm, "flipV").as_deref(), Some("1") | Some("true"));
+    }
+    // 线宽 / 虚线 / 始末端箭头
+    if let Some(ln_tag) = sp_pr_block
+        .as_deref()
+        .and_then(|sp| find_tag(sp, "a:ln").or_else(|| find_tag(sp, "ln")))
+    {
+        if let Some(w) = attr(&ln_tag, "w").and_then(|v| v.trim().parse::<f64>().ok()) {
+            tb.line_width_pt = ((w / 12700.0) as f32).clamp(0.25, 24.0);
+        }
+    }
+    if let Some(ln_block) = sp_pr_block
+        .as_deref()
+        .and_then(|sp| find_block(sp, "a:ln").or_else(|| find_block(sp, "ln")))
+    {
+        if let Some(dash) = find_tag(&ln_block, "a:prstDash")
+            .or_else(|| find_tag(&ln_block, "prstDash"))
+            .and_then(|t| attr(&t, "val"))
+        {
+            tb.line_dash = ShapeLineDash::from_ooxml(&dash);
+        }
+        if let Some(he) = find_tag(&ln_block, "a:headEnd")
+            .or_else(|| find_tag(&ln_block, "headEnd"))
+            .and_then(|t| attr(&t, "type"))
+        {
+            tb.head_arrow = ShapeArrowEnd::from_ooxml(&he);
+        }
+        if let Some(te) = find_tag(&ln_block, "a:tailEnd")
+            .or_else(|| find_tag(&ln_block, "tailEnd"))
+            .and_then(|t| attr(&t, "type"))
+        {
+            tb.tail_arrow = ShapeArrowEnd::from_ooxml(&te);
+        }
+    }
+    // 阴影：<a:outerShdw>
+    if let Some(ref sp) = sp_pr_block {
+        tb.shadow = has_tag(sp, "a:outerShdw") || has_tag(sp, "outerShdw");
+    }
+    // 形状预设几何：prstGeom + avLst + cNvSpPr txBox
+    let is_tx = find_tag(chunk, "xdr:cNvSpPr")
+        .or_else(|| find_tag(chunk, "cNvSpPr"))
+        .and_then(|t| attr(&t, "txBox"))
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if let Some((pg, geom)) = sp_pr_block.as_deref().and_then(|sp| drawing_child(sp, "prstGeom"))
+        && let Some(prst) = drawing_attr(&pg, "prst")
+    {
+        tb.kind = ShapeKind::from_prst_with_arrows(&prst, is_tx, tb.head_arrow, tb.tail_arrow);
+        let (a1, a2, av_lst) = drawing_child(geom, "avLst")
+            .map(|(_, av)| parse_av_lst(av))
+            .unwrap_or_default();
+        tb.adj1 = a1;
+        tb.adj2 = a2;
+        // 多个外部预设可能共用一种本地几何（如 star12 与 star8）。
+        // 即便没有调整参数，重写阴影等样式时也须保住原预设名。
+        if prst != tb.kind.prst_geom()
+            || (!av_lst.is_empty() && av_lst != av_lst_xml(tb.kind, a1, a2))
+        {
+            tb.imported_guides = Some(std::sync::Arc::new(ImportedShapeGuides {
+                kind: tb.kind,
+                adj1: a1,
+                adj2: a2,
+                preset: prst,
+                av_lst: if av_lst.is_empty() { "<a:avLst/>".into() } else { av_lst },
+            }));
+        }
+    } else if !is_tx {
+        tb.kind = ShapeKind::Rect;
+    }
+    // 填充 / 边框 / 文本颜色：spPr + <xdr:style> 主题色回退 + 填充不透明度
+    let (fill, line, text_color) = resolve_shape_colors(chunk, palette);
+    tb.fill = fill;
+    tb.line = line;
+    if let Some(c) = text_color {
+        tb.color = c;
+    }
+    if tb.fill.is_some()
+        && let Some(ref sp) = sp_pr_block
+    {
+        let fill_part = strip_block(&strip_block(sp, "a:ln"), "ln");
+        if let Some(sf) =
+            find_block(&fill_part, "a:solidFill").or_else(|| find_block(&fill_part, "solidFill"))
+            && let Some(alpha_tag) =
+                find_tag(&sf, "a:alpha").or_else(|| find_tag(&sf, "alpha"))
+            && let Some(val) = attr(&alpha_tag, "val").and_then(|v| v.trim().parse::<f64>().ok())
+        {
+            let a = ((val / 100_000.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            if a > 0 {
+                tb.fill_alpha = a;
+            }
+        }
+    }
+    // 对齐：pPr algn
+    if let Some(ppr) = find_tag(chunk, "a:pPr") {
+        tb.align = match attr(&ppr, "algn").as_deref() {
+            Some("ctr") => 1,
+            Some("r") => 2,
+            _ => 0,
+        };
+    }
+    // 自动换行与垂直对齐
+    if let Some(bp) = find_tag(chunk, "a:bodyPr") {
+        tb.wrap = attr(&bp, "wrap").as_deref() != Some("none");
+        tb.v_align = match attr(&bp, "anchor").as_deref() {
+            Some("ctr") => 1,
+            Some("b") => 2,
+            _ => 0,
+        };
+    }
+    Some(tb)
+}
+
 /// 从 drawing XML 里挑出独立可编辑形状（`<xdr:sp>`），结合工作簿主题调色板解析 `schemeClr` 与 `<xdr:style>`。
 pub fn parse_drawing_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<TextBox> {
     let mut out = Vec::new();
@@ -1445,162 +1602,9 @@ pub fn parse_drawing_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<TextBox> 
         };
         let chunk = &rest[start..start + len];
         rest = &rest[start + len..];
-        if !(chunk.starts_with("<xdr:twoCellAnchor") || chunk.starts_with("<twoCellAnchor")) {
-            continue;
+        if let Some(tb) = parse_textbox_anchor(chunk, palette) {
+            out.push(tb);
         }
-        if !(has_tag(chunk, "xdr:sp") || has_tag(chunk, "sp")) {
-            continue;
-        }
-        // 图表是 graphicFrame，图片是 xdr:pic；组合里的子形状、连接线与 AlternateContent 不归文本框管。
-        if is_non_textbox_container(chunk) {
-            continue;
-        }
-        let Some((f, t)) = anchor_pair(chunk) else {
-            continue;
-        };
-        let mut tb = TextBox {
-            id: attr(chunk, "id")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2),
-            name: attr(chunk, "name").unwrap_or_else(|| "文本框".into()),
-            from: f,
-            to: t,
-            ..Default::default()
-        };
-        // 文字：拼接所有 a:t（段落之间换行）
-        tb.text = extract_paragraphs_text(chunk);
-        // 字号/粗斜体/下划线：取第一个 run 的属性（回退 endParaRPr / defRPr）
-        if let Some(rpr) = find_tag(chunk, "a:rPr")
-            .or_else(|| find_tag(chunk, "a:endParaRPr"))
-            .or_else(|| find_tag(chunk, "a:defRPr"))
-        {
-            if let Some(sz) = attr(&rpr, "sz").and_then(|v| v.parse::<i64>().ok()) {
-                tb.size = sz_to_pt(sz);
-            }
-            tb.bold = matches!(attr(&rpr, "b").as_deref(), Some("1") | Some("true"));
-            tb.italic = matches!(attr(&rpr, "i").as_deref(), Some("1") | Some("true"));
-            tb.underline = attr(&rpr, "u")
-                .is_some_and(|u| !u.is_empty() && !u.eq_ignore_ascii_case("none"));
-        }
-        let sp_pr_block = find_block(chunk, "xdr:spPr").or_else(|| find_block(chunk, "spPr"));
-        // 旋转与翻转：<a:xfrm rot="..." flipH="1" flipV="1">
-        if let Some(xfrm) = sp_pr_block
-            .as_deref()
-            .and_then(|sp| find_tag(sp, "a:xfrm").or_else(|| find_tag(sp, "xfrm")))
-        {
-            if let Some(rot) = attr(&xfrm, "rot").and_then(|v| v.trim().parse::<f64>().ok()) {
-                tb.rot_deg = ((rot / 60000.0).rem_euclid(360.0)) as f32;
-            }
-            tb.flip_h = matches!(attr(&xfrm, "flipH").as_deref(), Some("1") | Some("true"));
-            tb.flip_v = matches!(attr(&xfrm, "flipV").as_deref(), Some("1") | Some("true"));
-        }
-        // 线宽 / 虚线 / 始末端箭头
-        if let Some(ln_tag) = sp_pr_block
-            .as_deref()
-            .and_then(|sp| find_tag(sp, "a:ln").or_else(|| find_tag(sp, "ln")))
-        {
-            if let Some(w) = attr(&ln_tag, "w").and_then(|v| v.trim().parse::<f64>().ok()) {
-                tb.line_width_pt = ((w / 12700.0) as f32).clamp(0.25, 24.0);
-            }
-        }
-        if let Some(ln_block) = sp_pr_block
-            .as_deref()
-            .and_then(|sp| find_block(sp, "a:ln").or_else(|| find_block(sp, "ln")))
-        {
-            if let Some(dash) = find_tag(&ln_block, "a:prstDash")
-                .or_else(|| find_tag(&ln_block, "prstDash"))
-                .and_then(|t| attr(&t, "val"))
-            {
-                tb.line_dash = ShapeLineDash::from_ooxml(&dash);
-            }
-            if let Some(he) = find_tag(&ln_block, "a:headEnd")
-                .or_else(|| find_tag(&ln_block, "headEnd"))
-                .and_then(|t| attr(&t, "type"))
-            {
-                tb.head_arrow = ShapeArrowEnd::from_ooxml(&he);
-            }
-            if let Some(te) = find_tag(&ln_block, "a:tailEnd")
-                .or_else(|| find_tag(&ln_block, "tailEnd"))
-                .and_then(|t| attr(&t, "type"))
-            {
-                tb.tail_arrow = ShapeArrowEnd::from_ooxml(&te);
-            }
-        }
-        // 阴影：<a:outerShdw>
-        if let Some(ref sp) = sp_pr_block {
-            tb.shadow = has_tag(sp, "a:outerShdw") || has_tag(sp, "outerShdw");
-        }
-        // 形状预设几何：prstGeom + avLst + cNvSpPr txBox
-        let is_tx = find_tag(chunk, "xdr:cNvSpPr")
-            .or_else(|| find_tag(chunk, "cNvSpPr"))
-            .and_then(|t| attr(&t, "txBox"))
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if let Some((pg, geom)) = sp_pr_block.as_deref().and_then(|sp| drawing_child(sp, "prstGeom"))
-            && let Some(prst) = drawing_attr(&pg, "prst")
-        {
-            tb.kind = ShapeKind::from_prst_with_arrows(&prst, is_tx, tb.head_arrow, tb.tail_arrow);
-            let (a1, a2, av_lst) = drawing_child(geom, "avLst")
-                .map(|(_, av)| parse_av_lst(av))
-                .unwrap_or_default();
-            tb.adj1 = a1;
-            tb.adj2 = a2;
-            // 多个外部预设可能共用一种本地几何（如 star12 与 star8）。
-            // 即便没有调整参数，重写阴影等样式时也须保住原预设名。
-            if prst != tb.kind.prst_geom()
-                || (!av_lst.is_empty() && av_lst != av_lst_xml(tb.kind, a1, a2))
-            {
-                tb.imported_guides = Some(std::sync::Arc::new(ImportedShapeGuides {
-                    kind: tb.kind,
-                    adj1: a1,
-                    adj2: a2,
-                    preset: prst,
-                    av_lst: if av_lst.is_empty() { "<a:avLst/>".into() } else { av_lst },
-                }));
-            }
-        } else if !is_tx {
-            tb.kind = ShapeKind::Rect;
-        }
-        // 填充 / 边框 / 文本颜色：spPr + <xdr:style> 主题色回退 + 填充不透明度
-        let (fill, line, text_color) = resolve_shape_colors(chunk, palette);
-        tb.fill = fill;
-        tb.line = line;
-        if let Some(c) = text_color {
-            tb.color = c;
-        }
-        if tb.fill.is_some()
-            && let Some(ref sp) = sp_pr_block
-        {
-            let fill_part = strip_block(&strip_block(sp, "a:ln"), "ln");
-            if let Some(sf) =
-                find_block(&fill_part, "a:solidFill").or_else(|| find_block(&fill_part, "solidFill"))
-                && let Some(alpha_tag) =
-                    find_tag(&sf, "a:alpha").or_else(|| find_tag(&sf, "alpha"))
-                && let Some(val) = attr(&alpha_tag, "val").and_then(|v| v.trim().parse::<f64>().ok())
-            {
-                let a = ((val / 100_000.0).clamp(0.0, 1.0) * 255.0).round() as u8;
-                if a > 0 {
-                    tb.fill_alpha = a;
-                }
-            }
-        }
-        // 对齐：pPr algn
-        if let Some(ppr) = find_tag(chunk, "a:pPr") {
-            tb.align = match attr(&ppr, "algn").as_deref() {
-                Some("ctr") => 1,
-                Some("r") => 2,
-                _ => 0,
-            };
-        }
-        // 自动换行与垂直对齐
-        if let Some(bp) = find_tag(chunk, "a:bodyPr") {
-            tb.wrap = attr(&bp, "wrap").as_deref() != Some("none");
-            tb.v_align = match attr(&bp, "anchor").as_deref() {
-                Some("ctr") => 1,
-                Some("b") => 2,
-                _ => 0,
-            };
-        }
-        out.push(tb);
     }
     out
 }
@@ -1695,6 +1699,31 @@ fn parse_edit_as_from_open(block: &str) -> AnchorEditAs {
     }
 }
 
+fn parse_foreign_anchor(block: &str) -> Option<ForeignAnchor> {
+    if !is_foreign_shiftable_anchor(block) {
+        return None;
+    }
+    let from = point_after(block, "from")?;
+    let is_one_cell =
+        block.starts_with("<xdr:oneCellAnchor") || block.starts_with("<oneCellAnchor");
+    let to = if is_one_cell {
+        None
+    } else {
+        point_after(block, "to")
+    };
+    let edit_as = if is_one_cell {
+        AnchorEditAs::OneCell
+    } else {
+        parse_edit_as_from_open(block)
+    };
+    Some(ForeignAnchor {
+        edit_as,
+        is_one_cell,
+        from,
+        to,
+    })
+}
+
 /// 从 drawing XML 中提取所有外来绘图对象的锚点（按文档顺序）。
 pub fn parse_foreign_anchors(xml: &str) -> Vec<ForeignAnchor> {
     let mut out = Vec::new();
@@ -1705,30 +1734,9 @@ pub fn parse_foreign_anchors(xml: &str) -> Vec<ForeignAnchor> {
         };
         let block = &rest[start..start + len];
         rest = &rest[start + len..];
-        if !is_foreign_shiftable_anchor(block) {
-            continue;
+        if let Some(anchor) = parse_foreign_anchor(block) {
+            out.push(anchor);
         }
-        let Some(from) = point_after(block, "from") else {
-            continue;
-        };
-        let is_one_cell =
-            block.starts_with("<xdr:oneCellAnchor") || block.starts_with("<oneCellAnchor");
-        let to = if is_one_cell {
-            None
-        } else {
-            point_after(block, "to")
-        };
-        let edit_as = if is_one_cell {
-            AnchorEditAs::OneCell
-        } else {
-            parse_edit_as_from_open(block)
-        };
-        out.push(ForeignAnchor {
-            edit_as,
-            is_one_cell,
-            from,
-            to,
-        });
     }
     out
 }
@@ -2210,6 +2218,9 @@ fn strip_block(xml: &str, tag: &str) -> String {
 
 /// 解析连接线（`cxnSp`）与组合形状（`grpSp`，含嵌套组合）用于只读渲染。
 pub fn parse_display_shapes_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<DisplayShape> {
+    if !xml.contains("cxnSp") && !xml.contains("grpSp") {
+        return Vec::new();
+    }
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return Vec::new();
     };
@@ -3646,18 +3657,78 @@ pub fn load(path: &Path, sheet_part: &str) -> Vec<TextBox> {
     load_from_sheet(path, sheet_part, &xml)
 }
 
+fn drawing_target_from_rels_xml(
+    rels_part: &str,
+    xml: &str,
+    rid: &str,
+    strict: bool,
+) -> anyhow::Result<String> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let kind = if strict {
+        "http://purl.oclc.org/ooxml/officeDocument/relationships/drawing"
+    } else {
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing"
+    };
+    let rel = doc
+        .root_element()
+        .children()
+        .find(|n| {
+            n.tag_name().name() == "Relationship"
+                && n.attribute("Type") == Some(kind)
+                && n.attribute("Id") == Some(rid)
+                && n.attribute("TargetMode") != Some("External")
+        })
+        .ok_or_else(|| anyhow::anyhow!("找不到工作表的内部绘图关系 {rid}"))?;
+    let target = rel
+        .attribute("Target")
+        .ok_or_else(|| anyhow::anyhow!("缺少绘图关系目标"))?;
+    Ok(crate::fixups::resolve_target(rels_part, target))
+}
+
 fn drawing_target(path: &Path, sheet_part: &str, rid: &str, strict: bool) -> anyhow::Result<String> {
     let part = rels_part(sheet_part);
-    let bytes = crate::fixups::read_part(path,&part).ok_or_else(|| anyhow::anyhow!("缺少工作表关系清单 {part}"))?;
-    let xml = crate::xlsx::patch_xml_text(&bytes,&part)?;
-    let doc = roxmltree::Document::parse(&xml)?;
-    let kind = if strict { "http://purl.oclc.org/ooxml/officeDocument/relationships/drawing" }
-        else { "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" };
-    let rel = doc.root_element().children().find(|n| n.tag_name().name() == "Relationship"
-        && n.attribute("Type") == Some(kind) && n.attribute("Id") == Some(rid)
-        && n.attribute("TargetMode") != Some("External")).ok_or_else(|| anyhow::anyhow!("找不到工作表的内部绘图关系 {rid}"))?;
-    let target = rel.attribute("Target").ok_or_else(|| anyhow::anyhow!("缺少绘图关系目标"))?;
-    Ok(crate::fixups::resolve_target(&part,target))
+    let bytes = crate::fixups::read_part(path, &part)
+        .ok_or_else(|| anyhow::anyhow!("缺少工作表关系清单 {part}"))?;
+    let xml = crate::xlsx::patch_xml_text(&bytes, &part)?;
+    drawing_target_from_rels_xml(&part, &xml, rid, strict)
+}
+
+fn drawing_target_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    sheet_part: &str,
+    rid: &str,
+    strict: bool,
+) -> anyhow::Result<String> {
+    let part = rels_part(sheet_part);
+    if zip.index_for_name(&part).is_none() {
+        anyhow::bail!("缺少工作表关系清单 {part}");
+    }
+    let xml = crate::xlsx::read_zip_text(zip, &part)?;
+    drawing_target_from_rels_xml(&part, &xml, rid, strict)
+}
+
+fn parse_loaded_drawing_with_theme(draw: &str, palette: &[[u8; 3]]) -> LoadedDrawing {
+    let mut textboxes = Vec::new();
+    let mut foreign_anchors = Vec::new();
+    let mut rest = draw;
+    while let Some((start, _)) = next_anchor(rest) {
+        let Some(len) = anchor_len(&rest[start..]) else {
+            break;
+        };
+        let chunk = &rest[start..start + len];
+        rest = &rest[start + len..];
+        if let Some(tb) = parse_textbox_anchor(chunk, palette) {
+            textboxes.push(tb);
+        } else if let Some(anchor) = parse_foreign_anchor(chunk) {
+            foreign_anchors.push(anchor);
+        }
+    }
+    let display_shapes = parse_display_shapes_with_theme(draw, palette);
+    LoadedDrawing {
+        textboxes,
+        display_shapes,
+        foreign_anchors,
+    }
 }
 
 pub(crate) fn load_from_sheet(path: &Path, sheet_part: &str, xml: &str) -> Vec<TextBox> {
@@ -3686,11 +3757,40 @@ pub(crate) fn load_from_sheet_with_theme(
     let Ok(draw) = crate::xlsx::patch_xml_text(&bytes, &part) else {
         return LoadedDrawing::default();
     };
-    LoadedDrawing {
-        textboxes: parse_drawing_with_theme(&draw, palette),
-        display_shapes: parse_display_shapes_with_theme(&draw, palette),
-        foreign_anchors: parse_foreign_anchors(&draw),
+    parse_loaded_drawing_with_theme(&draw, palette)
+}
+
+pub(crate) fn load_from_sheet_with_theme_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
+    sheet_part: &str,
+    xml: &str,
+    palette: &[[u8; 3]],
+) -> LoadedDrawing {
+    if !xml.contains("drawing") {
+        return LoadedDrawing::default();
     }
+    let Ok(DrawingSlot { rid: Some(rid), strict, .. }) = drawing_slot(xml) else {
+        return LoadedDrawing::default();
+    };
+    let Ok(part) = drawing_target_from_zip(zip, sheet_part, &rid, strict) else {
+        return LoadedDrawing::default();
+    };
+    let draw: std::sync::Arc<str> = match drawing_cache {
+        Some(cache) => {
+            let Some(xml) = cache.get_or_read(zip, &part) else {
+                return LoadedDrawing::default();
+            };
+            xml
+        }
+        None => {
+            let Ok(xml) = crate::xlsx::read_zip_text(zip, &part) else {
+                return LoadedDrawing::default();
+            };
+            xml.into()
+        }
+    };
+    parse_loaded_drawing_with_theme(&draw, palette)
 }
 
 #[cfg(test)]

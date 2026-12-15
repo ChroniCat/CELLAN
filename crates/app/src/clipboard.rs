@@ -246,6 +246,44 @@ fn copied_text_matches(copied: &str, current: &str) -> bool {
     copied == current || copied.lines().eq(current.lines())
 }
 
+/// Compare a copied UTF-8 stamp against raw `CF_UNICODETEXT` UTF-16 units without allocating
+/// or decoding multi-megabyte external text on the UI thread.
+pub(super) fn utf16_matches_copied_text(copied: &str, utf16: &[u16]) -> bool {
+    if utf16.len() > copied.len().saturating_mul(2) {
+        return false;
+    }
+    if copied.encode_utf16().eq(utf16.iter().copied()) {
+        return true;
+    }
+    let mut rest = utf16;
+    let mut copied_lines = copied.lines();
+    loop {
+        let next_u16 = if rest.is_empty() {
+            None
+        } else if let Some(pos) = rest.iter().position(|&u| u == b'\n' as u16) {
+            let mut line = &rest[..pos];
+            if line.last() == Some(&(b'\r' as u16)) {
+                line = &line[..line.len() - 1];
+            }
+            rest = &rest[pos + 1..];
+            Some(line)
+        } else {
+            let line = rest;
+            rest = &[];
+            Some(line)
+        };
+        match (copied_lines.next(), next_u16) {
+            (Some(cl), Some(ul)) => {
+                if !cl.encode_utf16().eq(ul.iter().copied()) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 /// 系统剪贴板快照（富格式由 office_clipboard 单独读取同一份系统剪贴板）。
 #[derive(Clone, Default)]
 pub(super) struct SysClip {
@@ -636,6 +674,52 @@ impl SheetApp {
             })
         });
         current.then_some(clip)
+    }
+
+    pub(super) fn internal_clip_matches_utf16(&self, utf16: &[u16]) -> bool {
+        let Some(clip) = self.clipboard.clip.as_ref() else {
+            return false;
+        };
+        if clip.deferred.is_none()
+            && self
+                .clipboard
+                .clip_outline
+                .source
+                .is_some_and(|(doc, _)| doc != self.doc_uid)
+        {
+            return false;
+        }
+        if self.clipboard_seq_changed_now(current_os_clipboard_seq()) {
+            return false;
+        }
+        if let Some(current) = self.deferred_clip_current() {
+            return current;
+        }
+        match &self.clipboard.clip_stamp {
+            Some(stamp) => utf16_matches_copied_text(stamp, utf16),
+            None => {
+                if let Some(range) = &clip.deferred {
+                    utf16_matches_copied_text(&range.text(), utf16)
+                } else {
+                    let mut expect = String::new();
+                    for row in clip.cells().iter() {
+                        for (j, (cell, st)) in row.iter().enumerate() {
+                            if j > 0 {
+                                expect.push('\t');
+                            }
+                            let style = self.wb.styles.get(*st);
+                            expect.push_str(&sheetcore::style::format_value_in(
+                                self.wb.date_system,
+                                &cell.value,
+                                &style.format,
+                            ));
+                        }
+                        expect.push('\n');
+                    }
+                    utf16_matches_copied_text(&expect, utf16)
+                }
+            }
+        }
     }
 
     fn clip_matches(&self, text: &str, clip: &Clip) -> bool {

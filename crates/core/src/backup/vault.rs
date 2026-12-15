@@ -72,7 +72,7 @@ pub(crate) fn chunk_worker_cap(trigger: BackupTrigger, low_cpu: bool) -> usize {
 #[derive(Clone, Debug)]
 pub struct LocalPackageSource {
     preserved: std::sync::Arc<crate::model::BasePackage>,
-    digest: [u8; 32],
+    digest: Option<[u8; 32]>,
 }
 
 impl LocalPackageSource {
@@ -80,7 +80,7 @@ impl LocalPackageSource {
     pub fn from_borrowed_path(path: PathBuf, digest: [u8; 32]) -> Self {
         Self {
             preserved: crate::model::BasePackage::borrowed(path),
-            digest,
+            digest: Some(digest),
         }
     }
 
@@ -90,8 +90,12 @@ impl LocalPackageSource {
         self.preserved.ready_path()
     }
 
+    pub fn ready_digest(&self) -> Option<[u8; 32]> {
+        self.digest.or_else(|| self.preserved.wait_digest())
+    }
+
     pub fn digest(&self) -> [u8; 32] {
-        self.digest
+        self.ready_digest().unwrap_or([0; 32])
     }
 }
 
@@ -112,7 +116,7 @@ pub fn local_package_source_for_path(
     }
     Some(LocalPackageSource {
         preserved: std::sync::Arc::clone(&source.preserved),
-        digest: source.digest,
+        digest: source.try_digest(),
     })
 }
 
@@ -1260,12 +1264,13 @@ impl Vault {
     ) -> Result<CaptureOutcome, VaultError> {
         if let Some(local) = local_source
             && let Some(local_path) = local.ready_path()
+            && let Some(local_digest) = local.ready_digest()
         {
             let mut local_req = req.clone();
             local_req.source_path = local_path;
             let opts = CaptureOptions {
                 low_cpu,
-                require_source_digest: Some(local.digest()),
+                require_source_digest: Some(local_digest),
                 ..Default::default()
             };
             if let Ok(outcome) = self.capture_with_options(local_req, opts, open_capture_source) {

@@ -261,18 +261,12 @@ impl PendingRestore {
         password: Option<&str>,
     ) -> anyhow::Result<RestoreOutcome> {
         let path = entry.snapshot_path();
-        let mut wb = if sheetcore::crypto::needs_password(&path) {
-            let Some(pw) = password.filter(|p| !p.is_empty()) else {
-                return Ok(RestoreOutcome::Password(String::new()));
-            };
-            match sheetcore::xlsx::load_with_password(&path, pw) {
-                Ok(wb) => wb,
-                Err(e) => return Ok(RestoreOutcome::Password(format!("解密失败：{e:#}"))),
+        let mut wb = match super::load_recovery_workbook(entry, password)? {
+            super::LoadRecoveryOutcome::Password(reason) => {
+                return Ok(RestoreOutcome::Password(reason));
             }
-        } else {
-            sheetcore::xlsx::load(&path)?
+            super::LoadRecoveryOutcome::Ready(wb) => wb,
         };
-        anyhow::ensure!(!wb.load_incomplete, "恢复副本未能完整读取，已保留原草稿");
         sheetcore::xlsx::detach_as_base_package(&mut wb, &path)?;
         super::publish_successor(entry, std::process::id(), uid)?;
         wb.dirty = true;
@@ -492,6 +486,7 @@ fn healthy_autosave_backstop_wait(
 
 impl SheetApp {
     pub(crate) fn tick_recovery(&mut self, ctx: &egui::Context) {
+        self.poll_orphan_scan(ctx);
         self.poll_restore();
         if let Some(worker) = self.app.recovery_worker.as_ref() {
             for res in worker.poll_results() {
@@ -831,6 +826,35 @@ impl SheetApp {
         }
     }
 
+    fn poll_orphan_scan(&mut self, ctx: &egui::Context) {
+        self.app.recovery_scan.set_wake_ctx(ctx);
+        if let Some(done) = self.app.recovery_scan.poll() {
+            let count = done.entries.len();
+            self.app.recovery_orphans = done.entries;
+            if count == 0 {
+                self.clear_notice_tag("recovery");
+            } else if done.open_on_found {
+                self.app.backup_center.open_window(
+                    Some(backup_center::types::BackupCenterTab::CrashRecovery),
+                    self.workspace.has_open_workbook,
+                    count,
+                );
+                self.set_notice(NoticeBanner {
+                    level: NoticeLevel::Warn,
+                    title: format!("检测到 {count} 份未正常保存的自动恢复草稿"),
+                    detail: "程序上次异常退出前已在独立恢复区保存副本，点击查看可恢复或清理。"
+                        .into(),
+                    actions: vec![("打开备份中心".into(), NoticeAction::OpenRecovery)],
+                    tag: Some("recovery"),
+                    target_doc_uid: None,
+                });
+            }
+            ctx.request_repaint();
+        } else if self.app.recovery_scan.is_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
     fn poll_restore(&mut self) {
         let Some(pending) = &self.app.recovery_open else {
             return;
@@ -868,6 +892,7 @@ impl SheetApp {
                 self.wb = wb;
                 self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
                 self.doc_gen = self.doc_gen.wrapping_add(1);
+                self.app.recovery_scan.invalidate_inflight();
                 self.app.recovery_orphans.retain(|o| o.token != entry.token);
                 recovery::remove_entry(&entry);
                 self.app.recovery_pw = None;
@@ -1448,6 +1473,7 @@ impl SheetApp {
                 Err(e) => self.status = format!("无法启动恢复读取（已保留草稿）：{e}"),
             }
         } else if let Some(idx) = discard_idx.filter(|_| open) {
+            self.app.recovery_scan.invalidate_inflight();
             let entry = self.app.recovery_orphans.remove(idx);
             if self
                 .app.recovery_pw
@@ -1458,6 +1484,7 @@ impl SheetApp {
             }
             recovery::remove_entry(&entry);
         } else if open && discard_all {
+            self.app.recovery_scan.invalidate_inflight();
             self.app.recovery_pw = None;
             for entry in self.app.recovery_orphans.drain(..) {
                 recovery::remove_entry(&entry);
@@ -2390,5 +2417,130 @@ mod stagger_tests {
             assert!(Instant::now() < drain_dl);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn async_orphan_scan_is_non_blocking_discovers_dead_preserves_live_and_cleans_up() {
+        let _env = crate::test_env::TestEnv::new("recovery-async-orphan-scan");
+        let ctx = egui::Context::default();
+
+        // 1. Seed a live current-PID draft (must be preserved, never flagged as orphan)
+        //    AND a dead-PID orphan draft with an incremental WAL edit!
+        let mut live_wb = Workbook::new_blank();
+        live_wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("live-session".into()),
+                formula: None,
+            },
+        );
+        let live_entry = recovery::build_entry(70_001, "live.xlsx", None, false);
+        recovery::write_recovery_snapshot(&live_entry, &live_wb).unwrap();
+
+        let worker = recovery::RecoveryWorker::new(None);
+        let mut dead_wb = Workbook::new_blank();
+        dead_wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(10.0),
+                formula: None,
+            },
+        );
+        let dead_entry = recovery::RecoveryEntry {
+            token: recovery::make_token(0, 70_002),
+            title: "crashed-wal.xlsx".into(),
+            original_path: None,
+            saved_unix_secs: 1_700_000_000,
+            pid: 0,
+            doc_uid: 70_002,
+            ext: "xlsx".into(),
+        };
+        assert!(worker.enqueue_save(dead_entry.clone(), dead_wb.clone(), 1));
+        let dl0 = Instant::now() + Duration::from_secs(10);
+        while worker.poll_results().is_empty() {
+            assert!(Instant::now() < dl0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        dead_wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(420.0),
+                formula: None,
+            },
+        );
+        let mut dead_entry_t2 = dead_entry.clone();
+        dead_entry_t2.saved_unix_secs = 1_700_000_123;
+        assert!(worker.enqueue_save(dead_entry_t2, dead_wb, 2));
+        let dl1 = Instant::now() + Duration::from_secs(10);
+        while worker.poll_results().is_empty() {
+            assert!(Instant::now() < dl1);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(dead_entry.wal_path().is_file(), "second tick must produce incremental .wal");
+        drop(worker);
+
+        // 2. Kick off async startup scan on a fresh app (simulating cold start on home page
+        //    with has_open_workbook == false) and verify non-blocking dispatch + completion.
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = false;
+        app.app.recovery_scan.start_startup_scan(&ctx);
+        assert!(
+            app.app.recovery_orphans.is_empty(),
+            "start_startup_scan must return immediately without synchronously populating orphans"
+        );
+        assert!(app.app.recovery_scan.is_pending());
+
+        let dl2 = Instant::now() + Duration::from_secs(10);
+        while app.app.recovery_scan.is_pending() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < dl2, "async startup orphan scan timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.app.recovery_orphans.len(), 1);
+        assert_eq!(app.app.recovery_orphans[0].token, dead_entry.token);
+        assert_eq!(
+            app.app.recovery_orphans[0].saved_unix_secs,
+            1_700_000_123,
+            "orphan scan must surface latest valid WAL frame timestamp"
+        );
+        assert!(app.app.backup_center.open, "startup orphan discovery must open Backup Center");
+        assert_eq!(
+            app.app.backup_center.ui_state.active_tab,
+            crate::backup_center::types::BackupCenterTab::CrashRecovery
+        );
+        assert!(
+            live_entry.snapshot_path().is_file() && live_entry.meta_path().is_file(),
+            "live current-PID draft must remain untouched"
+        );
+
+        // 3. Restoring the discovered WAL-backed orphan replays WAL value 420.0 and cleans up!
+        app.app.recovery_open =
+            Some(PendingRestore::start(app.app.recovery_orphans[0].clone(), None, ctx.clone()).unwrap());
+        let dl3 = Instant::now() + Duration::from_secs(10);
+        while app.app.recovery_open.is_some() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < dl3, "WAL-backed orphan restore timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.wb.sheets[0].value(0, 0), sheetcore::Value::Number(420.0));
+        assert!(app.app.recovery_orphans.is_empty());
+        assert!(!dead_entry.snapshot_path().exists() && !dead_entry.wal_path().exists());
+
+        // 4. `open_backup_center` schedules async refresh without blocking UI thread.
+        app.open_backup_center(Some(crate::backup_center::types::BackupCenterTab::CrashRecovery));
+        assert!(app.app.recovery_scan.is_pending());
+        let dl4 = Instant::now() + Duration::from_secs(10);
+        while app.app.recovery_scan.is_pending() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < dl4, "async backup center refresh timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.app.recovery_orphans.is_empty());
+
+        recovery::remove_entry(&live_entry);
+        recovery::remove_for_doc(app.doc_uid);
     }
 }
