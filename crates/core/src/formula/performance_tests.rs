@@ -3410,3 +3410,229 @@ fn byrow_map_zero_alloc_nested_let_refs_escaping_closures_and_parallel_parity() 
     // Serial 10 in 1904 system = 1904-01-11 -> YEAR = 1904 (whereas 1900 system would yield 1900!)
     assert_eq!(arr_y.data[0], FValue::number(1904.0));
 }
+
+#[test]
+fn cross_track_parallel_arrays_byrow_filter_xlookup_chinese_search_subtotal_and_open_plan() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Data".into();
+    wb.sheets.push(crate::model::Sheet::new("Calc"));
+    wb.sheets.push(crate::model::Sheet::new("Disjoint"));
+
+    const ROWS: u32 = 1_200;
+    for r in 0..ROWS {
+        let label = match r % 3 {
+            0 => "华东-项目收入",
+            1 => "华北-项目成本",
+            _ => "华南-服务收入",
+        };
+        wb.sheets[0].set(r, 0, Cell { value: Value::Text(label.into()), formula: None });
+        wb.sheets[0].set(
+            r,
+            1,
+            Cell { value: Value::Text(format!("R{}", r % 16).into()), formula: None },
+        );
+        wb.sheets[0].set(
+            r,
+            2,
+            Cell { value: Value::Text(format!("C{}", (r / 16) % 75).into()), formula: None },
+        );
+        wb.sheets[0].set(r, 4, Cell { value: Value::Number((r + 1) as f64), formula: None });
+        wb.sheets[0].set(
+            r,
+            5,
+            Cell { value: Value::Number(((r % 10) + 1) as f64), formula: None },
+        );
+        set_formula(
+            &mut wb.sheets[0],
+            r,
+            3,
+            &format!("=10+E{}*2", r + 1),
+            FValue::Empty,
+        );
+    }
+
+    // Track 1a + 4e: large pure BYROW & MAP evaluated inside parallel `dependency_batch`
+    set_formula(&mut wb.sheets[1], 0, 0, "=BYROW(Data!D1:E1200,LAMBDA(r,SUM(r)))", FValue::Empty);
+    set_formula(
+        &mut wb.sheets[1],
+        0,
+        1,
+        "=MAP(Data!D1:D1200,Data!F1:F1200,LAMBDA(a,b,a*b))",
+        FValue::Empty,
+    );
+    // Track 4d + 1b: dense `<>` FILTER chunked streaming + SpillColIndex
+    set_formula(
+        &mut wb.sheets[1],
+        0,
+        2,
+        "=FILTER(Data!D1:D1200,Data!B1:B1200<>\"R0\")",
+        FValue::Empty,
+    );
+    // Track 4b + 2a: chunked SUMPRODUCT with scalar-lifted Chinese BMP SEARCH
+    set_formula(
+        &mut wb.sheets[1],
+        0,
+        3,
+        "=SUMPRODUCT(--ISNUMBER(SEARCH(\"收入\",Data!A1:A1200)),Data!D1:D1200)",
+        FValue::Empty,
+    );
+    // Track 4a: SUBTOTAL on ordinary formula column (no nested summaries in Data!D)
+    set_formula(&mut wb.sheets[1], 1, 3, "=SUBTOTAL(9,Data!D1:D1200)", FValue::Empty);
+    // Track 4a + 1a: spilled SUBTOTAL whose tails E1:E3 must all be excluded by outer SUBTOTAL
+    set_formula(&mut wb.sheets[1], 0, 4, "=SUBTOTAL(9,Data!D1:D10)*SEQUENCE(3)", FValue::Empty);
+    wb.sheets[1].set(3, 4, Cell { value: Value::Number(77.0), formula: None });
+    set_formula(&mut wb.sheets[1], 4, 4, "=SUBTOTAL(9,E1:E4)", FValue::Empty);
+
+    // Track 4c: 160 multi-condition XLOOKUPs sharing CompositeLookupMap over Data!B:C -> formula Data!D
+    for r in 0..160u32 {
+        wb.sheets[1].set(
+            r,
+            6,
+            Cell { value: Value::Text(format!("R{}", r % 16).into()), formula: None },
+        );
+        wb.sheets[1].set(
+            r,
+            7,
+            Cell { value: Value::Text(format!("C{}", (r / 16) % 75).into()), formula: None },
+        );
+        set_formula(
+            &mut wb.sheets[1],
+            r,
+            8,
+            &format!(
+                "=XLOOKUP(1,(Data!$B$1:$B$1200=G{})*(Data!$C$1:$C$1200=H{}),Data!$D$1:$D$1200,-1)",
+                r + 1,
+                r + 1
+            ),
+            FValue::Empty,
+        );
+        // Track 1a + 1b: 160 parallel dynamic array spills coalesced in SpillColIndex
+        set_formula(
+            &mut wb.sheets[1],
+            r,
+            10,
+            &format!("=SEQUENCE(1,5,{})", (r + 1) * 10),
+            FValue::Empty,
+        );
+    }
+
+    // Track 3a + 3c + 3d: Disjoint TODAY(), wide-area SUM (>=17 cols), and shared INDIRECT watches
+    set_formula(&mut wb.sheets[2], 0, 0, "=TODAY()", FValue::Empty);
+    set_formula(&mut wb.sheets[2], 1, 0, "=A1+1", FValue::Empty);
+    wb.sheets[2].set(0, 3, Cell { value: Value::Number(10.0), formula: None });
+    set_formula(&mut wb.sheets[2], 0, 1, "=SUM(D1:Z1)", FValue::Empty);
+    for r in 0..20u32 {
+        set_formula(&mut wb.sheets[2], r, 2, "=INDIRECT(\"D1\")", FValue::Empty);
+    }
+
+    // 1. Full recalc exercises parallel `dependency_batch` across all 4 tracks simultaneously
+    reset_test_sched_array_stats();
+    recalc_all_force(&mut wb);
+    let (adopted_arrays, _pending_serial, _batches) = test_sched_array_stats();
+    assert!(
+        adopted_arrays >= 160,
+        "expected >=160 parallel dynamic arrays adopted across tracks, got {adopted_arrays}"
+    );
+
+    let d_val = |r: u32| 10.0 + ((r + 1) as f64) * 2.0;
+    assert_eq!(wb.sheets[1].value(0, 0), Value::Number(d_val(0) + 1.0));
+    assert_eq!(wb.sheets[1].value(ROWS - 1, 0), Value::Number(d_val(ROWS - 1) + ROWS as f64));
+    assert_eq!(wb.sheets[1].value(0, 1), Value::Number(d_val(0) * 1.0));
+    assert_eq!(
+        wb.sheets[1].value(ROWS - 1, 1),
+        Value::Number(d_val(ROWS - 1) * (((ROWS - 1) % 10 + 1) as f64))
+    );
+    // FILTER excludes rows with r % 16 == 0, so first kept row is r = 1, last is r = 1199
+    assert_eq!(wb.sheets[1].value(0, 2), Value::Number(d_val(1)));
+    assert_eq!(wb.sheets[1].value(1_124, 2), Value::Number(d_val(ROWS - 1)));
+    let expected_sumprod: f64 = (0..ROWS).filter(|r| r % 3 != 1).map(d_val).sum();
+    let expected_subtotal: f64 = (0..ROWS).map(d_val).sum();
+    assert_eq!(wb.sheets[1].value(0, 3), Value::Number(expected_sumprod));
+    assert_eq!(wb.sheets[1].value(1, 3), Value::Number(expected_subtotal));
+    // Outer SUBTOTAL(9, E1:E4) skips spilled SUBTOTAL anchor E1 AND tails E2:E3, keeping literal E4 = 77
+    assert_eq!(wb.sheets[1].value(4, 4), Value::Number(77.0));
+    assert_eq!(wb.sheets[1].value(0, 8), Value::Number(d_val(0)));
+    assert_eq!(wb.sheets[1].value(159, 8), Value::Number(d_val(159)));
+    assert_eq!(wb.sheets[1].value(159, 14), Value::Number(1604.0));
+    assert_eq!(wb.sheets[2].value(0, 1), Value::Number(10.0));
+    assert_eq!(wb.sheets[2].value(19, 2), Value::Number(10.0));
+
+    // 2. Direct serial `Calc` (`scheduling == false`) triggers BYROW/MAP internal `pool::run_parallel`
+    //    and must match the `dependency_batch`-computed spilled cells bit-for-bit.
+    {
+        let mut calc = Calc::new(&wb);
+        let FValue::Array(byrow_par) =
+            calc.eval_node(&parse("BYROW(Data!D1:E1200,LAMBDA(r,SUM(r)))").unwrap(), 1)
+        else {
+            panic!("expected BYROW array");
+        };
+        let FValue::Array(map_par) = calc.eval_node(
+            &parse("MAP(Data!D1:D1200,Data!F1:F1200,LAMBDA(a,b,a*b))").unwrap(),
+            1,
+        ) else {
+            panic!("expected MAP array");
+        };
+        assert_eq!(byrow_par.data.len(), ROWS as usize);
+        assert_eq!(map_par.data.len(), ROWS as usize);
+        for r in 0..ROWS {
+            assert_eq!(from_fvalue(&byrow_par.data[r as usize]), wb.sheets[1].value(r, 0));
+            assert_eq!(from_fvalue(&map_par.data[r as usize]), wb.sheets[1].value(r, 1));
+        }
+    }
+
+    // 3. Incremental `recalc_dirty` across composite lookups, summary_spill_rects, Chinese SEARCH,
+    //    wide-area SUM, and INDIRECT dynamic watches must match fresh `recalc_all_force`.
+    let deps = deps::Deps::build_after_recalc(&wb);
+    // Warm INDIRECT watches once via dirty recalc on Disjoint!D1
+    wb.sheets[2].set(0, 3, Cell { value: Value::Number(25.0), formula: None });
+    recalc_dirty(&mut wb, &deps, &[(2, 0, 3)]);
+    assert_eq!(wb.sheets[2].value(0, 1), Value::Number(25.0));
+    assert_eq!(wb.sheets[2].value(19, 2), Value::Number(25.0));
+
+    wb.sheets[0].set(0, 4, Cell { value: Value::Number(101.0), formula: None }); // Data!D1: 12 -> 212
+    wb.sheets[0].set(
+        1,
+        0,
+        Cell { value: Value::Text("华北-项目收入".into()), formula: None }, // now matches "收入"
+    );
+    wb.sheets[2].set(0, 3, Cell { value: Value::Number(42.0), formula: None });
+    let mut oracle = wb.clone();
+    recalc_all_force(&mut oracle);
+    let dirty_evals = recalc_dirty(&mut wb, &deps, &[(0, 0, 4), (0, 1, 0), (2, 0, 3)]);
+    assert!(dirty_evals > 0);
+    for &(si, r, c) in &[
+        (0, 0, 3),
+        (1, 0, 0),
+        (1, 0, 1),
+        (1, 0, 2),
+        (1, 0, 3),
+        (1, 1, 3),
+        (1, 0, 4),
+        (1, 2, 4),
+        (1, 4, 4),
+        (1, 0, 8),
+        (1, 159, 8),
+        (2, 0, 1),
+        (2, 19, 2),
+    ] {
+        assert_eq!(
+            wb.sheets[si].value(r, c),
+            oracle.sheets[si].value(r, c),
+            "dirty vs oracle mismatch at ({si}, {r}, {c})"
+        );
+    }
+
+    // 4. Track 3d: `plan_loaded_formula_cache` stays `OpenRecalc::Dirty` when stale TODAY() on
+    //    Disjoint is disjoint from all dynamic arrays/spills on Calc.
+    let mut open_wb = oracle.clone();
+    open_wb.sheets[2].set_formula_cache(0, 0, Value::Number(1.0));
+    open_wb.sheets[2].set_formula_cache(1, 0, Value::Number(2.0));
+    let (open_deps, open_plan) = deps::Deps::plan_loaded_formula_cache(&open_wb, Vec::new());
+    let deps::OpenRecalc::Dirty(seeds) = open_plan else {
+        panic!("expected OpenRecalc::Dirty for disjoint stale TODAY(), got {open_plan:?}");
+    };
+    assert_eq!(seeds, vec![(2, 0, 0)]);
+    recalc_dirty(&mut open_wb, &open_deps, &seeds);
+    assert_eq!(open_wb.sheets[2].value(0, 0), oracle.sheets[2].value(0, 0));
+    assert_eq!(open_wb.sheets[2].value(1, 0), oracle.sheets[2].value(1, 0));
+}
