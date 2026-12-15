@@ -513,12 +513,14 @@ impl OverlayLayout {
             sh.hidden_cols = desired_hc;
             layout_changed = true;
         }
-        let desired_rl: HashMap<u32, u8> = self.row_levels.iter().copied().collect();
+        let desired_rl: crate::model::CellMetadata<u32, u8> =
+            self.row_levels.iter().copied().collect();
         if sh.row_levels != desired_rl {
             sh.row_levels = desired_rl;
             layout_changed = true;
         }
-        let desired_cl: HashMap<u32, u8> = self.col_levels.iter().copied().collect();
+        let desired_cl: crate::model::CellMetadata<u32, u8> =
+            self.col_levels.iter().copied().collect();
         if sh.col_levels != desired_cl {
             sh.col_levels = desired_cl;
             layout_changed = true;
@@ -1377,14 +1379,19 @@ impl OverlayStyles {
         }
         fn axis_semantically_same(
             styles: &crate::style::StyleTable,
-            cur: &crate::model::CellMetadata<u32, u16>,
-            desired: &crate::model::CellMetadata<u32, u16>,
+            cur: &crate::model::AxisStyles,
+            desired: &crate::model::AxisStyles,
         ) -> bool {
-            cur.iter()
-                .all(|(&k, &a)| same_effective_style(styles, a, desired.get(&k).copied().unwrap_or(0)))
-                && desired
-                    .iter()
-                    .all(|(&k, &b)| same_effective_style(styles, cur.get(&k).copied().unwrap_or(0), b))
+            let mut same = true;
+            cur.visit_diff_spans(desired, |_, _, a, b| {
+                if !same_effective_style(styles, a.unwrap_or(0), b.unwrap_or(0)) {
+                    same = false;
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            });
+            same
         }
         let mut desired = crate::store::CellStyles::default();
         for &(c, r1, r2, i) in &self.runs {
@@ -1394,12 +1401,12 @@ impl OverlayStyles {
             .rows
             .iter()
             .map(|&(r, i)| (r, ids[i as usize]))
-            .collect::<crate::model::CellMetadata<_, _>>();
+            .collect::<crate::model::AxisStyles>();
         let cols = self
             .cols
             .iter()
             .map(|&(c, i)| (c, ids[i as usize]))
-            .collect::<crate::model::CellMetadata<_, _>>();
+            .collect::<crate::model::AxisStyles>();
         let mut changed = false;
         if sh.styles != desired {
             let mut diff = crate::CellJournal::default();

@@ -3081,8 +3081,8 @@ impl CellStyles {
     pub fn remap_rect_with_defaults(
         &mut self,
         rect: (u32, u32, u32, u32),
-        row_styles: &crate::model::CellMetadata<u32, u16>,
-        col_styles: &crate::model::CellMetadata<u32, u16>,
+        row_styles: &crate::model::AxisStyles,
+        col_styles: &crate::model::AxisStyles,
         mut map_id: impl FnMut(u16) -> u16,
         style_edits: &mut CellJournal,
     ) -> bool {
@@ -3093,13 +3093,13 @@ impl CellStyles {
         let default_new = map_id(0);
         let mut page_row_styles: BTreeMap<u32, Vec<(u32, u16, u16)>> = BTreeMap::new();
         if !row_styles.is_empty() {
-            for (&r, &rid) in row_styles.iter() {
-                if r >= r1 && r <= r2 {
-                    let new_rid = map_id(rid);
+            for span in row_styles.spans_in_range(r1, r2) {
+                let new_rid = map_id(span.style_id);
+                for r in span.start..=span.end {
                     page_row_styles
                         .entry(r / PAGE_ROWS)
                         .or_default()
-                        .push((r % PAGE_ROWS, rid, new_rid));
+                        .push((r % PAGE_ROWS, span.style_id, new_rid));
                 }
             }
         }
@@ -3107,16 +3107,15 @@ impl CellStyles {
         let mut col_style_mapped: std::collections::HashMap<u32, (u16, u16)> =
             std::collections::HashMap::new();
         if !col_styles.is_empty() {
-            for (&c, &cid) in col_styles.iter() {
-                if c >= c1 && c <= c2 {
-                    let new_cid = map_id(cid);
-                    col_style_mapped.insert(c, (cid, new_cid));
-                    if new_cid != cid {
+            for span in col_styles.spans_in_range(c1, c2) {
+                let new_cid = map_id(span.style_id);
+                for c in span.start..=span.end {
+                    col_style_mapped.insert(c, (span.style_id, new_cid));
+                    if new_cid != span.style_id {
                         changed_col_styles.push(c);
                     }
                 }
             }
-            changed_col_styles.sort_unstable();
         }
         let any_col_missing_changes = default_new != 0 || !changed_col_styles.is_empty();
         if !any_col_missing_changes && page_row_styles.is_empty() {

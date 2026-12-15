@@ -896,41 +896,49 @@ impl PortableStructuralUndoDelta {
         out.row_sizes = diff_axis_spans(&r_sh.rows, &b_sh.rows);
         out.col_sizes = diff_axis_spans(&r_sh.cols, &b_sh.cols);
         if b_sh.row_styles != r_sh.row_styles {
-            let keys: BTreeSet<u32> = b_sh
-                .row_styles
-                .keys()
-                .chain(r_sh.row_styles.keys())
-                .copied()
-                .collect();
-            for k in keys {
-                let bv = b_sh.row_styles.get(&k).copied();
-                let rv = r_sh.row_styles.get(&k).copied();
-                if bv != rv {
+            let mut err: Option<String> = None;
+            b_sh.row_styles
+                .visit_diff_spans(&r_sh.row_styles, |lo, hi, bv, _rv| {
                     let idx = match bv {
-                        Some(sid) => Some(palette.intern(before, sid).ok_or_else(|| too_large_err.to_string())?),
+                        Some(sid) => match palette.intern(before, sid) {
+                            Some(i) => Some(i),
+                            None => {
+                                err = Some(too_large_err.to_string());
+                                return std::ops::ControlFlow::Break(());
+                            }
+                        },
                         None => None,
                     };
-                    out.row_styles.push((k, idx));
-                }
+                    for k in lo..=hi {
+                        out.row_styles.push((k, idx));
+                    }
+                    std::ops::ControlFlow::Continue(())
+                });
+            if let Some(e) = err {
+                return Err(e);
             }
         }
         if b_sh.col_styles != r_sh.col_styles {
-            let keys: BTreeSet<u32> = b_sh
-                .col_styles
-                .keys()
-                .chain(r_sh.col_styles.keys())
-                .copied()
-                .collect();
-            for k in keys {
-                let bv = b_sh.col_styles.get(&k).copied();
-                let rv = r_sh.col_styles.get(&k).copied();
-                if bv != rv {
+            let mut err: Option<String> = None;
+            b_sh.col_styles
+                .visit_diff_spans(&r_sh.col_styles, |lo, hi, bv, _rv| {
                     let idx = match bv {
-                        Some(sid) => Some(palette.intern(before, sid).ok_or_else(|| too_large_err.to_string())?),
+                        Some(sid) => match palette.intern(before, sid) {
+                            Some(i) => Some(i),
+                            None => {
+                                err = Some(too_large_err.to_string());
+                                return std::ops::ControlFlow::Break(());
+                            }
+                        },
                         None => None,
                     };
-                    out.col_styles.push((k, idx));
-                }
+                    for k in lo..=hi {
+                        out.col_styles.push((k, idx));
+                    }
+                    std::ops::ControlFlow::Continue(())
+                });
+            if let Some(e) = err {
+                return Err(e);
             }
         }
         if b_sh.hidden_rows != r_sh.hidden_rows {
@@ -2586,7 +2594,7 @@ fn shift_subtotal_levels_and_breaks_metadata(
     sh: &Sheet,
     delete_intervals: &[(u32, u32)],
     insert_positions: &[u32],
-) -> (HashMap<u32, u8>, Vec<u32>) {
+) -> (crate::model::CellMetadata<u32, u8>, Vec<u32>) {
     let mut row_levels = sh.row_levels.clone();
     let mut row_breaks = sh.page.row_breaks.clone();
 

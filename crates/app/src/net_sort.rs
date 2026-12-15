@@ -455,14 +455,16 @@ pub(crate) fn from_sheet(
     }
     let (r1, c1, r2, c2) = plan.region;
     let active_offsets: Option<Vec<u32>> = if !plan.horizontal
-        && sh.row_styles.keys().all(|&r| !(r1..=r2).contains(&r))
+        && !sh.row_styles.intersects_range(r1, r2)
     {
         let offset_len = (c2 - c1 + 1) as usize;
         let mut used = vec![false; offset_len];
         let mut count = 0usize;
-        for &c in sh.col_styles.keys() {
-            if (c1..=c2).contains(&c) && !std::mem::replace(&mut used[(c - c1) as usize], true) {
-                count += 1;
+        for span in sh.col_styles.spans_in_range(c1, c2) {
+            for c in span.start..=span.end {
+                if !std::mem::replace(&mut used[(c - c1) as usize], true) {
+                    count += 1;
+                }
             }
         }
         if count < offset_len {

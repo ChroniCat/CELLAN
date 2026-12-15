@@ -23,11 +23,12 @@ pub(super) fn exceeds_budget(
     }
     let mut column_counts = [0usize; 4];
     let mut column_text = [0usize; 4];
-    for &id in sh.col_styles.values() {
-        let style = wb.styles.get(id);
+    for span in sh.col_styles.spans() {
+        let count = span.len();
+        let style = wb.styles.get(span.style_id);
         let bits = protection_bits(style);
-        column_counts[bits] += 1;
-        column_text[bits] += style.font.len() + style.format.len();
+        column_counts[bits] += count;
+        column_text[bits] += (style.font.len() + style.format.len()).saturating_mul(count);
     }
     let total_column_text: usize = column_text.iter().sum();
     let mut checks = 0;

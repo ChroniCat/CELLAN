@@ -2629,28 +2629,18 @@ pub(crate) fn transfer_sheet_to_workbook(
                 sh.styles.insert(k, sid);
             }
         }
-        let row_st: Vec<(u32, u16)> = sh
-            .row_styles
-            .iter()
-            .map(|(&r, &sid)| (r, map_sid(&mut dst_wb.styles, sid)))
-            .collect();
-        sh.row_styles.clear();
-        for (r, sid) in row_st {
-            if sid != 0 {
-                sh.row_styles.insert(r, sid);
-            }
-        }
-        let col_st: Vec<(u32, u16)> = sh
-            .col_styles
-            .iter()
-            .map(|(&c, &sid)| (c, map_sid(&mut dst_wb.styles, sid)))
-            .collect();
-        sh.col_styles.clear();
-        for (c, sid) in col_st {
-            if sid != 0 {
-                sh.col_styles.insert(c, sid);
-            }
-        }
+        sh.row_styles = sheetcore::AxisStyles::from_spans(
+            sh.row_styles.spans().iter().filter_map(|s| {
+                let sid = map_sid(&mut dst_wb.styles, s.style_id);
+                (sid != 0).then_some(sheetcore::StyleSpan::new(s.start, s.end, sid))
+            }),
+        );
+        sh.col_styles = sheetcore::AxisStyles::from_spans(
+            sh.col_styles.spans().iter().filter_map(|s| {
+                let sid = map_sid(&mut dst_wb.styles, s.style_id);
+                (sid != 0).then_some(sheetcore::StyleSpan::new(s.start, s.end, sid))
+            }),
+        );
         let mut name = orig_name.clone();
         let mut n = 2usize;
         while dst_wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {

@@ -2004,8 +2004,8 @@ struct Biff8LayoutSnapshot {
     hidden_rows: crate::layout::HiddenIndices,
     hidden_rows_user: crate::layout::HiddenIndices,
     hidden_cols: crate::layout::HiddenIndices,
-    row_levels: std::collections::HashMap<u32, u8>,
-    col_levels: std::collections::HashMap<u32, u8>,
+    row_levels: crate::model::CellMetadata<u32, u8>,
+    col_levels: crate::model::CellMetadata<u32, u8>,
 }
 
 impl Biff8LayoutSnapshot {
@@ -2039,14 +2039,14 @@ impl Biff8LayoutSnapshot {
 struct Biff8SheetDirtySnapshot {
     styles: Option<crate::store::CellStyles>,
     styles_dirty: bool,
-    row_styles: Option<crate::model::CellMetadata<u32, u16>>,
-    col_styles: Option<crate::model::CellMetadata<u32, u16>>,
+    row_styles: Option<crate::model::AxisStyles>,
+    col_styles: Option<crate::model::AxisStyles>,
     style_edits: crate::model::CellJournal,
     merges: Option<crate::merges::Merges>,
     cf: Option<crate::cf::CfSheet>,
     dv: Option<Vec<crate::dv::DataValidation>>,
     notes: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::Note>>,
-    threads: Option<std::collections::HashMap<crate::model::CellRef, crate::notes::ThreadedComment>>,
+    threads: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::ThreadedComment>>,
     rich: Option<crate::model::CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>>,
     ignored_errors: Option<crate::model::CellSet<(u32, u32)>>,
     freeze: Option<Option<(u32, u32)>>,
@@ -2152,7 +2152,7 @@ struct OoxmlSheetDirtySnapshot {
     cf: Option<crate::cf::CfSheet>,
     dv: Option<Vec<crate::dv::DataValidation>>,
     notes: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::Note>>,
-    threads: Option<std::collections::HashMap<crate::model::CellRef, crate::notes::ThreadedComment>>,
+    threads: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::ThreadedComment>>,
     ignored_errors: Option<crate::model::CellSet<(u32, u32)>>,
     freeze: Option<Option<(u32, u32)>>,
     layout: Option<Biff8LayoutSnapshot>,
@@ -2854,7 +2854,7 @@ impl SaveReceipt {
             {
                 let row_styles_same = src.row_styles == sheet.row_styles
                     && (all_unchanged
-                        || sheet.row_styles.values().all(|&sid| {
+                        || sheet.row_styles.span_style_ids().all(|sid| {
                             style_table_id_unchanged(saved_table, wb_styles, unchanged_prefix, sid)
                         }));
                 if dirty.row_styles_dirty && row_styles_same {
@@ -2862,7 +2862,7 @@ impl SaveReceipt {
                 }
                 let col_styles_same = src.col_styles == sheet.col_styles
                     && (all_unchanged
-                        || sheet.col_styles.values().all(|&sid| {
+                        || sheet.col_styles.span_style_ids().all(|sid| {
                             style_table_id_unchanged(saved_table, wb_styles, unchanged_prefix, sid)
                         }));
                 if dirty.col_styles_dirty && col_styles_same {

@@ -876,7 +876,7 @@ impl Sheet {
                 v.c = nk.col;
                 out.insert(nk, v);
             }
-            self.threads = out;
+            self.threads = out.into();
             self.threads_dirty = true;
         }
         if !self.rich.is_empty()
@@ -1094,17 +1094,10 @@ impl Sheet {
             self.layout_dirty = true;
         }
         let axis_styles = if rows { &mut self.row_styles } else { &mut self.col_styles };
-        if !axis_styles.is_empty() && axis_styles.keys().any(|&p| p >= lo && p < hi) {
-            let old = std::mem::take(axis_styles);
-            let mut out = std::collections::HashMap::with_capacity(old.len());
-            for (p, st) in old {
-                out.insert(perm(p), st);
-            }
+        if axis_styles.permute_band(from, n, at) {
             if rows {
-                self.row_styles = out.into();
                 self.row_styles_dirty = true;
             } else {
-                self.col_styles = out.into();
                 self.col_styles_dirty = true;
             }
             self.styles_dirty = true;
@@ -2506,24 +2499,21 @@ impl Sheet {
             self.layout_dirty = true;
         }
         let map = if rows { &mut self.row_styles } else { &mut self.col_styles };
-        if map.is_empty() || !map.keys().any(|&idx| idx >= min_at) {
-            return;
-        }
-        let old = std::mem::take(map);
-        let mut out = std::collections::HashMap::with_capacity(old.len());
-        for (idx, st) in old {
-            if let Some(nidx) = shift.map_bounded(idx) {
-                out.insert(nidx, st);
+        if !map.is_empty() {
+            let changed = if shift.insertions.is_empty() {
+                map.shift_axis_bounded(shift.at, shift.n, shift.delete, limit)
+            } else {
+                map.remap_insertions(|pos| shift.map_bounded(pos))
+            };
+            if changed {
+                if rows {
+                    self.row_styles_dirty = true;
+                } else {
+                    self.col_styles_dirty = true;
+                }
+                self.styles_dirty = true;
             }
         }
-        if rows {
-            self.row_styles = out.into();
-            self.row_styles_dirty = true;
-        } else {
-            self.col_styles = out.into();
-            self.col_styles_dirty = true;
-        }
-        self.styles_dirty = true;
     }
 
     fn shift_notes(&mut self, shift: &MappedShift) {
@@ -2582,7 +2572,7 @@ impl Sheet {
                     out.insert(key, v);
                 }
             }
-            self.threads = out;
+            self.threads = out.into();
         }
     }
 
@@ -3639,7 +3629,7 @@ impl Sheet {
                     out.insert(key, v);
                 }
             }
-            self.threads = out;
+            self.threads = out.into();
         }
 
         if !self.cf.blocks.is_empty() {
@@ -3943,15 +3933,10 @@ impl Sheet {
                 .collect();
             self.layout_dirty = true;
         }
-        if !self.row_styles.is_empty() && self.row_styles.keys().any(|&r| r >= min_at) {
-            let old = std::mem::take(&mut self.row_styles);
-            let mut out = std::collections::HashMap::with_capacity(old.len());
-            for (idx, st) in old {
-                if let Some(nidx) = del_map.map(idx) {
-                    out.insert(nidx, st);
-                }
-            }
-            self.row_styles = out.into();
+        if self
+            .row_styles
+            .shift_delete_intervals_bounded(&del_map.intervals, crate::sync::MAX_ROWS)
+        {
             self.row_styles_dirty = true;
             self.styles_dirty = true;
         }

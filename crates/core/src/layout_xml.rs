@@ -981,8 +981,8 @@ mod tests {
         wb.sheets[0].layout_dirty = true;
         crate::xlsx::save_atomic(&path, &wb).unwrap();
         let wb = crate::xlsx::load(&path).unwrap();
-        assert_eq!(wb.sheets[0].row_levels, [(3, 2)].into());
-        assert_eq!(wb.sheets[0].col_levels, [(3, 2)].into());
+        assert_eq!(wb.sheets[0].row_levels, crate::model::CellMetadata::from([(3, 2)]));
+        assert_eq!(wb.sheets[0].col_levels, crate::model::CellMetadata::from([(3, 2)]));
     }
 
     #[test]

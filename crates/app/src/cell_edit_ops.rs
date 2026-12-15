@@ -391,7 +391,7 @@ fn fmt_mixed_for_rect_iter(
     sheet_idx: usize,
     rects: impl IntoIterator<Item = crate::selection_index::CellRect>,
 ) -> FmtMixed {
-    use crate::selection_index::{interval_contains, merge_intervals, normalize_rect};
+    use crate::selection_index::{merge_intervals, normalize_rect};
     let mut m = FmtMixed::default();
     let sh = wb.sheet(sheet_idx);
     let has_cell_styles = !sh.styles.is_empty();
@@ -472,7 +472,6 @@ fn fmt_mixed_for_rect_iter(
     // 对整行/列仅考察显式样式间的空档。每个空档都继承行样式，只有存在无行样式的
     // 行时才可能继承列样式。统一归并范围后再检查轴样式，避免每个选区都重扫整张表。
     let axes = has_row_styles || has_col_styles;
-    let mut styled_rows = None;
     let mut row_ranges = Vec::new();
     let mut col_ranges = Vec::new();
     let mut next_row: Option<std::collections::BTreeMap<u32, u32>> = None;
@@ -529,12 +528,7 @@ fn fmt_mixed_for_rect_iter(
         }
 
         let mut gap = |top: u32, left: u32, bottom: u32, right: u32| {
-            let rows = styled_rows.get_or_insert_with(|| {
-                let mut rows: Vec<_> = sh.row_styles.keys().copied().collect();
-                rows.sort_unstable();
-                rows
-            });
-            let count = rows.partition_point(|&r| r <= bottom) - rows.partition_point(|&r| r < top);
+            let count = sh.row_styles.count_in_range(top, bottom);
             if count > 0 {
                 row_ranges.push((top, bottom));
             }
@@ -587,10 +581,11 @@ fn fmt_mixed_for_rect_iter(
         }
     }
     if !row_ranges.is_empty() {
-        let rows = merge_intervals(row_ranges);
-        for (&row, &id) in &sh.row_styles {
-            if interval_contains(&rows, row) && record_id(id, &mut m) {
-                return m;
+        for (lo, hi) in merge_intervals(row_ranges) {
+            for span in sh.row_styles.spans_in_range(lo, hi) {
+                if record_id(span.style_id, &mut m) {
+                    return m;
+                }
             }
         }
     }
@@ -1002,7 +997,7 @@ fn sheet_effective_max_row(sh: &sheetcore::Sheet) -> Option<u32> {
     [
         sh.used_bounds().map(|b| b.2),
         sh.styles.max_coords().map(|(r, _)| r),
-        sh.row_styles.keys().copied().max(),
+        sh.row_styles.max_index(),
         sh.filters().map(|f| f.range.2).max(),
         sh.tables.iter().map(|t| t.range.2).max(),
         sh.max_merge_row(),

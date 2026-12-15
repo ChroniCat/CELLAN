@@ -39,9 +39,11 @@ fn apply_col_style_intervals(
         }
     }
     if !sh.row_styles.is_empty() {
-        for (&rr, &rst) in sh.row_styles.iter() {
-            if rst != src_st && row_in_intervals(rr, vis_intervals) {
-                fix.push(rr);
+        for &(vr1, vr2) in vis_intervals {
+            for span in sh.row_styles.spans_in_range(vr1, vr2) {
+                if span.style_id != src_st {
+                    fix.extend(span.start..=span.end);
+                }
             }
         }
     }
@@ -594,15 +596,20 @@ impl SheetApp {
                     }
                 }
                 if policy.writes_styles() && !sh.row_styles.is_empty() {
-                    for (&rr, &rst) in sh.row_styles.iter() {
-                        if row_in_intervals(rr, &vis_intervals) {
+                    for &(vr1, vr2) in &vis_intervals {
+                        for span in sh.row_styles.spans_in_range(vr1, vr2) {
+                            let rst = span.style_id;
                             for j in 0..sel_w {
                                 let cc = sel_c1 + j;
                                 let src_st = rows[0]
                                     .get((j % clip_base_w) as usize)
                                     .map_or(0, |&(_, s)| s);
-                                if sh.explicit_style_of(rr, cc).is_none() && rst != src_st {
-                                    sparse_keys.push((rr, cc));
+                                if rst != src_st {
+                                    for rr in span.start..=span.end {
+                                        if sh.explicit_style_of(rr, cc).is_none() {
+                                            sparse_keys.push((rr, cc));
+                                        }
+                                    }
                                 }
                             }
                         }

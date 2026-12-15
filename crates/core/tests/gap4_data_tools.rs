@@ -440,7 +440,7 @@ fn meta_undo_restores_filter_tables_and_outline() {
     let mut h = sheetcore::layout::HiddenIndices::default();
     h.insert(2);
     let t = Table { name: "T1".into(), display: "T1".into(), range: (0, 0, 2, 1), columns: vec!["A".into(), "B".into()], ..Default::default() };
-    let mut rl = std::collections::HashMap::new();
+    let mut rl = sheetcore::CellMetadata::new();
     rl.insert(1, 1u8);
 
     wb.sheets[0].filter = Some(f.clone());

@@ -187,7 +187,16 @@ pub(super) fn room_column_defaults_match(
     // copy_full_column_styles_from materializes differing row intersections.
     plan.dest_width() != sheetcore::sync::MAX_COLS
         || (src.row_styles.len() == dest.row_styles.len()
-            && src.row_styles.iter().all(|(r, &id)| dest.row_styles.get(r) == Some(&map(id))))
+            && src.row_styles.spans().iter().all(|s| {
+                let mapped = map(s.style_id);
+                let mut ok = true;
+                dest.row_styles.visit_range_segments(s.start, s.end, |_, _, dst| {
+                    if dst != Some(mapped) {
+                        ok = false;
+                    }
+                });
+                ok
+            }))
 }
 
 pub(super) fn deferred_styles_change(

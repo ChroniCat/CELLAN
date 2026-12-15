@@ -3659,12 +3659,12 @@ impl FreshStyles {
                     }
                 }
             }
-            for &sid in sheet.row_styles.values() {
+            for sid in sheet.row_styles.span_style_ids() {
                 if let Some(slot) = used.get_mut(usize::from(sid)) {
                     *slot = true;
                 }
             }
-            for &sid in sheet.col_styles.values() {
+            for sid in sheet.col_styles.span_style_ids() {
                 if let Some(slot) = used.get_mut(usize::from(sid)) {
                     *slot = true;
                 }
@@ -4913,9 +4913,12 @@ fn sheet_row_span_bounds(
             merge(f.0, l.1);
         }
     }
-    for &r in sheet.row_styles.keys() {
-        if r < crate::sync::MAX_ROWS {
-            merge(r, r);
+    if let (Some(f), Some(l)) = (
+        sheet.row_styles.spans().first(),
+        sheet.row_styles.spans().last(),
+    ) {
+        if f.start < crate::sync::MAX_ROWS {
+            merge(f.start, l.end);
         }
     }
     for (&r, &lv) in &sheet.row_levels {
@@ -4952,8 +4955,9 @@ struct RowMetaCursor<'a> {
     hid2: &'a [(u32, u32)],
     hid2_idx: usize,
     hid2_cur: u32,
-    row_xfs: &'a [(u32, u16)],
+    row_xfs: &'a [crate::layout::StyleSpan],
     xf_idx: usize,
+    xf_cur: u32,
     row_levels: &'a [(u32, u8)],
     lv_idx: usize,
     r2: u32,
@@ -4962,7 +4966,7 @@ struct RowMetaCursor<'a> {
 impl<'a> RowMetaCursor<'a> {
     fn new(
         sheet: &'a Sheet,
-        row_xfs: &'a [(u32, u16)],
+        row_xfs: &'a [crate::layout::StyleSpan],
         row_levels: &'a [(u32, u8)],
         r1: u32,
         r2: u32,
@@ -4973,7 +4977,7 @@ impl<'a> RowMetaCursor<'a> {
         let hid1_idx = hid1.partition_point(|&(_, hi)| hi < r1);
         let hid2 = sheet.hidden_rows_user.intervals();
         let hid2_idx = hid2.partition_point(|&(_, hi)| hi < r1);
-        let xf_idx = row_xfs.partition_point(|&(r, _)| r < r1);
+        let xf_idx = row_xfs.partition_point(|s| s.end < r1);
         let lv_idx = row_levels.partition_point(|&(r, _)| r < r1);
         Self {
             ht_spans,
@@ -4987,6 +4991,7 @@ impl<'a> RowMetaCursor<'a> {
             hid2_cur: r1,
             row_xfs,
             xf_idx,
+            xf_cur: r1,
             row_levels,
             lv_idx,
             r2,
@@ -5014,10 +5019,11 @@ impl<'a> RowMetaCursor<'a> {
                 best = best.min(cand);
             }
         }
-        if let Some(&(r, _)) = self.row_xfs.get(self.xf_idx)
-            && r <= self.r2
-        {
-            best = best.min(r);
+        if let Some(s) = self.row_xfs.get(self.xf_idx) {
+            let cand = s.start.max(self.xf_cur);
+            if cand <= s.end && cand <= self.r2 {
+                best = best.min(cand);
+            }
         }
         if let Some(&(r, _)) = self.row_levels.get(self.lv_idx)
             && r <= self.r2
@@ -5061,14 +5067,17 @@ impl<'a> RowMetaCursor<'a> {
                 }
             }
         }
-        let row_xf = if let Some(&(xr, xf)) = self.row_xfs.get(self.xf_idx)
-            && xr == r
-        {
-            self.xf_idx += 1;
-            Some(xf)
-        } else {
-            None
-        };
+        let mut row_xf = None;
+        if let Some(s) = self.row_xfs.get(self.xf_idx) {
+            let cand = s.start.max(self.xf_cur);
+            if cand == r && r <= s.end {
+                row_xf = Some(s.style_id);
+                self.xf_cur = r.saturating_add(1);
+                if self.xf_cur > s.end {
+                    self.xf_idx += 1;
+                }
+            }
+        }
         let row_lv = if let Some(&(lr, lv)) = self.row_levels.get(self.lv_idx)
             && lr == r
         {
@@ -5137,7 +5146,7 @@ fn write_band_rows_streaming(
     sst: Option<SheetSstLookup<'_>>,
     direct_xf: &[Option<u16>],
     orig_xf: Option<&OrigXfContext<'_>>,
-    row_xfs: &[(u32, u16)],
+    row_xfs: &[crate::layout::StyleSpan],
     row_levels: &[(u32, u8)],
     r1: u32,
     r2: u32,
@@ -5157,15 +5166,13 @@ fn write_band_rows_streaming(
     let col_style_lut: Vec<Option<u16>> = if has_col_styles {
         let max_col = sheet
             .col_styles
-            .keys()
-            .copied()
-            .filter(|&c| c < 16_384)
-            .max()
-            .map_or(0, |c| (c as usize) + 1);
+            .spans_in_range(0, 16_383)
+            .last()
+            .map_or(0, |s| (s.end as usize) + 1);
         let mut lut = vec![None; max_col];
-        for (&c, &sid) in &sheet.col_styles {
-            if let Some(slot) = lut.get_mut(c as usize) {
-                *slot = Some(sid);
+        for span in sheet.col_styles.spans_in_range(0, 16_383) {
+            for slot in &mut lut[span.start as usize..=span.end as usize] {
+                *slot = Some(span.style_id);
             }
         }
         lut
@@ -5399,19 +5406,23 @@ fn write_band_rows_streaming(
 fn prepare_row_meta_vecs(
     sheet: &Sheet,
     direct_xf: &[Option<u16>],
-) -> Result<(Vec<(u32, u16)>, Vec<(u32, u8)>)> {
-    let mut row_xfs: Vec<(u32, u16)> = Vec::with_capacity(sheet.row_styles.len());
-    for (&r, &sid) in &sheet.row_styles {
-        if r < crate::sync::MAX_ROWS {
+) -> Result<(Vec<crate::layout::StyleSpan>, Vec<(u32, u8)>)> {
+    let mut row_xfs: Vec<crate::layout::StyleSpan> =
+        Vec::with_capacity(sheet.row_styles.span_count());
+    for s in sheet.row_styles.spans() {
+        if s.start < crate::sync::MAX_ROWS {
             let xf = direct_xf
-                .get(usize::from(sid))
+                .get(usize::from(s.style_id))
                 .copied()
                 .flatten()
                 .context("直接样式表缺少行样式")?;
-            row_xfs.push((r, xf));
+            row_xfs.push(crate::layout::StyleSpan::new(
+                s.start,
+                s.end.min(crate::sync::MAX_ROWS - 1),
+                xf,
+            ));
         }
     }
-    row_xfs.sort_unstable_by_key(|&(r, _)| r);
 
     let mut row_levels: Vec<(u32, u8)> = sheet
         .row_levels
@@ -7095,7 +7106,7 @@ pub(super) fn xml_contains_group_function(xml: &str) -> bool {
 fn collect_orig_col_xfs(
     header: &str,
     root_qname: &str,
-    wanted_cols: &crate::model::CellMetadata<u32, u16>,
+    wanted_cols: &crate::model::AxisStyles,
 ) -> HashMap<u32, u16> {
     let mut out = HashMap::new();
     if wanted_cols.is_empty() {
@@ -7133,8 +7144,8 @@ fn collect_orig_col_xfs(
             }
             let lo = min1 - 1;
             let hi = max1.min(crate::sync::MAX_COLS) - 1;
-            for &c in wanted_cols.keys() {
-                if c >= lo && c <= hi {
+            for span in wanted_cols.spans_in_range(lo, hi) {
+                for c in span.start..=span.end {
                     out.insert(c, xf);
                 }
             }
@@ -7307,9 +7318,9 @@ fn try_parallel_rebuild_from_clean_shell(
             // if a style used by this sheet has an `origin_only` ambiguity or a derived axis style.
             let axis_blocked = sheet
                 .row_styles
-                .values()
-                .chain(sheet.col_styles.values())
-                .any(|&sid| map.is_derived(sid) || map.origin_only_conflicts_with(sid));
+                .span_style_ids()
+                .chain(sheet.col_styles.span_style_ids())
+                .any(|sid| map.is_derived(sid) || map.origin_only_conflicts_with(sid));
             if axis_blocked {
                 return Ok(None);
             }
@@ -7341,7 +7352,11 @@ fn try_parallel_rebuild_from_clean_shell(
             let cells_may_need_direct =
                 sheet.styles != *src.base_styles() || !sheet.style_edits.is_empty();
             let mut need_direct = vec![false; n_styles];
-            for &sid in sheet.row_styles.values().chain(sheet.col_styles.values()) {
+            for sid in sheet
+                .row_styles
+                .span_style_ids()
+                .chain(sheet.col_styles.span_style_ids())
+            {
                 let idx = usize::from(sid);
                 if idx < n_styles && direct_xf[idx].is_none() {
                     need_direct[idx] = true;
@@ -7372,7 +7387,11 @@ fn try_parallel_rebuild_from_clean_shell(
                 }
             }
             let mut need_direct = vec![false; n_styles];
-            for &sid in sheet.row_styles.values().chain(sheet.col_styles.values()) {
+            for sid in sheet
+                .row_styles
+                .span_style_ids()
+                .chain(sheet.col_styles.span_style_ids())
+            {
                 let idx = usize::from(sid);
                 if idx < n_styles && direct_xf[idx].is_none() {
                     need_direct[idx] = true;

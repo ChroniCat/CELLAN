@@ -873,8 +873,8 @@ impl Workbook {
                     || prev.summary_right != next.summary_right
                     || prev.symbols != next.symbols;
                 if levels_changed {
-                    sh.row_levels = next.row_levels.iter().copied().collect::<HashMap<_, _>>();
-                    sh.col_levels = next.col_levels.iter().copied().collect::<HashMap<_, _>>();
+                    sh.row_levels = next.row_levels.iter().copied().collect();
+                    sh.col_levels = next.col_levels.iter().copied().collect();
                     sh.layout_dirty = true;
                 }
                 if pr_changed {
@@ -1219,8 +1219,8 @@ impl Workbook {
                     return (false, false);
                 }
                 if prev.row_levels != next.row_levels || prev.col_levels != next.col_levels {
-                    sh.row_levels = next.row_levels.iter().copied().collect::<HashMap<_, _>>();
-                    sh.col_levels = next.col_levels.iter().copied().collect::<HashMap<_, _>>();
+                    sh.row_levels = next.row_levels.iter().copied().collect();
+                    sh.col_levels = next.col_levels.iter().copied().collect();
                     sh.layout_dirty = true;
                 }
                 if prev.summary_below != next.summary_below

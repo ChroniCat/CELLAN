@@ -299,10 +299,10 @@ fn page_span_has_cells_or_styles(sheet: &Sheet, r1: u32, r2: u32, c1: u32, c2: u
     if r1 > r2 || c1 > c2 {
         return false;
     }
-    if !sheet.row_styles.is_empty() && sheet.row_styles.keys().any(|&r| r >= r1 && r <= r2) {
+    if sheet.row_styles.intersects_range(r1, r2) {
         return true;
     }
-    if !sheet.col_styles.is_empty() && sheet.col_styles.keys().any(|&c| c >= c1 && c <= c2) {
+    if sheet.col_styles.intersects_range(c1, c2) {
         return true;
     }
     let p_start = r1 / crate::store::PAGE_ROWS;
