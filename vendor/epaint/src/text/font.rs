@@ -378,14 +378,12 @@ impl FontImpl {
                         |image, glyph_pos| {
                             match pixels {
                                 GlyphPixels::SubpixelRgb(rgb) => {
-                                    for y in 0..rast.height {
-                                        let row_off = y * rast.width;
-                                        for x in 0..rast.width {
-                                            let px = glyph_pos.0 + x;
-                                            let py = glyph_pos.1 + y;
-                                            image.set_subpixel_rgb((px, py), rgb[row_off + x]);
-                                        }
-                                    }
+                                    image.write_subpixel_rgb_rect(
+                                        glyph_pos,
+                                        rast.width,
+                                        rast.height,
+                                        &rgb,
+                                    );
                                 }
                                 GlyphPixels::Grayscale(gray) => {
                                     for y in 0..rast.height {

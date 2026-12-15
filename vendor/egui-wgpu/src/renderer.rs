@@ -647,45 +647,26 @@ impl Renderer {
             depth_or_array_layers: 1,
         };
 
-        let data_color32 = match &image_delta.image {
+        // Cap temporary FontImage -> sRGBA8 conversion scratch at <= 4 MiB per strip upload
+        // while keeping small & partial deltas as a single write_texture call.
+        const FONT_UPLOAD_STRIP_TEXELS: usize = 1024 * 1024;
+
+        match &image_delta.image {
             epaint::ImageData::Color(image) => {
                 assert_eq!(
                     width as usize * height as usize,
                     image.pixels.len(),
                     "Mismatch between texture size and texel count"
                 );
-                Cow::Borrowed(&image.pixels)
             }
             epaint::ImageData::Font(image) => {
                 assert_eq!(
                     width as usize * height as usize,
-                    image.pixels.len(),
+                    image.texel_len(),
                     "Mismatch between texture size and texel count"
                 );
-                profiling::scope!("font -> sRGBA");
-                Cow::Owned(image.srgba_pixels(None).collect::<Vec<epaint::Color32>>())
             }
-        };
-        let data_bytes: &[u8] = bytemuck::cast_slice(data_color32.as_slice());
-
-        let queue_write_data_to_texture = |texture, origin| {
-            profiling::scope!("write_texture");
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data_bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * width),
-                    rows_per_image: Some(height),
-                },
-                size,
-            );
-        };
+        }
 
         // Use same label for all resources associated with this texture id (no point in retyping the type)
         let label_str = format!("egui_texid_{id:?}");
@@ -762,7 +743,87 @@ impl Renderer {
             })
         });
 
-        queue_write_data_to_texture(&texture, origin);
+        match &image_delta.image {
+            epaint::ImageData::Color(image) => {
+                let data_bytes: &[u8] = bytemuck::cast_slice(image.pixels.as_slice());
+                profiling::scope!("write_texture");
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data_bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * width),
+                        rows_per_image: Some(height),
+                    },
+                    size,
+                );
+            }
+            epaint::ImageData::Font(image) => {
+                let w = width as usize;
+                let h = height as usize;
+                if h == 0 {
+                    profiling::scope!("write_texture");
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &[],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(4 * width),
+                            rows_per_image: Some(0),
+                        },
+                        size,
+                    );
+                } else {
+                    let strip_rows = (FONT_UPLOAD_STRIP_TEXELS / w.max(1)).max(1).min(h);
+                    let mut scratch = Vec::new();
+                    for y0 in (0..h).step_by(strip_rows) {
+                        let y1 = (y0 + strip_rows).min(h);
+                        let chunk_h = (y1 - y0) as u32;
+                        {
+                            profiling::scope!("font -> sRGBA");
+                            image.write_srgba_rows(y0..y1, None, &mut scratch);
+                        }
+                        let data_bytes: &[u8] = bytemuck::cast_slice(scratch.as_slice());
+                        {
+                            profiling::scope!("write_texture");
+                            queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d {
+                                        x: origin.x,
+                                        y: origin.y + y0 as u32,
+                                        z: origin.z,
+                                    },
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                data_bytes,
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(4 * width),
+                                    rows_per_image: Some(chunk_h),
+                                },
+                                wgpu::Extent3d {
+                                    width,
+                                    height: chunk_h,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
         self.textures.insert(
             id,
             Texture {

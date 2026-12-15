@@ -744,21 +744,131 @@ impl Painter {
             egui::ImageData::Font(image) => {
                 assert_eq!(
                     image.width() * image.height(),
-                    image.pixels.len(),
+                    image.texel_len(),
                     "Mismatch between texture size and texel count"
                 );
 
-                let data: Vec<u8> = {
-                    profiling::scope!("font -> sRGBA");
-                    image
-                        .srgba_pixels(None)
-                        .flat_map(|a| a.to_array())
-                        .collect()
-                };
-
-                self.upload_texture_srgb(delta.pos, image.size, delta.options, &data);
+                self.upload_font_texture_srgb(delta.pos, image, delta.options);
             }
         };
+    }
+
+    fn upload_font_texture_srgb(
+        &mut self,
+        pos: Option<[usize; 2]>,
+        image: &egui::FontImage,
+        options: egui::TextureOptions,
+    ) {
+        profiling::function_scope!();
+        // Cap temporary FontImage -> sRGBA8 conversion scratch at <= 4 MiB per strip upload
+        // while keeping small & partial deltas as a single exact-capacity GL upload.
+        const FONT_UPLOAD_STRIP_TEXELS: usize = 1024 * 1024;
+        let [w, h] = image.size;
+        if w * h <= FONT_UPLOAD_STRIP_TEXELS {
+            let mut pixels = Vec::new();
+            {
+                profiling::scope!("font -> sRGBA");
+                image.write_srgba_pixels(None, &mut pixels);
+            }
+            let data: &[u8] = bytemuck::cast_slice(&pixels);
+            self.upload_texture_srgb(pos, image.size, options, data);
+            return;
+        }
+
+        assert!(
+            w <= self.max_texture_side && h <= self.max_texture_side,
+            "Got a texture image of size {}x{}, but the maximum supported texture side is only {}",
+            w,
+            h,
+            self.max_texture_side
+        );
+
+        let (internal_format, src_format) = if self.is_webgl_1 {
+            let format = if self.srgb_textures {
+                glow::SRGB_ALPHA
+            } else {
+                glow::RGBA
+            };
+            (format, format)
+        } else if self.srgb_textures {
+            (glow::SRGB8_ALPHA8, glow::RGBA)
+        } else {
+            (glow::RGBA8, glow::RGBA)
+        };
+
+        unsafe {
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                options.magnification.glow_code(None) as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                options.minification.glow_code(options.mipmap_mode) as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                options.wrap_mode.glow_code() as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                options.wrap_mode.glow_code() as i32,
+            );
+            check_for_gl_error!(&self.gl, "tex_parameter");
+
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+
+            let level = 0;
+            if pos.is_none() {
+                let border = 0;
+                profiling::scope!("gl.tex_image_2d");
+                self.gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    level,
+                    internal_format as _,
+                    w as _,
+                    h as _,
+                    border,
+                    src_format,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                check_for_gl_error!(&self.gl, "tex_image_2d");
+            }
+
+            let [base_x, base_y] = pos.unwrap_or([0, 0]);
+            let strip_rows = (FONT_UPLOAD_STRIP_TEXELS / w.max(1)).max(1).min(h);
+            let mut scratch = Vec::new();
+            for y0 in (0..h).step_by(strip_rows) {
+                let y1 = (y0 + strip_rows).min(h);
+                {
+                    profiling::scope!("font -> sRGBA");
+                    image.write_srgba_rows(y0..y1, None, &mut scratch);
+                }
+                let data: &[u8] = bytemuck::cast_slice(&scratch);
+                profiling::scope!("gl.tex_sub_image_2d");
+                self.gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    level,
+                    base_x as _,
+                    (base_y + y0) as _,
+                    w as _,
+                    (y1 - y0) as _,
+                    src_format,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(data)),
+                );
+                check_for_gl_error!(&self.gl, "tex_sub_image_2d");
+            }
+
+            if options.mipmap_mode.is_some() {
+                self.gl.generate_mipmap(glow::TEXTURE_2D);
+                check_for_gl_error!(&self.gl, "generate_mipmap");
+            }
+        }
     }
 
     fn upload_texture_srgb(
