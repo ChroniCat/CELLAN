@@ -1,16 +1,101 @@
 use super::ansi::position_width;
+use super::text_positions::{ascii_case_find, has_wildcard_bytes, join_replace, slice_cell_text};
 use crate::model::CellText;
 use std::borrow::Cow;
 
 /// DBCS positions are independent of both the LENB encoding and the workbook's
 /// compatibility version. A cut through a two-position character yields a space.
-pub(super) struct ByteText<'a> {
+pub(super) struct ByteText<'a>(ByteTextInner<'a>);
+
+enum ByteTextInner<'a> {
+    /// Every ASCII code point has position_width == 1 and cannot split a wide char.
+    Ascii(&'a CellText),
+    Wide(WideByteText<'a>),
+}
+
+struct WideByteText<'a> {
     units: Cow<'a, [u16]>,
     offsets: Vec<usize>,
 }
 
 impl<'a> ByteText<'a> {
     pub fn new(text: &'a CellText) -> Self {
+        if text.is_ascii() {
+            Self(ByteTextInner::Ascii(text))
+        } else {
+            Self(ByteTextInner::Wide(WideByteText::new(text)))
+        }
+    }
+
+    pub fn edge(&self, count: usize, right: bool) -> CellText {
+        match &self.0 {
+            ByteTextInner::Ascii(text) => {
+                let len = text.len();
+                if count >= len {
+                    return slice_cell_text(text, 0, len);
+                }
+                if right {
+                    slice_cell_text(text, len - count, len)
+                } else {
+                    slice_cell_text(text, 0, count)
+                }
+            }
+            ByteTextInner::Wide(wide) => wide.edge(count, right),
+        }
+    }
+
+    pub fn slice(&self, start: usize, count: usize) -> CellText {
+        match &self.0 {
+            ByteTextInner::Ascii(text) => {
+                if count == 0 || start >= text.len() {
+                    return CellText::default();
+                }
+                let end = start.saturating_add(count).min(text.len());
+                slice_cell_text(text, start, end)
+            }
+            ByteTextInner::Wide(wide) => wide.slice(start, count),
+        }
+    }
+
+    pub fn replace(&self, at: usize, count: usize, replacement: &CellText) -> CellText {
+        match &self.0 {
+            ByteTextInner::Ascii(text) => {
+                if replacement.unpaired_units().is_none() {
+                    let start = at.min(text.len());
+                    let end = start.saturating_add(count).min(text.len());
+                    return join_replace(text, start, end, replacement);
+                }
+                WideByteText::new(text).replace(at, count, replacement)
+            }
+            ByteTextInner::Wide(wide) => wide.replace(at, count, replacement),
+        }
+    }
+
+    pub fn find(&self, needle: &CellText, start: usize, wildcard: bool) -> Option<usize> {
+        match &self.0 {
+            ByteTextInner::Ascii(text) => {
+                if needle.is_ascii() {
+                    let i = start.min(text.len());
+                    if needle.is_empty() {
+                        return (!wildcard || i < text.len()).then_some(i);
+                    }
+                    if !wildcard {
+                        return text.as_ref()[i..].find(needle.as_ref()).map(|j| i + j);
+                    }
+                    if !has_wildcard_bytes(needle.as_bytes()) {
+                        return ascii_case_find(&text.as_bytes()[i..], needle.as_bytes())
+                            .map(|j| i + j);
+                    }
+                }
+                WideByteText::new(text).find(needle, start, wildcard)
+            }
+            ByteTextInner::Wide(wide) => wide.find(needle, start, wildcard),
+        }
+    }
+}
+
+impl<'a> WideByteText<'a> {
+    fn new(text: &'a CellText) -> Self {
         let units = text.utf16();
         let mut offsets = Vec::with_capacity(units.len() + 1);
         offsets.push(0);
@@ -22,13 +107,13 @@ impl<'a> ByteText<'a> {
         Self { units, offsets }
     }
 
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         *self.offsets.last().unwrap()
     }
 
     /// The legacy byte budget determines a UTF-16 unit count first. LEFTB and
     /// RIGHTB then take that many *whole characters*, just like LEFT and RIGHT.
-    pub fn edge(&self, count: usize, right: bool) -> CellText {
+    fn edge(&self, count: usize, right: bool) -> CellText {
         if count >= self.len() {
             return CellText::from_utf16(self.units.to_vec());
         }
@@ -62,7 +147,7 @@ impl<'a> ByteText<'a> {
         CellText::from_utf16(out)
     }
 
-    pub fn slice(&self, start: usize, count: usize) -> CellText {
+    fn slice(&self, start: usize, count: usize) -> CellText {
         let i = self.offsets.partition_point(|&offset| offset < start);
         if i == self.offsets.len() {
             return CellText::default();
@@ -84,7 +169,7 @@ impl<'a> ByteText<'a> {
         CellText::from_utf16(result)
     }
 
-    pub fn replace(&self, at: usize, count: usize, replacement: &CellText) -> CellText {
+    fn replace(&self, at: usize, count: usize, replacement: &CellText) -> CellText {
         let i = self.offsets.partition_point(|&p| p < at);
         if i >= self.units.len() {
             let mut out = self.units.to_vec();
@@ -103,7 +188,7 @@ impl<'a> ByteText<'a> {
         CellText::from_utf16(out)
     }
 
-    pub fn find(&self, needle: &CellText, start: usize, wildcard: bool) -> Option<usize> {
+    fn find(&self, needle: &CellText, start: usize, wildcard: bool) -> Option<usize> {
         let i = self
             .offsets
             .partition_point(|&p| p < start)
