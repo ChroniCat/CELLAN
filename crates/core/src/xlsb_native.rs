@@ -7,10 +7,31 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::{Read, Write},
+    io::{BufReader, Read, Seek, Write},
     ops::Range,
     path::Path,
 };
+
+pub(super) fn read_and_digest(path: &Path) -> Result<(Vec<u8>, [u8; 32])> {
+    let mut file = File::open(path)?;
+    let cap = file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    Ok((bytes, h.finalize().into()))
+}
 
 pub(crate) fn digest(path: &Path) -> Result<[u8; 32]> {
     let mut file = File::open(path)?;
@@ -218,17 +239,136 @@ impl Shared {
     }
 }
 
-fn read(zip: &mut zip::ZipArchive<File>, part: &str) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    zip.by_name(part)?.read_to_end(&mut data)?;
+fn read<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, part: &str) -> Result<Vec<u8>> {
+    let mut entry = zip.by_name(part)?;
+    let cap = usize::try_from(entry.size()).unwrap_or(0).min(64 * 1024 * 1024);
+    let mut data = Vec::with_capacity(cap);
+    entry.read_to_end(&mut data)?;
     Ok(data)
 }
 
-pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 32]> {
+#[inline]
+fn same_verified_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y || (x.is_nan() && y.is_nan()),
+        _ => a == b,
+    }
+}
+
+/// Targeted post-write read-back verification for a staged `.xlsb` package.
+/// Validates ZIP structural integrity, `xl/workbook.bin` metadata/calcPr, any replaced
+/// `xl/sharedStrings.bin`, and every patched worksheet part via 64 KiB buffered streaming
+/// reads — without decompressing untouched sheets or running a full `load_xlsb(staged)`.
+fn verify_staged_patches(
+    staged: &Path,
+    expected_entry_count: usize,
+    changed_input: bool,
+    sst_replaced: bool,
+    patched_sheets: &[(usize, String, HashMap<(u32, u32), crate::Cell>)],
+    wb: &Workbook,
+) -> Result<()> {
+    let mut staged_zip = zip::ZipArchive::new(BufReader::with_capacity(
+        format::STREAM_BUF_CAP,
+        File::open(staged)?,
+    ))?;
     ensure!(
-        wb.xlsb_source == Some(digest(source)?),
-        "来源已被其他进程修改"
+        staged_zip.len() == expected_entry_count,
+        "重读 XLSB 压缩包条目数校验失败"
     );
+    let meta = format::read_book_meta(&mut staged_zip)?;
+    ensure!(
+        meta.sheets.len() == wb.sheets.len(),
+        "重读 XLSB 工作表数量校验失败"
+    );
+    if changed_input {
+        let mut calc_reset_ok = false;
+        format::records(staged_zip.by_name("xl/workbook.bin")?, |id, b| {
+            if id == 0x9d && b.len() >= 4 && b[..4] == [0, 0, 0, 0] {
+                calc_reset_ok = true;
+            }
+        })?;
+        ensure!(calc_reset_ok, "重读 XLSB 计算配置校验失败");
+    }
+    let need_sst = sst_replaced
+        || patched_sheets.iter().any(|(_, _, edits)| {
+            edits.values().any(|c| matches!(c.value, Value::Text(_)))
+        });
+    let staged_sst = if need_sst {
+        format::read_shared_strings(&mut staged_zip, meta.sst_part.as_deref(), true)?
+    } else {
+        Vec::new()
+    };
+    for (sheet_idx, part, expected_edits) in patched_sheets {
+        let expected_sheet = &wb.sheets[*sheet_idx];
+        let mut remaining = expected_edits.clone();
+        let mut seen_cells = 0usize;
+        let mut mismatch = false;
+        let mut row = u32::MAX;
+        format::records(staged_zip.by_name(part)?, |id, b| match id {
+            0 if b.len() >= 4 => {
+                let next_row = word(b, 0);
+                row = if next_row < 1_048_576 {
+                    next_row
+                } else {
+                    u32::MAX
+                };
+            }
+            0x0092 => {
+                row = u32::MAX;
+            }
+            0x0002..=0x000b if row < 1_048_576 && b.len() >= 8 => {
+                let col = word(b, 0);
+                if col >= 16_384 {
+                    return;
+                }
+                if id == 0x0007 && !need_sst {
+                    if b.len() < 12 || !matches!(expected_sheet.value(row, col), Value::Text(_)) {
+                        mismatch = true;
+                    }
+                    seen_cells += 1;
+                    return;
+                }
+                let Some(actual_val) = format::decode_cell_value(id, b, &staged_sst) else {
+                    mismatch = true;
+                    return;
+                };
+                if actual_val.is_empty() {
+                    return;
+                }
+                seen_cells += 1;
+                if let Some(expected_cell) = remaining.remove(&(row, col)) {
+                    if !same_verified_value(&actual_val, &expected_cell.value) {
+                        mismatch = true;
+                    }
+                } else {
+                    let expected_val = expected_sheet.value(row, col);
+                    if !same_verified_value(&actual_val, &expected_val) {
+                        mismatch = true;
+                    }
+                }
+            }
+            _ => {}
+        })?;
+        ensure!(
+            !mismatch && remaining.is_empty() && seen_cells == expected_sheet.len(),
+            "重读 XLSB 单元格校验失败"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 32]> {
+    stage_with_meta(source, staged, wb).map(|(digest, _)| digest)
+}
+
+pub(crate) fn stage_with_meta(
+    source: &Path,
+    staged: &Path,
+    wb: &Workbook,
+) -> Result<([u8; 32], u64)> {
+    let source_digest = digest(source)?;
+    ensure!(wb.xlsb_source == Some(source_digest), "来源已被其他进程修改");
     ensure!(
         wb.encryption.is_none()
             && wb.protection.is_none()
@@ -245,42 +385,62 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             && !wb.audit.strip_on_save,
         "工作簿含数值、布尔值与文本之外的待写入更改"
     );
-    let mut zip = zip::ZipArchive::new(File::open(source)?)?;
-    crate::office_compat::ensure_unsigned_package(source)?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(
+        format::STREAM_BUF_CAP,
+        File::open(source)?,
+    ))?;
+    ensure!(
+        !crate::document_sign::signed_opc(&mut zip)?,
+        "工作簿含整份文档数字签名，请打开原件并使用「保存并重新签名」选择本人的证书"
+    );
     ensure!(
         zip.index_for_name(crate::audit::AUDIT_CUSTOM_XML_PART)
             .is_none(),
         "包含防篡改审计链的工作簿需在可签署审计记录的格式中编辑"
     );
-    let (base, diag) = load_xlsb(source, wb.has_vba, None)?;
-    ensure!(
-        diag.problems
+
+    // Use the cached CoW baseline snapshot when its digest matches `source_digest`,
+    // avoiding a full `load_xlsb(source)` reload on every native `.xlsb` save.
+    let fallback_base;
+    let baseline: &crate::model::XlsbBaseline = if let Some(cached) = wb
+        .xlsb_baseline
+        .as_deref()
+        .filter(|b| b.digest == source_digest)
+    {
+        cached
+    } else {
+        let (base, diag) = load_xlsb(source, wb.has_vba, None)?;
+        let diag_clean = diag
+            .problems
             .iter()
-            .all(|p| p.what == "XLSB 兼容导入" || p.what == "单元格样式"),
-        "存在未能完整读取的工作表"
-    );
+            .all(|p| p.what == "XLSB 兼容导入" || p.what == "单元格样式");
+        fallback_base = crate::model::XlsbBaseline::capture(&base, source_digest, diag_clean);
+        &fallback_base
+    };
+    ensure!(baseline.diag_clean, "存在未能完整读取的工作表");
     ensure!(
-        base.sheets.len() == wb.sheets.len()
-            && base.names == wb.names
-            && base.sources == wb.sources
-            && base.links == wb.links
-            && base.pivots == wb.pivots
-            && base.external_pivots == wb.external_pivots
-            && base.date_system == wb.date_system
-            && base.compatibility_version == wb.compatibility_version
-            && base.calc_manual == wb.calc_manual
-            && base.calc_iterate == wb.calc_iterate
-            && base.calc_max_iterations == wb.calc_max_iterations
-            && base.calc_max_change == wb.calc_max_change,
+        baseline.sheets.len() == wb.sheets.len()
+            && baseline.names == wb.names
+            && baseline.sources == wb.sources
+            && baseline.links == wb.links
+            && baseline.pivots == wb.pivots
+            && baseline.external_pivots == wb.external_pivots
+            && baseline.date_system == wb.date_system
+            && baseline.compatibility_version == wb.compatibility_version
+            && baseline.calc_manual == wb.calc_manual
+            && baseline.calc_iterate == wb.calc_iterate
+            && baseline.calc_max_iterations == wb.calc_max_iterations
+            && baseline.calc_max_change == wb.calc_max_change,
         "工作表或计算配置发生改变"
     );
-    let (sheets, _, _, _) = format::parts(&mut zip)?;
     let mut replaced = HashMap::new();
 
-    // First validate workbook.bin protection & calc mode (tiny part) and collect
-    // per-sheet diffs in memory so unmodified sheets are never decompressed when
+    // First validate workbook.bin protection & calc mode (tiny part) and resolve
+    // worksheet parts from the same in-memory workbook.bin buffer so workbook.bin
+    // is decompressed only once and unmodified sheets are never decompressed when
     // no text cells changed.
     let mut book = read(&mut zip, "xl/workbook.bin")?;
+    let sheets = format::sheet_parts_from_book(&mut zip, &book)?;
     let mut pos = 0;
     let mut calc = None;
     while let Some((id, r)) = next(&book, &mut pos)? {
@@ -297,17 +457,21 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         }
     }
 
-    let mut per_sheet_changes: Vec<(String, HashMap<(u32, u32), crate::Cell>)> = Vec::new();
+    let mut per_sheet_changes: Vec<(usize, String, HashMap<(u32, u32), crate::Cell>)> = Vec::new();
     let mut has_text_edits = false;
-    for (before, after) in base.sheets.iter().zip(&wb.sheets) {
+    for (sheet_idx, (before, after)) in baseline.sheets.iter().zip(&wb.sheets).enumerate() {
         ensure!(
             super::super::biff8::same_sheet_metadata(before, after) && after.protection.is_none(),
             "表名、格式、对象或版式有更改"
         );
         ensure!(before.len() == after.len(), "尚不支持插入或删除单元格");
+        if before.cell_version() == after.cell_version() {
+            continue;
+        }
         let mut changes = HashMap::new();
-        for (p, c) in after.iter() {
+        for p in after.cells().changed_keys(before.cells()) {
             let old = before.get(p.row, p.col).context("只能写回原有单元格")?;
+            let c = after.get(p.row, p.col).context("只能写回原有单元格")?;
             ensure!(c.formula == old.formula, "尚不支持重写 XLSB 公式");
             if c.value != old.value {
                 if c.formula.is_none() && matches!(c.value, Value::Text(_)) {
@@ -318,7 +482,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         }
         if !changes.is_empty() {
             let part = sheets.get(&after.name).context("缺少工作表关系")?.clone();
-            per_sheet_changes.push((part, changes));
+            per_sheet_changes.push((sheet_idx, part, changes));
         }
     }
 
@@ -352,7 +516,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         }
         // Reserve all original strings requested by edits up front, independent of
         // iteration order (including swaps). Never rewrite a reserved item's text.
-        for (_, changes) in &per_sheet_changes {
+        for (_, _, changes) in &per_sheet_changes {
             for cell in changes.values() {
                 if let Value::Text(text) = &cell.value
                     && let Some(&id) = originals.get(text.as_ref())
@@ -366,7 +530,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         if !sst.is_empty() {
             let modified_parts: HashSet<&str> = per_sheet_changes
                 .iter()
-                .map(|(part, _)| part.as_str())
+                .map(|(_, part, _)| part.as_str())
                 .collect();
             for part in sheets.values() {
                 let source = read(&mut zip, part)?;
@@ -393,7 +557,10 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     }
 
     let mut changed_input = false;
-    for (part, mut changes) in per_sheet_changes {
+    let mut patched_for_verify: Vec<(usize, String, HashMap<(u32, u32), crate::Cell>)> =
+        Vec::with_capacity(per_sheet_changes.len());
+    for (sheet_idx, part, mut changes) in per_sheet_changes {
+        let expected_edits = changes.clone();
         let mut data = match decompressed_modified.remove(&part) {
             Some(buf) => buf,
             None => read(&mut zip, &part)?,
@@ -446,6 +613,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             }
         }
         ensure!(changes.is_empty(), "现有单元格没有匹配的 BIFF12 记录");
+        patched_for_verify.push((sheet_idx, part.clone(), expected_edits));
         replaced.insert(part, data);
     }
     if changed_input {
@@ -454,7 +622,8 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         book[calc.start..calc.start + 4].fill(0);
         replaced.insert("xl/workbook.bin".into(), book);
     }
-    if !shared.edits.is_empty() || !shared.added.is_empty() {
+    let sst_replaced = !shared.edits.is_empty() || !shared.added.is_empty();
+    if sst_replaced {
         ensure!(refs_counted, "共享字符串可能被其他部件引用");
         ensure!(
             !zip.file_names()
@@ -465,9 +634,26 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         replaced.insert("xl/sharedStrings.bin".into(), sst);
     }
     if replaced.is_empty() {
-        std::fs::copy(source, staged)?;
-        return digest(staged);
+        let mut src = File::open(source)?;
+        let mut dst = File::create(staged)?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut len = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+            h.update(&buf[..n]);
+            len += n as u64;
+        }
+        dst.sync_all()?;
+        let staged_digest: [u8; 32] = h.finalize().into();
+        ensure!(staged_digest == source_digest, "来源已被其他进程修改");
+        return Ok((staged_digest, len));
     }
+    let expected_entry_count = zip.len();
     let mut out = zip::ZipWriter::new(std::io::BufWriter::with_capacity(
         256 * 1024,
         File::create(staged)?,
@@ -477,7 +663,7 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     // without defining any new application metadata in it.
     #[allow(deprecated)]
     out.set_raw_zip64_comment(zip.zip64_comment().map(Into::into))?;
-    for i in 0..zip.len() {
+    for i in 0..expected_entry_count {
         let f = zip.by_index(i)?;
         if let Some(bytes) = replaced.remove(f.name()) {
             let opts = f.options();
@@ -493,17 +679,18 @@ pub(crate) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         .into_inner()
         .map_err(|e| anyhow::Error::from(e.into_error()))?;
     file.sync_all()?;
-    let (verified, _) = load_xlsb(staged, wb.has_vba, None)?;
-    for (expected, actual) in wb.sheets.iter().zip(&verified.sheets) {
-        ensure!(
-            actual.len() == expected.len()
-                && expected
-                    .iter()
-                    .all(|(p, c)| actual.get(p.row, p.col).as_deref() == Some(&*c)),
-            "重读 XLSB 单元格校验失败"
-        );
-    }
-    digest(staged)
+    let staged_len = file.metadata()?.len();
+    drop(file);
+    verify_staged_patches(
+        staged,
+        expected_entry_count,
+        changed_input,
+        sst_replaced,
+        &patched_for_verify,
+        wb,
+    )?;
+    let staged_digest = digest(staged)?;
+    Ok((staged_digest, staged_len))
 }
 
 #[cfg(test)]
@@ -610,5 +797,202 @@ mod tests {
             let (re_bool, _) = load_xlsb(&out_bool, false, None).unwrap();
             assert_eq!(re_bool.sheets[si].value(r, c), Value::Bool(next_b));
         }
+    }
+
+    #[test]
+    fn xlsb_native_save_cached_baseline_consecutive_saves_and_fallback() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached_roundtrip.xlsb");
+        std::fs::copy(&fixture, &path).unwrap();
+
+        let (mut wb, _) = load_xlsb(&path, false, None).unwrap();
+        assert!(wb.xlsb_baseline.is_some());
+        assert_eq!(
+            wb.xlsb_baseline.as_ref().unwrap().digest,
+            wb.xlsb_source.unwrap()
+        );
+
+        // Find an editable numeric cell and an editable plain text cell.
+        let mut num_pos = None;
+        let mut text_pos = None;
+        for (si, sh) in wb.sheets.iter().enumerate() {
+            for (pos, cell) in sh.iter() {
+                if cell.formula.is_some() {
+                    continue;
+                }
+                if num_pos.is_none() && matches!(cell.value, Value::Number(_)) {
+                    num_pos = Some((si, pos.row, pos.col));
+                }
+                if text_pos.is_none() && matches!(cell.value, Value::Text(_)) {
+                    text_pos = Some((si, pos.row, pos.col));
+                }
+            }
+        }
+        let (nsi, nr, nc) = num_pos.expect("numeric cell in real.xlsb");
+        let (tsi, tr, tc) = text_pos.expect("text cell in real.xlsb");
+
+        // Consecutive Save #1 via cached CoW baseline.
+        wb.sheets[nsi].set(
+            nr,
+            nc,
+            crate::Cell {
+                value: Value::Number(11.5),
+                formula: None,
+            },
+        );
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.apply_to(&mut wb);
+        let d1 = digest(&path).unwrap();
+        assert_eq!(wb.xlsb_source, Some(d1));
+        assert_eq!(wb.xlsb_baseline.as_ref().unwrap().digest, d1);
+
+        // Consecutive Save #2 (hits refreshed CoW baseline without reloading source).
+        wb.sheets[nsi].set(
+            nr,
+            nc,
+            crate::Cell {
+                value: Value::Number(22.75),
+                formula: None,
+            },
+        );
+        wb.sheets[tsi].set(
+            tr,
+            tc,
+            crate::Cell {
+                value: Value::Text("Consecutive-Save-2".into()),
+                formula: None,
+            },
+        );
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r2.apply_to(&mut wb);
+        let d2 = digest(&path).unwrap();
+        assert_eq!(wb.xlsb_source, Some(d2));
+        assert_eq!(wb.xlsb_baseline.as_ref().unwrap().digest, d2);
+
+        // Save #3 with baseline explicitly cleared -> falls back cleanly to load_xlsb(source)
+        // and repopulates baseline via SaveReceipt.
+        wb.xlsb_baseline = None;
+        wb.sheets[nsi].set(
+            nr,
+            nc,
+            crate::Cell {
+                value: Value::Number(33.25),
+                formula: None,
+            },
+        );
+        let r3 = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        r3.apply_to(&mut wb);
+        let d3 = digest(&path).unwrap();
+        assert_eq!(wb.xlsb_source, Some(d3));
+        assert_eq!(wb.xlsb_baseline.as_ref().unwrap().digest, d3);
+
+        let (reloaded, _) = load_xlsb(&path, false, None).unwrap();
+        assert_eq!(reloaded.sheets[nsi].value(nr, nc), Value::Number(33.25));
+        assert_eq!(
+            reloaded.sheets[tsi].value(tr, tc),
+            Value::Text("Consecutive-Save-2".into())
+        );
+
+        // External source modification must still be rejected even with cached baseline present.
+        crate::patch::append_entry(&path, "vendor/external.txt", b"changed-externally").unwrap();
+        let err = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("其他进程修改")
+                || format!("{err:#}").contains("原文件"),
+            "unexpected error: {err:#}"
+        );
+
+        // Save As .xlsx clears both xlsb_source and xlsb_baseline (M9).
+        let xlsx_copy = dir.path().join("converted.xlsx");
+        let rx = crate::xlsx::save_atomic_with_receipt(&xlsx_copy, &wb).unwrap();
+        rx.apply_to(&mut wb);
+        assert!(wb.xlsb_source.is_none());
+        assert!(wb.xlsb_baseline.is_none());
+    }
+
+    #[test]
+    fn xlsb_native_verify_staged_patches_catches_corruption() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged.xlsb");
+
+        let (mut wb, _) = load_xlsb(&fixture, false, None).unwrap();
+        let (si, nr, nc) = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .find_map(|(si, sh)| {
+                sh.iter().find_map(|(p, c)| {
+                    (c.formula.is_none() && matches!(c.value, Value::Number(_)))
+                        .then_some((si, p.row, p.col))
+                })
+            })
+            .expect("numeric cell in real.xlsb");
+        let edited_cell = crate::Cell {
+            value: Value::Number(99.5),
+            formula: None,
+        };
+        wb.sheets[si].set(nr, nc, edited_cell.clone());
+        let (digest_ok, staged_len) = stage_with_meta(&fixture, &staged, &wb).unwrap();
+        assert_eq!(digest_ok, digest(&staged).unwrap());
+        assert_eq!(staged_len, std::fs::metadata(&staged).unwrap().len());
+
+        let zip_len = zip::ZipArchive::new(File::open(&staged).unwrap())
+            .unwrap()
+            .len();
+        let mut edits = HashMap::new();
+        edits.insert((nr, nc), edited_cell);
+        let patched = vec![(si, "xl/worksheets/sheet1.bin".to_string(), edits)];
+
+        // Clean staged package passes targeted verification.
+        verify_staged_patches(&staged, zip_len, true, false, &patched, &wb).unwrap();
+
+        // 1. Corrupting the patched cell value in sheet1.bin must fail verification.
+        let bad_cell = dir.path().join("bad_cell.xlsb");
+        std::fs::copy(&staged, &bad_cell).unwrap();
+        let mut sheet_bytes = crate::fixups::read_part_file(&bad_cell, "xl/worksheets/sheet1.bin").unwrap();
+        let mut pos = 0;
+        let mut row = u32::MAX;
+        let mut flipped = false;
+        while let Some((id, r)) = next(&sheet_bytes, &mut pos).unwrap() {
+            if id == 0 {
+                row = word(&sheet_bytes[r.clone()], 0);
+            } else if matches!(id, 2 | 5) && row == nr && word(&sheet_bytes[r.clone()], 0) == nc {
+                sheet_bytes[r.start + 8] ^= 0xff;
+                flipped = true;
+                break;
+            }
+        }
+        assert!(flipped);
+        crate::patch::append_entry(&bad_cell, "xl/worksheets/sheet1.bin", &sheet_bytes).unwrap();
+        let err = verify_staged_patches(&bad_cell, zip_len, true, false, &patched, &wb).unwrap_err();
+        assert!(format!("{err:#}").contains("重读 XLSB 单元格校验失败"), "{err:#}");
+
+        // 2. Corrupting xl/workbook.bin BrtCalcProp recalc ID must fail verification.
+        let bad_calc = dir.path().join("bad_calc.xlsb");
+        std::fs::copy(&staged, &bad_calc).unwrap();
+        let mut book_bytes = crate::fixups::read_part_file(&bad_calc, "xl/workbook.bin").unwrap();
+        let mut pos = 0;
+        let mut set_nonzero = false;
+        while let Some((id, r)) = next(&book_bytes, &mut pos).unwrap() {
+            if id == 0x9d && r.len() >= 4 {
+                book_bytes[r.start] = 1;
+                set_nonzero = true;
+                break;
+            }
+        }
+        assert!(set_nonzero);
+        crate::patch::append_entry(&bad_calc, "xl/workbook.bin", &book_bytes).unwrap();
+        let err = verify_staged_patches(&bad_calc, zip_len, true, false, &patched, &wb).unwrap_err();
+        assert!(format!("{err:#}").contains("重读 XLSB 计算配置校验失败"), "{err:#}");
+
+        // 3. Truncating the staged ZIP file must fail verification.
+        let truncated = dir.path().join("truncated.xlsb");
+        let raw = std::fs::read(&staged).unwrap();
+        std::fs::write(&truncated, &raw[..raw.len() / 2]).unwrap();
+        assert!(verify_staged_patches(&truncated, zip_len, true, false, &patched, &wb).is_err());
     }
 }

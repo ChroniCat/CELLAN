@@ -3524,6 +3524,49 @@ pub fn rebase_pivot_shifts(
     }
 }
 
+/// CoW baseline snapshot of an imported `.xlsb` workbook, keyed by `digest` (matching
+/// `Workbook::xlsb_source`). Uses `Sheet`'s CoW `Arc` cell and style pages so unmodified
+/// cells share storage with the live `Workbook`, avoiding a full `load_xlsb(source)` reload
+/// on every native `.xlsb` save.
+#[derive(Clone, Debug)]
+pub struct XlsbBaseline {
+    pub digest: [u8; 32],
+    pub diag_clean: bool,
+    pub sheets: Vec<Sheet>,
+    pub names: Vec<(String, Option<usize>, String)>,
+    pub sources: Vec<crate::external::Source>,
+    pub links: Vec<crate::xlinks::ExternalBook>,
+    pub pivots: Vec<crate::pivot_engine::PivotTableModel>,
+    pub external_pivots: Vec<crate::pivot_parse::external::ExternalPivot>,
+    pub date_system: DateSystem,
+    pub compatibility_version: u32,
+    pub calc_manual: bool,
+    pub calc_iterate: bool,
+    pub calc_max_iterations: u32,
+    pub calc_max_change: f64,
+}
+
+impl XlsbBaseline {
+    pub(crate) fn capture(wb: &Workbook, digest: [u8; 32], diag_clean: bool) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            digest,
+            diag_clean,
+            sheets: wb.sheets.clone(),
+            names: wb.names.clone(),
+            sources: wb.sources.clone(),
+            links: wb.links.clone(),
+            pivots: wb.pivots.clone(),
+            external_pivots: wb.external_pivots.clone(),
+            date_system: wb.date_system,
+            compatibility_version: wb.compatibility_version,
+            calc_manual: wb.calc_manual,
+            calc_iterate: wb.calc_iterate,
+            calc_max_iterations: wb.calc_max_iterations,
+            calc_max_change: wb.calc_max_change,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Workbook {
     pub cell_images: crate::cell_images::Assets,
@@ -3597,6 +3640,8 @@ pub struct Workbook {
     pub(crate) package_revision: PackageRevision,
     /// Digest of the XLSB package this open document was imported from.
     pub xlsb_source: Option<[u8;32]>,
+    /// Cached CoW baseline snapshot paired with `xlsb_source` for fast in-place XLSB saves.
+    pub(crate) xlsb_baseline: Option<std::sync::Arc<XlsbBaseline>>,
     /// Exact source accepted for lossless, fixed-size BIFF8 cell edits.
     pub biff8_source: Option<[u8;32]>,
     /// Whole-row structural operations accumulated since the active `biff8_source` baseline.
@@ -3682,6 +3727,7 @@ impl Workbook {
             encryption: None,
             source_encryption: None,
             xlsb_source: None,
+            xlsb_baseline: None,
             package_revision: Default::default(),
             biff8_source: None,
             biff8_row_ops: Vec::new(),
