@@ -482,6 +482,7 @@ impl SheetApp {
             other => other,
         };
         let is_sheet_tab = matches!(intent, TxIntent::SheetTab(_));
+        let is_data_table = matches!(intent, TxIntent::DataTable { .. });
         let is_cell_shift = matches!(
             intent,
             TxIntent::Transform(CoordTransform::AxisShift { band: Some(_), .. })
@@ -524,7 +525,7 @@ impl SheetApp {
             commit,
             LocalCommitOptions {
                 defer_recalc: false,
-                broadcast_collab: false,
+                broadcast_collab: is_data_table,
                 prev_active_id,
                 structural_recalc,
                 record_empty_structural_revision: is_cell_shift,
@@ -963,6 +964,80 @@ impl SheetApp {
             SheetMetaKind::LegacyArrays { before, after },
             was_shared_only,
         )
+    }
+
+    /// Atomically commit pre-evaluated Data Table cells and legacy array registration as one
+    /// single undoable `TxIntent::DataTable` transaction, preflighting both cell write access
+    /// and collaborative `LegacyArrays` metadata admission before mutating any state.
+    pub(crate) fn execute_data_table_tx(
+        &mut self,
+        sheet: usize,
+        out_rect: (u32, u32, u32, u32),
+        cells: Vec<((u32, u32), sheetcore::model::Cell)>,
+        label: &str,
+    ) -> Result<bool, String> {
+        let (or1, oc1, or2, oc2) = out_rect;
+        let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
+        if !self.write_preflight(&out_keys, label) {
+            return Err(self.status.clone());
+        }
+        let before_arrays = self
+            .wb
+            .capture_legacy_arrays_canonical(sheet)
+            .ok_or_else(|| "目标工作表不存在".to_string())?;
+        let mut after_arrays = before_arrays.clone();
+        let anchor = sheetcore::model::CellRef::new(or1, oc1);
+        after_arrays.retain(|(a, _)| *a != anchor);
+        after_arrays.push((anchor, out_rect));
+        after_arrays.sort_unstable_by_key(|&(a, rect)| (a.row, a.col, rect));
+        if before_arrays != after_arrays {
+            let kind = SheetMetaKind::LegacyArrays {
+                before: before_arrays.clone(),
+                after: after_arrays,
+            };
+            if let Some(net) = self.net.as_ref() {
+                if self.doc.collab.room_lost
+                    || !net.is_live()
+                    || (!net.hosting && !self.doc.collab.joined_doc)
+                {
+                    let msg = "协作连接尚未就绪或已中断，暂无法同步模拟运算表".to_string();
+                    self.set_status_warn(msg.clone());
+                    return Err(msg);
+                }
+                if !net.supports_peer_eq_meta() {
+                    let msg = "当前协作房间存在旧版客户端，暂不支持实时同步模拟运算表，请升级客户端后再试"
+                        .to_string();
+                    self.set_status_warn(msg.clone());
+                    return Err(msg);
+                }
+                if !net.can_send_peer_eq_meta(sheet, &kind) {
+                    let msg = "模拟运算表数组区域超出协作同步单帧限制或连接不可用，已取消修改"
+                        .to_string();
+                    self.set_status_warn(msg.clone());
+                    return Err(msg);
+                }
+            }
+            if let Err(err) = self.wb.sheet_meta_admission(sheet, &kind) {
+                self.set_status_warn(err);
+                return Err(err.to_owned());
+            }
+        }
+        let was_shared_only = self.only_shared_cell_edits();
+        let intent = TxIntent::DataTable {
+            sheet,
+            out_rect,
+            cells,
+        };
+        match self.execute_local_tx(intent, Some(label.to_owned()), (sheet, or1, oc1)) {
+            Ok(_) => {
+                if self.net.is_some() || self.doc.collab.room_lost {
+                    let _ = self.sync_legacy_arrays_meta(sheet, before_arrays, was_shared_only);
+                }
+                Ok(true)
+            }
+            Err(TxError::NoOp) => Ok(false),
+            Err(err) => Err(format!("提交模拟运算表失败：{err:?}")),
+        }
     }
 
     pub(crate) fn external_links_covered_for_collab(&self) -> bool {

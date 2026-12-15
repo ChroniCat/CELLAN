@@ -14276,6 +14276,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.status = "切换文档，已取消未完成的重算".into();
         }
         crate::recalc_sched::cancel_document_recalc(&mut self.doc.calc);
+        self.doc.calc.clear_transient_interactive_jobs();
         self.doc.calc.bg_recalc_concurrent_edits.clear();
         self.doc.calc.bg_recalc_first_dirty = None;
         if !self.doc.calc.pending_dep_updates.is_empty() && !self.flush_pending_dep_updates() {
@@ -16568,24 +16569,17 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     fn apply_tx_effects(&mut self, label: &str, effects: &sheetcore::tx::TxEffects) {
         SheetApp::apply_tx_effects(self, label, effects);
     }
-    fn submit_cell_batch_deferred_tx(
+    fn fresh_deps_for_worker(&mut self) -> Option<std::sync::Arc<sheetcore::formula::deps::Deps>> {
+        crate::recalc_sched::fresh_deps_for_worker(self)
+    }
+    fn execute_data_table_tx(
         &mut self,
-        batch: sheetcore::tx::CellBatchIntent,
+        sheet: usize,
+        out_rect: (u32, u32, u32, u32),
+        cells: Vec<((u32, u32), sheetcore::model::Cell)>,
         label: &str,
-        focus: (usize, u32, u32),
     ) -> Result<bool, String> {
-        match SheetApp::execute_cell_batch_tx_opts(
-            self,
-            batch,
-            Some(label.to_owned()),
-            focus,
-            true,
-            true,
-        ) {
-            Ok(_) => Ok(true),
-            Err(sheetcore::tx::TxError::NoOp) => Ok(false),
-            Err(_) => Err(self.status.clone()),
-        }
+        SheetApp::execute_data_table_tx(self, sheet, out_rect, cells, label)
     }
 }
 

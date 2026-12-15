@@ -3077,8 +3077,106 @@ impl TxAction {
             TxDelta::SparseShift { .. }
             | TxDelta::RoomPatch { .. }
             | TxDelta::Meta(_)
-            | TxDelta::CellBatch { .. } => None,
+            | TxDelta::CellBatch { .. }
+            | TxDelta::DataTable { .. } => None,
         }
+    }
+
+    pub(crate) fn apply_data_table(
+        &mut self,
+        sheets: &mut [Sheet],
+        redo: bool,
+        guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> Option<(Applied, bool, Option<(usize, crate::sync::SheetMetaKind)>)> {
+        let crate::tx::TxDelta::DataTable {
+            sheet,
+            sheet_id,
+            deltas,
+            arrays,
+        } = &mut self.delta
+        else {
+            return None;
+        };
+        let si = *sheet;
+        let expected_id = *sheet_id;
+        if sheets.get(si).is_none_or(|sh| sh.identity != expected_id) {
+            return None;
+        }
+        let mut touched = Vec::with_capacity(deltas.len());
+        let mut style_changes = Vec::new();
+        let mut excluded = std::collections::HashSet::new();
+        if redo {
+            for (i, d) in deltas.iter().enumerate() {
+                let Some(sh) = sheets.get_mut(d.sheet) else {
+                    excluded.insert(i);
+                    continue;
+                };
+                if sh.identity != expected_id || !d.can_replay(sh, true, guard) {
+                    excluded.insert(i);
+                    continue;
+                }
+                d.replay(sh, true, &mut style_changes);
+                touched.push((d.sheet, d.row, d.col));
+            }
+        } else {
+            for (i, d) in deltas.iter().enumerate().rev() {
+                let Some(sh) = sheets.get_mut(d.sheet) else {
+                    excluded.insert(i);
+                    continue;
+                };
+                if sh.identity != expected_id || !d.can_replay(sh, false, guard) {
+                    excluded.insert(i);
+                    continue;
+                }
+                d.replay(sh, false, &mut style_changes);
+                touched.push((d.sheet, d.row, d.col));
+            }
+        }
+        let before_arr = sheets.get(arrays.sheet).map(|s| s.arrays.clone());
+        arrays.apply(sheets, redo, &mut touched);
+        let array_sync = before_arr.and_then(|b| {
+            let after = sheets.get(arrays.sheet)?.arrays.clone();
+            let cb = crate::peer_meta::canonical_legacy_arrays(&b);
+            let ca = crate::peer_meta::canonical_legacy_arrays(&after);
+            (cb != ca).then_some((
+                arrays.sheet,
+                crate::sync::SheetMetaKind::LegacyArrays {
+                    before: cb,
+                    after: ca,
+                },
+            ))
+        });
+        let skipped = excluded.len();
+        if skipped != 0 {
+            let mut next = Vec::with_capacity(deltas.len().saturating_sub(skipped));
+            for (i, d) in deltas.iter().enumerate() {
+                if !excluded.contains(&i) {
+                    next.push(d.clone());
+                }
+            }
+            *deltas = std::sync::Arc::new(next);
+        }
+        let keep = !deltas.is_empty() || arrays.before != arrays.after;
+        let total_touched = touched.len();
+        Some((
+            Applied {
+                touched,
+                label: self.label.clone(),
+                focus: self.focus,
+                skipped,
+                structural: false,
+                coord_changed: false,
+                refresh_sizes: None,
+                style_changes,
+                merge_changes: Vec::new(),
+                merge_conflict: false,
+                total_touched,
+                recalc_journal: None,
+                style_only: false,
+            },
+            keep,
+            array_sync,
+        ))
     }
 }
 
@@ -6877,6 +6975,11 @@ impl UndoStack {
                 }
                 rich.shrink_to_fit();
             }
+            crate::tx::TxDelta::DataTable { deltas, .. } => {
+                if let Some(v) = std::sync::Arc::get_mut(deltas) {
+                    v.shrink_to_fit();
+                }
+            }
             crate::tx::TxDelta::SparseShift { deltas, .. } => {
                 deltas.shrink_to_fit();
             }
@@ -6990,6 +7093,14 @@ impl UndoStack {
                     + rich_bytes
                     + overwritten_spills.capacity() * size_of::<(usize, u32, u32)>()
                     + inherited_before.iter().map(|(_, mask)| mask.payload_bytes()).sum::<usize>()
+            }
+            TxDelta::DataTable { deltas, arrays, .. } => {
+                deltas.capacity() * std::mem::size_of::<CellDelta>()
+                    + deltas
+                        .iter()
+                        .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
+                        .sum::<usize>()
+                    + (arrays.before.len() + arrays.after.len()) * 32
             }
             TxDelta::Structure(history) => history.initial_bytes,
             TxDelta::RoomPatch { patch, .. } => {
@@ -8561,6 +8672,20 @@ impl UndoStack {
                     }
                     return Some(applied);
                 }
+                crate::tx::TxDelta::DataTable { .. } => {
+                    let mut entry = self.pop_done()?;
+                    let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
+                    let (applied, keep, array_sync) =
+                        action.apply_data_table(sheets, false, &mut guard)?;
+                    if let Some(sync) = array_sync {
+                        self.last_meta_sync.push(sync);
+                    }
+                    self.last_needs_recalc = true;
+                    if keep {
+                        self.push_undone(entry);
+                    }
+                    return Some(applied);
+                }
                 crate::tx::TxDelta::Meta(edit) => {
                     // A peer may have changed this table since our action. Leave the
                     // history in place if its precondition no longer holds.
@@ -8844,6 +8969,20 @@ impl UndoStack {
                     if (has_overwritten_spills || touched_spilled) && !applied.touched.is_empty() {
                         self.last_needs_recalc = true;
                     }
+                    if keep {
+                        self.push_done(entry);
+                    }
+                    return Some(applied);
+                }
+                crate::tx::TxDelta::DataTable { .. } => {
+                    let mut entry = self.pop_undone()?;
+                    let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
+                    let (applied, keep, array_sync) =
+                        action.apply_data_table(sheets, true, &mut guard)?;
+                    if let Some(sync) = array_sync {
+                        self.last_meta_sync.push(sync);
+                    }
+                    self.last_needs_recalc = true;
                     if keep {
                         self.push_done(entry);
                     }

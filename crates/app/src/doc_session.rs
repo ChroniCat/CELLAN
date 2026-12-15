@@ -338,7 +338,6 @@ pub(crate) struct BgDataTableDone {
     pub(crate) si: usize,
     pub(crate) mode: &'static str,
     pub(crate) out_rect: (u32, u32, u32, u32),
-    pub(crate) out_keys: Vec<(u32, u32)>,
     pub(crate) cells: Vec<((u32, u32), sheetcore::model::Cell)>,
 }
 
@@ -426,8 +425,17 @@ impl DocCalcState {
         }
     }
 
+    /// 释放已绑定到当前文档会话的临时交互后台通道（切离/停泊标签时调用，防止大结果滞留内存或切回误报过期）。
+    pub(crate) fn clear_transient_interactive_jobs(&mut self) {
+        self.bg_goal_seek_rx = None;
+        self.bg_consolidate_rx = None;
+        self.bg_scenario_summary_rx = None;
+        self.bg_data_table_rx = None;
+    }
+
     /// 无损压缩已清空的计算期瞬态缓冲，保留活动依赖图 `deps` 以免切回标签时重建卡顿。
     pub(crate) fn compact_transient_buffers(&mut self) {
+        self.clear_transient_interactive_jobs();
         if self.bg_recalc_concurrent_edits.is_empty()
             && self.bg_recalc_concurrent_edits.capacity() > 64
         {

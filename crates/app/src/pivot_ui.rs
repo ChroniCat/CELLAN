@@ -2200,6 +2200,7 @@ impl SheetApp {
 
         self.pivot_ui.profiles_cache = None;
         self.pivot_ui.distinct_items_cache.clear();
+        self.pivot_ui.timeline_cache.clear();
         // 透视表刷新后若尺寸收缩，把原本停在透视表内的光标夹紧到新矩形内，
         // 避免误判离开透视表导致字段面板关闭与上下文页签消失。
         if self.sheet_idx == target_sheet
@@ -2436,6 +2437,7 @@ impl SheetApp {
         self.pivot_ui.drag = None;
         self.pivot_ui.profiles_cache = None;
         self.pivot_ui.distinct_items_cache.clear();
+        self.pivot_ui.timeline_cache.clear();
         self.status = format!("已删除透视表「{name}」（可 Ctrl+Z 撤销）");
     }
 

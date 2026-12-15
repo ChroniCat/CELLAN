@@ -84,11 +84,13 @@ pub(crate) trait WhatIfFormulaHost {
     ) {
     }
     fn apply_tx_effects(&mut self, label: &str, effects: &sheetcore::tx::TxEffects);
-    fn submit_cell_batch_deferred_tx(
+    fn fresh_deps_for_worker(&mut self) -> Option<Arc<sheetcore::formula::deps::Deps>>;
+    fn execute_data_table_tx(
         &mut self,
-        batch: sheetcore::tx::CellBatchIntent,
+        sheet: usize,
+        out_rect: (u32, u32, u32, u32),
+        cells: Vec<((u32, u32), Cell)>,
         label: &str,
-        focus: (usize, u32, u32),
     ) -> Result<bool, String>;
 }
 
@@ -459,6 +461,7 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     )
                     .into();
                 } else if big_wb {
+                    let shared_deps = host.fresh_deps_for_worker();
                     let ctx = host.ctx_mut();
                     let si = *ctx.sheet_idx;
                     let Some(orig) = cell_num(ctx.wb, si, vr, vc) else {
@@ -474,7 +477,6 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     let doc_gen = *ctx.doc_gen;
                     let sheet_identity = ctx.wb.sheet(si).identity;
                     let mut wb_bg = ctx.wb.clone_for_calc();
-                    let shared_deps = ctx.calc.deps_built.then(|| Arc::clone(&ctx.calc.deps));
                     let (tx, rx) = std::sync::mpsc::channel();
                     ctx.calc.bg_goal_seek_rx = Some(rx);
                     ctx.what_if.goal_msg =
@@ -813,6 +815,7 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                 ui.add_space(8.0);
                 ui_kit::state_banner(ui, ui_kit::StateKind::Info, &ctx.what_if.scen_msg, "");
             }
+            let summary_busy = ctx.calc.bg_scenario_summary_rx.is_some();
             ui_kit::footer_split(
                 ui,
                 |ui| {
@@ -830,13 +833,13 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                     if act_btn(ui, tr("删除", "Delete"), sel.is_some()) {
                         do_del = true;
                     }
-                    let summary_busy = ctx.calc.bg_scenario_summary_rx.is_some();
                     if act_btn(ui, tr("摘要", "Summary"), !summary_busy) {
                         do_summary = true;
                     }
                 },
                 |ui| {
                     if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
+                        ctx.calc.bg_scenario_summary_rx = None;
                         ctx.what_if.scen_dlg = false;
                     }
                 },
@@ -1173,7 +1176,8 @@ pub(crate) fn build_scenario_summary_with_ctx<H: WhatIfFormulaHost>(
     if !host.can_change_sheets() {
         return Err(host.ctx_mut().status.clone());
     }
-    let (si, focus, keys, result_cells, scenarios, shared_deps, total_cells) = {
+    let shared_deps = host.fresh_deps_for_worker();
+    let (si, focus, keys, result_cells, scenarios, total_cells) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let focus = (si, ctx.sel.0, ctx.sel.1);
@@ -1220,9 +1224,8 @@ pub(crate) fn build_scenario_summary_with_ctx<H: WhatIfFormulaHost>(
             )
             .into());
         }
-        let shared_deps = ctx.calc.deps_built.then(|| Arc::clone(&ctx.calc.deps));
         let total_cells: usize = ctx.wb.sheets.iter().map(|s| s.len()).sum();
-        (si, focus, keys, result_cells, list.clone(), shared_deps, total_cells)
+        (si, focus, keys, result_cells, list.clone(), total_cells)
     };
 
     if let Some(wake_ctx) = egui_ctx
@@ -1657,7 +1660,6 @@ pub(crate) fn data_table_run_with_ctx<H: WhatIfFormulaHost>(
             si,
             mode,
             out_rect,
-            out_keys,
             cells,
         });
         wake.request_repaint();
@@ -1706,71 +1708,12 @@ pub(crate) fn poll_bg_data_table<H: WhatIfFormulaHost>(host: &mut H) {
         *ctx.status = msg.into();
         return;
     }
-    if !host.write_preflight(&done.out_keys, tr("创建模拟运算表", "Create Data Table")) {
-        let ctx = host.ctx_mut();
-        ctx.what_if.dtable_msg = ctx.status.clone();
-        return;
-    }
     let n = done.cells.len();
-    let (or1, oc1, _, _) = done.out_rect;
-    let writes: Vec<sheetcore::tx::CellWrite> = done
-        .cells
-        .into_iter()
-        .map(|((r, c), cell)| sheetcore::tx::CellWrite::cell(r, c, cell))
-        .collect();
-    if let Err(e) = host.submit_cell_batch_deferred_tx(
-        sheetcore::tx::CellBatchIntent::new(done.si, writes),
-        "模拟运算表",
-        (done.si, or1, oc1),
-    ) {
+    if let Err(e) = host.execute_data_table_tx(done.si, done.out_rect, done.cells, "模拟运算表") {
         let ctx = host.ctx_mut();
         ctx.what_if.dtable_msg = e.clone();
         *ctx.status = e;
         return;
-    }
-    let (before_arrays, after_arrays) = {
-        let ctx = host.ctx_mut();
-        let before = ctx
-            .wb
-            .capture_legacy_arrays_canonical(done.si)
-            .unwrap_or_default();
-        let mut after = before.clone();
-        let anchor = sheetcore::model::CellRef::new(or1, oc1);
-        after.retain(|(a, _)| *a != anchor);
-        after.push((anchor, done.out_rect));
-        after.sort_unstable_by_key(|&(a, rect)| (a.row, a.col, rect));
-        (before, after)
-    };
-    let meta_applied = if before_arrays != after_arrays {
-        match host.commit_peer_eq_meta(
-            done.si,
-            "模拟运算表",
-            sheetcore::sync::SheetMetaKind::LegacyArrays {
-                before: before_arrays,
-                after: after_arrays,
-            },
-        ) {
-            Ok(applied) => applied,
-            Err(e) => {
-                let ctx = host.ctx_mut();
-                ctx.what_if.dtable_msg = e.clone();
-                *ctx.status = e;
-                return;
-            }
-        }
-    } else {
-        false
-    };
-    if !meta_applied {
-        host.apply_tx_effects(
-            "模拟运算表",
-            &sheetcore::tx::TxEffects {
-                recalc: sheetcore::tx::RecalcScope::Full,
-                invalidate_deps: true,
-                touched_sheets: vec![done.si],
-                ..sheetcore::tx::TxEffects::default()
-            },
-        );
     }
     let label = data_table_mode_label(done.mode);
     let ctx = host.ctx_mut();
@@ -3034,23 +2977,39 @@ mod tests {
         fn apply_tx_effects(&mut self, _label: &str, effects: &sheetcore::tx::TxEffects) {
             if matches!(effects.recalc, sheetcore::tx::RecalcScope::Full) {
                 self.adaptive_recalc_calls += 1;
+                if self.wb.calc_manual {
+                    self.calc.deps_built = false;
+                }
             }
         }
-        fn submit_cell_batch_deferred_tx(
+        fn fresh_deps_for_worker(&mut self) -> Option<Arc<sheetcore::formula::deps::Deps>> {
+            (self.calc.deps_built && self.calc.pending_dep_updates.is_empty())
+                .then(|| Arc::clone(&self.calc.deps))
+        }
+        fn execute_data_table_tx(
             &mut self,
-            batch: sheetcore::tx::CellBatchIntent,
-            _label: &str,
-            focus: (usize, u32, u32),
+            sheet: usize,
+            out_rect: (u32, u32, u32, u32),
+            cells: Vec<((u32, u32), Cell)>,
+            label: &str,
         ) -> Result<bool, String> {
-            match sheetcore::tx::WorkbookTx::execute(
+            let (or1, oc1, _, _) = out_rect;
+            match sheetcore::tx::WorkbookTx::execute_with_label(
                 &mut self.wb,
-                sheetcore::tx::TxIntent::CellBatch(batch),
-                focus,
+                sheetcore::tx::TxIntent::DataTable {
+                    sheet,
+                    out_rect,
+                    cells,
+                },
+                Some(label.to_owned()),
+                (sheet, or1, oc1),
             ) {
                 Ok(commit) => {
+                    let effects = commit.effects.clone();
                     self.undo.push_tx(commit);
                     self.wb.dirty = true;
                     self.doc_gen = self.doc_gen.wrapping_add(1);
+                    self.apply_tx_effects(label, &effects);
                     Ok(true)
                 }
                 Err(sheetcore::tx::TxError::NoOp) => Ok(false),
@@ -3387,6 +3346,32 @@ mod tests {
         }
         assert_eq!(host.wb.sheets.len(), sheets_before_stale);
         assert!(host.what_if.scen_msg.contains("过期"), "msg={}", host.what_if.scen_msg);
+
+        // 4. Non-empty pending_dep_updates forces fresh deps rebuild instead of reusing stale graph
+        host.sheet_idx = 0;
+        host.wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1*10+1".into()),
+            },
+        );
+        host.calc.deps_built = true;
+        host.calc.pending_dep_updates.push((0, 0, 1));
+        assert!(
+            host.fresh_deps_for_worker().is_none(),
+            "stale deps with pending_dep_updates must not be reused"
+        );
+        let name_fresh = build_scenario_summary(&mut host, "B1").expect("sync summary with pending deps");
+        let fresh_sh = host
+            .wb
+            .sheets
+            .iter()
+            .find(|s| s.name == name_fresh)
+            .expect("fresh summary sheet");
+        assert_eq!(fresh_sh.value(2, 2), Value::Number(101.0));
+        assert_eq!(fresh_sh.value(3, 2), Value::Number(301.0));
     }
 
     #[test]
@@ -3426,11 +3411,14 @@ mod tests {
                 },
             );
         }
-        // Reset output cells & change input C2=7, C3=11
+        // Reset output cells & arrays & change input C2=7, C3=11; verify atomic 1-step undo/redo & calc_manual
         host.wb.sheet_mut(0).set(1, 2, Cell { value: Value::Number(7.0), formula: None });
         host.wb.sheet_mut(0).set(2, 2, Cell { value: Value::Number(11.0), formula: None });
         host.wb.sheet_mut(0).remove(1, 3);
         host.wb.sheet_mut(0).remove(2, 3);
+        host.wb.sheet_mut(0).arrays.clear();
+        host.wb.calc_manual = true;
+        host.calc.deps_built = true;
         let ctx = egui::Context::default();
         let out = data_table_run_with_ctx(&mut host, Some(&ctx), None, Some((0, 0)))
             .expect("bg data table dispatch");
@@ -3444,7 +3432,31 @@ mod tests {
         }
         assert_eq!(host.wb.sheet(0).value(1, 3), Value::Number(21.0));
         assert_eq!(host.wb.sheet(0).value(2, 3), Value::Number(33.0));
+        assert!(host.wb.sheet(0).arrays.contains(&(sheetcore::model::CellRef::new(1, 3), (1, 3, 2, 3))));
         assert_eq!(host.adaptive_recalc_calls, 2);
+        assert!(
+            !host.calc.deps_built,
+            "manual calc mode must invalidate deps_built on background Data Table commit"
+        );
+        // Single Ctrl+Z must atomically revert BOTH {=TABLE(...)} cells and sheet.arrays
+        let undone = host
+            .undo
+            .undo(&mut host.wb.sheets, |_, _, _, _| true)
+            .expect("single-step undo of bg data table");
+        assert!(!undone.touched.is_empty());
+        assert_eq!(host.wb.sheet(0).value(1, 3), Value::Empty);
+        assert_eq!(host.wb.sheet(0).value(2, 3), Value::Empty);
+        assert!(host.wb.sheet(0).arrays.is_empty(), "single undo must also restore sheet.arrays");
+        // Single Ctrl+Y must atomically restore BOTH cells and sheet.arrays
+        let redone = host
+            .undo
+            .redo(&mut host.wb.sheets, |_, _, _, _| true)
+            .expect("single-step redo of bg data table");
+        assert!(!redone.touched.is_empty());
+        assert_eq!(host.wb.sheet(0).value(1, 3), Value::Number(21.0));
+        assert_eq!(host.wb.sheet(0).value(2, 3), Value::Number(33.0));
+        assert!(host.wb.sheet(0).arrays.contains(&(sheetcore::model::CellRef::new(1, 3), (1, 3, 2, 3))));
+        host.wb.calc_manual = false;
 
         // 3. Stale doc_gen discards background data table result without overwriting newer cells
         host.wb.sheet_mut(0).set(1, 2, Cell { value: Value::Number(9.0), formula: None });
@@ -3460,5 +3472,20 @@ mod tests {
         }
         assert_eq!(host.wb.sheet(0).value(1, 3), Value::Number(21.0), "stale result must not overwrite");
         assert!(host.what_if.dtable_msg.contains("过期"), "msg={}", host.what_if.dtable_msg);
+
+        // 4. Parking / compacting transient buffers clears all 4 interactive background channels
+        let (_t1, r1) = std::sync::mpsc::channel();
+        let (_t2, r2) = std::sync::mpsc::channel();
+        let (_t3, r3) = std::sync::mpsc::channel();
+        let (_t4, r4) = std::sync::mpsc::channel();
+        host.calc.bg_goal_seek_rx = Some(r1);
+        host.calc.bg_consolidate_rx = Some(r2);
+        host.calc.bg_scenario_summary_rx = Some(r3);
+        host.calc.bg_data_table_rx = Some(r4);
+        host.calc.compact_transient_buffers();
+        assert!(host.calc.bg_goal_seek_rx.is_none());
+        assert!(host.calc.bg_consolidate_rx.is_none());
+        assert!(host.calc.bg_scenario_summary_rx.is_none());
+        assert!(host.calc.bg_data_table_rx.is_none());
     }
 }

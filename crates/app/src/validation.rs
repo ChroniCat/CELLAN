@@ -669,20 +669,93 @@ mod tests {
             "unrelated sheet edit must not respawn background validation worker"
         );
 
-        // 3. Lightweight snapshot skips heavy non-validation objects while preserving exact results
+        // 3. Lightweight snapshot skips heavy non-validation objects while preserving eval metadata
+        app.wb.cell_images.insert(
+            "ID_IMG1".into(),
+            sheetcore::cell_images::CellImage {
+                data: Arc::new(vec![1, 2, 3, 4]),
+                ext: "png".into(),
+                alt: "img".into(),
+                width: 10,
+                height: 10,
+            },
+        );
+        // Trigger pending spill invalidation through public API and verify snapshot preserves it
+        app.wb.sheets[0].set_with_dynamic_declaration(
+            0,
+            5,
+            Cell { value: Value::Empty, formula: Some("=SEQUENCE(2)".into()) },
+            true,
+        );
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        app.wb.sheets[0].remove(0, 5);
+        assert!(app.wb.sheets[0].has_pending_spill_invalidation());
+        app.wb.calc_pending = true;
+        app.wb.calc_pending_sheets.insert(0);
         let light = app.wb.clone_for_validation_scoped(0, false);
-        assert!(light.pivots.is_empty(), "pivots must be skipped");
+        assert!(light.pivots.is_empty(), "ordinary local DV must skip pivots");
         assert!(light.sheets[0].charts.is_empty(), "charts must be skipped");
         assert!(light.sheets[1].pictures.is_empty(), "pictures must be skipped");
         assert!(light.sheets[1].textboxes.is_empty(), "textboxes must be skipped");
         assert!(light.sheets[1].threads.is_empty(), "threads must be skipped");
         assert_eq!(light.sheets[1].len(), 0, "unrelated sheet stub stays empty for local-only DV");
         assert!(light.styles.ptr_eq(&app.wb.styles), "styles must be O(1) Arc-shared");
+        assert!(light.cell_images.contains_key("ID_IMG1"), "cell_images must be preserved for DISPIMG/IMAGE");
+        assert!(light.calc_pending, "calc_pending must be preserved");
+        assert!(light.calc_pending_sheets.contains(&0));
+        assert!(light.sheets[0].has_pending_spill_invalidation(), "spill invalidation flags must be preserved");
+        let calc_snap = app.wb.clone_for_calc();
+        assert_eq!(calc_snap.pivots.len(), 1, "clone_for_calc must preserve pivots for GETPIVOTDATA");
+        assert!(calc_snap.cell_images.contains_key("ID_IMG1"));
         let res_light = find_invalid(&light, 0, &AtomicBool::new(false)).unwrap();
         let res_full = find_invalid(&app.wb, 0, &AtomicBool::new(false)).unwrap();
         assert_eq!(res_light.cells, res_full.cells);
 
-        // 4. Adding a cross-sheet rule (`!`) or defined name enables cross-sheet tracking
+        // 3b. Local scope fingerprint reacts to local table changes, precision_as_displayed, and display_style_revision
+        let gen_pre_local_meta = app.validation_generation();
+        app.wb.precision_as_displayed = !app.wb.precision_as_displayed;
+        let gen_prec = app.validation_generation();
+        assert_ne!(gen_prec, gen_pre_local_meta, "precision_as_displayed change must invalidate validation");
+        let fmt_st = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "0.00".into(),
+            ..Default::default()
+        });
+        app.wb.sheets[0].set_style(0, 0, fmt_st);
+        let gen_style = app.validation_generation();
+        assert_ne!(gen_style, gen_prec, "display_style_revision change must invalidate validation");
+        app.wb.sheets[0].tables.push(sheetcore::table::Table {
+            name: "LocalTbl".into(),
+            display: "LocalTbl".into(),
+            range: (0, 0, 5, 1),
+            header_row: true,
+            totals_row: false,
+            columns: vec!["A".into(), "B".into()],
+            ..Default::default()
+        });
+        let gen_tbl = app.validation_generation();
+        assert_ne!(gen_tbl, gen_style, "local table change must invalidate validation");
+
+        // 4. Cross-sheet / workbook-metadata functions (GETPIVOTDATA, SHEET, SHEETS, INFO) & `!` trigger cross-sheet tracking
+        for expr in ["=GETPIVOTDATA(\"Val\",$D$1)", "=SHEET()>1", "=SHEETS()>1", "=INFO(\"numfile\")"] {
+            app.wb.sheets[0].dv.push(dv::DataValidation {
+                ranges: vec![(3, 0, 3, 0)],
+                kind: dv::DvKind::Custom,
+                f1: expr.into(),
+                ..Default::default()
+            });
+            assert!(
+                sheet_dv_may_reference_other_sheets(&app.wb, 0),
+                "{expr} must be classified as cross-sheet"
+            );
+            if expr.contains("GETPIVOTDATA") {
+                assert!(sheet_dv_uses_pivots(&app.wb, 0));
+                let with_piv = app.wb.clone_for_validation_with_pivots(0, true, true);
+                assert_eq!(with_piv.pivots.len(), 1);
+            }
+            app.wb.sheets[0].dv.pop();
+        }
+        assert!(!sheet_dv_uses_pivots(&app.wb, 0));
+
         app.wb.sheets[0].dv.push(dv::DataValidation {
             ranges: vec![(2, 0, 2, 0)],
             kind: dv::DvKind::List,
@@ -691,7 +764,7 @@ mod tests {
         });
         assert!(sheet_dv_may_reference_other_sheets(&app.wb, 0));
         let gen_cross = app.validation_generation();
-        assert_ne!(gen_cross, gen_before);
+        assert_ne!(gen_cross, gen_tbl);
         app.wb.sheets[1].set(1, 0, Cell { value: Value::Number(1234.0), formula: None });
         assert_ne!(
             app.validation_generation(),
@@ -840,7 +913,13 @@ pub(super) fn sheet_dv_may_reference_other_sheets(wb: &Workbook, si: usize) -> b
         if trimmed.is_empty() {
             return false;
         }
-        if trimmed.contains('!') || expr_contains_ident_ci(trimmed, "INDIRECT") {
+        if trimmed.contains('!')
+            || expr_contains_ident_ci(trimmed, "INDIRECT")
+            || expr_contains_ident_ci(trimmed, "GETPIVOTDATA")
+            || expr_contains_ident_ci(trimmed, "SHEETS")
+            || expr_contains_ident_ci(trimmed, "SHEET")
+            || expr_contains_ident_ci(trimmed, "INFO")
+        {
             return true;
         }
         if wb
@@ -890,15 +969,82 @@ pub(super) fn sheet_dv_may_reference_other_sheets(wb: &Workbook, si: usize) -> b
     false
 }
 
+/// 检查 `si` 工作表的数据验证规则是否可能调用 `GETPIVOTDATA`（含经由 `INDIRECT` 或定义名称间接调用），
+/// 仅在需要时将重量级 `pivots`/`external_pivots` 带入后台验证快照。
+pub(super) fn sheet_dv_uses_pivots(wb: &Workbook, si: usize) -> bool {
+    let Some(sheet) = wb.sheets.get(si) else {
+        return false;
+    };
+    let expr_uses_pivots = |expr: &str| -> bool {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if expr_contains_ident_ci(trimmed, "GETPIVOTDATA")
+            || expr_contains_ident_ci(trimmed, "INDIRECT")
+        {
+            return true;
+        }
+        wb.names.iter().any(|(name, _, refers)| {
+            expr_contains_ident_ci(trimmed, name)
+                && (expr_contains_ident_ci(refers, "GETPIVOTDATA")
+                    || expr_contains_ident_ci(refers, "INDIRECT"))
+        })
+    };
+    for rule in &sheet.dv {
+        match rule.kind {
+            dv::DvKind::Any => continue,
+            dv::DvKind::List => {
+                if dv::inline_list_literal(&rule.f1).is_some() {
+                    continue;
+                }
+                if expr_uses_pivots(&rule.f1) {
+                    return true;
+                }
+            }
+            dv::DvKind::Custom => {
+                if expr_uses_pivots(&rule.f1) {
+                    return true;
+                }
+            }
+            dv::DvKind::Whole
+            | dv::DvKind::Decimal
+            | dv::DvKind::Date
+            | dv::DvKind::Time
+            | dv::DvKind::TextLength => {
+                if expr_uses_pivots(&rule.f1)
+                    || (rule.op.needs_pair() && expr_uses_pivots(&rule.f2))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn validation_scope_fingerprint(wb: &Workbook, si: usize, cross_sheet: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cross_sheet.hash(&mut h);
+    si.hash(&mut h);
+    wb.sheets.len().hash(&mut h);
     wb.date_system.is_1904().hash(&mut h);
+    wb.precision_as_displayed.hash(&mut h);
     if let Some(sh) = wb.sheets.get(si) {
         sh.identity.hash(&mut h);
         sh.coordinate_revision().hash(&mut h);
+        sh.display_style_revision().hash(&mut h);
         sh.dv.hash(&mut h);
+        sh.tables.len().hash(&mut h);
+        for t in &sh.tables {
+            t.name.hash(&mut h);
+            t.display.hash(&mut h);
+            t.range.hash(&mut h);
+            t.header_row.hash(&mut h);
+            t.totals_row.hash(&mut h);
+            t.columns.hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -1154,7 +1300,12 @@ impl SheetApp {
             }
         }
         let cross_sheet = sheet_dv_may_reference_other_sheets(&self.wb, self.sheet_idx);
-        let wb = self.wb.clone_for_validation_scoped(self.sheet_idx, cross_sheet);
+        let include_pivots = sheet_dv_uses_pivots(&self.wb, self.sheet_idx);
+        let wb = self.wb.clone_for_validation_with_pivots(
+            self.sheet_idx,
+            cross_sheet,
+            include_pivots,
+        );
         let si = self.sheet_idx;
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();

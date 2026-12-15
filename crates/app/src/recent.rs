@@ -335,8 +335,10 @@ fn is_network_path(p: &Path) -> bool {
     let mut s = s_cow.as_ref();
     // 识别 Windows 扩展长度前缀：`\\?\UNC\...` 是网络路径；`\\?\C:\...` 剥除前缀后按盘符判定
     if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
-        if rest.len() >= 4
-            && (rest[..4].eq_ignore_ascii_case("UNC\\") || rest[..4].eq_ignore_ascii_case("UNC/"))
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"UNC\\") || p.eq_ignore_ascii_case(b"UNC/"))
         {
             return true;
         }
@@ -401,14 +403,25 @@ fn normalize_path_for_compare(p: &Path) -> String {
     {
         let mut raw = p.to_string_lossy().replace('/', "\\");
         if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+            if rest
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"UNC\\"))
+            {
                 raw = format!(r"\\{}", &rest[4..]);
             } else {
                 raw = rest.to_string();
             }
         }
         let is_unc = raw.starts_with(r"\\");
-        let body = if is_unc { &raw[2..] } else { raw.as_str() };
+        let is_rooted = !is_unc && raw.starts_with('\\');
+        let body = if is_unc {
+            &raw[2..]
+        } else if is_rooted {
+            &raw[1..]
+        } else {
+            raw.as_str()
+        };
         let mut parts: Vec<&str> = Vec::new();
         for seg in body.split('\\') {
             if seg.is_empty() || seg == "." {
@@ -416,9 +429,10 @@ fn normalize_path_for_compare(p: &Path) -> String {
             }
             if seg == ".." {
                 let has_drive = !is_unc
-                    && parts
-                        .first()
-                        .is_some_and(|s| s.len() == 2 && s.as_bytes()[1] == b':');
+                    && !is_rooted
+                    && parts.first().is_some_and(|s| {
+                        s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+                    });
                 let min_root = if is_unc {
                     2
                 } else if has_drive {
@@ -428,7 +442,7 @@ fn normalize_path_for_compare(p: &Path) -> String {
                 };
                 if parts.len() > min_root && parts.last() != Some(&"..") {
                     parts.pop();
-                } else if !is_unc && !has_drive {
+                } else if !is_unc && !is_rooted && !has_drive {
                     parts.push(seg);
                 }
             } else {
@@ -438,9 +452,16 @@ fn normalize_path_for_compare(p: &Path) -> String {
         let mut out = String::with_capacity(raw.len());
         if is_unc {
             out.push_str(r"\\");
+        } else if is_rooted {
+            out.push('\\');
         }
         out.push_str(&parts.join("\\"));
-        if !is_unc && out.len() == 2 && out.as_bytes()[1] == b':' {
+        if !is_unc
+            && !is_rooted
+            && out.len() == 2
+            && out.as_bytes()[0].is_ascii_alphabetic()
+            && out.as_bytes()[1] == b':'
+        {
             out.push('\\');
         }
         out.to_lowercase()
@@ -641,6 +662,21 @@ mod tests {
             assert!(same(
                 Path::new(r"C:\..\Report.xlsx"),
                 Path::new(r"c:/Report.xlsx"),
+            ));
+            // Multi-byte UTF-8 immediately after \\?\ must not panic on byte slice boundaries
+            assert!(same(
+                Path::new(r"\\?\中文.xlsx"),
+                Path::new(r"中文.xlsx"),
+            ));
+            assert!(!is_network_path(Path::new(r"\\?\中文.xlsx")));
+            // Rooted drive-relative path \a\b.xlsx must not collide with relative a\b.xlsx
+            assert!(!same(
+                Path::new(r"\a\b.xlsx"),
+                Path::new(r"a\b.xlsx"),
+            ));
+            assert!(same(
+                Path::new(r"\..\a\b.xlsx"),
+                Path::new(r"/a/b.xlsx"),
             ));
             assert!(same(
                 Path::new(r"Z:\offline_share\closed.xlsx"),

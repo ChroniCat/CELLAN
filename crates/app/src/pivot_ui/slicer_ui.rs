@@ -1723,17 +1723,20 @@ impl SheetApp {
             let pivots_before = self.wb.pivots.clone();
             let removed_before = self.wb.pivots_removed_parts.clone();
             let mut cleared_cols = Vec::new();
+            let mut removed_slicers: Vec<(u64, u64)> = Vec::new();
             for model in &mut self.wb.pivots {
                 let before_len = model.options.slicers.len();
                 let mut rm_cols = Vec::new();
+                let model_id = model.id;
                 model.options.slicers.retain(|s| {
                     let drop_it = if !cache_name.is_empty() {
                         s.cache_name == cache_name
                     } else {
-                        model.id == pid && s.id == sid
+                        model_id == pid && s.id == sid
                     };
                     if drop_it {
                         rm_cols.push(s.col);
+                        removed_slicers.push((model_id, s.id));
                     }
                     !drop_it
                 });
@@ -1750,6 +1753,10 @@ impl SheetApp {
             }
             self.pivot_ui.timeline_drag_draft.remove(&(pid, sid));
             self.pivot_ui.timeline_cache.remove(&(pid, sid));
+            for key in removed_slicers {
+                self.pivot_ui.timeline_drag_draft.remove(&key);
+                self.pivot_ui.timeline_cache.remove(&key);
+            }
             if cleared_cols.is_empty() {
                 self.commit_pivot_tx(
                     "删除透视表切片器".to_string(),
@@ -2110,5 +2117,13 @@ mod tests {
         let b3 = app.timeline_buckets_for_slicer(pid, 202, &items2, 3);
         assert!(!std::sync::Arc::ptr_eq(&b1, &b3));
         assert_eq!(app.pivot_ui.timeline_bucket_builds, 2);
+
+        // 6. 删除透视表必须释放 timeline_cache（防 M9 强引用泄漏）
+        assert!(!app.pivot_ui.timeline_cache.is_empty());
+        app.delete_pivot_by_id(pid);
+        assert!(
+            app.pivot_ui.timeline_cache.is_empty(),
+            "deleting pivot must clear timeline_cache"
+        );
     }
 }
