@@ -1800,9 +1800,10 @@ impl SheetApp {
         if WorkbookTx::preflight(wb, &TxIntent::from_structural(sheet, op)).is_err() {
             return false;
         }
-        let limit = sheetcore::axis_structural_sync::MAX_STRUCTURAL_UNDO_CELLS;
-        sh.iter_rect_views(deleted_rect).take(limit + 1).count() > limit
-            || sh.styles.iter_rect(deleted_rect).take(limit + 1).count() > limit
+        sheetcore::axis_structural_sync::AxisStructuralPatch::deleted_slice_exceeds_cap(
+            sh,
+            deleted_rect,
+        )
     }
 
     pub(super) fn clear_host_validated_room_tx_cache(&mut self) {
@@ -2481,6 +2482,10 @@ impl SheetApp {
                     match &*patch {
                         RoomTxPatch::AxisStructural(ap) => {
                             if let Some(next) = ap.canonical_forward(&self.wb) {
+                                // `canonical_forward` just ran `ap.matches(&self.wb, true)` and
+                                // prepared `next` directly from unchanged `&self.wb`; skip the
+                                // duplicate full-slice `matches` scan while still checking locks.
+                                skip_wb_matches = true;
                                 Arc::new(RoomTxPatch::AxisStructural(next))
                             } else {
                                 ap.check_protection_and_conflicts(&self.wb, true)?;
@@ -2517,6 +2522,7 @@ impl SheetApp {
                 }
                 RoomTxPatch::AxisStructural(ap) => {
                     if let Some(next) = ap.canonical_forward(&self.wb) {
+                        skip_wb_matches = true;
                         Arc::new(RoomTxPatch::AxisStructural(next))
                     } else {
                         ap.check_protection_and_conflicts(&self.wb, true)?;
@@ -5165,5 +5171,93 @@ mod track_d_tests {
             host.doc.collab.shift_intro.host_prepared_axis_cache_misses,
             misses_before + 1
         );
+    }
+
+    #[test]
+    fn axis_delete_union_cap_and_guest_forward_skips_duplicate_matches() {
+        use std::sync::atomic::Ordering;
+
+        // 1. `axis_delete_exceeds_undo_cap` uses O(pages) cell+style union bitmask popcount:
+        //    110,000 plain value cells + 110,000 disjoint style-only cells = 220,000 > 200,000
+        //    (neither side exceeds 200,000 on its own!).
+        let mut union_wb = sheetcore::Workbook::new_blank();
+        let mut bold = sheetcore::style::CellStyle::default();
+        bold.bold = true;
+        let bold_id = union_wb.styles.intern(bold);
+        {
+            let sh = union_wb.sheet_mut(0);
+            for r in 0..110_000u32 {
+                sh.set(r, 0, num_cell(r as f64));
+                sh.set_style(r, 1, bold_id);
+            }
+        }
+        assert!(
+            SheetApp::axis_delete_exceeds_undo_cap(
+                &union_wb,
+                0,
+                &Structural::DeleteCols { at: 0, n: 2 }
+            ),
+            "disjoint 110k cells + 110k styles union must exceed 200k cap"
+        );
+        assert!(
+            !SheetApp::axis_delete_exceeds_undo_cap(
+                &union_wb,
+                0,
+                &Structural::DeleteCols { at: 0, n: 1 }
+            ),
+            "single 110k-cell column must stay under 200k cap"
+        );
+
+        // 2. Guest -> Host Forward AxisStructural skips duplicate post-canonical_forward `matches`
+        //    while still enforcing CAS conflicts and live locks.
+        let env = crate::test_env::TestEnv::new("guest-axis-skip-dup-matches");
+        let (mut host, guest) = sort_apps_with_baseline(&env, |wb| {
+            for r in 0..8u32 {
+                wb.sheets[0].set(r, 0, num_cell((r + 1) as f64 * 10.0));
+                wb.sheets[0].set(r, 1, formula_cell(&format!("=A{}*2", r + 1)));
+            }
+            sheetcore::formula::recalc_all(wb);
+        });
+        let guest_site = guest.net.as_ref().unwrap().site;
+        let del = Structural::DeleteRows { at: 2, n: 2 };
+        let guest_patch = Arc::new(RoomTxPatch::AxisStructural(
+            AxisStructuralPatch::prepare(&guest.wb, 0, del).unwrap(),
+        ));
+        let skipped_before = host
+            .doc
+            .collab
+            .shift_intro
+            .host_check_tx_matches_skipped
+            .load(Ordering::Relaxed);
+        let canonical = host
+            .validate_room_tx_request(guest_site, CellShiftPhase::Forward, guest_patch.clone())
+            .expect("guest forward AxisStructural succeeds");
+        assert!(!Arc::ptr_eq(&canonical, &guest_patch));
+        assert_eq!(
+            host.doc
+                .collab
+                .shift_intro
+                .host_check_tx_matches_skipped
+                .load(Ordering::Relaxed),
+            skipped_before + 1,
+            "fresh canonical_forward AxisStructural must skip duplicate matches scan"
+        );
+
+        // Live lock held by Host still rejects Guest request even when duplicate matches is skipped.
+        let host_site = host.net.as_ref().unwrap().site;
+        let now = host.lock_now();
+        host.doc.collab.locks.request(0, 2, 0, host_site, "Host", now);
+        let lock_err = host
+            .validate_room_tx_request(guest_site, CellShiftPhase::Forward, guest_patch.clone())
+            .expect_err("live lock must still reject guest request");
+        assert!(lock_err.contains("正在编辑"), "got: {lock_err}");
+        host.doc.collab.locks.release(0, 2, 0, host_site);
+
+        // Mutating a cell inside the deleted slice must still reject via CAS inside canonical_forward.
+        host.wb.sheet_mut(0).set(2, 0, num_cell(999.0));
+        let cas_err = host
+            .validate_room_tx_request(guest_site, CellShiftPhase::Forward, guest_patch)
+            .expect_err("CAS conflict inside deleted slice must still reject");
+        assert!(cas_err.contains("已由其他成员修改"), "got: {cas_err}");
     }
 }

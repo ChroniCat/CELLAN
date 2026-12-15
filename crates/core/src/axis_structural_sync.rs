@@ -2654,6 +2654,12 @@ impl AxisStructuralPatch {
         err == AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR
     }
 
+    /// O(pages) bitmask-popcount check for whether the union of stored cells and explicit
+    /// styles inside `drect` exceeds `MAX_STRUCTURAL_UNDO_CELLS`.
+    pub fn deleted_slice_exceeds_cap(sh: &Sheet, drect: Rect) -> bool {
+        deleted_slice_union_exceeds_cap(sh, drect, MAX_STRUCTURAL_UNDO_CELLS)
+    }
+
     /// Prepare a validated, reversible `AxisStructuralPatch` for `op` on `wb.sheets[sheet]`.
     ///
     /// Uses direct O(touched) preparation:

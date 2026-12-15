@@ -1593,6 +1593,19 @@ fn contiguous_runs(mut indices: Vec<u32>) -> Vec<(u32, u32)> {
     out
 }
 
+#[inline]
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+fn formula_has_sum_or_subtotal(formula: &str) -> bool {
+    let bytes = formula.as_bytes();
+    contains_ascii_ignore_case(bytes, b"SUM(") || contains_ascii_ignore_case(bytes, b"SUBTOTAL(")
+}
+
 /// 自动分级显示：扫描当前区域内的 SUBTOTAL/SUM 汇总行与汇总列，自动建立行/列分级大纲。
 pub(crate) fn auto_outline(host: &mut impl StructuralOpsHost) {
     if host.edit_blocked() {
@@ -1608,24 +1621,47 @@ pub(crate) fn auto_outline(host: &mut impl StructuralOpsHost) {
             *ctx.status = "当前工作表没有可分级的数据".into();
             return;
         };
+        if !ctx.wb.sheet(si).has_formulas() {
+            *ctx.status = "未检测到包含 SUM / SUBTOTAL 的汇总行或汇总列，无法自动分级".into();
+            return;
+        }
         let r2 = r2.min(r1 + 50_000);
         let c2 = c2.min(c1 + 500);
         let mut new_rows = ctx.wb.sheet(si).row_levels.clone();
         let mut new_cols = ctx.wb.sheet(si).col_levels.clone();
         let mut groups_added = 0usize;
         {
+            const FLAG_NON_EMPTY: u8 = 1;
+            const FLAG_SUM: u8 = 2;
             let sh = ctx.wb.sheet(si);
-            let mut detail_start: Option<u32> = None;
-            for r in r1..=r2 {
-                let is_sum_row = (c1..=c2).any(|c| {
-                    sh.formula_of(r, c).is_some_and(|f| {
-                        let u = f.to_ascii_uppercase();
-                        u.contains("SUBTOTAL(") || u.contains("SUM(")
-                    })
-                });
-                if is_sum_row {
-                    if let Some(s) = detail_start.take() {
-                        if r > s {
+            let mut row_flags = vec![0u8; (r2 - r1 + 1) as usize];
+            let mut col_flags = vec![0u8; (c2 - c1 + 1) as usize];
+            let mut any_sum = false;
+            // 单趟稀疏遍历 `[r1..=r2, c1..=c2]` 内实际存储的单元格，避免 50,001 × 501 密集逐格探测
+            for (k, cell) in sh.iter_rect_views((r1, c1, r2, c2)) {
+                let mut f = 0u8;
+                if let Some(formula) = cell.formula()
+                    && formula_has_sum_or_subtotal(formula)
+                {
+                    f |= FLAG_SUM;
+                    any_sum = true;
+                }
+                if !matches!(cell.value().as_ref(), Value::Empty) {
+                    f |= FLAG_NON_EMPTY;
+                }
+                if f != 0 {
+                    row_flags[(k.row - r1) as usize] |= f;
+                    col_flags[(k.col - c1) as usize] |= f;
+                }
+            }
+            if any_sum {
+                let mut detail_start: Option<u32> = None;
+                for (offset, &flags) in row_flags.iter().enumerate() {
+                    let r = r1 + offset as u32;
+                    if (flags & FLAG_SUM) != 0 {
+                        if let Some(s) = detail_start.take()
+                            && r > s
+                        {
                             for rr in s..r {
                                 let lv = new_rows
                                     .get(&rr)
@@ -1637,24 +1673,17 @@ pub(crate) fn auto_outline(host: &mut impl StructuralOpsHost) {
                             }
                             groups_added += 1;
                         }
+                    } else if detail_start.is_none() && (flags & FLAG_NON_EMPTY) != 0 {
+                        detail_start = Some(r);
                     }
-                } else if (c1..=c2).any(|c| !matches!(sh.value(r, c), Value::Empty))
-                    && detail_start.is_none()
-                {
-                    detail_start = Some(r);
                 }
-            }
-            let mut col_start: Option<u32> = None;
-            for c in c1..=c2 {
-                let is_sum_col = (r1..=r2).any(|r| {
-                    sh.formula_of(r, c).is_some_and(|f| {
-                        let u = f.to_ascii_uppercase();
-                        u.contains("SUBTOTAL(") || u.contains("SUM(")
-                    })
-                });
-                if is_sum_col {
-                    if let Some(s) = col_start.take() {
-                        if c > s {
+                let mut col_start: Option<u32> = None;
+                for (offset, &flags) in col_flags.iter().enumerate() {
+                    let c = c1 + offset as u32;
+                    if (flags & FLAG_SUM) != 0 {
+                        if let Some(s) = col_start.take()
+                            && c > s
+                        {
                             for cc in s..c {
                                 let lv = new_cols
                                     .get(&cc)
@@ -1666,11 +1695,9 @@ pub(crate) fn auto_outline(host: &mut impl StructuralOpsHost) {
                             }
                             groups_added += 1;
                         }
+                    } else if col_start.is_none() && (flags & FLAG_NON_EMPTY) != 0 {
+                        col_start = Some(c);
                     }
-                } else if (r1..=r2).any(|r| !matches!(sh.value(r, c), Value::Empty))
-                    && col_start.is_none()
-                {
-                    col_start = Some(c);
                 }
             }
         }
@@ -1813,19 +1840,19 @@ pub(crate) fn ungroup_cols(host: &mut impl StructuralOpsHost) {
         let Some(before) = ctx.wb.capture_outline_state(si) else {
             return;
         };
-        let mut cols: HashMap<u32, u8> = before.col_levels.iter().copied().collect();
-        for c in c1..=c2 {
-            if let Some(l) = cols.get(&c).copied() {
-                if l <= 1 {
-                    cols.remove(&c);
-                } else {
-                    cols.insert(c, l - 1);
-                }
-            }
-        }
         let mut after = before.clone();
-        after.col_levels = cols.into_iter().collect();
-        (si, before, after.canonical())
+        if !after.col_levels.is_empty() {
+            after.col_levels.retain_mut(|(c, lv)| {
+                if *c >= c1 && *c <= c2 {
+                    if *lv <= 1 {
+                        return false;
+                    }
+                    *lv -= 1;
+                }
+                true
+            });
+        }
+        (si, before, after)
     };
     if host
         .commit_peer_eq_meta(
@@ -1848,7 +1875,7 @@ pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
         return;
     }
     let (r1, _c1, r2, _c2) = host.sel_rect();
-    if r2 - r1 > 100_000 {
+    if r2 - r1 >= 100_000 {
         *host.ctx_mut().status = "单次组合行数上限为 10 万行，请缩小选区范围".into();
         return;
     }
@@ -1862,6 +1889,10 @@ pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
         for r in r1..=r2 {
             let next = rows.get(&r).copied().unwrap_or(0).saturating_add(1).min(7);
             rows.insert(r, next);
+        }
+        if rows.len() > 100_000 {
+            *ctx.status = "工作表分级行数上限为 10 万行，请缩小选区范围".into();
+            return;
         }
         let mut after = before.clone();
         after.row_levels = rows.into_iter().collect();
@@ -1894,19 +1925,21 @@ pub(crate) fn ungroup_rows(host: &mut impl StructuralOpsHost) {
         let Some(before) = ctx.wb.capture_outline_state(si) else {
             return;
         };
-        let mut rows: HashMap<u32, u8> = before.row_levels.iter().copied().collect();
-        for r in r1..=r2 {
-            if let Some(l) = rows.get(&r).copied() {
-                if l <= 1 {
-                    rows.remove(&r);
-                } else {
-                    rows.insert(r, l - 1);
-                }
-            }
-        }
         let mut after = before.clone();
-        after.row_levels = rows.into_iter().collect();
-        (si, before, after.canonical())
+        if !after.row_levels.is_empty() {
+            // `before.row_levels` 已去重排序且上限 <= 100_000，仅遍历现有分组集合 O(|row_levels|)
+            // （空表 O(1)），避免 Ctrl+A / 整列选区循环 104 万次。
+            after.row_levels.retain_mut(|(r, lv)| {
+                if *r >= r1 && *r <= r2 {
+                    if *lv <= 1 {
+                        return false;
+                    }
+                    *lv -= 1;
+                }
+                true
+            });
+        }
+        (si, before, after)
     };
     if host
         .commit_peer_eq_meta(
@@ -6815,5 +6848,153 @@ mod tests {
         ensure_visible(&mut host);
         assert!((host.view.scroll.y - rows.pos(10)).abs() < 0.01);
         assert!((host.view.scroll.x - cols.pos(5)).abs() < 0.01);
+    }
+
+    #[test]
+    fn auto_outline_sparse_matches_dense_and_handles_wide_span_and_case_insensitive_formulas() {
+        // 1. Mixed-case SUM/SUBTOTAL, uncalculated SUM (Empty value), non-SUM formula with Empty value,
+        //    multiple row groups + column groups + wide 50,000-row x 500-col sparse span.
+        let mut host = MockStructuralHost::new();
+        {
+            let sh = host.wb.sheet_mut(0);
+            // Row group 1: rows 0..=1 -> summary at row 2 (`=sum(...)` lowercase, Empty cached value)
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Empty, formula: Some("=sum(A1:A2)".into()) });
+            // Row 3 has only a non-SUM formula whose cached value is Empty -> must NOT start a detail group!
+            sh.set(3, 0, Cell { value: Value::Empty, formula: Some("=A1*2".into()) });
+            // Row group 2: rows 4..=5 -> summary at row 6 (`=SubTotal(9,...)` mixed case)
+            sh.set(4, 0, Cell { value: Value::Number(30.0), formula: None });
+            sh.set(6, 0, Cell { value: Value::Number(30.0), formula: Some("=SubTotal(9,A5:A6)".into()) });
+            // Column group: cols 1..=2 have detail values; col 3 has `=SUM(B7:C7)` on row 6 (already a SUM row!)
+            sh.set(0, 1, Cell { value: Value::Number(1.0), formula: None });
+            sh.set(0, 2, Cell { value: Value::Number(2.0), formula: None });
+            sh.set(6, 3, Cell { value: Value::Number(3.0), formula: Some("=SUM(B7:C7)".into()) });
+            // Wide sparse anchor at (49_999, 499) -> 50,000 x 500 bounding box with only ~10 cells!
+            sh.set(49_999, 499, Cell { value: Value::Number(99.0), formula: None });
+        }
+        auto_outline(&mut host);
+        let sh = host.wb.sheet(0);
+        // Row group 1: rows 0..=1; row 3 was Empty-value non-SUM so detail_start started at row 4 -> rows 4..=5
+        assert_eq!(sh.row_levels.get(&0), Some(&1));
+        assert_eq!(sh.row_levels.get(&1), Some(&1));
+        assert_eq!(sh.row_levels.get(&2), None);
+        assert_eq!(sh.row_levels.get(&3), None, "Empty-value non-SUM formula must not start a row group");
+        assert_eq!(sh.row_levels.get(&4), Some(&1));
+        assert_eq!(sh.row_levels.get(&5), Some(&1));
+        assert_eq!(sh.row_levels.get(&6), None);
+        // Col group: col 0 is a SUM col (row 2), cols 1..=2 are detail cols, col 3 is SUM col (row 6)
+        assert_eq!(sh.col_levels.get(&0), None);
+        assert_eq!(sh.col_levels.get(&1), Some(&1));
+        assert_eq!(sh.col_levels.get(&2), Some(&1));
+        assert_eq!(sh.col_levels.get(&3), None);
+        assert!(host.status.contains("3 组"), "status={}", host.status);
+
+        // 2. Exact equivalence against reference dense scan on mixed rows/cols/formulas/blanks
+        let mut dense_host = MockStructuralHost::new();
+        {
+            let sh = dense_host.wb.sheet_mut(0);
+            sh.set(1, 1, Cell { value: Value::Number(5.0), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(7.0), formula: None });
+            sh.set(3, 1, Cell { value: Value::Number(12.0), formula: Some("=SUM(B2:B3)".into()) });
+            sh.set(1, 2, Cell { value: Value::Number(8.0), formula: None });
+            sh.set(1, 3, Cell { value: Value::Number(13.0), formula: Some("=sum(B2:C2)".into()) });
+            sh.set(5, 2, Cell { value: Value::Text("x".into()), formula: None });
+            sh.set(7, 2, Cell { value: Value::Number(1.0), formula: Some("=SUBTOTAL(9,C6:C7)".into()) });
+        }
+        // Compute reference dense oracle
+        let (r1, c1, r2, c2) = dense_host.wb.sheet(0).used_bounds().unwrap();
+        let mut ref_rows: HashMap<u32, u8> = HashMap::new();
+        let mut ref_cols: HashMap<u32, u8> = HashMap::new();
+        {
+            let sh = dense_host.wb.sheet(0);
+            let mut ds = None;
+            for r in r1..=r2 {
+                if (c1..=c2).any(|c| sh.formula_of(r, c).is_some_and(|f| {
+                    let u = f.to_ascii_uppercase();
+                    u.contains("SUBTOTAL(") || u.contains("SUM(")
+                })) {
+                    if let Some(s) = ds.take() && r > s {
+                        for rr in s..r {
+                            *ref_rows.entry(rr).or_insert(0) += 1;
+                        }
+                    }
+                } else if ds.is_none() && (c1..=c2).any(|c| !matches!(sh.value(r, c), Value::Empty)) {
+                    ds = Some(r);
+                }
+            }
+            let mut cs = None;
+            for c in c1..=c2 {
+                if (r1..=r2).any(|r| sh.formula_of(r, c).is_some_and(|f| {
+                    let u = f.to_ascii_uppercase();
+                    u.contains("SUBTOTAL(") || u.contains("SUM(")
+                })) {
+                    if let Some(s) = cs.take() && c > s {
+                        for cc in s..c {
+                            *ref_cols.entry(cc).or_insert(0) += 1;
+                        }
+                    }
+                } else if cs.is_none() && (r1..=r2).any(|r| !matches!(sh.value(r, c), Value::Empty)) {
+                    cs = Some(c);
+                }
+            }
+        }
+        auto_outline(&mut dense_host);
+        assert_eq!(dense_host.wb.sheet(0).row_levels, ref_rows);
+        assert_eq!(dense_host.wb.sheet(0).col_levels, ref_cols);
+
+        // 3. Formula-free wide sparse sheet exits immediately without scanning
+        let mut no_formula = MockStructuralHost::new();
+        no_formula.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        no_formula.wb.sheet_mut(0).set(50_000, 500, Cell { value: Value::Number(2.0), formula: None });
+        auto_outline(&mut no_formula);
+        assert!(no_formula.status.contains("未检测到"), "status={}", no_formula.status);
+        assert!(no_formula.wb.sheet(0).row_levels.is_empty());
+    }
+
+    #[test]
+    fn ungroup_rows_full_sheet_selection_is_sparse_and_group_rows_enforces_100k_boundary() {
+        let mut host = MockStructuralHost::new();
+
+        // 1. Ctrl+A ungroup on empty row_levels completes in O(1) without mutating
+        host.sel = (0, 0);
+        host.sel_end = (1_048_575, 16_383);
+        let gen_before = host.doc_gen;
+        ungroup_rows(&mut host);
+        assert_eq!(host.doc_gen, gen_before, "no-op ungroup on empty sheet must not bump doc_gen");
+        assert!(host.wb.sheet(0).row_levels.is_empty());
+
+        // 2. group_rows off-by-one boundary: 100,001 rows (0..=100_000) rejected right at entry
+        host.sel = (0, 0);
+        host.sel_end = (100_000, 0);
+        group_rows(&mut host);
+        assert!(host.status.contains("10 万行"), "status={}", host.status);
+        assert!(host.wb.sheet(0).row_levels.is_empty());
+        assert_eq!(host.doc_gen, gen_before);
+
+        // 3. group_rows exact cap: 100,000 rows (0..=99_999) succeeds and produces a valid OutlineState
+        host.sel = (0, 0);
+        host.sel_end = (99_999, 0);
+        group_rows(&mut host);
+        assert_eq!(host.wb.sheet(0).row_levels.len(), 100_000);
+        assert!(host.wb.capture_outline_state(0).unwrap().valid());
+
+        // 4. ungroup_rows on a partial range + full-sheet selection updates levels cleanly in O(|row_levels|)
+        host.wb.sheet_mut(0).row_levels.clear();
+        host.wb.sheet_mut(0).row_levels.insert(2, 1);
+        host.wb.sheet_mut(0).row_levels.insert(5, 2);
+        host.wb.sheet_mut(0).row_levels.insert(1_048_570, 1);
+        // Partial selection 0..=10 decrements row 5 (2->1), removes row 2 (1->0), keeps row 1_048_570
+        host.sel = (0, 0);
+        host.sel_end = (10, 0);
+        ungroup_rows(&mut host);
+        assert_eq!(host.wb.sheet(0).row_levels.get(&2), None);
+        assert_eq!(host.wb.sheet(0).row_levels.get(&5), Some(&1));
+        assert_eq!(host.wb.sheet(0).row_levels.get(&1_048_570), Some(&1));
+        // Full-sheet selection 0..=1_048_575 clears both remaining level-1 rows
+        host.sel = (0, 0);
+        host.sel_end = (1_048_575, 16_383);
+        ungroup_rows(&mut host);
+        assert!(host.wb.sheet(0).row_levels.is_empty());
     }
 }
