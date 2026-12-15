@@ -314,7 +314,9 @@ try {
         "sync::tests::baseline_book_lazy_pending_structural_matches_eager_across_ops_reads_writes_and_sheet_ops",
         "sync::tests::baseline_book_lazy_delete_row_intervals_and_subtotal_k100_batches_match_sequential",
         "sync::tests::peer_apply_restores_and_lazy_baseline_lww_semantics",
-        "tx::tests::apply_remote_sort_batch_matches_cell_by_cell_replay_bit_for_bit")
+        "tx::tests::apply_remote_sort_batch_matches_cell_by_cell_replay_bit_for_bit",
+        "axis_structural_sync::tests::stage25_portable_undo_delta_batch_apply_bit_for_bit_parity",
+        "sync::tests::stage25_peer_and_baseline_batch_restore_and_split_off_shift_parity")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -1204,7 +1206,14 @@ try {
         "cell_shift::track_d_tests::host_check_room_tx_axis_structural_cache_hit_and_invalidation_preserves_cas",
         "cell_shift::track_d_tests::room_axis_structural_preserves_dep_graph_and_matches_full_recalc_across_formulas",
         "data_reorder::track_d_sort_tests::styled_sort_broadcast_and_remote_apply_preserves_cells_styles_and_guest_receipt",
-        "net_sort::tests::sort_styles_palette_dedup_matches_flat_digest_and_compat_apis")
+        "net_sort::tests::sort_styles_palette_dedup_matches_flat_digest_and_compat_apis",
+        "net::cell_shift::shift_journal_tests::stage25_off_ui_request_room_tx_and_conditional_paste_noop_cache_parity",
+        "net::integrity_tests::stage25_host_bulk_ops_palette_styles_and_shift_grid_batch_parity",
+        "cell_shift::track_d_tests::host_validated_room_tx_cache_covers_axis_undo_redo_live_locks_and_zero_clone_commit",
+        "cell_shift::track_d_tests::host_conditional_paste_reorder_cache_skips_matches_and_preserves_cas",
+        "document_tasks::partial_calc_tests::structural_calculation_prefers_full_rebuild_only_for_broad_huge_lightweight_shifts",
+        "net_sort::tests::sort_batch_chunked_digest_direct_from_sheet_parallel_grids_and_single_pass_apply_match_reference",
+        "net_sort::tests::from_sheet_matches_expand_when_swapping_circular_and_ref_errors")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

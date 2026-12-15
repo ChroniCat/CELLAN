@@ -6023,12 +6023,21 @@ mod tests {
                 let styles_a: Vec<_> = sa.styles.iter().map(|(k, &id)| (k, id)).collect();
                 let styles_b: Vec<_> = sb.styles.iter().map(|(k, &id)| (k, id)).collect();
                 assert_eq!(styles_a, styles_b, "[{ctx}] s{si} explicit styles");
-                let cleared_a: Vec<_> = sa.cleared.iter().collect();
-                let cleared_b: Vec<_> = sb.cleared.iter().collect();
+                let mut cleared_a: Vec<_> = sa.cleared.iter().collect();
+                let mut cleared_b: Vec<_> = sb.cleared.iter().collect();
+                cleared_a.sort_unstable();
+                cleared_b.sort_unstable();
                 assert_eq!(cleared_a, cleared_b, "[{ctx}] s{si} cleared journal");
-                let sedits_a: Vec<_> = sa.style_edits.iter().collect();
-                let sedits_b: Vec<_> = sb.style_edits.iter().collect();
+                assert_eq!(sa.cleared, sb.cleared, "[{ctx}] s{si} cleared CellJournal eq");
+                let mut sedits_a: Vec<_> = sa.style_edits.iter().collect();
+                let mut sedits_b: Vec<_> = sb.style_edits.iter().collect();
+                sedits_a.sort_unstable();
+                sedits_b.sort_unstable();
                 assert_eq!(sedits_a, sedits_b, "[{ctx}] s{si} style_edits journal");
+                assert_eq!(
+                    sa.style_edits, sb.style_edits,
+                    "[{ctx}] s{si} style_edits CellJournal eq"
+                );
             }
         }
 

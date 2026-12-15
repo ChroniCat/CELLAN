@@ -4078,9 +4078,7 @@ impl SheetApp {
         if !ops.is_empty()
             && let Some(peer) = self.doc.collab.peer.as_mut()
         {
-            for op in ops {
-                let _ = peer.apply(op);
-            }
+            let _ = peer.apply_batch(ops);
         }
 
         if let Some((ls, lr, lc)) = self.doc.collab.my_lock

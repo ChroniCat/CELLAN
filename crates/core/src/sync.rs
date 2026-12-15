@@ -7196,6 +7196,92 @@ impl Peer {
         self.apply_shared_batch(ops.into_iter().map(Arc::new))
     }
 
+    fn check_shared_batch_fast(&self, batch: &[Arc<Op>]) -> Option<u64> {
+        if batch.len() < 32 {
+            return None;
+        }
+        let base_site = self.cells.baseline.as_ref().map(|b| b.site);
+        let mut prev_key: Option<(usize, u32, u32)> = None;
+        let mut max_ts = self.clock;
+        for op in batch {
+            if !op.is_valid() {
+                return None;
+            }
+            if let Some(bs) = base_site
+                && (op.ts, op.site) <= (1, bs)
+            {
+                return None;
+            }
+            let key = (op.sheet, op.row, op.col);
+            if let Some(prev) = prev_key
+                && key <= prev
+            {
+                return None;
+            }
+            prev_key = Some(key);
+            max_ts = max_ts.max(op.ts);
+        }
+        let first_key = {
+            let op = &batch[0];
+            (op.sheet, op.row, op.col)
+        };
+        let last_key = prev_key?;
+        let disjoint_overlay = self.cells.overlay.is_empty()
+            || self
+                .cells
+                .overlay
+                .range(first_key..=last_key)
+                .next()
+                .is_none();
+        let disjoint_removed = self.cells.removed_baseline.is_empty()
+            || self
+                .cells
+                .removed_baseline
+                .range(first_key..=last_key)
+                .next()
+                .is_none();
+        (disjoint_overlay && disjoint_removed).then_some(max_ts)
+    }
+
+    fn install_shared_batch_fast(&mut self, batch: Vec<Arc<Op>>, max_ts: u64) -> usize {
+        let count = batch.len();
+        let first_key = {
+            let op = &batch[0];
+            (op.sheet, op.row, op.col)
+        };
+        self.clock = max_ts;
+        let mut fkeys: BTreeSet<(usize, u32, u32)> = batch
+            .iter()
+            .filter(|op| op.formula.is_some())
+            .map(|op| (op.sheet, op.row, op.col))
+            .collect();
+        let mut built: BTreeMap<(usize, u32, u32), Arc<Op>> = batch
+            .into_iter()
+            .map(|op| ((op.sheet, op.row, op.col), op))
+            .collect();
+        if self.cells.overlay.is_empty() {
+            self.cells.overlay = built;
+        } else {
+            let mut after = self.cells.overlay.split_off(&first_key);
+            self.cells.overlay.append(&mut built);
+            if !after.is_empty() {
+                self.cells.overlay.append(&mut after);
+            }
+        }
+        if !fkeys.is_empty() {
+            if self.cells.formula_keys.is_empty() {
+                self.cells.formula_keys = fkeys;
+            } else {
+                let mut after_f = self.cells.formula_keys.split_off(&first_key);
+                self.cells.formula_keys.append(&mut fkeys);
+                if !after_f.is_empty() {
+                    self.cells.formula_keys.append(&mut after_f);
+                }
+            }
+        }
+        count
+    }
+
     pub fn apply_shared_batch(&mut self, ops: impl IntoIterator<Item = Arc<Op>>) -> usize {
         let iter = ops.into_iter();
         let (low, _) = iter.size_hint();
@@ -7209,94 +7295,8 @@ impl Peer {
             return applied;
         }
         let batch: Vec<Arc<Op>> = iter.collect();
-        if batch.len() < 32 {
-            let mut applied = 0usize;
-            for op in batch {
-                if self.apply_shared(op) {
-                    applied += 1;
-                }
-            }
-            return applied;
-        }
-        let base_site = self.cells.baseline.as_ref().map(|b| b.site);
-        let mut prev_key: Option<(usize, u32, u32)> = None;
-        let mut max_ts = self.clock;
-        let mut fast_ok = true;
-        for op in &batch {
-            if !op.is_valid() {
-                fast_ok = false;
-                break;
-            }
-            if let Some(bs) = base_site
-                && (op.ts, op.site) <= (1, bs)
-            {
-                fast_ok = false;
-                break;
-            }
-            let key = (op.sheet, op.row, op.col);
-            if let Some(prev) = prev_key
-                && key <= prev
-            {
-                fast_ok = false;
-                break;
-            }
-            prev_key = Some(key);
-            max_ts = max_ts.max(op.ts);
-        }
-        if fast_ok {
-            let first_key = {
-                let op = &batch[0];
-                (op.sheet, op.row, op.col)
-            };
-            let last_key = prev_key.unwrap();
-            let disjoint_overlay = self.cells.overlay.is_empty()
-                || self
-                    .cells
-                    .overlay
-                    .range(first_key..=last_key)
-                    .next()
-                    .is_none();
-            let disjoint_removed = self.cells.removed_baseline.is_empty()
-                || self
-                    .cells
-                    .removed_baseline
-                    .range(first_key..=last_key)
-                    .next()
-                    .is_none();
-            if disjoint_overlay && disjoint_removed {
-                let count = batch.len();
-                self.clock = max_ts;
-                let mut fkeys: BTreeSet<(usize, u32, u32)> = batch
-                    .iter()
-                    .filter(|op| op.formula.is_some())
-                    .map(|op| (op.sheet, op.row, op.col))
-                    .collect();
-                let mut built: BTreeMap<(usize, u32, u32), Arc<Op>> = batch
-                    .into_iter()
-                    .map(|op| ((op.sheet, op.row, op.col), op))
-                    .collect();
-                if self.cells.overlay.is_empty() {
-                    self.cells.overlay = built;
-                } else {
-                    let mut after = self.cells.overlay.split_off(&first_key);
-                    self.cells.overlay.append(&mut built);
-                    if !after.is_empty() {
-                        self.cells.overlay.append(&mut after);
-                    }
-                }
-                if !fkeys.is_empty() {
-                    if self.cells.formula_keys.is_empty() {
-                        self.cells.formula_keys = fkeys;
-                    } else {
-                        let mut after_f = self.cells.formula_keys.split_off(&first_key);
-                        self.cells.formula_keys.append(&mut fkeys);
-                        if !after_f.is_empty() {
-                            self.cells.formula_keys.append(&mut after_f);
-                        }
-                    }
-                }
-                return count;
-            }
+        if let Some(max_ts) = self.check_shared_batch_fast(&batch) {
+            return self.install_shared_batch_fast(batch, max_ts);
         }
         let mut applied = 0usize;
         for op in batch {
@@ -7305,6 +7305,30 @@ impl Peer {
             }
         }
         applied
+    }
+
+    /// Apply a batch of shared ops, returning `None` when every op in `ops` was accepted
+    /// (zero extra `Vec` allocation on the disjoint sorted fast path) or `Some(accepted)`
+    /// preserving exact LWW acceptance order when any op was rejected.
+    pub fn apply_shared_batch_accepted(&mut self, ops: &[Arc<Op>]) -> Option<Vec<Arc<Op>>> {
+        if let Some(max_ts) = self.check_shared_batch_fast(ops) {
+            let _ = self.install_shared_batch_fast(ops.to_vec(), max_ts);
+            return None;
+        }
+        let mut all_accepted = true;
+        let mut accepted = Vec::new();
+        for (idx, op) in ops.iter().enumerate() {
+            if self.apply_shared(op.clone()) {
+                if !all_accepted {
+                    accepted.push(op.clone());
+                }
+            } else if all_accepted {
+                all_accepted = false;
+                accepted.reserve(ops.len().saturating_sub(1));
+                accepted.extend(ops[..idx].iter().cloned());
+            }
+        }
+        (!all_accepted).then_some(accepted)
     }
 
     /// 强制以宿主权威版本覆盖单格状态（用于租约冲突被宿主驳回后的本地回滚）

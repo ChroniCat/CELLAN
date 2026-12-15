@@ -1154,20 +1154,8 @@ impl SheetApp {
             && self.net.as_ref().is_some_and(|n| !n.hosting);
         let Some(peer) = self.doc.collab.peer.as_mut() else { return };
         if sheet >= self.wb.sheets.len() { return; }
-        let mut all_accepted = true;
-        let mut accepted_ops = Vec::new();
-        for (idx, op) in batch.ops.iter().enumerate() {
-            if peer.apply_shared(op.clone()) {
-                if !all_accepted {
-                    accepted_ops.push(op.clone());
-                }
-            } else if all_accepted {
-                all_accepted = false;
-                accepted_ops.reserve(batch.ops.len().saturating_sub(1));
-                accepted_ops.extend(batch.ops[..idx].iter().cloned());
-            }
-        }
-        let applied_ops = if all_accepted { &batch.ops[..] } else { &accepted_ops[..] };
+        let accepted_ops = peer.apply_shared_batch_accepted(&batch.ops);
+        let applied_ops = accepted_ops.as_deref().unwrap_or(&batch.ops[..]);
         let (changes, sample, seeds) = self.wb.apply_remote_sort_batch(
             sheet,
             applied_ops,
