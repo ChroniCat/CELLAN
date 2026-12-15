@@ -345,6 +345,20 @@ impl OpenBaselineFingerprint {
     }
 }
 
+/// 后台高清 PNG 导出的数据源：命中预览缓存时直接复用 `Arc<Out>`，未命中时在后台线程生成，绝不阻塞 UI。
+pub(crate) enum PngExportSource {
+    Cached {
+        page_size: (f32, f32),
+        out: std::sync::Arc<sheetcore::print::Out>,
+    },
+    RenderInBackground {
+        wb: Workbook,
+        sheet_idx: usize,
+        setup: sheetcore::page::PageSetup,
+        req_page: usize,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AutosaveFormatPause {
     pub(crate) doc_gen: Option<u64>,
@@ -565,6 +579,10 @@ pub(crate) struct DocumentTasks {
     pub base_hash_rx: Option<Receiver<(PathBuf, String)>>,
     /// 大表后台 PDF 导出通道
     pub pdf_export: Option<Receiver<Result<(PathBuf, usize), String>>>,
+    /// 打印工作室单页高清 PNG 后台导出通道（光栅化/编码/落盘全在后台线程执行）
+    pub png_export: Option<Receiver<Result<(PathBuf, u32), String>>>,
+    #[cfg(test)]
+    pub png_export_last_cached: Option<bool>,
     pub csv_export: Option<PendingCsvExport>,
     pub multiselect_export: Option<Receiver<Result<(PathBuf, usize), String>>>,
     /// 下一次保存时自动附加防篡改审计提交所需的基线与署名上下文（由 `start_save_checked` 消费）
@@ -1240,6 +1258,90 @@ impl DocumentTasks {
             let _ = tx.send(res);
         }) {
             let _ = tx_err.send(Err(format!("无法启动后台 PDF 导出线程：{err}")));
+        }
+    }
+
+    pub fn start_png_export_async(
+        &mut self,
+        source: PngExportSource,
+        dpi: u32,
+        target: sheetcore::xlsx::SaveTarget,
+    ) {
+        #[cfg(test)]
+        {
+            self.png_export_last_cached = Some(matches!(source, PngExportSource::Cached { .. }));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.png_export = Some(rx);
+        let tx_err = tx.clone();
+        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
+            let res = match source {
+                PngExportSource::Cached {
+                    page_size: (pw, ph),
+                    out,
+                } => crate::native_print::render_out_to_png_bytes(pw, ph, dpi, &out)
+                    .and_then(|bytes| {
+                        target.write_export(|stage| {
+                            std::fs::write(stage, bytes)?;
+                            Ok(())
+                        })
+                    })
+                    .map(|()| (target.path().to_owned(), dpi))
+                    .map_err(|e| format!("{e:#}")),
+                PngExportSource::RenderInBackground {
+                    wb,
+                    sheet_idx,
+                    setup,
+                    req_page,
+                } => {
+                    let render_res = (|| -> anyhow::Result<(PathBuf, u32)> {
+                        let sheet = wb.sheet(sheet_idx);
+                        let layout = sheetcore::print::paginate(sheet, &setup);
+                        let pi = req_page.min(layout.pages.len().saturating_sub(1));
+                        let out = sheetcore::print::page_ops_with(
+                            &wb,
+                            sheet_idx,
+                            &layout,
+                            pi,
+                            wb.path.as_deref(),
+                        );
+                        let (pw, ph) = layout.page_size;
+                        let bytes =
+                            crate::native_print::render_out_to_png_bytes(pw, ph, dpi, &out)?;
+                        target.write_export(|stage| {
+                            std::fs::write(stage, bytes)?;
+                            Ok(())
+                        })?;
+                        Ok((target.path().to_owned(), dpi))
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    crate::recalc_sched::drop_large_workbook_and_collect(wb);
+                    render_res
+                }
+            };
+            let _ = tx.send(res);
+        }) {
+            let _ = tx_err.send(Err(format!("无法启动后台 PNG 导出线程：{err}")));
+        }
+    }
+
+    pub fn poll_png_export(&mut self, ctx: &egui::Context) -> Option<Result<(PathBuf, u32), String>> {
+        let rx = self.png_export.as_ref()?;
+        match rx.try_recv() {
+            Ok(res) => {
+                self.png_export = None;
+                ctx.request_repaint();
+                Some(res)
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                None
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.png_export = None;
+                ctx.request_repaint();
+                Some(Err("后台 PNG 导出线程异常中止".into()))
+            }
         }
     }
 

@@ -1070,7 +1070,30 @@ pub(crate) struct FormatDialogState {
     pub(crate) fmt_border_color: [u8; 3],
 }
 
-/// 8b. 页面设置与打印预览对话框状态（13 字段）。
+#[derive(Clone, PartialEq)]
+pub(crate) struct PageSetupPaginationKey {
+    pub(crate) doc_uid: u64,
+    pub(crate) sheet_idx: usize,
+    pub(crate) sheet_id: u64,
+    pub(crate) doc_gen: u64,
+    pub(crate) cells: sheetcore::store::CellVersion,
+    pub(crate) style_rev: u64,
+    pub(crate) rows_rev: u64,
+    pub(crate) cols_rev: u64,
+    pub(crate) hidden_rows_rev: u64,
+    pub(crate) hidden_rows_user_rev: u64,
+    pub(crate) hidden_cols_rev: u64,
+    pub(crate) merges_rev: u64,
+    pub(crate) objects_fp: u64,
+    pub(crate) setup: sheetcore::page::PageSetup,
+}
+
+pub(crate) struct PageSetupPaginationCache {
+    pub(crate) key: PageSetupPaginationKey,
+    pub(crate) layout: Arc<sheetcore::print::Layout>,
+}
+
+/// 8b. 页面设置与打印预览对话框状态（含分页缓存，消除打开期间每帧重复 `paginate()`）。
 pub(crate) struct PageSetupDialogState {
     pub(crate) page_setup_open: bool,
     pub(crate) page_setup_draft: sheetcore::page::PageSetup,
@@ -1085,6 +1108,9 @@ pub(crate) struct PageSetupDialogState {
     pub(crate) preview_page: usize,
     pub(crate) preview_zoom: f32,
     pub(crate) hf_dlg: bool,
+    pub(crate) pagination_cache: Option<PageSetupPaginationCache>,
+    #[cfg(test)]
+    pub(crate) pagination_recompute_count: u64,
 }
 
 /// 8c. 批注便签编辑器状态（6 字段）。
@@ -1305,6 +1331,7 @@ impl DialogsState {
         self.format.fmt_merge_pending = None;
 
         self.page_setup.page_setup_open = false;
+        self.page_setup.pagination_cache = None;
         self.page_setup.hf_dlg = false;
         self.page_setup.print_preview = false;
 

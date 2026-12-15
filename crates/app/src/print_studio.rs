@@ -6,7 +6,7 @@
 //! - 零豆腐块多字体回退链 PDF（自动加载 Windows `.ttc` CJK 字体 + 整簿侧边栏 `/Outlines` 书签目录）；
 //! - 150 / 300 DPI 高清 PNG 出版图导出 + 可视化左/中/右三区页眉页脚设计器 + 水印工作室。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -64,6 +64,18 @@ pub(crate) struct PrintStudioState {
     pub preview_textures: HashMap<String, egui::TextureHandle>,
     /// 可视化三区页眉页脚设计器草稿
     pub hf_draft: Option<HfDraft>,
+    /// 纸面拖拽页边距期间的本地草稿 `(sheet_id, [left, right, top, bottom])`（仅松手时提交一次 `set_page`）
+    pub drag_margins: Option<(u64, [f32; 4])>,
+    /// 水印滑杆/文本实时拖拽草稿 `(sheet_id, WatermarkConfig)`（拖拽中画布即时预览，松手/失焦提交一次 `set_page`）
+    pub watermark_draft: Option<(u64, sheetcore::page::WatermarkConfig)>,
+    #[cfg(test)]
+    pub last_paper_rect: Option<Rect>,
+    #[cfg(test)]
+    pub last_wm_size_slider_rect: Option<(Rect, Rect)>,
+    #[cfg(test)]
+    pub last_wm_header_rect: Option<(Rect, Rect)>,
+    #[cfg(test)]
+    pub last_page_setup_btn_rect: Option<(Rect, Rect)>,
 }
 
 impl Default for PrintStudioState {
@@ -82,6 +94,16 @@ impl Default for PrintStudioState {
             devmode_override: None,
             preview_textures: HashMap::new(),
             hf_draft: None,
+            drag_margins: None,
+            watermark_draft: None,
+            #[cfg(test)]
+            last_paper_rect: None,
+            #[cfg(test)]
+            last_wm_size_slider_rect: None,
+            #[cfg(test)]
+            last_wm_header_rect: None,
+            #[cfg(test)]
+            last_page_setup_btn_rect: None,
         }
     }
 }
@@ -199,7 +221,8 @@ pub(crate) fn make_header_ctx(wb: &sheetcore::Workbook, sheet_idx: usize) -> Hea
 }
 
 /// 将 `sheetcore::print::Out` 矢量显示列表完整绘制到 `egui::Painter` 纸张矩形上
-/// （预览、缩略图、双页对开 100% 复用同一管线）
+/// （预览、缩略图、双页对开 100% 复用同一管线；拖拽水印草稿时可通过 `watermark_override` 零重算即时叠加）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_out_on_egui(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -208,6 +231,7 @@ pub(crate) fn paint_out_on_egui(
     ops: &Out,
     textures: &mut HashMap<String, egui::TextureHandle>,
     is_thumbnail: bool,
+    watermark_override: Option<&[sheetcore::print::WatermarkOp]>,
 ) {
     let page_clip = page_rect.intersect(painter.clip_rect());
     if page_clip.width() <= 0.2 || page_clip.height() <= 0.2 {
@@ -426,8 +450,9 @@ pub(crate) fn paint_out_on_egui(
     }
 
     // 9. 半透明斜角 / 平铺矢量水印（`(wm.x, wm.y)` 已是旋转后左基线原点，只需沿法线抬升字高基线）
-    if !ops.watermarks.is_empty() {
-        for wm in &ops.watermarks {
+    let watermarks = watermark_override.unwrap_or(&ops.watermarks);
+    if !watermarks.is_empty() {
+        for wm in watermarks {
             let px_size = (wm.size * s_pt).max(5.0);
             let a8 = (wm.opacity.clamp(0.02, 0.9) * 255.0).round() as u8;
             let col = Color32::from_rgba_unmultiplied(wm.color[0], wm.color[1], wm.color[2], a8);
@@ -484,13 +509,23 @@ fn paint_preview_paper_sheet(
     ops: &Out,
     textures: &mut HashMap<String, egui::TextureHandle>,
     pal: crate::theme::ThemePalette,
+    watermark_override: Option<&[sheetcore::print::WatermarkOp]>,
 ) {
     let shadow = preview_paper_shadow(pal);
     if shadow != egui::epaint::Shadow::NONE {
         outer_painter.add(shadow.as_shape(pr, egui::CornerRadius::same(2)));
     }
     paper_painter.rect_filled(pr, 2.0, Color32::WHITE);
-    paint_out_on_egui(ctx, paper_painter, pr, ph, ops, textures, false);
+    paint_out_on_egui(
+        ctx,
+        paper_painter,
+        pr,
+        ph,
+        ops,
+        textures,
+        false,
+        watermark_override,
+    );
     let border = if pal.theme.resolve() == crate::theme::AppTheme::HighContrast {
         pal.card_border
     } else {
@@ -606,22 +641,247 @@ fn selected_page_indices(
     }
 }
 
+struct SheetPrintPlan {
+    sheet_idx: usize,
+    layout: Layout,
+    spec: native_print::PrintPageSpec,
+    page_indices: Vec<usize>,
+    include_comment_summary: bool,
+}
+
+struct NativePrintPlan {
+    media_specs: Vec<native_print::PrintPageSpec>,
+    sheets: Vec<SheetPrintPlan>,
+}
+
+/// 按需逐页流式生成原生打印载荷的迭代器：
+/// - 每张工作表仅在进入时构建一份 `SheetPageRenderer`（共享 `CfStats`/`MergeIndex`/`Calc`），离开该表立即释放；
+/// - 每次 `next()` 仅生成并交出当前 1 页 `Out`，GDI 绘制完成后立即 `drop`，禁止在内存中堆积整份作业的 `Vec<Out>`。
+struct NativePrintPageStream<'a> {
+    wb: &'a sheetcore::Workbook,
+    plans: Vec<SheetPrintPlan>,
+    plan_idx: usize,
+    page_cursor: usize,
+    comments_emitted: bool,
+    renderer: Option<sheetcore::print::SheetPageRenderer<'a>>,
+    pending_comments: VecDeque<(native_print::PrintPageSpec, Out)>,
+}
+
+impl<'a> NativePrintPageStream<'a> {
+    fn new(wb: &'a sheetcore::Workbook, plans: Vec<SheetPrintPlan>) -> Self {
+        Self {
+            wb,
+            plans,
+            plan_idx: 0,
+            page_cursor: 0,
+            comments_emitted: false,
+            renderer: None,
+            pending_comments: VecDeque::new(),
+        }
+    }
+}
+
+impl<'a> Iterator for NativePrintPageStream<'a> {
+    type Item = anyhow::Result<native_print::StreamingPage<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((spec, out)) = self.pending_comments.pop_front() {
+                return Some(Ok(native_print::StreamingPage {
+                    spec,
+                    out: native_print::PageOut::Owned(out),
+                }));
+            }
+            let plan = self.plans.get(self.plan_idx)?;
+            if self.page_cursor < plan.page_indices.len() {
+                let pi = plan.page_indices[self.page_cursor];
+                self.page_cursor += 1;
+                let sheet_idx = plan.sheet_idx;
+                let renderer = self
+                    .renderer
+                    .get_or_insert_with(|| sheetcore::print::SheetPageRenderer::new(self.wb, sheet_idx));
+                let out = renderer.page_ops(&plan.layout, pi, self.wb.path.as_deref());
+                return Some(Ok(native_print::StreamingPage {
+                    spec: plan.spec,
+                    out: native_print::PageOut::Owned(out),
+                }));
+            }
+            // 本表常规页渲染完毕，立即释放整表渲染器（CfStats/Calc 等）
+            self.renderer = None;
+            if plan.include_comment_summary && !self.comments_emitted {
+                self.comments_emitted = true;
+                let spec = plan.spec;
+                for cp in comment_summary_pages(self.wb, plan.sheet_idx, &plan.layout) {
+                    self.pending_comments.push_back((spec, cp));
+                }
+                if let Some((spec, out)) = self.pending_comments.pop_front() {
+                    return Some(Ok(native_print::StreamingPage {
+                        spec,
+                        out: native_print::PageOut::Owned(out),
+                    }));
+                }
+            }
+            self.plan_idx += 1;
+            self.page_cursor = 0;
+            self.comments_emitted = false;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_native_print_plan(
+    wb: &sheetcore::Workbook,
+    active_sheet: usize,
+    scope: u8,
+    sel_rect: (u32, u32, u32, u32),
+    print_range: u8,
+    preview_page: usize,
+    print_from: u32,
+    print_to: u32,
+    range_text: &str,
+    en: bool,
+) -> Result<NativePrintPlan, String> {
+    let sheet_indices: Vec<usize> = if scope == 1 {
+        wb.sheets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.hidden)
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        vec![active_sheet]
+    };
+
+    let mut media_specs = Vec::new();
+    let mut sheets = Vec::with_capacity(sheet_indices.len());
+    for idx in sheet_indices {
+        let sh = &wb.sheets[idx];
+        let eff_base = sheetcore::print::effective_page_setup(wb, idx);
+        let setup = effective_setup_for_scope(sh, &eff_base, scope, sel_rect);
+        let layout = paginate(sh, &setup);
+        let (pw, ph) = layout.page_size;
+        let page_list = if scope == 1 {
+            (0..layout.pages.len()).collect::<Vec<_>>()
+        } else {
+            selected_page_indices(
+                print_range,
+                preview_page,
+                print_from,
+                print_to,
+                range_text,
+                layout.pages.len(),
+            )
+        };
+        if scope != 1 && print_range == 2 && page_list.is_empty() {
+            let total_pages = layout.pages.len().max(1);
+            return Err(if en {
+                let unit = if total_pages == 1 { "page" } else { "pages" };
+                format!(
+                    "Invalid custom page range or out of bounds ({total_pages} {unit} total)"
+                )
+            } else {
+                format!("自定义页码范围无效或超出总页数（共 {total_pages} 页）")
+            });
+        }
+        let include_comment_summary = scope == 1 || print_range == 0;
+        let has_any_pages = !page_list.is_empty()
+            || (include_comment_summary
+                && setup.print_comments == 1
+                && (!sh.notes.is_empty() || !sh.threads.is_empty()));
+        if !has_any_pages {
+            continue;
+        }
+        let spec = native_print::PrintPageSpec {
+            width_pt: pw,
+            height_pt: ph,
+            paper_code: setup.paper,
+            landscape: setup.landscape,
+            black_and_white: setup.black_and_white,
+        };
+        media_specs.push(spec);
+        sheets.push(SheetPrintPlan {
+            sheet_idx: idx,
+            layout,
+            spec,
+            page_indices: page_list,
+            include_comment_summary,
+        });
+    }
+
+    if media_specs.is_empty() {
+        return Err(if en {
+            "Nothing to print in the selected range"
+        } else {
+            "当前范围没有可打印内容"
+        }
+        .into());
+    }
+    Ok(NativePrintPlan {
+        media_specs,
+        sheets,
+    })
+}
+
+/// 计算工作表浮动对象与辅助集合的轻量指纹（纳入图表 `anchor`、图片 `rect`/`off`、
+/// 文本框 `(from, to)` 锚点坐标及批注/迷你图/条件格式/行列样式计数），供页面设置分页缓存与打印预览缓存共用。
+#[inline]
+pub(crate) fn sheet_print_objects_fingerprint(sheet: &sheetcore::Sheet) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sheet.pictures.len().hash(&mut h);
+    for pic in &sheet.pictures {
+        pic.rect.hash(&mut h);
+        pic.off.hash(&mut h);
+    }
+    sheet.charts.len().hash(&mut h);
+    for ch in &sheet.charts {
+        ch.anchor.hash(&mut h);
+    }
+    sheet.textboxes.len().hash(&mut h);
+    for tb in &sheet.textboxes {
+        tb.from.hash(&mut h);
+        tb.to.hash(&mut h);
+    }
+    sheet.notes.len().hash(&mut h);
+    sheet.threads.len().hash(&mut h);
+    sheet.sparklines.len().hash(&mut h);
+    sheet.cf.blocks.len().hash(&mut h);
+    sheet.rich.len().hash(&mut h);
+    sheet.row_styles.len().hash(&mut h);
+    sheet.col_styles.len().hash(&mut h);
+    h.finish()
+}
+
 impl SheetApp {
-    /// 获取当前预览页（支持缓存加速，包含对象/批注/迷你图版本防脏）
-    fn cached_preview_layout_and_ops(
-        &mut self,
-        setup: &PageSetup,
-        req_page: usize,
-    ) -> (std::sync::Arc<Layout>, std::sync::Arc<Out>, usize) {
+    /// 计算打印工作室当前作用域下的 `(base_setup, effective_setup)`，
+    /// 供实时预览与后台单页 PNG 导出共享完全一致的缓存键。
+    fn current_studio_effective_setup(&self) -> (PageSetup, PageSetup) {
         let sheet = self.wb.sheet(self.sheet_idx);
-        let extra_fp = (sheet.pictures.len() as u64)
-            .wrapping_mul(131)
-            .wrapping_add(sheet.charts.len() as u64 * 17)
-            .wrapping_add(sheet.notes.len() as u64 * 257)
-            .wrapping_add(sheet.sparklines.len() as u64 * 1021)
-            .wrapping_add(sheet.rich.len() as u64 * 4099)
+        let base_setup = if self.dialogs.page_setup.page_setup_open
+            && self.dialogs.page_setup.page_setup_sheet == sheet.identity
+        {
+            self.dialogs.page_setup.page_setup_draft.clone()
+        } else {
+            sheet.page.clone()
+        };
+        let mut eff_setup = effective_setup_for_scope(
+            sheet,
+            &base_setup,
+            self.print_studio.scope,
+            self.sel_rect(),
+        );
+        if eff_setup.title_rows.is_none() {
+            eff_setup.title_rows =
+                sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx).title_rows;
+        }
+        (base_setup, eff_setup)
+    }
+
+    fn preview_cache_key(&self, setup: &PageSetup) -> crate::grid_render_cache::PrintPreviewCacheKey {
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let extra_fp = sheet_print_objects_fingerprint(sheet)
             .wrapping_add(self.doc_gen.wrapping_mul(31));
-        let cache_key = (
+        (
             self.doc_uid,
             sheet.identity,
             sheet.cell_version().clone(),
@@ -634,23 +894,41 @@ impl SheetApp {
             sheet.merges_revision() ^ extra_fp,
             setup.clone(),
             self.wb.path.clone(),
-        );
+        )
+    }
+
+    /// 获取当前预览页（复用 `SheetRenderCache` 与 LRU 单页缓存，含对象/批注/迷你图版本防脏）
+    fn cached_preview_layout_and_ops(
+        &mut self,
+        setup: &PageSetup,
+        req_page: usize,
+    ) -> (std::sync::Arc<Layout>, std::sync::Arc<Out>, usize) {
+        let cache_key = self.preview_cache_key(setup);
         let hit = self
-            .caches.normal_page_breaks
+            .caches
+            .normal_page_breaks
             .print_preview
             .as_ref()
             .is_some_and(|c| c.key == cache_key);
         if !hit {
-            let built = std::sync::Arc::new(paginate(sheet, setup));
+            let built = std::sync::Arc::new(paginate(self.wb.sheet(self.sheet_idx), setup));
+            let renderer = sheetcore::print::SheetRenderCache::new(&self.wb, self.sheet_idx);
+            #[cfg(test)]
+            {
+                self.caches.normal_page_breaks.print_preview_renderer_builds += 1;
+            }
             self.caches.normal_page_breaks.print_preview =
                 Some(crate::grid_render_cache::PrintPreviewCache {
                     key: cache_key,
                     layout: built,
+                    renderer,
                     page_ops: std::collections::HashMap::new(),
+                    access_clock: 0,
                 });
         }
         let layout = self
-            .caches.normal_page_breaks
+            .caches
+            .normal_page_breaks
             .print_preview
             .as_ref()
             .unwrap()
@@ -667,29 +945,39 @@ impl SheetApp {
         layout: &Layout,
         page_no: usize,
     ) -> std::sync::Arc<Out> {
-        if let Some(ops) = self
-            .caches.normal_page_breaks
-            .print_preview
-            .as_ref()
-            .and_then(|c| c.page_ops.get(&page_no))
-            .cloned()
-        {
-            return ops;
+        let wb = &self.wb;
+        let si = self.sheet_idx;
+        if let Some(cache) = self.caches.normal_page_breaks.print_preview.as_mut() {
+            if let Some((tick, ops)) = cache.page_ops.get_mut(&page_no) {
+                cache.access_clock = cache.access_clock.wrapping_add(1);
+                *tick = cache.access_clock;
+                return ops.clone();
+            }
+            let built = std::sync::Arc::new(cache.renderer.page_ops(
+                wb,
+                si,
+                layout,
+                page_no,
+                wb.path.as_deref(),
+            ));
+            if cache.page_ops.len() >= crate::grid_render_cache::PRINT_PREVIEW_PAGE_OPS_CAP
+                && let Some((&oldest_page, _)) = cache.page_ops.iter().min_by_key(|(_, (t, _))| *t)
+            {
+                cache.page_ops.remove(&oldest_page);
+            }
+            cache.access_clock = cache.access_clock.wrapping_add(1);
+            cache
+                .page_ops
+                .insert(page_no, (cache.access_clock, built.clone()));
+            return built;
         }
-        let built = std::sync::Arc::new(page_ops_with(
-            &self.wb,
-            self.sheet_idx,
+        std::sync::Arc::new(page_ops_with(
+            wb,
+            si,
             layout,
             page_no,
-            self.wb.path.as_deref(),
-        ));
-        if let Some(cache) = self.caches.normal_page_breaks.print_preview.as_mut() {
-            if cache.page_ops.len() >= 64 {
-                cache.page_ops.clear();
-            }
-            cache.page_ops.insert(page_no, built.clone());
-        }
-        built
+            wb.path.as_deref(),
+        ))
     }
 
     fn printer_options(&self) -> native_print::NativePrintOptions {
@@ -753,82 +1041,22 @@ impl SheetApp {
         let doc_title = wb_snap.title();
 
         let run_print = move || -> Result<String, String> {
-            let source = wb_snap.path.as_deref();
-            let mut rendered = Vec::new();
-            let sheet_indices: Vec<usize> = if scope == 1 {
-                wb_snap
-                    .sheets
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| !s.hidden)
-                    .map(|(i, _)| i)
-                    .collect()
-            } else {
-                vec![si]
-            };
-
-            for idx in sheet_indices {
-                let sh = &wb_snap.sheets[idx];
-                let eff_base = sheetcore::print::effective_page_setup(&wb_snap, idx);
-                let setup = effective_setup_for_scope(sh, &eff_base, scope, sel_rect);
-                let layout = paginate(sh, &setup);
-                let (pw, ph) = layout.page_size;
-                let page_list = if scope == 1 {
-                    (0..layout.pages.len()).collect::<Vec<_>>()
-                } else {
-                    selected_page_indices(
-                        print_range,
-                        preview_page,
-                        print_from,
-                        print_to,
-                        &range_text,
-                        layout.pages.len(),
-                    )
-                };
-                if scope != 1 && print_range == 2 && page_list.is_empty() {
-                    let total_pages = layout.pages.len().max(1);
-                    return Err(if en {
-                        let unit = if total_pages == 1 { "page" } else { "pages" };
-                        format!(
-                            "Invalid custom page range or out of bounds ({total_pages} {unit} total)"
-                        )
-                    } else {
-                        format!("自定义页码范围无效或超出总页数（共 {total_pages} 页）")
-                    });
-                }
-                let mut sheet_renderer =
-                    sheetcore::print::SheetPageRenderer::new(&wb_snap, idx);
-                for pi in page_list {
-                    let out = sheet_renderer.page_ops(&layout, pi, source);
-                    rendered.push((pw, ph, setup.paper, setup.landscape, setup.black_and_white, out));
-                }
-                if scope == 1 || print_range == 0 {
-                    for cp in comment_summary_pages(&wb_snap, idx, &layout) {
-                        rendered.push((pw, ph, setup.paper, setup.landscape, setup.black_and_white, cp));
-                    }
-                }
-            }
-
-            if rendered.is_empty() {
-                return Err(if en {
-                    "Nothing to print in the selected range"
-                } else {
-                    "当前范围没有可打印内容"
-                }
-                .into());
-            }
-            let jobs: Vec<native_print::PrintPageJob<'_>> = rendered
-                .iter()
-                .map(|(pw, ph, paper, land, black_and_white, out)| native_print::PrintPageJob {
-                    width_pt: *pw,
-                    height_pt: *ph,
-                    paper_code: *paper,
-                    landscape: *land,
-                    black_and_white: *black_and_white,
-                    out,
-                })
-                .collect();
-            native_print::print_pages_gdi(&doc_title, &jobs, &opts).map_err(|e| format!("{e:#}"))
+            let plan = build_native_print_plan(
+                &wb_snap,
+                si,
+                scope,
+                sel_rect,
+                print_range,
+                preview_page,
+                print_from,
+                print_to,
+                &range_text,
+                en,
+            )?;
+            let media_specs = plan.media_specs;
+            let stream = NativePrintPageStream::new(&wb_snap, plan.sheets);
+            native_print::print_pages_gdi_streaming(&doc_title, &media_specs, stream, &opts)
+                .map_err(|e| format!("{e:#}"))
         };
 
         if cfg!(test) || std::env::var_os("SC_PRINT_EXIT").is_some() {
@@ -1044,8 +1272,11 @@ impl SheetApp {
         }
     }
 
-    /// 导出当前预览页为 150/300 DPI 出版级高清 PNG
+    /// 导出当前预览页为 150/300 DPI 出版级高清 PNG（全程后台线程光栅化/编码/落盘，优先复用预览缓存 `Arc<Out>`）
     pub(crate) fn export_current_page_png_dialog(&mut self) {
+        if self.tasks.png_export.is_some() {
+            return;
+        }
         let en = crate::i18n::is_en();
         let page_no = self.dialogs.page_setup.preview_page + 1;
         let Some(path) = rfd::FileDialog::new()
@@ -1059,39 +1290,93 @@ impl SheetApp {
         else {
             return;
         };
-        let Some(target) = self.selected_export_target(&path) else { return };
+        if let Some(target) = self.selected_export_target(&path) {
+            self.export_current_page_png_selected(target);
+        }
+    }
+
+    /// 导出当前预览页 PNG 到指定路径（后台异步执行）
+    pub(crate) fn export_current_page_png_to(&mut self, path: &Path) {
+        if self.tasks.png_export.is_some() {
+            return;
+        }
+        if let Some(target) = self.capture_export_target(path) {
+            self.export_current_page_png_selected(target);
+        }
+    }
+
+    fn export_current_page_png_selected(&mut self, target: sheetcore::xlsx::SaveTarget) {
+        if self.tasks.png_export.is_some() {
+            return;
+        }
+        self.flush_watermark_draft();
+        let en = crate::i18n::is_en();
         let dpi = self.print_studio.png_dpi;
-        let eff_base = sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx);
-        let sheet = self.wb.sheet(self.sheet_idx);
-        let setup = effective_setup_for_scope(sheet, &eff_base, self.print_studio.scope, self.sel_rect());
-        let layout = paginate(sheet, &setup);
-        let pi = self.dialogs.page_setup.preview_page.min(layout.pages.len().saturating_sub(1));
-        let out = page_ops_with(&self.wb, self.sheet_idx, &layout, pi, self.wb.path.as_deref());
-        let (pw, ph) = layout.page_size;
-        match native_print::render_out_to_png_bytes(pw, ph, dpi, &out)
-            .and_then(|bytes| target.write_export(|stage| Ok(std::fs::write(stage, bytes)?)))
+        let (_, eff_setup) = self.current_studio_effective_setup();
+        let cache_key = self.preview_cache_key(&eff_setup);
+        let req_page = self.dialogs.page_setup.preview_page;
+        let cached_hit = self
+            .caches
+            .normal_page_breaks
+            .print_preview
+            .as_ref()
+            .filter(|c| c.key == cache_key)
+            .and_then(|c| {
+                let pi = req_page.min(c.layout.pages.len().saturating_sub(1));
+                c.page_ops
+                    .get(&pi)
+                    .map(|(_, out)| (c.layout.page_size, out.clone()))
+            });
+        let source = match cached_hit {
+            Some((page_size, out)) => crate::document_tasks::PngExportSource::Cached { page_size, out },
+            None => crate::document_tasks::PngExportSource::RenderInBackground {
+                wb: self.wb.clone(),
+                sheet_idx: self.sheet_idx,
+                setup: eff_setup,
+                req_page,
+            },
+        };
+        let path_disp = target.path().display().to_string();
+        self.status = if en {
+            format!("Exporting {dpi} DPI PNG {path_disp} in background…")
+        } else {
+            format!("正在后台导出 {dpi} DPI 高清 PNG {path_disp}…")
+        };
+        self.tasks.start_png_export_async(source, dpi, target);
+    }
+
+    fn flush_watermark_draft(&mut self) {
+        let sheet_id = self.wb.sheet(self.sheet_idx).identity;
+        if let Some((sid, wm)) = self.print_studio.watermark_draft.take()
+            && sid == sheet_id
+            && self.wb.sheet(self.sheet_idx).page.watermark != wm
         {
-            Ok(()) => {
-                self.status = if en {
-                    format!("Exported {dpi} DPI PNG: {}", path.display())
-                } else {
-                    format!("已导出 {dpi} DPI 高清 PNG：{}", path.display())
-                };
-            }
-            Err(e) => {
-                self.status = if en {
-                    format!("PNG export failed: {e:#}")
-                } else {
-                    format!("PNG 导出失败：{e:#}")
-                };
-            }
+            self.set_page(move |p| p.watermark = wm.clone());
         }
     }
 
     /// 超越 Excel / WPS 的一体化打印与出版工作室 (`Ctrl+P`)
     pub(crate) fn draw_print_studio(&mut self, ctx: &egui::Context) {
         if !self.dialogs.page_setup.print_preview {
+            self.print_studio.drag_margins = None;
+            self.print_studio.watermark_draft = None;
             return;
+        }
+        let sheet_id = self.wb.sheet(self.sheet_idx).identity;
+        if self
+            .print_studio
+            .drag_margins
+            .is_some_and(|(sid, _)| sid != sheet_id)
+        {
+            self.print_studio.drag_margins = None;
+        }
+        if self
+            .print_studio
+            .watermark_draft
+            .as_ref()
+            .is_some_and(|(sid, _)| *sid != sheet_id)
+        {
+            self.print_studio.watermark_draft = None;
         }
         let mut open = true;
         let mut do_print = false;
@@ -1106,25 +1391,9 @@ impl SheetApp {
             self.refresh_printers();
         }
         let printing_now = self.app.bg_print_rx.is_some();
+        let exporting_png = self.tasks.png_export.is_some();
 
-        let base_setup = {
-            let sheet = self.wb.sheet(self.sheet_idx);
-            if self.dialogs.page_setup.page_setup_open && self.dialogs.page_setup.page_setup_sheet == sheet.identity {
-                self.dialogs.page_setup.page_setup_draft.clone()
-            } else {
-                sheet.page.clone()
-            }
-        };
-        let mut eff_setup = effective_setup_for_scope(
-            self.wb.sheet(self.sheet_idx),
-            &base_setup,
-            self.print_studio.scope,
-            self.sel_rect(),
-        );
-        if eff_setup.title_rows.is_none() {
-            eff_setup.title_rows =
-                sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx).title_rows;
-        }
+        let (base_setup, eff_setup) = self.current_studio_effective_setup();
         let (layout, ops_cur, total) =
             self.cached_preview_layout_and_ops(&eff_setup, self.dialogs.page_setup.preview_page);
         let page_no = self.dialogs.page_setup.preview_page.min(total - 1);
@@ -1141,7 +1410,7 @@ impl SheetApp {
             };
 
         let visible_sheets_count = self.wb.sheets.iter().filter(|s| !s.hidden).count().max(1);
-        let mut margin_edit: Option<(usize, f32)> = None;
+        let mut margin_commit: Option<[f32; 4]> = None;
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
         let studio_w = if en { 1120.0_f32 } else { 1080.0_f32 };
@@ -1178,7 +1447,10 @@ impl SheetApp {
                             {
                                 do_export_pdf = true;
                             }
-                            if ui_kit::secondary_button(ui, "PNG…")
+                            if exporting_png {
+                                ui.spinner();
+                                ui.label(egui::RichText::new("PNG…").size(12.0));
+                            } else if ui_kit::secondary_button(ui, "PNG…")
                                 .on_hover_text(tr(
                                     "将当前页导出为高分辨率 PNG 出版图",
                                     "Export the current page as a high-resolution PNG image",
@@ -1559,6 +1831,7 @@ impl SheetApp {
                                                     (2, tr("宽", "Wide")),
                                                 ],
                                             ) {
+                                                self.print_studio.drag_margins = None;
                                                 self.set_page(move |p| match picked {
                                                     1 => {
                                                         p.margins =
@@ -1836,21 +2109,36 @@ impl SheetApp {
                                             tr("水印工作室（未启用）", "Watermark Studio (Off)")
                                                 .into()
                                         };
-                                        if ui_kit::dialog_nav_row(
+                                        let wm_hdr_resp = ui_kit::dialog_nav_row(
                                             ui,
                                             ui.available_width(),
                                             26.0,
                                             self.print_studio.watermark_open,
                                             &hdr,
-                                        )
-                                        .clicked()
+                                        );
+                                        #[cfg(test)]
                                         {
+                                            self.print_studio.last_wm_header_rect =
+                                                Some((wm_hdr_resp.rect, ui.clip_rect()));
+                                        }
+                                        if wm_hdr_resp.clicked() {
                                             self.print_studio.watermark_open =
                                                 !self.print_studio.watermark_open;
+                                            if !self.print_studio.watermark_open {
+                                                self.flush_watermark_draft();
+                                            }
                                         }
                                         if self.print_studio.watermark_open {
-                                            let mut wm = base_setup.watermark.clone();
-                                            let mut changed = false;
+                                            let mut wm = self
+                                                .print_studio
+                                                .watermark_draft
+                                                .as_ref()
+                                                .filter(|(sid, _)| *sid == sheet_id)
+                                                .map(|(_, d)| d.clone())
+                                                .unwrap_or_else(|| base_setup.watermark.clone());
+                                            let mut draft_changed = false;
+                                            let mut commit_now = false;
+                                            let mut any_live_edit = false;
                                             ui.horizontal_wrapped(|ui| {
                                                 let presets: &[(&str, bool)] = if en {
                                                     &[
@@ -1885,12 +2173,13 @@ impl SheetApp {
                                                         } else {
                                                             preset.into()
                                                         };
-                                                        changed = true;
+                                                        draft_changed = true;
+                                                        commit_now = true;
                                                     }
                                                 }
                                             });
                                             let wm_input_w = ui.available_width().max(160.0);
-                                            if ui_kit::singleline_input(
+                                            let wm_txt_resp = ui_kit::singleline_input(
                                                 ui,
                                                 &mut wm.text,
                                                 wm_input_w,
@@ -1898,10 +2187,15 @@ impl SheetApp {
                                                     "输入自定义水印文字…",
                                                     "Enter custom watermark text…",
                                                 ),
-                                            )
-                                            .changed()
-                                            {
-                                                changed = true;
+                                            );
+                                            if wm_txt_resp.changed() {
+                                                draft_changed = true;
+                                            }
+                                            if wm_txt_resp.has_focus() {
+                                                any_live_edit = true;
+                                            }
+                                            if wm_txt_resp.lost_focus() && wm != base_setup.watermark {
+                                                commit_now = true;
                                             }
                                             ui.horizontal(|ui| {
                                                 ui.label(
@@ -1909,12 +2203,30 @@ impl SheetApp {
                                                         .size(ui_kit::T_SMALL)
                                                         .color(pal.text_weak),
                                                 );
-                                                changed |= ui
-                                                    .add(ui_kit::VectorSlider::new(
+                                                let sl = ui.add(
+                                                    ui_kit::VectorSlider::new(
                                                         &mut wm.font_size,
                                                         20.0..=92.0,
-                                                    ).a11y_label(tr("字号", "Size")))
-                                                    .changed();
+                                                    )
+                                                    .a11y_label(tr("字号", "Size")),
+                                                );
+                                                #[cfg(test)]
+                                                {
+                                                    self.print_studio.last_wm_size_slider_rect =
+                                                        Some((sl.rect, ui.clip_rect()));
+                                                }
+                                                if sl.changed() {
+                                                    draft_changed = true;
+                                                    if !sl.dragged() && !sl.has_focus() {
+                                                        commit_now = true;
+                                                    }
+                                                }
+                                                if sl.dragged() || sl.has_focus() {
+                                                    any_live_edit = true;
+                                                }
+                                                if ui_kit::slider_edit_finished(&sl) {
+                                                    commit_now = true;
+                                                }
                                             });
                                             ui.horizontal(|ui| {
                                                 ui.label(
@@ -1922,15 +2234,26 @@ impl SheetApp {
                                                         .size(ui_kit::T_SMALL)
                                                         .color(pal.text_weak),
                                                 );
-                                                changed |= ui
-                                                    .add(
-                                                        ui_kit::VectorSlider::new(
-                                                            &mut wm.angle_deg,
-                                                            -60.0..=60.0,
-                                                        ).a11y_label(tr("角度", "Angle"))
-                                                        .suffix("°"),
+                                                let sl = ui.add(
+                                                    ui_kit::VectorSlider::new(
+                                                        &mut wm.angle_deg,
+                                                        -60.0..=60.0,
                                                     )
-                                                    .changed();
+                                                    .a11y_label(tr("角度", "Angle"))
+                                                    .suffix("°"),
+                                                );
+                                                if sl.changed() {
+                                                    draft_changed = true;
+                                                    if !sl.dragged() && !sl.has_focus() {
+                                                        commit_now = true;
+                                                    }
+                                                }
+                                                if sl.dragged() || sl.has_focus() {
+                                                    any_live_edit = true;
+                                                }
+                                                if ui_kit::slider_edit_finished(&sl) {
+                                                    commit_now = true;
+                                                }
                                             });
                                             ui.horizontal(|ui| {
                                                 ui.label(
@@ -1939,24 +2262,36 @@ impl SheetApp {
                                                         .color(pal.text_weak),
                                                 );
                                                 let mut pct = wm.opacity * 100.0;
-                                                if ui
-                                                    .add(
-                                                        ui_kit::VectorSlider::new(&mut pct, 5.0..=55.0).a11y_label(tr("透明", "Opacity"))
-                                                            .suffix("%"),
-                                                    )
-                                                    .changed()
-                                                {
+                                                let sl = ui.add(
+                                                    ui_kit::VectorSlider::new(&mut pct, 5.0..=55.0)
+                                                        .a11y_label(tr("透明", "Opacity"))
+                                                        .suffix("%"),
+                                                );
+                                                if sl.changed() {
                                                     wm.opacity = pct / 100.0;
-                                                    changed = true;
+                                                    draft_changed = true;
+                                                    if !sl.dragged() && !sl.has_focus() {
+                                                        commit_now = true;
+                                                    }
+                                                }
+                                                if sl.dragged() || sl.has_focus() {
+                                                    any_live_edit = true;
+                                                }
+                                                if ui_kit::slider_edit_finished(&sl) {
+                                                    commit_now = true;
                                                 }
                                             });
                                             ui.horizontal_wrapped(|ui| {
-                                                changed |= ui
+                                                if ui
                                                     .checkbox(
                                                         &mut wm.tiled,
                                                         tr("平铺满页", "Tile Across Page"),
                                                     )
-                                                    .changed();
+                                                    .changed()
+                                                {
+                                                    draft_changed = true;
+                                                    commit_now = true;
+                                                }
                                                 if let Some(c) = ui_kit::dialog_segmented_pills(
                                                     ui,
                                                     Some(wm.color),
@@ -1967,11 +2302,21 @@ impl SheetApp {
                                                     ],
                                                 ) {
                                                     wm.color = c;
-                                                    changed = true;
+                                                    draft_changed = true;
+                                                    commit_now = true;
                                                 }
                                             });
-                                            if changed {
-                                                self.set_page(move |p| p.watermark = wm.clone());
+                                            if commit_now {
+                                                self.print_studio.watermark_draft = None;
+                                                if wm != base_setup.watermark {
+                                                    self.set_page(move |p| p.watermark = wm.clone());
+                                                }
+                                            } else if draft_changed
+                                                || (any_live_edit
+                                                    && self.print_studio.watermark_draft.is_some())
+                                            {
+                                                self.print_studio.watermark_draft =
+                                                    Some((sheet_id, wm));
                                             }
                                         }
                                     });
@@ -2011,12 +2356,16 @@ impl SheetApp {
                                                 self.dialogs.page_setup.hf_dlg = true;
                                                 self.print_studio.hf_draft = None;
                                             }
-                                            if ui_kit::secondary_button(
+                                            let ps_btn_resp = ui_kit::secondary_button(
                                                 ui,
                                                 tr("高级页面设置…", "Page Setup…"),
-                                            )
-                                            .clicked()
+                                            );
+                                            #[cfg(test)]
                                             {
+                                                self.print_studio.last_page_setup_btn_rect =
+                                                    Some((ps_btn_resp.rect, ui.clip_rect()));
+                                            }
+                                            if ps_btn_resp.clicked() {
                                                 do_page_setup = true;
                                             }
                                         });
@@ -2050,6 +2399,25 @@ impl SheetApp {
                     ui.separator();
 
                     // ==================== 右侧出版级实时纸张画布 ====================
+                    let live_watermark_ops: Option<Vec<sheetcore::print::WatermarkOp>> = self
+                        .print_studio
+                        .watermark_draft
+                        .as_ref()
+                        .filter(|(sid, _)| *sid == sheet_id)
+                        .map(|(_, wm)| {
+                            sheetcore::print::watermark_ops(wm, eff_setup.black_and_white, pw, ph)
+                        })
+                        .or_else(|| {
+                            let live_wm = &self.wb.sheet(self.sheet_idx).page.watermark;
+                            (live_wm != &eff_setup.watermark).then(|| {
+                                sheetcore::print::watermark_ops(
+                                    live_wm,
+                                    eff_setup.black_and_white,
+                                    pw,
+                                    ph,
+                                )
+                            })
+                        });
                     ui.vertical(|ui| {
                         let avail_w = ui.available_width().max(360.0);
                         ui.set_width(avail_w);
@@ -2322,6 +2690,7 @@ impl SheetApp {
                                                                     .print_studio
                                                                     .preview_textures,
                                                                 true,
+                                                                live_watermark_ops.as_deref(),
                                                             );
                                                             p.rect_stroke(
                                                                 paper_rect,
@@ -2444,6 +2813,11 @@ impl SheetApp {
                                                             Sense::hover(),
                                                         );
                                                         let pr = resp.rect;
+                                                        #[cfg(test)]
+                                                        {
+                                                            self.print_studio.last_paper_rect =
+                                                                Some(pr);
+                                                        }
                                                         paint_preview_paper_sheet(
                                                             ctx,
                                                             ui.painter(),
@@ -2453,22 +2827,29 @@ impl SheetApp {
                                                             &ops_cur,
                                                             &mut self.print_studio.preview_textures,
                                                             pal,
+                                                            live_watermark_ops.as_deref(),
                                                         );
 
-                                                        // 纸面直接拖拽 4 条页边距参考线（左/右/上/下）
+                                                        let mut active_margins = margins;
+                                                        if let Some((sid, dm)) =
+                                                            self.print_studio.drag_margins
+                                                            && sid == sheet_id
+                                                        {
+                                                            active_margins[0..4]
+                                                                .copy_from_slice(&dm);
+                                                        }
+
+                                                        // 纸面直接拖拽 4 条页边距参考线（左/右/上/下；拖拽中仅更新本地草稿，松手提交一次 `set_page`）
                                                         if show_guides {
-                                                            paint_margin_guide_lines(
-                                                                &painter, pr, ph, margins,
-                                                            );
                                                             let s_pt = page_h / ph.max(1.0);
-                                                            let lx =
-                                                                pr.min.x + margins[0] * 72.0 * s_pt;
-                                                            let rx =
-                                                                pr.max.x - margins[1] * 72.0 * s_pt;
-                                                            let ty =
-                                                                pr.min.y + margins[2] * 72.0 * s_pt;
-                                                            let by =
-                                                                pr.max.y - margins[3] * 72.0 * s_pt;
+                                                            let lx = pr.min.x
+                                                                + active_margins[0] * 72.0 * s_pt;
+                                                            let rx = pr.max.x
+                                                                - active_margins[1] * 72.0 * s_pt;
+                                                            let ty = pr.min.y
+                                                                + active_margins[2] * 72.0 * s_pt;
+                                                            let by = pr.max.y
+                                                                - active_margins[3] * 72.0 * s_pt;
                                                             let handles = [
                                                                 (
                                                                     0usize,
@@ -2531,6 +2912,23 @@ impl SheetApp {
                                                                     tr("下边距", "Bottom Margin"),
                                                                 ),
                                                             ];
+                                                            let margin_inches_at = |idx: usize, pos: Pos2| -> f32 {
+                                                                match idx {
+                                                                    0 => ((pos.x - pr.min.x)
+                                                                        / (72.0 * s_pt))
+                                                                        .clamp(0.0, 2.5),
+                                                                    1 => ((pr.max.x - pos.x)
+                                                                        / (72.0 * s_pt))
+                                                                        .clamp(0.0, 2.5),
+                                                                    2 => ((pos.y - pr.min.y)
+                                                                        / (72.0 * s_pt))
+                                                                        .clamp(0.0, 2.5),
+                                                                    _ => ((pr.max.y - pos.y)
+                                                                        / (72.0 * s_pt))
+                                                                        .clamp(0.0, 2.5),
+                                                                }
+                                                            };
+                                                            let mut drag_readout: Option<(Pos2, &str, f32)> = None;
                                                             for (idx, hrect, horiz, label) in
                                                                 handles
                                                             {
@@ -2553,80 +2951,109 @@ impl SheetApp {
                                                                     && let Some(pos) =
                                                                         hr.interact_pointer_pos()
                                                                 {
-                                                                    let inches = match idx {
-                                                                        0 => ((pos.x - pr.min.x)
-                                                                            / (72.0 * s_pt))
-                                                                            .clamp(0.0, 2.5),
-                                                                        1 => ((pr.max.x - pos.x)
-                                                                            / (72.0 * s_pt))
-                                                                            .clamp(0.0, 2.5),
-                                                                        2 => ((pos.y - pr.min.y)
-                                                                            / (72.0 * s_pt))
-                                                                            .clamp(0.0, 2.5),
-                                                                        _ => ((pr.max.y - pos.y)
-                                                                            / (72.0 * s_pt))
-                                                                            .clamp(0.0, 2.5),
-                                                                    };
-                                                                    margin_edit =
-                                                                        Some((idx, inches));
-                                                                    let readout = format!(
-                                                                        "{label}: {:.1} mm",
-                                                                        inches * 25.4
-                                                                    );
-                                                                    let galley =
-                                                                        painter.layout_no_wrap(
-                                                                            readout,
-                                                                            ui_kit::medium_in(
-                                                                                ctx, 12.0,
-                                                                            ),
-                                                                            pal.text,
-                                                                        );
-                                                                    let pill_sz = galley.size()
-                                                                        + Vec2::new(12.0, 6.0);
-                                                                    let pill_min = Pos2::new(
-                                                                        (pos.x + 10.0).clamp(
-                                                                            pr.min.x + 4.0,
-                                                                            (pr.max.x
-                                                                                - pill_sz.x
-                                                                                - 4.0)
-                                                                                .max(pr.min.x + 4.0),
-                                                                        ),
-                                                                        (pos.y - pill_sz.y - 8.0)
-                                                                            .clamp(
-                                                                                pr.min.y + 4.0,
-                                                                                (pr.max.y
-                                                                                    - pill_sz.y
-                                                                                    - 4.0)
-                                                                                    .max(
-                                                                                        pr.min.y
-                                                                                            + 4.0,
-                                                                                    ),
-                                                                            ),
-                                                                    );
-                                                                    let pill_rect =
-                                                                        Rect::from_min_size(
-                                                                            pill_min, pill_sz,
-                                                                        );
-                                                                    painter.rect(
-                                                                        pill_rect,
-                                                                        4.0,
-                                                                        pal.dialog_bg,
-                                                                        Stroke::new(
-                                                                            1.25f32, pal.accent,
-                                                                        ),
-                                                                        egui::StrokeKind::Inside,
-                                                                    );
-                                                                    let tpos =
-                                                                        Align2::CENTER_CENTER
-                                                                            .anchor_size(
-                                                                                pill_rect.center(),
-                                                                                galley.size(),
-                                                                            )
-                                                                            .min;
-                                                                    painter.galley(
-                                                                        tpos, galley, pal.text,
-                                                                    );
+                                                                    let inches =
+                                                                        margin_inches_at(idx, pos);
+                                                                    active_margins[idx] = inches;
+                                                                    self.print_studio.drag_margins =
+                                                                        Some((
+                                                                            sheet_id,
+                                                                            [
+                                                                                active_margins[0],
+                                                                                active_margins[1],
+                                                                                active_margins[2],
+                                                                                active_margins[3],
+                                                                            ],
+                                                                        ));
+                                                                    drag_readout =
+                                                                        Some((pos, label, inches));
                                                                 }
+                                                                if hr.drag_stopped() {
+                                                                    let mut dm = self
+                                                                        .print_studio
+                                                                        .drag_margins
+                                                                        .take()
+                                                                        .filter(|(sid, _)| {
+                                                                            *sid == sheet_id
+                                                                        })
+                                                                        .map(|(_, d)| d)
+                                                                        .unwrap_or([
+                                                                            active_margins[0],
+                                                                            active_margins[1],
+                                                                            active_margins[2],
+                                                                            active_margins[3],
+                                                                        ]);
+                                                                    if let Some(pos) =
+                                                                        hr.interact_pointer_pos()
+                                                                    {
+                                                                        dm[idx] = margin_inches_at(
+                                                                            idx, pos,
+                                                                        );
+                                                                    }
+                                                                    active_margins[0..4]
+                                                                        .copy_from_slice(&dm);
+                                                                    margin_commit = Some(dm);
+                                                                }
+                                                            }
+                                                            paint_margin_guide_lines(
+                                                                &painter,
+                                                                pr,
+                                                                ph,
+                                                                active_margins,
+                                                            );
+                                                            if let Some((pos, label, inches)) =
+                                                                drag_readout
+                                                            {
+                                                                let readout = format!(
+                                                                    "{label}: {:.1} mm",
+                                                                    inches * 25.4
+                                                                );
+                                                                let galley = painter.layout_no_wrap(
+                                                                    readout,
+                                                                    ui_kit::medium_in(ctx, 12.0),
+                                                                    pal.text,
+                                                                );
+                                                                let pill_sz = galley.size()
+                                                                    + Vec2::new(12.0, 6.0);
+                                                                let pill_min = Pos2::new(
+                                                                    (pos.x + 10.0).clamp(
+                                                                        pr.min.x + 4.0,
+                                                                        (pr.max.x
+                                                                            - pill_sz.x
+                                                                            - 4.0)
+                                                                            .max(pr.min.x + 4.0),
+                                                                    ),
+                                                                    (pos.y - pill_sz.y - 8.0)
+                                                                        .clamp(
+                                                                            pr.min.y + 4.0,
+                                                                            (pr.max.y
+                                                                                - pill_sz.y
+                                                                                - 4.0)
+                                                                                .max(
+                                                                                    pr.min.y + 4.0,
+                                                                                ),
+                                                                        ),
+                                                                );
+                                                                let pill_rect = Rect::from_min_size(
+                                                                    pill_min, pill_sz,
+                                                                );
+                                                                painter.rect(
+                                                                    pill_rect,
+                                                                    4.0,
+                                                                    pal.dialog_bg,
+                                                                    Stroke::new(
+                                                                        1.25f32, pal.accent,
+                                                                    ),
+                                                                    egui::StrokeKind::Inside,
+                                                                );
+                                                                let tpos = Align2::CENTER_CENTER
+                                                                    .anchor_size(
+                                                                        pill_rect.center(),
+                                                                        galley.size(),
+                                                                    )
+                                                                    .min;
+                                                                painter.galley(
+                                                                    tpos, galley, pal.text,
+                                                                );
                                                             }
                                                         }
 
@@ -2651,10 +3078,14 @@ impl SheetApp {
                                                                     .print_studio
                                                                     .preview_textures,
                                                                 pal,
+                                                                live_watermark_ops.as_deref(),
                                                             );
                                                             if show_guides {
                                                                 paint_margin_guide_lines(
-                                                                    &p2, pr2, ph, margins,
+                                                                    &p2,
+                                                                    pr2,
+                                                                    ph,
+                                                                    active_margins,
                                                                 );
                                                             }
                                                         }
@@ -2673,10 +3104,18 @@ impl SheetApp {
                 }
             });
 
-        if let Some((idx, inches)) = margin_edit {
-            self.set_page(move |p| p.margins[idx] = inches);
+        if let Some(dm) = margin_commit
+            && (0..4).any(|i| (dm[i] - margins[i]).abs() > 1e-4)
+        {
+            self.set_page(move |p| {
+                p.margins[0] = dm[0];
+                p.margins[1] = dm[1];
+                p.margins[2] = dm[2];
+                p.margins[3] = dm[3];
+            });
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.print_studio.drag_margins = None;
             open = false;
         }
         if let Some(p) = goto_page {
@@ -2685,6 +3124,15 @@ impl SheetApp {
         if do_refresh_printers {
             self.dialogs.page_setup.page_setup_printers.clear();
             self.refresh_printers();
+        }
+        if do_print
+            || do_system_print
+            || do_export_pdf
+            || do_export_png
+            || do_page_setup
+            || !open
+        {
+            self.flush_watermark_draft();
         }
         if do_system_print {
             self.system_print();
@@ -2700,6 +3148,9 @@ impl SheetApp {
         }
         if do_page_setup {
             self.open_page_setup();
+        }
+        if !open {
+            self.print_studio.drag_margins = None;
         }
         self.dialogs.page_setup.print_preview = open;
     }
@@ -3294,5 +3745,636 @@ mod tests {
             });
         }
         assert!(app.dialogs.page_setup.hf_dlg);
+    }
+
+    #[test]
+    fn print_studio_reuses_sheet_renderer_and_lru_evicts_past_64_pages() {
+        let _env = TestEnv::new("print_studio_renderer_lru");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        for r in 0..4_000u32 {
+            app.wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r + 1) as f64),
+                    formula: None,
+                },
+            );
+        }
+        app.wb.sheets[0].cf.dxfs.push(sheetcore::cf::Dxf {
+            fill: Some([220, 252, 231]),
+            ..Default::default()
+        });
+        app.wb.sheets[0].cf.blocks.push(sheetcore::cf::CfBlock {
+            ranges: vec![(0, 0, 3_999, 0)],
+            rules: vec![sheetcore::cf::CfRule {
+                kind: sheetcore::cf::CfKind::Avg {
+                    above: true,
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+
+        let setup = app.wb.sheets[0].page.clone();
+        app.caches.normal_page_breaks.print_preview_renderer_builds = 0;
+
+        let (layout, first_ops, total) = app.cached_preview_layout_and_ops(&setup, 0);
+        assert!(
+            total >= 70,
+            "expected >= 70 pages for 3200 rows, got {total}"
+        );
+        let ref_p0 = page_ops_with(&app.wb, 0, &layout, 0, None);
+        assert_eq!(first_ops.rects.len(), ref_p0.rects.len());
+        assert_eq!(first_ops.texts.len(), ref_p0.texts.len());
+
+        // 连续翻页跨越 64 页缓存上限：不得重建 SheetRenderCache，也不得整表清空 page_ops。
+        for p in 1..70 {
+            let _ = app.cached_preview_layout_and_ops(&setup, p);
+        }
+        assert_eq!(
+            app.caches.normal_page_breaks.print_preview_renderer_builds, 1,
+            "SheetRenderCache must be built once and reused across all 70 pages"
+        );
+        let cache = app
+            .caches
+            .normal_page_breaks
+            .print_preview
+            .as_ref()
+            .expect("preview cache present");
+        assert_eq!(
+            cache.page_ops.len(),
+            crate::grid_render_cache::PRINT_PREVIEW_PAGE_OPS_CAP,
+            "LRU eviction must keep 64 hot pages instead of clearing all entries"
+        );
+        for evicted in 0..6 {
+            assert!(
+                !cache.page_ops.contains_key(&evicted),
+                "oldest page {evicted} should have been LRU-evicted"
+            );
+        }
+        for hot in 6..70 {
+            assert!(
+                cache.page_ops.contains_key(&hot),
+                "recent page {hot} should remain cached"
+            );
+        }
+
+        // 重新访问第 6 页刷新其 LRU 时间戳，随后加载第 0 页应淘汰第 7 页而非第 6 页。
+        let _ = app.cached_preview_layout_and_ops(&setup, 6);
+        let _ = app.cached_preview_layout_and_ops(&setup, 0);
+        let cache = app
+            .caches
+            .normal_page_breaks
+            .print_preview
+            .as_ref()
+            .unwrap();
+        assert!(cache.page_ops.contains_key(&6), "touched page 6 must remain cached");
+        assert!(cache.page_ops.contains_key(&0), "newly loaded page 0 must be cached");
+        assert!(!cache.page_ops.contains_key(&7), "now-oldest page 7 must be evicted");
+        assert_eq!(app.caches.normal_page_breaks.print_preview_renderer_builds, 1);
+    }
+
+    #[test]
+    fn print_studio_margin_drag_and_watermark_slider_commit_only_once_on_release() {
+        let _env = TestEnv::new("print_studio_drag_defer");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("利润表".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].page.watermark.text = "内部审阅".into();
+        app.dialogs.page_setup.print_preview = true;
+        app.print_studio.show_thumbnails = false;
+        app.print_studio.facing_pages = false;
+        app.print_studio.show_margin_guides = true;
+        app.print_studio.watermark_open = true;
+
+        let make_input = |t: f64, events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+            time: Some(t),
+            events,
+            ..Default::default()
+        };
+
+        // 首两帧稳定弹窗布局并直接读取纸张矩形。
+        let _ = ctx.run(make_input(0.0, vec![]), |c| app.draw_print_studio(c));
+        let _ = ctx.run(make_input(0.1, vec![]), |c| app.draw_print_studio(c));
+        let paper_rect = app
+            .print_studio
+            .last_paper_rect
+            .expect("preview paper rect must be recorded");
+
+        let ph = app
+            .caches
+            .normal_page_breaks
+            .print_preview
+            .as_ref()
+            .unwrap()
+            .layout
+            .page_size
+            .1;
+        let orig_left = app.wb.sheets[0].page.margins[0];
+        let s_pt = paper_rect.height() / ph;
+        let lx = paper_rect.min.x + orig_left * 72.0 * s_pt;
+        let mid_y = paper_rect.center().y;
+
+        let undo_before = app.undo.depth().0;
+        let doc_gen_before = app.doc_gen;
+        let builds_before = app.caches.normal_page_breaks.print_preview_renderer_builds;
+
+        // 1) 按下并连续 4 帧向右拖拽左边距参考线：拖拽过程中绝不提交 set_page / 不压撤销 / 不清缓存。
+        let _ = ctx.run(
+            make_input(
+                0.2,
+                vec![
+                    egui::Event::PointerMoved(Pos2::new(lx, mid_y)),
+                    egui::Event::PointerButton {
+                        pos: Pos2::new(lx, mid_y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        for (step, dx) in [12.0_f32, 24.0, 36.0, 48.0].into_iter().enumerate() {
+            let pos = Pos2::new(lx + dx, mid_y);
+            let _ = ctx.run(
+                make_input(0.3 + step as f64 * 0.05, vec![egui::Event::PointerMoved(pos)]),
+                |c| app.draw_print_studio(c),
+            );
+            assert!(
+                app.print_studio.drag_margins.is_some(),
+                "drag step {step} must update local drag_margins draft"
+            );
+            assert!(
+                (app.wb.sheets[0].page.margins[0] - orig_left).abs() < 1e-6,
+                "dragging margin must not commit to sheet.page before release"
+            );
+            assert_eq!(
+                app.undo.depth().0,
+                undo_before,
+                "dragging margin must not push undo entries per frame"
+            );
+            assert_eq!(
+                app.doc_gen, doc_gen_before,
+                "dragging margin must not bump doc_gen or invalidate preview cache"
+            );
+            assert_eq!(
+                app.caches.normal_page_breaks.print_preview_renderer_builds, builds_before,
+                "dragging margin must not rebuild PrintPreviewCache"
+            );
+        }
+
+        // 2) 松手释放：仅提交 1 次 set_page，产生恰好 1 条撤销记录。
+        let drop_pos = Pos2::new(lx + 48.0, mid_y);
+        let _ = ctx.run(
+            make_input(
+                0.6,
+                vec![egui::Event::PointerButton {
+                    pos: drop_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        assert!(app.print_studio.drag_margins.is_none());
+        assert!(
+            app.wb.sheets[0].page.margins[0] > orig_left + 0.1,
+            "margin should be committed after release, got {} vs {orig_left}",
+            app.wb.sheets[0].page.margins[0]
+        );
+        assert_eq!(
+            app.undo.depth().0,
+            undo_before + 1,
+            "releasing dragged margin must record exactly 1 undo entry"
+        );
+
+        // 3) 水印滑杆真实拖拽：将左侧面板滚至水印滑杆，连续拖拽期间不提交 set_page，松手后仅提交 1 条撤销。
+        let (init_sl_rect, init_clip) = app
+            .print_studio
+            .last_wm_size_slider_rect
+            .expect("watermark font size slider rect must be recorded");
+        let left_hover = Pos2::new(init_sl_rect.center().x, init_clip.center().y);
+        for k in 0..8 {
+            let (sr, clip) = app.print_studio.last_wm_size_slider_rect.unwrap();
+            if clip.contains(sr.center()) {
+                break;
+            }
+            let _ = ctx.run(
+                make_input(
+                    0.7 + k as f64 * 0.03,
+                    vec![
+                        egui::Event::PointerMoved(left_hover),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, -260.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                ),
+                |c| app.draw_print_studio(c),
+            );
+        }
+        let (wm_slider_rect, wm_clip) = app
+            .print_studio
+            .last_wm_size_slider_rect
+            .expect("watermark font size slider rect must be recorded");
+        assert!(
+            wm_clip.contains(wm_slider_rect.center()),
+            "watermark slider must be scrolled into view: rect={wm_slider_rect:?} clip={wm_clip:?}"
+        );
+        let undo_before_wm = app.undo.depth().0;
+        let orig_wm_size = app.wb.sheets[0].page.watermark.font_size;
+        let track_y = wm_slider_rect.center().y;
+        let start_x = wm_slider_rect.left() + 18.0;
+        let _ = ctx.run(
+            make_input(
+                1.0,
+                vec![
+                    egui::Event::PointerMoved(Pos2::new(start_x, track_y)),
+                    egui::Event::PointerButton {
+                        pos: Pos2::new(start_x, track_y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        for (step, dx) in [12.0_f32, 24.0, 42.0].into_iter().enumerate() {
+            let pos = Pos2::new(start_x + dx, track_y);
+            let _ = ctx.run(
+                make_input(1.05 + step as f64 * 0.03, vec![egui::Event::PointerMoved(pos)]),
+                |c| app.draw_print_studio(c),
+            );
+            assert!(
+                app.print_studio.watermark_draft.is_some(),
+                "watermark slider drag step {step} must maintain local watermark_draft"
+            );
+            assert_eq!(
+                app.wb.sheets[0].page.watermark.font_size, orig_wm_size,
+                "dragging watermark VectorSlider must not commit to sheet.page before release"
+            );
+            assert_eq!(
+                app.undo.depth().0,
+                undo_before_wm,
+                "dragging watermark VectorSlider must not push undo entries per frame"
+            );
+        }
+        let _ = ctx.run(
+            make_input(
+                1.2,
+                vec![egui::Event::PointerButton {
+                    pos: Pos2::new(start_x + 42.0, track_y),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        assert!(app.print_studio.watermark_draft.is_none());
+        assert!(
+            (app.wb.sheets[0].page.watermark.font_size - orig_wm_size).abs() > 0.5,
+            "watermark font_size should commit after slider release"
+        );
+        assert_eq!(
+            app.undo.depth().0,
+            undo_before_wm + 1,
+            "releasing dragged watermark slider must record exactly 1 undo entry"
+        );
+
+        // 4) 折叠水印面板时必须立即提交未落地的 watermark_draft，防止悬空残留。
+        let sheet_id = app.wb.sheets[0].identity;
+        let undo_before_collapse = app.undo.depth().0;
+        let mut collapse_draft = app.wb.sheets[0].page.watermark.clone();
+        collapse_draft.text = "折叠前草稿".into();
+        app.print_studio.watermark_draft = Some((sheet_id, collapse_draft));
+        let (wm_hdr_rect, wm_hdr_clip) = app
+            .print_studio
+            .last_wm_header_rect
+            .expect("watermark header rect recorded");
+        assert!(wm_hdr_clip.contains(wm_hdr_rect.center()));
+        let hdr_pos = wm_hdr_rect.center();
+        let _ = ctx.run(
+            make_input(
+                1.3,
+                vec![
+                    egui::Event::PointerMoved(hdr_pos),
+                    egui::Event::PointerButton {
+                        pos: hdr_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        let _ = ctx.run(
+            make_input(
+                1.35,
+                vec![egui::Event::PointerButton {
+                    pos: hdr_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        assert!(!app.print_studio.watermark_open, "watermark section should collapse");
+        assert!(
+            app.print_studio.watermark_draft.is_none(),
+            "collapsing watermark section must clear watermark_draft"
+        );
+        assert_eq!(
+            app.wb.sheets[0].page.watermark.text, "折叠前草稿",
+            "collapsing watermark section must flush watermark_draft to sheet.page"
+        );
+        assert_eq!(app.undo.depth().0, undo_before_collapse + 1);
+
+        // 5) 点击「高级页面设置…」前必须先提交 watermark_draft，使页面设置草稿拿到最新水印。
+        let mut ps_wm_draft = app.wb.sheets[0].page.watermark.clone();
+        ps_wm_draft.text = "进页面设置前草稿".into();
+        app.print_studio.watermark_draft = Some((sheet_id, ps_wm_draft));
+        for k in 0..4 {
+            let (btn_r, btn_clip) = app.print_studio.last_page_setup_btn_rect.unwrap();
+            if btn_clip.contains(btn_r.center()) {
+                break;
+            }
+            let _ = ctx.run(
+                make_input(
+                    1.4 + k as f64 * 0.03,
+                    vec![
+                        egui::Event::PointerMoved(left_hover),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, -260.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                ),
+                |c| app.draw_print_studio(c),
+            );
+        }
+        let (ps_btn_rect, ps_btn_clip) = app
+            .print_studio
+            .last_page_setup_btn_rect
+            .expect("page setup button rect recorded");
+        assert!(ps_btn_clip.contains(ps_btn_rect.center()));
+        let ps_pos = ps_btn_rect.center();
+        let _ = ctx.run(
+            make_input(
+                1.6,
+                vec![
+                    egui::Event::PointerMoved(ps_pos),
+                    egui::Event::PointerButton {
+                        pos: ps_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        let _ = ctx.run(
+            make_input(
+                1.65,
+                vec![egui::Event::PointerButton {
+                    pos: ps_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        assert!(app.dialogs.page_setup.page_setup_open);
+        assert!(app.print_studio.watermark_draft.is_none());
+        assert_eq!(
+            app.dialogs.page_setup.page_setup_draft.watermark.text,
+            "进页面设置前草稿",
+            "opening Page Setup must flush watermark_draft before snapshotting sheet.page"
+        );
+    }
+
+    #[test]
+    fn print_studio_png_export_runs_in_background_and_reuses_preview_cache() {
+        let env = TestEnv::new("print_studio_png_bg");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("资产负债表".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(987654.32),
+                formula: None,
+            },
+        );
+        app.print_studio.png_dpi = 150;
+        app.dialogs.page_setup.print_preview = true;
+
+        // 1) 命中 PrintPreviewCache：直接复用已缓存的 Arc<Out>，异步在后台线程光栅化/编码/落盘。
+        let _ = ctx.run(egui::RawInput::default(), |c| app.draw_print_studio(c));
+        let cached_png = env.path("page1_cached.png");
+        app.export_current_page_png_to(&cached_png);
+        assert!(
+            app.tasks.png_export.is_some(),
+            "PNG export must dispatch asynchronously rather than blocking UI thread"
+        );
+        assert_eq!(
+            app.tasks.png_export_last_cached,
+            Some(true),
+            "PNG export must reuse cached PrintPreviewCache Arc<Out> on hit"
+        );
+
+        let started = std::time::Instant::now();
+        while app.tasks.png_export.is_some() {
+            assert!(started.elapsed().as_secs() < 30, "background PNG export timed out");
+            app.csv_job_ui(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let bytes1 = std::fs::read(&cached_png).expect("cached PNG written");
+        assert!(bytes1.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let img1 = image::load_from_memory(&bytes1).expect("decode cached PNG").to_rgb8();
+        assert!(img1.width() > 500 && img1.height() > 500);
+        assert!(
+            app.status.contains("PNG"),
+            "completion status should report PNG export, got: {}",
+            app.status
+        );
+
+        // 2) 缓存未命中：同样在后台线程生成分页与 Out，不阻塞 UI 线程。
+        app.caches.normal_page_breaks.print_preview = None;
+        let uncached_png = env.path("page1_uncached.png");
+        app.export_current_page_png_to(&uncached_png);
+        assert!(app.tasks.png_export.is_some());
+        assert_eq!(
+            app.tasks.png_export_last_cached,
+            Some(false),
+            "cache miss must render in background thread"
+        );
+        let started = std::time::Instant::now();
+        while app.tasks.png_export.is_some() {
+            assert!(started.elapsed().as_secs() < 30, "background PNG export timed out");
+            app.csv_job_ui(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let bytes2 = std::fs::read(&uncached_png).expect("uncached PNG written");
+        assert!(bytes2.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let img2 = image::load_from_memory(&bytes2).expect("decode uncached PNG").to_rgb8();
+        assert_eq!(img1.dimensions(), img2.dimensions());
+
+        // 3) M7/M9：在标签 A 启动后台 PNG 导出后立即切至标签 B（标签 A 变为 Parked），
+        //    停泊标签的 png_export 必须在标签 B 下被轮询完成并清为 None，避免 busy_ui 永久空转。
+        let parked_png = env.path("page1_parked.png");
+        app.export_current_page_png_to(&parked_png);
+        assert!(app.tasks.png_export.is_some());
+        crate::doc_io::tabs::open_detached_workbook_in_new_tab(
+            &mut app,
+            sheetcore::Workbook::new_blank(),
+            String::new(),
+            None,
+        );
+        assert!(app.tasks.png_export.is_none(), "active tab B has no PNG export");
+        let has_parked_png = |app: &SheetApp| {
+            app.workspace.tabs.iter().any(|t| {
+                matches!(
+                    t,
+                    crate::doc_session::TabSlot::Parked(d) if d.core.tasks.png_export.is_some()
+                )
+            })
+        };
+        assert!(has_parked_png(&app), "parked tab A should own the in-flight PNG export");
+        let started = std::time::Instant::now();
+        while has_parked_png(&app) {
+            assert!(
+                started.elapsed().as_secs() < 30,
+                "parked tab PNG export must be polled and cleared without switching back"
+            );
+            app.csv_job_ui(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let bytes3 = std::fs::read(&parked_png).expect("parked tab PNG written");
+        assert!(bytes3.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn native_print_streaming_renders_one_page_at_a_time_across_mixed_sheets() {
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].name = "资产负债表".into();
+        wb.sheets[0].page.paper = 9; // A4 portrait
+        wb.sheets[0].page.landscape = false;
+        wb.sheets[0].page.print_comments = 1; // At end
+        for r in 0..160u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text(format!("科目-{r}").into()),
+                    formula: None,
+                },
+            );
+        }
+        wb.sheets[0].notes.insert(
+            sheetcore::model::CellRef { row: 0, col: 0 },
+            sheetcore::notes::Note {
+                r: 0,
+                c: 0,
+                author: "审计员".into(),
+                text: "请核对期初余额".into(),
+            },
+        );
+
+        let mut sh2 = sheetcore::Sheet::new("利润表");
+        sh2.page.paper = 8; // A3 landscape B&W
+        sh2.page.landscape = true;
+        sh2.page.black_and_white = true;
+        for r in 0..100u32 {
+            sh2.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r + 1) as f64 * 10.0),
+                    formula: None,
+                },
+            );
+        }
+        wb.sheets.push(sh2);
+
+        let plan = build_native_print_plan(&wb, 0, 1, (0, 0, 0, 0), 0, 0, 1, 1, "", false)
+            .expect("build plan");
+        assert_eq!(plan.media_specs.len(), 2);
+        assert_eq!(plan.media_specs[0].paper_code, 9);
+        assert!(!plan.media_specs[0].landscape);
+        assert!(!plan.media_specs[0].black_and_white);
+        assert_eq!(plan.media_specs[1].paper_code, 8);
+        assert!(plan.media_specs[1].landscape);
+        assert!(plan.media_specs[1].black_and_white);
+
+        let s0_expected_pages = plan.sheets[0].page_indices.len();
+        let s1_expected_pages = plan.sheets[1].page_indices.len();
+        assert!(s0_expected_pages >= 3);
+        assert!(s1_expected_pages >= 2);
+
+        let mut stream = NativePrintPageStream::new(&wb, plan.sheets);
+        // 迭代开始前不得预生成任何渲染器或整页 Out。
+        assert!(stream.renderer.is_none());
+        assert!(stream.pending_comments.is_empty());
+
+        let mut seen_a4 = 0usize;
+        let mut seen_a3 = 0usize;
+        let mut saw_comment_summary = false;
+        while let Some(page_res) = stream.next() {
+            let page = page_res.expect("stream page");
+            if page.spec.paper_code == 9 {
+                seen_a4 += 1;
+                if page
+                    .out
+                    .texts
+                    .iter()
+                    .any(|t| t.text.contains("批注汇总"))
+                {
+                    saw_comment_summary = true;
+                }
+            } else {
+                assert_eq!(page.spec.paper_code, 8);
+                assert!(page.spec.landscape && page.spec.black_and_white);
+                seen_a3 += 1;
+            }
+            // 每页用完即释放，不把全量 Out 收集进 Vec。
+            drop(page);
+        }
+        assert!(saw_comment_summary, "comment summary page should stream after sheet 0 pages");
+        assert_eq!(seen_a4, s0_expected_pages + 1);
+        assert_eq!(seen_a3, s1_expected_pages);
+        assert!(
+            stream.renderer.is_none(),
+            "renderer must be dropped once stream completes"
+        );
     }
 }
