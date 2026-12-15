@@ -1706,21 +1706,44 @@ impl AxisStyles {
 
     /// Batch-update sorted, non-overlapping spans `(start, end, style_id)` (`0` clears).
     /// Returns `true` if any index changed.
+    ///
+    /// If the input violates strict ascending disjoint ordering, falls back to applying
+    /// each range in input order via [`Self::set_range`] so span invariants are always preserved.
     pub fn set_sorted_ranges(
         &mut self,
         ranges: impl IntoIterator<Item = (u32, u32, u16)>,
     ) -> bool {
+        let mut iter = ranges.into_iter();
         let mut runs: Vec<(u32, u32, Option<u16>)> = Vec::new();
-        for (lo, hi, sid) in ranges {
+        while let Some((lo, hi, sid)) = iter.next() {
             if lo > hi {
                 continue;
             }
             let val = (sid != 0).then_some(sid);
-            if let Some(last) = runs.last_mut()
-                && last.2 == val
-                && last.1.checked_add(1) == Some(lo)
-            {
-                last.1 = hi;
+            if let Some(last) = runs.last_mut() {
+                if last.1 < lo {
+                    if last.2 == val && last.1.checked_add(1) == Some(lo) {
+                        last.1 = hi;
+                    } else {
+                        runs.push((lo, hi, val));
+                    }
+                } else {
+                    // Unsorted or overlapping input: fall back to ordered set_range writes
+                    // so later overlapping ranges win and span invariants cannot break.
+                    let before = self.clone();
+                    let _ = self.apply_sorted_runs(&runs);
+                    let _ = self.set_range(lo, hi, sid);
+                    for (r_lo, r_hi, r_sid) in iter {
+                        if r_lo <= r_hi {
+                            let _ = self.set_range(r_lo, r_hi, r_sid);
+                        }
+                    }
+                    if *self == before {
+                        *self = before;
+                        return false;
+                    }
+                    return true;
+                }
             } else {
                 runs.push((lo, hi, val));
             }
@@ -1772,13 +1795,13 @@ impl AxisStyles {
         let max_idx = limit - 1;
         let mut raw = Vec::with_capacity(self.spans.len() + 1);
         if delete {
-            let end_del = at.saturating_add(n);
+            let end_del = u64::from(at) + u64::from(n);
             for &s in self.spans.iter() {
                 if s.end < at {
                     if s.start <= max_idx {
                         raw.push(StyleSpan::new(s.start, s.end.min(max_idx), s.style_id));
                     }
-                } else if s.start >= end_del {
+                } else if u64::from(s.start) >= end_del {
                     let nlo = s.start - n;
                     let nhi = s.end - n;
                     if nlo <= max_idx {
@@ -1788,7 +1811,7 @@ impl AxisStyles {
                     if s.start < at && s.start <= max_idx {
                         raw.push(StyleSpan::new(s.start, (at - 1).min(max_idx), s.style_id));
                     }
-                    if s.end >= end_del && at <= max_idx {
+                    if u64::from(s.end) >= end_del && at <= max_idx {
                         raw.push(StyleSpan::new(at, (s.end - n).min(max_idx), s.style_id));
                     }
                 }
@@ -1872,7 +1895,7 @@ impl AxisStyles {
         }
         let mut raw: Vec<StyleSpan> = Vec::with_capacity(self.spans.len());
         let mut di = 0usize;
-        let mut deleted_before = 0u32;
+        let mut deleted_before = 0u64;
 
         for &s in self.spans.iter() {
             let mut lo = s.start;
@@ -1882,27 +1905,35 @@ impl AxisStyles {
             }
             while di < del_intervals.len() && del_intervals[di].1 < lo {
                 let (d_lo, d_hi) = del_intervals[di];
-                deleted_before = deleted_before.saturating_add(d_hi - d_lo + 1);
+                if d_lo <= d_hi {
+                    deleted_before += u64::from(d_hi) - u64::from(d_lo) + 1;
+                }
                 di += 1;
             }
             let mut cur_del_idx = di;
             let mut cur_shift = deleted_before;
+            let mut exhausted = false;
             while cur_del_idx < del_intervals.len() {
                 let (d_lo, d_hi) = del_intervals[cur_del_idx];
+                if d_lo > d_hi {
+                    cur_del_idx += 1;
+                    continue;
+                }
                 if d_lo > hi {
                     break;
                 }
                 if lo < d_lo {
+                    let shift = cur_shift as u32;
                     raw.push(StyleSpan::new(
-                        lo - cur_shift,
-                        (d_lo - 1) - cur_shift,
+                        lo - shift,
+                        (d_lo - 1) - shift,
                         s.style_id,
                     ));
                 }
-                cur_shift = cur_shift.saturating_add(d_hi - d_lo + 1);
+                cur_shift += u64::from(d_hi) - u64::from(d_lo) + 1;
                 cur_del_idx += 1;
                 let Some(next_lo) = d_hi.checked_add(1) else {
-                    lo = u32::MAX;
+                    exhausted = true;
                     break;
                 };
                 lo = next_lo;
@@ -1910,12 +1941,15 @@ impl AxisStyles {
                     break;
                 }
             }
-            if lo <= hi {
-                raw.push(StyleSpan::new(lo - cur_shift, hi - cur_shift, s.style_id));
+            if !exhausted && lo <= hi {
+                let shift = cur_shift as u32;
+                raw.push(StyleSpan::new(lo - shift, hi - shift, s.style_id));
             }
             while di < del_intervals.len() && del_intervals[di].1 <= hi {
                 let (d_lo, d_hi) = del_intervals[di];
-                deleted_before = deleted_before.saturating_add(d_hi - d_lo + 1);
+                if d_lo <= d_hi {
+                    deleted_before += u64::from(d_hi) - u64::from(d_lo) + 1;
+                }
                 di += 1;
             }
         }
@@ -1948,6 +1982,7 @@ impl AxisStyles {
             out: &mut Vec<StyleSpan>,
         ) {
             match (map(lo), map(hi)) {
+                (None, None) => {}
                 (Some(a), Some(b)) if b >= a && b - a == hi - lo => {
                     out.push(StyleSpan::new(a, b, style_id));
                 }
@@ -1987,8 +2022,9 @@ impl AxisStyles {
             return false;
         }
         let lo = from.min(at);
-        let hi = (from + n).max(at + n);
-        if !self.intersects_range(lo, hi.saturating_sub(1)) {
+        let hi_excl = (u64::from(from) + u64::from(n)).max(u64::from(at) + u64::from(n));
+        let hi_incl = (hi_excl - 1).min(u64::from(u32::MAX)) as u32;
+        if !self.intersects_range(lo, hi_incl) {
             return false;
         }
         let mut raw = Vec::with_capacity(self.spans.len() + 2);
@@ -3509,5 +3545,126 @@ mod tests {
         assert_eq!(levels, lmap);
         let lround: crate::model::CellMetadata<u32, u8> = serde_json::from_str(&ljson).unwrap();
         assert_eq!(lround, levels);
+    }
+
+    #[test]
+    fn axis_styles_edge_cases_unsorted_u32_max_and_remap_none() {
+        // 1) set_sorted_ranges preserves span invariants even on unsorted or overlapping input.
+        let mut s = AxisStyles::new();
+        assert!(s.set_sorted_ranges([(10, 20, 1), (0, 5, 2)]));
+        assert_eq!(
+            s.spans(),
+            &[StyleSpan::new(0, 5, 2), StyleSpan::new(10, 20, 1)]
+        );
+        assert_eq!(s.get(&3), Some(&2));
+        assert_eq!(s.get(&15), Some(&1));
+
+        let mut ov = AxisStyles::new();
+        assert!(ov.set_sorted_ranges([(0, 10, 1), (5, 15, 2), (12, 13, 0)]));
+        assert_eq!(
+            ov.spans(),
+            &[
+                StyleSpan::new(0, 4, 1),
+                StyleSpan::new(5, 11, 2),
+                StyleSpan::new(14, 15, 2),
+            ]
+        );
+        assert_eq!(ov.len(), 14);
+        assert_eq!(ov.get(&4), Some(&1));
+        assert_eq!(ov.get(&5), Some(&2));
+        assert_eq!(ov.get(&12), None);
+
+        // Logical no-op overlapping input restores original Arc sharing and returns false.
+        let snap = ov.clone();
+        assert!(!ov.set_sorted_ranges([(100, 110, 9), (100, 110, 0)]));
+        assert!(ov.ptr_eq(&snap));
+
+        // 2) shift_axis_bounded delete at/past u32::MAX distinguishes exact boundary vs overflow.
+        let mut exact_edge = AxisStyles::new();
+        exact_edge.set_range(u32::MAX - 2, u32::MAX, 3);
+        // Deleting [u32::MAX - 1, u32::MAX) removes only u32::MAX - 1; u32::MAX shifts to u32::MAX - 1.
+        assert!(exact_edge.shift_axis_bounded(u32::MAX - 1, 1, true, u32::MAX));
+        assert_eq!(
+            exact_edge.spans(),
+            &[StyleSpan::new(u32::MAX - 2, u32::MAX - 1, 3)]
+        );
+
+        let mut top = AxisStyles::new();
+        top.set_range(u32::MAX - 5, u32::MAX, 3);
+        assert!(top.shift_axis_bounded(u32::MAX - 2, 10, true, u32::MAX));
+        assert_eq!(top.spans(), &[StyleSpan::new(u32::MAX - 5, u32::MAX - 3, 3)]);
+        assert_eq!(top.get(&u32::MAX), None);
+
+        let mut at_max = AxisStyles::new();
+        at_max.set(u32::MAX, 4);
+        assert!(at_max.shift_axis_bounded(u32::MAX - 1, 5, true, u32::MAX));
+        assert!(at_max.is_empty());
+
+        // 3) shift_delete_intervals handles (0, u32::MAX) and d_hi == u32::MAX without overflow
+        //    or bogus retained u32::MAX entry.
+        let mut full_del = AxisStyles::new();
+        full_del.set_range(u32::MAX - 3, u32::MAX, 6);
+        assert!(full_del.shift_delete_intervals(&[(0, u32::MAX)]));
+        assert!(full_del.is_empty());
+
+        let mut tail_del = AxisStyles::new();
+        tail_del.set_range(u32::MAX - 5, u32::MAX, 7);
+        assert!(tail_del.shift_delete_intervals(&[(u32::MAX - 2, u32::MAX)]));
+        assert_eq!(
+            tail_del.spans(),
+            &[StyleSpan::new(u32::MAX - 5, u32::MAX - 3, 7)]
+        );
+        assert_eq!(tail_del.get(&u32::MAX), None);
+
+        let mut split_del = AxisStyles::new();
+        split_del.set_range(10, 12, 8);
+        split_del.set_range(u32::MAX - 1, u32::MAX, 9);
+        assert!(split_del.shift_delete_intervals(&[(0, 5), (u32::MAX, u32::MAX)]));
+        assert_eq!(
+            split_del.spans(),
+            &[
+                StyleSpan::new(4, 6, 8),
+                StyleSpan::new(u32::MAX - 7, u32::MAX - 7, 9),
+            ]
+        );
+        assert_eq!(split_del.get(&u32::MAX), None);
+
+        // 4) remap_insertions short-circuits (None, None) in O(1) and straddling cutoff in O(log N).
+        let calls = std::cell::Cell::new(0usize);
+        let mut all_oob = AxisStyles::new();
+        all_oob.set_range(0, 499_999, 5);
+        assert!(all_oob.remap_insertions(|_| {
+            calls.set(calls.get() + 1);
+            None
+        }));
+        assert!(all_oob.is_empty());
+        assert_eq!(calls.get(), 2);
+
+        calls.set(0);
+        let mut half_oob = AxisStyles::new();
+        half_oob.set_range(0, 499_999, 5);
+        assert!(half_oob.remap_insertions(|r| {
+            calls.set(calls.get() + 1);
+            (r < 123_456).then_some(r + 10)
+        }));
+        assert_eq!(half_oob.spans(), &[StyleSpan::new(10, 123_465, 5)]);
+        assert!(
+            calls.get() < 128,
+            "expected O(log N) calls, got {}",
+            calls.get()
+        );
+
+        // 5) permute_band near u32::MAX does not overflow.
+        let mut near_max = AxisStyles::new();
+        near_max.set_range(u32::MAX - 4, u32::MAX - 3, 2);
+        assert!(near_max.permute_band(u32::MAX - 4, 2, u32::MAX - 6));
+        assert_eq!(
+            near_max.spans(),
+            &[StyleSpan::new(u32::MAX - 6, u32::MAX - 5, 2)]
+        );
+        // Band extending past u32::MAX with no overflow when spans are disjoint.
+        let mut low = AxisStyles::new();
+        low.set_range(0, 3, 1);
+        assert!(!low.permute_band(u32::MAX - 2, 10, u32::MAX - 5));
     }
 }
