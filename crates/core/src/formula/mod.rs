@@ -941,7 +941,7 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Node, ErrKind> {
         match self.next() {
             Some(Tok::Num(n)) => Ok(Node::Number(n)),
-            Some(Tok::Str(s)) => Ok(Node::Text(s.into())),
+            Some(Tok::Str(s)) => Ok(Node::Text(crate::model::intern_short_str(&s))),
             Some(Tok::LParen) => {
                 let e = self.parse_expr()?;
                 if self.eat(&Tok::Comma) {
@@ -968,7 +968,7 @@ impl Parser {
                 loop {
                     let v = match self.next() {
                         Some(Tok::Num(n)) => FValue::number(n),
-                        Some(Tok::Str(s)) => FValue::Text(s.into()),
+                        Some(Tok::Str(s)) => FValue::Text(crate::model::CellText::from_interned(&s)),
                         Some(Tok::Op("-")) => match self.next() {
                             Some(Tok::Num(n)) => FValue::number(-n),
                             _ => return Err(ErrKind::Value),
@@ -1986,6 +1986,8 @@ pub(crate) struct SharedCalcCaches {
     sheet_index: std::sync::OnceLock<Option<std::sync::Arc<SheetNameIndex>>>,
     name_index: std::sync::OnceLock<Option<std::sync::Arc<NameIndex>>>,
     static_name_ranges: std::sync::OnceLock<std::sync::Arc<Vec<Option<StaticNameRange>>>>,
+    /// Recalc-scoped bounded sharded L2 interner unifying short formula text results across workers.
+    pub(super) text_interner: crate::cell_text::SharedTextInterner,
 }
 
 impl Default for SharedCalcCaches {
@@ -2002,6 +2004,7 @@ impl Default for SharedCalcCaches {
             sheet_index: std::sync::OnceLock::new(),
             name_index: std::sync::OnceLock::new(),
             static_name_ranges: std::sync::OnceLock::new(),
+            text_interner: crate::cell_text::SharedTextInterner::new(),
         }
     }
 }
@@ -5106,7 +5109,11 @@ impl<'a> Calc<'a> {
                 }
                 asset.alt.clone()
             };
-            return FValue::Text(if alt.is_empty() { "图片".into() } else { alt.into() });
+            return FValue::Text(if alt.is_empty() {
+                crate::model::CellText::from_interned("图片")
+            } else {
+                crate::model::CellText::from_interned_owned(alt)
+            });
         }
 
         let id = name.id();
@@ -5419,7 +5426,10 @@ impl<'a> Calc<'a> {
                     let formula = self.wb.sheets[idx].formula_of(r1 as u32, c1 as u32);
                     match formula {
                         Some(f) if id == FuncId::FormulaText => {
-                            FValue::Text(format!("={}", crate::normalize_formula(f.trim_start_matches('='))).into())
+                            FValue::Text(crate::model::CellText::from_interned_owned(format!(
+                                "={}",
+                                crate::normalize_formula(f.trim_start_matches('='))
+                            )))
                         }
                         Some(_) => FValue::Bool(true),
                         None if id == FuncId::FormulaText => FValue::Error(ErrKind::Na),
@@ -5437,7 +5447,10 @@ impl<'a> Calc<'a> {
                             let formula = self.wb.sheets[idx].formula_of(r as u32, c as u32);
                             out.push(match formula {
                                 Some(f) if id == FuncId::FormulaText => {
-                                    FValue::Text(format!("={}", crate::normalize_formula(f.trim_start_matches('='))).into())
+                                    FValue::Text(crate::model::CellText::from_interned_owned(format!(
+                                        "={}",
+                                        crate::normalize_formula(f.trim_start_matches('='))
+                                    )))
                                 }
                                 Some(_) => FValue::Bool(true),
                                 None if id == FuncId::FormulaText => FValue::Error(ErrKind::Na),
@@ -6008,18 +6021,18 @@ impl<'a> Calc<'a> {
                         } else {
                             base
                         };
-                        FValue::Text(full.into())
+                        FValue::Text(crate::model::CellText::from_interned_owned(full))
                     }
                     "row" => FValue::number((r + 1) as f64),
                     "col" => FValue::number((c + 1) as f64),
                     "contents" => self.cell_value(idx, r, c).scalar(),
                     "type" => match self.cell_value(idx, r, c).scalar() {
-                        FValue::Empty => FValue::Text("b".into()),
-                        FValue::Text(_) => FValue::Text("l".into()),
-                        _ => FValue::Text("v".into()),
+                        FValue::Empty => FValue::Text(crate::model::CellText::from_interned("b")),
+                        FValue::Text(_) => FValue::Text(crate::model::CellText::from_interned("l")),
+                        _ => FValue::Text(crate::model::CellText::from_interned("v")),
                     },
                     "width" => FValue::number(8.0),
-                    "prefix" => FValue::Text("".into()),
+                    "prefix" => FValue::Text(crate::model::CellText::default()),
                     "format" => {
                         let fmt = &self.wb.styles.get(self.wb.sheets[idx].style_of(r, c)).format;
                         let code = if fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
@@ -6027,7 +6040,7 @@ impl<'a> Calc<'a> {
                         } else {
                             fmt.as_str()
                         };
-                        FValue::Text(code.into())
+                        FValue::Text(crate::model::CellText::from_interned(code))
                     }
                     "protect" => {
                         let locked = self.wb.styles.get(self.wb.sheets[idx].style_of(r, c)).locked;
@@ -6036,10 +6049,10 @@ impl<'a> Calc<'a> {
                     "parentheses" => FValue::number(0.0),
                     "color" => FValue::number(0.0),
                     "filename" => match self.wb.path.as_deref() {
-                        Some(path) => FValue::Text(
-                            format_excel_cell_filename(path, &self.wb.sheets[idx].name).into(),
-                        ),
-                        None => FValue::Text("".into()),
+                        Some(path) => FValue::Text(crate::model::CellText::from_interned_owned(
+                            format_excel_cell_filename(path, &self.wb.sheets[idx].name),
+                        )),
+                        None => FValue::Text(crate::model::CellText::default()),
                     },
                     _ => FValue::Error(ErrKind::Value),
                 }
@@ -6063,15 +6076,17 @@ impl<'a> Calc<'a> {
                 };
                 match kind.as_str() {
                     "numfile" => FValue::number(self.wb.sheets.len() as f64),
-                    "release" => FValue::Text("16.0".into()),
-                    "system" => FValue::Text("pcdos".into()),
-                    "osversion" => FValue::Text("Windows (32-bit) NT 10.00".into()),
-                    "recalc" => FValue::Text("Automatic".into()),
+                    "release" => FValue::Text(crate::model::CellText::from_interned("16.0")),
+                    "system" => FValue::Text(crate::model::CellText::from_interned("pcdos")),
+                    "osversion" => FValue::Text(crate::model::CellText::from_interned("Windows (32-bit) NT 10.00")),
+                    "recalc" => FValue::Text(crate::model::CellText::from_interned("Automatic")),
                     "directory" => match self.wb.path.as_deref() {
-                        Some(path) => FValue::Text(format_excel_directory(path).into()),
-                        None => FValue::Text("".into()),
+                        Some(path) => FValue::Text(crate::model::CellText::from_interned_owned(
+                            format_excel_directory(path),
+                        )),
+                        None => FValue::Text(crate::model::CellText::default()),
                     },
-                    "memavail" | "memused" | "totmem" => FValue::Text("".into()),
+                    "memavail" | "memused" | "totmem" => FValue::Text(crate::model::CellText::default()),
                     _ => FValue::Error(ErrKind::Value),
                 }
             }
@@ -6442,9 +6457,13 @@ impl<'a> Calc<'a> {
                         format!("{}{}", component('R', row, row_abs), component('C', col, col_abs))
                     };
                     FValue::Text(if sheet.is_empty() {
-                        body.into()
+                        crate::model::CellText::from_interned_owned(body)
                     } else {
-                        format!("{}!{}", format_sheet_name_for_ref(&sheet), body).into()
+                        crate::model::CellText::from_interned_owned(format!(
+                            "{}!{}",
+                            format_sheet_name_for_ref(&sheet),
+                            body
+                        ))
                     })
                 };
 
@@ -18675,7 +18694,9 @@ fn format_concat_number(n: f64) -> String {
 fn concat_operand_text(v: &FValue) -> Result<crate::model::CellText, ErrKind> {
     match v {
         FValue::Array(a) => concat_operand_text(&a.get(0, 0)),
-        FValue::Number(n) => Ok(format_concat_number(*n).into()),
+        FValue::Number(n) => Ok(crate::model::CellText::from_interned_owned(
+            format_concat_number(*n),
+        )),
         other => other.cell_text(),
     }
 }
@@ -18779,7 +18800,7 @@ pub fn from_fvalue(v: &FValue) -> crate::model::Value {
     match v {
         FValue::Empty => V::Empty,
         FValue::Number(n) => V::Number(*n),
-        FValue::Text(s) => V::Text(s.clone()),
+        FValue::Text(s) => V::Text(s.intern_existing()),
         FValue::Bool(b) => V::Bool(*b),
         FValue::Error(e) => V::Error(*e),
         FValue::Array(a) => from_fvalue(&a.get(0, 0)),
@@ -19976,8 +19997,13 @@ fn recalc_dirty_impl(
                     }
                     volatile_values = std::mem::take(&mut calc.volatile_values);
                 }
+                let mut ti =
+                    crate::cell_text::LocalTextInterner::new_formula(&shared_caches.text_interner);
                 for (slot, v) in pending_updates {
-                    batch.values[slot].3 = v;
+                    batch.values[slot].3 = match v {
+                        FValue::Text(ct) => FValue::Text(ti.intern_cell_text(ct)),
+                        other => other,
+                    };
                 }
             }
             batch.values
@@ -21234,8 +21260,13 @@ fn recalc_selected(
                 volatile_values = std::mem::take(&mut calc.volatile_values);
             }
             if pending.is_some() {
+                let mut ti =
+                    crate::cell_text::LocalTextInterner::new_formula(&shared_caches.text_interner);
                 for (slot, v) in pending_updates {
-                    results[slot].3 = v;
+                    results[slot].3 = match v {
+                        FValue::Text(ct) => FValue::Text(ti.intern_cell_text(ct)),
+                        other => other,
+                    };
                 }
             } else {
                 results = seq_results;
@@ -21363,8 +21394,14 @@ fn recalc_selected(
                                 }
                                 volatile_values = std::mem::take(&mut calc.volatile_values);
                             }
+                            let mut ti = crate::cell_text::LocalTextInterner::new_formula(
+                                &shared_caches.text_interner,
+                            );
                             for (slot, v) in pending_updates {
-                                batch.values[slot].3 = v;
+                                batch.values[slot].3 = match v {
+                                    FValue::Text(ct) => FValue::Text(ti.intern_cell_text(ct)),
+                                    other => other,
+                                };
                             }
                         }
                         batch.values
@@ -22906,5 +22943,205 @@ mod calc_sheet_tests {
         recalc_all_force(&mut wb);
         assert_eq!(wb.sheet(0).value(5, 1), crate::Value::Number(200.0));
         assert_ne!(wb.sheet(0).cell_version(), &ver_before);
+    }
+
+    #[test]
+    fn formula_generated_short_text_results_share_arc_across_serial_and_parallel_recalc() {
+        use std::sync::Arc;
+        let mut wb = Workbook::new_blank();
+        let rows: u32 = 4_600; // > scalar_batch::MIN_PER_WORKER * 2 (4096) so parallel workers run
+        let regions = ["east_alpha", "west_beta", "north_gamma", "south_delta"];
+        let codes = ["Q1", "Q2", "Q3", "Q4"];
+        let dates = [45_658.0, 45_689.0, 45_717.0, 45_748.0]; // 2025-01..04
+
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..rows {
+                let g = (r as usize) % 4;
+                let row1 = r + 1;
+                // Distinct non-interned source inputs so sharing MUST come from formula interning
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: crate::Value::Text(format!("  {}  ", regions[g]).into()),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    1,
+                    Cell {
+                        value: crate::Value::Text(codes[g].to_owned().into()),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    2,
+                    Cell {
+                        value: crate::Value::Number(dates[g]),
+                        formula: None,
+                    },
+                );
+                // Col D (3): TRIM
+                set_formula(sh, r, 3, &format!("=TRIM(A{row1})"), FValue::Empty);
+                // Col E (4): & (dependent on D, exercises dependency_batch parallel path)
+                set_formula(sh, r, 4, &format!("=D{row1}&\"-\"&B{row1}"), FValue::Empty);
+                // Col F (5): UPPER
+                set_formula(sh, r, 5, &format!("=UPPER(D{row1})"), FValue::Empty);
+                // Col G (6): TEXT
+                set_formula(sh, r, 6, &format!("=TEXT(C{row1},\"yyyy-mm\")"), FValue::Empty);
+                // Col H (7): LEFT
+                set_formula(sh, r, 7, &format!("=LEFT(D{row1},4)"), FValue::Empty);
+                // Col I (8): SUBSTITUTE
+                set_formula(
+                    sh,
+                    r,
+                    8,
+                    &format!("=SUBSTITUTE(D{row1},\"_\",\"/\")"),
+                    FValue::Empty,
+                );
+                // Col J (9): CONCAT
+                set_formula(
+                    sh,
+                    r,
+                    9,
+                    &format!("=CONCAT(F{row1},\":\",B{row1})"),
+                    FValue::Empty,
+                );
+                // Col K (10): long string > 128 B (must still compute accurately)
+                set_formula(
+                    sh,
+                    r,
+                    10,
+                    &format!("=REPT(\"L\",140)&B{row1}"),
+                    FValue::Empty,
+                );
+            }
+        }
+
+        // 1. Parallel evaluation via dependency_batch BEFORE write_back must already unify Arc<str>
+        let mut keys: Vec<_> = wb
+            .sheet(0)
+            .formula_cells()
+            .map(|(k, _)| (0usize, k.row, k.col))
+            .collect();
+        keys.sort_unstable();
+        let shared = SharedCalcCaches::default();
+        let ctx = functions::EvalCtx::from_workbook(&wb);
+        let par_batch = dependency_batch::evaluate(
+            &wb,
+            &keys,
+            None,
+            None,
+            &shared,
+            ctx,
+            None,
+            None,
+        )
+        .expect("4600*8 formulas should execute via parallel dependency_batch");
+        assert!(par_batch.pending.is_empty());
+        for col in 3..=9u32 {
+            let s0 = keys.binary_search(&(0, 0, col)).unwrap();
+            let s_mid = keys.binary_search(&(0, 2_400, col)).unwrap();
+            let s_end = keys.binary_search(&(0, rows - 4, col)).unwrap();
+            let FValue::Text(t0) = &par_batch.values[s0].3 else {
+                panic!("expected text in col {col}");
+            };
+            let FValue::Text(t_mid) = &par_batch.values[s_mid].3 else {
+                panic!("expected text in col {col}");
+            };
+            let FValue::Text(t_end) = &par_batch.values[s_end].3 else {
+                panic!("expected text in col {col}");
+            };
+            assert!(
+                Arc::ptr_eq(t0, t_mid) && Arc::ptr_eq(t0, t_end),
+                "parallel batch col {col} ({t0}) must share Arc<str> across worker chunks"
+            );
+        }
+
+        // 2. Full recalc_all_force (parallel scalar_batch + dependency_batch + write_back)
+        recalc_all_force(&mut wb);
+        let sh = wb.sheet(0);
+        let text_arc = |r: u32, c: u32| -> Arc<str> {
+            match sh.value(r, c) {
+                crate::Value::Text(ct) => Arc::clone(&ct),
+                other => panic!("expected Text at ({r},{c}), got {other:?}"),
+            }
+        };
+        for col in 3..=9u32 {
+            for g in 0..4u32 {
+                let a0 = text_arc(g, col);
+                let a_mid = text_arc(2_400 + g, col);
+                let a_end = text_arc(rows - 4 + g, col);
+                assert_eq!(a0.as_ref(), a_mid.as_ref());
+                assert_eq!(a0.as_ref(), a_end.as_ref());
+                assert!(
+                    Arc::ptr_eq(&a0, &a_mid) && Arc::ptr_eq(&a0, &a_end),
+                    "stored formula text col {col} group {g} ({a0}) must share Arc<str>"
+                );
+            }
+        }
+        // Spot-check exact computed contents (including long > 128 B strings)
+        assert_eq!(text_arc(0, 3).as_ref(), "east_alpha");
+        assert_eq!(text_arc(0, 4).as_ref(), "east_alpha-Q1");
+        assert_eq!(text_arc(0, 5).as_ref(), "EAST_ALPHA");
+        assert_eq!(text_arc(0, 6).as_ref(), "2025-01");
+        assert_eq!(text_arc(0, 7).as_ref(), "east");
+        assert_eq!(text_arc(0, 8).as_ref(), "east/alpha");
+        assert_eq!(text_arc(0, 9).as_ref(), "EAST_ALPHA:Q1");
+        let long0 = text_arc(0, 10);
+        let long_end = text_arc(rows - 4, 10);
+        assert_eq!(long0.len(), 142);
+        assert_eq!(long0.as_ref(), long_end.as_ref());
+        assert!(long0.ends_with("Q1"));
+        assert!(
+            !Arc::ptr_eq(&long0, &long_end),
+            "long (> 128 B) formula strings should bypass short-string interning"
+        );
+
+        // 3. Single-threaded serial recalc (small workbook) also shares Arc<str> across rows
+        let mut small = Workbook::new_blank();
+        {
+            let sh = small.sheet_mut(0);
+            for r in 0..16u32 {
+                let row1 = r + 1;
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: crate::Value::Text("  hello world  ".to_owned().into()),
+                        formula: None,
+                    },
+                );
+                set_formula(sh, r, 1, &format!("=PROPER(TRIM(A{row1}))"), FValue::Empty);
+                set_formula(sh, r, 2, &format!("=LOWER(B{row1})"), FValue::Empty);
+                set_formula(sh, r, 3, &format!("=MID(B{row1},1,5)"), FValue::Empty);
+                set_formula(sh, r, 4, &format!("=RIGHT(B{row1},5)"), FValue::Empty);
+                set_formula(
+                    sh,
+                    r,
+                    5,
+                    &format!("=TEXTJOIN(\"-\",TRUE,D{row1},E{row1})"),
+                    FValue::Empty,
+                );
+            }
+        }
+        recalc_all_force(&mut small);
+        for col in 1..=5u32 {
+            let crate::Value::Text(first) = small.sheet(0).value(0, col) else {
+                panic!("expected text");
+            };
+            for r in 1..16u32 {
+                let crate::Value::Text(cur) = small.sheet(0).value(r, col) else {
+                    panic!("expected text");
+                };
+                assert!(
+                    Arc::ptr_eq(&first, &cur),
+                    "serial recalc col {col} row {r} ({cur}) must share Arc<str>"
+                );
+            }
+        }
     }
 }

@@ -3826,7 +3826,7 @@ pub(super) fn call_by_id_in(
             }
             let n = nf as usize;
             if n >= s.len() {
-                return Ok(FValue::Text(s));
+                return Ok(FValue::Text(s.into_interned()));
             }
             let slice = if s.unpaired_units().is_some() {
                 // LEFT/RIGHT count a valid surrogate pair as one in both
@@ -3835,9 +3835,12 @@ pub(super) fn call_by_id_in(
                 let start = if id == FuncId::Left { 0 } else { positions.len(&s).saturating_sub(n) };
                 positions.mid(&s, start, n)
             } else if id == FuncId::Left {
-                s.chars().take(n).collect::<String>().into()
+                let byte_end = s.char_indices().nth(n).map_or(s.len(), |(idx, _)| idx);
+                crate::model::CellText::from_interned(&s[..byte_end])
             } else {
-                s.chars().skip(s.chars().count().saturating_sub(n)).collect::<String>().into()
+                let skip = s.chars().count().saturating_sub(n);
+                let byte_start = s.char_indices().nth(skip).map_or(s.len(), |(idx, _)| idx);
+                crate::model::CellText::from_interned(&s[byte_start..])
             };
             Ok(FValue::Text(slice))
         })),
@@ -3855,10 +3858,33 @@ pub(super) fn call_by_id_in(
         FuncId::Upper => r(|| lift_unary(args, |v| Ok(FValue::Text(super::casing::upper(&v.cell_text()?))))),
         FuncId::Proper => r(|| lift_unary(args, |v| Ok(FValue::Text(super::casing::proper(&v.cell_text()?))))),
         FuncId::Trim => r(|| lift_unary(args, |v| {
-            let s = v.to_text()?;
+            let owned;
+            let s: &str = match v {
+                FValue::Text(ct) => ct.as_ref(),
+                _ => {
+                    owned = v.to_text()?;
+                    &owned
+                }
+            };
             // Excel TRIM 仅去除首尾并压缩连续 ASCII 空格 (0x20) 及 CJK 全角空格 (U+3000)，保留 \n/\t/NBSP
             let is_trim_space = |c: char| c == ' ' || c == '\u{3000}';
             let trimmed = s.trim_matches(is_trim_space);
+            let mut prev_space = false;
+            let mut has_dup_space = false;
+            for ch in trimmed.chars() {
+                if is_trim_space(ch) {
+                    if prev_space {
+                        has_dup_space = true;
+                        break;
+                    }
+                    prev_space = true;
+                } else {
+                    prev_space = false;
+                }
+            }
+            if !has_dup_space {
+                return Ok(FValue::Text(crate::model::CellText::from_interned(trimmed)));
+            }
             let mut out = String::with_capacity(trimmed.len());
             let mut prev_space = false;
             for ch in trimmed.chars() {
@@ -3872,7 +3898,7 @@ pub(super) fn call_by_id_in(
                     prev_space = false;
                 }
             }
-            Ok(FValue::Text(out.into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(out)))
         })),
         FuncId::Concat => r(|| {
             let mut out = crate::cell_text::CellTextBuffer::default();
@@ -3901,7 +3927,7 @@ pub(super) fn call_by_id_in(
                 seps.push(v.cell_text()?);
             }
             if seps.is_empty() {
-                seps.push("".into());
+                seps.push(crate::model::CellText::default());
             }
             let ignore_empty = args.get(1).ok_or(ErrKind::Value)?.first().to_bool()?;
             let mut out = crate::cell_text::CellTextBuffer::default();
@@ -3932,7 +3958,7 @@ pub(super) fn call_by_id_in(
             }
             let n_trunc = n_f.trunc();
             if s.is_empty() || n_trunc == 0.0 {
-                return Ok(FValue::Text("".into()));
+                return Ok(FValue::Text(crate::model::CellText::default()));
             }
             if n_trunc > 32_767.0 {
                 return Err(ErrKind::Value);
@@ -3944,7 +3970,7 @@ pub(super) fn call_by_id_in(
             {
                 return Err(ErrKind::Value);
             }
-            Ok(FValue::Text(s.repeat(n).into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(s.repeat(n))))
         }),
         FuncId::Substitute => r(|| lift_args(args, 4, |v| {
             let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
@@ -3953,9 +3979,9 @@ pub(super) fn call_by_id_in(
             match v.get(3) {
                 None => {
                     if old.is_empty() {
-                        return Ok(FValue::Text(s.into()));
+                        return Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)));
                     }
-                    Ok(FValue::Text(s.replace(&old, &new).into()))
+                    Ok(FValue::Text(crate::model::CellText::from_interned_owned(s.replace(&old, &new))))
                 }
                 Some(nth_v) => {
                     let nth_f = nth_v.to_number()?;
@@ -3963,11 +3989,11 @@ pub(super) fn call_by_id_in(
                         return Err(ErrKind::Value);
                     }
                     if old.is_empty() {
-                        return Ok(FValue::Text(s.into()));
+                        return Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)));
                     }
                     let nth = nth_f.trunc();
                     if nth > s.len() as f64 + 1.0 {
-                        return Ok(FValue::Text(s.into()));
+                        return Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)));
                     }
                     // With instance_num Excel counts overlapping matches.
                     let step = old.chars().next().unwrap().len_utf8();
@@ -3978,11 +4004,11 @@ pub(super) fn call_by_id_in(
                         if occurrence == nth as usize {
                             let mut out = s;
                             out.replace_range(pos..pos + old.len(), &new);
-                            return Ok(FValue::Text(out.into()));
+                            return Ok(FValue::Text(crate::model::CellText::from_interned_owned(out)));
                         }
                         start = pos + step;
                     }
-                    Ok(FValue::Text(s.into()))
+                    Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)))
                 }
             }
         })),
@@ -4020,7 +4046,10 @@ pub(super) fn call_by_id_in(
         FuncId::Char => r(|| {
             let code = int_arg(args, 0)?;
             let ch = super::ansi::character(code).ok_or(ErrKind::Value)?;
-            Ok(FValue::Text(ch.to_string().into()))
+            let mut buf = [0u8; 4];
+            Ok(FValue::Text(crate::model::CellText::from_interned(
+                ch.encode_utf8(&mut buf),
+            )))
         }),
         FuncId::Code => r(|| {
             let s = text(args, 0)?;
@@ -4052,12 +4081,14 @@ pub(super) fn call_by_id_in(
                 return Err(*e);
             }
             let fmt = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
-            Ok(FValue::Text(format_value_in(ctx.date_system, val, &fmt)?.into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(
+                format_value_in(ctx.date_system, val, &fmt)?,
+            )))
         })),
         FuncId::T => r(|| lift_unary(args, |v| match v {
             FValue::Text(s) => Ok(FValue::Text(s.clone())),
             FValue::Error(e) => Err(*e),
-            _ => Ok(FValue::Text("".into())),
+            _ => Ok(FValue::Text(crate::model::CellText::default())),
         })),
 
         // ---------------- 逻辑

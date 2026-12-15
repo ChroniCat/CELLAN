@@ -110,7 +110,7 @@ impl Default for EnvFrame {
 impl EnvFrame {
     #[inline]
     pub fn new_small() -> Self {
-        let empty: std::sync::Arc<str> = "".into();
+        let empty = crate::model::StringPool::empty_arc();
         Self::Small {
             len: 0,
             slots: [
@@ -291,8 +291,18 @@ impl FValue {
         match self {
             FValue::Array(a) => a.get(0, 0).cell_text(),
             FValue::Text(text) => Ok(text.clone()),
+            FValue::Empty => Ok(crate::model::CellText::default()),
+            FValue::Number(n) => Ok(crate::model::with_formatted_number(
+                *n,
+                crate::model::CellText::from_interned,
+            )),
+            FValue::Bool(b) => Ok(crate::model::CellText::from_interned(if *b {
+                "TRUE"
+            } else {
+                "FALSE"
+            })),
+            FValue::Lambda(_) => Ok(crate::model::CellText::from_interned("#FUNC!")),
             FValue::Error(e) => Err(*e),
-            other => Ok(other.display().into()),
         }
     }
 

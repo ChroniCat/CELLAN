@@ -576,9 +576,8 @@ const SST_BATCH_BYTES: usize = 1024 * 1024;
 const SST_PARALLEL_MIN_ITEMS: usize = 2048;
 
 #[inline]
-fn empty_shared_arc() -> &'static std::sync::Arc<str> {
-    static EMPTY: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(|| std::sync::Arc::from(""))
+fn empty_shared_arc() -> std::sync::Arc<str> {
+    crate::model::StringPool::empty_arc()
 }
 
 #[inline]
@@ -939,7 +938,7 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
             }
             let rem_str = std::str::from_utf8(sb.rem())?;
             ensure!(!closed || rem_str.trim().is_empty(), "sharedStrings.xml 根元素外存在内容");
-            flush_si_batch(&sb.buf, &mut si_ranges, table, empty_arc)?;
+            flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
             sb.pos = sb.buf.len();
             if !sb.fill_more()? {
                 break None;
@@ -958,7 +957,7 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
             if let Some(tok) = parse_lt_at(&sb.buf, sb.pos)? {
                 break tok;
             }
-            flush_si_batch(&sb.buf, &mut si_ranges, table, empty_arc)?;
+            flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
             ensure!(sb.fill_more()?, "sharedStrings.xml 标签未闭合");
         };
         match tok {
@@ -990,7 +989,7 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
                             {
                                 break close_end - sb.pos;
                             }
-                            flush_si_batch(&sb.buf, &mut si_ranges, table, empty_arc)?;
+                            flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
                             rel_search = sb.rem().len().saturating_sub(raw_len + 8).max(rel_end);
                             ensure!(sb.fill_more()?, "sharedStrings.xml 条目未闭合");
                             sb.prefetch_window(SST_BATCH_BYTES);
@@ -1022,7 +1021,7 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
                     sb.pos = end;
                 } else {
                     ensure!(!closed, "共享字符串根元素重复");
-                    flush_si_batch(&sb.buf, &mut si_ranges, table, empty_arc)?;
+                    flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
                     let rel_end = end - sb.pos;
                     let rel_item_end = if empty {
                         rel_end
@@ -1044,13 +1043,13 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
             XmlSlice::End { end, name_start, name_end } => {
                 ensure!(opened && !closed, "sharedStrings.xml 结束标签无效");
                 ensure!(local_tag_name(&sb.buf[name_start..name_end]) == b"sst", "sharedStrings.xml 根结束标签不匹配");
-                flush_si_batch(&sb.buf, &mut si_ranges, table, empty_arc)?;
+                flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
                 closed = true;
                 sb.pos = end;
             }
         }
     }
-    flush_si_batch(&sb.buf, &mut si_ranges, table, empty_arc)?;
+    flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
     ensure!(opened && closed, "sharedStrings.xml 未正常结束");
     Ok(())
 }
@@ -1278,61 +1277,59 @@ fn fast_unescape_xml_bytes<'a>(raw: &'a [u8], scratch: &'a mut String) -> Option
     Some(scratch.as_str())
 }
 
-const FAST_TEXT_INTERN_SLOTS: usize = 8192;
+pub(super) use crate::cell_text::SharedTextInterner;
+
+const FAST_TEXT_INTERN_SETS: usize = 4096; // 4096 sets × 2 ways = 8192 `Option<Arc<str>>` slots (128 KB table)
 const FAST_TEXT_INTERN_MAX_BYTES: usize = 256;
 
-/// Bounded per-worker direct-mapped string cache for non-SST `t="str"` and `t="inlineStr"` cells.
-/// Eliminates repeated `Arc<str>` heap allocations on low-cardinality text columns with O(1)
-/// lookup and fixed ~128 KB ceiling (zero allocation when a sheet has no non-SST strings).
-struct FastTextInterner {
-    slots: Vec<Option<crate::model::CellText>>,
+/// Two-level bounded string cache for non-SST `t="str"`, `t="inlineStr"`, and untyped text cells:
+/// - L1: lock-free per-worker 2-way set-associative table of 8,192 `Option<Arc<str>>` slots
+///   (`128 KB` slot table ceiling, lazily allocated on first eligible string; zero allocation when
+///   a worksheet only references SST or numbers).
+/// - L2: optional workbook-load-scoped bounded `SharedTextInterner` (64 mutex shards × 128 sets ×
+///   4 ways = 32,768 slots, `512 KB` max slot table, dropped immediately after workbook load) so
+///   parallel chunk workers and worksheets converge to the same `Arc<str>` for strings `<= 256 B`.
+pub(super) struct FastTextInterner<'a> {
+    inner: crate::cell_text::LocalTextInterner<'a>,
 }
 
-impl FastTextInterner {
-    fn new() -> Self {
-        Self { slots: Vec::new() }
+impl<'a> FastTextInterner<'a> {
+    pub(super) fn new(shared: Option<&'a SharedTextInterner>) -> Self {
+        Self {
+            inner: crate::cell_text::LocalTextInterner::new(
+                FAST_TEXT_INTERN_SETS,
+                FAST_TEXT_INTERN_MAX_BYTES,
+                shared,
+            ),
+        }
     }
 
+    /// Intern a raw non-Office-escaped string (e.g., untyped non-numeric `<v>`).
     #[inline]
-    fn hash_bytes(bytes: &[u8]) -> usize {
-        const K: u64 = 0x517cc1b727220a95;
-        let mut h = (bytes.len() as u64).wrapping_mul(K);
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let v = u64::from_ne_bytes(c.try_into().unwrap());
-            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
-        }
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for &b in rem {
-                tail = (tail << 8) | u64::from(b);
-            }
-            h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
-        }
-        (h ^ (h >> 32)) as usize
-    }
-
-    #[inline]
-    fn intern(&mut self, s: &str) -> crate::model::CellText {
+    pub(super) fn intern_raw(&mut self, s: &str) -> crate::model::CellText {
         if s.is_empty() {
-            return std::sync::Arc::clone(empty_shared_arc()).into();
+            return crate::model::CellText::default();
         }
-        if s.len() > FAST_TEXT_INTERN_MAX_BYTES || s.contains("_x") {
-            return office_cell_text(s);
+        self.inner.intern_str(s).into()
+    }
+
+    /// Intern an OOXML string that may contain `_xXXXX_` Office escapes (`t="str"` / `t="inlineStr"`).
+    #[inline]
+    pub(super) fn intern_office(&mut self, s: &str) -> crate::model::CellText {
+        if s.is_empty() {
+            return crate::model::CellText::default();
         }
-        if self.slots.is_empty() {
-            self.slots.resize(FAST_TEXT_INTERN_SLOTS, None);
+        if !s.contains("_x") {
+            return self.inner.intern_str(s).into();
         }
-        let idx = Self::hash_bytes(s.as_bytes()) & (FAST_TEXT_INTERN_SLOTS - 1);
-        if let Some(existing) = &self.slots[idx]
-            && existing.as_ref() == s
-        {
-            return existing.clone();
-        }
-        let ct: crate::model::CellText = s.into();
-        self.slots[idx] = Some(ct.clone());
-        ct
+        let decoded = office_cell_text(s);
+        self.inner.intern_cell_text(decoded)
+    }
+
+    /// Canonicalize an already-constructed `CellText` (e.g., multi-run rich `inlineStr` display text).
+    #[inline]
+    pub(super) fn intern_cell_text(&mut self, ct: crate::model::CellText) -> crate::model::CellText {
+        self.inner.intern_cell_text(ct)
     }
 }
 
@@ -1372,7 +1369,7 @@ fn try_fast_decode_row(
     render_buf: &mut String,
     unesc_f_buf: &mut String,
     unesc_v_buf: &mut String,
-    text_interner: &mut FastTextInterner,
+    text_interner: &mut FastTextInterner<'_>,
 ) -> FastRow {
     let min_open = 1 + prefix.len() + 3 + if row_empty { 2 } else { 1 };
     if open_len < min_open || open_len > row.len() {
@@ -1709,7 +1706,7 @@ fn try_fast_decode_row(
             } else {
                 t_str.trim_matches([' ', '\t', '\r', '\n'])
             };
-            let value = crate::model::Value::Text(text_interner.intern(trimmed));
+            let value = crate::model::Value::Text(text_interner.intern_office(trimmed));
             cells.push((
                 (cr, cc),
                 crate::model::Cell {
@@ -1970,7 +1967,7 @@ fn try_fast_decode_row(
                 let Some(value) = table.text.value(id) else { return FastRow::FallbackRow; };
                 value
             }
-            b"str" => crate::model::Value::Text(text_interner.intern(v_str)),
+            b"str" => crate::model::Value::Text(text_interner.intern_office(v_str)),
             b"e" if !v_bytes.is_empty() => match v_bytes {
                 b"#N/A" => crate::model::Value::Error(crate::formula::ErrKind::Na),
                 b"#VALUE!" => crate::model::Value::Error(crate::formula::ErrKind::Value),
@@ -1986,7 +1983,7 @@ fn try_fast_decode_row(
             b"" => match fast_parse_f64_bytes(v_bytes) {
                 Some(n) => crate::model::Value::Number(n),
                 None if saw_formula => return FastRow::FallbackRow,
-                None => crate::model::Value::Text(v_str.into()),
+                None => crate::model::Value::Text(text_interner.intern_raw(v_str)),
             },
             b"n" => match fast_parse_f64_bytes(v_bytes) {
                 Some(n) => crate::model::Value::Number(n),
@@ -2043,7 +2040,7 @@ impl Rows {
         shared_masters: &RwLock<SharedMasters>,
         name: &str,
         part: &str,
-        text_interner: &mut FastTextInterner,
+        text_interner: &mut FastTextInterner<'_>,
         scratch: &mut WorkerScratch,
     ) -> Result<Self> {
         let mut local = Loaded::empty(name, part);
@@ -2167,6 +2164,7 @@ impl Rows {
                             &mut shared,
                             Some((&mut scratch.row_cells, &mut scratch.row_styles)),
                             chunk.first_row,
+                            Some(text_interner),
                         )?;
                         shell.push_str(&row_shell);
                         row_layout.extend(std::mem::take(&mut local.row_layout));
@@ -2222,6 +2220,7 @@ impl Rows {
                 &mut shared,
                 Some((&mut scratch.row_cells, &mut scratch.row_styles)),
                 chunk.first_row,
+                Some(text_interner),
             )?;
             for ((r, c), cell) in scratch.row_cells.drain(..) {
                 cell_builder.set(r, c, cell);
@@ -2729,6 +2728,7 @@ impl<T> OwnerThreadOnly<T> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn worksheet_with_styles(
     input: impl Read,
     table: &Strings,
@@ -2736,6 +2736,18 @@ pub(super) fn worksheet_with_styles(
     out: &mut Loaded,
     workers: usize,
     chunk_size: usize,
+) -> Result<String> {
+    worksheet_with_styles_shared(input, table, style_lookup, out, workers, chunk_size, None)
+}
+
+pub(super) fn worksheet_with_styles_shared(
+    input: impl Read,
+    table: &Strings,
+    style_lookup: Option<&StyleLookup<'_>>,
+    out: &mut Loaded,
+    workers: usize,
+    chunk_size: usize,
+    shared_text: Option<&SharedTextInterner>,
 ) -> Result<String> {
     let mut shared = Formulas::default();
     let mut shell = String::new();
@@ -2745,9 +2757,18 @@ pub(super) fn worksheet_with_styles(
     let shared_masters = RwLock::new(SharedMasters::default());
     let name = out.sheet.name.clone();
     let part = out.sheet.source_part.clone().unwrap_or_default();
+    let local_shared_text;
+    let shared_text_ref: Option<&SharedTextInterner> = match shared_text {
+        Some(s) => Some(s),
+        None if workers > 1 => {
+            local_shared_text = SharedTextInterner::new();
+            Some(&local_shared_text)
+        }
+        None => None,
+    };
 
     let decode_chunk = |chunk: Chunk,
-                        text_interner: &mut FastTextInterner,
+                        text_interner: &mut FastTextInterner<'_>,
                         scratch: &mut WorkerScratch|
      -> Result<Rows> {
         let default_row_ht = f32::from_bits(default_row_ht_bits.load(Ordering::Acquire));
@@ -2782,7 +2803,7 @@ pub(super) fn worksheet_with_styles(
     };
 
     if workers <= 1 {
-        let mut text_interner = FastTextInterner::new();
+        let mut text_interner = FastTextInterner::new(shared_text_ref);
         let mut scratch = WorkerScratch::new();
         scan_worksheet_stream(
             input,
@@ -2850,7 +2871,7 @@ pub(super) fn worksheet_with_styles(
     // helpers, and decodes inline under backpressure (or when 0 helpers join), so this pipeline
     // is deadlock-free regardless of how many helpers the shared `parallel_budget` grants.
     crate::formula::pool::run_parallel(worker_count.saturating_add(1), |tid| {
-        let mut text_interner = FastTextInterner::new();
+        let mut text_interner = FastTextInterner::new(shared_text_ref);
         let mut scratch = WorkerScratch::new();
         if tid == 0 {
             let reader = input_owner.take();
@@ -3438,5 +3459,141 @@ mod tests {
             results.lock().unwrap().push(out.sheet.len());
         });
         assert!(!results.into_inner().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parallel_chunk_workers_share_arc_for_str_inline_str_untyped_and_fallback_rows() {
+        use std::sync::Arc;
+        let styles_xml = concat!(
+            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>"#,
+            r#"<fills count="1"><fill><patternFill patternType="none"/></fill></fills>"#,
+            r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
+            r#"<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs>"#,
+            r#"</styleSheet>"#,
+        );
+        let (parsed, st, ids) = make_test_style_lookup(styles_xml);
+        let lookup = StyleLookup::new(st, ids, &parsed);
+        let table = Strings::default();
+        let long_str = "Z".repeat(300);
+
+        let build_xml = |rows: u32| -> String {
+            let mut xml = String::from(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+            );
+            for row in 1..=rows {
+                let tag = if row % 2 == 1 { "华东-Approved" } else { "华北-Pending" };
+                let esc = if row % 2 == 1 { "Code_x0020_A" } else { "Code_x0020_B" };
+                // Force every 50th row onto `FastRow::FallbackRow` via `ph="1"` so `parse_section` is exercised too.
+                let fallback_attr = if row % 50 == 0 { r#" ph="1""# } else { "" };
+                let inline_cell = if row % 50 == 0 {
+                    format!(
+                        r#"<c r="B{row}" t="inlineStr"><is><r><rPr><b/></rPr><t>{tag}</t></r></is></c>"#
+                    )
+                } else {
+                    format!(r#"<c r="B{row}" t="inlineStr"><is><t>{tag}</t></is></c>"#)
+                };
+                xml.push_str(&format!(
+                    r#"<row r="{row}"{fallback_attr}><c r="A{row}" t="str"><f>"x"</f><v>{tag}</v></c>{inline_cell}<c r="C{row}"><v>{tag}</v></c><c r="D{row}" t="str"><f>"y"</f><v>{esc}</v></c><c r="E{row}" t="str"><f>"z"</f><v>{long_str}</v></c></row>"#,
+                ));
+            }
+            xml.push_str("</sheetData></worksheet>");
+            xml
+        };
+
+        let xml_a = build_xml(240);
+        let xml_b = build_xml(120);
+
+        // 1. Shared workbook-scoped L2 across two worksheets decoded with 4 parallel workers & tiny chunks
+        let shared_text = SharedTextInterner::new();
+        let mut sheet_a = Loaded::empty("SheetA", "xl/worksheets/sheet1.xml");
+        let mut sheet_b = Loaded::empty("SheetB", "xl/worksheets/sheet2.xml");
+        worksheet_with_styles_shared(
+            xml_a.as_bytes(),
+            &table,
+            Some(&lookup),
+            &mut sheet_a,
+            4,
+            512,
+            Some(&shared_text),
+        )
+        .unwrap();
+        worksheet_with_styles_shared(
+            xml_b.as_bytes(),
+            &table,
+            Some(&lookup),
+            &mut sheet_b,
+            4,
+            512,
+            Some(&shared_text),
+        )
+        .unwrap();
+
+        let text_arc = |sh: &crate::model::Sheet, r: u32, c: u32| -> Arc<str> {
+            match sh.value(r, c) {
+                crate::Value::Text(ct) => Arc::clone(&ct),
+                other => panic!("expected Text at ({r},{c}), got {other:?}"),
+            }
+        };
+
+        // Fast-path rows (0, 238) + FallbackRow (49, 99, 199 -> 1-based row 50, 100, 200)
+        // Even rows (1-based 2, 50, 100, 200 -> 0-based 1, 49, 99, 199) all hold "华北-Pending" / "Code B"
+        // across t="str" (col 0), t="inlineStr" (col 1), untyped <v> (col 2), and Office-escaped (col 3).
+        let base_pending = text_arc(&sheet_a.sheet, 1, 0);
+        assert_eq!(base_pending.as_ref(), "华北-Pending");
+        for &(r, c) in &[
+            (1, 1),
+            (1, 2),
+            (49, 0),  // FallbackRow t="str"
+            (49, 1),  // FallbackRow rich t="inlineStr"
+            (49, 2),  // FallbackRow untyped <v>
+            (199, 0), // Late chunk FallbackRow
+            (239, 0), // Tail chunk fast path
+            (239, 1),
+            (239, 2),
+        ] {
+            let cur = text_arc(&sheet_a.sheet, r, c);
+            assert!(
+                Arc::ptr_eq(&base_pending, &cur),
+                "SheetA ({r},{c}) must share Arc<str> across parallel chunks and FallbackRow"
+            );
+        }
+        // Cross-worksheet sharing between SheetA and SheetB
+        for &(r, c) in &[(1, 0), (1, 1), (1, 2), (49, 0), (49, 1), (119, 0)] {
+            let cur = text_arc(&sheet_b.sheet, r, c);
+            assert!(
+                Arc::ptr_eq(&base_pending, &cur),
+                "SheetB ({r},{c}) must share Arc<str> with SheetA via SharedTextInterner"
+            );
+        }
+
+        // Office-escaped `_x0020_` strings share Arc<str> across chunks and sheets
+        let base_esc = text_arc(&sheet_a.sheet, 0, 3);
+        assert_eq!(base_esc.as_ref(), "Code A");
+        assert!(Arc::ptr_eq(&base_esc, &text_arc(&sheet_a.sheet, 238, 3)));
+        assert!(Arc::ptr_eq(&base_esc, &text_arc(&sheet_b.sheet, 118, 3)));
+
+        // Long (> 256 B) strings decode accurately without interning
+        let long_a = text_arc(&sheet_a.sheet, 0, 4);
+        let long_b = text_arc(&sheet_a.sheet, 238, 4);
+        assert_eq!(long_a.as_ref(), long_str);
+        assert_eq!(long_b.as_ref(), long_str);
+        assert!(!Arc::ptr_eq(&long_a, &long_b));
+
+        // 2. Standalone `worksheet_with_styles(..., workers = 4)` (shared_text = None) also creates a local L2
+        let mut standalone = Loaded::empty("Solo", "xl/worksheets/sheet1.xml");
+        worksheet_with_styles(
+            xml_a.as_bytes(),
+            &table,
+            Some(&lookup),
+            &mut standalone,
+            4,
+            512,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &text_arc(&standalone.sheet, 0, 0),
+            &text_arc(&standalone.sheet, 238, 0)
+        ));
     }
 }

@@ -781,7 +781,7 @@ pub(super) fn bahttext(args: &[Arg]) -> Result<FValue, ErrKind> {
     }
     let satang = super::functions::round_sig15(n.abs() * 100.0).round() as u128;
     if satang == 0 {
-        return Ok(FValue::Text("ศูนย์บาทถ้วน".into()));
+        return Ok(FValue::Text(crate::model::CellText::from_interned("ศูนย์บาทถ้วน")));
     }
     let baht = satang / 100;
     let frac = satang % 100;
@@ -802,7 +802,7 @@ pub(super) fn bahttext(args: &[Arg]) -> Result<FValue, ErrKind> {
         out.push_str(&thai_integer(frac));
         out.push_str("สตางค์");
     }
-    Ok(FValue::Text(out.into()))
+    Ok(FValue::Text(crate::model::CellText::from_interned_owned(out)))
 }
 
 pub fn call_extra(name: &str, args: &[Arg]) -> Option<FValue> {
@@ -1488,7 +1488,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Err(ErrKind::Num);
             }
             let digits = to_radix(n as u64, radix as u32);
-            Ok(FValue::Text(format!("{digits:0>width$}", width = min_length as usize).into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(format!(
+                "{digits:0>width$}",
+                width = min_length as usize
+            ))))
         }),
         "DECIMAL" => r(|| {
             let s = text(args, 0)?;
@@ -2114,15 +2117,15 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 // when the requested occurrence exceeds the source length.
                 if has_empty_delim {
                     return Ok(FValue::Text(if (name == "TEXTBEFORE") == (inst > 0) {
-                        "".into()
+                        crate::model::CellText::default()
                     } else {
-                        text
+                        text.into_interned()
                     }));
                 }
                 let fallback = || -> Result<FValue, ErrKind> {
                     if has_nf {
                         Ok(match vals[4] {
-                            FValue::Empty => FValue::Text("".into()),
+                            FValue::Empty => FValue::Text(crate::model::CellText::default()),
                             other => other.clone(),
                         })
                     } else {
@@ -2144,7 +2147,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     return Ok(FValue::Text(crate::model::CellText::from_utf16(slice.to_vec())));
                 }
                 if match_end == 1 && wanted == count + 1 {
-                    return Ok(FValue::Text(if (name == "TEXTBEFORE") == (inst > 0) { text } else { "".into() }));
+                    return Ok(FValue::Text(if (name == "TEXTBEFORE") == (inst > 0) {
+                        text.into_interned()
+                    } else {
+                        crate::model::CellText::default()
+                    }));
                 }
                 fallback()
             };
@@ -2161,7 +2168,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Err(ErrKind::Na);
             }
             let c = char::from_u32(n as u32).ok_or(ErrKind::Value)?;
-            Ok(FValue::Text(c.to_string().into()))
+            let mut buf = [0u8; 4];
+            Ok(FValue::Text(crate::model::CellText::from_interned(
+                c.encode_utf8(&mut buf),
+            )))
         }),
         "UNICODE" => r(|| {
             let s = arg(args, 0).cell_text()?;
@@ -2189,7 +2199,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 if fmt != 0 && fmt != 1 {
                     return Err(ErrKind::Value);
                 }
-                Ok(FValue::Text(format_value_to_text(vals[0], fmt == 1).into()))
+                Ok(FValue::Text(crate::model::CellText::from_interned_owned(
+                    format_value_to_text(vals[0], fmt == 1),
+                )))
             })
         }),
         "ARRAYTOTEXT" => r(|| {
@@ -2210,7 +2222,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let (rows, cols, data) = arr_arg.grid_slice();
             if fmt == 0 {
                 let parts: Vec<String> = data.iter().map(|v| format_value_to_text(v, false)).collect();
-                return Ok(FValue::Text(parts.join(", ").into()));
+                return Ok(FValue::Text(crate::model::CellText::from_interned_owned(parts.join(", "))));
             }
             let mut out = String::from("{");
             for r_idx in 0..rows {
@@ -2226,7 +2238,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 }
             }
             out.push('}');
-            Ok(FValue::Text(out.into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(out)))
         }),
         "ROMAN" => r(|| {
             let n = int_arg(args, 0)?;
@@ -2248,7 +2260,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     }
                 },
             };
-            Ok(FValue::Text(to_roman_form(n as usize, form).into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(
+                to_roman_form(n as usize, form),
+            )))
         }),
         "ARABIC" => r(|| {
             let s = text(args, 0)?;
@@ -3125,7 +3139,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "HYPERLINK" => r(|| {
             let url_arg = args.first().ok_or(ErrKind::Value)?;
             match args.get(1) {
-                None => lift_single_arg(url_arg, |u| Ok(FValue::Text(u.to_text()?.into()))),
+                None => lift_single_arg(url_arg, |u| {
+                    Ok(FValue::Text(u.cell_text()?.into_interned()))
+                }),
                 Some(friendly_arg) => lift_broadcast_args(&[url_arg, friendly_arg], |vals| {
                     let _ = vals[0].to_text()?;
                     match vals[1] {
@@ -3147,7 +3163,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     _ => out.push_str(&format!("%{b:02X}")),
                 }
             }
-            Ok(FValue::Text(out.into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(out)))
         }),
         "TEXTSPLIT" => r(|| {
             let s = text(args, 0)?;
@@ -3251,7 +3267,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 }
                 let tok = &s[token_start..i];
                 if !ignore_empty || !tok.is_empty() {
-                    cur_row.push(FValue::Text(tok.into()));
+                    cur_row.push(FValue::Text(crate::model::CellText::from_interned(tok)));
                 }
                 if c_len >= r_len {
                     i += c_len;
@@ -3266,7 +3282,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             let tail = &s[token_start..];
             if !ignore_empty || !tail.is_empty() {
-                cur_row.push(FValue::Text(tail.into()));
+                cur_row.push(FValue::Text(crate::model::CellText::from_interned(tail)));
             }
             if !ignore_empty || !cur_row.is_empty() {
                 grid.push(cur_row);
@@ -3600,7 +3616,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let cleaned: String = s.chars()
                 .filter(|c| !matches!(*c, '\u{0000}'..='\u{001F}' | '\u{0080}'..='\u{009F}'))
                 .collect();
-            Ok(FValue::Text(cleaned.into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(cleaned)))
         }),
         "ASC" | "DBCS" | "WIDECHAR" | "JIS" => r(|| {
             let s = args.first().ok_or(ErrKind::Value)?.first().cell_text()?;
@@ -3622,7 +3638,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             } else {
                 false
             };
-            Ok(FValue::Text(super::number_text::format(name, v, dec, no_commas)?.into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(
+                super::number_text::format(name, v, dec, no_commas)?,
+            )))
         }),
         "NUMBERVALUE" => r(|| {
             let s = text(args, 0)?;
@@ -3984,7 +4002,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if !matches.next()? {
                 return Err(ErrKind::Na);
             }
-            let value = |s: &str| FValue::Text(s.into());
+            let value = |s: &str| FValue::Text(crate::model::CellText::from_interned(s));
             let mut hits = Vec::new();
             match mode {
                 0 => return Ok(value(matches.group(0)?)),
@@ -4013,7 +4031,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let pattern = regex::compile(&text(args, 1)?, regex_option(args, 4)? == 1)?;
             let replacement = text(args, 2)?;
             let result = pattern.matches(&subject)?.replace(&replacement, regex_option(args, 3)?)?;
-            Ok(FValue::Text(result.into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(result)))
         }),
 
         // ============================ DBCS 双字节文本函数（中文财务常用）
@@ -4058,8 +4076,12 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let serial = date_num(sys, args, 0)?;
             let (year, month, day) = serial_to_date_in(sys, serial).ok_or(ErrKind::Value)?;
             if !(1..=9999).contains(&year) { return Err(ErrKind::Value); }
-            Ok(FValue::Text(format!("{}年{}月{}日", format_cn_digits(year as u64),
-                format_cn_number(month as u64, false, true), format_cn_number(day as u64, false, true)).into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(format!(
+                "{}年{}月{}日",
+                format_cn_digits(year as u64),
+                format_cn_number(month as u64, false, true),
+                format_cn_number(day as u64, false, true)
+            ))))
         }),
         "NUMBERSTRING" => r(|| {
             let n = num(args, 0)?;
@@ -4080,7 +4102,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 3 => format_cn_digits(iv),
                 _ => return Err(ErrKind::Num),
             };
-            Ok(FValue::Text(s.into()))
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)))
         }),
 
         // ============================ 债券应计利息 ACCRINT / ACCRINTM
@@ -4509,9 +4531,11 @@ fn base_convert(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
         if width < digits.len() {
             return Err(ErrKind::Num);
         }
-        return Ok(FValue::Text(format!("{digits:0>width$}").into()));
+        return Ok(FValue::Text(crate::model::CellText::from_interned_owned(format!(
+            "{digits:0>width$}"
+        ))));
     }
-    Ok(FValue::Text(digits.into()))
+    Ok(FValue::Text(crate::model::CellText::from_interned_owned(digits)))
 }
 
 // ---------------------------------------------------------------- 复数
@@ -4604,7 +4628,7 @@ fn fmt_complex(c: Complex, suffix: Option<char>) -> Result<FValue, ErrKind> {
         if c.im.abs() != 1.0 { text.push_str(&number(c.im.abs())); }
         text.push(suffix.unwrap_or('i'));
     }
-    Ok(FValue::Text(text.into()))
+    Ok(FValue::Text(crate::model::CellText::from_interned_owned(text)))
 }
 
 // Excel's engineering functions reduce angles against the 64-bit-significand

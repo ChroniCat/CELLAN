@@ -1463,6 +1463,8 @@ fn evaluate_with_workers<'a>(
         calc.cancel = cancel;
         calc.scheduling = true;
         calc.parallel_values = Some(pvals);
+        let mut text_interner =
+            crate::cell_text::LocalTextInterner::new_formula(&shared_ref.text_interner);
 
         let mut local_work: Vec<usize> = Vec::with_capacity(WORK_CHUNK);
         let mut newly_ready: Vec<usize> = Vec::new();
@@ -1627,6 +1629,7 @@ fn evaluate_with_workers<'a>(
             let v = match v {
                 // Formula-cell boundary: materialize Empty as 0.0 (DA-9 / P1-2)
                 FValue::Empty => FValue::Number(0.0),
+                FValue::Text(ct) => FValue::Text(text_interner.intern_cell_text(ct)),
                 other => other,
             };
 
