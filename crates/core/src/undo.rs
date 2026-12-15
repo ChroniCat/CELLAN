@@ -5731,7 +5731,7 @@ impl CowBatchAction {
         mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
     ) -> Option<(Applied, bool, Vec<(usize, crate::sync::SheetMetaKind)>, bool)> {
         if self.extra_sheets.is_empty() {
-            return self.apply_single(site, stamp, sheets, redo, &mut guard);
+            return self.apply_single(site, stamp, sheets, redo, &mut guard, None);
         }
         let mut combined = Applied {
             touched: Vec::new(),
@@ -5768,6 +5768,30 @@ impl CowBatchAction {
             touched_spilled |= spilled;
         };
         let mut batch_notes = self.notes.take();
+        let dead_sheets: HashSet<usize> = std::iter::once(&*self)
+            .chain(&self.extra_sheets)
+            .filter_map(|part| {
+                let is_dead = sheets.get(part.sheet).is_none_or(|sh| {
+                    !part.from_snapshots
+                        && part.snapshot_identity != 0
+                        && sh.identity != part.snapshot_identity
+                });
+                is_dead.then_some(part.sheet)
+            })
+            .collect();
+        let batch_rich_conflicts: HashSet<(usize, (u32, u32))> = batch_notes
+            .iter()
+            .flat_map(|n| &n.rich)
+            .filter(|(si, ..)| !dead_sheets.contains(si))
+            .filter_map(|(si, pos, before, after)| {
+                let expected = if redo { before } else { after };
+                let matches = sheets
+                    .get(*si)
+                    .is_some_and(|sh| sh.rich.get(pos) == expected.as_ref());
+                (!matches).then_some((*si, *pos))
+            })
+            .collect();
+        let extra_rc = (!batch_rich_conflicts.is_empty()).then_some(&batch_rich_conflicts);
         let sheet_part_bytes = |part: &CowBatchAction| -> usize {
             let mut rich_bytes =
                 part.cell_rich.capacity() * std::mem::size_of::<crate::tx::CellRichDelta>();
@@ -5799,17 +5823,24 @@ impl CowBatchAction {
             .iter()
             .map(|e| (sheet_part_bytes(e), e.excluded.payload_bytes()))
             .collect();
+        let mut failed_live_sheets = HashSet::new();
         let apply_result = if redo {
             let mut flags = Vec::with_capacity(self.extra_sheets.len());
             if let Some((part, sk, syncs, sp)) =
-                self.apply_single(site, stamp, sheets, true, &mut guard)
+                self.apply_single(site, stamp, sheets, true, &mut guard, extra_rc)
             {
+                if !dead_sheets.contains(&self.sheet) && part.skipped > 0 && part.touched.is_empty() {
+                    failed_live_sheets.insert(self.sheet);
+                }
                 merge_part(part, sk, syncs, sp);
                 let mut ok = true;
                 for extra in &mut self.extra_sheets {
                     if let Some((part, keep, syncs, sp)) =
-                        extra.apply_single(site, stamp, sheets, true, &mut guard)
+                        extra.apply_single(site, stamp, sheets, true, &mut guard, extra_rc)
                     {
+                        if !dead_sheets.contains(&extra.sheet) && part.skipped > 0 && part.touched.is_empty() {
+                            failed_live_sheets.insert(extra.sheet);
+                        }
                         merge_part(part, keep, syncs, sp);
                         flags.push(keep);
                     } else {
@@ -5826,8 +5857,12 @@ impl CowBatchAction {
             let mut ok = true;
             for idx in (0..self.extra_sheets.len()).rev() {
                 if let Some((part, keep, syncs, sp)) =
-                    self.extra_sheets[idx].apply_single(site, stamp, sheets, false, &mut guard)
+                    self.extra_sheets[idx].apply_single(site, stamp, sheets, false, &mut guard, extra_rc)
                 {
+                    let extra_si = self.extra_sheets[idx].sheet;
+                    if !dead_sheets.contains(&extra_si) && part.skipped > 0 && part.touched.is_empty() {
+                        failed_live_sheets.insert(extra_si);
+                    }
                     merge_part(part, keep, syncs, sp);
                     flags[idx] = keep;
                 } else {
@@ -5837,8 +5872,11 @@ impl CowBatchAction {
             }
             if ok {
                 if let Some((part, sk, syncs, sp)) =
-                    self.apply_single(site, stamp, sheets, false, &mut guard)
+                    self.apply_single(site, stamp, sheets, false, &mut guard, extra_rc)
                 {
+                    if !dead_sheets.contains(&self.sheet) && part.skipped > 0 && part.touched.is_empty() {
+                        failed_live_sheets.insert(self.sheet);
+                    }
                     merge_part(part, sk, syncs, sp);
                     Some((sk, flags))
                 } else {
@@ -5853,6 +5891,35 @@ impl CowBatchAction {
             return None;
         };
         if let Some(ref mut note_edit) = batch_notes {
+            let prev_notes_bytes = note_edit.payload_bytes();
+            if !dead_sheets.is_empty() {
+                let before_notes = note_edit.notes.len();
+                note_edit.notes.retain(|(si, ..)| !dead_sheets.contains(si));
+                combined.skipped += before_notes - note_edit.notes.len();
+                let before_threads = note_edit.threads.len();
+                note_edit.threads.retain(|(si, ..)| !dead_sheets.contains(si));
+                combined.skipped += before_threads - note_edit.threads.len();
+                let before_links = note_edit.links.len();
+                note_edit.links.retain(|(si, ..)| !dead_sheets.contains(si));
+                combined.skipped += before_links - note_edit.links.len();
+                note_edit.rich.retain(|(si, pos, ..)| {
+                    if !dead_sheets.contains(si) {
+                        return true;
+                    }
+                    let k = CellRef::new(pos.0, pos.1);
+                    let covered_by_dead_mask = std::iter::once(&*self)
+                        .chain(&self.extra_sheets)
+                        .any(|part| {
+                            part.sheet == *si
+                                && part.all_mask.contains(&k)
+                                && !part.excluded.contains(&k)
+                        });
+                    if !covered_by_dead_mask {
+                        combined.skipped += 1;
+                    }
+                    false
+                });
+            }
             note_edit.rich.retain(|(si, pos, ..)| {
                 let k = CellRef::new(pos.0, pos.1);
                 !std::iter::once(&*self)
@@ -5862,8 +5929,16 @@ impl CowBatchAction {
             let all_empty = std::iter::once(&*self)
                 .chain(&self.extra_sheets)
                 .all(|part| part.all_mask.is_empty());
-            let replay_other = combined.skipped == 0 || !combined.touched.is_empty() || all_empty;
-            note_edit.apply_rich_history(sheets, redo, &mut combined.skipped, None);
+            let replay_other = combined.skipped == 0
+                || !combined.touched.is_empty()
+                || all_empty
+                || (failed_live_sheets.is_empty() && !dead_sheets.is_empty());
+            note_edit.apply_rich_history(
+                sheets,
+                redo,
+                &mut combined.skipped,
+                Some(&batch_rich_conflicts),
+            );
             if replay_other {
                 let note_sync = note_edit.apply_other_history(sheets, redo, &mut combined.skipped);
                 if !note_sync.is_empty() {
@@ -5871,6 +5946,10 @@ impl CowBatchAction {
                     meta_sync.extend(note_sync);
                 }
             }
+            let after_notes_bytes = note_edit.payload_bytes();
+            stamp.payload_bytes = stamp
+                .payload_bytes
+                .saturating_sub(prev_notes_bytes.saturating_sub(after_notes_bytes));
             combined.style_only = false;
             keep_any |= !note_edit.is_empty();
         }
@@ -5921,22 +6000,36 @@ impl CowBatchAction {
                 self.excluded.payload_bytes().saturating_sub(self_pre_excl),
             );
             stamp.payload_bytes = stamp.payload_bytes.saturating_sub(dropped_bytes);
+            if let Some(ref note_edit) = batch_notes {
+                let target_sheet = note_edit
+                    .notes
+                    .iter()
+                    .map(|(si, ..)| *si)
+                    .chain(note_edit.threads.iter().map(|(si, ..)| *si))
+                    .chain(note_edit.links.iter().map(|(si, ..)| *si))
+                    .chain(note_edit.rich.iter().map(|(si, ..)| *si))
+                    .filter(|&si| si < sheets.len())
+                    .min()
+                    .unwrap_or(0);
+                self.sheet = target_sheet;
+            }
+            self.snapshot_identity = 0;
             self.before_cells = Default::default();
             self.after_cells = Default::default();
             self.before_styles = Default::default();
             self.after_styles = Default::default();
-            self.before_dynamic.clear();
-            self.after_dynamic.clear();
-            self.before_spilled.clear();
-            self.after_spilled.clear();
-            self.spill_styles.clear();
-            self.all_mask.clear();
-            self.cell_mask.clear();
-            self.style_mask.clear();
-            self.blank_style_mask.clear();
-            self.excluded.clear();
-            self.inherited_before.clear();
-            self.cell_rich.clear();
+            self.before_dynamic = Default::default();
+            self.after_dynamic = Default::default();
+            self.before_spilled = Default::default();
+            self.after_spilled = Default::default();
+            self.spill_styles = Default::default();
+            self.all_mask = Default::default();
+            self.cell_mask = Default::default();
+            self.style_mask = Default::default();
+            self.blank_style_mask = Default::default();
+            self.excluded = Default::default();
+            self.inherited_before = Default::default();
+            self.cell_rich = Default::default();
         }
         self.notes = batch_notes.filter(|n| !n.is_empty());
         Some((combined, keep_any, meta_sync, touched_spilled))
@@ -5949,6 +6042,7 @@ impl CowBatchAction {
         sheets: &mut [Sheet],
         redo: bool,
         guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
+        extra_rich_conflicts: Option<&HashSet<(usize, (u32, u32))>>,
     ) -> Option<(Applied, bool, Vec<(usize, crate::sync::SheetMetaKind)>, bool)> {
         let prev_excl_bytes = self.excluded.payload_bytes();
         let mut applied = Applied {
@@ -6073,22 +6167,38 @@ impl CowBatchAction {
         // Sheet::set can install the source FONT projection while replaying a
         // literal. Guard the actual authored runs before any cell is changed.
         let blank = Cell::default();
-        let rich_conflicts: HashSet<_> = self.notes.iter().flat_map(|n| &n.rich)
-            .filter_map(|(si, pos, before, after)| {
-                let expected = if redo { before } else { after };
-                let matches = sheets.get(*si).is_some_and(|sh| {
-                    if sh.rich.get(pos) != expected.as_ref() { return false; }
-                    if !self.from_snapshots { return true; }
-                    let input = if self.cell_mask.is_empty() {
-                        self.rich_only_cells.get(&CellRef::new(pos.0, pos.1)).map(std::borrow::Cow::Borrowed)
-                    } else {
-                        exp_cells.get(pos.0, pos.1)
-                    };
-                    sh.authored_input(pos.0, pos.1).as_deref().unwrap_or(&blank)
-                        .same_input(input.as_deref().unwrap_or(&blank))
-                });
-                (!matches).then_some((*si, *pos))
-            }).collect();
+        let local_rich_conflicts: HashSet<_> = if extra_rich_conflicts.is_some() {
+            HashSet::new()
+        } else {
+            self.notes
+                .iter()
+                .flat_map(|n| &n.rich)
+                .filter_map(|(si, pos, before, after)| {
+                    let expected = if redo { before } else { after };
+                    let matches = sheets.get(*si).is_some_and(|sh| {
+                        if sh.rich.get(pos) != expected.as_ref() {
+                            return false;
+                        }
+                        if !self.from_snapshots {
+                            return true;
+                        }
+                        let input = if self.cell_mask.is_empty() {
+                            self.rich_only_cells
+                                .get(&CellRef::new(pos.0, pos.1))
+                                .map(std::borrow::Cow::Borrowed)
+                        } else {
+                            exp_cells.get(pos.0, pos.1)
+                        };
+                        sh.authored_input(pos.0, pos.1)
+                            .as_deref()
+                            .unwrap_or(&blank)
+                            .same_input(input.as_deref().unwrap_or(&blank))
+                    });
+                    (!matches).then_some((*si, *pos))
+                })
+                .collect()
+        };
+        let rich_conflicts = extra_rich_conflicts.unwrap_or(&local_rich_conflicts);
         if !rich_conflicts.is_empty() {
             if atomic_paste { return None; }
             if self.merges.is_some() {
@@ -14461,6 +14571,196 @@ mod array_edit_tests {
         assert!(
             prepared.action.matches_image_replay(&wb, false, &mut |_, _, _, _| true),
             "snapshot CowBatch with unchanged spill cell must not fail matches_image_replay"
+        );
+    }
+
+    #[test]
+    fn review_fix6_multisheet_batch_notes_dead_sheets_isolation_and_rich_conflict_cas() {
+        // Case A: Both cell sheets (0 & 1) are replaced with unrelated sheets (different identity),
+        // while `batch_notes` has entries targeting dead sheets 0 & 1 AND surviving sheet 2.
+        // Undo must isolate replaced sheets 0 & 1, revert sheet 2's note, repoint `self.sheet`/`snapshot_identity`,
+        // free cell/mask capacities, and allow subsequent redo on sheet 2 to succeed.
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet2"));
+        wb.sheets.push(Sheet::new("Sheet3"));
+        wb.sheets[0].identity = 101;
+        wb.sheets[1].identity = 202;
+        wb.sheets[2].identity = 303;
+
+        let per_sheet = (COW_BATCH_THRESHOLD / 2) + 128;
+        let mut deltas = Vec::with_capacity(per_sheet * 2);
+        for si in 0..2usize {
+            for r in 0..per_sheet as u32 {
+                let after = Cell { value: Value::Number(f64::from(r + 1)), formula: None };
+                wb.sheets[si].set(r, 0, after.clone());
+                deltas.push(CellDelta {
+                    sheet: si,
+                    row: r,
+                    col: 0,
+                    before: Cell::default(),
+                    after,
+                    before_style: 0,
+                    after_style: 0,
+                    dynamic: None,
+                });
+            }
+        }
+        let s0_note = crate::notes::Note { r: 0, c: 0, text: "s0-note".into(), author: "u".into() };
+        let s1_link = crate::hyperlinks::Hyperlink {
+            target: "https://example.invalid/old".into(),
+            external: true,
+            ..Default::default()
+        };
+        let s2_note = crate::notes::Note { r: 0, c: 0, text: "s2-note".into(), author: "u".into() };
+        wb.sheets[0].notes.insert(CellRef::new(0, 0), s0_note.clone());
+        wb.sheets[1].hyperlinks.insert((0, 0), s1_link.clone());
+        wb.sheets[2].notes.insert(CellRef::new(0, 0), s2_note.clone());
+
+        let mut stack = UndoStack::new();
+        stack.push_tx(crate::tx::TxCommit::from_delta(
+            "multi-with-notes",
+            (0, 0, 0),
+            crate::tx::TxDelta::CellBatch {
+                deltas: std::sync::Arc::new(deltas),
+                sheet_ids: vec![(0, 101), (1, 202)],
+                overwritten_spills: Vec::new(),
+                inherited_before: Vec::new(),
+                rich: Vec::new(),
+            },
+            crate::tx::TxEffects::default(),
+            0,
+        ));
+        stack.attach_notes_to_last(NoteUndoEdit {
+            notes: vec![
+                (0, (0, 0), None, Some(s0_note.clone())),
+                (2, (0, 0), None, Some(s2_note.clone())),
+            ],
+            links: vec![(1, (0, 0), None, Some(s1_link.clone()))],
+            ..Default::default()
+        });
+        let initial_bytes = stack.total_payload_bytes();
+
+        // Replace sheets 0 & 1 with unrelated sheets keeping identical note/link content at (0,0);
+        // dead-sheet identity filtering must prevent batch_notes from mutating either replacement sheet.
+        wb.sheets[0].identity = 9991;
+        wb.sheets[1].identity = 9992;
+
+        let undone = stack
+            .undo_workbook(&mut wb, |_, _, _, _| true)
+            .expect("undo should still replay surviving sheet 2 note");
+        assert_eq!(
+            wb.sheets[0].notes.get(&CellRef::new(0, 0)),
+            Some(&s0_note),
+            "replaced sheet 0 note must NOT be mutated"
+        );
+        assert_eq!(
+            wb.sheets[1].hyperlinks.get(&(0, 0)),
+            Some(&s1_link),
+            "replaced sheet 1 hyperlink must NOT be mutated"
+        );
+        assert_eq!(
+            wb.sheets[2].notes.get(&CellRef::new(0, 0)),
+            None,
+            "surviving sheet 2 note must be undone"
+        );
+        assert!(undone.skipped >= per_sheet * 2 + 2);
+        match stack.undone.last() {
+            Some(Entry::CowBatch(_, cow)) => {
+                assert_eq!(cow.sheet, 2, "must repoint self.sheet to surviving sheet 2");
+                assert_eq!(cow.snapshot_identity, 0, "must clear stale dead snapshot_identity");
+                assert!(cow.extra_sheets.is_empty());
+                assert!(cow.all_mask.is_empty());
+                assert_eq!(cow.before_dynamic.capacity(), 0);
+                assert_eq!(cow.cell_rich.capacity(), 0);
+            }
+            other => panic!("expected surviving notes-only CowBatch on undone, got {:?}", other.map(Entry::label)),
+        }
+        assert!(stack.total_payload_bytes() < initial_bytes);
+
+        // Redo must succeed through `apply_single` and restore sheet 2's note while leaving sheets 0 & 1 untouched.
+        let _redone = stack
+            .redo_workbook(&mut wb, |_, _, _, _| true)
+            .expect("redo of surviving sheet 2 batch_notes must succeed");
+        assert_eq!(wb.sheets[2].notes.get(&CellRef::new(0, 0)), Some(&s2_note));
+        assert_eq!(wb.sheets[0].notes.get(&CellRef::new(0, 0)), Some(&s0_note));
+        assert_eq!(wb.sheets[1].hyperlinks.get(&(0, 0)), Some(&s1_link));
+
+        // Case B: Pre-mutation `rich_conflicts` CAS on multi-sheet `batch_notes.rich` must block
+        // cell mutation when a peer modified rich runs on sheet 1 while leaving cell text unchanged.
+        let mut wb2 = Workbook::new_blank();
+        wb2.sheets.push(Sheet::new("Sheet2"));
+        wb2.sheets[0].identity = 401;
+        wb2.sheets[1].identity = 402;
+        let mut deltas2 = Vec::with_capacity(per_sheet * 2);
+        for si in 0..2usize {
+            for r in 0..per_sheet as u32 {
+                let before = if r == 0 {
+                    Cell { value: Value::Text(format!("old-{si}").into()), formula: None }
+                } else {
+                    Cell::default()
+                };
+                let after = if r == 0 {
+                    Cell { value: Value::Text(format!("new-{si}").into()), formula: None }
+                } else {
+                    Cell { value: Value::Number(f64::from(r)), formula: None }
+                };
+                wb2.sheets[si].set(r, 0, after.clone());
+                deltas2.push(CellDelta {
+                    sheet: si,
+                    row: r,
+                    col: 0,
+                    before,
+                    after,
+                    before_style: 0,
+                    after_style: 0,
+                    dynamic: None,
+                });
+            }
+        }
+        let expected_rich = vec![crate::richtext::RichRun::plain("new-1")];
+        let peer_rich = vec![crate::richtext::RichRun::plain("peer-edited")];
+        wb2.sheets[1].rich.insert((0, 0), expected_rich.clone());
+
+        let mut stack2 = UndoStack::new();
+        stack2.push_tx(crate::tx::TxCommit::from_delta(
+            "multi-rich-cas",
+            (0, 0, 0),
+            crate::tx::TxDelta::CellBatch {
+                deltas: std::sync::Arc::new(deltas2),
+                sheet_ids: vec![(0, 401), (1, 402)],
+                overwritten_spills: Vec::new(),
+                inherited_before: Vec::new(),
+                rich: Vec::new(),
+            },
+            crate::tx::TxEffects::default(),
+            0,
+        ));
+        stack2.attach_notes_to_last(NoteUndoEdit {
+            rich: vec![(1, (0, 0), None, Some(expected_rich))],
+            ..Default::default()
+        });
+
+        // Concurrent peer modifies only rich runs at sheet 1 (0, 0); text stays "new-1".
+        wb2.sheets[1].rich.insert((0, 0), peer_rich.clone());
+
+        let u2 = stack2
+            .undo_workbook(&mut wb2, |_, _, _, _| true)
+            .expect("partial undo ok");
+        assert_eq!(u2.skipped, 1, "exactly the rich-conflicted cell must be skipped");
+        assert_eq!(
+            wb2.sheets[1].get(0, 0).expect("cell untouched").value,
+            Value::Text("new-1".into()),
+            "pre-mutation rich_conflicts CAS must prevent mutating sheet 1 (0, 0) cell value"
+        );
+        assert_eq!(
+            wb2.sheets[1].rich.get(&(0, 0)),
+            Some(&peer_rich),
+            "peer rich runs at sheet 1 (0, 0) must remain intact"
+        );
+        assert_eq!(
+            wb2.sheets[0].get(0, 0).expect("sheet 0 undone").value,
+            Value::Text("old-0".into()),
+            "non-conflicting sheet 0 cell must still undo cleanly"
         );
     }
 }
