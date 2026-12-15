@@ -1183,6 +1183,290 @@ mod sheet_tab_tests {
     }
 
     #[test]
+    fn doc_tab_double_click_rename_keeps_accesskit_focus_valid_for_unnamed_and_saved_tabs() {
+        struct NoopHandler;
+        impl accesskit_consumer::TreeChangeHandler for NoopHandler {
+            fn node_added(&mut self, _node: &accesskit_consumer::Node) {}
+            fn node_updated(
+                &mut self,
+                _old_node: &accesskit_consumer::Node,
+                _new_node: &accesskit_consumer::Node,
+            ) {
+            }
+            fn focus_moved(
+                &mut self,
+                _old_node: Option<&accesskit_consumer::Node>,
+                _new_node: Option<&accesskit_consumer::Node>,
+            ) {
+            }
+            fn node_removed(&mut self, _node: &accesskit_consumer::Node) {}
+        }
+
+        let env = crate::test_env::TestEnv::new("doc-tab-inline-rename-accesskit");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let saved_path = env.root().join("ledger.xlsx");
+        let wb_disk = sheetcore::Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&saved_path, &wb_disk).unwrap();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        let unnamed_uid = app.tab_uid(0).unwrap();
+
+        struct AkDriver<'a> {
+            ctx: &'a egui::Context,
+            tree: Option<accesskit_consumer::Tree>,
+            handler: NoopHandler,
+            updates: usize,
+            time: f64,
+        }
+        impl AkDriver<'_> {
+            fn frame(&mut self, app: &mut SheetApp, events: Vec<egui::Event>) -> egui::FullOutput {
+                self.time += 0.05;
+                let out = self.ctx.run(
+                    egui::RawInput {
+                        time: Some(self.time),
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(1200.0, 680.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.draw_wps_title_bar(ctx),
+                );
+                let upd = out
+                    .platform_output
+                    .accesskit_update
+                    .clone()
+                    .expect("AccessKit TreeUpdate expected on every frame");
+                self.updates += 1;
+                match self.tree.as_mut() {
+                    None => self.tree = Some(accesskit_consumer::Tree::new(upd, true)),
+                    Some(tree) => tree.update_and_process_changes(upd, &mut self.handler),
+                }
+                out
+            }
+
+            fn double_click_tab(&mut self, app: &mut SheetApp, target_uid: u64) {
+                self.time += 0.75;
+                let pos = self
+                    .ctx
+                    .read_response(egui::Id::new(("wps_doctab", target_uid)))
+                    .expect("doc tab response")
+                    .rect
+                    .center();
+                for events in [
+                    button_event(pos, true),
+                    button_event(pos, false),
+                    button_event(pos, true),
+                    button_event(pos, false),
+                ] {
+                    self.frame(app, events);
+                }
+            }
+
+            fn focus_role(&self) -> egui::accesskit::Role {
+                self.tree
+                    .as_ref()
+                    .unwrap()
+                    .state()
+                    .focus()
+                    .expect("focused AccessKit node")
+                    .role()
+            }
+
+            fn focus_label(&self) -> Option<String> {
+                self.tree
+                    .as_ref()
+                    .unwrap()
+                    .state()
+                    .focus()
+                    .expect("focused AccessKit node")
+                    .label()
+            }
+        }
+
+        let key_press = |key: Key| {
+            vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let mut ak = AkDriver {
+            ctx: &ctx,
+            tree: None,
+            handler: NoopHandler,
+            updates: 0,
+            time: 0.0,
+        };
+
+        // 1. Unsaved new workbook tab: double-click -> inline rename -> error retry -> commit -> Esc
+        ak.frame(&mut app, Vec::new());
+        ak.double_click_tab(&mut app, unnamed_uid);
+        assert!(app.workspace.doc_tab_rename.is_some());
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().unwrap().draft, "未命名");
+        assert!(
+            ctx.wants_keyboard_input(),
+            "inline rename TextEdit should be rendered and focused immediately"
+        );
+        let unnamed_edit_id = egui::Id::new(("wps_doctab_rename_input", unnamed_uid));
+        assert!(ctx.memory(|m| m.has_focus(unnamed_edit_id)));
+        assert_eq!(ak.focus_role(), egui::accesskit::Role::TextInput);
+        assert_eq!(ak.focus_label().as_deref(), Some("编辑工作簿名称"));
+
+        // Invalid name keeps inline editor open with focus still valid in AccessKit.
+        ak.frame(&mut app, vec![egui::Event::Text("bad/name".into())]);
+        ak.frame(&mut app, key_press(Key::Enter));
+        assert!(app.workspace.doc_tab_rename.as_ref().is_some_and(|r| r.error.is_some()));
+        assert!(ctx.memory(|m| m.has_focus(unnamed_edit_id)));
+        assert_eq!(ak.focus_role(), egui::accesskit::Role::TextInput);
+
+        // Escape cancels cleanly without leaving dangling focus.
+        ak.frame(&mut app, key_press(Key::Escape));
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert_eq!(app.tab_title(0), "未命名");
+
+        // Double-click again -> type new draft title -> Enter commits cleanly.
+        ak.double_click_tab(&mut app, unnamed_uid);
+        ak.frame(&mut app, vec![egui::Event::Text("草稿月报".into())]);
+        ak.frame(&mut app, key_press(Key::Enter));
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert_eq!(app.tab_title(0), "草稿月报");
+
+        // 2. Existing local saved file tab (second tab): double-click -> rename on disk -> blur commit
+        app.open_in_new_tab(PathBuf::new());
+        app.wb = sheetcore::xlsx::load(&saved_path).unwrap();
+        let saved_uid = app.tab_uid(1).unwrap();
+        assert_eq!(app.workspace.active_tab, 1);
+        ak.frame(&mut app, Vec::new());
+        assert_eq!(app.tab_title(1), "ledger.xlsx");
+
+        ak.double_click_tab(&mut app, saved_uid);
+        assert!(app.workspace.doc_tab_rename.is_some());
+        assert_eq!(app.workspace.doc_tab_rename.as_ref().unwrap().draft, "ledger");
+        let saved_edit_id = egui::Id::new(("wps_doctab_rename_input", saved_uid));
+        assert!(ctx.memory(|m| m.has_focus(saved_edit_id)));
+        assert_eq!(ak.focus_role(), egui::accesskit::Role::TextInput);
+
+        ak.frame(&mut app, vec![egui::Event::Text("总账2026".into())]);
+        ak.frame(&mut app, key_press(Key::Enter));
+        let renamed_path = env.root().join("总账2026.xlsx");
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert!(!saved_path.exists());
+        assert!(renamed_path.is_file());
+        assert_eq!(app.tab_title(1), "总账2026.xlsx");
+
+        // 3. Double-clicking an inactive tab switches and opens inline rename without AccessKit panic.
+        ak.double_click_tab(&mut app, unnamed_uid);
+        assert_eq!(app.workspace.active_tab, 0);
+        assert_eq!(
+            app.workspace.doc_tab_rename.as_ref().map(|r| r.doc_uid),
+            Some(unnamed_uid)
+        );
+        assert!(ctx.memory(|m| m.has_focus(unnamed_edit_id)));
+        assert_eq!(ak.focus_role(), egui::accesskit::Role::TextInput);
+        let outside = egui::pos2(600.0, 260.0);
+        ak.frame(&mut app, button_event(outside, true));
+        ak.frame(&mut app, button_event(outside, false));
+        assert!(app.workspace.doc_tab_rename.is_none());
+
+        // 4. Full-frame eframe::App::update: active cell edit -> double-click tab -> rename -> narrow-window cancel
+        let mut ef_frame = eframe::Frame::_new_kittest();
+        let mut run_full_ak = |ak: &mut AkDriver<'_>,
+                               app: &mut SheetApp,
+                               width: f32,
+                               events: Vec<egui::Event>| {
+            ak.time += 0.05;
+            let out = ak.ctx.run(
+                egui::RawInput {
+                    time: Some(ak.time),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut ef_frame),
+            );
+            let upd = out
+                .platform_output
+                .accesskit_update
+                .clone()
+                .expect("AccessKit TreeUpdate expected on full frame");
+            ak.updates += 1;
+            match ak.tree.as_mut() {
+                None => ak.tree = Some(accesskit_consumer::Tree::new(upd, true)),
+                Some(tree) => tree.update_and_process_changes(upd, &mut ak.handler),
+            }
+        };
+
+        app.begin_edit_at(Some("42".into()), crate::EditSpot::Grid);
+        run_full_ak(&mut ak, &mut app, 1280.0, Vec::new());
+        assert!(app.editing.is_some());
+
+        ak.time += 0.75;
+        let full_tab_pos = ctx
+            .read_response(egui::Id::new(("wps_doctab", unnamed_uid)))
+            .expect("doc tab response in full frame")
+            .rect
+            .center();
+        for events in [
+            button_event(full_tab_pos, true),
+            button_event(full_tab_pos, false),
+            button_event(full_tab_pos, true),
+            button_event(full_tab_pos, false),
+        ] {
+            run_full_ak(&mut ak, &mut app, 1280.0, events);
+        }
+        assert!(app.editing.is_none(), "double-clicking tab commits pending cell edit");
+        assert!(app.workspace.doc_tab_rename.is_some());
+        assert!(ctx.memory(|m| m.has_focus(unnamed_edit_id)));
+        assert_eq!(ak.focus_role(), egui::accesskit::Role::TextInput);
+        run_full_ak(&mut ak, &mut app, 1280.0, vec![egui::Event::Text("全帧月报".into())]);
+        run_full_ak(&mut ak, &mut app, 1280.0, key_press(Key::Enter));
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert_eq!(app.tab_title(0), "全帧月报");
+
+        // Re-open inline rename then shrink window so tabs cannot render -> cleanly cancels & surrenders focus.
+        ak.time += 0.75;
+        let full_tab_pos = ctx
+            .read_response(egui::Id::new(("wps_doctab", unnamed_uid)))
+            .expect("doc tab response in full frame")
+            .rect
+            .center();
+        for events in [
+            button_event(full_tab_pos, true),
+            button_event(full_tab_pos, false),
+            button_event(full_tab_pos, true),
+            button_event(full_tab_pos, false),
+        ] {
+            run_full_ak(&mut ak, &mut app, 1280.0, events);
+        }
+        assert!(app.workspace.doc_tab_rename.is_some());
+        run_full_ak(&mut ak, &mut app, 260.0, Vec::new());
+        assert!(app.workspace.doc_tab_rename.is_none());
+        assert!(!ctx.memory(|m| m.has_focus(unnamed_edit_id)));
+        assert!(ak.updates >= 30);
+    }
+
+    #[test]
     fn spring_animation_glides_smoothly_and_converges() {
         let mut x = 0.0f32;
         let mut v = 0.0f32;
@@ -2157,13 +2441,17 @@ impl SheetApp {
                 || self.chrome.dialog_modal
                 || self.find_tab_by_uid(r.doc_uid).is_none()
         }) {
-            self.workspace.doc_tab_rename = None;
+            if let Some(r) = self.workspace.doc_tab_rename.take() {
+                let edit_id = egui::Id::new(("wps_doctab_rename_input", r.doc_uid));
+                ctx.memory_mut(|m| m.surrender_focus(edit_id));
+            }
         }
         enum DocTabRenameAction {
             Cancel,
             Commit { keep_open_on_error: bool },
         }
         let mut active_rename = self.workspace.doc_tab_rename.take();
+        let mut rename_rendered = false;
         let mut rename_action: Option<DocTabRenameAction> = None;
         let mut do_start_rename: Option<(usize, u64)> = None;
         let mut do_switch: Option<usize> = None;
@@ -2640,6 +2928,7 @@ impl SheetApp {
                                 Vec2::new(edit_right - edit_left, 22.0),
                             );
                             if let Some(rename) = active_rename.as_mut() {
+                                rename_rendered = true;
                                 let border_col = if rename.error.is_some() {
                                     pal.err_fg
                                 } else {
@@ -3141,34 +3430,39 @@ impl SheetApp {
 
         if let Some(mut rename) = active_rename {
             let edit_id = egui::Id::new(("wps_doctab_rename_input", rename.doc_uid));
-            match rename_action {
-                Some(DocTabRenameAction::Cancel) => {
-                    ctx.memory_mut(|m| m.surrender_focus(edit_id));
-                    self.workspace.doc_tab_rename = None;
-                }
-                Some(DocTabRenameAction::Commit { keep_open_on_error }) => {
-                    match self.rename_doc_tab_by_uid(rename.doc_uid, &rename.draft) {
-                        Ok(_) => {
-                            ctx.memory_mut(|m| m.surrender_focus(edit_id));
-                            self.workspace.doc_tab_rename = None;
-                        }
-                        Err(err) => {
-                            self.status = err.clone();
-                            if keep_open_on_error {
-                                rename.error = Some(err);
-                                rename.opened_pass = ctx.cumulative_pass_nr();
-                                ctx.memory_mut(|m| m.request_focus(edit_id));
-                                self.workspace.doc_tab_rename = Some(rename);
-                                ctx.request_repaint();
-                            } else {
+            if !rename_rendered {
+                ctx.memory_mut(|m| m.surrender_focus(edit_id));
+                self.workspace.doc_tab_rename = None;
+            } else {
+                match rename_action {
+                    Some(DocTabRenameAction::Cancel) => {
+                        ctx.memory_mut(|m| m.surrender_focus(edit_id));
+                        self.workspace.doc_tab_rename = None;
+                    }
+                    Some(DocTabRenameAction::Commit { keep_open_on_error }) => {
+                        match self.rename_doc_tab_by_uid(rename.doc_uid, &rename.draft) {
+                            Ok(_) => {
                                 ctx.memory_mut(|m| m.surrender_focus(edit_id));
                                 self.workspace.doc_tab_rename = None;
                             }
+                            Err(err) => {
+                                self.status = err.clone();
+                                if keep_open_on_error {
+                                    rename.error = Some(err);
+                                    rename.opened_pass = ctx.cumulative_pass_nr();
+                                    ctx.memory_mut(|m| m.request_focus(edit_id));
+                                    self.workspace.doc_tab_rename = Some(rename);
+                                    ctx.request_repaint();
+                                } else {
+                                    ctx.memory_mut(|m| m.surrender_focus(edit_id));
+                                    self.workspace.doc_tab_rename = None;
+                                }
+                            }
                         }
                     }
-                }
-                None => {
-                    self.workspace.doc_tab_rename = Some(rename);
+                    None => {
+                        self.workspace.doc_tab_rename = Some(rename);
+                    }
                 }
             }
         }
@@ -3195,16 +3489,10 @@ impl SheetApp {
                 match self.can_rename_doc_tab(uid) {
                     Ok(()) => {
                         if let Some(initial) = self.initial_tab_rename_draft(uid) {
-                            let edit_id = egui::Id::new(("wps_doctab_rename_input", uid));
-                            let char_len = initial.chars().count();
-                            let mut state = egui::text_edit::TextEditState::load(ctx, edit_id)
-                                .unwrap_or_default();
-                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(0),
-                                egui::text::CCursor::new(char_len),
-                            )));
-                            state.store(ctx, edit_id);
-                            ctx.memory_mut(|m| m.request_focus(edit_id));
+                            // 不要在 TextEdit 还没画出来的这一 pass 调用 request_focus(edit_id)：
+                            // AccessKit 要求本 pass 的 TreeUpdate.focus 必须存在于本 pass 节点表中，
+                            // 否则 Windows 侧 accesskit_consumer::Tree::validate_global 会直接 panic。
+                            // 丢弃本 pass 立即重跑一轮，让本帧就能画出输入框并聚焦全选。
                             self.workspace.doc_tab_rename =
                                 Some(crate::app_state::DocTabRenameState {
                                     doc_uid: uid,
@@ -3213,6 +3501,7 @@ impl SheetApp {
                                     request_focus_and_select_all: true,
                                     opened_pass: ctx.cumulative_pass_nr(),
                                 });
+                            ctx.request_discard("doc_tab_start_rename");
                             ctx.request_repaint();
                         }
                     }
