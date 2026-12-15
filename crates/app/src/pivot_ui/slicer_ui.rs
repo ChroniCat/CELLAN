@@ -97,16 +97,55 @@ pub(crate) fn slicer_preset_colors(
     (accent, header_bg, active_fill, active_fg)
 }
 
-struct TimelineBucket {
-    label: String,
-    group_header: String,
-    start_iso: String,
-    end_iso: String,
-    keys: Vec<String>,
+#[derive(Clone, Debug)]
+pub(crate) struct TimelineBucket {
+    pub(crate) label: String,
+    pub(crate) group_header: String,
+    pub(crate) start_iso: String,
+    pub(crate) end_iso: String,
+    pub(crate) keys: Vec<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TimelineCacheEntry {
+    /// 保活源 `items` `Arc`，确保 `Arc::ptr_eq` 命中零 ABA 风险
+    pub(crate) items: std::sync::Arc<[sheetcore::pivot_engine::DistinctFieldItem]>,
+    pub(crate) is_1904: bool,
+    pub(crate) is_en: bool,
+    /// 已解析并按 `(year, month, day)` 升序排列的日期列表，跨粒度切换复用
+    pub(crate) sorted_dates: std::sync::Arc<[((i32, u32, u32), String)]>,
+    /// 4 种时间粒度（0=年, 1=季, 2=月, 3=日）的懒建桶缓存
+    pub(crate) buckets_by_level: [Option<std::sync::Arc<[TimelineBucket]>>; 4],
+}
+
+fn parse_sorted_timeline_dates(
+    items: &[sheetcore::pivot_engine::DistinctFieldItem],
+    date_system: sheetcore::model::DateSystem,
+) -> std::sync::Arc<[((i32, u32, u32), String)]> {
+    let has_dates = items
+        .iter()
+        .any(|it| sheetcore::pivot::member_date(&it.key).is_some());
+    let mut dates: Vec<((i32, u32, u32), String)> =
+        sheetcore::formula::with_date_system(date_system, || {
+            items
+                .iter()
+                .filter_map(|it| {
+                    if has_dates && sheetcore::pivot::member_date(&it.key).is_none() {
+                        return None;
+                    }
+                    let value = sheetcore::pivot::member_number(&it.key)
+                        .map(Value::Number)
+                        .unwrap_or_else(|| Value::Text(member_caption(&it.key).as_ref().into()));
+                    sheetcore::pivot::parse_date_ymd(&value).map(|date| (date, it.key.clone()))
+                })
+                .collect()
+        });
+    dates.sort_by_key(|(d, _)| *d);
+    std::sync::Arc::from(dates)
 }
 
 fn build_timeline_buckets(
-    dates: &[((i32, u32, u32), &String)],
+    dates: &[((i32, u32, u32), String)],
     level: u8,
 ) -> Vec<TimelineBucket> {
     let en = crate::i18n::is_en();
@@ -115,7 +154,8 @@ fn build_timeline_buckets(
     ];
     let mut map: BTreeMap<(i32, u32, u32), (String, String, String, String, Vec<String>)> =
         BTreeMap::new();
-    for &((y, m, d), key) in dates {
+    for ((y, m, d), key) in dates {
+        let (y, m, d) = (*y, *m, *d);
         let yr_grp = if en { format!("{y} ") } else { format!("{y}年") };
         let (bk, label, grp, lo, hi) = match level {
             0 => (
@@ -192,6 +232,50 @@ fn build_timeline_buckets(
             keys,
         })
         .collect()
+}
+
+/// 单次扫描计算当前选中的起止桶下标（未筛选时 O(1)，零 `Vec<usize>` 堆分配）。
+fn timeline_selected_bounds(
+    buckets: &[TimelineBucket],
+    saved: &HashSet<&str>,
+    is_filtered: bool,
+) -> Option<(usize, usize)> {
+    if buckets.is_empty() {
+        return None;
+    }
+    if !is_filtered || saved.is_empty() {
+        return Some((0, buckets.len() - 1));
+    }
+    let first = buckets
+        .iter()
+        .position(|b| b.keys.iter().any(|k| member_is_selected(k, saved)))?;
+    let last = buckets
+        .iter()
+        .rposition(|b| b.keys.iter().any(|k| member_is_selected(k, saved)))
+        .unwrap_or(first);
+    Some((first, last))
+}
+
+/// 根据横向 `ScrollArea` 的可见视口 `[viewport_min_x, viewport_max_x]` 计算需要布局的瓦片下标区间
+/// （左右各保留 1 个预渲染缓冲瓦片，确保滚动顺滑且选中/悬停不闪烁）。
+pub(crate) fn visible_timeline_tile_range(
+    total: usize,
+    viewport_min_x: f32,
+    viewport_max_x: f32,
+    tile_w: f32,
+    gap: f32,
+) -> std::ops::Range<usize> {
+    if total == 0 {
+        return 0..0;
+    }
+    let step = (tile_w + gap).max(1.0);
+    let min_x = viewport_min_x.max(0.0);
+    let max_x = viewport_max_x.max(min_x);
+    let first = ((min_x / step).floor() as usize)
+        .saturating_sub(1)
+        .min(total - 1);
+    let last_excl = (((max_x + gap) / step).ceil() as usize + 1).clamp(first + 1, total);
+    first..last_excl
 }
 
 pub(super) fn slicer_active_keep(model: &PivotTableModel, col: u32) -> Vec<String> {
@@ -706,6 +790,55 @@ impl SheetApp {
         }
     }
 
+    /// 按 `(pivot_id, slicer_id)` + `items` `Arc` 身份 + `date_system` + 语言 + 粒度缓存日程表分桶，
+    /// 命中时 O(1) 返回 `Arc<[TimelineBucket]>`，消除每帧重复解析日期、排序与重复建桶。
+    pub(crate) fn timeline_buckets_for_slicer(
+        &mut self,
+        pid: u64,
+        slicer_id: u64,
+        items: &std::sync::Arc<[sheetcore::pivot_engine::DistinctFieldItem]>,
+        level: u8,
+    ) -> std::sync::Arc<[TimelineBucket]> {
+        let lvl = (level.min(3)) as usize;
+        let is_1904 = self.wb.date_system.is_1904();
+        let is_en = crate::i18n::is_en();
+        let cache_key = (pid, slicer_id);
+        let entry_valid = self.pivot_ui.timeline_cache.get(&cache_key).is_some_and(|e| {
+            std::sync::Arc::ptr_eq(&e.items, items)
+                && e.is_1904 == is_1904
+                && e.is_en == is_en
+        });
+        if !entry_valid {
+            if self.pivot_ui.timeline_cache.len() >= 64 {
+                self.pivot_ui.timeline_cache.clear();
+            }
+            let sorted_dates = parse_sorted_timeline_dates(items, self.wb.date_system);
+            self.pivot_ui.timeline_cache.insert(
+                cache_key,
+                TimelineCacheEntry {
+                    items: std::sync::Arc::clone(items),
+                    is_1904,
+                    is_en,
+                    sorted_dates,
+                    buckets_by_level: [None, None, None, None],
+                },
+            );
+        }
+        let entry = self
+            .pivot_ui
+            .timeline_cache
+            .get_mut(&cache_key)
+            .expect("timeline cache entry inserted above");
+        if let Some(cached) = &entry.buckets_by_level[lvl] {
+            return std::sync::Arc::clone(cached);
+        }
+        let built: std::sync::Arc<[TimelineBucket]> =
+            std::sync::Arc::from(build_timeline_buckets(&entry.sorted_dates, lvl as u8));
+        entry.buckets_by_level[lvl] = Some(std::sync::Arc::clone(&built));
+        self.pivot_ui.timeline_bucket_builds = self.pivot_ui.timeline_bucket_builds.saturating_add(1);
+        built
+    }
+
     pub(crate) fn draw_modern_pivot_slicers(&mut self, ctx: &egui::Context) {
         let sheet_idx = self.sheet_idx;
         // 悬浮在网格上的切片器/日程表跟随纸面语义：Dark + 白纸网格模式下渲染为浅色卡片
@@ -722,6 +855,7 @@ impl SheetApp {
         // 网格坐标锚点（无网格信息时如无头测试回退到 1:1 屏幕坐标）
         let grid_anchor = self.pivot_ui.last_grid_origin;
         let mut rendered_slicer_rows = 0usize;
+        let mut rendered_timeline_tiles = 0usize;
 
         for pidx in 0..self.wb.pivots.len() {
             if self.wb.pivots[pidx].options.slicers.is_empty() {
@@ -761,6 +895,16 @@ impl SheetApp {
                 }
 
                 let items = self.distinct_items_for_col_arc(&model_snap, sl.col, &GroupBy::None);
+                let timeline_buckets = if sl.timeline {
+                    Some(self.timeline_buckets_for_slicer(
+                        pid,
+                        sl.id,
+                        &items,
+                        sl.timeline_level.min(3),
+                    ))
+                } else {
+                    None
+                };
                 let existing_keep = slicer_active_keep(&self.wb.pivots[pidx], sl.col);
                 let is_filtered = !existing_keep.is_empty();
                 let saved: HashSet<&str> = existing_keep.iter().map(String::as_str).collect();
@@ -1005,78 +1149,35 @@ impl SheetApp {
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
                                         if sl.timeline {
-                                            // ===== 可视化日历周期条日程表 =====
-                                            let has_dates = items.iter().any(|it| {
-                                                sheetcore::pivot::member_date(&it.key).is_some()
-                                            });
-                                            let mut dates: Vec<_> =
-                                                sheetcore::formula::with_date_system(
-                                                    self.wb.date_system,
-                                                    || {
-                                                        items
-                                                            .iter()
-                                                            .filter_map(|it| {
-                                                                if has_dates
-                                                                    && sheetcore::pivot::member_date(
-                                                                        &it.key,
-                                                                    )
-                                                                    .is_none()
-                                                                {
-                                                                    return None;
-                                                                }
-                                                                let value = sheetcore::pivot::member_number(&it.key)
-                                                                    .map(Value::Number)
-                                                                    .unwrap_or_else(|| {
-                                                                        Value::Text(
-                                                                            member_caption(&it.key)
-                                                                                .as_ref()
-                                                                                .into(),
-                                                                        )
-                                                                    });
-                                                                sheetcore::pivot::parse_date_ymd(&value)
-                                                                    .map(|date| (date, &it.key))
-                                                            })
-                                                            .collect()
-                                                    },
-                                                );
-                                            dates.sort_by_key(|(d, _)| *d);
+                                            // ===== 可视化日历周期条日程表（缓存分桶 + 单次选区扫描 + 横向瓦片虚拟化） =====
                                             let cur_lvl = sl.timeline_level.min(3);
-                                            ui.horizontal(|ui| {
-                                                let buckets = build_timeline_buckets(&dates, cur_lvl);
-                                                let sel_indices: Vec<usize> = buckets
-                                                    .iter()
-                                                    .enumerate()
-                                                    .filter(|(_, b)| {
-                                                        saved.is_empty()
-                                                            || b.keys.iter().any(|k| {
-                                                                member_is_selected(k, &saved)
-                                                            })
-                                                    })
-                                                    .map(|(i, _)| i)
-                                                    .collect();
-                                                let range_text = if !is_filtered || buckets.is_empty() {
-                                                    crate::i18n::pick("全部期间", "All Periods")
-                                                        .to_string()
-                                                } else if let (Some(&lo), Some(&hi)) =
-                                                    (sel_indices.first(), sel_indices.last())
-                                                {
-                                                    let a = &buckets[lo];
-                                                    let b = &buckets[hi];
-                                                    if lo == hi {
-                                                        format!("{}{}", a.group_header, a.label)
-                                                    } else {
-                                                        format!(
-                                                            "{}{} – {}{}",
-                                                            a.group_header,
-                                                            a.label,
-                                                            b.group_header,
-                                                            b.label
-                                                        )
-                                                    }
+                                            let buckets: &[TimelineBucket] = timeline_buckets
+                                                .as_deref()
+                                                .unwrap_or(&[]);
+                                            let sel_bounds =
+                                                timeline_selected_bounds(buckets, &saved, is_filtered);
+                                            let range_text = if !is_filtered || buckets.is_empty() {
+                                                crate::i18n::pick("全部期间", "All Periods")
+                                                    .to_string()
+                                            } else if let Some((lo, hi)) = sel_bounds {
+                                                let a = &buckets[lo];
+                                                let b = &buckets[hi];
+                                                if lo == hi {
+                                                    format!("{}{}", a.group_header, a.label)
                                                 } else {
-                                                    crate::i18n::pick("未选期间", "No Period")
-                                                        .to_string()
-                                                };
+                                                    format!(
+                                                        "{}{} – {}{}",
+                                                        a.group_header,
+                                                        a.label,
+                                                        b.group_header,
+                                                        b.label
+                                                    )
+                                                }
+                                            } else {
+                                                crate::i18n::pick("未选期间", "No Period")
+                                                    .to_string()
+                                            };
+                                            ui.horizontal(|ui| {
                                                 ui.label(
                                                     egui::RichText::new(range_text)
                                                         .size(11.0)
@@ -1106,13 +1207,13 @@ impl SheetApp {
                                                                 },
                                                             ) {
                                                                 sl.timeline_level = lvl;
+                                                                ui.ctx().request_repaint();
                                                             }
                                                         });
                                                     },
                                                 );
                                             });
                                             ui.add_space(4.0);
-                                            let buckets = build_timeline_buckets(&dates, sl.timeline_level.min(3));
                                             if buckets.is_empty() {
                                                 ui.label(
                                                     egui::RichText::new(crate::i18n::pick(
@@ -1123,22 +1224,8 @@ impl SheetApp {
                                                 );
                                                 return;
                                             }
-                                            let sel_indices: Vec<usize> = buckets
-                                                .iter()
-                                                .enumerate()
-                                                .filter(|(_, b)| {
-                                                    saved.is_empty()
-                                                        || b.keys.iter().any(|k| {
-                                                            member_is_selected(k, &saved)
-                                                        })
-                                                })
-                                                .map(|(i, _)| i)
-                                                .collect();
-                                            let cur_lo = sel_indices.first().copied().unwrap_or(0);
-                                            let cur_hi = sel_indices
-                                                .last()
-                                                .copied()
-                                                .unwrap_or(buckets.len() - 1);
+                                            let (cur_lo, cur_hi) =
+                                                sel_bounds.unwrap_or((0, buckets.len() - 1));
                                             let shift = ui.input(|i| i.modifiers.shift);
 
                                             let apply_bucket_range =
@@ -1163,99 +1250,193 @@ impl SheetApp {
                                                     }
                                                 };
 
-                                            // 横向可滚动周期瓦片条
+                                            // 横向可滚动周期瓦片条（视口虚拟化：仅布局可见区间 [first..last]）
+                                            const TL_TILE_W: f32 = 44.0;
+                                            const TL_TILE_H: f32 = 26.0;
+                                            const TL_TILE_GAP: f32 = 3.0;
+                                            const TL_HDR_H: f32 = 16.0;
+                                            const TL_COL_H: f32 = TL_HDR_H + 2.0 + TL_TILE_H;
+                                            let tile_step = TL_TILE_W + TL_TILE_GAP;
                                             egui::ScrollArea::horizontal()
                                                 .id_salt(area_id.with("tl_strip"))
                                                 .auto_shrink([false, false])
-                                                .max_height((body_h - 32.0).max(46.0))
-                                                .show(ui, |ui| {
+                                                .max_height((body_h - 32.0).max(TL_COL_H + 6.0))
+                                                .show_viewport(ui, |ui, viewport| {
+                                                    let vis_range = visible_timeline_tile_range(
+                                                        buckets.len(),
+                                                        viewport.min.x,
+                                                        viewport.max.x,
+                                                        TL_TILE_W,
+                                                        TL_TILE_GAP,
+                                                    );
+                                                    rendered_timeline_tiles += vis_range.len();
+                                                    let lead_w = vis_range.start as f32 * tile_step;
+                                                    let trail_w = buckets
+                                                        .len()
+                                                        .saturating_sub(vis_range.end)
+                                                        as f32
+                                                        * tile_step;
                                                     ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                                        let mut prev_grp = "";
-                                                        for (bi, b) in buckets.iter().enumerate() {
+                                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                                        if lead_w > 0.0 {
+                                                            ui.allocate_exact_size(
+                                                                Vec2::new(lead_w, TL_COL_H),
+                                                                Sense::hover(),
+                                                            );
+                                                        }
+                                                        for bi in vis_range.clone() {
+                                                            let b = &buckets[bi];
                                                             let active = bi >= cur_lo && bi <= cur_hi;
-                                                            ui.vertical(|ui| {
-                                                                let grp_txt = if b.group_header != prev_grp {
-                                                                    prev_grp = b.group_header.as_str();
-                                                                    b.group_header.as_str()
-                                                                } else {
-                                                                    ""
-                                                                };
-                                                                ui.label(
-                                                                    egui::RichText::new(if grp_txt.is_empty() { " " } else { grp_txt })
-                                                                        .size(11.0)
-                                                                        .color(pal.text_weak),
+                                                            let show_grp = bi == vis_range.start
+                                                                || b.group_header
+                                                                    != buckets[bi - 1].group_header;
+                                                            let grp_txt = if show_grp {
+                                                                b.group_header.as_str()
+                                                            } else {
+                                                                ""
+                                                            };
+                                                            ui.push_id(bi, |ui| {
+                                                                ui.allocate_ui_with_layout(
+                                                                    Vec2::new(TL_TILE_W, TL_COL_H),
+                                                                    egui::Layout::top_down(
+                                                                        egui::Align::LEFT,
+                                                                    ),
+                                                                    |ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .y = 0.0;
+                                                                        let (hdr_rect, _) = ui
+                                                                            .allocate_exact_size(
+                                                                                Vec2::new(
+                                                                                    TL_TILE_W,
+                                                                                    TL_HDR_H,
+                                                                                ),
+                                                                                Sense::hover(),
+                                                                            );
+                                                                        if !grp_txt.is_empty() {
+                                                                            ui.painter().text(
+                                                                                Pos2::new(
+                                                                                    hdr_rect.left(),
+                                                                                    hdr_rect
+                                                                                        .center()
+                                                                                        .y,
+                                                                                ),
+                                                                                Align2::LEFT_CENTER,
+                                                                                grp_txt,
+                                                                                FontId::proportional(
+                                                                                    11.0,
+                                                                                ),
+                                                                                pal.text_weak,
+                                                                            );
+                                                                        }
+                                                                        ui.add_space(2.0);
+                                                                        let tile_fill = if active {
+                                                                            accent
+                                                                        } else {
+                                                                            pal.surface_subtle()
+                                                                        };
+                                                                        let tile_fg = if active {
+                                                                            if pal.theme
+                                                                                == theme::AppTheme::HighContrast
+                                                                            {
+                                                                                pal.on_accent()
+                                                                            } else {
+                                                                                theme::best_contrast_ink(
+                                                                                    accent,
+                                                                                    Color32::from_rgb(
+                                                                                        12, 18, 24,
+                                                                                    ),
+                                                                                    Color32::WHITE,
+                                                                                )
+                                                                            }
+                                                                        } else {
+                                                                            pal.text
+                                                                        };
+                                                                        let r = ui
+                                                                            .add_enabled_ui(
+                                                                                !blocked,
+                                                                                |ui| {
+                                                                                    ui_kit::tile_button(
+                                                                                        ui,
+                                                                                        egui::RichText::new(
+                                                                                            &b.label,
+                                                                                        )
+                                                                                        .size(11.0)
+                                                                                        .color(
+                                                                                            tile_fg,
+                                                                                        ),
+                                                                                        [
+                                                                                            TL_TILE_W,
+                                                                                            TL_TILE_H,
+                                                                                        ],
+                                                                                        tile_fill,
+                                                                                        Stroke::new(
+                                                                                            1.0_f32,
+                                                                                            if active {
+                                                                                                accent
+                                                                                            } else {
+                                                                                                pal.card_border
+                                                                                            },
+                                                                                        ),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .inner;
+                                                                        if r.on_hover_text(if crate::i18n::is_en() {
+                                                                            format!(
+                                                                                "{}{} (Click to select; Shift+Click to extend range)",
+                                                                                b.group_header,
+                                                                                b.label
+                                                                            )
+                                                                        } else {
+                                                                            format!(
+                                                                                "{}{}（单击选中；Shift+单击扩展区间）",
+                                                                                b.group_header,
+                                                                                b.label
+                                                                            )
+                                                                        })
+                                                                        .clicked()
+                                                                        {
+                                                                            if shift && is_filtered {
+                                                                                let nlo =
+                                                                                    cur_lo.min(bi);
+                                                                                let nhi =
+                                                                                    cur_hi.max(bi);
+                                                                                new_keep = Some(
+                                                                                    apply_bucket_range(
+                                                                                        nlo, nhi,
+                                                                                        buckets,
+                                                                                    ),
+                                                                                );
+                                                                            } else if is_filtered
+                                                                                && cur_lo == bi
+                                                                                && cur_hi == bi
+                                                                            {
+                                                                                new_keep = Some((
+                                                                                    Vec::new(),
+                                                                                    Some(None),
+                                                                                ));
+                                                                            } else {
+                                                                                new_keep = Some(
+                                                                                    apply_bucket_range(
+                                                                                        bi, bi,
+                                                                                        buckets,
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    },
                                                                 );
-                                                                let tile_fill = if active {
-                                                                    accent
-                                                                } else {
-                                                                    pal.surface_subtle()
-                                                                };
-                                                                let tile_fg = if active {
-                                                                    if pal.theme
-                                                                        == theme::AppTheme::HighContrast
-                                                                    {
-                                                                        pal.on_accent()
-                                                                    } else {
-                                                                        theme::best_contrast_ink(
-                                                                            accent,
-                                                                            Color32::from_rgb(12, 18, 24),
-                                                                            Color32::WHITE,
-                                                                        )
-                                                                    }
-                                                                } else {
-                                                                    pal.text
-                                                                };
-                                                                let r = ui
-                                                                    .add_enabled_ui(!blocked, |ui| {
-                                                                        ui_kit::tile_button(
-                                                                            ui,
-                                                                            egui::RichText::new(&b.label)
-                                                                                .size(11.0)
-                                                                                .color(tile_fg),
-                                                                            [44.0, 26.0],
-                                                                            tile_fill,
-                                                                            Stroke::new(
-                                                                                1.0_f32,
-                                                                                if active { accent } else { pal.card_border },
-                                                                            ),
-                                                                        )
-                                                                    })
-                                                                    .inner;
-                                                                if r.on_hover_text(if crate::i18n::is_en() {
-                                                                    format!(
-                                                                        "{}{} (Click to select; Shift+Click to extend range)",
-                                                                        b.group_header, b.label
-                                                                    )
-                                                                } else {
-                                                                    format!(
-                                                                        "{}{}（单击选中；Shift+单击扩展区间）",
-                                                                        b.group_header, b.label
-                                                                    )
-                                                                })
-                                                                .clicked()
-                                                                {
-                                                                    if shift && is_filtered {
-                                                                        let nlo = cur_lo.min(bi);
-                                                                        let nhi = cur_hi.max(bi);
-                                                                        new_keep = Some(apply_bucket_range(
-                                                                            nlo, nhi, &buckets,
-                                                                        ));
-                                                                    } else if is_filtered
-                                                                        && cur_lo == bi
-                                                                        && cur_hi == bi
-                                                                    {
-                                                                        new_keep = Some((
-                                                                            Vec::new(),
-                                                                            Some(None),
-                                                                        ));
-                                                                    } else {
-                                                                        new_keep = Some(apply_bucket_range(
-                                                                            bi, bi, &buckets,
-                                                                        ));
-                                                                    }
-                                                                }
                                                             });
+                                                            if bi + 1 < vis_range.end {
+                                                                ui.add_space(TL_TILE_GAP);
+                                                            }
+                                                        }
+                                                        if trail_w > 0.0 {
+                                                            ui.allocate_exact_size(
+                                                                Vec2::new(trail_w, TL_COL_H),
+                                                                Sense::hover(),
+                                                            );
                                                         }
                                                     });
                                                 });
@@ -1302,7 +1483,7 @@ impl SheetApp {
                                                             .on_hover_text(tip)
                                                             .clicked()
                                                         {
-                                                            new_keep = Some(apply_bucket_range(lo, hi, &buckets));
+                                                            new_keep = Some(apply_bucket_range(lo, hi, buckets));
                                                         }
                                                     }
                                                 });
@@ -1524,6 +1705,7 @@ impl SheetApp {
         }
 
         self.pivot_ui.last_slicer_rendered_rows = rendered_slicer_rows;
+        self.pivot_ui.last_timeline_rendered_tiles = rendered_timeline_tiles;
 
         if let Some(cfg) = open_settings {
             self.pivot_ui.slicer_settings_dialog = Some(cfg);
@@ -1567,6 +1749,7 @@ impl SheetApp {
                 }
             }
             self.pivot_ui.timeline_drag_draft.remove(&(pid, sid));
+            self.pivot_ui.timeline_cache.remove(&(pid, sid));
             if cleared_cols.is_empty() {
                 self.commit_pivot_tx(
                     "删除透视表切片器".to_string(),
@@ -1823,5 +2006,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn timeline_slicer_caches_buckets_and_virtualizes_horizontal_tiles() {
+        let _env = crate::test_env::TestEnv::new("timeline-slicer-cache-virt");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // 构造 400 个连续日期（按日粒度共 400 个横向时间瓦片）
+        let (src_name, src_id) = {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("日期".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            for i in 0..400u32 {
+                // 2024-01-01 起连续 400 天（Excel 序列号 45292 + i）
+                let serial = 45292.0 + i as f64;
+                let r = i + 1;
+                sh.set(r, 0, Cell { value: Value::Number(serial), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(10.0 + i as f64), formula: None });
+            }
+            let date_st = app.wb.styles.intern(sheetcore::style::CellStyle {
+                format: "yyyy-mm-dd".into(),
+                ..Default::default()
+            });
+            for i in 0..400u32 {
+                app.wb.sheet_mut(0).set_style(i + 1, 0, date_st);
+            }
+            let sh = app.wb.sheet(0);
+            (sh.name.clone(), sh.identity)
+        };
+        let spec = PivotSpec2 {
+            source: (0, 0, 400, 1),
+            rows: Vec::new(),
+            cols: Vec::new(),
+            values: Vec::new(),
+            filters: Vec::new(),
+            layout: sheetcore::pivot_multi::PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "透视表日程".into(),
+            src_name,
+            Some(src_id),
+            0,
+            (0, 4),
+            spec,
+        );
+        let pid = model.id;
+        model.options.slicers.push(PivotSlicerSpec {
+            id: 202,
+            col: 0,
+            title: "日期".into(),
+            pos: [20.0, 20.0],
+            width: 280.0,
+            height: 150.0,
+            columns: 1,
+            timeline: true,
+            timeline_level: 3, // 日粒度 -> 400 个桶
+            ..Default::default()
+        });
+        app.wb.pivots.push(model.clone());
+
+        // 1. 连续 5 帧渲染：build_timeline_buckets 必须只执行 1 次（彻底消除每帧重排与单帧建桶 2 次）
+        let raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            let _ = ctx.run(raw(), |ctx| {
+                app.draw_modern_pivot_slicers(ctx);
+            });
+        }
+        assert_eq!(
+            app.pivot_ui.timeline_bucket_builds, 1,
+            "5 帧稳态渲染日程表应仅建桶 1 次，实际={}",
+            app.pivot_ui.timeline_bucket_builds
+        );
+
+        // 2. 缓存命中直接返回同一 Arc（零重建）
+        let items = app.distinct_items_for_col_arc(&model, 0, &GroupBy::None);
+        let b1 = app.timeline_buckets_for_slicer(pid, 202, &items, 3);
+        let b2 = app.timeline_buckets_for_slicer(pid, 202, &items, 3);
+        assert_eq!(b1.len(), 400);
+        assert!(std::sync::Arc::ptr_eq(&b1, &b2));
+        assert_eq!(app.pivot_ui.timeline_bucket_builds, 1);
+
+        // 3. 横向瓦片虚拟化：400 个日瓦片在 280px 宽卡片内仅布局少量可见瓦片
+        let rendered_tiles = app.pivot_ui.last_timeline_rendered_tiles;
+        assert!(
+            rendered_tiles > 0 && rendered_tiles <= 20,
+            "400 日桶日程表必须虚拟化仅渲染可见瓦片，实际渲染瓦片数={rendered_tiles}"
+        );
+
+        // 4. 虚拟化区间纯函数边界与滚动偏移校验
+        assert_eq!(visible_timeline_tile_range(0, 0.0, 260.0, 44.0, 3.0), 0..0);
+        assert_eq!(visible_timeline_tile_range(1000, 0.0, 260.0, 44.0, 3.0), 0..7);
+        assert_eq!(visible_timeline_tile_range(1000, 4700.0, 4960.0, 44.0, 3.0), 99..107);
+        assert_eq!(visible_timeline_tile_range(10, 0.0, 2000.0, 44.0, 3.0), 0..10);
+
+        // 5. 源数据变更后缓存必须自动失效并刷新
+        app.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(46000.0), formula: None });
+        let items2 = app.distinct_items_for_col_arc(&model, 0, &GroupBy::None);
+        let b3 = app.timeline_buckets_for_slicer(pid, 202, &items2, 3);
+        assert!(!std::sync::Arc::ptr_eq(&b1, &b3));
+        assert_eq!(app.pivot_ui.timeline_bucket_builds, 2);
     }
 }

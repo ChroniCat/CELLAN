@@ -21652,6 +21652,54 @@ pub fn eval_data_tables_in_workbook(
     eval_data_tables_cancellable(wb, selected, None).unwrap_or_default()
 }
 
+/// 在隔离的轻量化计算副本上写入 `{=TABLE(...)}` 并完成模拟运算表求值，供后台线程调用。
+pub fn compute_data_table_snapshot(
+    wb: &Workbook,
+    si: usize,
+    out_rect: (u32, u32, u32, u32),
+    table_formula: &str,
+) -> Vec<((u32, u32), Cell)> {
+    let mut wb_bg = wb.clone_for_calc();
+    let (or1, oc1, or2, oc2) = out_rect;
+    let f_arc: std::sync::Arc<str> = table_formula.into();
+    {
+        let sh = wb_bg.sheet_mut(si);
+        for r in or1..=or2 {
+            for c in oc1..=oc2 {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: crate::model::Value::Empty,
+                        formula: Some(f_arc.clone()),
+                    },
+                );
+            }
+        }
+        let anchor = crate::model::CellRef::new(or1, oc1);
+        sh.arrays.retain(|(a, _)| *a != anchor);
+        sh.arrays.push((anchor, out_rect));
+    }
+    eval_data_tables_in_workbook(&mut wb_bg, None);
+    let sh = wb_bg.sheet(si);
+    let mut cells = Vec::with_capacity(
+        ((or2 - or1 + 1) as usize).saturating_mul((oc2 - oc1 + 1) as usize),
+    );
+    for r in or1..=or2 {
+        for c in oc1..=oc2 {
+            let cell = sh
+                .get(r, c)
+                .map(|x| x.into_owned())
+                .unwrap_or_else(|| Cell {
+                    value: crate::model::Value::Empty,
+                    formula: Some(f_arc.clone()),
+                });
+            cells.push(((r, c), cell));
+        }
+    }
+    cells
+}
+
 fn eval_data_tables_cancellable(
     wb: &mut Workbook,
     selected: Option<&[bool]>,

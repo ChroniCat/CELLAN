@@ -2844,6 +2844,7 @@ mod tests {
                     invalid_job: None,
                     validation_cells: Vec::new(),
                     validation_doc_gen: 0,
+                    validation_scope_fp: 0,
                     validation_gen: 0,
                     invalid_gen: u64::MAX,
                     stats_job: None,

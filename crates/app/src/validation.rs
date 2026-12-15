@@ -586,6 +586,119 @@ mod tests {
         assert_eq!(f1_plain, "普通常规,普通常规1");
         assert_eq!(app.normalize_dv_list_source(&f1_plain), r#""普通常规,普通常规1""#);
     }
+
+    #[test]
+    fn local_validation_ignores_unrelated_sheet_edits_and_uses_lightweight_snapshot() {
+        let _env = crate::test_env::TestEnv::new("dv-scoped-and-light-snapshot");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // Sheet 0 has a purely local DV rule (whole 1..=100) and one invalid cell (200)
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(200.0), formula: None });
+        app.wb.sheets[0].set(1, 0, Cell { value: Value::Number(50.0), formula: None });
+        app.wb.sheets[0].dv.push(dv::DataValidation {
+            ranges: vec![(0, 0, 1, 0)],
+            kind: dv::DvKind::Whole,
+            op: dv::DvOp::Between,
+            f1: "1".into(),
+            f2: "100".into(),
+            ..Default::default()
+        });
+
+        // Sheet 1 has > 2,000 cells + heavy presentation objects on workbook/sheets
+        let mut other = Sheet::new("Other");
+        for r in 0..2_500u32 {
+            other.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+        }
+        other.pictures.push(sheetcore::pic::Picture {
+            rect: (0, 0, 5, 5),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: Some(Arc::new(vec![0u8; 4096])),
+            ext: "png".into(),
+            name: "Pic1".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        other.textboxes.push(sheetcore::textbox::TextBox::default());
+        other.threads.insert(
+            sheetcore::model::CellRef::new(0, 0),
+            sheetcore::notes::ThreadedComment {
+                r: 0,
+                c: 0,
+                resolved: false,
+                entries: Vec::new(),
+            },
+        );
+        app.wb.sheets.push(other);
+        app.wb.sheets[0].charts.push(sheetcore::charts::Chart::default());
+        app.wb.pivots.push(sheetcore::pivot_engine::PivotTableModel::new(
+            "P1".into(),
+            "Other".into(),
+            Some(app.wb.sheets[1].identity),
+            1,
+            (0, 3),
+            sheetcore::pivot_multi::PivotSpec2 {
+                source: (0, 0, 10, 1),
+                rows: Vec::new(),
+                cols: Vec::new(),
+                values: Vec::new(),
+                filters: Vec::new(),
+                layout: sheetcore::pivot_multi::PivotLayout::default(),
+            },
+        ));
+
+        // 1. Local-only rules are detected as non-cross-sheet
+        assert!(!sheet_dv_may_reference_other_sheets(&app.wb, 0));
+        app.show_invalid(&ctx);
+        poll_until_checked(&mut app, &ctx);
+        assert_eq!(app.caches.invalid_cells, [(0, 0)].into_iter().collect());
+        let gen_before = app.validation_generation();
+
+        // 2. Editing unrelated Sheet 1 (even bumping doc_gen) must NOT bump validation_generation or spawn a job
+        app.wb.sheets[1].set(0, 0, Cell { value: Value::Number(9999.0), formula: None });
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        assert_eq!(
+            app.validation_generation(),
+            gen_before,
+            "unrelated sheet edit must not invalidate local-only DV circles"
+        );
+        app.refresh_invalid(&ctx);
+        assert!(
+            app.caches.invalid_job.is_none(),
+            "unrelated sheet edit must not respawn background validation worker"
+        );
+
+        // 3. Lightweight snapshot skips heavy non-validation objects while preserving exact results
+        let light = app.wb.clone_for_validation_scoped(0, false);
+        assert!(light.pivots.is_empty(), "pivots must be skipped");
+        assert!(light.sheets[0].charts.is_empty(), "charts must be skipped");
+        assert!(light.sheets[1].pictures.is_empty(), "pictures must be skipped");
+        assert!(light.sheets[1].textboxes.is_empty(), "textboxes must be skipped");
+        assert!(light.sheets[1].threads.is_empty(), "threads must be skipped");
+        assert_eq!(light.sheets[1].len(), 0, "unrelated sheet stub stays empty for local-only DV");
+        assert!(light.styles.ptr_eq(&app.wb.styles), "styles must be O(1) Arc-shared");
+        let res_light = find_invalid(&light, 0, &AtomicBool::new(false)).unwrap();
+        let res_full = find_invalid(&app.wb, 0, &AtomicBool::new(false)).unwrap();
+        assert_eq!(res_light.cells, res_full.cells);
+
+        // 4. Adding a cross-sheet rule (`!`) or defined name enables cross-sheet tracking
+        app.wb.sheets[0].dv.push(dv::DataValidation {
+            ranges: vec![(2, 0, 2, 0)],
+            kind: dv::DvKind::List,
+            f1: "Other!$A$1:$A$3".into(),
+            ..Default::default()
+        });
+        assert!(sheet_dv_may_reference_other_sheets(&app.wb, 0));
+        let gen_cross = app.validation_generation();
+        assert_ne!(gen_cross, gen_before);
+        app.wb.sheets[1].set(1, 0, Cell { value: Value::Number(1234.0), formula: None });
+        assert_ne!(
+            app.validation_generation(),
+            gen_cross,
+            "cross-sheet DV must react to source sheet edits"
+        );
+    }
 }
 
 fn find_invalid(wb: &Workbook, si: usize, cancel: &AtomicBool) -> Option<Circles> {
@@ -694,6 +807,100 @@ fn disjoint_rects(rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
         out.extend(pieces);
     }
     out
+}
+
+fn expr_contains_ident_ci(expr: &str, target: &str) -> bool {
+    if target.is_empty() || expr.len() < target.len() {
+        return false;
+    }
+    let expr_b = expr.as_bytes();
+    let target_b = target.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80;
+    for start in 0..=expr_b.len() - target_b.len() {
+        if expr_b[start..start + target_b.len()].eq_ignore_ascii_case(target_b) {
+            let left_ok = start == 0 || !is_ident(expr_b[start - 1]);
+            let right_ok = start + target_b.len() == expr_b.len()
+                || !is_ident(expr_b[start + target_b.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 检查 `si` 工作表的数据验证规则是否可能引用其他工作表、定义名称或跨表对象。
+/// 仅引用当前工作表或字面量/常量阈值时返回 `false`，避免其他无关工作表编辑每 200ms 触发重算。
+pub(super) fn sheet_dv_may_reference_other_sheets(wb: &Workbook, si: usize) -> bool {
+    let Some(sheet) = wb.sheets.get(si) else {
+        return false;
+    };
+    let expr_is_cross_sheet = |expr: &str| -> bool {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.contains('!') || expr_contains_ident_ci(trimmed, "INDIRECT") {
+            return true;
+        }
+        if wb
+            .names
+            .iter()
+            .any(|(name, _, _)| expr_contains_ident_ci(trimmed, name))
+        {
+            return true;
+        }
+        wb.sheets.iter().enumerate().any(|(idx, sh)| {
+            idx != si
+                && sh.tables.iter().any(|t| {
+                    expr_contains_ident_ci(trimmed, &t.name)
+                        || expr_contains_ident_ci(trimmed, &t.display)
+                })
+        })
+    };
+    for rule in &sheet.dv {
+        match rule.kind {
+            dv::DvKind::Any => continue,
+            dv::DvKind::List => {
+                if dv::inline_list_literal(&rule.f1).is_some() {
+                    continue;
+                }
+                if expr_is_cross_sheet(&rule.f1) {
+                    return true;
+                }
+            }
+            dv::DvKind::Custom => {
+                if expr_is_cross_sheet(&rule.f1) {
+                    return true;
+                }
+            }
+            dv::DvKind::Whole
+            | dv::DvKind::Decimal
+            | dv::DvKind::Date
+            | dv::DvKind::Time
+            | dv::DvKind::TextLength => {
+                if expr_is_cross_sheet(&rule.f1)
+                    || (rule.op.needs_pair() && expr_is_cross_sheet(&rule.f2))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn validation_scope_fingerprint(wb: &Workbook, si: usize, cross_sheet: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cross_sheet.hash(&mut h);
+    wb.date_system.is_1904().hash(&mut h);
+    if let Some(sh) = wb.sheets.get(si) {
+        sh.identity.hash(&mut h);
+        sh.coordinate_revision().hash(&mut h);
+        sh.dv.hash(&mut h);
+    }
+    h.finish()
 }
 
 impl SheetApp {
@@ -818,13 +1025,40 @@ impl SheetApp {
     }
 
     pub(super) fn validation_generation(&mut self) -> u64 {
-        // List sources and custom rules may read any sheet, including formula
-        // results installed by a worker without a user edit to the target sheet.
-        let revisions = || self.wb.sheets.iter().map(|s| (s.identity, s.cell_revision()));
-        if self.caches.validation_doc_gen != self.doc_gen || self.caches.validation_cells.iter().copied().ne(revisions()) {
-            self.caches.validation_doc_gen = self.doc_gen;
+        // 仅当当前活动表的数据验证规则含跨表引用（`!` / `INDIRECT` / 命名区域 / 跨表 ListObject）时
+        // 才追踪全工作簿修订；纯当前表规则仅追踪活动表 `(identity, cell_revision())` 与当前表 DV 指纹，
+        // 避免编辑无关工作表频繁触发后台圈释无效数据重算。
+        let cross_sheet = sheet_dv_may_reference_other_sheets(&self.wb, self.sheet_idx);
+        let doc_gen_key = if cross_sheet { self.doc_gen } else { 0 };
+        let scope_fp = validation_scope_fingerprint(&self.wb, self.sheet_idx, cross_sheet);
+        let sheet_revs_changed = if cross_sheet {
+            self.caches
+                .validation_cells
+                .iter()
+                .copied()
+                .ne(self.wb.sheets.iter().map(|s| (s.identity, s.cell_revision())))
+        } else {
+            let active = self.wb.sheet(self.sheet_idx);
+            let cur = (active.identity, active.cell_revision());
+            self.caches.validation_cells.as_slice() != [cur]
+        };
+        if self.caches.validation_doc_gen != doc_gen_key
+            || self.caches.validation_scope_fp != scope_fp
+            || sheet_revs_changed
+        {
+            self.caches.validation_doc_gen = doc_gen_key;
+            self.caches.validation_scope_fp = scope_fp;
             self.caches.validation_cells.clear();
-            self.caches.validation_cells.extend(revisions());
+            if cross_sheet {
+                self.caches
+                    .validation_cells
+                    .extend(self.wb.sheets.iter().map(|s| (s.identity, s.cell_revision())));
+            } else {
+                let active = self.wb.sheet(self.sheet_idx);
+                self.caches
+                    .validation_cells
+                    .push((active.identity, active.cell_revision()));
+            }
             self.caches.validation_gen = self.caches.validation_gen.wrapping_add(1);
         }
         self.caches.validation_gen
@@ -919,13 +1153,15 @@ impl SheetApp {
                 }
             }
         }
-        let wb = self.wb.clone();
+        let cross_sheet = sheet_dv_may_reference_other_sheets(&self.wb, self.sheet_idx);
+        let wb = self.wb.clone_for_validation_scoped(self.sheet_idx, cross_sheet);
         let si = self.sheet_idx;
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         self.caches.invalid_job = Some(InvalidJob { view, generation, cancel: cancel.clone(), rx });
         let wake = ctx.clone();
         std::thread::spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             if let Some(result) = find_invalid(&wb, si, &cancel) { let _ = tx.send(result); }
             drop(tx);
             wake.request_repaint();

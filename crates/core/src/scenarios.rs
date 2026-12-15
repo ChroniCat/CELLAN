@@ -247,6 +247,101 @@ pub(crate) fn transform_references(sheet: &mut Sheet, transform: &crate::transfo
 }
 
 /// Shift the same sheet coordinates as the grid. An input removed by a structural edit cannot
+/// 在隔离的轻量化计算副本上评估所有方案在 `result_cells` 上的结果值。
+/// 优先通过 `shared_deps.fork_isolated()` 复用已有依赖图，避免无条件重调 `Deps::build`。
+pub fn evaluate_summary_rows(
+    base_wb: &crate::model::Workbook,
+    si: usize,
+    scenarios: &[Scenario],
+    result_cells: &[(u32, u32)],
+    shared_deps: Option<Arc<crate::formula::deps::Deps>>,
+) -> Vec<Vec<Value>> {
+    if result_cells.is_empty() {
+        return Vec::new();
+    }
+    let light_base = base_wb.clone_for_calc();
+    let deps = match shared_deps {
+        Some(d) => d.fork_isolated(),
+        None => crate::formula::deps::Deps::build(&light_base),
+    };
+    let mut rows = Vec::with_capacity(scenarios.len());
+    for sc in scenarios {
+        let mut preview = light_base.clone();
+        let sheet = preview.sheet_mut(si);
+        for ((r, c), v) in &sc.cells {
+            sheet.set(
+                *r,
+                *c,
+                crate::model::Cell {
+                    value: apply_value(v),
+                    formula: None,
+                },
+            );
+        }
+        let seeds: Vec<_> = sc.cells.iter().map(|((r, c), _)| (si, *r, *c)).collect();
+        crate::formula::recalc_dirty(&mut preview, &deps, &seeds);
+        let values: Vec<_> = result_cells
+            .iter()
+            .map(|&(r, c)| preview.sheet(si).value(r, c))
+            .collect();
+        rows.push(values);
+    }
+    rows
+}
+
+/// 根据方案输入与计算结果构建新的「方案摘要」工作表。
+pub fn build_summary_sheet(
+    sheet_name: &str,
+    summary_title: &str,
+    keys: &[(u32, u32)],
+    result_cells: &[(u32, u32)],
+    scenarios: &[Scenario],
+    rows: &[Vec<Value>],
+) -> Sheet {
+    let mut sh = Sheet::new(sheet_name);
+    let put = |sh: &mut Sheet, r: u32, c: u32, v: Value| {
+        sh.set(
+            r,
+            c,
+            crate::model::Cell {
+                value: v,
+                formula: None,
+            },
+        );
+    };
+    put(&mut sh, 0, 0, Value::Text(summary_title.into()));
+    for (i, (r, c)) in keys.iter().enumerate() {
+        put(
+            &mut sh,
+            1,
+            i as u32 + 1,
+            Value::Text(crate::model::cell_name(*r, *c).into()),
+        );
+    }
+    for (j, (r, c)) in result_cells.iter().enumerate() {
+        put(
+            &mut sh,
+            1,
+            keys.len() as u32 + j as u32 + 1,
+            Value::Text(crate::model::cell_name(*r, *c).into()),
+        );
+    }
+    for (i, sc) in scenarios.iter().enumerate() {
+        let row = i as u32 + 2;
+        put(&mut sh, row, 0, Value::Text(sc.name.clone().into()));
+        for (key, text) in &sc.cells {
+            let j = keys
+                .binary_search(key)
+                .expect("scenario input is in the summary columns");
+            put(&mut sh, row, j as u32 + 1, apply_value(text));
+        }
+        for (j, v) in rows.get(i).into_iter().flatten().enumerate() {
+            put(&mut sh, row, keys.len() as u32 + j as u32 + 1, v.clone());
+        }
+    }
+    sh
+}
+
 /// subsequently overwrite the cell that has moved into its former address.
 pub(crate) fn shift_references(sheet: &mut Sheet, shift: &crate::refs::MappedShift) {
     if sheet.scenarios.is_empty() && sheet.scenario_settings.sqref.is_none() {

@@ -1683,4 +1683,84 @@ mod tests {
         assert_eq!(app.wb.sheet(1).value(1, 1), Value::Empty);
         assert_eq!(app.wb.sheet(1).value(2, 1), Value::Empty);
     }
+
+    #[test]
+    fn consolidate_async_external_workbook_commits_and_discards_stale_doc_changes() {
+        let env = crate::test_env::TestEnv::new("consolidate-async-ext");
+        let ext_path = env.path("branch_async.xlsx");
+        let mut ext_wb = Workbook::new_blank();
+        ext_wb.sheets[0].name = "二月".into();
+        ext_wb.sheets[0].set(0, 0, Cell { value: Value::Text("地区".into()), formula: None });
+        ext_wb.sheets[0].set(0, 1, Cell { value: Value::Text("销售额".into()), formula: None });
+        ext_wb.sheets[0].set(1, 0, Cell { value: Value::Text("上海".into()), formula: None });
+        ext_wb.sheets[0].set(1, 1, Cell { value: Value::Number(80.0), formula: None });
+        sheetcore::xlsx::save(&ext_path, &ext_wb).unwrap();
+
+        let ctx = egui::Context::default();
+        // 1. Background external workbook probe resolves first sheet + used_bounds off UI thread
+        let probe_rx = SheetApp::spawn_consolidate_ext_probe(ext_path.clone(), false, ctx.clone());
+        let probed_ref = probe_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("ext probe reply")
+            .expect("ext probe ok");
+        assert!(probed_ref.contains("二月"), "{probed_ref}");
+        assert!(probed_ref.ends_with("!A1:B2"), "{probed_ref}");
+
+        // 2. Async consolidate offloads external xlsx::load + plan_consolidate_sheets and commits via tx
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].name = "一月".into();
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Text("地区".into()), formula: None });
+        app.wb.sheets[0].set(0, 1, Cell { value: Value::Text("销售额".into()), formula: None });
+        app.wb.sheets[0].set(1, 0, Cell { value: Value::Text("上海".into()), formula: None });
+        app.wb.sheets[0].set(1, 1, Cell { value: Value::Number(45.0), formula: None });
+        app.wb.sheets.push(sheetcore::Sheet::new("汇总"));
+        app.sheet_idx = 1;
+        app.sel = (0, 0);
+
+        let sources = format!("一月!A1:B2\n{probed_ref}");
+        let outcome = app
+            .consolidate_run_with_ctx(
+                Some(&ctx),
+                &sources,
+                sheetcore::consolidate::ConsFn::Sum,
+                true,
+                true,
+            )
+            .expect("async consolidate dispatch");
+        assert_eq!(outcome, crate::ConsRunOutcome::RunningBg);
+        assert!(app.doc.calc.bg_consolidate_rx.is_some());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.doc.calc.bg_consolidate_rx.is_some() {
+            app.poll_async_ui_jobs();
+            assert!(std::time::Instant::now() < deadline, "bg consolidate timed out");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(app.wb.sheet(1).value(1, 0).display(), "上海");
+        assert_eq!(app.wb.sheet(1).value(1, 1).display(), "125");
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(1).value(1, 1), Value::Empty);
+
+        // 3. Switching active sheet before completion discards stale background result safely
+        let outcome2 = app
+            .consolidate_run_with_ctx(
+                Some(&ctx),
+                &sources,
+                sheetcore::consolidate::ConsFn::Sum,
+                true,
+                true,
+            )
+            .expect("second async dispatch");
+        assert_eq!(outcome2, crate::ConsRunOutcome::RunningBg);
+        app.sheet_idx = 0; // User switched away from target sheet
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.doc.calc.bg_consolidate_rx.is_some() {
+            app.poll_async_ui_jobs();
+            assert!(std::time::Instant::now() < deadline2, "bg consolidate stale timed out");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.status.contains("放弃过期"), "status={}", app.status);
+        assert_eq!(app.wb.sheet(1).value(1, 1), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(1, 1).display(), "45");
+    }
 }

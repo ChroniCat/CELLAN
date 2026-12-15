@@ -1079,14 +1079,22 @@ pub(crate) struct FlashDlg {
     msg: String,
 }
 
+/// 合并计算执行结果（小规模纯本簿同步直出，含外部工作簿或大区域走后台线程）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConsRunOutcome {
+    Completed(String),
+    RunningBg,
+}
+
 /// 合并计算对话框
-#[derive(Clone)]
 pub(crate) struct ConsDlg {
-    funcs: sheetcore::consolidate::ConsFn,
-    sources: String,
-    row_labels: bool,
-    col_labels: bool,
-    msg: String,
+    pub(crate) funcs: sheetcore::consolidate::ConsFn,
+    pub(crate) sources: String,
+    pub(crate) row_labels: bool,
+    pub(crate) col_labels: bool,
+    pub(crate) msg: String,
+    /// 后台探测外部工作簿首表与有效范围的回传通道 `(file_label, rx)`
+    pub(crate) ext_load: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
 }
 
 /// 文本框/矢量形状拖动、缩放、旋转、变形控制点与拖拽绘制会话（松手时统一进撤销栈）
@@ -2638,6 +2646,7 @@ impl SheetApp {
                 recent_fns_cache: None,
                 recent_metadata: recent::MetadataWorker::new(ctx),
                 recent_prune_rx: recent_prune_rx,
+                recent_manual_prune_rx: None,
                 recovery_worker: None,
                 recovery_last_tick: std::time::Instant::now(),
                 recovery_saved_gen: std::collections::HashMap::new(),
@@ -2829,6 +2838,7 @@ impl SheetApp {
                 invalid_job: None,
                 validation_cells: Vec::new(),
                 validation_doc_gen: 0,
+                validation_scope_fp: 0,
                 validation_gen: 0,
                 invalid_gen: u64::MAX,
                 stats_job: None,
@@ -4086,9 +4096,32 @@ impl SheetApp {
         }
         if let Some(rx) = &self.doc.calc.bg_goal_seek_rx {
             match rx.try_recv() {
-                Ok((uid, si, tr, tc, vr, vc, res)) => {
+                Ok(done) => {
+                    let crate::doc_session::BgGoalSeekDone {
+                        doc_uid: uid,
+                        wb_epoch,
+                        doc_gen,
+                        sheet_identity,
+                        si,
+                        tr,
+                        tc,
+                        vr,
+                        vc,
+                        res,
+                    } = done;
                     self.doc.calc.bg_goal_seek_rx = None;
-                    if uid == self.doc_uid && si < self.wb.sheets.len() {
+                    let fresh = uid == self.doc_uid
+                        && wb_epoch == self.workspace.wb_epoch
+                        && doc_gen == self.doc_gen
+                        && si == self.sheet_idx
+                        && self.wb.sheets.get(si).map(|s| s.identity) == Some(sheet_identity);
+                    if !fresh {
+                        self.dialogs.what_if.goal_msg =
+                            "工作簿或工作表已变更，已放弃过期的单变量求解结果".into();
+                        self.status = self.dialogs.what_if.goal_msg.clone();
+                    } else if res.is_ok() && !self.write_preflight(&[(vr, vc)], "单变量求解") {
+                        self.dialogs.what_if.goal_msg = self.status.clone();
+                    } else if uid == self.doc_uid && si < self.wb.sheets.len() {
                         match res {
                             Ok(x) => {
                                 let saved_si = self.sheet_idx;
@@ -4127,7 +4160,94 @@ impl SheetApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.doc.calc.bg_consolidate_rx {
+            match rx.try_recv() {
+                Ok(done) => {
+                    self.doc.calc.bg_consolidate_rx = None;
+                    let target_si = self
+                        .wb
+                        .sheets
+                        .iter()
+                        .position(|s| s.identity == done.sheet_identity);
+                    let fresh = done.doc_uid == self.doc_uid
+                        && done.wb_epoch == self.workspace.wb_epoch
+                        && done.doc_gen == self.doc_gen
+                        && target_si == Some(self.sheet_idx);
+                    if !fresh {
+                        let msg = "工作簿或当前工作表已变更，已放弃过期的合并计算结果".to_string();
+                        self.status = msg.clone();
+                        if let Some(d) = self.dialogs.data.cs_dlg.as_mut() {
+                            d.msg = msg;
+                        }
+                    } else {
+                        match done.result {
+                            Ok(plan) => match self.commit_consolidate_plan(
+                                self.sheet_idx,
+                                done.at,
+                                done.func,
+                                plan,
+                            ) {
+                                Ok(_) => {
+                                    self.dialogs.data.cs_dlg = None;
+                                }
+                                Err(e) => {
+                                    self.status = e.clone();
+                                    if let Some(d) = self.dialogs.data.cs_dlg.as_mut() {
+                                        d.msg = e;
+                                    }
+                                }
+                            },
+                            Err(e) => {
+                                self.status = e.clone();
+                                if let Some(d) = self.dialogs.data.cs_dlg.as_mut() {
+                                    d.msg = e;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.doc.calc.bg_consolidate_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        small_dialogs::what_if_formula::poll_bg_scenario_summary(self);
+        small_dialogs::what_if_formula::poll_bg_data_table(self);
+        self.poll_recent_manual_prune();
         self.poll_background_paste();
+    }
+
+    /// 在后台线程异步清理失效的本地最近文件记录，避免 UI 线程触盘或阻塞断线共享盘。
+    pub(crate) fn start_prune_missing_recent(&mut self, ctx: &egui::Context) {
+        if self.app.recent_manual_prune_rx.is_some() {
+            self.status = "正在后台清理失效的最近文件记录…".into();
+            return;
+        }
+        self.app.recent_manual_prune_rx =
+            Some(recent::prune_missing_manual_async(Some(ctx.clone())));
+        self.status = "正在后台清理失效的最近文件记录…".into();
+    }
+
+    pub(crate) fn poll_recent_manual_prune(&mut self) {
+        if let Some(rx) = &self.app.recent_manual_prune_rx {
+            match rx.try_recv() {
+                Ok((removed, paths)) => {
+                    self.app.recent_manual_prune_rx = None;
+                    self.app.recent_cache = None;
+                    self.app.tree.set_recent(paths);
+                    self.status = if removed > 0 {
+                        format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
+                    } else {
+                        "没有可清理的失效本地文件记录".into()
+                    };
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.app.recent_manual_prune_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
 
@@ -11780,7 +11900,7 @@ impl SheetApp {
         }
     }
 
-    /// 合并计算（支持本工作簿及外部只读工作簿引用，并经由事务写回支持撤销与协作同步）
+    /// 合并计算（同步入口，供无头探针与直接测试调用）。
     fn consolidate_run(
         &mut self,
         sources: &str,
@@ -11788,7 +11908,24 @@ impl SheetApp {
         row_labels: bool,
         col_labels: bool,
     ) -> Result<String, String> {
-        enum SourceTarget {
+        match self.consolidate_run_with_ctx(None, sources, f, row_labels, col_labels)? {
+            ConsRunOutcome::Completed(msg) => Ok(msg),
+            ConsRunOutcome::RunningBg => Ok(self.status.clone()),
+        }
+    }
+
+    /// 合并计算：当 `ctx.is_some()` 且包含外部工作簿或源面积较大（> 20,000 格）时，
+    /// 将外部 `xlsx::load` 与 `plan_consolidate_sheets` 卸载至后台线程，就绪后回 UI 线程
+    /// 校验文档/工作表版本与写权限再通过 `execute_local_tx` 提交。
+    pub(crate) fn consolidate_run_with_ctx(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        sources: &str,
+        f: sheetcore::consolidate::ConsFn,
+        row_labels: bool,
+        col_labels: bool,
+    ) -> Result<ConsRunOutcome, String> {
+        enum ConsTarget {
             Local {
                 label: String,
                 sheet: String,
@@ -11796,11 +11933,13 @@ impl SheetApp {
             },
             External {
                 label: String,
-                path: PathBuf,
+                raw_file: PathBuf,
                 sheet: String,
                 rect: (u32, u32, u32, u32),
             },
         }
+
+        const ASYNC_AREA_THRESHOLD: u64 = 20_000;
         let cur_sheet_name = self.wb.sheet(self.sheet_idx).name.clone();
         let base_dir = self
             .wb
@@ -11808,9 +11947,10 @@ impl SheetApp {
             .as_deref()
             .and_then(|p| p.parent())
             .map(std::path::Path::to_path_buf);
-        let mut parsed_targets: Vec<SourceTarget> = Vec::new();
-        let mut ext_books: std::collections::HashMap<PathBuf, Workbook> =
-            std::collections::HashMap::new();
+        let mut parsed_targets: Vec<ConsTarget> = Vec::new();
+        let mut has_external = false;
+        let mut total_area: u64 = 0;
+
         for line in sources.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -11821,35 +11961,35 @@ impl SheetApp {
                 return Err(format!("引用「{line}」的区域看不懂"));
             };
             if let Some(raw_file) = parsed.file {
-                let resolved = if raw_file.is_relative() {
-                    if let Some(dir) = &base_dir {
-                        let candidate = dir.join(&raw_file);
-                        if candidate.exists() {
-                            candidate
-                        } else {
-                            raw_file
-                        }
-                    } else {
-                        raw_file
-                    }
-                } else {
-                    raw_file
-                };
-                if !ext_books.contains_key(&resolved) {
-                    let loaded = sheetcore::xlsx::load(&resolved)
-                        .map_err(|e| format!("无法读取外部工作簿「{}」：{e}", resolved.display()))?;
-                    ext_books.insert(resolved.clone(), loaded);
-                }
+                has_external = true;
                 let sheet = parsed.sheet.unwrap_or_else(|| "Sheet1".to_string());
-                parsed_targets.push(SourceTarget::External {
+                parsed_targets.push(ConsTarget::External {
                     label: line.to_string(),
-                    path: resolved,
+                    raw_file,
                     sheet,
                     rect,
                 });
             } else {
                 let sheet = parsed.sheet.unwrap_or_else(|| cur_sheet_name.clone());
-                parsed_targets.push(SourceTarget::Local {
+                let Some(sh) = self.wb.sheets.iter().find(|x| x.name == sheet) else {
+                    return Err(format!("没有工作表「{sheet}」"));
+                };
+                let (r1, c1, mut r2, mut c2) = rect;
+                let raw_area = (r2.saturating_sub(r1) as u64 + 1)
+                    .saturating_mul(c2.saturating_sub(c1) as u64 + 1);
+                if raw_area > 200_000
+                    && let Some((_, _, ur2, uc2)) = sh.used_bounds()
+                {
+                    r2 = r2.min(ur2);
+                    c2 = c2.min(uc2);
+                }
+                let area = if r2 >= r1 && c2 >= c1 {
+                    (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64
+                } else {
+                    0
+                };
+                total_area = total_area.saturating_add(area);
+                parsed_targets.push(ConsTarget::Local {
                     label: sheet.clone(),
                     sheet,
                     rect,
@@ -11859,14 +11999,49 @@ impl SheetApp {
         if parsed_targets.is_empty() {
             return Err("至少填一行引用位置，例如 一月!A1:B10".into());
         }
-        let at = self.sel;
-        let plan = {
-            let mut sheet_sources: Vec<sheetcore::consolidate::SheetSource<'_>> =
-                Vec::with_capacity(parsed_targets.len());
-            for item in &parsed_targets {
+
+        let execute_targets = move |targets: &[ConsTarget],
+                               local_sheets: &std::collections::HashMap<String, sheetcore::Sheet>,
+                               base_dir: Option<&std::path::Path>,
+                               at: (u32, u32)|
+         -> Result<sheetcore::consolidate::ConsPlan, String> {
+            let mut ext_books: std::collections::HashMap<PathBuf, Workbook> =
+                std::collections::HashMap::new();
+            let mut resolved_paths: Vec<Option<PathBuf>> = Vec::with_capacity(targets.len());
+            for item in targets {
                 match item {
-                    SourceTarget::Local { label, sheet, rect } => {
-                        let Some(sh) = self.wb.sheets.iter().find(|x| x.name == *sheet) else {
+                    ConsTarget::Local { .. } => resolved_paths.push(None),
+                    ConsTarget::External { raw_file, .. } => {
+                        let resolved = if raw_file.is_relative() {
+                            if let Some(dir) = base_dir {
+                                let candidate = dir.join(raw_file);
+                                if candidate.exists() {
+                                    candidate
+                                } else {
+                                    raw_file.clone()
+                                }
+                            } else {
+                                raw_file.clone()
+                            }
+                        } else {
+                            raw_file.clone()
+                        };
+                        if !ext_books.contains_key(&resolved) {
+                            let loaded = sheetcore::xlsx::load(&resolved).map_err(|e| {
+                                format!("无法读取外部工作簿「{}」：{e}", resolved.display())
+                            })?;
+                            ext_books.insert(resolved.clone(), loaded);
+                        }
+                        resolved_paths.push(Some(resolved));
+                    }
+                }
+            }
+            let mut sheet_sources: Vec<sheetcore::consolidate::SheetSource<'_>> =
+                Vec::with_capacity(targets.len());
+            for (item, resolved_opt) in targets.iter().zip(resolved_paths.iter()) {
+                match item {
+                    ConsTarget::Local { label, sheet, rect } => {
+                        let Some(sh) = local_sheets.get(sheet) else {
                             return Err(format!("没有工作表「{sheet}」"));
                         };
                         sheet_sources.push(sheetcore::consolidate::SheetSource {
@@ -11875,12 +12050,10 @@ impl SheetApp {
                             rect: *rect,
                         });
                     }
-                    SourceTarget::External {
-                        label,
-                        path,
-                        sheet,
-                        rect,
+                    ConsTarget::External {
+                        label, sheet, rect, ..
                     } => {
+                        let path = resolved_opt.as_ref().expect("external path resolved above");
                         let ext = ext_books.get(path).expect("external workbook loaded above");
                         let Some(sh) = ext
                             .sheets
@@ -11906,8 +12079,61 @@ impl SheetApp {
                 f,
                 row_labels,
                 col_labels,
-            )?
+            )
         };
+
+        let at = self.sel;
+        let mut local_sheets: std::collections::HashMap<String, sheetcore::Sheet> =
+            std::collections::HashMap::new();
+        for item in &parsed_targets {
+            if let ConsTarget::Local { sheet, .. } = item
+                && !local_sheets.contains_key(sheet)
+                && let Some(sh) = self.wb.sheets.iter().find(|x| x.name == *sheet)
+            {
+                local_sheets.insert(sheet.clone(), sh.search_snapshot());
+            }
+        }
+
+        if let Some(wake_ctx) = ctx
+            && (has_external || total_area > ASYNC_AREA_THRESHOLD)
+        {
+            let doc_uid = self.doc_uid;
+            let wb_epoch = self.workspace.wb_epoch;
+            let doc_gen = self.doc_gen;
+            let sheet_identity = self.wb.sheet(self.sheet_idx).identity;
+            let wake = wake_ctx.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+                let result = execute_targets(&parsed_targets, &local_sheets, base_dir.as_deref(), at);
+                let _ = tx.send(crate::doc_session::BgConsolidateDone {
+                    doc_uid,
+                    wb_epoch,
+                    doc_gen,
+                    sheet_identity,
+                    at,
+                    func: f,
+                    result,
+                });
+                wake.request_repaint();
+            });
+            self.doc.calc.bg_consolidate_rx = Some(rx);
+            self.status = "正在后台执行合并计算…".into();
+            return Ok(ConsRunOutcome::RunningBg);
+        }
+
+        let plan = execute_targets(&parsed_targets, &local_sheets, base_dir.as_deref(), at)?;
+        let msg = self.commit_consolidate_plan(self.sheet_idx, at, f, plan)?;
+        Ok(ConsRunOutcome::Completed(msg))
+    }
+
+    fn commit_consolidate_plan(
+        &mut self,
+        sheet_idx: usize,
+        at: (u32, u32),
+        f: sheetcore::consolidate::ConsFn,
+        plan: sheetcore::consolidate::ConsPlan,
+    ) -> Result<String, String> {
         let keys: Vec<(u32, u32)> = plan.writes.iter().map(|(pos, _)| *pos).collect();
         if !self.write_preflight(&keys, "合并计算") {
             return Err(self.status.clone());
@@ -11918,8 +12144,8 @@ impl SheetApp {
             .into_iter()
             .map(|((row, col), cell)| sheetcore::tx::CellWrite::cell(row, col, cell))
             .collect();
-        let intent = sheetcore::tx::TxIntent::from_cell_batch(self.sheet_idx, writes);
-        match self.execute_local_tx(intent, Some("合并计算".into()), (self.sheet_idx, at.0, at.1)) {
+        let intent = sheetcore::tx::TxIntent::from_cell_batch(sheet_idx, writes);
+        match self.execute_local_tx(intent, Some("合并计算".into()), (sheet_idx, at.0, at.1)) {
             Ok(_) | Err(sheetcore::tx::TxError::NoOp) => {}
             Err(err) => return Err(format!("合并计算写入失败：{err:?}")),
         }
@@ -13807,14 +14033,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                     self.app.tree.set_recent(recent::load());
                 }
                 home_page::HomePageAction::PruneMissingRecent => {
-                    let removed = recent::prune_missing_manual();
-                    self.app.recent_cache = None;
-                    self.app.tree.set_recent(recent::load());
-                    self.status = if removed > 0 {
-                        format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
-                    } else {
-                        "没有可清理的失效本地文件记录".into()
-                    };
+                    self.start_prune_missing_recent(ui.ctx());
                 }
                 home_page::HomePageAction::OpenAiFromHome => {
                     if !self.workspace.has_open_workbook {
@@ -16239,6 +16458,7 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
             undo: &mut self.undo,
             sheet_idx: &mut self.sheet_idx,
             doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
             doc_gen: &mut self.doc_gen,
             sel: &mut self.sel,
             sel_end: &mut self.sel_end,
@@ -16283,9 +16503,6 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     }
     fn recalc_all_and_deps_adaptive(&mut self) {
         SheetApp::recalc_all_and_deps_adaptive(self);
-    }
-    fn set_deps(&mut self, deps: std::sync::Arc<sheetcore::formula::deps::Deps>) {
-        SheetApp::set_deps(self, deps);
     }
     fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]) {
         SheetApp::broadcast_cells(self, keys);
@@ -16347,6 +16564,28 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
         was_shared_only: bool,
     ) {
         let _ = SheetApp::sync_legacy_arrays_meta(self, sheet, before, was_shared_only);
+    }
+    fn apply_tx_effects(&mut self, label: &str, effects: &sheetcore::tx::TxEffects) {
+        SheetApp::apply_tx_effects(self, label, effects);
+    }
+    fn submit_cell_batch_deferred_tx(
+        &mut self,
+        batch: sheetcore::tx::CellBatchIntent,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, String> {
+        match SheetApp::execute_cell_batch_tx_opts(
+            self,
+            batch,
+            Some(label.to_owned()),
+            focus,
+            true,
+            true,
+        ) {
+            Ok(_) => Ok(true),
+            Err(sheetcore::tx::TxError::NoOp) => Ok(false),
+            Err(_) => Err(self.status.clone()),
+        }
     }
 }
 
