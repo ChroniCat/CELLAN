@@ -4354,7 +4354,7 @@ impl SharedFormulaPlan {
                 };
                 if raw_check.as_bytes().contains(&b'[')
                     || crate::formula::is_table_formula(raw_check)
-                    || crate::formula_needs_dynamic_meta(raw_check)
+                    || formula_ref_needs_dynamic_meta(fr)
                 {
                     continue;
                 }
@@ -4746,12 +4746,8 @@ fn write_value_buf(
             || !sheet.declared_dynamic_formulas.contains(&key))
     {
         let shared_cell = shared.and_then(|sp| sp.lookup(key));
-        let f_check: &str = match formula_ref {
-            crate::store::FormulaRef::Arc(a) => a.as_ref(),
-            crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
-        };
         if shared_cell.is_some()
-            || !(cm_index.is_some() && crate::formula_needs_dynamic_meta(f_check))
+            || !(cm_index.is_some() && formula_ref_needs_dynamic_meta(formula_ref))
         {
             buf.extend_from_slice(b"<c r=\"");
             push_a1(buf, key.row, key.col);
@@ -6404,22 +6400,29 @@ pub(super) fn write_plain_new_sheet(
     vw.finish(Some("worksheet"))
 }
 
+#[inline]
+fn formula_ref_needs_dynamic_meta(fr: crate::store::FormulaRef<'_>) -> bool {
+    match fr {
+        crate::store::FormulaRef::Arc(a) => crate::formula_needs_dynamic_meta(a.as_ref()),
+        crate::store::FormulaRef::Shared { template, dr, dc } => {
+            if !template.has_mixed_range() && template.in_bounds(i64::from(dr), i64::from(dc)) {
+                crate::formula_needs_dynamic_meta(template.master_arc().as_ref())
+            } else {
+                crate::formula_needs_dynamic_meta(fr.as_cow().as_ref())
+            }
+        }
+    }
+}
+
 pub(super) fn has_dynamic(sheet: &Sheet) -> bool {
     let fixed: std::collections::HashSet<_> = sheet.arrays.iter().map(|(k, _)| k).collect();
     if sheet.spill_shapes.keys().chain(sheet.declared_dynamic_formulas.iter()).any(|k| {
-        !fixed.contains(k) && sheet.get(k.row, k.col).is_some_and(|c| c.formula.is_some())
+        !fixed.contains(k) && sheet.get_view(k.row, k.col).is_some_and(|v| v.has_formula())
     }) {
         return true;
     }
     sheet.formula_cells().any(|(k, c)| {
-        !fixed.contains(&k)
-            && c.formula_ref().is_some_and(|fr| {
-                let probe: &str = match fr {
-                    crate::store::FormulaRef::Arc(a) => a.as_ref(),
-                    crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
-                };
-                crate::formula_needs_dynamic_meta(probe)
-            })
+        !fixed.contains(&k) && c.formula_ref().is_some_and(formula_ref_needs_dynamic_meta)
     })
 }
 

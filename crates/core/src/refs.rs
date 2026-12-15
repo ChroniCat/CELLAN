@@ -952,6 +952,8 @@ pub struct SharedFormulaTemplate {
     static_arc: Option<std::sync::Arc<str>>,
     master_cache: std::sync::OnceLock<std::sync::Arc<str>>,
     has_relative: bool,
+    has_relative_col_range: bool,
+    has_mixed_range: bool,
     has_qualified: bool,
     has_3d_qual: bool,
     has_bracket: bool,
@@ -965,6 +967,8 @@ impl Clone for SharedFormulaTemplate {
             static_arc: self.static_arc.clone(),
             master_cache: std::sync::OnceLock::new(),
             has_relative: self.has_relative,
+            has_relative_col_range: self.has_relative_col_range,
+            has_mixed_range: self.has_mixed_range,
             has_qualified: self.has_qualified,
             has_3d_qual: self.has_3d_qual,
             has_bracket: self.has_bracket,
@@ -1169,6 +1173,24 @@ fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
 impl SharedFormulaTemplate {
     fn from_parts(literals: String, slots: Vec<SharedSlot>, has_3d_qual: bool) -> Self {
         let has_relative = slots.iter().any(|s| !s.kind.is_fully_abs());
+        let has_relative_col_range = slots.iter().any(|s| {
+            matches!(
+                s.kind,
+                SharedSlotKind::ColRange { c1_abs, c2_abs, .. } if !c1_abs || !c2_abs
+            )
+        });
+        let has_mixed_range = slots.iter().any(|s| match s.kind {
+            SharedSlotKind::Range {
+                r1_abs,
+                c1_abs,
+                r2_abs,
+                c2_abs,
+                ..
+            } => r1_abs != r2_abs || c1_abs != c2_abs,
+            SharedSlotKind::ColRange { c1_abs, c2_abs, .. } => c1_abs != c2_abs,
+            SharedSlotKind::RowRange { r1_abs, r2_abs, .. } => r1_abs != r2_abs,
+            SharedSlotKind::Cell { .. } => false,
+        });
         let has_qualified = literals.as_bytes().contains(&b'!');
         let has_bracket = literals.as_bytes().contains(&b'[');
         let static_arc = if !has_relative {
@@ -1184,6 +1206,8 @@ impl SharedFormulaTemplate {
             static_arc,
             master_cache: std::sync::OnceLock::new(),
             has_relative,
+            has_relative_col_range,
+            has_mixed_range,
             has_qualified,
             has_3d_qual,
             has_bracket,
@@ -1225,13 +1249,17 @@ impl SharedFormulaTemplate {
                 literals.push_str(&norm[start..i]);
                 continue;
             }
-            if let Some(after_bang) = consume_quoted_ext_qualifier(b, norm, i) {
+            if matches!(qual, SlotQual::Own)
+                && let Some(after_bang) = consume_quoted_ext_qualifier(b, norm, i)
+            {
                 literals.push_str(&norm[i..after_bang]);
                 qual = SlotQual::ExternalOr3D;
                 i = after_bang;
                 continue;
             }
-            if let Some(after_bang) = consume_3d_qualifier(b, i) {
+            if matches!(qual, SlotQual::Own)
+                && let Some(after_bang) = consume_3d_qualifier(b, i)
+            {
                 literals.push_str(&norm[i..after_bang]);
                 qual = SlotQual::ExternalOr3D;
                 has_3d_qual = true;
@@ -1369,8 +1397,23 @@ impl SharedFormulaTemplate {
     }
 
     #[inline]
+    pub(crate) fn has_relative_col_range(&self) -> bool {
+        self.has_relative_col_range
+    }
+
+    #[inline]
+    pub(crate) fn has_mixed_range(&self) -> bool {
+        self.has_mixed_range
+    }
+
+    #[inline]
     pub(crate) fn has_qualified(&self) -> bool {
         self.has_qualified
+    }
+
+    #[inline]
+    pub(crate) fn has_3d_qual(&self) -> bool {
+        self.has_3d_qual
     }
 
     #[inline]
@@ -1709,9 +1752,31 @@ enum SlotEdit {
     Replace(SharedSlotKind),
 }
 
+/// Strong pointer-identity key for `TemplateRewriteCache` maps. Holding an `Arc`
+/// guarantees cached source addresses cannot be freed and reused (pointer-ABA)
+/// while this worker's rewrite pass is still running.
+#[derive(Clone, Debug)]
+struct TplPtrKey(std::sync::Arc<SharedFormulaTemplate>);
+
+impl PartialEq for TplPtrKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TplPtrKey {}
+
+impl std::hash::Hash for TplPtrKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (std::sync::Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TemplateCacheKey {
-    tpl_ptr: usize,
+    tpl: TplPtrKey,
     edits: Vec<SlotEdit>,
 }
 
@@ -1719,7 +1784,8 @@ struct TemplateCacheKey {
 #[derive(Default)]
 pub(crate) struct TemplateRewriteCache {
     by_edits: std::collections::HashMap<TemplateCacheKey, std::sync::Arc<SharedFormulaTemplate>>,
-    sheet_rewrites: std::collections::HashMap<usize, Option<std::sync::Arc<SharedFormulaTemplate>>>,
+    sheet_rewrites:
+        std::collections::HashMap<TplPtrKey, Option<std::sync::Arc<SharedFormulaTemplate>>>,
     render_buf: String,
     rewrite_buf: Vec<u8>,
     breaks: Vec<u16>,
@@ -1746,7 +1812,7 @@ impl TemplateRewriteCache {
         edits: Vec<SlotEdit>,
     ) -> std::sync::Arc<SharedFormulaTemplate> {
         let key = TemplateCacheKey {
-            tpl_ptr: std::sync::Arc::as_ptr(tpl) as usize,
+            tpl: TplPtrKey(std::sync::Arc::clone(tpl)),
             edits,
         };
         if let Some(hit) = self.by_edits.get(&key) {
@@ -2583,6 +2649,14 @@ fn rewrite_shared_run_with_mapper(
                 &mut any_changed,
                 &mut unchanged_mask,
             );
+            if unchanged_mask != [0; 4] {
+                out_runs.push(SharedRunSpec {
+                    template: std::sync::Arc::clone(tpl),
+                    dr0,
+                    dc,
+                    mask: unchanged_mask,
+                });
+            }
             continue;
         };
 
@@ -3132,8 +3206,8 @@ pub(crate) fn rewrite_shared_template_sheet(
     if !tpl.has_qualified {
         return None;
     }
-    let ptr = std::sync::Arc::as_ptr(tpl) as usize;
-    if let Some(hit) = cache.sheet_rewrites.get(&ptr) {
+    let key = TplPtrKey(std::sync::Arc::clone(tpl));
+    if let Some(hit) = cache.sheet_rewrites.get(&key) {
         return hit.clone();
     }
     let master = tpl.master_arc();
@@ -3149,7 +3223,7 @@ pub(crate) fn rewrite_shared_template_sheet(
         )))
     };
     if cache.sheet_rewrites.len() < 4096 {
-        cache.sheet_rewrites.insert(ptr, out.clone());
+        cache.sheet_rewrites.insert(key, out.clone());
     }
     out
 }

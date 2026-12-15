@@ -2711,6 +2711,11 @@ impl CondPage {
                                 dict.entry(key).or_default().push((r - start) as u16);
                             }
                         }
+                        if let Some(v) = dict.get_mut(&CondKey::Empty)
+                            && !v.is_sorted()
+                        {
+                            v.sort_unstable();
+                        }
                     } else {
                         for idx in 0..self.rows_in_page as usize {
                             let ro = start + idx;
@@ -2742,6 +2747,11 @@ impl CondPage {
                             {
                                 dict.entry(key).or_default().push((r - start) as u16);
                             }
+                        }
+                        if let Some(v) = dict.get_mut(&CondKey::Empty)
+                            && !v.is_sorted()
+                        {
+                            v.sort_unstable();
                         }
                     } else {
                         for idx in 0..self.rows_in_page as usize {
@@ -2844,6 +2854,11 @@ impl CondPage {
                                 dict.entry(txt).or_default().push((r - start) as u16);
                             }
                         }
+                        if let Some(v) = dict.get_mut(empty_arc.as_ref())
+                            && !v.is_sorted()
+                        {
+                            v.sort_unstable();
+                        }
                     } else {
                         for idx in 0..self.rows_in_page as usize {
                             let ro = start + idx;
@@ -2875,6 +2890,11 @@ impl CondPage {
                             {
                                 dict.entry(txt).or_default().push((r - start) as u16);
                             }
+                        }
+                        if let Some(v) = dict.get_mut(empty_arc.as_ref())
+                            && !v.is_sorted()
+                        {
+                            v.sort_unstable();
                         }
                     } else {
                         for idx in 0..self.rows_in_page as usize {

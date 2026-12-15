@@ -989,3 +989,449 @@ fn p1a_structural_rewrite_oracle_equivalence() {
         assert_no_shared_materialization("delete_sheet2_ref_err", &s);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Targeted regression tests for review findings #1–#8
+// ---------------------------------------------------------------------------
+
+#[test]
+fn review_fix1_rewrite_formulas_in_place_no_double_rewrite_and_static_to_relative() {
+    // 1) Non-idempotent rewrite over a SharedFormulaSlab containing relative runs,
+    //    static runs, and pre-existing overrides must rewrite and log every cell ONCE.
+    let mut store = Store::default();
+    let rel_tpl = Arc::new(SharedFormulaTemplate::compile_normalized("=A1+1"));
+    let static_tpl = Arc::new(SharedFormulaTemplate::compile_normalized("=$A$1+1"));
+    for r in 0..4u32 {
+        store.set_shared_formula(r, 2, Value::Number(r as f64), Arc::clone(&rel_tpl), r as i32, 0);
+    }
+    for r in 10..14u32 {
+        store.set_shared_formula(r, 2, Value::Number(r as f64), Arc::clone(&static_tpl), r as i32, 0);
+    }
+    store.set(20, 2, frm("=A100+1"));
+
+    let log =
+        store.rewrite_formulas_parallel_collect(None, |old| Some(Arc::<str>::from(format!("{old}+7"))));
+    // 4 relative + 4 static + 1 override = 9 distinct logged entries (NO double rewrite/log!)
+    assert_eq!(log.len(), 9, "each formula must be logged exactly once, got {log:?}");
+    for r in 0..4u32 {
+        assert_eq!(
+            store.formula_ref_of(r, 2).unwrap().as_cow(),
+            format!("=A{}+1+7", r + 1),
+            "relative row {r} must be rewritten exactly once"
+        );
+    }
+    for r in 10..14u32 {
+        assert_eq!(
+            store.formula_ref_of(r, 2).unwrap().as_cow(),
+            "=$A$1+1+7",
+            "static row {r} must be rewritten exactly once"
+        );
+    }
+    assert_eq!(store.formula_ref_of(20, 2).unwrap().as_cow(), "=A100+1+7");
+
+    // 2) Rewriting a static run (`=$A$1+1+7`) into a formula containing relative refs (`=B2+9`)
+    //    must NOT shift rows by stale `dr0`/`dc`!
+    let log2 = store.rewrite_formulas_parallel_collect(None, |old| {
+        (old == "=$A$1+1+7").then(|| Arc::<str>::from("=B2+9"))
+    });
+    assert_eq!(log2.len(), 4);
+    for r in 10..14u32 {
+        assert_eq!(
+            store.formula_ref_of(r, 2).unwrap().as_cow(),
+            "=B2+9",
+            "static-to-relative rewrite at row {r} must not apply stale dr0/dc shift"
+        );
+    }
+}
+
+#[test]
+fn review_fix2_template_rewrite_cache_pointer_aba_safety() {
+    // 120 distinct single-column refcount-1 templates with identical ArcInner size;
+    // multi-interval deletion & sheet rename drop intermediate templates across slabs.
+    let mut wb_shared = Workbook::new_blank();
+    wb_shared.sheets[0].name = "Sheet1".into();
+    wb_shared.sheets.push(Sheet::new("Sheet2"));
+    let mut wb_oracle = wb_shared.clone();
+
+    for ci in 0..120u32 {
+        let col = 2 + ci;
+        let master = if ci % 2 == 0 {
+            format!("=A$11+{}", 100 + ci)
+        } else {
+            format!("=A$12*{}", 200 + ci)
+        };
+        let tpl = Arc::new(SharedFormulaTemplate::compile_normalized(&master));
+        for r in 0..8u32 {
+            wb_shared.sheets[0].load_shared_formula_template(r, col, Arc::clone(&tpl), r as i32, 0);
+            wb_oracle.sheets[0].set(r, col, frm(&master));
+        }
+
+        let xmaster = format!("=Sheet2!A$2+{}", 300 + ci);
+        let xtpl = Arc::new(SharedFormulaTemplate::compile_normalized(&xmaster));
+        for r in 0..8u32 {
+            wb_shared.sheets[0].load_shared_formula_template(
+                r,
+                130 + ci,
+                Arc::clone(&xtpl),
+                r as i32,
+                0,
+            );
+            wb_oracle.sheets[0].set(r, 130 + ci, frm(&xmaster));
+        }
+    }
+
+    // Disjoint multi-interval delete triggers multi-step intermediate template allocations & drops.
+    delete_row_intervals_wb(&mut wb_shared, 0, &[(1, 1), (5, 5)]);
+    delete_row_intervals_wb(&mut wb_oracle, 0, &[(1, 1), (5, 5)]);
+    assert_all_sheets_formulas_equal("aba_delete_intervals", &wb_shared, &wb_oracle);
+    assert_no_shared_materialization("aba_delete_intervals", &wb_shared);
+
+    // Sheet rename across 120 distinct refcount-1 cross-sheet templates.
+    assert!(crate::sheet_ops::rename_sheet(&mut wb_shared, 1, "Renamed2"));
+    assert!(crate::sheet_ops::rename_sheet(&mut wb_oracle, 1, "Renamed2"));
+    assert_all_sheets_formulas_equal("aba_rename_sheet", &wb_shared, &wb_oracle);
+    assert_no_shared_materialization("aba_rename_sheet", &wb_shared);
+}
+
+#[test]
+fn review_fix3_horizontal_shared_relative_whole_column_refs() {
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        // Col A sum = 10, Col B sum = 200, Col C sum = 3000 (rows 5..=6)
+        sh.set(5, 0, num(4.0));
+        sh.set(6, 0, num(6.0));
+        sh.set(5, 1, num(80.0));
+        sh.set(6, 1, num(120.0));
+        sh.set(5, 2, num(1000.0));
+        sh.set(6, 2, num(2000.0));
+
+        // Horizontal shared formula C1:E1 (cols 3, 4, 5 -> D1, E1, F1) with master `=SUM(A:A)`
+        let tpl = Arc::new(SharedFormulaTemplate::compile_normalized("=SUM(A:A)"));
+        for dc in 0..3i32 {
+            sh.load_shared_formula_template(0, (3 + dc) as u32, Arc::clone(&tpl), 0, dc);
+        }
+        // Also mixed `$A:A` across D2:F2 (`=SUM($A:A)`, `=SUM($A:B)`, `=SUM($A:C)`)
+        let tpl_mix = Arc::new(SharedFormulaTemplate::compile_normalized("=SUM($A:A)"));
+        for dc in 0..3i32 {
+            sh.load_shared_formula_template(1, (3 + dc) as u32, Arc::clone(&tpl_mix), 0, dc);
+        }
+    }
+
+    crate::formula::recalc_all(&mut wb);
+    assert_no_shared_materialization("horiz whole-col recalc", &wb);
+    assert_f64_near("D1 = SUM(A:A)", wb.sheets[0].get_f64(0, 3), 10.0);
+    assert_f64_near("E1 = SUM(B:B)", wb.sheets[0].get_f64(0, 4), 200.0);
+    assert_f64_near("F1 = SUM(C:C)", wb.sheets[0].get_f64(0, 5), 3000.0);
+    assert_f64_near("D2 = SUM($A:A)", wb.sheets[0].get_f64(1, 3), 10.0);
+    assert_f64_near("E2 = SUM($A:B)", wb.sheets[0].get_f64(1, 4), 210.0);
+    assert_f64_near("F2 = SUM($A:C)", wb.sheets[0].get_f64(1, 5), 3210.0);
+
+    // Dependency graph must register B6 -> E1, E2, F2 and C6 -> F1, F2 (NOT just D1/D2)!
+    let deps = crate::formula::deps::Deps::build(&wb);
+    let b_closure = deps.edit_closure(&[(0, 5, 1)]);
+    assert!(b_closure.contains(&(0, 0, 4)), "E1=SUM(B:B) must depend on B6");
+    assert!(!b_closure.contains(&(0, 0, 3)), "D1=SUM(A:A) must not depend on B6");
+    let c_closure = deps.edit_closure(&[(0, 5, 2)]);
+    assert!(c_closure.contains(&(0, 0, 5)), "F1=SUM(C:C) must depend on C6");
+    assert!(!c_closure.contains(&(0, 0, 4)), "E1=SUM(B:B) must not depend on C6");
+}
+
+#[test]
+fn review_fix4_xlsx_fresh_mixed_range_shared_formula_emits_dynamic_meta() {
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, txt("a"));
+        sh.set(1, 0, txt("bb"));
+        sh.set(2, 0, txt("ccc"));
+        sh.set(3, 0, txt("dddd"));
+        // Master at B1 (`dr=0`): `=SUM(LEN($A$1:A1))` (1x1 -> dynamic=false);
+        // Children at B2:B4 (`dr=1..3`): `$A$1:A2..A4` (multi-row -> dynamic=true, needs cm="1" + metadata.xml!).
+        let tpl = Arc::new(SharedFormulaTemplate::compile_normalized("=SUM(LEN($A$1:A1))"));
+        assert!(tpl.has_mixed_range());
+        for r in 0..4u32 {
+            sh.load_shared_formula_template(r, 1, Arc::clone(&tpl), r as i32, 0);
+        }
+    }
+
+    crate::formula::recalc_all(&mut wb);
+    assert_f64_near("B1", wb.sheets[0].get_f64(0, 1), 1.0);
+    assert_f64_near("B2", wb.sheets[0].get_f64(1, 1), 3.0);
+    assert_f64_near("B3", wb.sheets[0].get_f64(2, 1), 6.0);
+    assert_f64_near("B4", wb.sheets[0].get_f64(3, 1), 10.0);
+
+    let out_path = temp_file("mixed_range_dyn", "xlsx");
+    crate::xlsx::save(&out_path, &wb).expect("save mixed-range dynamic xlsx");
+    {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&out_path).unwrap()).unwrap();
+        assert!(
+            z.by_name("xl/metadata.xml").is_ok(),
+            "saved xlsx must include xl/metadata.xml for mixed-range shared children"
+        );
+        let mut sheet_xml = String::new();
+        z.by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut sheet_xml)
+            .unwrap();
+        assert!(
+            sheet_xml.contains(r#"r="B2""#) && sheet_xml.contains(r#"cm="1""#),
+            "B2..B4 must carry cm=\"1\" dynamic metadata: {sheet_xml}"
+        );
+    }
+
+    let mut back = crate::xlsx::load(&out_path).expect("reload mixed-range dynamic xlsx");
+    crate::formula::recalc_all(&mut back);
+    assert_f64_near("reload B1", back.sheets[0].get_f64(0, 1), 1.0);
+    assert_f64_near("reload B2", back.sheets[0].get_f64(1, 1), 3.0);
+    assert_f64_near("reload B3", back.sheets[0].get_f64(2, 1), 6.0);
+    assert_f64_near("reload B4", back.sheets[0].get_f64(3, 1), 10.0);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn review_fix5_lookup_cache_numeric_with_exceptions_sorted_posting_lists() {
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        // Col A (`ValueSlabRepr::NumericWithExceptions`, >= 256 rows so SharedCondColumn builds):
+        // row 0 = `""`, rows 1..=80 & 101..=260 = numbers, rows 81..=100 = blank (20 blanks)
+        sh.set(0, 0, txt(""));
+        for r in 1..=80u32 {
+            sh.set(r, 0, num(r as f64));
+        }
+        for r in 101..=260u32 {
+            sh.set(r, 0, num(r as f64));
+        }
+
+        // Col B (`MixedSlabRepr::NumericWithExceptions`, >= 256 rows):
+        // row 0 = calculated formula cached `""`, row 1 = `""`, rows 2..=80 & 101..=260 = numbers, rows 81..=100 = blank
+        sh.set(
+            0,
+            1,
+            Cell {
+                value: Value::text(""),
+                formula: Some(Arc::from("=IF(1=1,\"\",\"\")")),
+            },
+        );
+        sh.set(1, 1, txt(""));
+        for r in 2..=80u32 {
+            sh.set(r, 1, num(r as f64));
+        }
+        for r in 101..=260u32 {
+            sh.set(r, 1, num(r as f64));
+        }
+
+        // Col C: weights = 1.0 for SUMIFS
+        for r in 0..=260u32 {
+            sh.set(r, 2, num(1.0));
+        }
+        sh.set(0, 4, frm("=COUNTIFS(A1:A261,\"\")"));
+        sh.set(1, 4, frm("=SUMIFS(C1:C261,A1:A261,\"\")"));
+        sh.set(2, 4, frm("=COUNTIFS(B1:B261,\"\")"));
+        sh.set(3, 4, frm("=SUMIFS(C1:C261,B1:B261,\"\")"));
+    }
+
+    // Confirm both slabs are indeed NumericWithExceptions
+    {
+        let p0 = wb.sheets[0].cells.page(0).unwrap();
+        assert!(matches!(
+            p0.cols.get(0).unwrap().as_ref(),
+            ColSlab::Values(vs) if matches!(vs.repr, ValueSlabRepr::NumericWithExceptions(_))
+        ));
+        assert!(matches!(
+            p0.cols.get(1).unwrap().as_ref(),
+            ColSlab::Mixed(cs) if matches!(cs.repr, MixedSlabRepr::NumericWithExceptions(_))
+        ));
+    }
+
+    // Directly inspect CondPage::typed_dict() & CondPage::text_dict() posting list sort order!
+    let cache = crate::formula::lookup_cache::SharedLookup::default();
+    let scope = crate::formula::lookup_cache::LookupEvalScope {
+        trust_formula_caches: true,
+        ..crate::formula::lookup_cache::LookupEvalScope::UNSCOPED
+    };
+    for col in [0i64, 1i64] {
+        let (cond_col, _) = cache
+            .get_or_build_cond_column(&wb.sheets[0], (0, 0, col, 260, col), &scope)
+            .expect("cond column built");
+        for page in &cond_col.pages {
+            for (k, rows) in page.typed_dict() {
+                assert!(
+                    rows.is_sorted(),
+                    "col {col} typed_dict[{k:?}] must be strictly sorted, got {rows:?}"
+                );
+            }
+            for (k, rows) in page.text_dict() {
+                assert!(
+                    rows.is_sorted(),
+                    "col {col} text_dict[{k:?}] must be strictly sorted, got {rows:?}"
+                );
+            }
+        }
+    }
+
+    // End-to-end COUNTIFS/SUMIFS before & after an incremental edit on row 50 -> `""`
+    crate::formula::recalc_all(&mut wb);
+    // Col A: row 0 ("") + rows 81..=100 (20 blanks) = 21
+    assert_f64_near("COUNTIFS A before", wb.sheets[0].get_f64(0, 4), 21.0);
+    assert_f64_near("SUMIFS A before", wb.sheets[0].get_f64(1, 4), 21.0);
+    // Col B: row 0 (=IF(1=1,"","") -> "") + row 1 ("") + rows 81..=100 (20 blanks) = 22
+    assert_f64_near("COUNTIFS B before", wb.sheets[0].get_f64(2, 4), 22.0);
+    assert_f64_near("SUMIFS B before", wb.sheets[0].get_f64(3, 4), 22.0);
+
+    wb.sheets[0].set(50, 0, txt(""));
+    wb.sheets[0].set(50, 1, txt(""));
+    crate::formula::recalc_all(&mut wb);
+    assert_f64_near("COUNTIFS A after", wb.sheets[0].get_f64(0, 4), 22.0);
+    assert_f64_near("SUMIFS A after", wb.sheets[0].get_f64(1, 4), 22.0);
+    assert_f64_near("COUNTIFS B after", wb.sheets[0].get_f64(2, 4), 23.0);
+    assert_f64_near("SUMIFS B after", wb.sheets[0].get_f64(3, 4), 23.0);
+}
+
+#[test]
+fn review_fix6_shared_slab_agg_summary_first_error_row_order() {
+    use crate::formula::ErrKind;
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        let tpl = Arc::new(SharedFormulaTemplate::compile_normalized("=C1+1"));
+        // Fill full 256-row SharedFormulaSlab in Col A:
+        // rows 1..=255 in shared run with row 50 cached as #VALUE!; row 0 is an override cached as #DIV/0!
+        for r in 0..256u32 {
+            let v = if r == 50 {
+                Value::Error(ErrKind::Value)
+            } else {
+                Value::Number(r as f64)
+            };
+            sh.set_loaded_shared_formula(r, 0, v, Arc::clone(&tpl), r as i32, 0);
+        }
+        sh.set(
+            0,
+            0,
+            Cell {
+                value: Value::Error(ErrKind::Div0),
+                formula: Some(Arc::from("=1/0")),
+            },
+        );
+        // Seed inputs in Col C so recalc produces #VALUE! at row 50 and numbers elsewhere
+        for r in 1..256u32 {
+            if r == 50 {
+                sh.set(r, 2, txt("bad"));
+            } else {
+                sh.set(r, 2, num(r as f64));
+            }
+        }
+        sh.set(0, 4, frm("=SUM(A1:A256)"));
+        sh.set(1, 4, frm("=AVERAGE(A1:A256)"));
+        sh.set(2, 4, frm("=MIN(A1:A256)"));
+        sh.set(3, 4, frm("=MAX(A1:A256)"));
+    }
+
+    // Confirm Col A page 0 is SharedFormulaSlab AND its agg_summary reports row 0 (#DIV/0!), NOT row 50 (#VALUE!)!
+    match wb.sheets[0].cells.page(0).unwrap().cols.get(0).unwrap().as_ref() {
+        ColSlab::Mixed(cs) => {
+            assert!(matches!(cs.repr, MixedSlabRepr::Shared(_)));
+            let agg = cs.agg_summary().expect("agg_summary");
+            assert_eq!(agg.first_err, Some((0, ErrKind::Div0)));
+        }
+        other => panic!("expected Shared MixedSlab, got {other:?}"),
+    }
+
+    crate::formula::recalc_all(&mut wb);
+    for (r, label) in [(0, "SUM"), (1, "AVERAGE"), (2, "MIN"), (3, "MAX")] {
+        assert_eq!(
+            wb.sheets[0].value_ref(r, 4).as_ref(),
+            &Value::Error(ErrKind::Div0),
+            "{label}(A1:A256) must report row-0 #DIV/0!, not row-50 #VALUE!"
+        );
+    }
+}
+
+#[test]
+fn review_fix7_and_8_array_prefix_left_error_precedence_and_mar_range_qual() {
+    use crate::formula::ErrKind;
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        // Col A (`ValueSlabRepr::NumericWithExceptions`): A1=#DIV/0!, A2:A100=numbers
+        sh.set(
+            0,
+            0,
+            Cell {
+                value: Value::Error(ErrKind::Div0),
+                formula: None,
+            },
+        );
+        for r in 1..100u32 {
+            sh.set(r, 0, num(r as f64));
+        }
+
+        // Col B (`MixedSlabRepr::NumericWithExceptions`): B1=`=1/0`, B2:B100=numbers
+        sh.set(0, 1, frm("=1/0"));
+        for r in 1..100u32 {
+            sh.set(r, 1, num(r as f64));
+        }
+
+        // C1 = #VALUE!
+        sh.set(
+            0,
+            2,
+            Cell {
+                value: Value::Error(ErrKind::Value),
+                formula: None,
+            },
+        );
+
+        sh.set(0, 4, frm("=SUM(--(A1:A100=C1))"));
+        sh.set(1, 4, frm("=SUM(--(B1:B100=C1))"));
+        sh.set(2, 4, frm("=SUM(--(A2:A100=C1))"));
+        sh.set(3, 4, frm("=SUM(--(B2:B100=C1))"));
+    }
+
+    {
+        let p0 = wb.sheets[0].cells.page(0).unwrap();
+        assert!(matches!(
+            p0.cols.get(0).unwrap().as_ref(),
+            ColSlab::Values(vs) if matches!(vs.repr, ValueSlabRepr::NumericWithExceptions(_))
+        ));
+        assert!(matches!(
+            p0.cols.get(1).unwrap().as_ref(),
+            ColSlab::Mixed(cs) if matches!(cs.repr, MixedSlabRepr::NumericWithExceptions(_))
+        ));
+    }
+
+    crate::formula::recalc_all(&mut wb);
+    assert_eq!(
+        wb.sheets[0].value_ref(0, 4).as_ref(),
+        &Value::Error(ErrKind::Div0),
+        "Value NumericWithExceptions must preserve left-operand #DIV/0! over RHS #VALUE!"
+    );
+    assert_eq!(
+        wb.sheets[0].value_ref(1, 4).as_ref(),
+        &Value::Error(ErrKind::Div0),
+        "Mixed NumericWithExceptions must preserve left-operand #DIV/0! over RHS #VALUE!"
+    );
+    assert_eq!(
+        wb.sheets[0].value_ref(2, 4).as_ref(),
+        &Value::Error(ErrKind::Value),
+        "Value NumericWithExceptions without error in slice should propagate RHS #VALUE!"
+    );
+    assert_eq!(
+        wb.sheets[0].value_ref(3, 4).as_ref(),
+        &Value::Error(ErrKind::Value),
+        "Mixed NumericWithExceptions without error in slice should propagate RHS #VALUE!"
+    );
+
+    // Fix #8: `=SUM(Mar!B2:Mar!C3)` must NOT misclassify `B2:Mar!` as a 3D qualifier
+    // and must match `refs::translate` oracle!
+    let tpl = SharedFormulaTemplate::compile_normalized("=SUM(Mar!B2:Mar!C3)");
+    let mut rendered = String::new();
+    tpl.render_into(2, 0, &mut rendered);
+    let oracle = crate::refs::translate("=SUM(Mar!B2:Mar!C3)", 2, 0, "Sheet1");
+    assert_eq!(rendered, oracle);
+    assert!(
+        !tpl.has_3d_qual(),
+        "Mar!B2:Mar!C3 must not set has_3d_qual (B2:Mar! is not a 3D sheet span)"
+    );
+}

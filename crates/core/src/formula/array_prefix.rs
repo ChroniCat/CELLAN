@@ -1148,6 +1148,12 @@ impl Calc<'_> {
                 }
                 if let Some(ex) = vs.numeric_with_exceptions() {
                     if matches!(scalar, FValue::Error(_)) {
+                        if ex.exceptions.iter().any(|&(ro, ref v)| {
+                            let r = ro as usize;
+                            r >= s_off && r < e_off && matches!(v, crate::model::Value::Error(_))
+                        }) {
+                            return None;
+                        }
                         return Some(ChunkVal::Scalar(scalar.clone()));
                     }
                     let mut bits = match scalar {
@@ -1261,6 +1267,14 @@ impl Calc<'_> {
                     && let Some(ex) = cs.numeric_with_exceptions()
                 {
                     if matches!(scalar, FValue::Error(_)) {
+                        if ex.exceptions.iter().any(|&(ro, ref cell)| {
+                            let r = ro as usize;
+                            r >= s_off
+                                && r < e_off
+                                && matches!(cell.value, crate::model::Value::Error(_))
+                        }) {
+                            return None;
+                        }
                         return Some(ChunkVal::Scalar(scalar.clone()));
                     }
                     let mut bits = match scalar {

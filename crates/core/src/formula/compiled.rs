@@ -1406,7 +1406,9 @@ fn resolve_compiled_ref(formula: crate::store::FormulaRef<'_>, row: u32, col: u3
         crate::store::FormulaRef::Shared { template, dr, dc } => {
             let dr64 = i64::from(dr);
             let dc64 = i64::from(dc);
-            if template.in_bounds(dr64, dc64) {
+            // `parse_body` expands whole-column refs (`A:A`) to absolute `$A$1:$A$1048576`, so
+            // horizontal shared offsets (`dc != 0`) on relative `ColRange` slots must render first.
+            if (dc == 0 || !template.has_relative_col_range()) && template.in_bounds(dr64, dc64) {
                 let master = template.master_arc();
                 let entry = SHARED_TPL_CACHE
                     .with_borrow(|c| c.get(master))

@@ -4030,7 +4030,7 @@ impl SlabAgg {
             Value::Number(n) => self.push_number(*n),
             Value::Error(e) => {
                 self.non_empty += 1;
-                if self.first_err.is_none() {
+                if self.first_err.is_none_or(|(prev, _)| (ro as u16) < prev) {
                     self.first_err = Some((ro as u16, *e));
                 }
             }
@@ -8982,10 +8982,26 @@ impl MixedSlab {
                                     }
                                 }
                             }
-                            run.template = Arc::new(
-                                crate::refs::SharedFormulaTemplate::compile_normalized(&new_f),
-                            );
+                            let new_tpl =
+                                crate::refs::SharedFormulaTemplate::compile_normalized(&new_f);
                             changed = true;
+                            if new_tpl.static_arc().is_some() {
+                                run.template = Arc::new(new_tpl);
+                                kept_runs.push(run);
+                            } else {
+                                // `new_f` introduced relative refs; keeping `run.dr0`/`run.dc` would
+                                // erroneously shift rows, so materialize each row identically as `new_f`.
+                                for w in 0..4 {
+                                    let mut bits = run.mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros();
+                                        bits &= bits - 1;
+                                        let ro = w as u32 * 64 + tz;
+                                        moved_overrides.push((ro as u8, Arc::clone(&new_f)));
+                                    }
+                                }
+                            }
+                            continue;
                         }
                         kept_runs.push(run);
                         continue;
@@ -9026,16 +9042,6 @@ impl MixedSlab {
                     }
                 }
                 sh.runs = kept_runs;
-                for (ro, new_f) in moved_overrides {
-                    let val = sh.values.remove(u32::from(ro));
-                    sh.insert_override(
-                        u32::from(ro),
-                        Cell {
-                            value: val,
-                            formula: Some(new_f),
-                        },
-                    );
-                }
                 for (ro, cell) in &mut sh.overrides {
                     let Some(old) = cell.formula.as_deref() else {
                         continue;
@@ -9053,6 +9059,16 @@ impl MixedSlab {
                         }
                         changed = true;
                     }
+                }
+                for (ro, new_f) in moved_overrides {
+                    let val = sh.values.remove(u32::from(ro));
+                    sh.insert_override(
+                        u32::from(ro),
+                        Cell {
+                            value: val,
+                            formula: Some(new_f),
+                        },
+                    );
                 }
                 if changed {
                     sh.coalesce_runs();

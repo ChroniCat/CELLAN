@@ -4193,8 +4193,8 @@ impl<'a> Calc<'a> {
                 continue;
             }
             if cs
-                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                    if cell.formula.is_some() {
+                .try_for_each_view_in(p.start, p.end, |ro, view| {
+                    if view.has_formula() {
                         let abs_row = p.page * crate::store::PAGE_ROWS + ro as u32;
                         let k = (si, abs_row, col);
                         if self.has_memo(k) {
@@ -4204,7 +4204,7 @@ impl<'a> Calc<'a> {
                             return Ok(());
                         }
                         let out_of_scope_valid = self.outside_scope(k)
-                            && !callable_cache_candidate(&cell.value);
+                            && !callable_cache_candidate(view.value().as_ref());
                         if !out_of_scope_valid {
                             return Err(());
                         }
@@ -10686,12 +10686,13 @@ impl<'a> Calc<'a> {
                     && cs.has_formula_in(p.start, p.end)
                 {
                     if cs
-                        .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                            if cell.formula.is_some() {
+                        .try_for_each_view_in(p.start, p.end, |ro, view| {
+                            if view.has_formula() {
                                 let k = (si2, p.page * crate::store::PAGE_ROWS + ro as u32, col);
                                 if !self.has_memo(k)
                                     && !self.parallel_values.is_some_and(|pv| pv.is_ready(k))
-                                    && !(self.outside_scope(k) && !callable_cache_candidate(&cell.value))
+                                    && !(self.outside_scope(k)
+                                        && !callable_cache_candidate(view.value().as_ref()))
                                 {
                                     return Err(());
                                 }
@@ -12244,12 +12245,13 @@ impl<'a> Calc<'a> {
             }
             let base = p.page * crate::store::PAGE_ROWS;
             if cs
-                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                    if cell.formula.is_some() {
+                .try_for_each_view_in(p.start, p.end, |ro, view| {
+                    if view.has_formula() {
                         let k = (si, base + ro as u32, col as u32);
                         let ok = self.has_memo(k)
                             || self.parallel_values.is_some_and(|pv| pv.is_ready(k))
-                            || (self.outside_scope(k) && !callable_cache_candidate(&cell.value));
+                            || (self.outside_scope(k)
+                                && !callable_cache_candidate(view.value().as_ref()));
                         if !ok {
                             return Err(());
                         }
@@ -20256,7 +20258,7 @@ fn spill_edit_seeds<'a>(
             let single_scalar = (anchor.row, anchor.col) == (r1, c1)
                 && (r1, c1) == (r2, c2)
                 && !sheet.spill_shapes.contains_key(&anchor)
-                && sheet.formula_of(r1, c1).is_some();
+                && sheet.formula_ref_of(r1, c1).is_some();
             if single_scalar {
                 continue;
             }
@@ -20270,7 +20272,7 @@ fn spill_edit_seeds<'a>(
         }
         for (&anchor, &(rows, cols)) in &sheet.spill_shapes {
             let key = (si, anchor.row, anchor.col);
-            if sheet.formula_of(anchor.row, anchor.col).is_none() {
+            if sheet.formula_ref_of(anchor.row, anchor.col).is_none() {
                 return None;
             }
             let hits = |height: u32, width: u32| {
