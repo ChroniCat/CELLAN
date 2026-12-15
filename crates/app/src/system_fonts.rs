@@ -252,7 +252,8 @@ impl UiCjkFonts {
 }
 
 static UI_CJK_FONTS: OnceLock<UiCjkFonts> = OnceLock::new();
-static UI_CJK_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UI_CJK_PUBLISHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static LOADED_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DEFAULT_PRELOAD_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -301,7 +302,6 @@ pub(crate) fn request_ui_cjk_async(ctx: &egui::Context) {
         return;
     }
     ctx.data_mut(|d| d.insert_temp(req_id, true));
-    UI_CJK_STARTED.store(true, std::sync::atomic::Ordering::Release);
     let _ = async_loader().send(LoaderMsg::LoadUiCjk(ctx.clone()));
 }
 
@@ -1000,12 +1000,30 @@ pub(super) fn async_loader() -> &'static std::sync::mpsc::Sender<LoaderMsg> {
                             if !cjk_faces.is_empty() {
                                 prewarm_font_faces(&cjk_faces);
                             }
-                            LOADED_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                            READY_TO_INSTALL.store(true, std::sync::atomic::Ordering::Release);
                         }
                         built
                     });
                     if loaded.has_any() {
+                        // 必须在 `UI_CJK_FONTS.get_or_init` 返回（`OnceLock` 对全线程发布可见）
+                        // 之后再递增 `LOADED_VERSION` 与置 `READY_TO_INSTALL`，防止 UI 线程
+                        // 抢先读到新版本号却看到 `ui_cjk_cached() == None` 导致永久丢失热切换；
+                        // 同时以一次性 `UI_CJK_PUBLISHED` 覆盖并发 `load_ui_cjk_sync()` 抢先初始化场景。
+                        if UI_CJK_PUBLISHED
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            let cjk_faces = loaded.prewarm_faces();
+                            if !cjk_faces.is_empty() {
+                                prewarm_font_faces(&cjk_faces);
+                            }
+                            LOADED_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            READY_TO_INSTALL.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         for wake in ui_cjk_wakes {
                             wake.request_repaint();
                         }
@@ -1677,33 +1695,100 @@ mod tests {
 
     #[test]
     fn async_ui_cjk_request_populates_cache_and_notifies_waiters() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let _env = crate::test_env::TestEnv::new("ui-cjk-async-state");
         let ctx = egui::Context::default();
         let initial_ver = loaded_version();
+        let was_cached_before = ui_cjk_cached().is_some();
         let mut defs = crate::font_defs();
         crate::install_ui_system_fonts_with_cjk(&mut defs, None);
         let _ = install_if_changed_at_version(&ctx, defs, Some(initial_ver));
+
+        let repainted = Arc::new(AtomicBool::new(false));
+        let saw_cached_on_wake = Arc::new(AtomicBool::new(false));
+        {
+            let repainted = repainted.clone();
+            let saw_cached_on_wake = saw_cached_on_wake.clone();
+            ctx.set_request_repaint_callback(move |_info| {
+                if ui_cjk_cached().is_some() {
+                    saw_cached_on_wake.store(true, Ordering::Release);
+                }
+                repainted.store(true, Ordering::Release);
+            });
+        }
 
         // 无论本进程前序测试是否已加载过 UI CJK，request_ui_cjk_async 均应幂等且最终就绪。
         request_ui_cjk_async(&ctx);
         request_ui_cjk_async(&ctx);
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while ui_cjk_cached().is_none() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let cached = ui_cjk_cached().expect("后台线程应在超时前完成 UI CJK 字体映射");
-        assert!(cached.has_any(), "Windows 环境应至少映射成功一种 UI CJK/衬线系统字体");
-
-        // 若本测试触发了首次加载，版本必须推进并让 take_ready_for(&ctx) 感知就绪。
-        if loaded_version() > initial_ver {
+        if !was_cached_before {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while (!UI_CJK_PUBLISHED.load(Ordering::Acquire) || !repainted.load(Ordering::Acquire))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                UI_CJK_PUBLISHED.load(Ordering::Acquire),
+                "后台线程应在超时前完成 UI CJK 发布"
+            );
+            assert!(
+                repainted.load(Ordering::Acquire),
+                "后台加载 UI CJK 完成后必须触发 ctx.request_repaint() 回调"
+            );
+            assert!(
+                saw_cached_on_wake.load(Ordering::Acquire),
+                "触发 request_repaint 回调时 ui_cjk_cached() 必须已可见（防止发布顺序竞态）"
+            );
+            assert!(
+                loaded_version() > initial_ver,
+                "首次发布 UI CJK 后 LOADED_VERSION 必须递增"
+            );
             assert!(
                 take_ready_for(&ctx),
                 "后台加载 UI CJK 完成后，当前 Context 的 take_ready_for 必须返回 true"
             );
         }
+
+        // 无论前序并行测试是否已初始化 OnceLock，独立 waiter 经 LoadUiCjk 均必触发发布与重绘唤醒。
+        let waiter_ctx = egui::Context::default();
+        let waiter_repainted = Arc::new(AtomicBool::new(false));
+        let waiter_saw_cached = Arc::new(AtomicBool::new(false));
+        {
+            let waiter_repainted = waiter_repainted.clone();
+            let waiter_saw_cached = waiter_saw_cached.clone();
+            waiter_ctx.set_request_repaint_callback(move |_info| {
+                if ui_cjk_cached().is_some() {
+                    waiter_saw_cached.store(true, Ordering::Release);
+                }
+                waiter_repainted.store(true, Ordering::Release);
+            });
+        }
+        let _ = async_loader().send(LoaderMsg::LoadUiCjk(waiter_ctx.clone()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!UI_CJK_PUBLISHED.load(Ordering::Acquire)
+            || !waiter_repainted.load(Ordering::Acquire))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let cached = ui_cjk_cached().expect("后台线程应在超时前完成 UI CJK 字体映射");
+        assert!(cached.has_any(), "Windows 环境应至少映射成功一种 UI CJK/衬线系统字体");
+        assert!(UI_CJK_PUBLISHED.load(Ordering::Acquire));
+        assert!(
+            waiter_repainted.load(Ordering::Acquire),
+            "LoadUiCjk 完成后必须通过 request_repaint 回调唤醒等待 Context"
+        );
+        assert!(
+            waiter_saw_cached.load(Ordering::Acquire),
+            "waiter 收到 request_repaint 回调时 ui_cjk_cached() 必须已发布可见"
+        );
+
         // 同步热更新到最新定义后，在无其他并发后台字体完成的前提下 take_ready_for 不应再误报。
         let synced_ver = loaded_version();
+        assert!(synced_ver > 0, "UI CJK 发布后 LOADED_VERSION 必须大于 0");
         let mut defs2 = crate::font_defs();
         crate::install_ui_system_fonts_with_cjk(&mut defs2, Some(cached));
         let _ = install_if_changed_at_version(&ctx, defs2, Some(synced_ver));
