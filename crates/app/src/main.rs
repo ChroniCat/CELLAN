@@ -5997,6 +5997,31 @@ impl SheetApp {
                 }
             }
         };
+        // 前置快速检查：以 O(pages) 探测源列实际非空行跨度；每一非空行至少输出 1 列，
+        // 避免对稀疏大选区误拒，同时在拆分任何行前立即拦截超 20 万格的满列选区。
+        let Some((min_row, max_row)) = sheetcore::data_tools::split_column_non_empty_bounds(
+            self.wb.sheet(self.sheet_idx),
+            r1,
+            c1,
+            r2,
+        ) else {
+            self.status = "选区内没有可分列的数据".into();
+            return;
+        };
+        let (dst_r0, dst_c0) = destination.unwrap_or((r1, c1));
+        let pre_dst_r1 = dst_r0.saturating_add(min_row - r1).min(1_048_575);
+        let pre_dst_r2 = dst_r0.saturating_add(max_row - r1).min(1_048_575);
+        let pre_dst_c2 = if destination.is_none() {
+            dst_c0.max(c2).min(16_383)
+        } else {
+            dst_c0.min(16_383)
+        };
+        let min_expanded_cells = (u64::from(pre_dst_r2.saturating_sub(pre_dst_r1)) + 1)
+            .saturating_mul(u64::from(pre_dst_c2.saturating_sub(dst_c0)) + 1);
+        if min_expanded_cells > sheetcore::data_tools::MAX_SPLIT_OUTPUT_CELLS {
+            self.status = "分列展开后超过 20 万格，请分批处理".into();
+            return;
+        }
         let extra_delims: Vec<char> = dlg.extra_delims.chars().collect();
         let opts = sheetcore::data_tools::SplitOpts {
             delim: dlg.delim.chars().next().unwrap_or(','),
@@ -6009,23 +6034,27 @@ impl SheetApp {
             fixed_widths: fixed,
             col_modes: parse_col_modes(&dlg.col_modes),
         };
-        let dry = sheetcore::data_tools::text_to_columns_ex(
-            self.wb.sheet_mut(self.sheet_idx),
+        // 单次流式规划：超限立即中止，未超限直接复用已拆结果（消除 dry_run + apply 重复拆分两遍）
+        let plan = match sheetcore::data_tools::plan_text_to_columns(
+            self.wb.sheet(self.sheet_idx),
             (r1, c1, r2, c2),
             &opts,
-            true,
-        );
+            Some(sheetcore::data_tools::MAX_SPLIT_OUTPUT_CELLS),
+        ) {
+            Ok(plan) => plan,
+            Err(_) => {
+                self.status = "分列展开后超过 20 万格，请分批处理".into();
+                return;
+            }
+        };
+        let Some((dst_r1, dst_c1, dst_r2, dst_c2)) = plan.expanded_rect() else {
+            self.status = "选区内没有可分列的数据".into();
+            return;
+        };
         // 分列会向右写出 width 列：权限门禁和撤销都必须覆盖选区与目标展开后的区域
-        let (dst_r1, dst_c1) = destination.unwrap_or((r1, c1));
-        let dst_r2 = (dst_r1 + (r2 - r1)).min(1_048_575);
-        let expanded_c2 = dst_c1 + dry.width.max(1) as u32 - 1;
-        let dst_c2 = if destination.is_none() {
-            expanded_c2.max(c2)
-        } else {
-            expanded_c2
-        }
-        .min(16_383);
-        if (dst_r2 - dst_r1 + 1) as u64 * (dst_c2 - dst_c1 + 1) as u64 > 200_000 {
+        if (dst_r2 - dst_r1 + 1) as u64 * (dst_c2 - dst_c1 + 1) as u64
+            > sheetcore::data_tools::MAX_SPLIT_OUTPUT_CELLS
+        {
             self.status = "分列展开后超过 20 万格，请分批处理".into();
             return;
         }
@@ -6037,21 +6066,19 @@ impl SheetApp {
         if !self.write_preflight(&keys, "分列") {
             return;
         }
-        if dry.overwritten > 0 && self.dialogs.data.split_confirm != Some((self.doc_gen, dry.overwritten)) {
-            self.dialogs.data.split_confirm = Some((self.doc_gen, dry.overwritten));
+        let overwritten = plan.preview.overwritten;
+        if overwritten > 0 && self.dialogs.data.split_confirm != Some((self.doc_gen, overwritten)) {
+            self.dialogs.data.split_confirm = Some((self.doc_gen, overwritten));
             self.status = format!(
                 "分列会覆盖右侧 {} 个非空单元格，再点一次「执行」确认",
-                dry.overwritten
+                overwritten
             );
             return;
         }
         self.dialogs.data.split_confirm = None;
         let txn = self.txn_begin(&keys);
-        let report = sheetcore::data_tools::text_to_columns_ex(
+        let report = plan.apply(
             self.wb.sheet_mut(self.sheet_idx),
-            (r1, c1, r2, c2),
-            &opts,
-            false,
         );
         let n = report.width;
         if !report.date_cells.is_empty() {
