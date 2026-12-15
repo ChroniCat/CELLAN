@@ -30,6 +30,10 @@ fn cell_has_cached_scalar(
                     && !super::callable_cache_candidate(&cell.value)
             }
         }
+        Some(crate::store::CellView::Shared { value, .. }) => {
+            scope.is_some_and(|s| !s.contains(&(sheet, r, c)))
+                && !super::callable_cache_candidate(value.to_cow().as_ref())
+        }
     }
 }
 
@@ -66,6 +70,12 @@ fn literal(
                         crate::Value::Number(value) => Some(value),
                         _ => None,
                     }
+                }
+                crate::store::CellView::Shared { value, .. } => {
+                    if !scope.is_some_and(|s| !s.contains(&(sheet, r, c))) {
+                        return None;
+                    }
+                    value.as_f64()
                 }
                 _ => None,
             }
@@ -229,8 +239,8 @@ fn evaluate_cell<'a>(
     (sheet, row, col): CellKey,
     worker: &mut Option<Calc<'a>>,
 ) -> Option<FValue> {
-    let formula_arc = wb.sheet(sheet).formula_arc_of(row, col)?;
-    super::compiled::with_eval_arc(formula_arc, row, col, |node, dr, dc, kind| match kind {
+    let formula_ref = wb.sheet(sheet).formula_ref_of(row, col)?;
+    super::compiled::with_eval_ref(formula_ref, row, col, |node, dr, dc, kind| match kind {
         super::compiled::ScalarKind::SameSheet => {
             super::compiled::eval_projected_scalar(node, dr, dc, &mut |_, r, c| {
                 match wb.sheet(sheet).get_view(r, c) {
@@ -245,6 +255,18 @@ fn evaluate_cell<'a>(
                             None
                         } else {
                             Some(super::to_fvalue(&cell.value))
+                        }
+                    }
+                    Some(crate::store::CellView::Shared { value, .. }) => {
+                        if !scope.is_some_and(|s| !s.contains(&(sheet, r, c))) {
+                            None
+                        } else {
+                            let v = value.to_cow();
+                            if super::callable_cache_candidate(v.as_ref()) {
+                                None
+                            } else {
+                                Some(super::to_fvalue(v.as_ref()))
+                            }
                         }
                     }
                 }
@@ -274,6 +296,18 @@ fn evaluate_cell<'a>(
                             None
                         } else {
                             Some(super::to_fvalue(&cell.value))
+                        }
+                    }
+                    Some(crate::store::CellView::Shared { value, .. }) => {
+                        if !scope.is_some_and(|s| !s.contains(&(target_si, r, c))) {
+                            None
+                        } else {
+                            let v = value.to_cow();
+                            if super::callable_cache_candidate(v.as_ref()) {
+                                None
+                            } else {
+                                Some(super::to_fvalue(v.as_ref()))
+                            }
                         }
                     }
                 }

@@ -1941,6 +1941,16 @@ pub(super) struct Loaded {
     pub non_canonical_xfs: crate::store::CellStyles,
 }
 
+pub(super) enum ParsedCell {
+    Plain(Cell),
+    Shared {
+        value: Value,
+        template: Arc<crate::refs::SharedFormulaTemplate>,
+        dr: i32,
+        dc: i32,
+    },
+}
+
 #[derive(Clone)]
 pub(super) struct MasterSpec {
     pub(super) pos: (u32, u32),
@@ -2069,9 +2079,10 @@ fn cell(
     typ: &str,
     dynamic: bool,
     mut text_interner: Option<&mut stream::FastTextInterner<'_>>,
-) -> Result<Cell> {
+) -> Result<ParsedCell> {
     let mut value = Value::Empty;
     let mut formula = None;
+    let mut shared_tpl: Option<(Arc<crate::refs::SharedFormulaTemplate>, i32, i32)> = None;
     let mut saw_formula = false;
     let mut saw_cached_value = false;
     let mut invalid_scalar = None;
@@ -2161,6 +2172,7 @@ fn cell(
                                         "共享公式主单元格无效"
                                     );
                                     let spec = MasterSpec::new(pos, rect, &f);
+                                    let tpl = Arc::clone(&spec.template);
                                     if let Some(global) = shared_masters {
                                         global.write().unwrap().map.entry(si).or_insert_with(|| spec.clone());
                                     }
@@ -2168,27 +2180,41 @@ fn cell(
                                         formulas.masters.insert(si, spec).is_none(),
                                         "共享公式序号重复"
                                     );
+                                    shared_tpl = Some((tpl, 0, 0));
+                                    continue;
                                 } else {
                                     if let Some(master_entry) = formulas
                                         .masters
                                         .get(&si)
                                         .or_else(|| formulas.cached_masters.get(&si))
                                     {
-                                        formula = Some(translate_shared_child(
-                                            master_entry,
-                                            pos,
-                                            &dst.sheet.name,
-                                        )?);
+                                        let rect = master_entry.rect;
+                                        ensure!(
+                                            (rect.0..=rect.2).contains(&pos.0)
+                                                && (rect.1..=rect.3).contains(&pos.1),
+                                            "共享公式子单元格在声明范围外"
+                                        );
+                                        shared_tpl = Some((
+                                            Arc::clone(&master_entry.template),
+                                            pos.0 as i32 - master_entry.pos.0 as i32,
+                                            pos.1 as i32 - master_entry.pos.1 as i32,
+                                        ));
                                         continue;
                                     }
                                     if let Some(global) = shared_masters {
                                         let found = global.read().unwrap().map.get(&si).cloned();
                                         if let Some(master_entry) = found {
-                                            formula = Some(translate_shared_child(
-                                                &master_entry,
-                                                pos,
-                                                &dst.sheet.name,
-                                            )?);
+                                            let rect = master_entry.rect;
+                                            ensure!(
+                                                (rect.0..=rect.2).contains(&pos.0)
+                                                    && (rect.1..=rect.3).contains(&pos.1),
+                                                "共享公式子单元格在声明范围外"
+                                            );
+                                            shared_tpl = Some((
+                                                Arc::clone(&master_entry.template),
+                                                pos.0 as i32 - master_entry.pos.0 as i32,
+                                                pos.1 as i32 - master_entry.pos.1 as i32,
+                                            ));
                                             formulas.cached_masters.insert(si, master_entry);
                                             continue;
                                         }
@@ -2271,7 +2297,16 @@ fn cell(
         }
         dst.full_calc_on_load |= !saw_cached_value || value.is_empty();
     }
-    Ok(Cell { value, formula })
+    if let Some((template, dr, dc)) = shared_tpl {
+        Ok(ParsedCell::Shared {
+            value,
+            template,
+            dr,
+            dc,
+        })
+    } else {
+        Ok(ParsedCell::Plain(Cell { value, formula }))
+    }
 }
 
 #[cfg(test)]
@@ -2311,7 +2346,7 @@ fn parse_with_interner(
     Ok(shell)
 }
 
-type RowCells = Vec<((u32, u32), Cell)>;
+type RowCells = Vec<((u32, u32), ParsedCell)>;
 type RowStyles = Vec<(CellRef, u16)>;
 
 #[allow(clippy::too_many_arguments)]
@@ -2506,7 +2541,7 @@ fn parse_section(
                             }
                         }
                         if !empty {
-                            let mut cell = cell(
+                            let mut parsed = cell(
                                 &mut r,
                                 dst,
                                 table,
@@ -2518,13 +2553,42 @@ fn parse_section(
                                 text_interner.as_deref_mut(),
                             )?;
                             if typ == "e" && let Some(kind) = vm.and_then(|v| table.rich_errors.get(&v)) {
-                                cell.value = Value::Error(*kind);
+                                match &mut parsed {
+                                    ParsedCell::Plain(c) => c.value = Value::Error(*kind),
+                                    ParsedCell::Shared { value, .. } => *value = Value::Error(*kind),
+                                }
                             }
-                            if !cell.is_blank() {
-                                if let Some((ref mut cells, _)) = batch_out {
-                                    cells.push((here, cell));
-                                } else {
-                                    dst.sheet.set(here.0, here.1, cell);
+                            match parsed {
+                                ParsedCell::Plain(cell) => {
+                                    if !cell.is_blank() {
+                                        if let Some((ref mut cells, _)) = batch_out {
+                                            cells.push((here, ParsedCell::Plain(cell)));
+                                        } else {
+                                            dst.sheet.set(here.0, here.1, cell);
+                                        }
+                                    }
+                                }
+                                ParsedCell::Shared {
+                                    value,
+                                    template,
+                                    dr,
+                                    dc,
+                                } => {
+                                    if let Some((ref mut cells, _)) = batch_out {
+                                        cells.push((
+                                            here,
+                                            ParsedCell::Shared {
+                                                value,
+                                                template,
+                                                dr,
+                                                dc,
+                                            },
+                                        ));
+                                    } else {
+                                        dst.sheet.set_loaded_shared_formula(
+                                            here.0, here.1, value, template, dr, dc,
+                                        );
+                                    }
                                 }
                             }
                             depth -= 1;
@@ -2570,53 +2634,20 @@ fn expand_shared(dst: &mut Loaded, f: Formulas) -> Result<()> {
     if f.children.is_empty() {
         return Ok(());
     }
-    if f.children.len() >= 2_048 {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8)
-            .min(f.children.len() / 1_024);
-        if workers >= 2 {
-            let chunk_size = f.children.len().div_ceil(workers);
-            let masters = &f.masters;
-            let chunks: Vec<&[((u32, u32), u32)]> = f.children.chunks(chunk_size).collect();
-            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<Result<Vec<((u32, u32), Arc<str>)>>>>> =
-                (0..chunks.len()).map(|_| std::sync::Mutex::new(None)).collect();
-            crate::formula::pool::run_parallel(workers.min(chunks.len()), |_| loop {
-                let ci = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&slice) = chunks.get(ci) else {
-                    break;
-                };
-                let res = (|| -> Result<Vec<((u32, u32), Arc<str>)>> {
-                    let mut out = Vec::with_capacity(slice.len());
-                    let mut buf = String::with_capacity(128);
-                    for &((r, c), si) in slice {
-                        let master_entry =
-                            masters.get(&si).context("共享公式缺少主单元格")?;
-                        let formula =
-                            translate_shared_child_with_buf(master_entry, (r, c), &mut buf)?;
-                        out.push(((r, c), formula));
-                    }
-                    Ok(out)
-                })();
-                *slots[ci].lock().unwrap() = Some(res);
-            });
-            let mut expanded = Vec::with_capacity(f.children.len());
-            for slot in slots {
-                expanded.extend(slot.into_inner().unwrap().unwrap()?);
-            }
-            for ((r, c), formula) in expanded {
-                dst.sheet.load_shared_formula(r, c, formula);
-            }
-            return Ok(());
-        }
-    }
-    let mut buf = String::with_capacity(128);
     for ((r, c), si) in f.children {
         let master_entry = f.masters.get(&si).context("共享公式缺少主单元格")?;
-        let formula = translate_shared_child_with_buf(master_entry, (r, c), &mut buf)?;
-        dst.sheet.load_shared_formula(r, c, formula);
+        let rect = master_entry.rect;
+        ensure!(
+            (rect.0..=rect.2).contains(&r) && (rect.1..=rect.3).contains(&c),
+            "共享公式子单元格在声明范围外"
+        );
+        dst.sheet.load_shared_formula_template(
+            r,
+            c,
+            Arc::clone(&master_entry.template),
+            r as i32 - master_entry.pos.0 as i32,
+            c as i32 - master_entry.pos.1 as i32,
+        );
     }
     Ok(())
 }

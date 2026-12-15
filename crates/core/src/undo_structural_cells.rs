@@ -88,17 +88,17 @@ impl FormulaValues {
                     let ro = w * 64 + tz;
                     let row = base + ro as u32;
                     for &(col, cs) in &mixed_cols {
-                        let Some(cell) = cs.get_cell(ro) else {
+                        let Some(view) = cs.get_view(ro) else {
                             continue;
                         };
-                        if cell.formula.is_none() {
+                        if !view.has_formula() {
                             continue;
                         }
                         let i = formula_idx;
                         formula_idx += 1;
                         let key = CellRef::new(row, col);
                         if let Some(run) = others.peek().filter(|r| r.first <= i) {
-                            if cell.value != run.value {
+                            if view.value().as_ref() != &run.value {
                                 changes.push((key, run.value.clone()));
                             }
                             if i + 1 == run.end {
@@ -106,7 +106,7 @@ impl FormulaValues {
                             }
                         } else {
                             let n = *numbers.next()?;
-                            if !matches!(cell.value, Value::Number(v) if v.to_bits() == n.to_bits()) {
+                            if !matches!(view.as_f64(), Some(v) if v.to_bits() == n.to_bits()) {
                                 changes.push((key, Value::Number(n)));
                             }
                         }
@@ -282,6 +282,11 @@ fn hash_slab_view(hash: &mut FastHash128, r_off: u16, view: crate::store::CellVi
                 hash_slab_value(hash, r_off, &cell.value);
             }
         }
+        crate::store::CellView::Shared { formula, .. } => {
+            let f = formula.formula_cow();
+            hash.mix_u64(u64::from(r_off) << 8);
+            hash.write_bytes(f.as_bytes());
+        }
     }
 }
 
@@ -290,21 +295,11 @@ fn compute_slab_digest_unfiltered(slab: &crate::store::ColSlab) -> Option<[u64; 
     let mut any = false;
     match slab {
         crate::store::ColSlab::Numbers(ns) => {
-            for w in 0..4usize {
-                let mut bits = ns.present[w];
-                if bits == 0 {
-                    continue;
-                }
+            ns.for_each_occupied(|r_off, n| {
                 any = true;
-                let base_ro = (w * 64) as u64;
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let r_off = w * 64 + tz;
-                    hash.mix_u64(((base_ro + tz as u64) << 8) | 1);
-                    hash.mix_u64(ns.values[r_off].to_bits());
-                }
-            }
+                hash.mix_u64(((r_off as u64) << 8) | 1);
+                hash.mix_u64(n.to_bits());
+            });
         }
         crate::store::ColSlab::Values(vs) => {
             vs.for_each_occupied(|r_off, v| {
@@ -313,13 +308,9 @@ fn compute_slab_digest_unfiltered(slab: &crate::store::ColSlab) -> Option<[u64; 
             });
         }
         crate::store::ColSlab::Mixed(cs) => {
-            cs.for_each_occupied(|r_off, cell| {
+            cs.for_each_view(|r_off, view| {
                 any = true;
-                hash_slab_view(
-                    &mut hash,
-                    r_off as u16,
-                    crate::store::CellView::Cell(cell),
-                );
+                hash_slab_view(&mut hash, r_off as u16, view);
             });
         }
     }
@@ -550,14 +541,14 @@ fn record_page_slice(
                         let crate::store::ColSlab::Mixed(cs) = slab.as_ref() else {
                             continue;
                         };
-                        let Some(cell) = cs.get_cell(ro as usize) else {
+                        let Some(view) = cs.get_view(ro as usize) else {
                             continue;
                         };
-                        if let Some(f_desired) = cell.formula.as_deref() {
-                            formula_values.push(formula_index, &cell.value);
+                        if let Some(f_desired) = view.formula_cow() {
+                            formula_values.push(formula_index, view.value().as_ref());
                             formula_index += 1;
-                            if crate::refs::rewrite(f_desired, incoming) != f_desired {
-                                exceptions.push((CellRef::new(base + ro, col), cell.clone()));
+                            if crate::refs::rewrite(&f_desired, incoming) != *f_desired {
+                                exceptions.push((CellRef::new(base + ro, col), view.to_cell()));
                             }
                         }
                     }
@@ -601,22 +592,14 @@ fn record_page_slice(
                                     let tz = bits.trailing_zeros();
                                     bits &= bits - 1;
                                     let ro = (w as u32) * 64 + tz;
-                                    let n = ns.values[ro as usize];
+                                    let n = ns.get_present(ro as usize);
                                     let dst_r = (i64::from(base + ro) + d_inv) as u32;
                                     let op = dst_r / crate::store::PAGE_ROWS;
                                     let oro = dst_r % crate::store::PAGE_ROWS;
                                     let oslab = if op == p_lo { oslab_lo } else { oslab_hi };
                                     let matched = match oslab.map(std::sync::Arc::as_ref) {
                                         Some(crate::store::ColSlab::Numbers(ons)) => {
-                                            if ons.contains(oro) {
-                                                if ons.values[oro as usize].to_bits() == n.to_bits() {
-                                                    Some(true)
-                                                } else {
-                                                    Some(false)
-                                                }
-                                            } else {
-                                                None
-                                            }
+                                            ons.get(oro).map(|on| on.to_bits() == n.to_bits())
                                         }
                                         Some(os) => os.get_view(oro).map(|pv| {
                                             !pv.has_formula()

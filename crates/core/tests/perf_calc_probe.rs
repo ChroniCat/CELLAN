@@ -154,8 +154,9 @@ fn find_high_fanout_inputs(wb: &Workbook, deps: &Deps) -> (Option<CellKey>, Opti
     let mut best_formula: Option<(CellKey, usize, String)> = None;
     let mut checked_f = 0usize;
     for (si, sh) in wb.sheets.iter().enumerate() {
-        for (k, cell) in sh.formula_cells() {
-            if let Some(f) = cell.formula.as_deref() {
+        for (k, view) in sh.formula_cells() {
+            if let Some(fref) = view.formula_ref() {
+                let f = fref.as_cow();
                 let key = (si, k.row, k.col);
                 let u = f.to_ascii_uppercase();
                 let interesting = u.contains("SUMIFS")
@@ -167,7 +168,7 @@ fn find_high_fanout_inputs(wb: &Workbook, deps: &Deps) -> (Option<CellKey>, Opti
                 if interesting || checked_f < 60 {
                     let n = deps.edit_closure(&[key]).len();
                     if best_formula.as_ref().map_or(true, |(_, bn, _)| n > *bn) {
-                        best_formula = Some((key, n, f.to_string()));
+                        best_formula = Some((key, n, f.into_owned()));
                     }
                     checked_f += 1;
                     if checked_f >= 200 {
@@ -1195,11 +1196,12 @@ fn probe_05_deep_dive() {
             println!("  CF block {bi}: ranges={:?} rules={:?}", blk.ranges, blk.rules.iter().map(|r| format!("{:?}", r.kind)).collect::<Vec<_>>());
         }
         let mut slow_cells: Vec<(f64, u32, u32, usize, String)> = Vec::new();
-        for (k, cell) in sh78.formula_cells() {
-            if let Some(f) = cell.formula.as_deref() {
+        for (k, view) in sh78.formula_cells() {
+            if let Some(fref) = view.formula_ref() {
+                let f = fref.as_cow();
                 let t0 = Instant::now();
-                let (_v, reads) = formula::eval_formula_reads(&wb, 78, f);
-                slow_cells.push((ms(t0.elapsed()), k.row, k.col, reads, f.to_string()));
+                let (_v, reads) = formula::eval_formula_reads(&wb, 78, f.as_ref());
+                slow_cells.push((ms(t0.elapsed()), k.row, k.col, reads, f.into_owned()));
             }
         }
         slow_cells.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
@@ -1211,13 +1213,13 @@ fn probe_05_deep_dive() {
         // Also check sheet 74 top slowest formulas
         let sh74 = wb.sheet(74);
         let mut slow74: Vec<(f64, u32, u32, String)> = Vec::new();
-        for (k, cell) in sh74.formula_cells() {
-            if let Some(f) = cell.formula.as_deref() {
+        for (k, view) in sh74.formula_cells() {
+            if let Some(fref) = view.formula_ref() {
                 let t0 = Instant::now();
                 let _ = formula::eval_cell(&wb, 74, k.row, k.col);
                 let dt = ms(t0.elapsed());
                 if dt >= 0.2 {
-                    slow74.push((dt, k.row, k.col, f.to_string()));
+                    slow74.push((dt, k.row, k.col, fref.as_cow().into_owned()));
                 }
             }
         }
@@ -1230,10 +1232,15 @@ fn probe_05_deep_dive() {
         // Check empty cached formulas count & why plan_loaded_formula_cache returns Full
         let mut empty_cached = 0usize;
         for (si, sh) in wb.sheets.iter().enumerate() {
-            for (k, cell) in sh.formula_cells() {
-                if cell.value.is_empty() {
+            for (k, view) in sh.formula_cells() {
+                if view.value_is_empty() {
                     if empty_cached < 10 {
-                        println!("  empty cached formula: ({si},{},{}) {:?}", k.row, k.col, cell.formula);
+                        println!(
+                            "  empty cached formula: ({si},{},{}) {:?}",
+                            k.row,
+                            k.col,
+                            view.formula_ref().map(|f| f.as_cow())
+                        );
                     }
                     empty_cached += 1;
                 }

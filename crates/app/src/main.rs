@@ -5564,6 +5564,7 @@ impl SheetApp {
                 sheetcore::store::CellView::Number(_) => false,
                 sheetcore::store::CellView::Value(v) => v.is_empty(),
                 sheetcore::store::CellView::Cell(cell) => cell.is_blank(),
+                sheetcore::store::CellView::Shared { .. } => false,
             };
             if is_blank {
                 return ScanStep::BlankStop;

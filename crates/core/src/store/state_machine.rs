@@ -332,7 +332,9 @@ fn sparse_numeric_pages_keep_cow_snapshot_across_boundary_shifts() {
             );
         }
     }
-    assert!(store.allocated_bytes() >= mib * 1024 * 1024);
+    // Sparse NumberSlab keeps one-cell slabs at ~8-32 B instead of dense 2,048 B.
+    assert!(store.allocated_bytes() > 0);
+    assert!(store.allocated_bytes() < mib * 1024 * 1024 / 2);
     let snapshot = store.clone();
     store.remap_axis(
         true,

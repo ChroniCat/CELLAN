@@ -1094,9 +1094,60 @@ impl TlsPtrCache {
     }
 }
 
+struct SharedTplSlot {
+    ptr: usize,
+    weak: Weak<str>,
+    entry: Result<Rc<Arc<Template>>, ErrKind>,
+}
+
+struct TlsSharedTplCache {
+    slots: Box<[Option<SharedTplSlot>]>,
+}
+
+impl Default for TlsSharedTplCache {
+    fn default() -> Self {
+        Self {
+            slots: (0..TLS_PTR_SLOTS).map(|_| None).collect(),
+        }
+    }
+}
+
+impl TlsSharedTplCache {
+    #[inline]
+    fn slot_idx(ptr: usize) -> usize {
+        ((ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) & (TLS_PTR_SLOTS - 1)
+    }
+
+    #[inline]
+    fn get(&self, master: &Arc<str>) -> Option<Result<Rc<Arc<Template>>, ErrKind>> {
+        let ptr = Arc::as_ptr(master) as *const u8 as usize;
+        let slot = self.slots[Self::slot_idx(ptr)].as_ref()?;
+        if slot.ptr == ptr && slot.weak.strong_count() > 0 {
+            Some(match &slot.entry {
+                Ok(rc) => Ok(Rc::clone(rc)),
+                Err(e) => Err(*e),
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn put(&mut self, master: &Arc<str>, entry: Result<Rc<Arc<Template>>, ErrKind>) {
+        let ptr = Arc::as_ptr(master) as *const u8 as usize;
+        self.slots[Self::slot_idx(ptr)] = Some(SharedTplSlot {
+            ptr,
+            weak: Arc::downgrade(master),
+            entry,
+        });
+    }
+}
+
 thread_local! {
     static RECENT: RefCell<RecentTemplates> = RefCell::new(RecentTemplates::default());
     static PTR_CACHE: RefCell<TlsPtrCache> = RefCell::new(TlsPtrCache::default());
+    static SHARED_TPL_CACHE: RefCell<TlsSharedTplCache> = RefCell::new(TlsSharedTplCache::default());
+    static SHARED_RENDER_BUF: RefCell<String> = RefCell::new(String::with_capacity(128));
     /// One-slot handoff from `dependency_batch`'s scalar probe to the immediate `Calc` fallback
     /// on the same thread for non-scalar formulas (`VLOOKUP`, `SUMIFS`, ...), avoiding a second
     /// `relative_key_opts` scan without causing `Arc<Template>` refcount contention in `Deps::build`.
@@ -1343,6 +1394,131 @@ fn resolve_compiled_arc(formula: &Arc<str>, row: u32, col: u32) -> LocalCompiled
     }
     let src = formula.strip_prefix('=').unwrap_or(formula);
     resolve_compiled(src, row, col)
+}
+
+/// Resolve a `FormulaRef` (either `&Arc<str>` or `SharedFormulaTemplate + (dr, dc)`)
+/// without materializing per-cell formula strings. Shared templates compile their master
+/// once per thread and apply `(dr, dc)` directly when all shifted refs stay in bounds.
+#[inline]
+fn resolve_compiled_ref(formula: crate::store::FormulaRef<'_>, row: u32, col: u32) -> LocalCompiled {
+    match formula {
+        crate::store::FormulaRef::Arc(a) => resolve_compiled_arc(a, row, col),
+        crate::store::FormulaRef::Shared { template, dr, dc } => {
+            let dr64 = i64::from(dr);
+            let dc64 = i64::from(dc);
+            // `parse_body` expands whole-column refs (`A:A`) to absolute `$A$1:$A$1048576`, so
+            // horizontal shared offsets (`dc != 0`) on relative `ColRange` slots must render first.
+            if (dc == 0 || !template.has_relative_col_range()) && template.in_bounds(dr64, dc64) {
+                let master = template.master_arc();
+                let entry = SHARED_TPL_CACHE
+                    .with_borrow(|c| c.get(master))
+                    .unwrap_or_else(|| {
+                        let body = master.strip_prefix('=').unwrap_or(master);
+                        let built = parse_body(body)
+                            .map(|node| Rc::new(Arc::new(Template::from_node(node, 0, 0))));
+                        let clone_for_cache = match &built {
+                            Ok(rc) => Ok(Rc::clone(rc)),
+                            Err(e) => Err(*e),
+                        };
+                        SHARED_TPL_CACHE.with_borrow_mut(|c| c.put(master, clone_for_cache));
+                        built
+                    });
+                match entry {
+                    Ok(rc) if rc.offset_valid(dr64, dc64) => {
+                        return LocalCompiled::ShiftedLocal {
+                            template: rc,
+                            dr: dr64,
+                            dc: dc64,
+                        };
+                    }
+                    Err(e) => return LocalCompiled::Err(e),
+                    _ => {}
+                }
+            }
+            SHARED_RENDER_BUF.with_borrow_mut(|buf| {
+                template.render_into(dr64, dc64, buf);
+                let body = buf.strip_prefix('=').unwrap_or(buf.as_str());
+                resolve_compiled(body, row, col)
+            })
+        }
+    }
+}
+
+/// Zero-relocate visitor for `FormulaRef` formulas without materializing shared formulas.
+#[inline]
+pub(crate) fn with_shifted_ref<T>(
+    formula: crate::store::FormulaRef<'_>,
+    row: u32,
+    col: u32,
+    visit: impl FnOnce(&Node, i64, i64) -> T,
+) -> Result<T, ErrKind> {
+    let compiled = resolve_compiled_ref(formula, row, col);
+    let (_, node, dr, dc, _) = compiled.as_parts()?;
+    Ok(visit(node, dr, dc))
+}
+
+/// Fast dependency inspection for `FormulaRef` without materializing shared formulas.
+#[inline]
+pub(crate) fn with_ref_summary_ref<T>(
+    formula: crate::store::FormulaRef<'_>,
+    row: u32,
+    col: u32,
+    visit: impl FnOnce(&TemplateRefSummary, &Node, i64, i64) -> T,
+) -> Result<T, ErrKind> {
+    let compiled = resolve_compiled_ref(formula, row, col);
+    let (summary, node, dr, dc, _) = compiled.as_parts()?;
+    Ok(visit(summary, node, dr, dc))
+}
+
+/// Single-lookup dispatch for `dependency_batch::Plan::build` over `FormulaRef`.
+#[inline]
+pub(super) fn with_plan_ref<T>(
+    formula: crate::store::FormulaRef<'_>,
+    row: u32,
+    col: u32,
+    visit: impl FnOnce(&TemplateRefSummary, &Node, i64, i64, ScalarKind) -> T,
+) -> Result<T, ErrKind> {
+    let compiled = resolve_compiled_ref(formula, row, col);
+    let (summary, node, dr, dc, kind) = compiled.as_parts()?;
+    Ok(visit(summary, node, dr, dc, kind))
+}
+
+/// Probe `FormulaRef` for direct projected-scalar evaluation without materializing shared formulas.
+#[inline]
+pub(super) fn try_eval_scalar_ref<T>(
+    formula: crate::store::FormulaRef<'_>,
+    row: u32,
+    col: u32,
+    visit: impl FnOnce(&Node, i64, i64, ScalarKind) -> Option<T>,
+) -> Option<T> {
+    match formula {
+        crate::store::FormulaRef::Arc(a) => try_eval_scalar_arc(a, row, col, visit),
+        crate::store::FormulaRef::Shared { .. } => {
+            let compiled = resolve_compiled_ref(formula, row, col);
+            match compiled.as_parts() {
+                Ok((_, node, dr, dc, kind)) if kind != ScalarKind::None => visit(node, dr, dc, kind),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Single-lookup evaluation dispatch for `FormulaRef` without materializing shared formulas.
+#[inline]
+pub(super) fn with_eval_ref<T>(
+    formula: crate::store::FormulaRef<'_>,
+    row: u32,
+    col: u32,
+    visit: impl FnOnce(&Node, i64, i64, ScalarKind) -> T,
+) -> Result<T, ErrKind> {
+    match formula {
+        crate::store::FormulaRef::Arc(a) => with_eval_arc(a, row, col, visit),
+        crate::store::FormulaRef::Shared { .. } => {
+            let compiled = resolve_compiled_ref(formula, row, col);
+            let (_, node, dr, dc, kind) = compiled.as_parts()?;
+            Ok(visit(node, dr, dc, kind))
+        }
+    }
 }
 
 /// Zero-relocate visitor passing `(&Node, dr, dc)` directly to the caller.

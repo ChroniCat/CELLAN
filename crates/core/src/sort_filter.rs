@@ -735,48 +735,36 @@ pub(crate) fn sort_order(
             if lo >= end {
                 continue;
             }
-            let hi_idx = end - 1;
             match slab {
                 crate::store::ColSlab::Numbers(ns) => {
-                    if crate::store::NumberSlab::all_present_in(&ns.present, lo, end - lo) {
+                    if let Some(slice) = ns.contiguous_slice(lo, end) {
                         extra_num_hits += end - lo;
-                        for r_off in lo..end {
-                            let line = base + r_off as u32;
+                        for (i, &n) in slice.iter().enumerate() {
+                            let line = base + (lo + i) as u32;
                             entries[(line - first) as usize] = SortEntry::new(
                                 line,
                                 SortEntry::KIND_NUM,
                                 0,
-                                ns.values[r_off].to_bits(),
+                                n.to_bits(),
                             );
                         }
                     } else {
-                        for w in (lo / 64)..=(hi_idx / 64) {
-                            let mut bits = ns.present[w];
-                            if w == lo / 64 {
-                                bits &= !0u64 << (lo % 64);
-                            }
-                            if w == hi_idx / 64 && (hi_idx % 64) < 63 {
-                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
-                            }
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                let r_off = w * 64 + tz;
-                                let line = base + r_off as u32;
-                                extra_num_hits += 1;
-                                entries[(line - first) as usize] = SortEntry::new(
-                                    line,
-                                    SortEntry::KIND_NUM,
-                                    0,
-                                    ns.values[r_off].to_bits(),
-                                );
-                            }
-                        }
+                        ns.for_each_occupied_in(lo, end, |r_off, n| {
+                            let line = base + r_off as u32;
+                            extra_num_hits += 1;
+                            entries[(line - first) as usize] = SortEntry::new(
+                                line,
+                                SortEntry::KIND_NUM,
+                                0,
+                                n.to_bits(),
+                            );
+                        });
                     }
                 }
                 crate::store::ColSlab::Values(vs) => {
                     if let Some((codes, dict)) = vs.dict_text() {
-                        let mut dict_enc: [Option<(u8, u32, u64)>; 129] = [None; 129];
+                        let mut dict_enc: [Option<(u8, u32, u64)>; crate::store::DICT_TEXT_TABLE_LEN] =
+                            [None; crate::store::DICT_TEXT_TABLE_LEN];
                         for r_off in lo..end {
                             let code = codes[r_off] as usize;
                             if code == 0 {
@@ -796,60 +784,65 @@ pub(crate) fn sort_order(
                                 entries[(line - first) as usize] = e;
                             }
                         }
-                    } else if crate::store::NumberSlab::all_present_in(&vs.present, lo, end - lo) {
-                        for r_off in lo..end {
-                            if let Some(val) = vs.get_val(r_off)
-                                && !val.is_empty()
-                            {
-                                let line = base + r_off as u32;
-                                entries[(line - first) as usize] = encode_value(line, val);
-                            }
-                        }
                     } else {
-                        for w in (lo / 64)..=(hi_idx / 64) {
-                            let mut bits = vs.present[w];
-                            if w == lo / 64 {
-                                bits &= !0u64 << (lo % 64);
-                            }
-                            if w == hi_idx / 64 && (hi_idx % 64) < 63 {
-                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
-                            }
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                let r_off = w * 64 + tz;
-                                if let Some(val) = vs.get_val(r_off)
-                                    && !val.is_empty()
-                                {
-                                    let line = base + r_off as u32;
+                        vs.for_each_view_in(lo, end, |r_off, view| {
+                            let line = base + r_off as u32;
+                            match view {
+                                crate::store::CellView::Number(n) => {
+                                    extra_num_hits += 1;
+                                    entries[(line - first) as usize] = SortEntry::new(
+                                        line,
+                                        SortEntry::KIND_NUM,
+                                        0,
+                                        n.to_bits(),
+                                    );
+                                }
+                                crate::store::CellView::Value(val) if !val.is_empty() => {
                                     entries[(line - first) as usize] = encode_value(line, val);
                                 }
+                                _ => {}
                             }
-                        }
+                        });
                     }
                 }
                 crate::store::ColSlab::Mixed(cs) => {
-                    let pm = cs.row_mask();
-                    for w in (lo / 64)..=(hi_idx / 64) {
-                        let mut bits = pm[w];
-                        if w == lo / 64 {
-                            bits &= !0u64 << (lo % 64);
-                        }
-                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
-                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
-                        }
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            let r_off = w * 64 + tz;
-                            if let Some(cell) = cs.get_cell(r_off)
-                                && !cell.value.is_empty()
-                            {
-                                let line = base + r_off as u32;
+                    cs.for_each_view_in(lo, end, |r_off, view| {
+                        let line = base + r_off as u32;
+                        match view {
+                            crate::store::CellView::Number(n) => {
+                                extra_num_hits += 1;
+                                entries[(line - first) as usize] = SortEntry::new(
+                                    line,
+                                    SortEntry::KIND_NUM,
+                                    0,
+                                    n.to_bits(),
+                                );
+                            }
+                            crate::store::CellView::Value(val) if !val.is_empty() => {
+                                entries[(line - first) as usize] = encode_value(line, val);
+                            }
+                            crate::store::CellView::Cell(cell) if !cell.value.is_empty() => {
                                 entries[(line - first) as usize] = encode_value(line, &cell.value);
                             }
+                            crate::store::CellView::Shared { value, .. } => match value {
+                                crate::store::SharedCellValue::Empty => {}
+                                crate::store::SharedCellValue::Number(n) => {
+                                    extra_num_hits += 1;
+                                    entries[(line - first) as usize] = SortEntry::new(
+                                        line,
+                                        SortEntry::KIND_NUM,
+                                        0,
+                                        n.to_bits(),
+                                    );
+                                }
+                                crate::store::SharedCellValue::Value(val) if !val.is_empty() => {
+                                    entries[(line - first) as usize] = encode_value(line, val);
+                                }
+                                _ => {}
+                            },
+                            _ => {}
                         }
-                    }
+                    });
                 }
             }
         }
@@ -3238,7 +3231,7 @@ impl Filter {
                             while bits != 0 {
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
-                                if !rule.passes_f64(ns.values[w * 64 + tz]) {
+                                if !rule.passes_f64(ns.get_present(w * 64 + tz)) {
                                     keep_mask[w] &= !(1u64 << tz);
                                 }
                             }
@@ -3246,7 +3239,7 @@ impl Filter {
                     }
                     Some(crate::store::ColSlab::Values(vs)) => {
                         if let Some((codes, dict)) = vs.dict_text() {
-                            let mut dict_pass = [false; 129];
+                            let mut dict_pass = [false; crate::store::DICT_TEXT_TABLE_LEN];
                             dict_pass[0] = rule.empty_ok;
                             let mut any_pass = rule.empty_ok;
                             let mut all_pass = rule.empty_ok;
@@ -3288,8 +3281,8 @@ impl Filter {
                                     let tz = bits.trailing_zeros() as usize;
                                     bits &= bits - 1;
                                     if vs
-                                        .get_val(w * 64 + tz)
-                                        .is_none_or(|v| !rule.passes(v))
+                                        .get_val_cow(w * 64 + tz)
+                                        .is_none_or(|v| !rule.passes(v.as_ref()))
                                     {
                                         keep_mask[w] &= !(1u64 << tz);
                                     }
@@ -3310,8 +3303,8 @@ impl Filter {
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
                                 if cs
-                                    .get_cell(w * 64 + tz)
-                                    .is_none_or(|c| !rule.passes(&c.value))
+                                    .value_ref(w * 64 + tz)
+                                    .is_none_or(|v| !rule.passes(v.as_ref()))
                                 {
                                     keep_mask[w] &= !(1u64 << tz);
                                 }
@@ -3710,7 +3703,7 @@ impl Filter {
                                     while bits != 0 {
                                         let tz = bits.trailing_zeros() as usize;
                                         bits &= bits - 1;
-                                        let v = ns.values[w * 64 + tz];
+                                        let v = ns.get_present(w * 64 + tz);
                                         let ok = v.is_finite() && if is_top { v >= thr } else { v <= thr };
                                         if !ok {
                                             keep_mask[w] &= !(1u64 << tz);
@@ -3729,7 +3722,7 @@ impl Filter {
                                     while bits != 0 {
                                         let tz = bits.trailing_zeros() as usize;
                                         bits &= bits - 1;
-                                        let ok = matches!(vs.get_val(w * 64 + tz), Some(Value::Number(v)) if v.is_finite() && if is_top { *v >= thr } else { *v <= thr });
+                                        let ok = matches!(vs.get_f64(w * 64 + tz), Some(v) if v.is_finite() && if is_top { v >= thr } else { v <= thr });
                                         if !ok {
                                             keep_mask[w] &= !(1u64 << tz);
                                         }
@@ -3744,7 +3737,7 @@ impl Filter {
                                     while bits != 0 {
                                         let tz = bits.trailing_zeros() as usize;
                                         bits &= bits - 1;
-                                        let ok = matches!(cs.get_cell(w * 64 + tz), Some(c) if matches!(c.value, Value::Number(v) if v.is_finite() && if is_top { v >= thr } else { v <= thr }));
+                                        let ok = matches!(cs.get_f64(w * 64 + tz), Some(v) if v.is_finite() && if is_top { v >= thr } else { v <= thr });
                                         if !ok {
                                             keep_mask[w] &= !(1u64 << tz);
                                         }
@@ -3773,7 +3766,7 @@ impl Filter {
                                     while bits != 0 {
                                         let tz = bits.trailing_zeros() as usize;
                                         bits &= bits - 1;
-                                        if !rule.matches_f64(ns.values[w * 64 + tz]) {
+                                        if !rule.matches_f64(ns.get_present(w * 64 + tz)) {
                                             keep_mask[w] &= !(1u64 << tz);
                                         }
                                     }
@@ -3790,7 +3783,7 @@ impl Filter {
                                     while bits != 0 {
                                         let tz = bits.trailing_zeros() as usize;
                                         bits &= bits - 1;
-                                        let ok = matches!(vs.get_val(w * 64 + tz), Some(Value::Number(v)) if rule.matches_f64(*v));
+                                        let ok = matches!(vs.get_f64(w * 64 + tz), Some(v) if rule.matches_f64(v));
                                         if !ok {
                                             keep_mask[w] &= !(1u64 << tz);
                                         }
@@ -3805,7 +3798,7 @@ impl Filter {
                                     while bits != 0 {
                                         let tz = bits.trailing_zeros() as usize;
                                         bits &= bits - 1;
-                                        let ok = matches!(cs.get_cell(w * 64 + tz), Some(c) if matches!(c.value, Value::Number(v) if rule.matches_f64(v)));
+                                        let ok = matches!(cs.get_f64(w * 64 + tz), Some(v) if rule.matches_f64(v));
                                         if !ok {
                                             keep_mask[w] &= !(1u64 << tz);
                                         }
@@ -4452,7 +4445,7 @@ pub fn cascading_column_choices_with_counts_and_hidden(
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
                                 let r_off = w * 64 + tz;
-                                let n = ns.values[r_off];
+                                let n = ns.get_present(r_off);
                                 any_nonempty_num = true;
                                 let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
                                 let row = base + r_off as u32;
@@ -4475,7 +4468,7 @@ pub fn cascading_column_choices_with_counts_and_hidden(
                     crate::store::ColSlab::Values(vs) => {
                         if let Some((codes, dict)) = vs.dict_text() {
                             if let Some(sid) = uniform_sid {
-                                let mut code_counts = [0u32; 129];
+                                let mut code_counts = [0u32; crate::store::DICT_TEXT_TABLE_LEN];
                                 for &code in &codes[lo..end] {
                                     code_counts[code as usize] += 1;
                                 }
@@ -4518,8 +4511,27 @@ pub fn cascading_column_choices_with_counts_and_hidden(
                                     let tz = bits.trailing_zeros() as usize;
                                     bits &= bits - 1;
                                     let r_off = w * 64 + tz;
-                                    if let Some(v) = vs.get_val(r_off) {
-                                        record_val!(v, base + r_off as u32, row_sid(r_off), 1);
+                                    match vs.get_view(r_off) {
+                                        Some(crate::store::CellView::Number(n)) => {
+                                            any_nonempty_num = true;
+                                            let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                                            let row = base + r_off as u32;
+                                            let sid = row_sid(r_off);
+                                            num_counts
+                                                .entry(nb)
+                                                .and_modify(|e| {
+                                                    if row < e.1 {
+                                                        e.1 = row;
+                                                        e.2 = sid;
+                                                    }
+                                                    e.3 = e.3.saturating_add(1);
+                                                })
+                                                .or_insert((n, row, sid, 1));
+                                        }
+                                        Some(crate::store::CellView::Value(v)) => {
+                                            record_val!(v, base + r_off as u32, row_sid(r_off), 1);
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -4543,8 +4555,44 @@ pub fn cascading_column_choices_with_counts_and_hidden(
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
                                 let r_off = w * 64 + tz;
-                                if let Some(cell) = cs.get_cell(r_off) {
-                                    record_val!(&cell.value, base + r_off as u32, row_sid(r_off), 1);
+                                match cs.get_view(r_off) {
+                                    Some(crate::store::CellView::Number(n))
+                                    | Some(crate::store::CellView::Shared {
+                                        value: crate::store::SharedCellValue::Number(n),
+                                        ..
+                                    }) => {
+                                        any_nonempty_num = true;
+                                        let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                                        let row = base + r_off as u32;
+                                        let sid = row_sid(r_off);
+                                        num_counts
+                                            .entry(nb)
+                                            .and_modify(|e| {
+                                                if row < e.1 {
+                                                    e.1 = row;
+                                                    e.2 = sid;
+                                                }
+                                                e.3 = e.3.saturating_add(1);
+                                            })
+                                            .or_insert((n, row, sid, 1));
+                                    }
+                                    Some(crate::store::CellView::Shared {
+                                        value: crate::store::SharedCellValue::Empty,
+                                        ..
+                                    }) => {
+                                        empty_count = empty_count.saturating_add(1);
+                                    }
+                                    Some(crate::store::CellView::Value(v))
+                                    | Some(crate::store::CellView::Shared {
+                                        value: crate::store::SharedCellValue::Value(v),
+                                        ..
+                                    }) => {
+                                        record_val!(v, base + r_off as u32, row_sid(r_off), 1);
+                                    }
+                                    Some(crate::store::CellView::Cell(c)) => {
+                                        record_val!(&c.value, base + r_off as u32, row_sid(r_off), 1);
+                                    }
+                                    None => {}
                                 }
                             }
                         }
@@ -4560,8 +4608,16 @@ pub fn cascading_column_choices_with_counts_and_hidden(
                 let (eff_r, eff_c) = merges.resolve(r, col);
                 let sid = sheet.style_of(eff_r, eff_c);
                 match sheet.get_view(eff_r, eff_c) {
-                    None => empty_count = empty_count.saturating_add(1),
-                    Some(crate::store::CellView::Number(n)) => {
+                    None
+                    | Some(crate::store::CellView::Shared {
+                        value: crate::store::SharedCellValue::Empty,
+                        ..
+                    }) => empty_count = empty_count.saturating_add(1),
+                    Some(crate::store::CellView::Number(n))
+                    | Some(crate::store::CellView::Shared {
+                        value: crate::store::SharedCellValue::Number(n),
+                        ..
+                    }) => {
                         any_nonempty_num = true;
                         let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
                         num_counts
@@ -4575,7 +4631,11 @@ pub fn cascading_column_choices_with_counts_and_hidden(
                             })
                             .or_insert((n, r, sid, 1));
                     }
-                    Some(crate::store::CellView::Value(v)) => {
+                    Some(crate::store::CellView::Value(v))
+                    | Some(crate::store::CellView::Shared {
+                        value: crate::store::SharedCellValue::Value(v),
+                        ..
+                    }) => {
                         record_val!(v, r, sid, 1);
                     }
                     Some(crate::store::CellView::Cell(c)) => {
@@ -5383,7 +5443,7 @@ pub fn collect_column_dates_and_colors_with_hidden(
                             if page_hidden.is_some_and(|h| h.contains(&(base + r_off as u32))) {
                                 continue;
                             }
-                            record_date(ns.values[r_off]);
+                            record_date(ns.get_present(r_off));
                         }
                     }
                 }
@@ -5406,8 +5466,8 @@ pub fn collect_column_dates_and_colors_with_hidden(
                             if page_hidden.is_some_and(|h| h.contains(&(base + r_off as u32))) {
                                 continue;
                             }
-                            if let Some(Value::Number(n)) = vs.get_val(r_off) {
-                                record_date(*n);
+                            if let Some(n) = vs.get_f64(r_off) {
+                                record_date(n);
                             }
                         }
                     }
@@ -5429,9 +5489,7 @@ pub fn collect_column_dates_and_colors_with_hidden(
                             if page_hidden.is_some_and(|h| h.contains(&(base + r_off as u32))) {
                                 continue;
                             }
-                            if let Some(cell) = cs.get_cell(r_off)
-                                && let Value::Number(n) = cell.value
-                            {
+                            if let Some(n) = cs.get_f64(r_off) {
                                 record_date(n);
                             }
                         }
@@ -5676,7 +5734,7 @@ impl FilterColumn {
                                 }
                                 counted_rows = counted_rows.saturating_add(1);
                             }
-                            let n = ns.values[r_off];
+                            let n = ns.get_present(r_off);
                             let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
                             num_counts
                                 .entry(nb)
@@ -5687,7 +5745,7 @@ impl FilterColumn {
                 }
                 crate::store::ColSlab::Values(vs) => {
                     if let Some((codes, dict)) = vs.dict_text() {
-                        let mut code_counts = [0u32; 129];
+                        let mut code_counts = [0u32; crate::store::DICT_TEXT_TABLE_LEN];
                         if has_merges {
                             for r_off in start..end {
                                 if self.is_slave_row(base + r_off as u32) {
@@ -5706,50 +5764,66 @@ impl FilterColumn {
                             }
                         }
                     } else {
-                        for w in start_w..=end_w {
-                            let mut bits = vs.present[w];
-                            if w == start_w {
-                                bits &= !0u64 << (start % 64);
+                        vs.for_each_view_in(start, end, |r_off, view| {
+                            if has_merges && self.is_slave_row(base + r_off as u32) {
+                                return;
                             }
-                            if w == end_w && (hi % 64) < 63 {
-                                bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                            }
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                let r_off = w * 64 + tz;
-                                if has_merges && self.is_slave_row(base + r_off as u32) {
-                                    continue;
+                            match view {
+                                crate::store::CellView::Number(n) => {
+                                    counted_rows = counted_rows.saturating_add(1);
+                                    let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                                    num_counts
+                                        .entry(nb)
+                                        .and_modify(|e| e.1 = e.1.saturating_add(1))
+                                        .or_insert((n, 1));
                                 }
-                                if let Some(v) = vs.get_val(r_off) {
+                                crate::store::CellView::Value(v) => {
                                     record_value!(v, 1);
                                 }
+                                _ => {}
                             }
-                        }
+                        });
                     }
                 }
                 crate::store::ColSlab::Mixed(cs) => {
-                    let pm = cs.row_mask();
-                    for w in start_w..=end_w {
-                        let mut bits = pm[w];
-                        if w == start_w {
-                            bits &= !0u64 << (start % 64);
+                    cs.for_each_view_in(start, end, |r_off, view| {
+                        if has_merges && self.is_slave_row(base + r_off as u32) {
+                            return;
                         }
-                        if w == end_w && (hi % 64) < 63 {
-                            bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                        }
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            let r_off = w * 64 + tz;
-                            if has_merges && self.is_slave_row(base + r_off as u32) {
-                                continue;
+                        match view {
+                            crate::store::CellView::Number(n) => {
+                                counted_rows = counted_rows.saturating_add(1);
+                                let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                                num_counts
+                                    .entry(nb)
+                                    .and_modify(|e| e.1 = e.1.saturating_add(1))
+                                    .or_insert((n, 1));
                             }
-                            if let Some(cell) = cs.get_cell(r_off) {
+                            crate::store::CellView::Value(v) => {
+                                record_value!(v, 1);
+                            }
+                            crate::store::CellView::Cell(cell) => {
                                 record_value!(&cell.value, 1);
                             }
+                            crate::store::CellView::Shared { value, .. } => match value {
+                                crate::store::SharedCellValue::Empty => {
+                                    counted_rows = counted_rows.saturating_add(1);
+                                    empty_count = empty_count.saturating_add(1);
+                                }
+                                crate::store::SharedCellValue::Number(n) => {
+                                    counted_rows = counted_rows.saturating_add(1);
+                                    let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                                    num_counts
+                                        .entry(nb)
+                                        .and_modify(|e| e.1 = e.1.saturating_add(1))
+                                        .or_insert((n, 1));
+                                }
+                                crate::store::SharedCellValue::Value(v) => {
+                                    record_value!(v, 1);
+                                }
+                            },
                         }
-                    }
+                    });
                 }
             }
         }

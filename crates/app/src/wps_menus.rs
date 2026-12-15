@@ -4056,8 +4056,8 @@ impl SheetApp {
             let mut pts: Vec<(u32, u32)> = Vec::new();
             match target {
                 SpecialTarget::Formulas => {
-                    for (cr, cell) in sh.formula_cells() {
-                        if in_search(cr.row, cr.col) && matches_sub(&cell.value) {
+                    for (cr, view) in sh.formula_cells() {
+                        if in_search(cr.row, cr.col) && matches_sub(view.value_cow().as_ref()) {
                             pts.push((cr.row, cr.col));
                         }
                     }

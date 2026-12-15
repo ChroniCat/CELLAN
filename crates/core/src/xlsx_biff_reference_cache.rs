@@ -243,11 +243,8 @@ pub(super) fn covered_reference_inputs(wb: &mut Workbook, stream: &[u8]) -> Vec<
     wb.links = books;
     let static_formulas = wb.sheets.iter().all(|sheet| {
         sheet.formula_cells().all(|(pos, cell)| {
-            let formula = cell
-                .formula
-                .as_deref()
-                .unwrap_or_default()
-                .trim_start_matches('=');
+            let f_cow = cell.formula_cow();
+            let formula = f_cow.as_deref().unwrap_or_default().trim_start_matches('=');
             crate::formula::with_compiled_node(formula, pos.row, pos.col, |n| static_inputs(wb, n))
                 .unwrap_or(false)
         })

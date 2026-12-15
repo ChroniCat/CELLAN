@@ -1298,9 +1298,13 @@ fn coordinates(
     let track_text = source.sst_arcs.is_some();
     for key in sheet.cells().changed_keys(base) {
         if !formula_changed {
-            let bf = base.formula_of(key.row, key.col);
-            let sf = sheet.formula_of(key.row, key.col);
-            formula_changed |= !same_opt_str(bf, sf);
+            let bf = base.formula_ref_of(key.row, key.col);
+            let sf = sheet.formula_ref_of(key.row, key.col);
+            formula_changed |= !match (bf, sf) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_formula(&b),
+                _ => false,
+            };
         }
         if track_text && !any_text_changed {
             any_text_changed = matches!(
@@ -1311,6 +1315,10 @@ fn coordinates(
                             value: Value::Text(_),
                             ..
                         })
+                        | crate::store::CellView::Shared {
+                            value: crate::store::SharedCellValue::Value(Value::Text(_)),
+                            ..
+                        }
                 )
             ) || matches!(
                 base.get_view(key.row, key.col),
@@ -1320,6 +1328,10 @@ fn coordinates(
                             value: Value::Text(_),
                             ..
                         })
+                        | crate::store::CellView::Shared {
+                            value: crate::store::SharedCellValue::Value(Value::Text(_)),
+                            ..
+                        }
                 )
             );
         }
@@ -1341,7 +1353,7 @@ fn coordinates(
         .changed_keys(sheet.cells())
         .filter(|k| !sheet.contains(k.row, k.col))
     {
-        formula_changed |= base.formula_of(key.row, key.col).is_some();
+        formula_changed |= base.formula_ref_of(key.row, key.col).is_some();
         if track_text && !any_text_changed {
             any_text_changed = matches!(
                 base.get_view(key.row, key.col),
@@ -1351,6 +1363,10 @@ fn coordinates(
                             value: Value::Text(_),
                             ..
                         })
+                        | crate::store::CellView::Shared {
+                            value: crate::store::SharedCellValue::Value(Value::Text(_)),
+                            ..
+                        }
                 )
             );
         }
@@ -3450,9 +3466,15 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         return Ok(None);
     }
     if sheet.has_formulas()
-        && sheet
-            .formula_cells()
-            .any(|(_, c)| c.formula.as_deref().is_some_and(super::fresh::xml_contains_group_function))
+        && sheet.formula_cells().any(|(_, c)| {
+            c.formula_ref().is_some_and(|fr| {
+                let probe: &str = match fr {
+                    crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                    crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+                };
+                super::fresh::xml_contains_group_function(probe)
+            })
+        })
     {
         return Ok(None);
     }

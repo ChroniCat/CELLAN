@@ -679,28 +679,16 @@ fn collect_rect_set(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> std::collectio
             let end_w = hi / 64;
             match slab.as_ref() {
                 crate::store::ColSlab::Numbers(ns) => {
-                    for w in start_w..=end_w {
-                        let mut bits = ns.present[w];
-                        if w == start_w {
-                            bits &= !0u64 << (lo % 64);
+                    ns.for_each_occupied_in(lo, end, |_, n| {
+                        let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                        if seen_nums.insert(nb) {
+                            set.insert(crate::model::format_number(n));
                         }
-                        if w == end_w && (hi % 64) < 63 {
-                            bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                        }
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            let n = ns.values[w * 64 + tz];
-                            let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
-                            if seen_nums.insert(nb) {
-                                set.insert(crate::model::format_number(n));
-                            }
-                        }
-                    }
+                    });
                 }
                 crate::store::ColSlab::Values(vs) => {
                     if let Some((codes, dict)) = vs.dict_text() {
-                        let mut page_codes = [false; 129];
+                        let mut page_codes = [false; crate::store::DICT_TEXT_TABLE_LEN];
                         for &code in &codes[lo..end] {
                             page_codes[code as usize] = true;
                         }

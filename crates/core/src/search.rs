@@ -1333,7 +1333,7 @@ fn scan_slab_in_range(
                     let matched = if empty_needle {
                         true
                     } else {
-                        let n = ns.values[r_off];
+                        let n = ns.get_present(r_off);
                         if is_gen {
                             crate::model::with_formatted_number(n, |s| prep.matches_str(s))
                         } else {
@@ -1360,7 +1360,7 @@ fn scan_slab_in_range(
         && let ColSlab::Values(vs) = slab
         && let Some((codes, dict)) = vs.dict_text()
     {
-        let mut dict_hit = [false; 129];
+        let mut dict_hit = [false; crate::store::DICT_TEXT_TABLE_LEN];
         let mut any_hit = false;
         for (idx, item) in dict.iter().enumerate().skip(1) {
             if let crate::model::Value::Text(s) = item

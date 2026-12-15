@@ -1,8 +1,8 @@
 //! Shared strings and worksheet rows are sliced directly on raw UTF-8 bytes
 //! without a pre-pass XML lexer, and decoded by a persistent worker pool.
 use super::{
-    Formulas, Loaded, MasterSpec, RowLayout, SharedMasters, Strings, StyleLookup, expand_shared,
-    formula_range, office_cell_text, parse_section, string_item,
+    Formulas, Loaded, MasterSpec, ParsedCell, RowLayout, SharedMasters, Strings, StyleLookup,
+    expand_shared, formula_range, office_cell_text, parse_section, string_item,
 };
 use crate::store::{LoadedPage, LoadedPagesBuilder, LoadedStylePage, LoadedStylesBuilder};
 use anyhow::{Context, Result, ensure};
@@ -1074,7 +1074,7 @@ struct Chunk {
 }
 
 struct WorkerScratch {
-    row_cells: Vec<((u32, u32), crate::model::Cell)>,
+    row_cells: Vec<((u32, u32), ParsedCell)>,
     row_styles: Vec<(crate::model::CellRef, u16)>,
     row_non_canon: Vec<(crate::model::CellRef, u16)>,
     render_buf: String,
@@ -1359,14 +1359,14 @@ fn try_fast_decode_row(
     lookup: &StyleLookup<'_>,
     col_has_xf: &[bool],
     default_row_ht: f32,
-    cells: &mut Vec<((u32, u32), crate::model::Cell)>,
+    cells: &mut Vec<((u32, u32), ParsedCell)>,
     styles: &mut Vec<(crate::model::CellRef, u16)>,
     non_canon_xfs: &mut Vec<(crate::model::CellRef, u16)>,
     row_layout: &mut RowLayout,
     shared: &mut Formulas,
     shared_masters: &RwLock<SharedMasters>,
     row_full_calc: &mut bool,
-    render_buf: &mut String,
+    _render_buf: &mut String,
     unesc_f_buf: &mut String,
     unesc_v_buf: &mut String,
     text_interner: &mut FastTextInterner<'_>,
@@ -1709,15 +1709,17 @@ fn try_fast_decode_row(
             let value = crate::model::Value::Text(text_interner.intern_office(trimmed));
             cells.push((
                 (cr, cc),
-                crate::model::Cell {
+                ParsedCell::Plain(crate::model::Cell {
                     value,
                     formula: None,
-                },
+                }),
             ));
             continue;
         }
 
         let mut formula: Option<std::sync::Arc<str>> = None;
+        let mut shared_tpl: Option<(std::sync::Arc<crate::refs::SharedFormulaTemplate>, i32, i32)> =
+            None;
         let mut saw_formula = false;
         if starts_with_open_tag(&body[p..], prefix, b"f").is_some() {
             saw_formula = true;
@@ -1854,7 +1856,7 @@ fn try_fast_decode_row(
                             return FastRow::FallbackRow;
                         };
                         let spec = MasterSpec::new((cr, cc), rect, f_str);
-                        formula = Some(spec.template.render_arc(0, 0, render_buf));
+                        shared_tpl = Some((std::sync::Arc::clone(&spec.template), 0, 0));
                         row_masters.push((si, spec));
                     } else {
                         if !f_bytes.is_empty() {
@@ -1872,10 +1874,10 @@ fn try_fast_decode_row(
                             {
                                 return FastRow::FallbackRow;
                             }
-                            formula = Some(m.template.render_arc(
-                                i64::from(cr) - i64::from(m.pos.0),
-                                i64::from(cc) - i64::from(m.pos.1),
-                                render_buf,
+                            shared_tpl = Some((
+                                std::sync::Arc::clone(&m.template),
+                                cr as i32 - m.pos.0 as i32,
+                                cc as i32 - m.pos.1 as i32,
                             ));
                         } else {
                             let global_hit = shared_masters.read().unwrap().map.get(&si).cloned();
@@ -1886,10 +1888,10 @@ fn try_fast_decode_row(
                                 {
                                     return FastRow::FallbackRow;
                                 }
-                                formula = Some(m.template.render_arc(
-                                    i64::from(cr) - i64::from(m.pos.0),
-                                    i64::from(cc) - i64::from(m.pos.1),
-                                    render_buf,
+                                shared_tpl = Some((
+                                    std::sync::Arc::clone(&m.template),
+                                    cr as i32 - m.pos.0 as i32,
+                                    cc as i32 - m.pos.1 as i32,
                                 ));
                                 shared.cached_masters.insert(si, m);
                             } else {
@@ -1910,13 +1912,23 @@ fn try_fast_decode_row(
             if saw_formula {
                 row_fc = true;
             }
-            if let Some(formula) = formula {
+            if let Some((template, dr, dc)) = shared_tpl {
                 cells.push((
                     (cr, cc),
-                    crate::model::Cell {
+                    ParsedCell::Shared {
+                        value: crate::model::Value::Empty,
+                        template,
+                        dr,
+                        dc,
+                    },
+                ));
+            } else if let Some(formula) = formula {
+                cells.push((
+                    (cr, cc),
+                    ParsedCell::Plain(crate::model::Cell {
                         value: crate::model::Value::Empty,
                         formula: Some(formula),
-                    },
+                    }),
                 ));
             }
             continue;
@@ -2009,9 +2021,21 @@ fn try_fast_decode_row(
             }
             row_fc |= !saw_cached_value || value.is_empty();
         }
-        let cell = crate::model::Cell { value, formula };
-        if !cell.is_blank() {
-            cells.push(((cr, cc), cell));
+        if let Some((template, dr, dc)) = shared_tpl {
+            cells.push((
+                (cr, cc),
+                ParsedCell::Shared {
+                    value,
+                    template,
+                    dr,
+                    dc,
+                },
+            ));
+        } else {
+            let cell = crate::model::Cell { value, formula };
+            if !cell.is_blank() {
+                cells.push(((cr, cc), ParsedCell::Plain(cell)));
+            }
         }
     }
     if !row_masters.is_empty() {
@@ -2116,8 +2140,16 @@ impl Rows {
                     text_interner,
                 ) {
                     FastRow::Ok => {
-                        for ((r, c), cell) in scratch.row_cells.drain(..) {
-                            cell_builder.set(r, c, cell);
+                        for ((r, c), parsed) in scratch.row_cells.drain(..) {
+                            match parsed {
+                                ParsedCell::Plain(cell) => cell_builder.set(r, c, cell),
+                                ParsedCell::Shared {
+                                    value,
+                                    template,
+                                    dr,
+                                    dc,
+                                } => cell_builder.set_shared_formula(r, c, value, template, dr, dc),
+                            }
                         }
                         for (k, id) in scratch.row_styles.drain(..) {
                             style_builder.set(k, id);
@@ -2128,8 +2160,16 @@ impl Rows {
                     }
                     FastRow::OkNotClean => {
                         had_fallback_row = true;
-                        for ((r, c), cell) in scratch.row_cells.drain(..) {
-                            cell_builder.set(r, c, cell);
+                        for ((r, c), parsed) in scratch.row_cells.drain(..) {
+                            match parsed {
+                                ParsedCell::Plain(cell) => cell_builder.set(r, c, cell),
+                                ParsedCell::Shared {
+                                    value,
+                                    template,
+                                    dr,
+                                    dc,
+                                } => cell_builder.set_shared_formula(r, c, value, template, dr, dc),
+                            }
                         }
                         for (k, id) in scratch.row_styles.drain(..) {
                             style_builder.set(k, id);
@@ -2168,8 +2208,16 @@ impl Rows {
                         )?;
                         shell.push_str(&row_shell);
                         row_layout.extend(std::mem::take(&mut local.row_layout));
-                        for ((r, c), cell) in scratch.row_cells.drain(..) {
-                            cell_builder.set(r, c, cell);
+                        for ((r, c), parsed) in scratch.row_cells.drain(..) {
+                            match parsed {
+                                ParsedCell::Plain(cell) => cell_builder.set(r, c, cell),
+                                ParsedCell::Shared {
+                                    value,
+                                    template,
+                                    dr,
+                                    dc,
+                                } => cell_builder.set_shared_formula(r, c, value, template, dr, dc),
+                            }
                         }
                         for (k, id) in scratch.row_styles.drain(..) {
                             style_builder.set(k, id);
@@ -2222,8 +2270,16 @@ impl Rows {
                 chunk.first_row,
                 Some(text_interner),
             )?;
-            for ((r, c), cell) in scratch.row_cells.drain(..) {
-                cell_builder.set(r, c, cell);
+            for ((r, c), parsed) in scratch.row_cells.drain(..) {
+                match parsed {
+                    ParsedCell::Plain(cell) => cell_builder.set(r, c, cell),
+                    ParsedCell::Shared {
+                        value,
+                        template,
+                        dr,
+                        dc,
+                    } => cell_builder.set_shared_formula(r, c, value, template, dr, dc),
+                }
             }
             for (k, id) in scratch.row_styles.drain(..) {
                 style_builder.set(k, id);

@@ -129,6 +129,26 @@ pub enum Node {
     Array(usize, usize, Vec<crate::Value>),
 }
 
+fn contains_summary_ref(
+    wb: &Workbook,
+    sheet: usize,
+    fr: crate::store::FormulaRef<'_>,
+    row: u32,
+    col: u32,
+) -> bool {
+    let probe: &str = match fr {
+        crate::store::FormulaRef::Arc(a) => a.as_ref(),
+        crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+    };
+    if ![b"SUBTOTAL".as_slice(), b"AGGREGATE"].iter().any(|name| {
+        probe.as_bytes().windows(name.len()).any(|w| w.eq_ignore_ascii_case(name))
+    }) {
+        return false;
+    }
+    let cow = fr.as_cow();
+    contains_summary(wb, sheet, cow.as_ref(), row, col)
+}
+
 /// Excel omits nested SUBTOTAL and AGGREGATE calls from summary references.
 fn contains_summary(wb: &Workbook, sheet: usize, src: &str, row: u32, col: u32) -> bool {
     fn has_call(n: &Node) -> bool {
@@ -3816,15 +3836,23 @@ impl<'a> Calc<'a> {
         {
             return v.clone();
         }
-        let cell = match self.wb.sheets.get(si).and_then(|s| s.get_view(r, c)) {
-            None => return FValue::Empty,
-            Some(crate::store::CellView::Number(n)) => return FValue::Number(n),
-            Some(crate::store::CellView::Value(v)) => return to_fvalue(v),
-            Some(crate::store::CellView::Cell(c)) => c,
-        };
-        let Some(f_arc) = cell.formula.as_ref() else {
-            return to_fvalue(&cell.value);
-        };
+        let (f_ref, cached_val_cow): (crate::store::FormulaRef<'_>, std::borrow::Cow<'_, crate::Value>) =
+            match self.wb.sheets.get(si).and_then(|s| s.get_view(r, c)) {
+                None => return FValue::Empty,
+                Some(crate::store::CellView::Number(n)) => return FValue::Number(n),
+                Some(crate::store::CellView::Value(v)) => return to_fvalue(v),
+                Some(crate::store::CellView::Cell(c)) => match c.formula.as_ref() {
+                    Some(f_arc) => (
+                        crate::store::FormulaRef::Arc(f_arc),
+                        std::borrow::Cow::Borrowed(&c.value),
+                    ),
+                    None => return to_fvalue(&c.value),
+                },
+                Some(crate::store::CellView::Shared { value, formula }) => {
+                    (formula.formula_ref(), value.to_cow())
+                }
+            };
+        let cached_val = cached_val_cow.as_ref();
         if let Some(pv) = self.parallel_values
             && let Some(fv) = pv.get(key)
         {
@@ -3836,15 +3864,15 @@ impl<'a> Calc<'a> {
             return fv.clone();
         }
         let outside_scope = self.outside_scope(key);
-        if outside_scope && !callable_cache_candidate(&cell.value) {
-            return to_fvalue(&cell.value);
+        if outside_scope && !callable_cache_candidate(cached_val) {
+            return to_fvalue(cached_val);
         }
         if !self.insert_visiting(key) {
             CYCLE_CELLS.with(|cells| {
                 cells.borrow_mut().insert(key);
             });
             if self.wb.calc_iterate {
-                let prev = to_fvalue(&cell.value);
+                let prev = to_fvalue(cached_val);
                 return match prev {
                     FValue::Error(_) | FValue::Empty => FValue::number(0.0),
                     v => v,
@@ -3857,8 +3885,9 @@ impl<'a> Calc<'a> {
             self.requested = Some((key, self.env_stack.clone()));
             return FValue::Error(ErrKind::Ref);
         }
-        let expanded = if self.has_tables && f_arc.contains('[') {
-            let raw = f_arc.strip_prefix('=').unwrap_or(f_arc);
+        let expanded = if self.has_tables && f_ref.has_bracket() {
+            let f_cow = f_ref.as_cow();
+            let raw = f_cow.strip_prefix('=').unwrap_or(f_cow.as_ref());
             crate::table::expand_structured_at(self.wb, si, Some(r), Some(c), raw)
         } else {
             None
@@ -3903,13 +3932,13 @@ impl<'a> Calc<'a> {
             })
             .unwrap_or_else(FValue::Error)
         } else {
-            compiled::with_eval_arc(f_arc, r, c, |node, dr, dc, kind| {
+            compiled::with_eval_ref(f_ref, r, c, |node, dr, dc, kind| {
                 eval_dispatch(self, node, dr, dc, kind)
             })
             .unwrap_or_else(FValue::Error)
         };
         if outside_scope && !matches!(v, FValue::Lambda(_)) {
-            v = to_fvalue(&cell.value);
+            v = to_fvalue(cached_val);
         }
         let anchor = CellRef::new(r, c);
         let is_legacy_cse = self.array_anchor_rect(si, anchor).is_some();
@@ -4167,8 +4196,8 @@ impl<'a> Calc<'a> {
                 continue;
             }
             if cs
-                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                    if cell.formula.is_some() {
+                .try_for_each_view_in(p.start, p.end, |ro, view| {
+                    if view.has_formula() {
                         let abs_row = p.page * crate::store::PAGE_ROWS + ro as u32;
                         let k = (si, abs_row, col);
                         if self.has_memo(k) {
@@ -4178,7 +4207,7 @@ impl<'a> Calc<'a> {
                             return Ok(());
                         }
                         let out_of_scope_valid = self.outside_scope(k)
-                            && !callable_cache_candidate(&cell.value);
+                            && !callable_cache_candidate(view.value().as_ref());
                         if !out_of_scope_valid {
                             return Err(());
                         }
@@ -4199,32 +4228,33 @@ impl<'a> Calc<'a> {
             let page_base = p.page * crate::store::PAGE_ROWS;
             match p.cells.as_ref() {
                 crate::store::ColSlab::Numbers(ns) => {
-                    let span = p.end - p.start;
                     let dst_base = (page_base + p.start as u32 - r1) as usize;
-                    if crate::store::NumberSlab::all_present_in(&ns.present, p.start, span) {
-                        for (i, &n) in ns.values[p.start..p.end].iter().enumerate() {
+                    if let Some(slice) = ns.contiguous_slice(p.start, p.end) {
+                        for (i, &n) in slice.iter().enumerate() {
                             values[dst_base + i] = FValue::Number(n);
                         }
                     } else {
-                        for ro in p.start..p.end {
-                            if (ns.present[ro / 64] & (1u64 << (ro % 64))) != 0 {
-                                let idx = (page_base + ro as u32 - r1) as usize;
-                                values[idx] = FValue::Number(ns.values[ro]);
-                            }
-                        }
+                        ns.for_each_occupied_in(p.start, p.end, |ro, n| {
+                            let idx = (page_base + ro as u32 - r1) as usize;
+                            values[idx] = FValue::Number(n);
+                        });
                     }
                 }
                 crate::store::ColSlab::Values(vs) => {
-                    vs.for_each_occupied_in(p.start, p.end, |ro, v| {
+                    vs.for_each_view_in(p.start, p.end, |ro, view| {
                         let idx = (page_base + ro as u32 - r1) as usize;
-                        values[idx] = to_fvalue(v);
+                        values[idx] = match view {
+                            crate::store::CellView::Number(n) => FValue::Number(n),
+                            crate::store::CellView::Value(v) => to_fvalue(v),
+                            _ => FValue::Empty,
+                        };
                     });
                 }
                 crate::store::ColSlab::Mixed(cs) => {
-                    cs.for_each_occupied_in(p.start, p.end, |ro, cell| {
+                    cs.for_each_view_in(p.start, p.end, |ro, view| {
                         let abs_row = page_base + ro as u32;
                         let idx = (abs_row - r1) as usize;
-                        let fv = if cell.formula.is_some() {
+                        let fv = if view.has_formula() {
                             let k = (si, abs_row, col);
                             if let Some(m) = self.get_memo(k) {
                                 m.scalar()
@@ -4233,10 +4263,17 @@ impl<'a> Calc<'a> {
                             {
                                 val.scalar()
                             } else {
-                                to_fvalue(&cell.value)
+                                to_fvalue(view.value().as_ref())
                             }
                         } else {
-                            to_fvalue(&cell.value)
+                            match view {
+                                crate::store::CellView::Number(n) => FValue::Number(n),
+                                crate::store::CellView::Value(v) => to_fvalue(v),
+                                crate::store::CellView::Cell(c) => to_fvalue(&c.value),
+                                crate::store::CellView::Shared { value, .. } => {
+                                    to_fvalue(value.to_cow().as_ref())
+                                }
+                            }
                         };
                         values[idx] = fv;
                     });
@@ -9868,6 +9905,16 @@ impl<'a> Calc<'a> {
                     {
                         to_fvalue(&cell.value)
                     }
+                    crate::store::CellView::Shared { value, .. }
+                        if self.outside_scope((si, pos.row, pos.col)) =>
+                    {
+                        let v = value.to_cow();
+                        if !callable_cache_candidate(v.as_ref()) {
+                            to_fvalue(v.as_ref())
+                        } else {
+                            self.cell_value(si, pos.row, pos.col).scalar()
+                        }
+                    }
                     _ => self.cell_value(si, pos.row, pos.col).scalar(),
                 };
                 if self.requested.is_some() || self.aborted {
@@ -9916,7 +9963,7 @@ impl<'a> Calc<'a> {
             if has_scope && !dirty_rows.is_empty() {
                 for &abs_row in dirty_rows {
                     let k = (si, abs_row, col);
-                    if self.wb.sheets[si].formula_arc_of(abs_row, col).is_none() {
+                    if self.wb.sheets[si].formula_ref_of(abs_row, col).is_none() {
                         continue;
                     }
                     if self.has_memo(k)
@@ -9946,8 +9993,8 @@ impl<'a> Calc<'a> {
                         continue;
                     }
                     if cs
-                        .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                            if cell.formula.is_some() {
+                        .try_for_each_view_in(p.start, p.end, |ro, view| {
+                            if view.has_formula() {
                                 let abs_row = p.page * crate::store::PAGE_ROWS + ro as u32;
                                 let k = (si, abs_row, col);
                                 if self.has_memo(k)
@@ -10027,86 +10074,217 @@ impl<'a> Calc<'a> {
                     }
                 }
 
+                let fold_num_range = |ns: &crate::store::NumberSlab,
+                                      lo: usize,
+                                      hi: usize,
+                                      non_empty: &mut usize,
+                                      num_count: &mut usize,
+                                      sum: &mut StreamingSum,
+                                      min_v: &mut f64,
+                                      max_v: &mut f64| {
+                    if lo >= hi {
+                        return;
+                    }
+                    let sp = hi - lo;
+                    if id == FuncId::CountA {
+                        *non_empty +=
+                            crate::store::NumberSlab::present_count_in(&ns.present, lo, sp);
+                    } else if id == FuncId::Count {
+                        *num_count +=
+                            crate::store::NumberSlab::present_count_in(&ns.present, lo, sp);
+                    } else if let Some(slice) = ns.contiguous_slice(lo, hi) {
+                        *non_empty += sp;
+                        *num_count += sp;
+                        match id {
+                            FuncId::Sum | FuncId::Average => {
+                                if sum.exact_ok {
+                                    for &n in slice {
+                                        sum.push(n);
+                                    }
+                                } else {
+                                    sum.extend(slice);
+                                }
+                            }
+                            FuncId::Max => {
+                                *max_v = (*max_v).max(max_f64_4way(slice));
+                            }
+                            _ => {
+                                *min_v = (*min_v).min(min_f64_4way(slice));
+                            }
+                        }
+                    } else {
+                        ns.for_each_occupied_in(lo, hi, |_, n| {
+                            *non_empty += 1;
+                            *num_count += 1;
+                            sum.push(n);
+                            *min_v = (*min_v).min(n);
+                            *max_v = (*max_v).max(n);
+                        });
+                    }
+                };
+
                 match p.cells.as_ref() {
                     crate::store::ColSlab::Numbers(ns) => {
-                        let span = p.end - p.start;
-                        if id == FuncId::CountA {
-                            *non_empty +=
-                                crate::store::NumberSlab::present_count_in(&ns.present, p.start, span);
-                        } else if id == FuncId::Count {
-                            *num_count +=
-                                crate::store::NumberSlab::present_count_in(&ns.present, p.start, span);
-                        } else if crate::store::NumberSlab::all_present_in(&ns.present, p.start, span)
-                        {
-                            *non_empty += span;
-                            *num_count += span;
-                            let slice = &ns.values[p.start..p.end];
-                            match id {
-                                FuncId::Sum | FuncId::Average => {
-                                    if sum.exact_ok {
-                                        for &n in slice {
-                                            sum.push(n);
+                        fold_num_range(ns, p.start, p.end, non_empty, num_count, sum, min_v, max_v);
+                    }
+                    crate::store::ColSlab::Values(vs) => {
+                        if let Some(ex) = vs.numeric_with_exceptions() {
+                            // `ex.exceptions` never stores `Value::Number`, so numeric order in
+                            // `ex.nums` is 100% identical to row order!
+                            fold_num_range(
+                                &ex.nums,
+                                p.start,
+                                p.end,
+                                non_empty,
+                                num_count,
+                                sum,
+                                min_v,
+                                max_v,
+                            );
+                            for &(ro, ref val) in &ex.exceptions {
+                                let r = ro as usize;
+                                if r < p.start || r >= p.end {
+                                    continue;
+                                }
+                                match val {
+                                    crate::Value::Empty => {}
+                                    crate::Value::Error(e) => {
+                                        if id == FuncId::CountA {
+                                            *non_empty += 1;
+                                        } else if !ignore_err {
+                                            let pos = (page_base + u32::from(ro), col);
+                                            if earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                *earliest_err = Some((pos, *e));
+                                            }
                                         }
-                                    } else {
-                                        sum.extend(slice);
                                     }
-                                }
-                                FuncId::Max => {
-                                    *max_v = (*max_v).max(max_f64_4way(slice));
-                                }
-                                _ => {
-                                    *min_v = (*min_v).min(min_f64_4way(slice));
+                                    _ => {
+                                        *non_empty += 1;
+                                    }
                                 }
                             }
                         } else {
-                            for ro in p.start..p.end {
-                                if (ns.present[ro / 64] & (1u64 << (ro % 64))) != 0 {
-                                    let n = ns.values[ro];
+                            vs.for_each_view_in(p.start, p.end, |ro, view| match view {
+                                crate::store::CellView::Number(n) => {
                                     *non_empty += 1;
                                     *num_count += 1;
                                     sum.push(n);
                                     *min_v = (*min_v).min(n);
                                     *max_v = (*max_v).max(n);
                                 }
-                            }
-                        }
-                    }
-                    crate::store::ColSlab::Values(vs) => {
-                        vs.for_each_occupied_in(p.start, p.end, |ro, val| {
-                            match val {
-                                crate::Value::Empty => {}
-                                crate::Value::Number(n) => {
-                                    *non_empty += 1;
-                                    *num_count += 1;
-                                    sum.push(*n);
-                                    *min_v = (*min_v).min(*n);
-                                    *max_v = (*max_v).max(*n);
-                                }
-                                crate::Value::Error(e) => {
-                                    if id == FuncId::CountA {
+                                crate::store::CellView::Value(val) => match val {
+                                    crate::Value::Empty => {}
+                                    crate::Value::Number(n) => {
                                         *non_empty += 1;
-                                    } else if !ignore_err {
-                                        let pos = (page_base + ro as u32, col);
-                                        if earliest_err.is_none_or(|(prev, _)| pos < prev) {
-                                            *earliest_err = Some((pos, *e));
+                                        *num_count += 1;
+                                        sum.push(*n);
+                                        *min_v = (*min_v).min(*n);
+                                        *max_v = (*max_v).max(*n);
+                                    }
+                                    crate::Value::Error(e) => {
+                                        if id == FuncId::CountA {
+                                            *non_empty += 1;
+                                        } else if !ignore_err {
+                                            let pos = (page_base + ro as u32, col);
+                                            if earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                *earliest_err = Some((pos, *e));
+                                            }
                                         }
                                     }
-                                }
-                                _ => {
-                                    *non_empty += 1;
-                                }
-                            }
-                        });
+                                    _ => {
+                                        *non_empty += 1;
+                                    }
+                                },
+                                _ => {}
+                            });
+                        }
                     }
                     crate::store::ColSlab::Mixed(cs) => {
-                        if slab_uses_cached_only {
-                            // Clean slab (no dirty/memo/parallel overrides): zero hash lookups!
+                        if let Some(ex) = cs.numeric_with_exceptions() {
+                            // Fast vectorized/POPCNT path over numeric body + `<= 16` exceptions,
+                            // splitting numeric sub-spans by exception rows so Excel SUM order is exact!
+                            let mut cur = p.start;
+                            for &(ro_u8, ref cell) in &ex.exceptions {
+                                let ro = ro_u8 as usize;
+                                if ro < p.start {
+                                    continue;
+                                }
+                                if ro >= p.end {
+                                    break;
+                                }
+                                if ro > cur {
+                                    fold_num_range(
+                                        &ex.nums, cur, ro, non_empty, num_count, sum, min_v, max_v,
+                                    );
+                                }
+                                cur = ro + 1;
+                                let abs_row = page_base + u32::from(ro_u8);
+                                let fv = if cell.formula.is_none() {
+                                    to_fvalue(&cell.value)
+                                } else if slab_uses_cached_only {
+                                    if callable_cache_candidate(&cell.value) {
+                                        return false;
+                                    }
+                                    to_fvalue(&cell.value)
+                                } else {
+                                    let k = (si, abs_row, col);
+                                    if let Some(m) = self.get_memo(k) {
+                                        m.scalar()
+                                    } else if let Some(val) =
+                                        agg_cursor.as_mut().and_then(|cur| cur.get(abs_row))
+                                    {
+                                        val.scalar()
+                                    } else if let Some(val) =
+                                        self.batch_results.and_then(|br| br.get(k))
+                                    {
+                                        val.scalar()
+                                    } else {
+                                        if callable_cache_candidate(&cell.value) {
+                                            return false;
+                                        }
+                                        to_fvalue(&cell.value)
+                                    }
+                                };
+                                match fv {
+                                    FValue::Empty => {}
+                                    FValue::Number(n) => {
+                                        *non_empty += 1;
+                                        *num_count += 1;
+                                        sum.push(n);
+                                        *min_v = (*min_v).min(n);
+                                        *max_v = (*max_v).max(n);
+                                    }
+                                    FValue::Error(e) => {
+                                        if id == FuncId::CountA {
+                                            *non_empty += 1;
+                                        } else if !ignore_err {
+                                            let pos = (abs_row, col);
+                                            if earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                *earliest_err = Some((pos, e));
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        *non_empty += 1;
+                                    }
+                                }
+                            }
+                            if cur < p.end {
+                                fold_num_range(
+                                    &ex.nums, cur, p.end, non_empty, num_count, sum, min_v, max_v,
+                                );
+                            }
+                        } else if slab_uses_cached_only {
+                            // Clean slab (no dirty/memo/parallel overrides): zero hash lookups, zero formula_cache!
                             if cs
-                                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                                    if cell.formula.is_some() && callable_cache_candidate(&cell.value) {
+                                .try_for_each_view_in(p.start, p.end, |ro, view| {
+                                    let is_f = view.has_formula();
+                                    let val_cow = view.value();
+                                    let val = val_cow.as_ref();
+                                    if is_f && callable_cache_candidate(val) {
                                         return Err(());
                                     }
-                                    match &cell.value {
+                                    match val {
                                         crate::Value::Empty => {}
                                         crate::Value::Number(n) => {
                                             *non_empty += 1;
@@ -10137,10 +10315,10 @@ impl<'a> Calc<'a> {
                             }
                         } else {
                             if cs
-                                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                                .try_for_each_view_in(p.start, p.end, |ro, view| {
                                     let abs_row = page_base + ro as u32;
-                                    if cell.formula.is_none() {
-                                        match &cell.value {
+                                    if !view.has_formula() {
+                                        match view.value().as_ref() {
                                             crate::Value::Empty => {}
                                             crate::Value::Number(n) => {
                                                 *non_empty += 1;
@@ -10176,10 +10354,11 @@ impl<'a> Calc<'a> {
                                         {
                                             val.scalar()
                                         } else {
-                                            if callable_cache_candidate(&cell.value) {
+                                            let val_cow = view.value();
+                                            if callable_cache_candidate(val_cow.as_ref()) {
                                                 return Err(());
                                             }
-                                            to_fvalue(&cell.value)
+                                            to_fvalue(val_cow.as_ref())
                                         };
                                         match fv {
                                             FValue::Empty => {}
@@ -10526,12 +10705,13 @@ impl<'a> Calc<'a> {
                     && cs.has_formula_in(p.start, p.end)
                 {
                     if cs
-                        .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                            if cell.formula.is_some() {
+                        .try_for_each_view_in(p.start, p.end, |ro, view| {
+                            if view.has_formula() {
                                 let k = (si2, p.page * crate::store::PAGE_ROWS + ro as u32, col);
                                 if !self.has_memo(k)
                                     && !self.parallel_values.is_some_and(|pv| pv.is_ready(k))
-                                    && !(self.outside_scope(k) && !callable_cache_candidate(&cell.value))
+                                    && !(self.outside_scope(k)
+                                        && !callable_cache_candidate(view.value().as_ref()))
                                 {
                                     return Err(());
                                 }
@@ -10560,22 +10740,29 @@ impl<'a> Calc<'a> {
             let page_base = pi * crate::store::PAGE_ROWS;
             let s_off = base_r1.saturating_sub(page_base) as usize;
             let e_off = ((base_r2 - page_base) as usize + 1).min(crate::store::PAGE_ROWS as usize);
-            let span = e_off - s_off;
 
             page_slabs.clear();
             let mut any_none = false;
-            let mut all_numbers = true;
+            let mut all_numeric_body = true;
             for &(si2, _, _, col) in &cols_spec {
                 let slab = self.wb.sheets[si2]
                     .cells()
                     .page(pi)
                     .and_then(|p| p.cols.get(col))
                     .map(std::sync::Arc::as_ref);
-                if slab.is_none() {
-                    any_none = true;
-                    all_numbers = false;
-                } else if !matches!(slab, Some(crate::store::ColSlab::Numbers(_))) {
-                    all_numbers = false;
+                match slab {
+                    None => {
+                        any_none = true;
+                        all_numeric_body = false;
+                    }
+                    Some(crate::store::ColSlab::Numbers(_)) => {}
+                    Some(crate::store::ColSlab::Values(vs))
+                        if vs.numeric_with_exceptions().is_some() => {}
+                    Some(crate::store::ColSlab::Mixed(cs))
+                        if cs.numeric_with_exceptions().is_some() => {}
+                    _ => {
+                        all_numeric_body = false;
+                    }
                 }
                 page_slabs.push(slab);
             }
@@ -10593,9 +10780,21 @@ impl<'a> Calc<'a> {
                     match slab {
                         crate::store::ColSlab::Numbers(_) => {}
                         crate::store::ColSlab::Values(vs) => {
-                            if vs.dict_text().is_none() {
-                                let _ = vs.try_for_each_occupied_in(s_off, e_off, |ro, v| {
-                                    if let crate::Value::Error(e) = v {
+                            if let Some(ex) = vs.numeric_with_exceptions() {
+                                for &(ro, ref v) in &ex.exceptions {
+                                    let r = ro as usize;
+                                    if r >= s_off && r < e_off
+                                        && let crate::Value::Error(e) = v
+                                    {
+                                        if earliest_err.is_none_or(|(er, ea, _)| (r, arg_idx) < (er, ea)) {
+                                            earliest_err = Some((r, arg_idx, *e));
+                                        }
+                                        break;
+                                    }
+                                }
+                            } else if vs.dict_text().is_none() {
+                                let _ = vs.try_for_each_view_in(s_off, e_off, |ro, view| {
+                                    if let crate::store::CellView::Value(crate::Value::Error(e)) = view {
                                         if earliest_err.is_none_or(|(er, ea, _)| (ro, arg_idx) < (er, ea)) {
                                             earliest_err = Some((ro, arg_idx, *e));
                                         }
@@ -10606,8 +10805,8 @@ impl<'a> Calc<'a> {
                             }
                         }
                         crate::store::ColSlab::Mixed(cs) => {
-                            let _ = cs.try_for_each_occupied_in(s_off, e_off, |ro, cell| {
-                                let err_opt = if cell.formula.is_some() {
+                            let _ = cs.try_for_each_view_in(s_off, e_off, |ro, view| {
+                                let err_opt = if view.has_formula() {
                                     let abs_r = page_base + ro as u32;
                                     let k = (present_si, abs_r, present_col);
                                     let fv = if let Some(m) = self.get_memo(k) {
@@ -10617,14 +10816,14 @@ impl<'a> Calc<'a> {
                                     {
                                         val.scalar()
                                     } else {
-                                        to_fvalue(&cell.value)
+                                        to_fvalue(view.value().as_ref())
                                     };
                                     if let FValue::Error(e) = fv {
                                         Some(e)
                                     } else {
                                         None
                                     }
-                                } else if let crate::Value::Error(e) = &cell.value {
+                                } else if let crate::Value::Error(e) = view.value().as_ref() {
                                     Some(*e)
                                 } else {
                                     None
@@ -10646,76 +10845,177 @@ impl<'a> Calc<'a> {
                 continue;
             }
 
-            if all_numbers {
+            if all_numeric_body {
                 num_slabs.clear();
-                let mut all_dense = true;
+                let range_mask = crate::store::row_range_mask(s_off as u32, (e_off - 1) as u32);
+                let mut exc_mask = [0u64; 4];
                 for slab in &page_slabs {
-                    let Some(crate::store::ColSlab::Numbers(ns)) = slab else {
-                        unreachable!();
-                    };
-                    if all_dense && !crate::store::NumberSlab::all_present_in(&ns.present, s_off, span) {
-                        all_dense = false;
+                    match slab {
+                        Some(crate::store::ColSlab::Numbers(ns)) => num_slabs.push(ns),
+                        Some(crate::store::ColSlab::Values(vs)) => {
+                            let ex = vs.numeric_with_exceptions().unwrap();
+                            for w in 0..4 {
+                                exc_mask[w] |= ex.exc_mask[w] & range_mask[w];
+                            }
+                            num_slabs.push(&ex.nums);
+                        }
+                        Some(crate::store::ColSlab::Mixed(cs)) => {
+                            let ex = cs.numeric_with_exceptions().unwrap();
+                            for w in 0..4 {
+                                exc_mask[w] |= ex.exc_mask[w] & range_mask[w];
+                            }
+                            num_slabs.push(&ex.nums);
+                        }
+                        _ => unreachable!(),
                     }
-                    num_slabs.push(ns);
                 }
-                if all_dense {
-                    match num_slabs.as_slice() {
-                        [n0, n1] => {
-                            total += dot_f64_8way(&n0.values[s_off..e_off], &n1.values[s_off..e_off]);
+                let fold_numeric_span = |lo: usize, hi: usize, total: &mut f64| {
+                    if lo >= hi {
+                        return;
+                    }
+                    let sp = hi - lo;
+                    let mut all_dense = true;
+                    for ns in &num_slabs {
+                        if ns.contiguous_slice(lo, hi).is_none() {
+                            all_dense = false;
+                            break;
                         }
-                        [n0, n1, n2] => {
-                            let (a, b, c) = (
-                                &n0.values[s_off..e_off],
-                                &n1.values[s_off..e_off],
-                                &n2.values[s_off..e_off],
-                            );
-                            let mut s = 0.0f64;
-                            for i in 0..span {
-                                s += a[i] * b[i] * c[i];
+                    }
+                    if all_dense {
+                        match num_slabs.as_slice() {
+                            [n0, n1] => {
+                                *total += dot_f64_8way(
+                                    n0.contiguous_slice(lo, hi).unwrap(),
+                                    n1.contiguous_slice(lo, hi).unwrap(),
+                                );
                             }
-                            total += s;
-                        }
-                        many => {
-                            for ro in s_off..e_off {
-                                let mut prod = many[0].values[ro];
-                                for ns in &many[1..] {
-                                    prod *= ns.values[ro];
+                            [n0, n1, n2] => {
+                                let (a, b, c) = (
+                                    n0.contiguous_slice(lo, hi).unwrap(),
+                                    n1.contiguous_slice(lo, hi).unwrap(),
+                                    n2.contiguous_slice(lo, hi).unwrap(),
+                                );
+                                let mut s = 0.0f64;
+                                for i in 0..sp {
+                                    s += a[i] * b[i] * c[i];
                                 }
-                                total += prod;
+                                *total += s;
+                            }
+                            many => {
+                                let slices: Vec<&[f64]> =
+                                    many.iter().map(|ns| ns.contiguous_slice(lo, hi).unwrap()).collect();
+                                for i in 0..sp {
+                                    let mut prod = slices[0][i];
+                                    for sl in &slices[1..] {
+                                        prod *= sl[i];
+                                    }
+                                    *total += prod;
+                                }
+                            }
+                        }
+                    } else {
+                        let start_w = lo >> 6;
+                        let end_w = (hi - 1) >> 6;
+                        for w in start_w..=end_w {
+                            let mut mask = !0u64;
+                            if w == start_w {
+                                mask &= !0u64 << (lo & 63);
+                            }
+                            if w == end_w && ((hi - 1) & 63) < 63 {
+                                mask &= (1u64 << (((hi - 1) & 63) + 1)) - 1;
+                            }
+                            for ns in &num_slabs {
+                                mask &= ns.present[w];
+                            }
+                            while mask != 0 {
+                                let tz = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let ro = (w << 6) + tz;
+                                let mut prod = num_slabs[0].get_present(ro);
+                                for ns in &num_slabs[1..] {
+                                    prod *= ns.get_present(ro);
+                                }
+                                *total += prod;
                             }
                         }
                     }
+                };
+
+                if exc_mask == [0; 4] {
+                    fold_numeric_span(s_off, e_off, &mut total);
                     continue;
                 }
-                // Sparse Numbers fast path: intersect `present` bitmasks across all columns!
-                let start_w = s_off >> 6;
-                let end_w = (e_off - 1) >> 6;
-                for w in start_w..=end_w {
-                    let mut mask = !0u64;
-                    if w == start_w {
-                        mask &= !0u64 << (s_off & 63);
-                    }
-                    if w == end_w && ((e_off - 1) & 63) < 63 {
-                        mask &= (1u64 << (((e_off - 1) & 63) + 1)) - 1;
-                    }
-                    for ns in &num_slabs {
-                        mask &= ns.present[w];
-                    }
-                    while mask != 0 {
-                        let tz = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
+                // Split `s_off..e_off` at the `<= 16` exception rows: run fast SIMD dot_f64_8way on
+                // pure-numeric spans and evaluate exception rows in exact row-major error order!
+                let mut cur = s_off;
+                for w in (s_off >> 6)..=((e_off - 1) >> 6) {
+                    let mut bits = exc_mask[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
                         let ro = (w << 6) + tz;
-                        let mut prod = num_slabs[0].values[ro];
-                        for ns in &num_slabs[1..] {
-                            prod *= ns.values[ro];
+                        if ro > cur {
+                            fold_numeric_span(cur, ro, &mut total);
+                        }
+                        cur = ro + 1;
+                        let abs_r = page_base + ro as u32;
+                        let mut prod = 1.0f64;
+                        for (&(si2, _, _, col), &slab_opt) in cols_spec.iter().zip(&page_slabs) {
+                            let Some(slab) = slab_opt else {
+                                prod = 0.0;
+                                continue;
+                            };
+                            let v_num = match slab {
+                                crate::store::ColSlab::Numbers(ns) => ns.get(ro as u32).unwrap_or(0.0),
+                                crate::store::ColSlab::Values(vs) => match vs.get_val_cow(ro) {
+                                    Some(v) => match v.as_ref() {
+                                        crate::Value::Error(e) => return Some(FValue::Error(*e)),
+                                        crate::Value::Number(n) => *n,
+                                        _ => 0.0,
+                                    },
+                                    None => 0.0,
+                                },
+                                crate::store::ColSlab::Mixed(cs) => match cs.get_view(ro) {
+                                    None => 0.0,
+                                    Some(view) => {
+                                        if view.has_formula() {
+                                            let k = (si2, abs_r, col);
+                                            let fv = if let Some(m) = self.get_memo(k) {
+                                                m.scalar()
+                                            } else if let Some(pv) = self.parallel_values
+                                                && let Some(val) = pv.get(k)
+                                            {
+                                                val.scalar()
+                                            } else {
+                                                to_fvalue(view.value().as_ref())
+                                            };
+                                            match fv {
+                                                FValue::Error(e) => return Some(FValue::Error(e)),
+                                                FValue::Number(n) => n,
+                                                _ => 0.0,
+                                            }
+                                        } else {
+                                            match view.value().as_ref() {
+                                                crate::Value::Error(e) => return Some(FValue::Error(*e)),
+                                                crate::Value::Number(n) => *n,
+                                                _ => 0.0,
+                                            }
+                                        }
+                                    }
+                                },
+                            };
+                            prod *= v_num;
                         }
                         total += prod;
                     }
                 }
+                if cur < e_off {
+                    fold_numeric_span(cur, e_off, &mut total);
+                }
                 continue;
             }
 
-            // Mixed/Values slabs: read directly from already-fetched `page_slabs` without `get_view`.
+            // Mixed/Values slabs: read directly from already-fetched `page_slabs` without `get_view` materialization.
             for ro in s_off..e_off {
                 let abs_r = page_base + ro as u32;
                 let bit_w = ro >> 6;
@@ -10729,7 +11029,7 @@ impl<'a> Calc<'a> {
                     let v_num = match slab {
                         crate::store::ColSlab::Numbers(ns) => {
                             if (ns.present[bit_w] & bit_m) != 0 {
-                                ns.values[ro]
+                                ns.get_present(ro)
                             } else {
                                 0.0
                             }
@@ -10738,17 +11038,20 @@ impl<'a> Calc<'a> {
                             if vs.dict_text().is_some() || (vs.present[bit_w] & bit_m) == 0 {
                                 0.0
                             } else {
-                                match vs.get_val(ro) {
-                                    Some(crate::Value::Error(e)) => return Some(FValue::Error(*e)),
-                                    Some(crate::Value::Number(n)) => *n,
-                                    _ => 0.0,
+                                match vs.get_val_cow(ro) {
+                                    Some(v) => match v.as_ref() {
+                                        crate::Value::Error(e) => return Some(FValue::Error(*e)),
+                                        crate::Value::Number(n) => *n,
+                                        _ => 0.0,
+                                    },
+                                    None => 0.0,
                                 }
                             }
                         }
-                        crate::store::ColSlab::Mixed(cs) => match cs.get_cell(ro) {
+                        crate::store::ColSlab::Mixed(cs) => match cs.get_view(ro) {
                             None => 0.0,
-                            Some(cell) => {
-                                if cell.formula.is_some() {
+                            Some(view) => {
+                                if view.has_formula() {
                                     let k = (si2, abs_r, col);
                                     let fv = if let Some(m) = self.get_memo(k) {
                                         m.scalar()
@@ -10757,7 +11060,7 @@ impl<'a> Calc<'a> {
                                     {
                                         val.scalar()
                                     } else {
-                                        to_fvalue(&cell.value)
+                                        to_fvalue(view.value().as_ref())
                                     };
                                     match fv {
                                         FValue::Error(e) => return Some(FValue::Error(e)),
@@ -10765,7 +11068,7 @@ impl<'a> Calc<'a> {
                                         _ => 0.0,
                                     }
                                 } else {
-                                    match &cell.value {
+                                    match view.value().as_ref() {
                                         crate::Value::Error(e) => return Some(FValue::Error(*e)),
                                         crate::Value::Number(n) => *n,
                                         _ => 0.0,
@@ -11038,6 +11341,40 @@ impl<'a> Calc<'a> {
                                         to_fvalue(&cell.value)
                                     }
                                 }
+                                crate::store::CellView::Shared { value, formula } => {
+                                    if check_nested
+                                        && contains_summary_ref(
+                                            self.wb,
+                                            src_si,
+                                            formula.formula_ref(),
+                                            pos.row,
+                                            pos.col,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    let k = (src_si, pos.row, pos.col);
+                                    if let Some(m) = self.get_memo(k) {
+                                        m.scalar()
+                                    } else if let Some(pv) = self.parallel_values
+                                        && let Some(v) = pv.get(k)
+                                    {
+                                        v.scalar()
+                                    } else if let Some(br) = self.batch_results
+                                        && let Some(v) = br.get(k)
+                                    {
+                                        v.scalar()
+                                    } else if self.outside_scope(k) {
+                                        let v = value.to_cow();
+                                        if !callable_cache_candidate(v.as_ref()) {
+                                            to_fvalue(v.as_ref())
+                                        } else {
+                                            return None;
+                                        }
+                                    } else {
+                                        return None;
+                                    }
+                                }
                             };
                             row_items.push((pos.row, pos.col, val));
                         }
@@ -11096,10 +11433,10 @@ impl<'a> Calc<'a> {
                 if has_scope && !dirty_rows.is_empty() {
                     for &abs_row in dirty_rows {
                         let k = (src_si, abs_row, col);
-                        let Some(src) = self.wb.sheets[src_si].formula_arc_of(abs_row, col) else {
+                        let Some(src) = self.wb.sheets[src_si].formula_ref_of(abs_row, col) else {
                             continue;
                         };
-                        if check_nested && contains_summary(self.wb, src_si, &src, abs_row, col) {
+                        if check_nested && contains_summary_ref(self.wb, src_si, src, abs_row, col) {
                             continue;
                         }
                         if self.has_memo(k)
@@ -11200,66 +11537,133 @@ impl<'a> Calc<'a> {
                             }
                         }
 
+                        let fold_sub_num = |ns: &crate::store::NumberSlab,
+                                            lo: usize,
+                                            hi: usize,
+                                            non_empty: &mut usize,
+                                            num_count: &mut usize,
+                                            sum: &mut StreamingSum,
+                                            prod: &mut f64,
+                                            min_v: &mut f64,
+                                            max_v: &mut f64| {
+                            if lo >= hi {
+                                return;
+                            }
+                            let sp = hi - lo;
+                            if mapped_id == FuncId::CountA {
+                                *non_empty += crate::store::NumberSlab::present_count_in(
+                                    &ns.present,
+                                    lo,
+                                    sp,
+                                );
+                            } else if mapped_id == FuncId::Count {
+                                *num_count += crate::store::NumberSlab::present_count_in(
+                                    &ns.present,
+                                    lo,
+                                    sp,
+                                );
+                            } else if let Some(slice) = ns.contiguous_slice(lo, hi) {
+                                *non_empty += sp;
+                                *num_count += sp;
+                                match mapped_id {
+                                    FuncId::Sum | FuncId::Average => {
+                                        if sum.exact_ok {
+                                            for &n in slice {
+                                                sum.push(n);
+                                            }
+                                        } else {
+                                            sum.extend(slice);
+                                        }
+                                    }
+                                    FuncId::Max => {
+                                        *max_v = (*max_v).max(max_f64_4way(slice));
+                                    }
+                                    FuncId::Min => {
+                                        *min_v = (*min_v).min(min_f64_4way(slice));
+                                    }
+                                    FuncId::Product => {
+                                        for &n in slice {
+                                            *prod *= n;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                ns.for_each_occupied_in(lo, hi, |_, n| {
+                                    *non_empty += 1;
+                                    *num_count += 1;
+                                    if need_sum {
+                                        sum.push(n);
+                                    } else if is_product {
+                                        *prod *= n;
+                                    } else {
+                                        *min_v = (*min_v).min(n);
+                                        *max_v = (*max_v).max(n);
+                                    }
+                                });
+                            }
+                        };
+
                         match slab {
                             crate::store::ColSlab::Numbers(ns) => {
-                                if mapped_id == FuncId::CountA {
-                                    non_empty += crate::store::NumberSlab::present_count_in(
-                                        &ns.present,
-                                        s_off,
-                                        span,
-                                    );
-                                } else if mapped_id == FuncId::Count {
-                                    num_count += crate::store::NumberSlab::present_count_in(
-                                        &ns.present,
-                                        s_off,
-                                        span,
-                                    );
-                                } else if crate::store::NumberSlab::all_present_in(
-                                    &ns.present,
+                                fold_sub_num(
+                                    ns,
                                     s_off,
-                                    span,
-                                ) {
-                                    non_empty += span;
-                                    num_count += span;
-                                    let slice = &ns.values[s_off..e_off];
-                                    match mapped_id {
-                                        FuncId::Sum | FuncId::Average => {
-                                            if sum.exact_ok {
-                                                for &n in slice {
-                                                    sum.push(n);
+                                    e_off,
+                                    &mut non_empty,
+                                    &mut num_count,
+                                    &mut sum,
+                                    &mut prod,
+                                    &mut min_v,
+                                    &mut max_v,
+                                );
+                            }
+                            crate::store::ColSlab::Values(vs) => {
+                                if vs.dict_text().is_some() {
+                                    if mapped_id == FuncId::CountA {
+                                        non_empty += crate::store::NumberSlab::present_count_in(
+                                            &vs.present,
+                                            s_off,
+                                            span,
+                                        );
+                                    }
+                                } else if let Some(ex) = vs.numeric_with_exceptions() {
+                                    fold_sub_num(
+                                        &ex.nums,
+                                        s_off,
+                                        e_off,
+                                        &mut non_empty,
+                                        &mut num_count,
+                                        &mut sum,
+                                        &mut prod,
+                                        &mut min_v,
+                                        &mut max_v,
+                                    );
+                                    for &(ro, ref val) in &ex.exceptions {
+                                        let r = ro as usize;
+                                        if r < s_off || r >= e_off {
+                                            continue;
+                                        }
+                                        match val {
+                                            crate::Value::Empty => {}
+                                            crate::Value::Error(e) => {
+                                                if count_errors_in_counta {
+                                                    non_empty += 1;
+                                                } else if !skip_err_in_agg {
+                                                    let pos = (page_base + u32::from(ro), col);
+                                                    if arg_earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                        arg_earliest_err = Some((pos, *e));
+                                                    }
                                                 }
-                                            } else {
-                                                sum.extend(slice);
+                                            }
+                                            _ => {
+                                                non_empty += 1;
                                             }
                                         }
-                                        FuncId::Max => {
-                                            max_v = max_v.max(max_f64_4way(slice));
-                                        }
-                                        FuncId::Min => {
-                                            min_v = min_v.min(min_f64_4way(slice));
-                                        }
-                                        FuncId::Product => {
-                                            for &n in slice {
-                                                prod *= n;
-                                            }
-                                        }
-                                        _ => {}
                                     }
                                 } else {
-                                    let start_w = s_off >> 6;
-                                    let end_w = (e_off - 1) >> 6;
-                                    for w in start_w..=end_w {
-                                        let mut bits = ns.present[w];
-                                        if w == start_w {
-                                            bits &= !0u64 << (s_off & 63);
-                                        }
-                                        if w == end_w && ((e_off - 1) & 63) < 63 {
-                                            bits &= (1u64 << (((e_off - 1) & 63) + 1)) - 1;
-                                        }
-                                        while bits != 0 {
-                                            let tz = bits.trailing_zeros() as usize;
-                                            bits &= bits - 1;
-                                            let n = ns.values[(w << 6) + tz];
+                                    vs.for_each_view_in(s_off, e_off, |ro, view| match view {
+                                        crate::store::CellView::Number(n) => {
                                             non_empty += 1;
                                             num_count += 1;
                                             if need_sum {
@@ -11271,62 +11675,73 @@ impl<'a> Calc<'a> {
                                                 max_v = max_v.max(n);
                                             }
                                         }
-                                    }
-                                }
-                            }
-                            crate::store::ColSlab::Values(vs) => {
-                                if vs.dict_text().is_some() {
-                                    if mapped_id == FuncId::CountA {
-                                        non_empty += crate::store::NumberSlab::present_count_in(
-                                            &vs.present,
-                                            s_off,
-                                            span,
-                                        );
-                                    }
-                                } else {
-                                    vs.for_each_occupied_in(s_off, e_off, |ro, val| match val {
-                                        crate::Value::Empty => {}
-                                        crate::Value::Number(n) => {
-                                            non_empty += 1;
-                                            num_count += 1;
-                                            if need_sum {
-                                                sum.push(*n);
-                                            } else if is_product {
-                                                prod *= *n;
-                                            } else {
-                                                min_v = min_v.min(*n);
-                                                max_v = max_v.max(*n);
-                                            }
-                                        }
-                                        crate::Value::Error(e) => {
-                                            if count_errors_in_counta {
+                                        crate::store::CellView::Value(val) => match val {
+                                            crate::Value::Empty => {}
+                                            crate::Value::Number(n) => {
                                                 non_empty += 1;
-                                            } else if !skip_err_in_agg {
-                                                let pos = (page_base + ro as u32, col);
-                                                if arg_earliest_err.is_none_or(|(prev, _)| pos < prev) {
-                                                    arg_earliest_err = Some((pos, *e));
+                                                num_count += 1;
+                                                if need_sum {
+                                                    sum.push(*n);
+                                                } else if is_product {
+                                                    prod *= *n;
+                                                } else {
+                                                    min_v = min_v.min(*n);
+                                                    max_v = max_v.max(*n);
                                                 }
                                             }
-                                        }
-                                        _ => {
-                                            non_empty += 1;
-                                        }
+                                            crate::Value::Error(e) => {
+                                                if count_errors_in_counta {
+                                                    non_empty += 1;
+                                                } else if !skip_err_in_agg {
+                                                    let pos = (page_base + ro as u32, col);
+                                                    if arg_earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                        arg_earliest_err = Some((pos, *e));
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                non_empty += 1;
+                                            }
+                                        },
+                                        _ => {}
                                     });
                                 }
                             }
                             crate::store::ColSlab::Mixed(cs) => {
-                                if cs
-                                    .try_for_each_occupied_in(s_off, e_off, |ro, cell| {
-                                        let abs_row = page_base + ro as u32;
+                                if let Some(ex) = cs.numeric_with_exceptions() {
+                                    let mut cur = s_off;
+                                    for &(ro_u8, ref cell) in &ex.exceptions {
+                                        let ro = ro_u8 as usize;
+                                        if ro < s_off {
+                                            continue;
+                                        }
+                                        if ro >= e_off {
+                                            break;
+                                        }
+                                        if ro > cur {
+                                            fold_sub_num(
+                                                &ex.nums,
+                                                cur,
+                                                ro,
+                                                &mut non_empty,
+                                                &mut num_count,
+                                                &mut sum,
+                                                &mut prod,
+                                                &mut min_v,
+                                                &mut max_v,
+                                            );
+                                        }
+                                        cur = ro + 1;
+                                        let abs_row = page_base + u32::from(ro_u8);
                                         let fv = if let Some(src) = cell.formula.as_deref() {
                                             if check_nested
                                                 && contains_summary(self.wb, src_si, src, abs_row, col)
                                             {
-                                                return Ok(());
+                                                continue;
                                             }
                                             if slab_uses_cached_only {
                                                 if callable_cache_candidate(&cell.value) {
-                                                    return Err(());
+                                                    return None;
                                                 }
                                                 to_fvalue(&cell.value)
                                             } else {
@@ -11347,11 +11762,99 @@ impl<'a> Calc<'a> {
                                                 {
                                                     to_fvalue(&cell.value)
                                                 } else {
-                                                    return Err(());
+                                                    return None;
                                                 }
                                             }
                                         } else {
                                             to_fvalue(&cell.value)
+                                        };
+                                        match fv {
+                                            FValue::Empty => {}
+                                            FValue::Number(n) => {
+                                                non_empty += 1;
+                                                num_count += 1;
+                                                if need_sum {
+                                                    sum.push(n);
+                                                } else if is_product {
+                                                    prod *= n;
+                                                } else {
+                                                    min_v = min_v.min(n);
+                                                    max_v = max_v.max(n);
+                                                }
+                                            }
+                                            FValue::Error(e) => {
+                                                if count_errors_in_counta {
+                                                    non_empty += 1;
+                                                } else if !skip_err_in_agg {
+                                                    let pos = (abs_row, col);
+                                                    if arg_earliest_err
+                                                        .is_none_or(|(prev, _)| pos < prev)
+                                                    {
+                                                        arg_earliest_err = Some((pos, e));
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                non_empty += 1;
+                                            }
+                                        }
+                                    }
+                                    if cur < e_off {
+                                        fold_sub_num(
+                                            &ex.nums,
+                                            cur,
+                                            e_off,
+                                            &mut non_empty,
+                                            &mut num_count,
+                                            &mut sum,
+                                            &mut prod,
+                                            &mut min_v,
+                                            &mut max_v,
+                                        );
+                                    }
+                                } else if cs
+                                    .try_for_each_view_in(s_off, e_off, |ro, view| {
+                                        let abs_row = page_base + ro as u32;
+                                        let fv = if let Some(fr) = view.formula_ref() {
+                                            if check_nested
+                                                && contains_summary_ref(
+                                                    self.wb, src_si, fr, abs_row, col,
+                                                )
+                                            {
+                                                return Ok(());
+                                            }
+                                            if slab_uses_cached_only {
+                                                let val_cow = view.value();
+                                                if callable_cache_candidate(val_cow.as_ref()) {
+                                                    return Err(());
+                                                }
+                                                to_fvalue(val_cow.as_ref())
+                                            } else {
+                                                let k = (src_si, abs_row, col);
+                                                if let Some(m) = self.get_memo(k) {
+                                                    m.scalar()
+                                                } else if let Some(val) = agg_cursor
+                                                    .as_mut()
+                                                    .and_then(|cur| cur.get(abs_row))
+                                                {
+                                                    val.scalar()
+                                                } else if let Some(br) = self.batch_results
+                                                    && let Some(val) = br.get(k)
+                                                {
+                                                    val.scalar()
+                                                } else if self.outside_scope(k) {
+                                                    let val_cow = view.value();
+                                                    if !callable_cache_candidate(val_cow.as_ref()) {
+                                                        to_fvalue(val_cow.as_ref())
+                                                    } else {
+                                                        return Err(());
+                                                    }
+                                                } else {
+                                                    return Err(());
+                                                }
+                                            }
+                                        } else {
+                                            to_fvalue(view.value().as_ref())
                                         };
                                         match fv {
                                             FValue::Empty => {}
@@ -11761,12 +12264,13 @@ impl<'a> Calc<'a> {
             }
             let base = p.page * crate::store::PAGE_ROWS;
             if cs
-                .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                    if cell.formula.is_some() {
+                .try_for_each_view_in(p.start, p.end, |ro, view| {
+                    if view.has_formula() {
                         let k = (si, base + ro as u32, col as u32);
                         let ok = self.has_memo(k)
                             || self.parallel_values.is_some_and(|pv| pv.is_ready(k))
-                            || (self.outside_scope(k) && !callable_cache_candidate(&cell.value));
+                            || (self.outside_scope(k)
+                                && !callable_cache_candidate(view.value().as_ref()));
                         if !ok {
                             return Err(());
                         }
@@ -13479,29 +13983,137 @@ impl<'a> Calc<'a> {
         let numbers_const_match = crit.num.is_none().then(|| crit.matches_number(0.0));
 
         // Ultra-fast single-thread O(pages) POPCNT path when ALL slabs are `ColSlab::Numbers`
-        // and the criterion is a text/non-numeric criterion (`numbers_const_match.is_some()`):
+        // or formula-free `NumericWithExceptions` and the criterion is a text/non-numeric criterion:
         // counts 200k numeric rows via hardware POPCNT without loading a single f64 or spawning threads!
+        let all_popcnt_eligible = pages.iter().all(|p| match p.cells.as_ref() {
+            crate::store::ColSlab::Numbers(_) => true,
+            crate::store::ColSlab::Values(vs) => vs.numeric_with_exceptions().is_some(),
+            crate::store::ColSlab::Mixed(cs) => {
+                cs.numeric_with_exceptions().is_some() && !cs.has_formula_in(p.start, p.end)
+            }
+        });
         if let Some(match_all_nums) = numbers_const_match
-            && pages.iter().all(|p| p.cells.is_numbers())
+            && all_popcnt_eligible
         {
             let mut total_non_blank = 0usize;
+            let mut total_count = 0usize;
+            let mut empty_val_seen = 0usize;
+            let mut text_map: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+            let mut text_entries = 0usize;
+            let mut text_overflow = false;
             for p in &pages {
-                if let crate::store::ColSlab::Numbers(ns) = p.cells.as_ref() {
-                    total_non_blank += crate::store::NumberSlab::present_count_in(
-                        &ns.present,
-                        p.start,
-                        p.end - p.start,
-                    );
+                let page_base = p.page * crate::store::PAGE_ROWS;
+                let span = p.end - p.start;
+                match p.cells.as_ref() {
+                    crate::store::ColSlab::Numbers(ns) => {
+                        let cnt = crate::store::NumberSlab::present_count_in(
+                            &ns.present,
+                            p.start,
+                            span,
+                        );
+                        total_non_blank += cnt;
+                        if match_all_nums {
+                            total_count += cnt;
+                        }
+                    }
+                    crate::store::ColSlab::Values(vs) => {
+                        let ex = vs.numeric_with_exceptions().unwrap();
+                        let cnt = crate::store::NumberSlab::present_count_in(
+                            &ex.nums.present,
+                            p.start,
+                            span,
+                        );
+                        total_non_blank += cnt;
+                        if match_all_nums {
+                            total_count += cnt;
+                        }
+                        for &(ro, ref val) in &ex.exceptions {
+                            let r = ro as usize;
+                            if r < p.start || r >= p.end {
+                                continue;
+                            }
+                            if matches!(val, crate::Value::Empty) {
+                                continue;
+                            }
+                            total_non_blank += 1;
+                            if crit.matches_value(val) {
+                                total_count += 1;
+                            }
+                            if build_text_index && !text_overflow {
+                                if let crate::Value::Text(s) = val {
+                                    let row_off = (page_base + u32::from(ro) - r1) as usize;
+                                    let key_s = if s.is_ascii() {
+                                        s.to_ascii_lowercase()
+                                    } else {
+                                        s.to_lowercase()
+                                    };
+                                    text_map.entry(key_s).or_default().push(row_off);
+                                    text_entries += 1;
+                                    if text_entries > 2_097_152 {
+                                        text_overflow = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    crate::store::ColSlab::Mixed(cs) => {
+                        let ex = cs.numeric_with_exceptions().unwrap();
+                        let cnt = crate::store::NumberSlab::present_count_in(
+                            &ex.nums.present,
+                            p.start,
+                            span,
+                        );
+                        total_non_blank += cnt;
+                        if match_all_nums {
+                            total_count += cnt;
+                        }
+                        for &(ro, ref cell) in &ex.exceptions {
+                            let r = ro as usize;
+                            if r < p.start || r >= p.end {
+                                continue;
+                            }
+                            if matches!(cell.value, crate::Value::Empty) {
+                                empty_val_seen += 1;
+                                total_non_blank += 1;
+                                if crit.matches(&FValue::Empty) {
+                                    total_count += 1;
+                                }
+                                continue;
+                            }
+                            total_non_blank += 1;
+                            if crit.matches_value(&cell.value) {
+                                total_count += 1;
+                            }
+                            if build_text_index && !text_overflow {
+                                if let crate::Value::Text(s) = &cell.value {
+                                    let row_off = (page_base + u32::from(ro) - r1) as usize;
+                                    let key_s = if s.is_ascii() {
+                                        s.to_ascii_lowercase()
+                                    } else {
+                                        s.to_lowercase()
+                                    };
+                                    text_map.entry(key_s).or_default().push(row_off);
+                                    text_entries += 1;
+                                    if text_entries > 2_097_152 {
+                                        text_overflow = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            let mut total_count = if match_all_nums { total_non_blank } else { 0 };
             let blank_rows = len - total_non_blank;
             if crit.matches(&FValue::Empty) {
                 total_count += blank_rows;
             }
-            if build_text_index {
-                self.count_indexes
-                    .insert_streamed_text(gk, 0, FxHashMap::default(), blank_rows);
+            if build_text_index && !text_overflow {
+                self.count_indexes.insert_streamed_text(
+                    gk,
+                    text_entries,
+                    text_map,
+                    blank_rows + empty_val_seen,
+                );
             }
             self.range_reads += len;
             return Some(FValue::number(total_count as f64));
@@ -13577,70 +14189,204 @@ impl<'a> Calc<'a> {
                                         if m {
                                             count += cnt;
                                         }
-                                    } else if crate::store::NumberSlab::all_present_in(
-                                        &ns.present,
-                                        p.start,
-                                        span,
-                                    ) {
+                                    } else if let Some(slice) = ns.contiguous_slice(p.start, p.end) {
                                         non_blank_seen += span;
-                                        for &n in &ns.values[p.start..p.end] {
+                                        for &n in slice {
                                             if crit.matches_number(n) {
                                                 count += 1;
                                             }
                                         }
                                     } else {
-                                        for ro in p.start..p.end {
-                                            if (ns.present[ro / 64] & (1u64 << (ro % 64))) != 0 {
-                                                non_blank_seen += 1;
-                                                if crit.matches_number(ns.values[ro]) {
-                                                    count += 1;
-                                                }
+                                        ns.for_each_occupied_in(p.start, p.end, |_, n| {
+                                            non_blank_seen += 1;
+                                            if crit.matches_number(n) {
+                                                count += 1;
                                             }
-                                        }
+                                        });
                                     }
                                 }
                                 crate::store::ColSlab::Values(vs) => {
-                                    vs.for_each_occupied_in(p.start, p.end, |ro, val| {
-                                        match val {
-                                            crate::Value::Empty => return,
-                                            crate::Value::Number(_) if skip_numbers_fast => {
-                                                non_blank_seen += 1;
-                                                return;
+                                    if let Some(ex) = vs.numeric_with_exceptions() {
+                                        let span = p.end - p.start;
+                                        if let Some(m) = numbers_const_match {
+                                            let cnt = crate::store::NumberSlab::present_count_in(
+                                                &ex.nums.present,
+                                                p.start,
+                                                span,
+                                            );
+                                            non_blank_seen += cnt;
+                                            if m {
+                                                count += cnt;
                                             }
-                                            _ => {}
+                                        } else if let Some(slice) =
+                                            ex.nums.contiguous_slice(p.start, p.end)
+                                        {
+                                            non_blank_seen += span;
+                                            for &n in slice {
+                                                if crit.matches_number(n) {
+                                                    count += 1;
+                                                }
+                                            }
+                                        } else {
+                                            ex.nums.for_each_occupied_in(p.start, p.end, |_, n| {
+                                                non_blank_seen += 1;
+                                                if crit.matches_number(n) {
+                                                    count += 1;
+                                                }
+                                            });
                                         }
-                                        non_blank_seen += 1;
-                                        if crit.matches_value(val) {
-                                            count += 1;
-                                        }
-                                        if build_text_index && !text_overflow {
-                                            match val {
-                                                crate::Value::Number(_)
-                                                | crate::Value::Error(_)
-                                                | crate::Value::Bool(_) => {}
-                                                crate::Value::Empty => empty_value_seen += 1,
-                                                crate::Value::Text(s) => {
-                                                    let row_off = (page_base + ro as u32 - r1) as usize;
-                                                    let key_s = if s.is_ascii() {
-                                                        s.to_ascii_lowercase()
-                                                    } else {
-                                                        s.to_lowercase()
-                                                    };
-                                                    text_map.entry(key_s).or_default().push(row_off);
-                                                    text_entries += 1;
-                                                    if text_entries > 2_097_152 {
-                                                        text_overflow = true;
-                                                    }
+                                        for &(ro, ref val) in &ex.exceptions {
+                                            let r = ro as usize;
+                                            if r < p.start || r >= p.end {
+                                                continue;
+                                            }
+                                            if matches!(val, crate::Value::Empty) {
+                                                continue;
+                                            }
+                                            non_blank_seen += 1;
+                                            if crit.matches_value(val) {
+                                                count += 1;
+                                            }
+                                            if build_text_index
+                                                && !text_overflow
+                                                && let crate::Value::Text(s) = val
+                                            {
+                                                let row_off = (page_base + u32::from(ro) - r1) as usize;
+                                                let key_s = if s.is_ascii() {
+                                                    s.to_ascii_lowercase()
+                                                } else {
+                                                    s.to_lowercase()
+                                                };
+                                                text_map.entry(key_s).or_default().push(row_off);
+                                                text_entries += 1;
+                                                if text_entries > 2_097_152 {
+                                                    text_overflow = true;
                                                 }
                                             }
                                         }
-                                    });
+                                    } else {
+                                        vs.for_each_view_in(p.start, p.end, |ro, view| match view {
+                                            crate::store::CellView::Number(n) => {
+                                                non_blank_seen += 1;
+                                                if !skip_numbers_fast && crit.matches_number(n) {
+                                                    count += 1;
+                                                }
+                                            }
+                                            crate::store::CellView::Value(val) => {
+                                                match val {
+                                                    crate::Value::Empty => return,
+                                                    crate::Value::Number(_) if skip_numbers_fast => {
+                                                        non_blank_seen += 1;
+                                                        return;
+                                                    }
+                                                    _ => {}
+                                                }
+                                                non_blank_seen += 1;
+                                                if crit.matches_value(val) {
+                                                    count += 1;
+                                                }
+                                                if build_text_index && !text_overflow {
+                                                    match val {
+                                                        crate::Value::Number(_)
+                                                        | crate::Value::Error(_)
+                                                        | crate::Value::Bool(_) => {}
+                                                        crate::Value::Empty => empty_value_seen += 1,
+                                                        crate::Value::Text(s) => {
+                                                            let row_off = (page_base + ro as u32 - r1) as usize;
+                                                            let key_s = if s.is_ascii() {
+                                                                s.to_ascii_lowercase()
+                                                            } else {
+                                                                s.to_lowercase()
+                                                            };
+                                                            text_map.entry(key_s).or_default().push(row_off);
+                                                            text_entries += 1;
+                                                            if text_entries > 2_097_152 {
+                                                                text_overflow = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        });
+                                    }
                                 }
                                 crate::store::ColSlab::Mixed(cs) => {
-                                    if cs
-                                        .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
-                                            if cell.formula.is_none() {
-                                                match &cell.value {
+                                    if let Some(ex) = cs.numeric_with_exceptions() {
+                                        if ex.exceptions.iter().any(|&(ro, ref c)| {
+                                            let r = ro as usize;
+                                            r >= p.start && r < p.end && c.formula.is_some()
+                                        }) {
+                                            aborted.store(true, Ordering::Relaxed);
+                                            return;
+                                        }
+                                        let span = p.end - p.start;
+                                        if let Some(m) = numbers_const_match {
+                                            let cnt = crate::store::NumberSlab::present_count_in(
+                                                &ex.nums.present,
+                                                p.start,
+                                                span,
+                                            );
+                                            non_blank_seen += cnt;
+                                            if m {
+                                                count += cnt;
+                                            }
+                                        } else if let Some(slice) =
+                                            ex.nums.contiguous_slice(p.start, p.end)
+                                        {
+                                            non_blank_seen += span;
+                                            for &n in slice {
+                                                if crit.matches_number(n) {
+                                                    count += 1;
+                                                }
+                                            }
+                                        } else {
+                                            ex.nums.for_each_occupied_in(p.start, p.end, |_, n| {
+                                                non_blank_seen += 1;
+                                                if crit.matches_number(n) {
+                                                    count += 1;
+                                                }
+                                            });
+                                        }
+                                        for &(ro, ref cell) in &ex.exceptions {
+                                            let r = ro as usize;
+                                            if r < p.start || r >= p.end {
+                                                continue;
+                                            }
+                                            if matches!(cell.value, crate::Value::Empty) {
+                                                continue;
+                                            }
+                                            non_blank_seen += 1;
+                                            if !skip_numbers_fast
+                                                || !matches!(cell.value, crate::Value::Number(_))
+                                            {
+                                                if crit.matches_value(&cell.value) {
+                                                    count += 1;
+                                                }
+                                            }
+                                            if build_text_index
+                                                && !text_overflow
+                                                && let crate::Value::Text(s) = &cell.value
+                                            {
+                                                let row_off = (page_base + u32::from(ro) - r1) as usize;
+                                                let key_s = if s.is_ascii() {
+                                                    s.to_ascii_lowercase()
+                                                } else {
+                                                    s.to_lowercase()
+                                                };
+                                                text_map.entry(key_s).or_default().push(row_off);
+                                                text_entries += 1;
+                                                if text_entries > 2_097_152 {
+                                                    text_overflow = true;
+                                                }
+                                            }
+                                        }
+                                    } else if cs
+                                        .try_for_each_view_in(p.start, p.end, |ro, view| {
+                                            if !view.has_formula() {
+                                                let val_cow = view.value();
+                                                let val = val_cow.as_ref();
+                                                match val {
                                                     crate::Value::Empty => return Ok(()),
                                                     crate::Value::Number(_) if skip_numbers_fast => {
                                                         non_blank_seen += 1;
@@ -13649,11 +14395,11 @@ impl<'a> Calc<'a> {
                                                     _ => {}
                                                 }
                                                 non_blank_seen += 1;
-                                                if crit.matches_value(&cell.value) {
+                                                if crit.matches_value(val) {
                                                     count += 1;
                                                 }
                                                 if build_text_index && !text_overflow {
-                                                    match &cell.value {
+                                                    match val {
                                                         crate::Value::Number(_)
                                                         | crate::Value::Error(_)
                                                         | crate::Value::Bool(_) => {}
@@ -13774,69 +14520,242 @@ impl<'a> Calc<'a> {
                         if m {
                             count += cnt;
                         }
-                    } else if crate::store::NumberSlab::all_present_in(&ns.present, p.start, span) {
+                    } else if let Some(slice) = ns.contiguous_slice(p.start, p.end) {
                         non_blank_seen += span;
-                        for &n in &ns.values[p.start..p.end] {
+                        for &n in slice {
                             if crit.matches_number(n) {
                                 count += 1;
                             }
                         }
                     } else {
-                        for ro in p.start..p.end {
-                            if (ns.present[ro / 64] & (1u64 << (ro % 64))) != 0 {
-                                non_blank_seen += 1;
-                                if crit.matches_number(ns.values[ro]) {
-                                    count += 1;
-                                }
+                        ns.for_each_occupied_in(p.start, p.end, |_, n| {
+                            non_blank_seen += 1;
+                            if crit.matches_number(n) {
+                                count += 1;
                             }
-                        }
+                        });
                     }
                 }
                 crate::store::ColSlab::Values(vs) => {
-                    vs.for_each_occupied_in(p.start, p.end, |ro, val| {
-                        non_blank_seen += 1;
-                        if skip_numbers_fast && matches!(val, crate::Value::Number(_)) {
-                            return;
+                    if let Some(ex) = vs.numeric_with_exceptions() {
+                        let span = p.end - p.start;
+                        if let Some(m) = numbers_const_match {
+                            let cnt = crate::store::NumberSlab::present_count_in(
+                                &ex.nums.present,
+                                p.start,
+                                span,
+                            );
+                            non_blank_seen += cnt;
+                            if m {
+                                count += cnt;
+                            }
+                        } else if let Some(slice) = ex.nums.contiguous_slice(p.start, p.end) {
+                            non_blank_seen += span;
+                            for &n in slice {
+                                if crit.matches_number(n) {
+                                    count += 1;
+                                }
+                            }
+                        } else {
+                            ex.nums.for_each_occupied_in(p.start, p.end, |_, n| {
+                                non_blank_seen += 1;
+                                if crit.matches_number(n) {
+                                    count += 1;
+                                }
+                            });
                         }
-                        if crit.matches_value(val) {
-                            count += 1;
-                        }
-                        if build_text_index && !text_overflow {
-                            match val {
-                                crate::Value::Number(_)
-                                | crate::Value::Error(_)
-                                | crate::Value::Bool(_) => {}
-                                crate::Value::Empty => empty_value_seen += 1,
-                                crate::Value::Text(s) => {
-                                    let row_off = (page_base + ro as u32 - r1) as usize;
-                                    let key_s = if s.is_ascii() {
-                                        s.to_ascii_lowercase()
-                                    } else {
-                                        s.to_lowercase()
-                                    };
-                                    text_map.entry(key_s).or_default().push(row_off);
-                                    text_entries += 1;
-                                    if text_entries > 2_097_152 {
-                                        text_overflow = true;
+                        for &(ro, ref val) in &ex.exceptions {
+                            let r = ro as usize;
+                            if r < p.start || r >= p.end {
+                                continue;
+                            }
+                            non_blank_seen += 1;
+                            if crit.matches_value(val) {
+                                count += 1;
+                            }
+                            if build_text_index && !text_overflow {
+                                match val {
+                                    crate::Value::Number(_)
+                                    | crate::Value::Error(_)
+                                    | crate::Value::Bool(_) => {}
+                                    crate::Value::Empty => empty_value_seen += 1,
+                                    crate::Value::Text(s) => {
+                                        let row_off = (page_base + u32::from(ro) - r1) as usize;
+                                        let key_s = if s.is_ascii() {
+                                            s.to_ascii_lowercase()
+                                        } else {
+                                            s.to_lowercase()
+                                        };
+                                        text_map.entry(key_s).or_default().push(row_off);
+                                        text_entries += 1;
+                                        if text_entries > 2_097_152 {
+                                            text_overflow = true;
+                                        }
                                     }
                                 }
                             }
                         }
-                    });
+                    } else {
+                        vs.for_each_view_in(p.start, p.end, |ro, view| {
+                            non_blank_seen += 1;
+                            match view {
+                                crate::store::CellView::Number(n) => {
+                                    if !skip_numbers_fast && crit.matches_number(n) {
+                                        count += 1;
+                                    }
+                                }
+                                crate::store::CellView::Value(val) => {
+                                    if skip_numbers_fast && matches!(val, crate::Value::Number(_)) {
+                                        return;
+                                    }
+                                    if crit.matches_value(val) {
+                                        count += 1;
+                                    }
+                                    if build_text_index && !text_overflow {
+                                        match val {
+                                            crate::Value::Number(_)
+                                            | crate::Value::Error(_)
+                                            | crate::Value::Bool(_) => {}
+                                            crate::Value::Empty => empty_value_seen += 1,
+                                            crate::Value::Text(s) => {
+                                                let row_off = (page_base + ro as u32 - r1) as usize;
+                                                let key_s = if s.is_ascii() {
+                                                    s.to_ascii_lowercase()
+                                                } else {
+                                                    s.to_lowercase()
+                                                };
+                                                text_map.entry(key_s).or_default().push(row_off);
+                                                text_entries += 1;
+                                                if text_entries > 2_097_152 {
+                                                    text_overflow = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        });
+                    }
                 }
                 crate::store::ColSlab::Mixed(cs) => {
-                    if cs
-                        .try_for_each_occupied_in(p.start, p.end, |ro, cell| {
+                    if let Some(ex) = cs.numeric_with_exceptions() {
+                        let span = p.end - p.start;
+                        if let Some(m) = numbers_const_match {
+                            let cnt = crate::store::NumberSlab::present_count_in(
+                                &ex.nums.present,
+                                p.start,
+                                span,
+                            );
+                            non_blank_seen += cnt;
+                            if m {
+                                count += cnt;
+                            }
+                        } else if let Some(slice) = ex.nums.contiguous_slice(p.start, p.end) {
+                            non_blank_seen += span;
+                            for &n in slice {
+                                if crit.matches_number(n) {
+                                    count += 1;
+                                }
+                            }
+                        } else {
+                            ex.nums.for_each_occupied_in(p.start, p.end, |_, n| {
+                                non_blank_seen += 1;
+                                if crit.matches_number(n) {
+                                    count += 1;
+                                }
+                            });
+                        }
+                        for &(ro, ref cell) in &ex.exceptions {
+                            let r = ro as usize;
+                            if r < p.start || r >= p.end {
+                                continue;
+                            }
                             non_blank_seen += 1;
                             if cell.formula.is_none() {
                                 if skip_numbers_fast && matches!(cell.value, crate::Value::Number(_)) {
-                                    return Ok(());
+                                    continue;
                                 }
                                 if crit.matches_value(&cell.value) {
                                     count += 1;
                                 }
                                 if build_text_index && !text_overflow {
                                     match &cell.value {
+                                        crate::Value::Number(_)
+                                        | crate::Value::Error(_)
+                                        | crate::Value::Bool(_) => {}
+                                        crate::Value::Empty => empty_value_seen += 1,
+                                        crate::Value::Text(s) => {
+                                            let row_off = (page_base + u32::from(ro) - r1) as usize;
+                                            let key_s = if s.is_ascii() {
+                                                s.to_ascii_lowercase()
+                                            } else {
+                                                s.to_lowercase()
+                                            };
+                                            text_map.entry(key_s).or_default().push(row_off);
+                                            text_entries += 1;
+                                            if text_entries > 2_097_152 {
+                                                text_overflow = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let abs_row = page_base + u32::from(ro);
+                                let k = (si, abs_row, col);
+                                let fv = if let Some(m) = self.get_memo(k) {
+                                    m.scalar()
+                                } else if let Some(val) =
+                                    pv_cursor.as_mut().and_then(|cur| cur.get(abs_row))
+                                {
+                                    val.scalar()
+                                } else if self.outside_scope(k) && !callable_cache_candidate(&cell.value) {
+                                    to_fvalue(&cell.value)
+                                } else {
+                                    return None;
+                                };
+                                if crit.matches(&fv) {
+                                    count += 1;
+                                }
+                                if build_text_index && !text_overflow {
+                                    match fv {
+                                        FValue::Number(_)
+                                        | FValue::Array(_)
+                                        | FValue::Lambda(_)
+                                        | FValue::Error(_)
+                                        | FValue::Bool(_) => {}
+                                        FValue::Empty => empty_value_seen += 1,
+                                        FValue::Text(s) => {
+                                            let row_off = (abs_row - r1) as usize;
+                                            let key_s = if s.is_ascii() {
+                                                s.to_ascii_lowercase()
+                                            } else {
+                                                s.to_lowercase()
+                                            };
+                                            text_map.entry(key_s).or_default().push(row_off);
+                                            text_entries += 1;
+                                            if text_entries > 2_097_152 {
+                                                text_overflow = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if cs
+                        .try_for_each_view_in(p.start, p.end, |ro, view| {
+                            non_blank_seen += 1;
+                            if !view.has_formula() {
+                                let val_cow = view.value();
+                                let val = val_cow.as_ref();
+                                if skip_numbers_fast && matches!(val, crate::Value::Number(_)) {
+                                    return Ok(());
+                                }
+                                if crit.matches_value(val) {
+                                    count += 1;
+                                }
+                                if build_text_index && !text_overflow {
+                                    match val {
                                         crate::Value::Number(_)
                                         | crate::Value::Error(_)
                                         | crate::Value::Bool(_) => {}
@@ -13865,8 +14784,13 @@ impl<'a> Calc<'a> {
                                     pv_cursor.as_mut().and_then(|cur| cur.get(abs_row))
                                 {
                                     val.scalar()
-                                } else if self.outside_scope(k) && !callable_cache_candidate(&cell.value) {
-                                    to_fvalue(&cell.value)
+                                } else if self.outside_scope(k) {
+                                    let val_cow = view.value();
+                                    if !callable_cache_candidate(val_cow.as_ref()) {
+                                        to_fvalue(val_cow.as_ref())
+                                    } else {
+                                        return Err(());
+                                    }
                                 } else {
                                     return Err(());
                                 };
@@ -16594,36 +17518,27 @@ impl<'a> Calc<'a> {
                         }
                         match slab.as_ref() {
                             crate::store::ColSlab::Numbers(ns) => {
-                                let start_w = s_off >> 6;
-                                let end_w = (e_off - 1) >> 6;
-                                for w in start_w..=end_w {
-                                    let mut bits = ns.present[w];
-                                    if w == start_w {
-                                        bits &= !0u64 << (s_off & 63);
-                                    }
-                                    if w == end_w && ((e_off - 1) & 63) < 63 {
-                                        bits &= (1u64 << (((e_off - 1) & 63) + 1)) - 1;
-                                    }
-                                    while bits != 0 {
-                                        let tz = bits.trailing_zeros() as usize;
-                                        bits &= bits - 1;
-                                        out.push(FValue::Number(ns.values[(w << 6) + tz]));
-                                    }
-                                }
+                                ns.for_each_occupied_in(s_off, e_off, |_, n| {
+                                    out.push(FValue::Number(n));
+                                });
                             }
                             crate::store::ColSlab::Values(vs) => {
-                                vs.for_each_occupied_in(s_off, e_off, |_, v| {
-                                    out.push(to_fvalue(v));
+                                vs.for_each_view_in(s_off, e_off, |_, view| match view {
+                                    crate::store::CellView::Number(n) => out.push(FValue::Number(n)),
+                                    crate::store::CellView::Value(v) => out.push(to_fvalue(v)),
+                                    _ => {}
                                 });
                             }
                             crate::store::ColSlab::Mixed(cs) => {
                                 let has_f = cs.has_formula_in(s_off, e_off);
                                 let mut pending_rows: Vec<(u32, bool)> = Vec::new();
-                                cs.for_each_occupied_in(s_off, e_off, |ro, cell| {
+                                cs.for_each_view_in(s_off, e_off, |ro, view| {
                                     let abs_row = page_base + ro as u32;
-                                    if let Some(src) = cell.formula.as_deref() {
+                                    if let Some(fr) = view.formula_ref() {
                                         if check_nested
-                                            && contains_summary(self.wb, source, src, abs_row, c1_u)
+                                            && contains_summary_ref(
+                                                self.wb, source, fr, abs_row, c1_u,
+                                            )
                                         {
                                             return;
                                         }
@@ -16657,11 +17572,9 @@ impl<'a> Calc<'a> {
                 } else {
                     let mut coords: Vec<(u32, u32, bool)> = Vec::new();
                     for (pos, view) in self.wb.sheets[source].iter_rect_views((va, c1_u, vb, scan_c2)) {
-                        if let crate::store::CellView::Cell(cell) = view
-                            && let Some(src) = cell.formula.as_deref()
-                        {
+                        if let Some(fr) = view.formula_ref() {
                             if check_nested
-                                && contains_summary(self.wb, source, src, pos.row, pos.col)
+                                && contains_summary_ref(self.wb, source, fr, pos.row, pos.col)
                             {
                                 continue;
                             }
@@ -16722,8 +17635,8 @@ impl<'a> Calc<'a> {
                 let col = c1_u + j as u32;
                 let index = i * cols + j;
                 if sheet
-                    .formula_of(row, col)
-                    .is_some_and(|src| contains_summary(self.wb, source, src, row, col))
+                    .formula_ref_of(row, col)
+                    .is_some_and(|fr| contains_summary_ref(self.wb, source, fr, row, col))
                 {
                     out.get_or_insert_with(|| values[..index].to_vec());
                 } else if let Some(out) = &mut out {
@@ -18968,23 +19881,24 @@ pub(crate) enum SpillProbe {
 /// localized `spill_watch` rectangle instead of forcing `requires_full_recalc()`.
 pub(crate) fn probe_blocked_spill_shape(wb: &Workbook, key: deps::CellKey) -> SpillProbe {
     let (si, r, c) = key;
-    let Some(f_arc) = wb
+    let Some(f_ref) = wb
         .sheets
         .get(si)
-        .and_then(|s| s.formula_arc_of(r, c))
+        .and_then(|s| s.formula_ref_of(r, c))
     else {
         return SpillProbe::NotSpillAnchor;
     };
-    let raw = f_arc.strip_prefix('=').unwrap_or(f_arc);
     // O(1) fast-reject: pure scalar formulas (`=A1+B1`, `=IF(A1>0,B1,C1)`, etc.) can never
     // produce a multi-cell spill array — skip `deps::parallel_inputs` and `Calc` allocation!
     let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
-    if (!has_tables || !raw.contains('['))
-        && compiled::with_eval_arc(f_arc, r, c, |_, _, _, kind| kind != compiled::ScalarKind::None)
+    if (!has_tables || !f_ref.has_bracket())
+        && compiled::with_eval_ref(f_ref, r, c, |_, _, _, kind| kind != compiled::ScalarKind::None)
             .unwrap_or(false)
     {
         return SpillProbe::NotSpillAnchor;
     }
+    let f_cow = f_ref.as_cow();
+    let raw = f_cow.strip_prefix('=').unwrap_or(f_cow.as_ref());
     let Some(rects) = deps::parallel_inputs(wb, key, raw) else {
         return SpillProbe::Unresolved;
     };
@@ -19365,7 +20279,7 @@ fn spill_edit_seeds<'a>(
             let single_scalar = (anchor.row, anchor.col) == (r1, c1)
                 && (r1, c1) == (r2, c2)
                 && !sheet.spill_shapes.contains_key(&anchor)
-                && sheet.formula_of(r1, c1).is_some();
+                && sheet.formula_ref_of(r1, c1).is_some();
             if single_scalar {
                 continue;
             }
@@ -19379,7 +20293,7 @@ fn spill_edit_seeds<'a>(
         }
         for (&anchor, &(rows, cols)) in &sheet.spill_shapes {
             let key = (si, anchor.row, anchor.col);
-            if sheet.formula_of(anchor.row, anchor.col).is_none() {
+            if sheet.formula_ref_of(anchor.row, anchor.col).is_none() {
                 return None;
             }
             let hits = |height: u32, width: u32| {
@@ -19809,12 +20723,12 @@ fn recalc_dirty_impl(
     // the workbook quantizes each formula before its dependents can read the result.
     let use_dirty = !wb.precision_as_displayed && !deps.requires_full_recalc() && !has_registered_data_tables(wb);
     let Some(seeds) = use_dirty.then(|| spill_edit_seeds(wb,deps,seeds,true)).flatten() else {
-        if small_interactive && wb.sheets.iter().any(|sh| sh.formula_cells().any(|(key, cell)| {
-            cell.formula.as_ref().is_some_and(|src| sequence_needs_budget(sh, src, key.row, key.col))
+        if small_interactive && wb.sheets.iter().any(|sh| sh.formula_cells().any(|(key, view)| {
+            view.formula_ref().is_some_and(|src| sequence_needs_budget(sh, src, key.row, key.col))
         })) {
             return None;
         }
-        let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
+        let count = wb.sheets.iter().map(|s| s.formula_count()).sum();
         return recalc_all_force_impl(wb, cancel, None).then_some(count);
     };
     let seeds = seeds.as_ref();
@@ -19824,7 +20738,7 @@ fn recalc_dirty_impl(
         if wb
             .sheets
             .get(key.0)
-            .and_then(|s| s.formula_arc_of(key.1, key.2))
+            .and_then(|s| s.formula_ref_of(key.1, key.2))
             .is_some()
         {
             order.push(key);
@@ -19841,7 +20755,7 @@ fn recalc_dirty_impl(
     // Inspect only the dirty closure, not every formula on each keystroke.
     // Hand expensive work back to the budgeted planner before any writeback.
     if small_interactive && order.iter().any(|&(si, r, c)| {
-        wb.sheets[si].formula_arc_of(r, c).is_some_and(|src| sequence_needs_budget(&wb.sheets[si], src, r, c))
+        wb.sheets[si].formula_ref_of(r, c).is_some_and(|src| sequence_needs_budget(&wb.sheets[si], src, r, c))
     }) {
         return None;
     }
@@ -20080,12 +20994,19 @@ fn large_spill(&(rows, cols): &(u32, u32)) -> bool {
 // Small books normally bypass the deadline. Only dimensions known from
 // literals can safely bypass it. Cached formula results may still change.
 fn sequence_needs_budget(
-    sh: &crate::Sheet, src: &std::sync::Arc<str>, row: u32, col: u32,
+    sh: &crate::Sheet,
+    src: crate::store::FormulaRef<'_>,
+    row: u32,
+    col: u32,
 ) -> bool {
-    if !src.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"SEQUENCE")) {
+    let probe: &str = match src {
+        crate::store::FormulaRef::Arc(a) => a.as_ref(),
+        crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+    };
+    if !probe.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"SEQUENCE")) {
         return false;
     }
-    compiled::with_shifted_arc(src, row, col, |node, dr, dc| {
+    compiled::with_shifted_ref(src, row, col, |node, dr, dc| {
         let literal = |arg: &Node| -> Option<f64> {
             match arg {
                 Node::Number(n) => Some(*n),
@@ -20156,7 +21077,7 @@ fn eval_formula_seeds_until(
         .filter(|&(si, r, c)| {
             wb.sheets
                 .get(si)
-                .and_then(|s| s.formula_arc_of(r, c))
+                .and_then(|s| s.formula_ref_of(r, c))
                 .is_some()
         })
         .collect();
@@ -20278,7 +21199,7 @@ fn eval_viewport_priority_subset(
         if sh.spill_shapes.contains_key(&anchor) || sh.arrays.iter().any(|&(a, _)| a == anchor) {
             return false;
         }
-        sh.formula_arc_of(key.1, key.2)
+        sh.formula_ref_of(key.1, key.2)
             .is_some_and(|src| !sequence_needs_budget(sh, src, key.1, key.2))
     };
 
@@ -20525,7 +21446,7 @@ fn eval_viewport_priority_subset(
             }
             if rect.r1 == rect.r2 && rect.c1 == rect.c2 {
                 let target = (rsi, rect.r1, rect.c1);
-                if seed_set.contains(&target) || sh.formula_arc_of(rect.r1, rect.c1).is_none() {
+                if seed_set.contains(&target) || sh.formula_ref_of(rect.r1, rect.c1).is_none() {
                     continue;
                 }
                 if rsi != v_si
@@ -20594,7 +21515,7 @@ fn eval_viewport_priority_subset(
             }
             if rect.r1 == rect.r2 && rect.c1 == rect.c2 {
                 let target = (rsi, rect.r1, rect.c1);
-                if seed_set.contains(&target) || sh.formula_arc_of(rect.r1, rect.c1).is_none() {
+                if seed_set.contains(&target) || sh.formula_ref_of(rect.r1, rect.c1).is_none() {
                     continue;
                 }
             }
@@ -20818,7 +21739,7 @@ fn recalc_interactive_plan_inner(
         if dirty.contains(&seed) && !deps.dynamic_cells().any(|k| k == seed) {
             let anchor = CellRef::new(seed.1, seed.2);
             let is_plain_scalar_seed = wb.sheets.get(seed.0).is_some_and(|sh| {
-                sh.formula_arc_of(seed.1, seed.2).is_some()
+                sh.formula_ref_of(seed.1, seed.2).is_some()
                     && !sh.arrays.iter().any(|&(a, _)| a == anchor)
                     && !sh.spill_shapes.contains_key(&anchor)
             });
@@ -21102,9 +22023,17 @@ fn recalc_selected(
         .enumerate()
         .filter(|(i, _)| selected.is_none_or(|s| s[*i]))
     {
-        for (k, cell) in sh.formula_cells() {
-            if !has_table_formulas && cell.formula.as_deref().is_some_and(is_table_formula) {
-                has_table_formulas = true;
+        for (k, view) in sh.formula_cells() {
+            if !has_table_formulas
+                && let Some(fr) = view.formula_ref()
+            {
+                let probe: &str = match fr {
+                    crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                    crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+                };
+                if is_table_formula(probe) {
+                    has_table_formulas = true;
+                }
             }
             formulas.push((si, k.row, k.col));
         }
@@ -21763,15 +22692,24 @@ fn eval_data_table_pass(
             }
             // 扫描散落未在 sheet.arrays 登记的 `=TABLE(...)` 单元格并按签名聚合矩形
             let mut loose: HashMap<TableSpec, Vec<(u32, u32)>> = HashMap::new();
-            for (cr, cell) in sh.formula_cells() {
+            for (cr, view) in sh.formula_cells() {
                 let (r, c) = (cr.row, cr.col);
                 if covered.contains(&(r, c)) {
                     continue;
                 }
-                if let Some(f) = cell.formula.as_deref()
-                    && let Some(spec) = parse_table_formula(f)
-                {
-                    loose.entry(spec).or_default().push((r, c));
+                if let Some(fr) = view.formula_ref() {
+                    let probe: &str = match fr {
+                        crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                        crate::store::FormulaRef::Shared { template, .. } => {
+                            template.master_arc().as_ref()
+                        }
+                    };
+                    if is_table_formula(probe) {
+                        let f_cow = fr.as_cow();
+                        if let Some(spec) = parse_table_formula(f_cow.as_ref()) {
+                            loose.entry(spec).or_default().push((r, c));
+                        }
+                    }
                 }
             }
             for (spec, pts) in loose {

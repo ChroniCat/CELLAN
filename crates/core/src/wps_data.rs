@@ -90,10 +90,11 @@ pub fn image_value_sheet<'a>(
     let mut frozen = std::borrow::Cow::Borrowed(sheet);
     let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     for (loc, cell) in sheet.formula_cells() {
-        let Some(formula) = cell.formula.as_deref() else {
+        let Some(fr) = cell.formula_ref() else {
             continue;
         };
-        let Some(image) = crate::cell_images::resolve(book, si, loc.row, loc.col, formula) else {
+        let f_cow = fr.as_cow();
+        let Some(image) = crate::cell_images::resolve(book, si, loc.row, loc.col, f_cow.as_ref()) else {
             continue;
         };
         let expr = if image.remote {
@@ -126,7 +127,7 @@ pub fn image_value_sheet<'a>(
             loc.row,
             loc.col,
             Cell {
-                value: cell.value.clone(),
+                value: cell.value().into_owned(),
                 formula: Some(expr.into()),
             },
         );

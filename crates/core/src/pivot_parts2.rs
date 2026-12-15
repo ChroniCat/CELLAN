@@ -1316,7 +1316,7 @@ fn build_one_column(
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
                             let r_off = w * 64 + tz;
-                            let n = ns.values[r_off];
+                            let n = ns.get_present(r_off);
                             let row_idx = (base + r_off as u32 - first_rec_row) as usize;
                             vals[row_idx] = n;
                             present[row_idx / 64] |= 1u64 << (row_idx % 64);
@@ -1472,7 +1472,7 @@ fn build_one_column(
         match slab {
             ColSlab::Values(vs) if vs.is_dict_text() => {
                 let (codes, dict) = vs.dict_text().unwrap();
-                let mut dict_to_id = [u32::MAX; 129];
+                let mut dict_to_id = [u32::MAX; crate::store::DICT_TEXT_TABLE_LEN];
                 let code_len = codes.len();
                 for r_off in lo..=hi {
                     let row_idx = (base + r_off as u32 - first_rec_row) as usize;
@@ -1522,7 +1522,7 @@ fn build_one_column(
                 }
             }
             ColSlab::Numbers(ns) => {
-                let nlen = ns.values.len();
+                let nlen = ns.len();
                 for r_off in lo..=hi {
                     let row_idx = (base + r_off as u32 - first_rec_row) as usize;
                     if r_off >= nlen || (ns.present[r_off / 64] & (1u64 << (r_off % 64))) == 0 {
@@ -1536,7 +1536,7 @@ fn build_one_column(
                             date_styles.contains(sheet.style_of(base + r_off as u32, col))
                         }
                     };
-                    ids[row_idx] = intern_num(ns.values[r_off], is_d, &mut items);
+                    ids[row_idx] = intern_num(ns.get_present(r_off), is_d, &mut items);
                 }
             }
             ColSlab::Values(vs) => {

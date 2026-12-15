@@ -877,7 +877,14 @@ pub struct FillFormulas {
     sources: std::collections::HashMap<Box<str>, Option<Vec<CopyReference>>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SlotQual {
+    Own,
+    Sheet(std::sync::Arc<str>),
+    ExternalOr3D,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SharedSlotKind {
     Cell {
         row: u32,
@@ -909,21 +916,73 @@ enum SharedSlotKind {
     },
 }
 
-#[derive(Clone, Debug)]
+impl SharedSlotKind {
+    #[inline]
+    fn is_fully_abs(&self) -> bool {
+        match *self {
+            Self::Cell { row_abs, col_abs, .. } => row_abs && col_abs,
+            Self::Range {
+                r1_abs,
+                c1_abs,
+                r2_abs,
+                c2_abs,
+                ..
+            } => r1_abs && c1_abs && r2_abs && c2_abs,
+            Self::ColRange { c1_abs, c2_abs, .. } => c1_abs && c2_abs,
+            Self::RowRange { r1_abs, r2_abs, .. } => r1_abs && r2_abs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SharedSlot {
     lit_end: usize,
     kind: SharedSlotKind,
+    qual: SlotQual,
 }
 
-/// Pre-tokenized shared-formula master compiled once and reused for every child cell.
-/// Normalizes OOXML prefixes once (`formula_from_ooxml`) and folds all fully-absolute
-/// references into static literal segments so child expansion allocates only one `Arc<str>`.
-#[derive(Clone, Debug)]
-pub(crate) struct SharedFormulaTemplate {
+/// Pre-tokenized shared-formula template compiled once and reused across all cells in a
+/// dragged/shared formula range. Keeps ALL reference slots (including fully-absolute `$A$1`
+/// and sheet qualifiers) so both copy-translation AND structural row/col insert/delete/permute
+/// rewrite the template once instead of re-lexing every cell string.
+#[derive(Debug)]
+pub struct SharedFormulaTemplate {
     literals: String,
     slots: Vec<SharedSlot>,
     static_arc: Option<std::sync::Arc<str>>,
+    master_cache: std::sync::OnceLock<std::sync::Arc<str>>,
+    has_relative: bool,
+    has_relative_col_range: bool,
+    has_mixed_range: bool,
+    has_qualified: bool,
+    has_3d_qual: bool,
+    has_bracket: bool,
 }
+
+impl Clone for SharedFormulaTemplate {
+    fn clone(&self) -> Self {
+        Self {
+            literals: self.literals.clone(),
+            slots: self.slots.clone(),
+            static_arc: self.static_arc.clone(),
+            master_cache: std::sync::OnceLock::new(),
+            has_relative: self.has_relative,
+            has_relative_col_range: self.has_relative_col_range,
+            has_mixed_range: self.has_mixed_range,
+            has_qualified: self.has_qualified,
+            has_3d_qual: self.has_3d_qual,
+            has_bracket: self.has_bracket,
+        }
+    }
+}
+
+impl PartialEq for SharedFormulaTemplate {
+    fn eq(&self, other: &Self) -> bool {
+        self.literals == other.literals && self.slots == other.slots
+    }
+}
+
+impl Eq for SharedFormulaTemplate {}
 
 #[inline]
 fn push_u32_decimal(out: &mut String, mut v: u32) {
@@ -1112,15 +1171,64 @@ fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
 }
 
 impl SharedFormulaTemplate {
+    fn from_parts(literals: String, slots: Vec<SharedSlot>, has_3d_qual: bool) -> Self {
+        let has_relative = slots.iter().any(|s| !s.kind.is_fully_abs());
+        let has_relative_col_range = slots.iter().any(|s| {
+            matches!(
+                s.kind,
+                SharedSlotKind::ColRange { c1_abs, c2_abs, .. } if !c1_abs || !c2_abs
+            )
+        });
+        let has_mixed_range = slots.iter().any(|s| match s.kind {
+            SharedSlotKind::Range {
+                r1_abs,
+                c1_abs,
+                r2_abs,
+                c2_abs,
+                ..
+            } => r1_abs != r2_abs || c1_abs != c2_abs,
+            SharedSlotKind::ColRange { c1_abs, c2_abs, .. } => c1_abs != c2_abs,
+            SharedSlotKind::RowRange { r1_abs, r2_abs, .. } => r1_abs != r2_abs,
+            SharedSlotKind::Cell { .. } => false,
+        });
+        let has_qualified = literals.as_bytes().contains(&b'!');
+        let has_bracket = literals.as_bytes().contains(&b'[');
+        let static_arc = if !has_relative {
+            let mut buf = String::with_capacity(literals.len() + slots.len() * 10);
+            Self::render_parts(&literals, &slots, 0, 0, &mut buf);
+            Some(std::sync::Arc::<str>::from(buf.as_str()))
+        } else {
+            None
+        };
+        Self {
+            literals,
+            slots,
+            static_arc,
+            master_cache: std::sync::OnceLock::new(),
+            has_relative,
+            has_relative_col_range,
+            has_mixed_range,
+            has_qualified,
+            has_3d_qual,
+            has_bracket,
+        }
+    }
+
     pub(crate) fn compile(master_ooxml: &str) -> Self {
         let body = master_ooxml.trim_start_matches('=');
         let mut with_eq = String::with_capacity(body.len() + 1);
         with_eq.push('=');
         with_eq.push_str(body);
         let norm = crate::formula_from_ooxml(&with_eq);
+        Self::compile_normalized(&norm)
+    }
+
+    pub(crate) fn compile_normalized(norm: &str) -> Self {
         let b = norm.as_bytes();
         let mut literals = String::with_capacity(norm.len());
         let mut slots = Vec::new();
+        let mut qual = SlotQual::Own;
+        let mut has_3d_qual = false;
         let mut i = 0usize;
         while i < b.len() {
             let c = b[i];
@@ -1141,19 +1249,27 @@ impl SharedFormulaTemplate {
                 literals.push_str(&norm[start..i]);
                 continue;
             }
-            if let Some(after_bang) = consume_quoted_ext_qualifier(b, &norm, i) {
+            if matches!(qual, SlotQual::Own)
+                && let Some(after_bang) = consume_quoted_ext_qualifier(b, norm, i)
+            {
                 literals.push_str(&norm[i..after_bang]);
+                qual = SlotQual::ExternalOr3D;
                 i = after_bang;
                 continue;
             }
-            if let Some(after_bang) = consume_3d_qualifier(b, i) {
+            if matches!(qual, SlotQual::Own)
+                && let Some(after_bang) = consume_3d_qualifier(b, i)
+            {
                 literals.push_str(&norm[i..after_bang]);
+                qual = SlotQual::ExternalOr3D;
+                has_3d_qual = true;
                 i = after_bang;
                 continue;
             }
             if c == b'\'' {
                 let start = i;
                 i += 1;
+                let ns = i;
                 while i < b.len() {
                     if b[i] == b'\'' {
                         if b.get(i + 1) == Some(&b'\'') {
@@ -1164,17 +1280,27 @@ impl SharedFormulaTemplate {
                     }
                     i += 1;
                 }
+                let name = &norm[ns..i];
                 if i < b.len() {
                     i += 1;
                 }
                 if b.get(i) == Some(&b'!') {
                     i += 1;
+                    if name.contains(':') {
+                        qual = SlotQual::ExternalOr3D;
+                        has_3d_qual = true;
+                    } else if name.contains("''") {
+                        qual = SlotQual::Sheet(std::sync::Arc::from(name.replace("''", "'")));
+                    } else {
+                        qual = SlotQual::Sheet(std::sync::Arc::from(name));
+                    }
                 }
                 literals.push_str(&norm[start..i]);
                 continue;
             }
             if let Some(after_bang) = consume_ext_qualifier(b, i) {
                 literals.push_str(&norm[i..after_bang]);
+                qual = SlotQual::ExternalOr3D;
                 i = after_bang;
                 continue;
             }
@@ -1214,6 +1340,7 @@ impl SharedFormulaTemplate {
                     j += 1;
                 }
                 if b.get(j) == Some(&b'!') {
+                    qual = SlotQual::Sheet(std::sync::Arc::from(&norm[start..j]));
                     literals.push_str(&norm[start..=j]);
                     i = j + 1;
                     continue;
@@ -1224,40 +1351,255 @@ impl SharedFormulaTemplate {
                 if boundary
                     && let Some((end, kind)) = parse_ref_slot(b, i)
                 {
-                    let fully_abs = match &kind {
-                        SharedSlotKind::Cell { row_abs, col_abs, .. } => *row_abs && *col_abs,
-                        SharedSlotKind::Range {
-                            r1_abs,
-                            c1_abs,
-                            r2_abs,
-                            c2_abs,
-                            ..
-                        } => *r1_abs && *c1_abs && *r2_abs && *c2_abs,
-                        SharedSlotKind::ColRange { c1_abs, c2_abs, .. } => *c1_abs && *c2_abs,
-                        SharedSlotKind::RowRange { r1_abs, r2_abs, .. } => *r1_abs && *r2_abs,
-                    };
-                    if fully_abs {
-                        Self::emit_slot(&kind, 0, 0, &mut literals);
-                    } else {
-                        slots.push(SharedSlot {
-                            lit_end: literals.len(),
-                            kind,
-                        });
-                    }
+                    slots.push(SharedSlot {
+                        lit_end: literals.len(),
+                        kind,
+                        qual: std::mem::replace(&mut qual, SlotQual::Own),
+                    });
                     i = end;
                     continue;
                 }
+            }
+            if matches!(
+                c,
+                b'!' | b'+' | b'-' | b'*' | b'/' | b'^' | b'&' | b',' | b';' | b'(' | b')'
+                    | b'=' | b'<' | b'>'
+            ) {
+                qual = SlotQual::Own;
             }
             let ch = norm[i..].chars().next().unwrap();
             literals.push(ch);
             i += ch.len_utf8();
         }
-        let static_arc = slots.is_empty().then(|| std::sync::Arc::<str>::from(literals.as_str()));
-        Self {
-            literals,
-            slots,
-            static_arc,
+        Self::from_parts(literals, slots, has_3d_qual)
+    }
+
+    #[inline]
+    pub(crate) fn static_arc(&self) -> Option<&std::sync::Arc<str>> {
+        self.static_arc.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn master_arc(&self) -> &std::sync::Arc<str> {
+        if let Some(arc) = &self.static_arc {
+            return arc;
         }
+        self.master_cache.get_or_init(|| {
+            let mut buf = String::with_capacity(self.literals.len() + self.slots.len() * 12);
+            Self::render_parts(&self.literals, &self.slots, 0, 0, &mut buf);
+            std::sync::Arc::<str>::from(buf.as_str())
+        })
+    }
+
+    #[inline]
+    pub(crate) fn has_relative(&self) -> bool {
+        self.has_relative
+    }
+
+    #[inline]
+    pub(crate) fn has_relative_col_range(&self) -> bool {
+        self.has_relative_col_range
+    }
+
+    #[inline]
+    pub(crate) fn has_mixed_range(&self) -> bool {
+        self.has_mixed_range
+    }
+
+    #[inline]
+    pub(crate) fn has_qualified(&self) -> bool {
+        self.has_qualified
+    }
+
+    #[inline]
+    pub(crate) fn has_3d_qual(&self) -> bool {
+        self.has_3d_qual
+    }
+
+    #[inline]
+    pub(crate) fn has_bracket(&self) -> bool {
+        self.has_bracket
+    }
+
+    #[inline]
+    pub fn literals(&self) -> &str {
+        &self.literals
+    }
+
+    #[inline]
+    pub(crate) fn payload_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.literals.capacity()
+            + self.slots.capacity() * std::mem::size_of::<SharedSlot>()
+            + self.static_arc.as_ref().map_or(0, |a| a.len())
+            + self.master_cache.get().map_or(0, |a| a.len())
+    }
+
+    #[inline]
+    pub(crate) fn in_bounds(&self, dr: i64, dc: i64) -> bool {
+        if !self.has_relative {
+            return true;
+        }
+        for slot in &self.slots {
+            let ok = match slot.kind {
+                SharedSlotKind::Cell {
+                    row,
+                    col,
+                    row_abs,
+                    col_abs,
+                } => {
+                    translated_axis(row, dr, row_abs, 1_048_576).is_some()
+                        && translated_axis(col, dc, col_abs, 16_384).is_some()
+                }
+                SharedSlotKind::Range {
+                    r1,
+                    c1,
+                    r1_abs,
+                    c1_abs,
+                    r2,
+                    c2,
+                    r2_abs,
+                    c2_abs,
+                } => {
+                    translated_axis(r1, dr, r1_abs, 1_048_576).is_some()
+                        && translated_axis(c1, dc, c1_abs, 16_384).is_some()
+                        && translated_axis(r2, dr, r2_abs, 1_048_576).is_some()
+                        && translated_axis(c2, dc, c2_abs, 16_384).is_some()
+                }
+                SharedSlotKind::ColRange {
+                    c1,
+                    c1_abs,
+                    c2,
+                    c2_abs,
+                } => {
+                    translated_axis(c1, dc, c1_abs, 16_384).is_some()
+                        && translated_axis(c2, dc, c2_abs, 16_384).is_some()
+                }
+                SharedSlotKind::RowRange {
+                    r1,
+                    r1_abs,
+                    r2,
+                    r2_abs,
+                } => {
+                    translated_axis(r1, dr, r1_abs, 1_048_576).is_some()
+                        && translated_axis(r2, dr, r2_abs, 1_048_576).is_some()
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True if shifting all relative slots by `(dr, dc)` stays strictly within BIFF8 `.xls`
+    /// grid bounds (`0..65536` rows, `0..256` cols) without 16-bit/8-bit wrap-around.
+    #[inline]
+    pub(crate) fn in_bounds_biff8(&self, dr: i64, dc: i64) -> bool {
+        for slot in &self.slots {
+            let ok = match slot.kind {
+                SharedSlotKind::Cell {
+                    row,
+                    col,
+                    row_abs,
+                    col_abs,
+                } => {
+                    translated_axis(row, dr, row_abs, 65_536).is_some()
+                        && translated_axis(col, dc, col_abs, 256).is_some()
+                }
+                SharedSlotKind::Range {
+                    r1,
+                    c1,
+                    r1_abs,
+                    c1_abs,
+                    r2,
+                    c2,
+                    r2_abs,
+                    c2_abs,
+                } => {
+                    translated_axis(r1, dr, r1_abs, 65_536).is_some()
+                        && translated_axis(c1, dc, c1_abs, 256).is_some()
+                        && translated_axis(r2, dr, r2_abs, 65_536).is_some()
+                        && translated_axis(c2, dc, c2_abs, 256).is_some()
+                }
+                SharedSlotKind::ColRange {
+                    c1,
+                    c1_abs,
+                    c2,
+                    c2_abs,
+                } => {
+                    translated_axis(c1, dc, c1_abs, 256).is_some()
+                        && translated_axis(c2, dc, c2_abs, 256).is_some()
+                }
+                SharedSlotKind::RowRange {
+                    r1,
+                    r1_abs,
+                    r2,
+                    r2_abs,
+                } => {
+                    translated_axis(r1, dr, r1_abs, 65_536).is_some()
+                        && translated_axis(r2, dr, r2_abs, 65_536).is_some()
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn render_parts(literals: &str, slots: &[SharedSlot], dr: i64, dc: i64, buf: &mut String) {
+        buf.clear();
+        let cap = literals.len() + slots.len() * 12;
+        if buf.capacity() < cap {
+            buf.reserve(cap - buf.len());
+        }
+        let mut prev = 0usize;
+        for slot in slots {
+            buf.push_str(&literals[prev..slot.lit_end]);
+            Self::emit_slot(&slot.kind, dr, dc, buf);
+            prev = slot.lit_end;
+        }
+        buf.push_str(&literals[prev..]);
+    }
+
+    #[inline]
+    pub(crate) fn render_into(&self, dr: i64, dc: i64, buf: &mut String) {
+        if let Some(arc) = &self.static_arc {
+            buf.clear();
+            buf.push_str(arc);
+            return;
+        }
+        Self::render_parts(&self.literals, &self.slots, dr, dc, buf);
+    }
+
+    #[inline]
+    pub(crate) fn render_cow(&self, dr: i64, dc: i64) -> std::borrow::Cow<'_, str> {
+        if let Some(arc) = &self.static_arc {
+            return std::borrow::Cow::Borrowed(arc.as_ref());
+        }
+        if dr == 0 && dc == 0 && let Some(arc) = self.master_cache.get() {
+            return std::borrow::Cow::Borrowed(arc.as_ref());
+        }
+        let mut buf = String::with_capacity(self.literals.len() + self.slots.len() * 12);
+        Self::render_parts(&self.literals, &self.slots, dr, dc, &mut buf);
+        std::borrow::Cow::Owned(buf)
+    }
+
+    #[inline]
+    pub(crate) fn matches_str(&self, dr: i64, dc: i64, other: &str) -> bool {
+        if let Some(arc) = &self.static_arc {
+            return arc.as_ref() == other;
+        }
+        thread_local! {
+            static CMP_BUF: std::cell::RefCell<String> = std::cell::RefCell::new(String::with_capacity(128));
+        }
+        CMP_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            self.render_into(dr, dc, &mut buf);
+            buf.as_str() == other
+        })
     }
 
     #[inline]
@@ -1376,20 +1718,1514 @@ impl SharedFormulaTemplate {
         if let Some(arc) = &self.static_arc {
             return std::sync::Arc::clone(arc);
         }
-        buf.clear();
-        let cap = self.literals.len() + self.slots.len() * 12;
-        if buf.capacity() < cap {
-            buf.reserve(cap - buf.len());
-        }
-        let mut prev = 0usize;
-        for slot in &self.slots {
-            buf.push_str(&self.literals[prev..slot.lit_end]);
-            Self::emit_slot(&slot.kind, dr, dc, buf);
-            prev = slot.lit_end;
-        }
-        buf.push_str(&self.literals[prev..]);
+        Self::render_parts(&self.literals, &self.slots, dr, dc, buf);
         std::sync::Arc::<str>::from(buf.as_str())
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SharedRunSpec {
+    pub(crate) template: std::sync::Arc<SharedFormulaTemplate>,
+    pub(crate) dr0: i32,
+    pub(crate) dc: i32,
+    pub(crate) mask: [u64; 4],
+}
+
+#[derive(Debug)]
+pub(crate) enum TemplateRewriteResult {
+    Unchanged,
+    Uniform {
+        template: std::sync::Arc<SharedFormulaTemplate>,
+        dr0: i32,
+        dc: i32,
+    },
+    Split {
+        runs: Vec<SharedRunSpec>,
+        overrides: Vec<(u8, std::sync::Arc<str>)>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SlotEdit {
+    Keep,
+    ToRefError,
+    Replace(SharedSlotKind),
+}
+
+/// Strong pointer-identity key for `TemplateRewriteCache` maps. Holding an `Arc`
+/// guarantees cached source addresses cannot be freed and reused (pointer-ABA)
+/// while this worker's rewrite pass is still running.
+#[derive(Clone, Debug)]
+struct TplPtrKey(std::sync::Arc<SharedFormulaTemplate>);
+
+impl PartialEq for TplPtrKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TplPtrKey {}
+
+impl std::hash::Hash for TplPtrKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (std::sync::Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TemplateCacheKey {
+    tpl: TplPtrKey,
+    edits: Vec<SlotEdit>,
+}
+
+/// Per-worker reusable cache & scratch buffers for O(1)-per-template structural rewrites.
+#[derive(Default)]
+pub(crate) struct TemplateRewriteCache {
+    by_edits: std::collections::HashMap<TemplateCacheKey, std::sync::Arc<SharedFormulaTemplate>>,
+    sheet_rewrites:
+        std::collections::HashMap<TplPtrKey, Option<std::sync::Arc<SharedFormulaTemplate>>>,
+    render_buf: String,
+    rewrite_buf: Vec<u8>,
+    breaks: Vec<u16>,
+}
+
+impl TemplateRewriteCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            by_edits: Default::default(),
+            sheet_rewrites: Default::default(),
+            render_buf: String::with_capacity(128),
+            rewrite_buf: Vec::with_capacity(128),
+            breaks: Vec::with_capacity(16),
+        }
+    }
+
+    pub(crate) fn rewrite_buf(&mut self) -> &mut Vec<u8> {
+        &mut self.rewrite_buf
+    }
+
+    fn build_or_cached(
+        &mut self,
+        tpl: &std::sync::Arc<SharedFormulaTemplate>,
+        edits: Vec<SlotEdit>,
+    ) -> std::sync::Arc<SharedFormulaTemplate> {
+        let key = TemplateCacheKey {
+            tpl: TplPtrKey(std::sync::Arc::clone(tpl)),
+            edits,
+        };
+        if let Some(hit) = self.by_edits.get(&key) {
+            return std::sync::Arc::clone(hit);
+        }
+        let mut new_literals = String::with_capacity(tpl.literals.len() + 16);
+        let mut new_slots = Vec::with_capacity(tpl.slots.len());
+        let mut prev_lit = 0usize;
+        for (slot, edit) in tpl.slots.iter().zip(&key.edits) {
+            new_literals.push_str(&tpl.literals[prev_lit..slot.lit_end]);
+            prev_lit = slot.lit_end;
+            match edit {
+                SlotEdit::Keep => {
+                    new_slots.push(SharedSlot {
+                        lit_end: new_literals.len(),
+                        kind: slot.kind,
+                        qual: slot.qual.clone(),
+                    });
+                }
+                SlotEdit::ToRefError => {
+                    new_literals.push_str("#REF!");
+                }
+                SlotEdit::Replace(kind) => {
+                    new_slots.push(SharedSlot {
+                        lit_end: new_literals.len(),
+                        kind: *kind,
+                        qual: slot.qual.clone(),
+                    });
+                }
+            }
+        }
+        new_literals.push_str(&tpl.literals[prev_lit..]);
+        let built = std::sync::Arc::new(SharedFormulaTemplate::from_parts(
+            new_literals,
+            new_slots,
+            tpl.has_3d_qual,
+        ));
+        if self.by_edits.len() < 4096 {
+            self.by_edits.insert(key, std::sync::Arc::clone(&built));
+        }
+        built
+    }
+}
+
+#[inline]
+fn slot_qual_applies(qual: &SlotQual, sh: &Shift) -> bool {
+    if sh.translate.is_some() {
+        return true;
+    }
+    match qual {
+        SlotQual::Own => sh.own_sheet.eq_ignore_ascii_case(&sh.target_sheet),
+        SlotQual::Sheet(s) => s.eq_ignore_ascii_case(&sh.target_sheet),
+        SlotQual::ExternalOr3D => false,
+    }
+}
+
+#[inline]
+fn mask_first_last(mask: &[u64; 4]) -> Option<(u32, u32)> {
+    let mut first = None;
+    for w in 0..4 {
+        if mask[w] != 0 {
+            first = Some(w as u32 * 64 + mask[w].trailing_zeros());
+            break;
+        }
+    }
+    let first = first?;
+    for w in (0..4).rev() {
+        if mask[w] != 0 {
+            return Some((first, w as u32 * 64 + (63 - mask[w].leading_zeros())));
+        }
+    }
+    Some((first, first))
+}
+
+#[inline]
+fn mask_intersect_range(mask: &[u64; 4], lo: u32, hi_incl: u32) -> [u64; 4] {
+    let rm = crate::store::row_range_mask(lo, hi_incl);
+    [
+        mask[0] & rm[0],
+        mask[1] & rm[1],
+        mask[2] & rm[2],
+        mask[3] & rm[3],
+    ]
+}
+
+#[inline]
+fn push_break_if_inside(breaks: &mut Vec<u16>, cut: i64, base_plus_dr0: i64, ro_min: u32, ro_max: u32) {
+    let bp = cut - base_plus_dr0;
+    if bp > i64::from(ro_min) && bp <= i64::from(ro_max) {
+        breaks.push(bp as u16);
+    }
+}
+
+fn oracle_rewrite_mask(
+    tpl: &SharedFormulaTemplate,
+    dr0: i32,
+    dc: i32,
+    mask: [u64; 4],
+    mapper: &AxisMapper<'_>,
+    cache: &mut TemplateRewriteCache,
+    overrides: &mut Vec<(u8, std::sync::Arc<str>)>,
+    any_changed: &mut bool,
+    keep_unchanged_as_mask: &mut [u64; 4],
+) {
+    for w in 0..4 {
+        let mut bits = mask[w];
+        while bits != 0 {
+            let tz = bits.trailing_zeros();
+            let bit = 1u64 << tz;
+            bits &= bits - 1;
+            let ro = w as u32 * 64 + tz;
+            tpl.render_into(i64::from(dr0) + i64::from(ro), i64::from(dc), &mut cache.render_buf);
+            if rewrite_with_into(&cache.render_buf, mapper, &mut cache.rewrite_buf) {
+                let s = std::str::from_utf8(&cache.rewrite_buf).expect("valid UTF-8");
+                overrides.push((ro as u8, std::sync::Arc::<str>::from(s)));
+                *any_changed = true;
+            } else {
+                keep_unchanged_as_mask[w] |= bit;
+            }
+        }
+    }
+}
+
+/// Rewrite a shared formula run using `AxisMapper` (for `MappedShift`, `Biff8RowInsert`, or `Permute`).
+/// Computes exact breakpoints once per 256-row run, rewriting uniform segments in O(slots) with
+/// template sharing via `cache`, and falling back to the exact per-cell oracle ONLY for boundary
+/// rows whose formula structure diverges (e.g. range endpoints shrinking inside a deleted band).
+fn rewrite_shared_run_with_mapper(
+    tpl: &std::sync::Arc<SharedFormulaTemplate>,
+    dr0: i32,
+    dc: i32,
+    mask: [u64; 4],
+    mapper: &AxisMapper<'_>,
+    cache: &mut TemplateRewriteCache,
+) -> TemplateRewriteResult {
+    let Some((ro_min, ro_max)) = mask_first_last(&mask) else {
+        return TemplateRewriteResult::Unchanged;
+    };
+    let sh: &Shift = mapper;
+    if sh.translate.is_some() || tpl.has_3d_qual {
+        let mut overrides = Vec::new();
+        let mut any_changed = false;
+        let mut unchanged_mask = [0u64; 4];
+        oracle_rewrite_mask(tpl, dr0, dc, mask, mapper, cache, &mut overrides, &mut any_changed, &mut unchanged_mask);
+        if !any_changed {
+            return TemplateRewriteResult::Unchanged;
+        }
+        let mut runs = Vec::new();
+        if unchanged_mask != [0; 4] {
+            runs.push(SharedRunSpec {
+                template: std::sync::Arc::clone(tpl),
+                dr0,
+                dc,
+                mask: unchanged_mask,
+            });
+        }
+        return TemplateRewriteResult::Split { runs, overrides };
+    }
+
+    // Fast O(slots) no-op check: skip entire 256-row run if no slot targets `target_sheet` on `sh.axis`.
+    let any_slot_applicable = tpl.slots.iter().any(|slot| {
+        if !slot_qual_applies(&slot.qual, sh) {
+            return false;
+        }
+        match (&slot.kind, sh.axis) {
+            (SharedSlotKind::ColRange { .. }, Axis::Row) => false,
+            (SharedSlotKind::RowRange { .. }, Axis::Col) => false,
+            (SharedSlotKind::ColRange { .. }, Axis::Col) => {
+                !sh.row_filter.is_some_and(|(a, b)| a > 0 || b < crate::sync::MAX_ROWS - 1)
+            }
+            (SharedSlotKind::RowRange { .. }, Axis::Row) => {
+                !sh.col_filter.is_some_and(|(a, b)| a > 0 || b < crate::sync::MAX_COLS - 1)
+            }
+            _ => true,
+        }
+    });
+    if !any_slot_applicable {
+        return TemplateRewriteResult::Unchanged;
+    }
+
+    // Collect exact `ro` breakpoints inside `(ro_min..=ro_max]` across all slots.
+    cache.breaks.clear();
+    cache.breaks.push(ro_min as u16);
+    cache.breaks.push(ro_max as u16 + 1);
+
+    let add_rel_row_cuts = |breaks: &mut Vec<u16>, r_base: u32, applicable: bool| {
+        let b = i64::from(r_base) + i64::from(dr0);
+        // Pre-rewrite bounds: `< 0` vs `0..1_048_576` vs `>= 1_048_576`.
+        push_break_if_inside(breaks, 0, b, ro_min, ro_max);
+        push_break_if_inside(breaks, 1_048_576, b, ro_min, ro_max);
+        if !applicable {
+            return;
+        }
+        let r_lo = b + i64::from(ro_min);
+        let r_hi = b + i64::from(ro_max);
+        if r_hi < 0 || r_lo >= 1_048_576 {
+            return;
+        }
+        if let Some((rf_lo, rf_hi)) = sh.row_filter {
+            push_break_if_inside(breaks, i64::from(rf_lo), b, ro_min, ro_max);
+            push_break_if_inside(breaks, i64::from(rf_hi) + 1, b, ro_min, ro_max);
+        }
+        match sh.axis {
+            Axis::Col => {}
+            Axis::Row => match mapper {
+                AxisMapper::Mapped(ms) | AxisMapper::Biff8RowInsert(ms) => {
+                    let is_biff8 = matches!(mapper, AxisMapper::Biff8RowInsert(_));
+                    if ms.insertions.is_empty() {
+                        if ms.delete {
+                            push_break_if_inside(breaks, i64::from(ms.at), b, ro_min, ro_max);
+                            push_break_if_inside(
+                                breaks,
+                                i64::from(ms.at.saturating_add(ms.n)),
+                                b,
+                                ro_min,
+                                ro_max,
+                            );
+                        } else {
+                            push_break_if_inside(breaks, i64::from(ms.at), b, ro_min, ro_max);
+                            let ovf = 1_048_576i64 - i64::from(ms.n);
+                            push_break_if_inside(breaks, ovf, b, ro_min, ro_max);
+                            if is_biff8 {
+                                push_break_if_inside(breaks, 65_535, b, ro_min, ro_max);
+                                push_break_if_inside(breaks, 65_536, b, ro_min, ro_max);
+                            }
+                        }
+                    } else {
+                        let lo_u = r_lo.max(0) as u32;
+                        let hi_u = r_hi.min(1_048_575) as u32;
+                        let start_idx = ms.insertions.partition_point(|&p| p <= lo_u);
+                        let end_idx = ms.insertions.partition_point(|&p| p <= hi_u);
+                        let mut prev_p = u32::MAX;
+                        for &p in &ms.insertions[start_idx..end_idx] {
+                            if p != prev_p {
+                                push_break_if_inside(breaks, i64::from(p), b, ro_min, ro_max);
+                                prev_p = p;
+                            }
+                        }
+                        if r_hi + ms.insertions.len() as i64 >= 1_048_576 {
+                            // Binary-search exact overflow row where `r + partition_point(<= r) >= 1_048_576`.
+                            let mut lo_b = lo_u;
+                            let mut hi_b = hi_u.saturating_add(1);
+                            while lo_b < hi_b {
+                                let mid = lo_b + (hi_b - lo_b) / 2;
+                                if ms.map_reference(mid).is_some() {
+                                    lo_b = mid + 1;
+                                } else {
+                                    hi_b = mid;
+                                }
+                            }
+                            push_break_if_inside(breaks, i64::from(lo_b), b, ro_min, ro_max);
+                        }
+                        if is_biff8 {
+                            push_break_if_inside(breaks, 65_535, b, ro_min, ro_max);
+                            push_break_if_inside(breaks, 65_536, b, ro_min, ro_max);
+                        }
+                    }
+                }
+                AxisMapper::Permute { from, n, at, .. } => {
+                    let lo = (*from).min(*at);
+                    let hi = (*from + *n).max(*at + *n);
+                    for cut in [
+                        i64::from(lo),
+                        i64::from(lo) + 1,
+                        i64::from(*from),
+                        i64::from(*from + *n),
+                        i64::from(hi) - 1,
+                        i64::from(hi),
+                    ] {
+                        push_break_if_inside(breaks, cut, b, ro_min, ro_max);
+                    }
+                }
+                AxisMapper::LiftBiff8Bottom { .. } => {
+                    push_break_if_inside(breaks, 65_535, b, ro_min, ro_max);
+                    push_break_if_inside(breaks, 65_536, b, ro_min, ro_max);
+                }
+            },
+        }
+    };
+
+    for slot in &tpl.slots {
+        let app = slot_qual_applies(&slot.qual, sh);
+        match slot.kind {
+            SharedSlotKind::Cell { row, row_abs, .. } => {
+                if !row_abs {
+                    add_rel_row_cuts(&mut cache.breaks, row, app);
+                }
+            }
+            SharedSlotKind::Range {
+                r1,
+                r1_abs,
+                r2,
+                r2_abs,
+                ..
+            }
+            | SharedSlotKind::RowRange {
+                r1,
+                r1_abs,
+                r2,
+                r2_abs,
+            } => {
+                if !r1_abs {
+                    add_rel_row_cuts(&mut cache.breaks, r1, app);
+                }
+                if !r2_abs {
+                    add_rel_row_cuts(&mut cache.breaks, r2, app);
+                }
+                // Mixed abs/rel range: split where ordering `r1 <= r2` vs `r1 > r2` could cross.
+                if app && r1_abs != r2_abs {
+                    if !r1_abs {
+                        let b = i64::from(r1) + i64::from(dr0);
+                        push_break_if_inside(&mut cache.breaks, i64::from(r2), b, ro_min, ro_max);
+                        push_break_if_inside(&mut cache.breaks, i64::from(r2) + 1, b, ro_min, ro_max);
+                    } else {
+                        let b = i64::from(r2) + i64::from(dr0);
+                        push_break_if_inside(&mut cache.breaks, i64::from(r1), b, ro_min, ro_max);
+                        push_break_if_inside(&mut cache.breaks, i64::from(r1) + 1, b, ro_min, ro_max);
+                    }
+                }
+            }
+            SharedSlotKind::ColRange { .. } => {}
+        }
+    }
+
+    cache.breaks.sort_unstable();
+    cache.breaks.dedup();
+    let breaks_copy: Vec<u16> = cache.breaks.clone();
+
+    let mut out_runs: Vec<SharedRunSpec> = Vec::new();
+    let mut out_overrides: Vec<(u8, std::sync::Arc<str>)> = Vec::new();
+    let mut any_changed = false;
+
+    for win in breaks_copy.windows(2) {
+        let seg_lo = u32::from(win[0]);
+        let seg_hi_incl = u32::from(win[1] - 1);
+        let seg_mask = mask_intersect_range(&mask, seg_lo, seg_hi_incl);
+        let Some((s_lo, s_hi)) = mask_first_last(&seg_mask) else {
+            continue;
+        };
+        let dr_lo = i64::from(dr0) + i64::from(s_lo);
+        let dr_hi = i64::from(dr0) + i64::from(s_hi);
+        let dc64 = i64::from(dc);
+
+        // Verify all slots are pre-rewrite in-bounds across `[s_lo..=s_hi]` and compute exact uniform edits.
+        if !tpl.in_bounds(dr_lo, dc64) || !tpl.in_bounds(dr_hi, dc64) {
+            let mut unchanged_mask = [0u64; 4];
+            oracle_rewrite_mask(
+                tpl,
+                dr0,
+                dc,
+                seg_mask,
+                mapper,
+                cache,
+                &mut out_overrides,
+                &mut any_changed,
+                &mut unchanged_mask,
+            );
+            if unchanged_mask != [0; 4] {
+                out_runs.push(SharedRunSpec {
+                    template: std::sync::Arc::clone(tpl),
+                    dr0,
+                    dc,
+                    mask: unchanged_mask,
+                });
+            }
+            continue;
+        }
+
+        // Compute per-slot uniform action on `[s_lo..=s_hi]`.
+        enum UniformSlot {
+            Unchanged,
+            ToRefError,
+            RelRowShift {
+                r1_delta: i64,
+                r2_delta: i64,
+                r1_new_abs: Option<u32>,
+                r2_new_abs: Option<u32>,
+            },
+            ColUpdate {
+                c1_new: u32,
+                c2_new: Option<u32>,
+            },
+        }
+
+        let mut actions: Vec<UniformSlot> = Vec::with_capacity(tpl.slots.len());
+        let mut uniform_ok = true;
+        let mut seg_changed = false;
+        let mut has_any_rel_row_slot = false;
+        let mut min_rel_row_delta = i64::MAX;
+        let mut max_rel_row_delta = i64::MIN;
+        let mut any_non_rel_row_change = false;
+
+        for slot in &tpl.slots {
+            let app = slot_qual_applies(&slot.qual, sh);
+            // Track untouched relative-row slots too so `min_rel_row_delta` accounts for their `0` delta!
+            if !app {
+                match slot.kind {
+                    SharedSlotKind::Cell { row_abs: false, .. } => {
+                        has_any_rel_row_slot = true;
+                        min_rel_row_delta = min_rel_row_delta.min(0);
+                        max_rel_row_delta = max_rel_row_delta.max(0);
+                    }
+                    SharedSlotKind::Range { r1_abs, r2_abs, .. }
+                    | SharedSlotKind::RowRange { r1_abs, r2_abs, .. } => {
+                        if !r1_abs || !r2_abs {
+                            has_any_rel_row_slot = true;
+                            min_rel_row_delta = min_rel_row_delta.min(0);
+                            max_rel_row_delta = max_rel_row_delta.max(0);
+                        }
+                    }
+                    _ => {}
+                }
+                actions.push(UniformSlot::Unchanged);
+                continue;
+            }
+
+            match slot.kind {
+                SharedSlotKind::Cell {
+                    row,
+                    col,
+                    row_abs,
+                    col_abs,
+                } => {
+                    let r_lo = translated_axis(row, dr_lo, row_abs, 1_048_576).unwrap();
+                    let r_hi = translated_axis(row, dr_hi, row_abs, 1_048_576).unwrap();
+                    let c_eff = translated_axis(col, dc64, col_abs, 16_384).unwrap();
+                    if !allowed(sh, r_lo, c_eff) {
+                        if !row_abs {
+                            has_any_rel_row_slot = true;
+                            min_rel_row_delta = min_rel_row_delta.min(0);
+                            max_rel_row_delta = max_rel_row_delta.max(0);
+                        }
+                        actions.push(UniformSlot::Unchanged);
+                        continue;
+                    }
+                    match sh.axis {
+                        Axis::Row => {
+                            let m_lo = mapper.map_reference(r_lo);
+                            let m_hi = mapper.map_reference(r_hi);
+                            match (m_lo, m_hi) {
+                                (None, None) => {
+                                    seg_changed = true;
+                                    any_non_rel_row_change = true;
+                                    actions.push(UniformSlot::ToRefError);
+                                }
+                                (Some(a), Some(b)) => {
+                                    if row_abs {
+                                        if a != b {
+                                            uniform_ok = false;
+                                            break;
+                                        }
+                                        if a == r_lo {
+                                            actions.push(UniformSlot::Unchanged);
+                                        } else {
+                                            seg_changed = true;
+                                            any_non_rel_row_change = true;
+                                            actions.push(UniformSlot::RelRowShift {
+                                                r1_delta: 0,
+                                                r2_delta: 0,
+                                                r1_new_abs: Some(a),
+                                                r2_new_abs: None,
+                                            });
+                                        }
+                                    } else {
+                                        if i64::from(b) - i64::from(a) != i64::from(r_hi) - i64::from(r_lo) {
+                                            uniform_ok = false;
+                                            break;
+                                        }
+                                        let delta = i64::from(a) - i64::from(r_lo);
+                                        has_any_rel_row_slot = true;
+                                        min_rel_row_delta = min_rel_row_delta.min(delta);
+                                        max_rel_row_delta = max_rel_row_delta.max(delta);
+                                        if delta == 0 {
+                                            actions.push(UniformSlot::Unchanged);
+                                        } else {
+                                            seg_changed = true;
+                                            actions.push(UniformSlot::RelRowShift {
+                                                r1_delta: delta,
+                                                r2_delta: 0,
+                                                r1_new_abs: None,
+                                                r2_new_abs: None,
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    uniform_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        Axis::Col => {
+                            if !row_abs {
+                                has_any_rel_row_slot = true;
+                                min_rel_row_delta = min_rel_row_delta.min(0);
+                                max_rel_row_delta = max_rel_row_delta.max(0);
+                            }
+                            match mapper.map_reference(c_eff) {
+                                None => {
+                                    seg_changed = true;
+                                    any_non_rel_row_change = true;
+                                    actions.push(UniformSlot::ToRefError);
+                                }
+                                Some(nc) if nc == c_eff => {
+                                    actions.push(UniformSlot::Unchanged);
+                                }
+                                Some(nc) => {
+                                    seg_changed = true;
+                                    any_non_rel_row_change = true;
+                                    actions.push(UniformSlot::ColUpdate {
+                                        c1_new: nc,
+                                        c2_new: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                SharedSlotKind::Range {
+                    r1,
+                    c1,
+                    r1_abs,
+                    c1_abs,
+                    r2,
+                    c2,
+                    r2_abs,
+                    c2_abs,
+                } => {
+                    let r1_lo = translated_axis(r1, dr_lo, r1_abs, 1_048_576).unwrap();
+                    let r1_hi = translated_axis(r1, dr_hi, r1_abs, 1_048_576).unwrap();
+                    let r2_lo = translated_axis(r2, dr_lo, r2_abs, 1_048_576).unwrap();
+                    let r2_hi = translated_axis(r2, dr_hi, r2_abs, 1_048_576).unwrap();
+                    let c1_eff = translated_axis(c1, dc64, c1_abs, 16_384).unwrap();
+                    let c2_eff = translated_axis(c2, dc64, c2_abs, 16_384).unwrap();
+                    if !allowed(sh, r1_lo, c1_eff) || !allowed(sh, r2_lo, c2_eff) {
+                        if !r1_abs || !r2_abs {
+                            has_any_rel_row_slot = true;
+                            min_rel_row_delta = min_rel_row_delta.min(0);
+                            max_rel_row_delta = max_rel_row_delta.max(0);
+                        }
+                        actions.push(UniformSlot::Unchanged);
+                        continue;
+                    }
+                    match sh.axis {
+                        Axis::Row => {
+                            if r1_lo > r2_lo || r1_hi > r2_hi {
+                                uniform_ok = false;
+                                break;
+                            }
+                            let m_lo = mapper.map_reference_range(r1_lo, r2_lo);
+                            let m_hi = mapper.map_reference_range(r1_hi, r2_hi);
+                            match (m_lo, m_hi) {
+                                (None, None) => {
+                                    seg_changed = true;
+                                    any_non_rel_row_change = true;
+                                    actions.push(UniformSlot::ToRefError);
+                                }
+                                (Some((a1, a2)), Some((b1, b2))) => {
+                                    let ok1 = if r1_abs {
+                                        a1 == b1
+                                    } else {
+                                        i64::from(b1) - i64::from(a1)
+                                            == i64::from(r1_hi) - i64::from(r1_lo)
+                                    };
+                                    let ok2 = if r2_abs {
+                                        a2 == b2
+                                    } else {
+                                        i64::from(b2) - i64::from(a2)
+                                            == i64::from(r2_hi) - i64::from(r2_lo)
+                                    };
+                                    if !ok1 || !ok2 {
+                                        uniform_ok = false;
+                                        break;
+                                    }
+                                    let d1 = if r1_abs { 0 } else { i64::from(a1) - i64::from(r1_lo) };
+                                    let d2 = if r2_abs { 0 } else { i64::from(a2) - i64::from(r2_lo) };
+                                    if !r1_abs {
+                                        has_any_rel_row_slot = true;
+                                        min_rel_row_delta = min_rel_row_delta.min(d1);
+                                        max_rel_row_delta = max_rel_row_delta.max(d1);
+                                    }
+                                    if !r2_abs {
+                                        has_any_rel_row_slot = true;
+                                        min_rel_row_delta = min_rel_row_delta.min(d2);
+                                        max_rel_row_delta = max_rel_row_delta.max(d2);
+                                    }
+                                    let abs1_chg = r1_abs && a1 != r1_lo;
+                                    let abs2_chg = r2_abs && a2 != r2_lo;
+                                    if !abs1_chg && !abs2_chg && d1 == 0 && d2 == 0 {
+                                        actions.push(UniformSlot::Unchanged);
+                                    } else {
+                                        seg_changed = true;
+                                        if abs1_chg || abs2_chg {
+                                            any_non_rel_row_change = true;
+                                        }
+                                        actions.push(UniformSlot::RelRowShift {
+                                            r1_delta: d1,
+                                            r2_delta: d2,
+                                            r1_new_abs: r1_abs.then_some(a1),
+                                            r2_new_abs: r2_abs.then_some(a2),
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    uniform_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        Axis::Col => {
+                            if c1_eff > c2_eff {
+                                uniform_ok = false;
+                                break;
+                            }
+                            if !r1_abs || !r2_abs {
+                                has_any_rel_row_slot = true;
+                                min_rel_row_delta = min_rel_row_delta.min(0);
+                                max_rel_row_delta = max_rel_row_delta.max(0);
+                            }
+                            match mapper.map_reference_range(c1_eff, c2_eff) {
+                                None => {
+                                    seg_changed = true;
+                                    any_non_rel_row_change = true;
+                                    actions.push(UniformSlot::ToRefError);
+                                }
+                                Some((nc1, nc2)) if nc1 == c1_eff && nc2 == c2_eff => {
+                                    actions.push(UniformSlot::Unchanged);
+                                }
+                                Some((nc1, nc2)) => {
+                                    seg_changed = true;
+                                    any_non_rel_row_change = true;
+                                    actions.push(UniformSlot::ColUpdate {
+                                        c1_new: nc1,
+                                        c2_new: Some(nc2),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                SharedSlotKind::ColRange {
+                    c1,
+                    c1_abs,
+                    c2,
+                    c2_abs,
+                } => {
+                    if sh.axis != Axis::Col
+                        || sh.row_filter.is_some_and(|(a, b)| a > 0 || b < crate::sync::MAX_ROWS - 1)
+                    {
+                        actions.push(UniformSlot::Unchanged);
+                        continue;
+                    }
+                    let c1_eff = translated_axis(c1, dc64, c1_abs, 16_384).unwrap();
+                    let c2_eff = translated_axis(c2, dc64, c2_abs, 16_384).unwrap();
+                    if c1_eff > c2_eff {
+                        uniform_ok = false;
+                        break;
+                    }
+                    match mapper.map_reference_range(c1_eff, c2_eff) {
+                        None => {
+                            seg_changed = true;
+                            any_non_rel_row_change = true;
+                            actions.push(UniformSlot::ToRefError);
+                        }
+                        Some((nc1, nc2)) if nc1 == c1_eff && nc2 == c2_eff => {
+                            actions.push(UniformSlot::Unchanged);
+                        }
+                        Some((nc1, nc2)) => {
+                            seg_changed = true;
+                            any_non_rel_row_change = true;
+                            actions.push(UniformSlot::ColUpdate {
+                                c1_new: nc1,
+                                c2_new: Some(nc2),
+                            });
+                        }
+                    }
+                }
+                SharedSlotKind::RowRange {
+                    r1,
+                    r1_abs,
+                    r2,
+                    r2_abs,
+                } => {
+                    if sh.axis != Axis::Row
+                        || sh.col_filter.is_some_and(|(a, b)| a > 0 || b < crate::sync::MAX_COLS - 1)
+                    {
+                        if !r1_abs || !r2_abs {
+                            has_any_rel_row_slot = true;
+                            min_rel_row_delta = min_rel_row_delta.min(0);
+                            max_rel_row_delta = max_rel_row_delta.max(0);
+                        }
+                        actions.push(UniformSlot::Unchanged);
+                        continue;
+                    }
+                    let r1_lo = translated_axis(r1, dr_lo, r1_abs, 1_048_576).unwrap();
+                    let r1_hi = translated_axis(r1, dr_hi, r1_abs, 1_048_576).unwrap();
+                    let r2_lo = translated_axis(r2, dr_lo, r2_abs, 1_048_576).unwrap();
+                    let r2_hi = translated_axis(r2, dr_hi, r2_abs, 1_048_576).unwrap();
+                    if r1_lo > r2_lo || r1_hi > r2_hi {
+                        uniform_ok = false;
+                        break;
+                    }
+                    let m_lo = mapper.map_reference_range(r1_lo, r2_lo);
+                    let m_hi = mapper.map_reference_range(r1_hi, r2_hi);
+                    match (m_lo, m_hi) {
+                        (None, None) => {
+                            seg_changed = true;
+                            any_non_rel_row_change = true;
+                            actions.push(UniformSlot::ToRefError);
+                        }
+                        (Some((a1, a2)), Some((b1, b2))) => {
+                            let ok1 = if r1_abs {
+                                a1 == b1
+                            } else {
+                                i64::from(b1) - i64::from(a1) == i64::from(r1_hi) - i64::from(r1_lo)
+                            };
+                            let ok2 = if r2_abs {
+                                a2 == b2
+                            } else {
+                                i64::from(b2) - i64::from(a2) == i64::from(r2_hi) - i64::from(r2_lo)
+                            };
+                            if !ok1 || !ok2 {
+                                uniform_ok = false;
+                                break;
+                            }
+                            let d1 = if r1_abs { 0 } else { i64::from(a1) - i64::from(r1_lo) };
+                            let d2 = if r2_abs { 0 } else { i64::from(a2) - i64::from(r2_lo) };
+                            if !r1_abs {
+                                has_any_rel_row_slot = true;
+                                min_rel_row_delta = min_rel_row_delta.min(d1);
+                                max_rel_row_delta = max_rel_row_delta.max(d1);
+                            }
+                            if !r2_abs {
+                                has_any_rel_row_slot = true;
+                                min_rel_row_delta = min_rel_row_delta.min(d2);
+                                max_rel_row_delta = max_rel_row_delta.max(d2);
+                            }
+                            let abs1_chg = r1_abs && a1 != r1_lo;
+                            let abs2_chg = r2_abs && a2 != r2_lo;
+                            if !abs1_chg && !abs2_chg && d1 == 0 && d2 == 0 {
+                                actions.push(UniformSlot::Unchanged);
+                            } else {
+                                seg_changed = true;
+                                if abs1_chg || abs2_chg {
+                                    any_non_rel_row_change = true;
+                                }
+                                actions.push(UniformSlot::RelRowShift {
+                                    r1_delta: d1,
+                                    r2_delta: d2,
+                                    r1_new_abs: r1_abs.then_some(a1),
+                                    r2_new_abs: r2_abs.then_some(a2),
+                                });
+                            }
+                        }
+                        _ => {
+                            uniform_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !uniform_ok {
+            let mut unchanged_mask = [0u64; 4];
+            oracle_rewrite_mask(
+                tpl,
+                dr0,
+                dc,
+                seg_mask,
+                mapper,
+                cache,
+                &mut out_overrides,
+                &mut any_changed,
+                &mut unchanged_mask,
+            );
+            if unchanged_mask != [0; 4] {
+                out_runs.push(SharedRunSpec {
+                    template: std::sync::Arc::clone(tpl),
+                    dr0,
+                    dc,
+                    mask: unchanged_mask,
+                });
+            }
+            continue;
+        }
+
+        if !seg_changed {
+            out_runs.push(SharedRunSpec {
+                template: std::sync::Arc::clone(tpl),
+                dr0,
+                dc,
+                mask: seg_mask,
+            });
+            continue;
+        }
+
+        any_changed = true;
+
+        // Zero-alloc super-fast path: EVERY relative-row slot shifted by the exact same `D`
+        // and no abs/col/RefError edit occurred -> reuse exact `Arc<SharedFormulaTemplate>` with `dr0 + D`!
+        if !any_non_rel_row_change
+            && has_any_rel_row_slot
+            && min_rel_row_delta == max_rel_row_delta
+            && let Ok(new_dr0) = i32::try_from(i64::from(dr0) + min_rel_row_delta)
+        {
+            out_runs.push(SharedRunSpec {
+                template: std::sync::Arc::clone(tpl),
+                dr0: new_dr0,
+                dc,
+                mask: seg_mask,
+            });
+            continue;
+        }
+
+        // General uniform template rewrite path: build (or fetch cached) rewritten template!
+        let dr0_delta = if has_any_rel_row_slot {
+            min_rel_row_delta
+        } else {
+            0
+        };
+        let bake_dc = sh.axis == Axis::Col;
+        let new_dc = if bake_dc { 0 } else { dc };
+        let Ok(new_dr0) = i32::try_from(i64::from(dr0) + dr0_delta) else {
+            let mut unchanged_mask = [0u64; 4];
+            oracle_rewrite_mask(
+                tpl,
+                dr0,
+                dc,
+                seg_mask,
+                mapper,
+                cache,
+                &mut out_overrides,
+                &mut any_changed,
+                &mut unchanged_mask,
+            );
+            if unchanged_mask != [0; 4] {
+                out_runs.push(SharedRunSpec {
+                    template: std::sync::Arc::clone(tpl),
+                    dr0,
+                    dc,
+                    mask: unchanged_mask,
+                });
+            }
+            continue;
+        };
+
+        let mut edits = Vec::with_capacity(tpl.slots.len());
+        let mut build_ok = true;
+        for (slot, action) in tpl.slots.iter().zip(&actions) {
+            let mut kind = slot.kind;
+            // First bake `dc` into column coords when rewriting on `Axis::Col` so all columns are canonical.
+            if bake_dc {
+                match &mut kind {
+                    SharedSlotKind::Cell { col, col_abs, .. } => {
+                        *col = translated_axis(*col, dc64, *col_abs, 16_384).unwrap();
+                    }
+                    SharedSlotKind::Range {
+                        c1,
+                        c1_abs,
+                        c2,
+                        c2_abs,
+                        ..
+                    }
+                    | SharedSlotKind::ColRange {
+                        c1,
+                        c1_abs,
+                        c2,
+                        c2_abs,
+                    } => {
+                        *c1 = translated_axis(*c1, dc64, *c1_abs, 16_384).unwrap();
+                        *c2 = translated_axis(*c2, dc64, *c2_abs, 16_384).unwrap();
+                    }
+                    SharedSlotKind::RowRange { .. } => {}
+                }
+            }
+            // Apply relative-row compensation `(slot_delta - dr0_delta) >= 0` + explicit action.
+            match action {
+                UniformSlot::ToRefError => {
+                    edits.push(SlotEdit::ToRefError);
+                    continue;
+                }
+                UniformSlot::Unchanged => {
+                    if dr0_delta != 0 {
+                        match &mut kind {
+                            SharedSlotKind::Cell { row, row_abs: false, .. } => {
+                                let nr = i64::from(*row) - dr0_delta;
+                                if !(0..1_048_576).contains(&nr) {
+                                    build_ok = false;
+                                    break;
+                                }
+                                *row = nr as u32;
+                            }
+                            SharedSlotKind::Range {
+                                r1,
+                                r1_abs,
+                                r2,
+                                r2_abs,
+                                ..
+                            }
+                            | SharedSlotKind::RowRange {
+                                r1,
+                                r1_abs,
+                                r2,
+                                r2_abs,
+                            } => {
+                                if !*r1_abs {
+                                    let nr = i64::from(*r1) - dr0_delta;
+                                    if !(0..1_048_576).contains(&nr) {
+                                        build_ok = false;
+                                        break;
+                                    }
+                                    *r1 = nr as u32;
+                                }
+                                if !*r2_abs {
+                                    let nr = i64::from(*r2) - dr0_delta;
+                                    if !(0..1_048_576).contains(&nr) {
+                                        build_ok = false;
+                                        break;
+                                    }
+                                    *r2 = nr as u32;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                UniformSlot::RelRowShift {
+                    r1_delta,
+                    r2_delta,
+                    r1_new_abs,
+                    r2_new_abs,
+                } => match &mut kind {
+                    SharedSlotKind::Cell { row, row_abs, .. } => {
+                        if *row_abs {
+                            *row = r1_new_abs.unwrap();
+                        } else {
+                            let nr = i64::from(*row) + (*r1_delta - dr0_delta);
+                            if !(0..1_048_576).contains(&nr) {
+                                build_ok = false;
+                                break;
+                            }
+                            *row = nr as u32;
+                        }
+                    }
+                    SharedSlotKind::Range {
+                        r1,
+                        r1_abs,
+                        r2,
+                        r2_abs,
+                        ..
+                    }
+                    | SharedSlotKind::RowRange {
+                        r1,
+                        r1_abs,
+                        r2,
+                        r2_abs,
+                    } => {
+                        if *r1_abs {
+                            *r1 = r1_new_abs.unwrap();
+                        } else {
+                            let nr = i64::from(*r1) + (*r1_delta - dr0_delta);
+                            if !(0..1_048_576).contains(&nr) {
+                                build_ok = false;
+                                break;
+                            }
+                            *r1 = nr as u32;
+                        }
+                        if *r2_abs {
+                            *r2 = r2_new_abs.unwrap();
+                        } else {
+                            let nr = i64::from(*r2) + (*r2_delta - dr0_delta);
+                            if !(0..1_048_576).contains(&nr) {
+                                build_ok = false;
+                                break;
+                            }
+                            *r2 = nr as u32;
+                        }
+                    }
+                    SharedSlotKind::ColRange { .. } => {}
+                },
+                UniformSlot::ColUpdate { c1_new, c2_new } => match &mut kind {
+                    SharedSlotKind::Cell { col, .. } => {
+                        *col = *c1_new;
+                    }
+                    SharedSlotKind::Range { c1, c2, .. } | SharedSlotKind::ColRange { c1, c2, .. } => {
+                        *c1 = *c1_new;
+                        *c2 = c2_new.unwrap();
+                    }
+                    SharedSlotKind::RowRange { .. } => {}
+                },
+            }
+            if kind == slot.kind {
+                edits.push(SlotEdit::Keep);
+            } else {
+                edits.push(SlotEdit::Replace(kind));
+            }
+        }
+
+        if !build_ok {
+            let mut unchanged_mask = [0u64; 4];
+            oracle_rewrite_mask(
+                tpl,
+                dr0,
+                dc,
+                seg_mask,
+                mapper,
+                cache,
+                &mut out_overrides,
+                &mut any_changed,
+                &mut unchanged_mask,
+            );
+            if unchanged_mask != [0; 4] {
+                out_runs.push(SharedRunSpec {
+                    template: std::sync::Arc::clone(tpl),
+                    dr0,
+                    dc,
+                    mask: unchanged_mask,
+                });
+            }
+            continue;
+        }
+
+        let new_tpl = if edits.iter().all(|e| matches!(e, SlotEdit::Keep)) {
+            std::sync::Arc::clone(tpl)
+        } else {
+            cache.build_or_cached(tpl, edits)
+        };
+        out_runs.push(SharedRunSpec {
+            template: new_tpl,
+            dr0: new_dr0,
+            dc: new_dc,
+            mask: seg_mask,
+        });
+    }
+
+    if !any_changed {
+        return TemplateRewriteResult::Unchanged;
+    }
+
+    // Coalesce runs that share identical `(template_ptr, dr0, dc)`!
+    let mut coalesced: Vec<SharedRunSpec> = Vec::with_capacity(out_runs.len());
+    for run in out_runs {
+        if let Some(prev) = coalesced.iter_mut().find(|r| {
+            std::sync::Arc::ptr_eq(&r.template, &run.template)
+                && r.dr0 == run.dr0
+                && r.dc == run.dc
+        }) {
+            for w in 0..4 {
+                prev.mask[w] |= run.mask[w];
+            }
+        } else {
+            coalesced.push(run);
+        }
+    }
+
+    if out_overrides.is_empty() && coalesced.len() == 1 {
+        let one = coalesced.pop().unwrap();
+        return TemplateRewriteResult::Uniform {
+            template: one.template,
+            dr0: one.dr0,
+            dc: one.dc,
+        };
+    }
+
+    TemplateRewriteResult::Split {
+        runs: coalesced,
+        overrides: out_overrides,
+    }
+}
+
+pub(crate) fn rewrite_shared_run_mapped_shift(
+    tpl: &std::sync::Arc<SharedFormulaTemplate>,
+    dr0: i32,
+    dc: i32,
+    mask: [u64; 4],
+    ms: &MappedShift<'_>,
+    biff8: bool,
+    cache: &mut TemplateRewriteCache,
+) -> TemplateRewriteResult {
+    let mapper = if biff8
+        && ms.axis == Axis::Row
+        && !ms.delete
+        && ms.col_filter.is_none()
+        && ms.translate.is_none()
+    {
+        AxisMapper::Biff8RowInsert(ms)
+    } else {
+        AxisMapper::Mapped(ms)
+    };
+    rewrite_shared_run_with_mapper(tpl, dr0, dc, mask, &mapper, cache)
+}
+
+pub(crate) fn rewrite_shared_run_permute(
+    tpl: &std::sync::Arc<SharedFormulaTemplate>,
+    dr0: i32,
+    dc: i32,
+    mask: [u64; 4],
+    sh: &Shift,
+    from: u32,
+    n: u32,
+    at: u32,
+    cache: &mut TemplateRewriteCache,
+) -> TemplateRewriteResult {
+    if n == 0 || from == at {
+        return TemplateRewriteResult::Unchanged;
+    }
+    let mapper = AxisMapper::Permute {
+        shift: sh,
+        from,
+        n,
+        at,
+    };
+    rewrite_shared_run_with_mapper(tpl, dr0, dc, mask, &mapper, cache)
+}
+
+/// Template-level rewrite for multi-interval row deletion (`DeleteRows` across sorted disjoint
+/// closed intervals `intervals` with cumulative `prefix_deleted`).
+/// Collapses all deleted intervals strictly below a slab's referenced rows into ONE bulk step.
+pub(crate) fn rewrite_shared_run_delete_intervals(
+    tpl: &std::sync::Arc<SharedFormulaTemplate>,
+    dr0: i32,
+    dc: i32,
+    mask: [u64; 4],
+    own_sheet: &str,
+    target_sheet: &str,
+    intervals: &[(u32, u32)],
+    prefix_deleted: &[u32],
+    biff8: bool,
+    cache: &mut TemplateRewriteCache,
+) -> TemplateRewriteResult {
+    let Some((ro_lo, ro_hi)) = mask_first_last(&mask) else {
+        return TemplateRewriteResult::Unchanged;
+    };
+    if intervals.is_empty() {
+        return TemplateRewriteResult::Unchanged;
+    }
+    let is_own = own_sheet.eq_ignore_ascii_case(target_sheet);
+    if !is_own && !tpl.has_qualified {
+        return TemplateRewriteResult::Unchanged;
+    }
+    let min_del = intervals[0].0;
+    let dr_lo = i64::from(dr0) + i64::from(ro_lo);
+    let dr_hi = i64::from(dr0) + i64::from(ro_hi);
+    let dc64 = i64::from(dc);
+    let tmp_sh = Shift {
+        axis: Axis::Row,
+        at: min_del,
+        n: 1,
+        delete: true,
+        own_sheet: own_sheet.to_string(),
+        target_sheet: target_sheet.to_string(),
+        ..Default::default()
+    };
+
+    // Determine exact row spans touched by slots targeting `target_sheet`.
+    let mut spans: Vec<(u32, u32)> = Vec::with_capacity(tpl.slots.len());
+    let mut need_exact_steps = tpl.has_3d_qual || tpl.has_bracket;
+    let mut biff8_pin_risk = false;
+    for slot in &tpl.slots {
+        if !slot_qual_applies(&slot.qual, &tmp_sh) {
+            continue;
+        }
+        match slot.kind {
+            SharedSlotKind::Cell {
+                row,
+                col,
+                row_abs,
+                col_abs,
+            } => {
+                let (Some(a), Some(b), Some(_)) = (
+                    translated_axis(row, dr_lo, row_abs, 1_048_576),
+                    translated_axis(row, dr_hi, row_abs, 1_048_576),
+                    translated_axis(col, dc64, col_abs, 16_384),
+                ) else {
+                    need_exact_steps = true;
+                    break;
+                };
+                spans.push((a.min(b), a.max(b)));
+            }
+            SharedSlotKind::Range {
+                r1,
+                c1,
+                r1_abs,
+                c1_abs,
+                r2,
+                c2,
+                r2_abs,
+                c2_abs,
+            } => {
+                let (Some(a1), Some(b1), Some(a2), Some(b2), Some(_), Some(_)) = (
+                    translated_axis(r1, dr_lo, r1_abs, 1_048_576),
+                    translated_axis(r1, dr_hi, r1_abs, 1_048_576),
+                    translated_axis(r2, dr_lo, r2_abs, 1_048_576),
+                    translated_axis(r2, dr_hi, r2_abs, 1_048_576),
+                    translated_axis(c1, dc64, c1_abs, 16_384),
+                    translated_axis(c2, dc64, c2_abs, 16_384),
+                ) else {
+                    need_exact_steps = true;
+                    break;
+                };
+                let lo_r = a1.min(b1).min(a2).min(b2);
+                let hi_r = a1.max(b1).max(a2).max(b2);
+                if biff8 && hi_r >= u32::from(u16::MAX) {
+                    biff8_pin_risk = true;
+                }
+                spans.push((lo_r, hi_r));
+            }
+            SharedSlotKind::RowRange {
+                r1,
+                r1_abs,
+                r2,
+                r2_abs,
+            } => {
+                let (Some(a1), Some(b1), Some(a2), Some(b2)) = (
+                    translated_axis(r1, dr_lo, r1_abs, 1_048_576),
+                    translated_axis(r1, dr_hi, r1_abs, 1_048_576),
+                    translated_axis(r2, dr_lo, r2_abs, 1_048_576),
+                    translated_axis(r2, dr_hi, r2_abs, 1_048_576),
+                ) else {
+                    need_exact_steps = true;
+                    break;
+                };
+                let lo_r = a1.min(b1).min(a2).min(b2);
+                let hi_r = a1.max(b1).max(a2).max(b2);
+                if biff8 && hi_r >= u32::from(u16::MAX) {
+                    biff8_pin_risk = true;
+                }
+                spans.push((lo_r, hi_r));
+            }
+            SharedSlotKind::ColRange { .. } => {}
+        }
+    }
+
+    if !need_exact_steps && spans.is_empty() {
+        return TemplateRewriteResult::Unchanged;
+    }
+
+    let steps: Vec<(u32, u32)> = if need_exact_steps || biff8_pin_risk {
+        intervals.iter().map(|&(lo, hi)| (lo, hi - lo + 1)).collect()
+    } else {
+        spans.sort_unstable();
+        let mut merged_spans: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for (a, b) in spans {
+            if let Some(last) = merged_spans.last_mut()
+                && a <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(b);
+            } else {
+                merged_spans.push((a, b));
+            }
+        }
+        let max_ref = merged_spans.last().unwrap().1;
+        if max_ref < min_del {
+            return TemplateRewriteResult::Unchanged;
+        }
+        // Only deleted intervals with `lo <= max_ref` can affect any slot in this run.
+        let end_idx = intervals.partition_point(|&(lo, _)| lo <= max_ref);
+        let mut out_steps: Vec<(u32, u32)> = Vec::new();
+        let mut cur_idx = 0usize;
+        let mut span_i = 0usize;
+        while cur_idx < end_idx && span_i < merged_spans.len() {
+            let (s_lo, s_hi) = merged_spans[span_i];
+            let before_span = cur_idx
+                + intervals[cur_idx..end_idx].partition_point(|&(_, hi)| hi < s_lo);
+            if before_span > cur_idx {
+                let at = intervals[cur_idx].0;
+                let n = prefix_deleted[before_span] - prefix_deleted[cur_idx];
+                out_steps.push((at, n));
+                cur_idx = before_span;
+            }
+            while cur_idx < end_idx && intervals[cur_idx].0 <= s_hi {
+                let (lo, hi) = intervals[cur_idx];
+                out_steps.push((lo, hi - lo + 1));
+                cur_idx += 1;
+            }
+            span_i += 1;
+        }
+        if cur_idx < end_idx {
+            let at = intervals[cur_idx].0;
+            let n = prefix_deleted[end_idx] - prefix_deleted[cur_idx];
+            out_steps.push((at, n));
+        }
+        out_steps
+    };
+
+    if steps.is_empty() {
+        return TemplateRewriteResult::Unchanged;
+    }
+
+    let mut cur_runs: Vec<SharedRunSpec> = vec![SharedRunSpec {
+        template: std::sync::Arc::clone(tpl),
+        dr0,
+        dc,
+        mask,
+    }];
+    let mut cur_overrides: Vec<(u8, std::sync::Arc<str>)> = Vec::new();
+    let mut any_changed = false;
+
+    let mut sh = tmp_sh;
+    for &(at, n) in steps.iter().rev() {
+        sh.at = at;
+        sh.n = n;
+        let ms = MappedShift {
+            shift: &sh,
+            insertions: &[],
+        };
+        let mut next_runs: Vec<SharedRunSpec> = Vec::with_capacity(cur_runs.len());
+        let mut step_overrides: Vec<(u8, std::sync::Arc<str>)> = Vec::new();
+        for run in cur_runs {
+            match rewrite_shared_run_mapped_shift(
+                &run.template,
+                run.dr0,
+                run.dc,
+                run.mask,
+                &ms,
+                biff8,
+                cache,
+            ) {
+                TemplateRewriteResult::Unchanged => next_runs.push(run),
+                TemplateRewriteResult::Uniform { template, dr0, dc } => {
+                    any_changed = true;
+                    next_runs.push(SharedRunSpec {
+                        template,
+                        dr0,
+                        dc,
+                        mask: run.mask,
+                    });
+                }
+                TemplateRewriteResult::Split { runs, overrides } => {
+                    any_changed = true;
+                    next_runs.extend(runs);
+                    step_overrides.extend(overrides);
+                }
+            }
+        }
+        for (_, f) in &mut cur_overrides {
+            let changed_ov = rewrite_mapped_cell_for_source_into(f, &ms, biff8, &mut cache.rewrite_buf);
+            if changed_ov {
+                *f = std::sync::Arc::from(
+                    std::str::from_utf8(&cache.rewrite_buf).expect("valid UTF-8"),
+                );
+                any_changed = true;
+            }
+        }
+        cur_overrides.extend(step_overrides);
+        cur_runs = next_runs;
+    }
+
+    if !any_changed {
+        return TemplateRewriteResult::Unchanged;
+    }
+
+    let mut coalesced: Vec<SharedRunSpec> = Vec::with_capacity(cur_runs.len());
+    for run in cur_runs {
+        if let Some(prev) = coalesced.iter_mut().find(|r| {
+            std::sync::Arc::ptr_eq(&r.template, &run.template)
+                && r.dr0 == run.dr0
+                && r.dc == run.dc
+        }) {
+            for w in 0..4 {
+                prev.mask[w] |= run.mask[w];
+            }
+        } else {
+            coalesced.push(run);
+        }
+    }
+    if cur_overrides.is_empty() && coalesced.len() == 1 {
+        let one = coalesced.pop().unwrap();
+        return TemplateRewriteResult::Uniform {
+            template: one.template,
+            dr0: one.dr0,
+            dc: one.dc,
+        };
+    }
+    TemplateRewriteResult::Split {
+        runs: coalesced,
+        overrides: cur_overrides,
+    }
+}
+
+/// Rewrite a sheet qualifier rename or deletion once on a `SharedFormulaTemplate`
+/// (caching by template pointer in `cache` so all 256-row slabs share one rewritten template).
+pub(crate) fn rewrite_shared_template_sheet(
+    tpl: &std::sync::Arc<SharedFormulaTemplate>,
+    old_sheet: &str,
+    new_sheet: Option<&str>,
+    three_d_order: Option<&[String]>,
+    cache: &mut TemplateRewriteCache,
+) -> Option<std::sync::Arc<SharedFormulaTemplate>> {
+    if !tpl.has_qualified {
+        return None;
+    }
+    let key = TplPtrKey(std::sync::Arc::clone(tpl));
+    if let Some(hit) = cache.sheet_rewrites.get(&key) {
+        return hit.clone();
+    }
+    let master = tpl.master_arc();
+    let rewritten = match three_d_order {
+        Some(order) => rewrite_sheet(&retarget_3d_endpoint(master, old_sheet, order), old_sheet, new_sheet),
+        None => rewrite_sheet(master, old_sheet, new_sheet),
+    };
+    let out = if rewritten == **master {
+        None
+    } else {
+        Some(std::sync::Arc::new(SharedFormulaTemplate::compile_normalized(
+            &rewritten,
+        )))
+    };
+    if cache.sheet_rewrites.len() < 4096 {
+        cache.sheet_rewrites.insert(key, out.clone());
+    }
+    out
 }
 
 impl FillFormulas {

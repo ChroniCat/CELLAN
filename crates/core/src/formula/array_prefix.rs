@@ -1030,6 +1030,7 @@ impl Calc<'_> {
             .map(std::sync::Arc::as_ref);
 
         let cmp_op = if scalar_on_left { flip_cmp_op(op) } else { op };
+        let valid = chunk_valid_mask(n);
         match slab {
             None => {
                 if matches!(scalar, FValue::Error(_)) {
@@ -1042,7 +1043,6 @@ impl Calc<'_> {
                 if matches!(scalar, FValue::Error(_)) {
                     return Some(ChunkVal::Scalar(scalar.clone()));
                 }
-                let valid = chunk_valid_mask(n);
                 match scalar {
                     FValue::Number(_) | FValue::Empty => {
                         let is_empty_rhs = matches!(scalar, FValue::Empty);
@@ -1062,8 +1062,7 @@ impl Calc<'_> {
                             },
                         );
                         let mut bits = [0u64; 4];
-                        if crate::store::NumberSlab::all_present_in(&ns.present, s_off, n) {
-                            let slice = &ns.values[s_off..e_off];
+                        if let Some(slice) = ns.contiguous_slice(s_off, e_off) {
                             for (i, &v) in slice.iter().enumerate() {
                                 if !v.is_finite() {
                                     return None;
@@ -1081,7 +1080,7 @@ impl Calc<'_> {
                             let present = shift_present_mask(&ns.present, s_off, n);
                             for i in 0..n {
                                 let matched = if (present[i >> 6] & (1u64 << (i & 63))) != 0 {
-                                    let v = ns.values[s_off + i];
+                                    let v = ns.get_present(s_off + i);
                                     if !v.is_finite() {
                                         return None;
                                     }
@@ -1126,28 +1125,264 @@ impl Calc<'_> {
                 }
             }
             Some(crate::store::ColSlab::Values(vs)) => {
-                let (codes, dict) = vs.dict_text()?;
-                if matches!(scalar, FValue::Error(_)) {
-                    return Some(ChunkVal::Scalar(scalar.clone()));
-                }
-                let mut table = [false; 129];
-                let dlen = dict.len().min(129);
-                for (code, val) in dict.iter().enumerate().take(dlen) {
-                    let fv = to_fvalue(val);
-                    table[code] = matches!(bin_scalar(cmp_op, &fv, scalar), FValue::Bool(true));
-                }
-                let mut bits = [0u64; 4];
-                let clen = codes.len();
-                for i in 0..n {
-                    let ro = s_off + i;
-                    let code = if ro < clen { codes[ro] as usize } else { 0 };
-                    if table[code] {
-                        bits[i >> 6] |= 1u64 << (i & 63);
+                if let Some((codes, dict)) = vs.dict_text() {
+                    if matches!(scalar, FValue::Error(_)) {
+                        return Some(ChunkVal::Scalar(scalar.clone()));
                     }
+                    let mut table = [false; crate::store::DICT_TEXT_TABLE_LEN];
+                    let dlen = dict.len().min(crate::store::DICT_TEXT_TABLE_LEN);
+                    for (code, val) in dict.iter().enumerate().take(dlen) {
+                        let fv = to_fvalue(val);
+                        table[code] = matches!(bin_scalar(cmp_op, &fv, scalar), FValue::Bool(true));
+                    }
+                    let mut bits = [0u64; 4];
+                    let clen = codes.len();
+                    for i in 0..n {
+                        let ro = s_off + i;
+                        let code = if ro < clen { codes[ro] as usize } else { 0 };
+                        if table[code] {
+                            bits[i >> 6] |= 1u64 << (i & 63);
+                        }
+                    }
+                    return Some(ChunkVal::BoolMask(bits));
                 }
-                Some(ChunkVal::BoolMask(bits))
+                if let Some(ex) = vs.numeric_with_exceptions() {
+                    if matches!(scalar, FValue::Error(_)) {
+                        if ex.exceptions.iter().any(|&(ro, ref v)| {
+                            let r = ro as usize;
+                            r >= s_off && r < e_off && matches!(v, crate::model::Value::Error(_))
+                        }) {
+                            return None;
+                        }
+                        return Some(ChunkVal::Scalar(scalar.clone()));
+                    }
+                    let mut bits = match scalar {
+                        FValue::Number(_) | FValue::Empty => {
+                            let is_empty_rhs = matches!(scalar, FValue::Empty);
+                            let rhs_num = match scalar {
+                                FValue::Number(x) => *x,
+                                _ => 0.0,
+                            };
+                            if !rhs_num.is_finite() {
+                                return None;
+                            }
+                            let empty_match = cmp_ord_matches(
+                                cmp_op,
+                                if is_empty_rhs {
+                                    std::cmp::Ordering::Equal
+                                } else {
+                                    0.0_f64.partial_cmp(&rhs_num).unwrap_or(std::cmp::Ordering::Equal)
+                                },
+                            );
+                            let mut b = [0u64; 4];
+                            if let Some(slice) = ex.nums.contiguous_slice(s_off, e_off) {
+                                for (i, &v) in slice.iter().enumerate() {
+                                    if !v.is_finite() {
+                                        return None;
+                                    }
+                                    let ord = if is_empty_rhs {
+                                        v.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+                                    } else {
+                                        cmp_f64_excel(v, rhs_num)
+                                    };
+                                    if cmp_ord_matches(cmp_op, ord) {
+                                        b[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                            } else {
+                                let present = shift_present_mask(&ex.nums.present, s_off, n);
+                                for i in 0..n {
+                                    let matched = if (present[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                        let v = ex.nums.get_present(s_off + i);
+                                        if !v.is_finite() {
+                                            return None;
+                                        }
+                                        let ord = if is_empty_rhs {
+                                            v.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+                                        } else {
+                                            cmp_f64_excel(v, rhs_num)
+                                        };
+                                        cmp_ord_matches(cmp_op, ord)
+                                    } else {
+                                        empty_match
+                                    };
+                                    if matched {
+                                        b[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                            }
+                            b
+                        }
+                        FValue::Text(_) | FValue::Bool(_) => {
+                            let num_match = matches!(
+                                bin_scalar(cmp_op, &FValue::Number(0.0), scalar),
+                                FValue::Bool(true)
+                            );
+                            let empty_match = matches!(
+                                bin_scalar(cmp_op, &FValue::Empty, scalar),
+                                FValue::Bool(true)
+                            );
+                            if num_match == empty_match {
+                                if num_match { valid } else { [0u64; 4] }
+                            } else {
+                                let present = shift_present_mask(&ex.nums.present, s_off, n);
+                                if num_match {
+                                    present
+                                } else {
+                                    [
+                                        (!present[0]) & valid[0],
+                                        (!present[1]) & valid[1],
+                                        (!present[2]) & valid[2],
+                                        (!present[3]) & valid[3],
+                                    ]
+                                }
+                            }
+                        }
+                        _ => return None,
+                    };
+                    for &(ro, ref val) in &ex.exceptions {
+                        let ro_u = ro as usize;
+                        if ro_u < s_off || ro_u >= e_off {
+                            continue;
+                        }
+                        let fv = to_fvalue(val);
+                        match bin_scalar(cmp_op, &fv, scalar) {
+                            FValue::Bool(m) => {
+                                let i = ro_u - s_off;
+                                if m {
+                                    bits[i >> 6] |= 1u64 << (i & 63);
+                                } else {
+                                    bits[i >> 6] &= !(1u64 << (i & 63));
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    return Some(ChunkVal::BoolMask(bits));
+                }
+                None
             }
-            Some(crate::store::ColSlab::Mixed(_)) => None,
+            Some(crate::store::ColSlab::Mixed(cs)) => {
+                if !cs.has_formula_in(s_off, e_off)
+                    && let Some(ex) = cs.numeric_with_exceptions()
+                {
+                    if matches!(scalar, FValue::Error(_)) {
+                        if ex.exceptions.iter().any(|&(ro, ref cell)| {
+                            let r = ro as usize;
+                            r >= s_off
+                                && r < e_off
+                                && matches!(cell.value, crate::model::Value::Error(_))
+                        }) {
+                            return None;
+                        }
+                        return Some(ChunkVal::Scalar(scalar.clone()));
+                    }
+                    let mut bits = match scalar {
+                        FValue::Number(_) | FValue::Empty => {
+                            let is_empty_rhs = matches!(scalar, FValue::Empty);
+                            let rhs_num = match scalar {
+                                FValue::Number(x) => *x,
+                                _ => 0.0,
+                            };
+                            if !rhs_num.is_finite() {
+                                return None;
+                            }
+                            let empty_match = cmp_ord_matches(
+                                cmp_op,
+                                if is_empty_rhs {
+                                    std::cmp::Ordering::Equal
+                                } else {
+                                    0.0_f64.partial_cmp(&rhs_num).unwrap_or(std::cmp::Ordering::Equal)
+                                },
+                            );
+                            let mut b = [0u64; 4];
+                            if let Some(slice) = ex.nums.contiguous_slice(s_off, e_off) {
+                                for (i, &v) in slice.iter().enumerate() {
+                                    if !v.is_finite() {
+                                        return None;
+                                    }
+                                    let ord = if is_empty_rhs {
+                                        v.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+                                    } else {
+                                        cmp_f64_excel(v, rhs_num)
+                                    };
+                                    if cmp_ord_matches(cmp_op, ord) {
+                                        b[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                            } else {
+                                let present = shift_present_mask(&ex.nums.present, s_off, n);
+                                for i in 0..n {
+                                    let matched = if (present[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                        let v = ex.nums.get_present(s_off + i);
+                                        if !v.is_finite() {
+                                            return None;
+                                        }
+                                        let ord = if is_empty_rhs {
+                                            v.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+                                        } else {
+                                            cmp_f64_excel(v, rhs_num)
+                                        };
+                                        cmp_ord_matches(cmp_op, ord)
+                                    } else {
+                                        empty_match
+                                    };
+                                    if matched {
+                                        b[i >> 6] |= 1u64 << (i & 63);
+                                    }
+                                }
+                            }
+                            b
+                        }
+                        FValue::Text(_) | FValue::Bool(_) => {
+                            let num_match = matches!(
+                                bin_scalar(cmp_op, &FValue::Number(0.0), scalar),
+                                FValue::Bool(true)
+                            );
+                            let empty_match = matches!(
+                                bin_scalar(cmp_op, &FValue::Empty, scalar),
+                                FValue::Bool(true)
+                            );
+                            if num_match == empty_match {
+                                if num_match { valid } else { [0u64; 4] }
+                            } else {
+                                let present = shift_present_mask(&ex.nums.present, s_off, n);
+                                if num_match {
+                                    present
+                                } else {
+                                    [
+                                        (!present[0]) & valid[0],
+                                        (!present[1]) & valid[1],
+                                        (!present[2]) & valid[2],
+                                        (!present[3]) & valid[3],
+                                    ]
+                                }
+                            }
+                        }
+                        _ => return None,
+                    };
+                    for &(ro, ref cell) in &ex.exceptions {
+                        let ro_u = ro as usize;
+                        if ro_u < s_off || ro_u >= e_off {
+                            continue;
+                        }
+                        let fv = to_fvalue(&cell.value);
+                        match bin_scalar(cmp_op, &fv, scalar) {
+                            FValue::Bool(m) => {
+                                let i = ro_u - s_off;
+                                if m {
+                                    bits[i >> 6] |= 1u64 << (i & 63);
+                                } else {
+                                    bits[i >> 6] &= !(1u64 << (i & 63));
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    return Some(ChunkVal::BoolMask(bits));
+                }
+                None
+            }
         }
     }
 
@@ -1172,8 +1407,7 @@ impl Calc<'_> {
                 None => return ChunkVal::AllEmpty,
                 Some(crate::store::ColSlab::Numbers(ns)) => {
                     let mut vals = [0.0f64; CHUNK_MAX];
-                    if crate::store::NumberSlab::all_present_in(&ns.present, s_off, n) {
-                        let slice = &ns.values[s_off..e_off];
+                    if let Some(slice) = ns.contiguous_slice(s_off, e_off) {
                         if slice.iter().all(|v| v.is_finite()) {
                             vals[..n].copy_from_slice(slice);
                             return ChunkVal::AllNums(vals);
@@ -1190,7 +1424,7 @@ impl Calc<'_> {
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
                                 let i = w * 64 + tz;
-                                let v = ns.values[s_off + i];
+                                let v = ns.get_present(s_off + i);
                                 if !v.is_finite() {
                                     all_finite = false;
                                     break;
@@ -1207,6 +1441,46 @@ impl Calc<'_> {
                     }
                 }
                 Some(crate::store::ColSlab::Values(vs)) => {
+                    if let Some(ex) = vs.numeric_with_exceptions()
+                        && !ex.exceptions.iter().any(|&(ro, _)| {
+                            let r = ro as usize;
+                            r >= s_off && r < e_off
+                        })
+                    {
+                        let mut vals = [0.0f64; CHUNK_MAX];
+                        if let Some(slice) = ex.nums.contiguous_slice(s_off, e_off) {
+                            if slice.iter().all(|v| v.is_finite()) {
+                                vals[..n].copy_from_slice(slice);
+                                return ChunkVal::AllNums(vals);
+                            }
+                        } else {
+                            let present = shift_present_mask(&ex.nums.present, s_off, n);
+                            if mask_is_zero(present) {
+                                return ChunkVal::AllEmpty;
+                            }
+                            let mut all_finite = true;
+                            for w in 0..4 {
+                                let mut bits = present[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let i = w * 64 + tz;
+                                    let v = ex.nums.get_present(s_off + i);
+                                    if !v.is_finite() {
+                                        all_finite = false;
+                                        break;
+                                    }
+                                    vals[i] = v;
+                                }
+                                if !all_finite {
+                                    break;
+                                }
+                            }
+                            if all_finite {
+                                return ChunkVal::SparseNums { vals, present };
+                            }
+                        }
+                    }
                     let mut out = vec![FValue::Empty; n];
                     if let Some((codes, dict)) = vs.dict_text() {
                         let clen = codes.len();
@@ -1218,16 +1492,67 @@ impl Calc<'_> {
                             }
                         }
                     } else {
-                        vs.for_each_occupied_in(s_off, e_off, |ro, v| {
-                            out[ro - s_off] = to_fvalue(v);
+                        vs.for_each_view_in(s_off, e_off, |ro, view| {
+                            out[ro - s_off] = match view {
+                                crate::store::CellView::Number(v) => FValue::number(v),
+                                crate::store::CellView::Value(v) => to_fvalue(v),
+                                _ => FValue::Empty,
+                            };
                         });
                     }
                     return ChunkVal::Mixed(out);
                 }
                 Some(crate::store::ColSlab::Mixed(cs)) if !cs.has_formula_in(s_off, e_off) => {
+                    if let Some(ex) = cs.numeric_with_exceptions()
+                        && !ex.exceptions.iter().any(|&(ro, _)| {
+                            let r = ro as usize;
+                            r >= s_off && r < e_off
+                        })
+                    {
+                        let mut vals = [0.0f64; CHUNK_MAX];
+                        if let Some(slice) = ex.nums.contiguous_slice(s_off, e_off) {
+                            if slice.iter().all(|v| v.is_finite()) {
+                                vals[..n].copy_from_slice(slice);
+                                return ChunkVal::AllNums(vals);
+                            }
+                        } else {
+                            let present = shift_present_mask(&ex.nums.present, s_off, n);
+                            if mask_is_zero(present) {
+                                return ChunkVal::AllEmpty;
+                            }
+                            let mut all_finite = true;
+                            for w in 0..4 {
+                                let mut bits = present[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let i = w * 64 + tz;
+                                    let v = ex.nums.get_present(s_off + i);
+                                    if !v.is_finite() {
+                                        all_finite = false;
+                                        break;
+                                    }
+                                    vals[i] = v;
+                                }
+                                if !all_finite {
+                                    break;
+                                }
+                            }
+                            if all_finite {
+                                return ChunkVal::SparseNums { vals, present };
+                            }
+                        }
+                    }
                     let mut out = vec![FValue::Empty; n];
-                    cs.for_each_occupied_in(s_off, e_off, |ro, cell| {
-                        out[ro - s_off] = to_fvalue(&cell.value);
+                    cs.for_each_view_in(s_off, e_off, |ro, view| {
+                        out[ro - s_off] = match view {
+                            crate::store::CellView::Number(v) => FValue::number(v),
+                            crate::store::CellView::Value(v) => to_fvalue(v),
+                            crate::store::CellView::Cell(cell) => to_fvalue(&cell.value),
+                            crate::store::CellView::Shared { value, .. } => {
+                                to_fvalue(value.to_cow().as_ref())
+                            }
+                        };
                     });
                     return ChunkVal::Mixed(out);
                 }

@@ -185,9 +185,9 @@ pub fn run_recalc_workbook(opts: RecalcOpts) -> Result<RecalcReport> {
     let mut dynamic_anchors_before = 0usize;
     for sh in &wb.sheets {
         dynamic_anchors_before += sh.dynamic_formula_declarations().len();
-        for (_, cell) in sh.formula_cells() {
+        for (_, view) in sh.formula_cells() {
             formula_cells += 1;
-            if !cell.value.is_empty() {
+            if !view.value_is_empty() {
                 pre_cached_formulas += 1;
             }
         }
@@ -209,8 +209,8 @@ pub fn run_recalc_workbook(opts: RecalcOpts) -> Result<RecalcReport> {
     for sh in &wb.sheets {
         dynamic_anchors_after += sh.dynamic_formula_declarations().len();
         spill_shapes_after += sh.spill_shapes.len();
-        for (_, cell) in sh.formula_cells() {
-            if cell.value.is_empty() {
+        for (_, view) in sh.formula_cells() {
+            if view.value_is_empty() {
                 post_uncalculated_formulas += 1;
             } else {
                 post_cached_formulas += 1;

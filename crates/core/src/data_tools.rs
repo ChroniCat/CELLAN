@@ -275,8 +275,8 @@ fn build_compact_keys_for_rows(
             if lo < valid_end {
                 match slab {
                     ColSlab::Numbers(ns) => {
-                        if NumberSlab::all_present_in(&ns.present, lo, valid_end - lo) {
-                            for &n in &ns.values[lo..valid_end] {
+                        if let Some(vals) = ns.contiguous_slice(lo, valid_end) {
+                            for &n in vals {
                                 keys.push(CompactKey {
                                     kind: CompactKey::KIND_NUM,
                                     custom: u32::MAX,
@@ -285,11 +285,11 @@ fn build_compact_keys_for_rows(
                             }
                         } else {
                             for r_off in lo..valid_end {
-                                if (ns.present[r_off / 64] & (1u64 << (r_off % 64))) != 0 {
+                                if let Some(n) = ns.get(r_off as u32) {
                                     keys.push(CompactKey {
                                         kind: CompactKey::KIND_NUM,
                                         custom: u32::MAX,
-                                        payload: ns.values[r_off].to_bits(),
+                                        payload: n.to_bits(),
                                     });
                                 } else {
                                     keys.push(empty_key);
@@ -299,7 +299,8 @@ fn build_compact_keys_for_rows(
                     }
                     ColSlab::Values(vs) => {
                         if let Some((codes, dict)) = vs.dict_text() {
-                            let mut dict_keys: [Option<CompactKey>; 129] = [None; 129];
+                            let mut dict_keys: [Option<CompactKey>; crate::store::DICT_TEXT_TABLE_LEN] =
+                                [None; crate::store::DICT_TEXT_TABLE_LEN];
                             for &code in &codes[lo..valid_end] {
                                 let ci = code as usize;
                                 if ci == 0 {
@@ -654,7 +655,7 @@ impl NumericSort {
                 };
                 match slab.as_ref() {
                     ColSlab::Numbers(ns) => {
-                        if ns.values.len() <= hi || !NumberSlab::all_present_in(&ns.present, lo, span_len) {
+                        if ns.len() <= hi || !NumberSlab::all_present_in(&ns.present, lo, span_len) {
                             return Ok(None);
                         }
                     }
@@ -690,12 +691,25 @@ impl NumericSort {
                 let slab = page.cols.get(c).unwrap();
                 match slab.as_ref() {
                     ColSlab::Numbers(ns) => {
-                        for (i, &n) in ns.values[lo..=hi].iter().enumerate() {
-                            if !n.is_finite() {
-                                return Ok(None);
+                        if let Some(vals) = ns.contiguous_slice(lo, hi + 1) {
+                            for (i, &n) in vals.iter().enumerate() {
+                                if !n.is_finite() {
+                                    return Ok(None);
+                                }
+                                let dst_row = (base as usize + lo + i) - r1 as usize;
+                                values[dst_row * width + col_off] = n;
                             }
-                            let dst_row = (base as usize + lo + i) - r1 as usize;
-                            values[dst_row * width + col_off] = n;
+                        } else {
+                            for r_off in lo..=hi {
+                                let Some(n) = ns.get(r_off as u32) else {
+                                    return Ok(None);
+                                };
+                                if !n.is_finite() {
+                                    return Ok(None);
+                                }
+                                let dst_row = (base as usize + r_off) - r1 as usize;
+                                values[dst_row * width + col_off] = n;
+                            }
                         }
                     }
                     _ => {
@@ -862,20 +876,16 @@ impl NumericSort {
                     if !push_mode
                         && let Some(ColSlab::Numbers(ons)) = old_slab
                     {
-                        for r in 0..lo.min(ons.values.len()) {
-                            if ons.contains(r as u32) {
-                                out_vals[r] = ons.values[r];
-                                present[r / 64] |= 1u64 << (r % 64);
-                                new_count += 1;
-                            }
-                        }
-                        for r in (hi + 1)..ons.values.len() {
-                            if ons.contains(r as u32) {
-                                out_vals[r] = ons.values[r];
-                                present[r / 64] |= 1u64 << (r % 64);
-                                new_count += 1;
-                            }
-                        }
+                        ons.for_each_occupied_in(0, lo, |r, n| {
+                            out_vals[r] = n;
+                            present[r / 64] |= 1u64 << (r % 64);
+                            new_count += 1;
+                        });
+                        ons.for_each_occupied_in(hi + 1, ons.len(), |r, n| {
+                            out_vals[r] = n;
+                            present[r / 64] |= 1u64 << (r % 64);
+                            new_count += 1;
+                        });
                     }
 
                     for r_off in lo..=hi {
@@ -2107,13 +2117,9 @@ pub(crate) fn reorder_lines(
                             && let Some((_, sp, sro)) = src_pos
                             && let Some(ColSlab::Numbers(sns)) = slabs[sp]
                         {
-                            let b_has = (dro as usize) < dns.values.len()
-                                && (dns.present[dro as usize / 64] & (1u64 << (dro % 64))) != 0;
-                            let s_has = (sro as usize) < sns.values.len()
-                                && (sns.present[sro as usize / 64] & (1u64 << (sro % 64))) != 0;
-                            if b_has && s_has {
-                                let bv = dns.values[dro as usize];
-                                let sv = sns.values[sro as usize];
+                            let bv_opt = dns.get(dro);
+                            let sv_opt = sns.get(sro);
+                            if let (Some(bv), Some(sv)) = (bv_opt, sv_opt) {
                                 if bv == sv {
                                     continue;
                                 }
@@ -2128,7 +2134,7 @@ pub(crate) fn reorder_lines(
                                     after_style: sid,
                                 });
                                 continue;
-                            } else if !b_has && !s_has {
+                            } else if bv_opt.is_none() && sv_opt.is_none() {
                                 continue;
                             }
                         }

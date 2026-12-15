@@ -4159,13 +4159,13 @@ pub fn profile_source_fields(
                                         sheet.style_of(base + r_off as u32, c),
                                     ),
                                 };
-                                acc.record_num(ns.values[r_off], is_d);
+                                acc.record_num(ns.get_present(r_off), is_d);
                             }
                         }
                     }
                     ColSlab::Values(vs) => {
                         if let Some((codes, dict)) = vs.dict_text() {
-                            let mut counts = [0usize; 129];
+                            let mut counts = [0usize; crate::store::DICT_TEXT_TABLE_LEN];
                             for &code in &codes[lo..end] {
                                 counts[code as usize] += 1;
                             }
@@ -4212,8 +4212,8 @@ pub fn profile_source_fields(
                                     let tz = bits.trailing_zeros() as usize;
                                     bits &= bits - 1;
                                     let r_off = w * 64 + tz;
-                                    if let Some(v) = vs.get_val(r_off) {
-                                        let is_d = matches!(v, Value::Number(_))
+                                    if let Some(v) = vs.get_val_cow(r_off) {
+                                        let is_d = matches!(v.as_ref(), Value::Number(_))
                                             && match page_date {
                                                 PageDate::AllFalse => false,
                                                 PageDate::AllTrue => true,
@@ -4222,7 +4222,7 @@ pub fn profile_source_fields(
                                                     sheet.style_of(base + r_off as u32, c),
                                                 ),
                                             };
-                                        acc.record_val(v, is_d);
+                                        acc.record_val(v.as_ref(), is_d);
                                     }
                                 }
                             }
@@ -4242,8 +4242,8 @@ pub fn profile_source_fields(
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
                                 let r_off = w * 64 + tz;
-                                if let Some(cell) = cs.get_cell(r_off) {
-                                    let is_d = matches!(cell.value, Value::Number(_))
+                                if let Some(val) = cs.value_ref(r_off) {
+                                    let is_d = matches!(val.as_ref(), Value::Number(_))
                                         && match page_date {
                                             PageDate::AllFalse => false,
                                             PageDate::AllTrue => true,
@@ -4252,7 +4252,7 @@ pub fn profile_source_fields(
                                                 sheet.style_of(base + r_off as u32, c),
                                             ),
                                         };
-                                    acc.record_val(&cell.value, is_d);
+                                    acc.record_val(val.as_ref(), is_d);
                                 }
                             }
                         }
@@ -4692,7 +4692,7 @@ fn is_date_formatted_col_with_ds(
                         let tz = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
                         let r_off = w * 64 + tz;
-                        if inspect_num(r_off, ns.values[r_off]) {
+                        if inspect_num(r_off, ns.get_present(r_off)) {
                             break 'pages;
                         }
                     }
@@ -4711,8 +4711,8 @@ fn is_date_formatted_col_with_ds(
                         let tz = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
                         let r_off = w * 64 + tz;
-                        if let Some(Value::Number(n)) = vs.get_val(r_off)
-                            && inspect_num(r_off, *n)
+                        if let Some(n) = vs.get_f64(r_off)
+                            && inspect_num(r_off, n)
                         {
                             break 'pages;
                         }
@@ -4733,8 +4733,7 @@ fn is_date_formatted_col_with_ds(
                         let tz = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
                         let r_off = w * 64 + tz;
-                        if let Some(cell) = cs.get_cell(r_off)
-                            && let Value::Number(n) = cell.value
+                        if let Some(n) = cs.get_f64(r_off)
                             && inspect_num(r_off, n)
                         {
                             break 'pages;
@@ -5152,13 +5151,13 @@ fn collect_distinct_field_summary(
                                 .as_ref()
                                 .is_some_and(|ds| ds.contains(sheet.style_of(base + r_off as u32, col))),
                         };
-                        col_acc.visit_num(ns.values[r_off], is_d, 1);
+                        col_acc.visit_num(ns.get_present(r_off), is_d, 1);
                     }
                 }
             }
             ColSlab::Values(vs) => {
                 if let Some((codes, dict)) = vs.dict_text() {
-                    let mut code_counts = [0u32; 129];
+                    let mut code_counts = [0u32; crate::store::DICT_TEXT_TABLE_LEN];
                     for &code in &codes[lo..end] {
                         code_counts[code as usize] += 1;
                     }
@@ -5183,19 +5182,33 @@ fn collect_distinct_field_summary(
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
                             let r_off = w * 64 + tz;
-                            if let Some(v) = vs.get_val(r_off) {
-                                if !matches!(v, Value::Empty) {
+                            match vs.get_view(r_off) {
+                                Some(crate::store::CellView::Number(n)) => {
                                     non_empty_rows += 1;
-                                }
-                                let is_d = matches!(v, Value::Number(_))
-                                    && match page_date {
+                                    let is_d = match page_date {
                                         PageDate::AllFalse => false,
                                         PageDate::AllTrue => true,
                                         PageDate::PerRow => date_styles.as_ref().is_some_and(|ds| {
                                             ds.contains(sheet.style_of(base + r_off as u32, col))
                                         }),
                                     };
-                                col_acc.visit_val(v, is_d, 1);
+                                    col_acc.visit_num(n, is_d, 1);
+                                }
+                                Some(crate::store::CellView::Value(v)) => {
+                                    if !matches!(v, Value::Empty) {
+                                        non_empty_rows += 1;
+                                    }
+                                    let is_d = matches!(v, Value::Number(_))
+                                        && match page_date {
+                                            PageDate::AllFalse => false,
+                                            PageDate::AllTrue => true,
+                                            PageDate::PerRow => date_styles.as_ref().is_some_and(|ds| {
+                                                ds.contains(sheet.style_of(base + r_off as u32, col))
+                                            }),
+                                        };
+                                    col_acc.visit_val(v, is_d, 1);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -5215,19 +5228,59 @@ fn collect_distinct_field_summary(
                         let tz = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
                         let r_off = w * 64 + tz;
-                        if let Some(cell) = cs.get_cell(r_off) {
-                            if !matches!(cell.value, Value::Empty) {
+                        match cs.get_view(r_off) {
+                            Some(crate::store::CellView::Number(n))
+                            | Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Number(n),
+                                ..
+                            }) => {
                                 non_empty_rows += 1;
-                            }
-                            let is_d = matches!(cell.value, Value::Number(_))
-                                && match page_date {
+                                let is_d = match page_date {
                                     PageDate::AllFalse => false,
                                     PageDate::AllTrue => true,
                                     PageDate::PerRow => date_styles.as_ref().is_some_and(|ds| {
                                         ds.contains(sheet.style_of(base + r_off as u32, col))
                                     }),
                                 };
-                            col_acc.visit_val(&cell.value, is_d, 1);
+                                col_acc.visit_num(n, is_d, 1);
+                            }
+                            Some(crate::store::CellView::Value(val))
+                            | Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Value(val),
+                                ..
+                            }) => {
+                                if !matches!(val, Value::Empty) {
+                                    non_empty_rows += 1;
+                                }
+                                let is_d = matches!(val, Value::Number(_))
+                                    && match page_date {
+                                        PageDate::AllFalse => false,
+                                        PageDate::AllTrue => true,
+                                        PageDate::PerRow => date_styles.as_ref().is_some_and(|ds| {
+                                            ds.contains(sheet.style_of(base + r_off as u32, col))
+                                        }),
+                                    };
+                                col_acc.visit_val(val, is_d, 1);
+                            }
+                            Some(crate::store::CellView::Cell(cell)) => {
+                                if !matches!(cell.value, Value::Empty) {
+                                    non_empty_rows += 1;
+                                }
+                                let is_d = matches!(cell.value, Value::Number(_))
+                                    && match page_date {
+                                        PageDate::AllFalse => false,
+                                        PageDate::AllTrue => true,
+                                        PageDate::PerRow => date_styles.as_ref().is_some_and(|ds| {
+                                            ds.contains(sheet.style_of(base + r_off as u32, col))
+                                        }),
+                                    };
+                                col_acc.visit_val(&cell.value, is_d, 1);
+                            }
+                            Some(crate::store::CellView::Shared {
+                                value: crate::store::SharedCellValue::Empty,
+                                ..
+                            })
+                            | None => {}
                         }
                     }
                 }
@@ -6444,11 +6497,12 @@ pub(crate) fn compute_table_inner(
                         })
                         .collect();
 
-                    let mut pf_dict_caches: Vec<[u8; 129]> = vec![[0u8; 129]; pf_evals.len()];
-                    let mut row_dict_caches: Vec<[u32; 129]> =
-                        vec![[AxisFieldEncoder::UNSEEN; 129]; row_encs.len()];
-                    let mut col_dict_caches: Vec<[u32; 129]> =
-                        vec![[AxisFieldEncoder::UNSEEN; 129]; col_encs.len()];
+                    let mut pf_dict_caches: Vec<[u8; crate::store::DICT_TEXT_TABLE_LEN]> =
+                        vec![[0u8; crate::store::DICT_TEXT_TABLE_LEN]; pf_evals.len()];
+                    let mut row_dict_caches: Vec<[u32; crate::store::DICT_TEXT_TABLE_LEN]> =
+                        vec![[AxisFieldEncoder::UNSEEN; crate::store::DICT_TEXT_TABLE_LEN]; row_encs.len()];
+                    let mut col_dict_caches: Vec<[u32; crate::store::DICT_TEXT_TABLE_LEN]> =
+                        vec![[AxisFieldEncoder::UNSEEN; crate::store::DICT_TEXT_TABLE_LEN]; col_encs.len()];
 
                     let mut pf_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(pf_evals.len());
                     let mut pf_modes: Vec<PageDateMode> = Vec::with_capacity(pf_evals.len());
@@ -6704,24 +6758,40 @@ pub(crate) fn compute_table_inner(
                                                     ok
                                                 }
                                             } else if (vs.present[bit_w] & bit_m) != 0 {
-                                                if let Some(v) = vs.get_val(r_off) {
-                                                    let is_d = matches!(v, Value::Number(_))
-                                                        && match pf_modes[i] {
+                                                match vs.get_view(r_off) {
+                                                    Some(crate::store::CellView::Number(n)) => {
+                                                        let is_d = match pf_modes[i] {
                                                             PageDateMode::AllFalse => false,
                                                             PageDateMode::AllTrue => true,
-                                                            PageDateMode::PerRow => ds_ref
-                                                                .is_some_and(|ds| {
-                                                                    ds.contains(
-                                                                        source_sheet.style_of(
-                                                                            abs_row,
-                                                                            pf_evals[i].col,
-                                                                        ),
-                                                                    )
-                                                                }),
+                                                            PageDateMode::PerRow => ds_ref.is_some_and(
+                                                                |ds| {
+                                                                    ds.contains(source_sheet.style_of(
+                                                                        abs_row,
+                                                                        pf_evals[i].col,
+                                                                    ))
+                                                                },
+                                                            ),
                                                         };
-                                                    pf_evals[i].eval_val(v, is_d)
-                                                } else {
-                                                    pf_evals[i].eval_empty()
+                                                        pf_evals[i].eval_num(n, is_d)
+                                                    }
+                                                    Some(crate::store::CellView::Value(v)) => {
+                                                        let is_d = matches!(v, Value::Number(_))
+                                                            && match pf_modes[i] {
+                                                                PageDateMode::AllFalse => false,
+                                                                PageDateMode::AllTrue => true,
+                                                                PageDateMode::PerRow => ds_ref
+                                                                    .is_some_and(|ds| {
+                                                                        ds.contains(
+                                                                            source_sheet.style_of(
+                                                                                abs_row,
+                                                                                pf_evals[i].col,
+                                                                            ),
+                                                                        )
+                                                                    }),
+                                                            };
+                                                        pf_evals[i].eval_val(v, is_d)
+                                                    }
+                                                    _ => pf_evals[i].eval_empty(),
                                                 }
                                             } else {
                                                 pf_evals[i].eval_empty()
@@ -6741,13 +6811,51 @@ pub(crate) fn compute_table_inner(
                                                         },
                                                     ),
                                                 };
-                                                pf_evals[i].eval_num(ns.values[r_off], is_d)
+                                                pf_evals[i].eval_num(ns.get_present(r_off), is_d)
                                             } else {
                                                 pf_evals[i].eval_empty()
                                             }
                                         }
-                                        ColSlab::Mixed(cs) => {
-                                            if let Some(cell) = cs.get_cell(r_off) {
+                                        ColSlab::Mixed(cs) => match cs.get_view(r_off) {
+                                            Some(crate::store::CellView::Number(n))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Number(n),
+                                                ..
+                                            }) => {
+                                                let is_d = match pf_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(
+                                                        |ds| {
+                                                            ds.contains(source_sheet.style_of(
+                                                                abs_row,
+                                                                pf_evals[i].col,
+                                                            ))
+                                                        },
+                                                    ),
+                                                };
+                                                pf_evals[i].eval_num(n, is_d)
+                                            }
+                                            Some(crate::store::CellView::Value(val))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Value(val),
+                                                ..
+                                            }) => {
+                                                let is_d = matches!(val, Value::Number(_))
+                                                    && match pf_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref
+                                                            .is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(
+                                                                    abs_row,
+                                                                    pf_evals[i].col,
+                                                                ))
+                                                            }),
+                                                    };
+                                                pf_evals[i].eval_val(val, is_d)
+                                            }
+                                            Some(crate::store::CellView::Cell(cell)) => {
                                                 let is_d = matches!(cell.value, Value::Number(_))
                                                     && match pf_modes[i] {
                                                         PageDateMode::AllFalse => false,
@@ -6761,10 +6869,13 @@ pub(crate) fn compute_table_inner(
                                                             }),
                                                     };
                                                 pf_evals[i].eval_val(&cell.value, is_d)
-                                            } else {
-                                                pf_evals[i].eval_empty()
                                             }
-                                        }
+                                            Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Empty,
+                                                ..
+                                            })
+                                            | None => pf_evals[i].eval_empty(),
+                                        },
                                     };
                                     if !pass {
                                         continue 'row_loop;
@@ -6782,25 +6893,16 @@ pub(crate) fn compute_table_inner(
                                     let num_opt = match dp_slabs[i].unwrap() {
                                         ColSlab::Numbers(ns) => {
                                             ((ns.present[bit_w] & bit_m) != 0)
-                                                .then(|| ns.values[r_off])
+                                                .then(|| ns.get_present(r_off))
                                         }
                                         ColSlab::Values(vs) => {
                                             if (vs.present[bit_w] & bit_m) != 0 {
-                                                match vs.get_val(r_off) {
-                                                    Some(Value::Number(n)) => Some(*n),
-                                                    _ => None,
-                                                }
+                                                vs.get_f64(r_off)
                                             } else {
                                                 None
                                             }
                                         }
-                                        ColSlab::Mixed(cs) => match cs.get_cell(r_off) {
-                                            Some(cell) => match cell.value {
-                                                Value::Number(n) => Some(n),
-                                                _ => None,
-                                            },
-                                            None => None,
-                                        },
+                                        ColSlab::Mixed(cs) => cs.get_f64(r_off),
                                     };
                                     let Some(n) = num_opt else {
                                         continue 'row_loop;
@@ -6832,24 +6934,40 @@ pub(crate) fn compute_table_inner(
                                                     id
                                                 }
                                             } else if (vs.present[bit_w] & bit_m) != 0 {
-                                                if let Some(v) = vs.get_val(r_off) {
-                                                    let is_d = matches!(v, Value::Number(_))
-                                                        && match row_modes[i] {
+                                                match vs.get_view(r_off) {
+                                                    Some(crate::store::CellView::Number(n)) => {
+                                                        let is_d = match row_modes[i] {
                                                             PageDateMode::AllFalse => false,
                                                             PageDateMode::AllTrue => true,
-                                                            PageDateMode::PerRow => ds_ref
-                                                                .is_some_and(|ds| {
-                                                                    ds.contains(
-                                                                        source_sheet.style_of(
-                                                                            abs_row,
-                                                                            row_encs[i].col,
-                                                                        ),
-                                                                    )
-                                                                }),
+                                                            PageDateMode::PerRow => ds_ref.is_some_and(
+                                                                |ds| {
+                                                                    ds.contains(source_sheet.style_of(
+                                                                        abs_row,
+                                                                        row_encs[i].col,
+                                                                    ))
+                                                                },
+                                                            ),
                                                         };
-                                                    row_encs[i].encode_val(v, is_d)
-                                                } else {
-                                                    row_encs[i].encode_empty()
+                                                        row_encs[i].encode_num(n, is_d)
+                                                    }
+                                                    Some(crate::store::CellView::Value(v)) => {
+                                                        let is_d = matches!(v, Value::Number(_))
+                                                            && match row_modes[i] {
+                                                                PageDateMode::AllFalse => false,
+                                                                PageDateMode::AllTrue => true,
+                                                                PageDateMode::PerRow => ds_ref
+                                                                    .is_some_and(|ds| {
+                                                                        ds.contains(
+                                                                            source_sheet.style_of(
+                                                                                abs_row,
+                                                                                row_encs[i].col,
+                                                                            ),
+                                                                        )
+                                                                    }),
+                                                            };
+                                                        row_encs[i].encode_val(v, is_d)
+                                                    }
+                                                    _ => row_encs[i].encode_empty(),
                                                 }
                                             } else {
                                                 row_encs[i].encode_empty()
@@ -6869,13 +6987,51 @@ pub(crate) fn compute_table_inner(
                                                         },
                                                     ),
                                                 };
-                                                row_encs[i].encode_num(ns.values[r_off], is_d)
+                                                row_encs[i].encode_num(ns.get_present(r_off), is_d)
                                             } else {
                                                 row_encs[i].encode_empty()
                                             }
                                         }
-                                        Some(ColSlab::Mixed(cs)) => {
-                                            if let Some(cell) = cs.get_cell(r_off) {
+                                        Some(ColSlab::Mixed(cs)) => match cs.get_view(r_off) {
+                                            Some(crate::store::CellView::Number(n))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Number(n),
+                                                ..
+                                            }) => {
+                                                let is_d = match row_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(
+                                                        |ds| {
+                                                            ds.contains(source_sheet.style_of(
+                                                                abs_row,
+                                                                row_encs[i].col,
+                                                            ))
+                                                        },
+                                                    ),
+                                                };
+                                                row_encs[i].encode_num(n, is_d)
+                                            }
+                                            Some(crate::store::CellView::Value(val))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Value(val),
+                                                ..
+                                            }) => {
+                                                let is_d = matches!(val, Value::Number(_))
+                                                    && match row_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref
+                                                            .is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(
+                                                                    abs_row,
+                                                                    row_encs[i].col,
+                                                                ))
+                                                            }),
+                                                    };
+                                                row_encs[i].encode_val(val, is_d)
+                                            }
+                                            Some(crate::store::CellView::Cell(cell)) => {
                                                 let is_d = matches!(cell.value, Value::Number(_))
                                                     && match row_modes[i] {
                                                         PageDateMode::AllFalse => false,
@@ -6889,10 +7045,13 @@ pub(crate) fn compute_table_inner(
                                                             }),
                                                     };
                                                 row_encs[i].encode_val(&cell.value, is_d)
-                                            } else {
-                                                row_encs[i].encode_empty()
                                             }
-                                        }
+                                            Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Empty,
+                                                ..
+                                            })
+                                            | None => row_encs[i].encode_empty(),
+                                        },
                                     };
                                     if id == AxisFieldEncoder::REJECTED {
                                         continue 'row_loop;
@@ -6926,24 +7085,40 @@ pub(crate) fn compute_table_inner(
                                                     id
                                                 }
                                             } else if (vs.present[bit_w] & bit_m) != 0 {
-                                                if let Some(v) = vs.get_val(r_off) {
-                                                    let is_d = matches!(v, Value::Number(_))
-                                                        && match col_modes[i] {
+                                                match vs.get_view(r_off) {
+                                                    Some(crate::store::CellView::Number(n)) => {
+                                                        let is_d = match col_modes[i] {
                                                             PageDateMode::AllFalse => false,
                                                             PageDateMode::AllTrue => true,
-                                                            PageDateMode::PerRow => ds_ref
-                                                                .is_some_and(|ds| {
-                                                                    ds.contains(
-                                                                        source_sheet.style_of(
-                                                                            abs_row,
-                                                                            col_encs[i].col,
-                                                                        ),
-                                                                    )
-                                                                }),
+                                                            PageDateMode::PerRow => ds_ref.is_some_and(
+                                                                |ds| {
+                                                                    ds.contains(source_sheet.style_of(
+                                                                        abs_row,
+                                                                        col_encs[i].col,
+                                                                    ))
+                                                                },
+                                                            ),
                                                         };
-                                                    col_encs[i].encode_val(v, is_d)
-                                                } else {
-                                                    col_encs[i].encode_empty()
+                                                        col_encs[i].encode_num(n, is_d)
+                                                    }
+                                                    Some(crate::store::CellView::Value(v)) => {
+                                                        let is_d = matches!(v, Value::Number(_))
+                                                            && match col_modes[i] {
+                                                                PageDateMode::AllFalse => false,
+                                                                PageDateMode::AllTrue => true,
+                                                                PageDateMode::PerRow => ds_ref
+                                                                    .is_some_and(|ds| {
+                                                                        ds.contains(
+                                                                            source_sheet.style_of(
+                                                                                abs_row,
+                                                                                col_encs[i].col,
+                                                                            ),
+                                                                        )
+                                                                    }),
+                                                            };
+                                                        col_encs[i].encode_val(v, is_d)
+                                                    }
+                                                    _ => col_encs[i].encode_empty(),
                                                 }
                                             } else {
                                                 col_encs[i].encode_empty()
@@ -6963,13 +7138,51 @@ pub(crate) fn compute_table_inner(
                                                         },
                                                     ),
                                                 };
-                                                col_encs[i].encode_num(ns.values[r_off], is_d)
+                                                col_encs[i].encode_num(ns.get_present(r_off), is_d)
                                             } else {
                                                 col_encs[i].encode_empty()
                                             }
                                         }
-                                        Some(ColSlab::Mixed(cs)) => {
-                                            if let Some(cell) = cs.get_cell(r_off) {
+                                        Some(ColSlab::Mixed(cs)) => match cs.get_view(r_off) {
+                                            Some(crate::store::CellView::Number(n))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Number(n),
+                                                ..
+                                            }) => {
+                                                let is_d = match col_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(
+                                                        |ds| {
+                                                            ds.contains(source_sheet.style_of(
+                                                                abs_row,
+                                                                col_encs[i].col,
+                                                            ))
+                                                        },
+                                                    ),
+                                                };
+                                                col_encs[i].encode_num(n, is_d)
+                                            }
+                                            Some(crate::store::CellView::Value(val))
+                                            | Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Value(val),
+                                                ..
+                                            }) => {
+                                                let is_d = matches!(val, Value::Number(_))
+                                                    && match col_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref
+                                                            .is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(
+                                                                    abs_row,
+                                                                    col_encs[i].col,
+                                                                ))
+                                                            }),
+                                                    };
+                                                col_encs[i].encode_val(val, is_d)
+                                            }
+                                            Some(crate::store::CellView::Cell(cell)) => {
                                                 let is_d = matches!(cell.value, Value::Number(_))
                                                     && match col_modes[i] {
                                                         PageDateMode::AllFalse => false,
@@ -6983,10 +7196,13 @@ pub(crate) fn compute_table_inner(
                                                             }),
                                                     };
                                                 col_encs[i].encode_val(&cell.value, is_d)
-                                            } else {
-                                                col_encs[i].encode_empty()
                                             }
-                                        }
+                                            Some(crate::store::CellView::Shared {
+                                                value: crate::store::SharedCellValue::Empty,
+                                                ..
+                                            })
+                                            | None => col_encs[i].encode_empty(),
+                                        },
                                     };
                                     if id == AxisFieldEncoder::REJECTED {
                                         continue 'row_loop;
@@ -7096,7 +7312,7 @@ pub(crate) fn compute_table_inner(
                                     match slab {
                                         ColSlab::Numbers(ns) => {
                                             if (ns.present[bit_w] & bit_m) != 0 {
-                                                bucket.0[vi].push_number(ns.values[r_off]);
+                                                bucket.0[vi].push_number(ns.get_present(r_off));
                                             }
                                         }
                                         ColSlab::Values(vs) => {
@@ -7108,12 +7324,14 @@ pub(crate) fn compute_table_inner(
                                                     }
                                                 }
                                             } else if (vs.present[bit_w] & bit_m) != 0 {
-                                                bucket.0[vi].push(vs.get_val(r_off));
+                                                if let Some(v) = vs.get_val_cow(r_off) {
+                                                    bucket.0[vi].push(Some(v.as_ref()));
+                                                }
                                             }
                                         }
                                         ColSlab::Mixed(cs) => {
-                                            if let Some(cell) = cs.get_cell(r_off) {
-                                                bucket.0[vi].push(Some(&cell.value));
+                                            if let Some(val) = cs.value_ref(r_off) {
+                                                bucket.0[vi].push(Some(val.as_ref()));
                                             }
                                         }
                                     }
@@ -7127,7 +7345,7 @@ pub(crate) fn compute_table_inner(
                                         match slab {
                                             ColSlab::Numbers(ns) => {
                                                 if (ns.present[bit_w] & bit_m) != 0 {
-                                                    let n = ns.values[r_off];
+                                                    let n = ns.get_present(r_off);
                                                     if n.is_finite() {
                                                         bucket.1[ci] += n;
                                                     }
@@ -7136,16 +7354,14 @@ pub(crate) fn compute_table_inner(
                                             ColSlab::Values(vs) => {
                                                 if vs.dict_text().is_none()
                                                     && (vs.present[bit_w] & bit_m) != 0
-                                                    && let Some(Value::Number(n)) =
-                                                        vs.get_val(r_off)
+                                                    && let Some(n) = vs.get_f64(r_off)
                                                     && n.is_finite()
                                                 {
-                                                    bucket.1[ci] += *n;
+                                                    bucket.1[ci] += n;
                                                 }
                                             }
                                             ColSlab::Mixed(cs) => {
-                                                if let Some(cell) = cs.get_cell(r_off)
-                                                    && let Value::Number(n) = cell.value
+                                                if let Some(n) = cs.get_f64(r_off)
                                                     && n.is_finite()
                                                 {
                                                     bucket.1[ci] += n;

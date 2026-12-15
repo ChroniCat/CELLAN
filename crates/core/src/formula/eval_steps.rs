@@ -139,11 +139,12 @@ impl FormulaEvaluator {
         let Some(f) = wb
             .sheets
             .get(si)
-            .and_then(|s| s.formula_arc_of(r, c))
+            .and_then(|s| s.formula_ref_of(r, c))
         else {
             return false;
         };
-        let sub = Self::new(wb, si, r, c, &f);
+        let f_cow = f.as_cow();
+        let sub = Self::new(wb, si, r, c, f_cow.as_ref());
         if let Some(frame) = sub.frames.into_iter().next() {
             self.frames.push(frame);
             return true;
@@ -888,7 +889,7 @@ fn render_node(
                 if let Some(si) = resolve_sheet(wb, r.sheet.as_deref(), sheet) {
                     let row = r.row.max(0) as u32;
                     let col = r.col.max(0) as u32;
-                    if wb.sheets.get(si).and_then(|s| s.formula_arc_of(row, col)).is_some() {
+                    if wb.sheets.get(si).and_then(|s| s.formula_ref_of(row, col)).is_some() {
                         *step_in_target = Some((si, row, col));
                     }
                 }

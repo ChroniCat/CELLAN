@@ -184,9 +184,17 @@ pub(crate) fn check_project_model(wb: &Workbook, project: bool) -> Result<()> {
     );
     ensure!(
         wb.names.iter().all(|n| passive_formula(&n.2))
-            && wb.sheets.iter().all(|s| s
-                .formula_cells()
-                .all(|(_, c)| c.formula.as_deref().is_none_or(passive_formula))),
+            && wb.sheets.iter().all(|s| s.formula_cells().all(|(_, c)| {
+                c.formula_ref().is_none_or(|fr| {
+                    let probe: &str = match fr {
+                        crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                        crate::store::FormulaRef::Shared { template, .. } => {
+                            template.master_arc().as_ref()
+                        }
+                    };
+                    passive_formula(probe)
+                })
+            })),
         "工作簿包含外部调用公式"
     );
     Ok(())
