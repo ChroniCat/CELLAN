@@ -1,7 +1,7 @@
 //! Comprehensive multi-peer TCP room tests for Protocol Gen 5 Collaborative Canvas Objects:
 //! Shapes/TextBoxes, Regular Charts + `OoxmlChartSaveReceipt`, Floating Pictures,
 //! atomic Picture-to-Cell embed (`_xlfn.DISPIMG`), Undo/Redo, CAS/Lock/Protection arbitration,
-//! late-join & delta reconnect, failover takeover, Gen 7<->Gen 6 interop, and BIFF8 `.xls` safety.
+//! late-join & delta reconnect, failover takeover, Gen 8<->Gen 7 interop, and BIFF8 `.xls` safety.
 
 use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
@@ -913,7 +913,7 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
     let env = crate::test_env::TestEnv::new("collab-canvas-gen5-gen4-biff8");
     env.sc("SC_HOST_ADDR", "127.0.0.1");
 
-    // --- Part A: Gen 7 <-> Gen 6 interop gate ---
+    // --- Part A: Gen 8 <-> Gen 7 interop gate ---
     let xlsx_path = env.path("interop.xlsx");
     sheetcore::xlsx::save_atomic(&xlsx_path, &make_chart_workbook()).unwrap();
     let mut host = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "Host");
@@ -962,8 +962,8 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         (stream, resp)
     };
 
-    // Both retired generations are denied at handshake, even with full baseline flags.
-    for generation in [4, 5] {
+    // Retired generations are denied at handshake, even with full baseline flags.
+    for generation in [4, 5, 6] {
         let jh = std::thread::spawn({
             let f = handshake_peer.clone();
             move || f(19, generation, true)
@@ -977,17 +977,17 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         );
     }
 
-    // Missing table_filter_sync in Gen 6 gates SheetFilter without disabling CanvasObjects.
+    // Missing table_filter_sync in Gen 7 gates SheetFilter without disabling CanvasObjects.
     let jh = std::thread::spawn({
         let f = handshake_peer.clone();
         move || f(20, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, false)
     });
-    poll_until(&mut [&mut host, &mut guest5], "wait limited Gen 6 handshake", |_| jh.is_finished());
+    poll_until(&mut [&mut host, &mut guest5], "wait limited Gen 7 handshake", |_| jh.is_finished());
     let (limited_stream, welcome) = jh.join().unwrap();
     assert_eq!(welcome["t"], "Welcome", "{welcome}");
     poll_until(
         &mut [&mut host, &mut guest5],
-        "host keeps canvas_object_tx enabled while gating Gen 6 sheet filter for limited Gen 6 peer",
+        "host keeps canvas_object_tx enabled while gating sheet filter for limited Gen 7 peer",
         |p| {
             p[0].net.as_ref().unwrap().supports_canvas_object_tx()
                 && !p[0].net.as_ref().unwrap().supports_sheet_filter_sync()
@@ -1006,17 +1006,17 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         "插入形状",
     )
     .unwrap();
-    // CanvasObjects commits cleanly with limited Gen 6 peer online!
+    // CanvasObjects commits cleanly with limited Gen 7 peer online!
     host.submit_canvas_objects_in_room(tb_patch).unwrap();
     poll_until(
         &mut [&mut host, &mut guest5],
-        "canvas patch commits while limited Gen 6 peer is online",
+        "canvas patch commits while limited Gen 7 peer is online",
         |p| p.iter().all(|a| a.wb.sheet(0).textboxes.len() == 1),
     );
     drop(limited_stream);
     poll_until(
         &mut [&mut host, &mut guest5],
-        "host re-enables sheet_filter_sync after limited Gen 6 peer leaves",
+        "host re-enables sheet_filter_sync after limited Gen 7 peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_sheet_filter_sync(),
     );
 

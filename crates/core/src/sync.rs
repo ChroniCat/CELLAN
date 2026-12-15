@@ -1559,12 +1559,13 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 /// - Gen 3：v2.0–v2.3 代际，含全部 12 项基线能力，尚无全员工作表协同事务（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 4：全员工作表协同事务代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
 /// - Gen 5：全员画布对象协同事务代际（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
-/// - Gen 6（`N - 1`）：全员工作表筛选、平权元数据及可撤销结构事务；
-/// - Gen 7（`N`）：整笔协作事务同步显式动态数组声明。
-pub const PROTOCOL_GEN_CURRENT: u16 = 7;
+/// - Gen 6：全员工作表筛选、平权元数据及可撤销结构事务（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
+/// - Gen 7（`N - 1`）：整笔协作事务同步显式动态数组声明；
+/// - Gen 8（`N`）：v3 LZ4 线缆压缩、二进制覆盖分片/样式调色板/批量合并快照、紧凑 UTF-16 代理对编码。
+pub const PROTOCOL_GEN_CURRENT: u16 = 8;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
-pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 6;
+pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 7;
 
 /// 引入全员工作表协同事务（`RoomTxPatch::SheetTab`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_TAB_TX: u16 = 4;
@@ -1580,6 +1581,9 @@ pub const PROTOCOL_GEN_PEER_EQ_META: u16 = 6;
 
 /// 引入动态数组声明随协作事务同步和回放的协议代际。
 pub const PROTOCOL_GEN_DYNAMIC_ARRAY_TX: u16 = 7;
+
+/// 引入 v8 高性能紧凑二进制帧（`0x0A..=0x0E`、UTF-16 `value_tag = 6`）、v3 LZ4 线缆压缩与批量合并快照的协议代际。
+pub const PROTOCOL_GEN_COMPACT_PERF_V8: u16 = 8;
 
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
 pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
@@ -2117,6 +2121,21 @@ impl ProtocolCapabilities {
     }
 
     #[inline]
+    pub const fn supports_compact_perf_v8(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_COMPACT_PERF_V8 && self.uses_compact_v3()
+    }
+
+    #[inline]
+    pub const fn supports_lz4_v3(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_COMPACT_PERF_V8 && self.binary_v3
+    }
+
+    #[inline]
+    pub const fn supports_merge_snapshot(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_COMPACT_PERF_V8
+    }
+
+    #[inline]
     pub const fn uses_compact_v3(&self) -> bool {
         self.binary_v3 && self.compact_v3
     }
@@ -2419,6 +2438,18 @@ pub enum Msg {
         palette: Vec<crate::style::CellStyle>,
         items: Vec<(usize, u32, u32, u16)>,
     },
+    /// Gen 8 跨分片共享样式调色板增量定义（按出现顺序追加，客户端整个快照只驻留一次）
+    StylePaletteDef {
+        styles: Vec<crate::style::CellStyle>,
+    },
+    /// Gen 8 样式调色板引用分片（引用本轮快照已下发的 `StylePaletteDef` 下标，零重复样式字节）
+    StylePaletteRefs {
+        items: Vec<(usize, u32, u32, u16)>,
+    },
+    /// Gen 8 批量合并区域快照（取代逐条 `Msg::MergeOp` 帧）
+    MergeSnapshot {
+        items: Vec<(usize, u32, u32, u32, u32, bool)>,
+    },
     /// 加入或重连时同步整行/整列样式
     AxisStyleSnapshot {
         sheet: usize,
@@ -2587,7 +2618,15 @@ pub enum Msg {
         patch: Arc<crate::cell_shift_patch::CellShiftPatch> },
     CellShiftCommitted { site: u32, id: u64, phase: CellShiftPhase, first_ts: u64, seq: u64,
         patch: Arc<crate::cell_shift_patch::CellShiftPatch> },
-    CellShiftOverlayPart { seq: u64, index: u32, last: bool, data: String },
+    CellShiftOverlayPart {
+        seq: u64,
+        index: u32,
+        last: bool,
+        #[serde(default)]
+        data: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        raw_data: Vec<u8>,
+    },
     CellShiftReceipt { site: u32, id: u64, phase: CellShiftPhase, first_ts: u64, seq: u64,
         patch: Arc<crate::cell_shift_patch::CellShiftPatch> },
     CellShiftAck { site: u32, seq: u64 },
@@ -2989,7 +3028,12 @@ impl Msg {
             Msg::SheetMetaOp { kind: SheetMetaKind::SheetTab(_), .. } => {
                 return Err("协作期间访客不能更改工作表标签或可见性，此次更改未同步");
             }
-            Msg::Snapshot { .. } | Msg::SnapshotChunk { .. } | Msg::SheetMetaSnapshot { .. } => {
+            Msg::Snapshot { .. }
+            | Msg::SnapshotChunk { .. }
+            | Msg::SheetMetaSnapshot { .. }
+            | Msg::StylePaletteDef { .. }
+            | Msg::StylePaletteRefs { .. }
+            | Msg::MergeSnapshot { .. } => {
                 return Err("访客不能向主持人提交工作簿快照，此次更改未同步");
             }
             Msg::HostClosing { .. } => {
@@ -3098,6 +3142,20 @@ impl Msg {
                         cell_in_bounds(*s, *r, *c) && (*idx as usize) < palette.len()
                     })
             }
+            Msg::StylePaletteDef { styles } => styles.len() <= u16::MAX as usize + 1,
+            Msg::StylePaletteRefs { items } => {
+                items.len() <= MAX_BATCH_ITEMS
+                    && items.iter().all(|&(s, r, c, _)| cell_in_bounds(s, r, c))
+            }
+            Msg::MergeSnapshot { items } => {
+                items.len() <= MAX_BATCH_ITEMS
+                    && items.iter().all(|&(s, r1, c1, r2, c2, _)| {
+                        cell_in_bounds(s, r1, c1)
+                            && cell_in_bounds(s, r2, c2)
+                            && r1 <= r2
+                            && c1 <= c2
+                    })
+            }
             Msg::AxisStyleSnapshot { sheet, patch } => {
                 *sheet < MAX_SHEET_INDEX && patch.is_within_limits()
             }
@@ -3115,7 +3173,12 @@ impl Msg {
             Msg::CellShiftCommitted { id, first_ts, seq, patch, .. } =>
                 *id > 0 && ts_ok(*seq) && first_ts.checked_add(patch.cells.len() as u64).is_some_and(ts_ok)
                     && patch.wire_valid(),
-            Msg::CellShiftOverlayPart { index, seq, data, .. } => ts_ok(*seq) && *index < 4096 && data.len() <= 1024 * 1024,
+            Msg::CellShiftOverlayPart { index, seq, data, raw_data, .. } => {
+                ts_ok(*seq)
+                    && *index < 4096
+                    && data.len() <= 1024 * 1024
+                    && raw_data.len() <= MAX_COMPACT_OVERLAY_PART_BYTES
+            }
             Msg::CellShiftReceipt { id, first_ts, seq, patch, .. } => *id > 0 && ts_ok(*seq) && ts_ok(*first_ts) && patch.wire_valid(),
             Msg::CellShiftAck {seq, ..} => ts_ok(*seq),
             Msg::CellShiftResync => true,
@@ -3322,21 +3385,36 @@ impl Msg {
 //   0x07 = Msg::CursorMsg
 //   0x08 = Msg::Watermark
 //   0x09 = Msg::UpdateSlice（原生二进制，免 Base64 与宿主 JSON 重解析）
+//   0x0A = Msg::CellShiftOverlayPart（Gen 8 原生二进制，免 hex 膨胀与外层 JSON）
+//   0x0B = Msg::StylePaletteDef（Gen 8 紧凑二进制 CellStyle 定义）
+//   0x0C = Msg::StylePaletteRefs（Gen 8 共享调色板引用分片）
+//   0x0D = Msg::MergeSnapshot（Gen 8 批量合并区域快照）
+//   0x0E = Msg::MergeOp（Gen 8 实时合并操作）
 // ---------------------------------------------------------------------------
 
-const COMPACT_TAG_JSON: u8 = 0x00;
-const COMPACT_TAG_OP: u8 = 0x01;
-const COMPACT_TAG_OPS: u8 = 0x02;
-const COMPACT_TAG_SNAPSHOT: u8 = 0x03;
-const COMPACT_TAG_SNAPSHOT_CHUNK: u8 = 0x04;
-const COMPACT_TAG_STYLE_PALETTE_OP: u8 = 0x05;
-const COMPACT_TAG_STYLE_PALETTE_SNAP: u8 = 0x06;
-const COMPACT_TAG_CURSOR: u8 = 0x07;
-const COMPACT_TAG_WATERMARK: u8 = 0x08;
-const COMPACT_TAG_UPDATE_SLICE: u8 = 0x09;
+pub const COMPACT_TAG_JSON: u8 = 0x00;
+pub const COMPACT_TAG_OP: u8 = 0x01;
+pub const COMPACT_TAG_OPS: u8 = 0x02;
+pub const COMPACT_TAG_SNAPSHOT: u8 = 0x03;
+pub const COMPACT_TAG_SNAPSHOT_CHUNK: u8 = 0x04;
+pub const COMPACT_TAG_STYLE_PALETTE_OP: u8 = 0x05;
+pub const COMPACT_TAG_STYLE_PALETTE_SNAP: u8 = 0x06;
+pub const COMPACT_TAG_CURSOR: u8 = 0x07;
+pub const COMPACT_TAG_WATERMARK: u8 = 0x08;
+pub const COMPACT_TAG_UPDATE_SLICE: u8 = 0x09;
+pub const COMPACT_TAG_OVERLAY_PART: u8 = 0x0A;
+pub const COMPACT_TAG_STYLE_PALETTE_DEF: u8 = 0x0B;
+pub const COMPACT_TAG_STYLE_PALETTE_REFS: u8 = 0x0C;
+pub const COMPACT_TAG_MERGE_SNAPSHOT: u8 = 0x0D;
+pub const COMPACT_TAG_MERGE_OP: u8 = 0x0E;
 
 pub(crate) const MAX_COMPACT_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COMPACT_PALETTE_JSON_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_COMPACT_OVERLAY_PART_BYTES: usize = 512 * 1024;
+const MAX_COMPACT_STYLE_STR_BYTES: usize = 4096;
+/// Minimum encoded byte length of a `CellStyle` in `COMPACT_TAG_STYLE_PALETTE_DEF`:
+/// `2B flags + 4B u8s + 2B rotation + 4B size + 3B color + 2B font_len + 2B fmt_len`.
+const MIN_COMPACT_CELL_STYLE_BYTES: usize = 19;
 
 #[inline]
 fn write_compact_str(out: &mut Vec<u8>, s: &str) {
@@ -3346,7 +3424,18 @@ fn write_compact_str(out: &mut Vec<u8>, s: &str) {
 }
 
 #[inline]
-fn write_compact_op(out: &mut Vec<u8>, op: &Op) {
+fn write_compact_u16_str(out: &mut Vec<u8>, s: &str, max_len: usize) -> bool {
+    let b = s.as_bytes();
+    if b.len() > max_len || b.len() > u16::MAX as usize {
+        return false;
+    }
+    out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+    out.extend_from_slice(b);
+    true
+}
+
+#[inline]
+fn write_compact_op_ext(out: &mut Vec<u8>, op: &Op, allow_utf16_tag: bool) {
     let sh = u32::try_from(op.sheet).unwrap_or(u32::MAX);
     out.extend_from_slice(&sh.to_le_bytes());
     out.extend_from_slice(&op.row.to_le_bytes());
@@ -3369,8 +3458,20 @@ fn write_compact_op(out: &mut Vec<u8>, op: &Op) {
             out.push(has_f | 3);
         }
         ValueWire::Text(s) => {
-            out.push(has_f | 4);
-            write_compact_str(out, s);
+            if let Some(units) = s.unpaired_units() {
+                debug_assert!(
+                    allow_utf16_tag,
+                    "write_compact_op_ext called with unpaired UTF-16 while allow_utf16_tag=false"
+                );
+                out.push(has_f | 6);
+                out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+                for &u in units {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+            } else {
+                out.push(has_f | 4);
+                write_compact_str(out, s);
+            }
         }
         ValueWire::Error(s) => {
             out.push(has_f | 5);
@@ -3420,6 +3521,16 @@ fn read_u64<'a>(cur: &mut &'a [u8]) -> Option<u64> {
 }
 
 #[inline]
+fn read_rgb<'a>(cur: &mut &'a [u8]) -> Option<[u8; 3]> {
+    if cur.len() < 3 {
+        return None;
+    }
+    let (head, rest) = cur.split_at(3);
+    *cur = rest;
+    Some([head[0], head[1], head[2]])
+}
+
+#[inline]
 fn read_bytes<'a>(cur: &mut &'a [u8], max_len: usize) -> Option<&'a [u8]> {
     let len = read_u32(cur)? as usize;
     if len > max_len || cur.len() < len {
@@ -3433,6 +3544,233 @@ fn read_bytes<'a>(cur: &mut &'a [u8], max_len: usize) -> Option<&'a [u8]> {
 #[inline]
 fn read_str<'a>(cur: &mut &'a [u8], max_len: usize) -> Option<&'a str> {
     std::str::from_utf8(read_bytes(cur, max_len)?).ok()
+}
+
+#[inline]
+fn read_u16_str<'a>(cur: &mut &'a [u8], max_len: usize) -> Option<&'a str> {
+    let len = read_u16(cur)? as usize;
+    if len > max_len || cur.len() < len {
+        return None;
+    }
+    let (head, rest) = cur.split_at(len);
+    *cur = rest;
+    std::str::from_utf8(head).ok()
+}
+
+/// Lossless compact binary encoder covering every field of `CellStyle`.
+/// Uses exhaustive destructuring so adding any future field triggers a compile error here.
+fn write_compact_cell_style(out: &mut Vec<u8>, st: &crate::style::CellStyle) -> bool {
+    let crate::style::CellStyle {
+        bold,
+        italic,
+        underline,
+        double_underline,
+        accounting_underline,
+        vertical_text,
+        strikethrough,
+        vert_align,
+        rotation,
+        font,
+        size,
+        color,
+        fill,
+        fill_pattern,
+        halign,
+        valign,
+        wrap,
+        shrink_to_fit,
+        indent,
+        format,
+        border,
+        diagonal,
+        locked,
+        hidden,
+    } = st;
+
+    if !size.is_finite()
+        || font.len() > MAX_COMPACT_STYLE_STR_BYTES
+        || format.len() > MAX_COMPACT_STYLE_STR_BYTES
+    {
+        return false;
+    }
+    if let Some(d) = diagonal {
+        if d.style.len() > MAX_COMPACT_STYLE_STR_BYTES
+            || d.color_theme.is_some_and(|(_, tint)| !tint.is_finite())
+        {
+            return false;
+        }
+    }
+
+    let default_border = crate::style::Border::default();
+    let mut border_mask = 0u8;
+    for (i, b) in border.iter().enumerate() {
+        if *b != default_border {
+            border_mask |= 1u8 << i;
+        }
+    }
+
+    let mut flags = 0u16;
+    if *bold { flags |= 1 << 0; }
+    if *italic { flags |= 1 << 1; }
+    if *underline { flags |= 1 << 2; }
+    if *double_underline { flags |= 1 << 3; }
+    if *accounting_underline { flags |= 1 << 4; }
+    if *vertical_text { flags |= 1 << 5; }
+    if *strikethrough { flags |= 1 << 6; }
+    if *wrap { flags |= 1 << 7; }
+    if *shrink_to_fit { flags |= 1 << 8; }
+    if *locked { flags |= 1 << 9; }
+    if *hidden { flags |= 1 << 10; }
+    if fill.is_some() { flags |= 1 << 11; }
+    if fill_pattern.is_some() { flags |= 1 << 12; }
+    if diagonal.is_some() { flags |= 1 << 13; }
+    if border_mask != 0 { flags |= 1 << 14; }
+
+    let start = out.len();
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.push(*vert_align);
+    out.push(*halign);
+    out.push(*valign);
+    out.push(*indent);
+    out.extend_from_slice(&rotation.to_le_bytes());
+    out.extend_from_slice(&size.to_bits().to_le_bytes());
+    out.extend_from_slice(color);
+    if !write_compact_u16_str(out, font, MAX_COMPACT_STYLE_STR_BYTES)
+        || !write_compact_u16_str(out, format, MAX_COMPACT_STYLE_STR_BYTES)
+    {
+        out.truncate(start);
+        return false;
+    }
+    if let Some(rgb) = fill {
+        out.extend_from_slice(rgb);
+    }
+    if let Some(fp) = fill_pattern {
+        out.push(fp.kind);
+        out.extend_from_slice(&fp.fg);
+    }
+    if border_mask != 0 {
+        out.push(border_mask);
+        for (i, b) in border.iter().enumerate() {
+            if (border_mask & (1u8 << i)) != 0 {
+                out.push(b.style);
+                out.extend_from_slice(&b.color);
+            }
+        }
+    }
+    if let Some(d) = diagonal {
+        let diag_flags = u8::from(d.up)
+            | (u8::from(d.down) << 1)
+            | (u8::from(d.color_theme.is_some()) << 2);
+        out.push(diag_flags);
+        out.extend_from_slice(&d.color);
+        if !write_compact_u16_str(out, &d.style, MAX_COMPACT_STYLE_STR_BYTES) {
+            out.truncate(start);
+            return false;
+        }
+        if let Some((theme, tint)) = d.color_theme {
+            out.push(theme);
+            out.extend_from_slice(&tint.to_bits().to_le_bytes());
+        }
+    }
+    true
+}
+
+fn read_compact_cell_style(cur: &mut &[u8]) -> Option<crate::style::CellStyle> {
+    let flags = read_u16(cur)?;
+    if (flags & (1 << 15)) != 0 {
+        return None;
+    }
+    let vert_align = read_u8(cur)?;
+    let halign = read_u8(cur)?;
+    let valign = read_u8(cur)?;
+    let indent = read_u8(cur)?;
+    let rotation = read_u16(cur)? as i16;
+    let size = f32::from_bits(read_u32(cur)?);
+    if !size.is_finite() {
+        return None;
+    }
+    let color = read_rgb(cur)?;
+    let font = read_u16_str(cur, MAX_COMPACT_STYLE_STR_BYTES)?.to_string();
+    let format = read_u16_str(cur, MAX_COMPACT_STYLE_STR_BYTES)?.to_string();
+    let fill = if (flags & (1 << 11)) != 0 {
+        Some(read_rgb(cur)?)
+    } else {
+        None
+    };
+    let fill_pattern = if (flags & (1 << 12)) != 0 {
+        let kind = read_u8(cur)?;
+        let fg = read_rgb(cur)?;
+        Some(crate::style_ext::SimpleFillPattern { kind, fg })
+    } else {
+        None
+    };
+    let mut border = [crate::style::Border::default(); 4];
+    if (flags & (1 << 14)) != 0 {
+        let border_mask = read_u8(cur)?;
+        if border_mask == 0 || (border_mask & 0xF0) != 0 {
+            return None;
+        }
+        for (i, slot) in border.iter_mut().enumerate() {
+            if (border_mask & (1u8 << i)) != 0 {
+                let style = read_u8(cur)?;
+                let bcolor = read_rgb(cur)?;
+                *slot = crate::style::Border { style, color: bcolor };
+            }
+        }
+    }
+    let diagonal = if (flags & (1 << 13)) != 0 {
+        let diag_flags = read_u8(cur)?;
+        if (diag_flags & !0x07) != 0 {
+            return None;
+        }
+        let dcolor = read_rgb(cur)?;
+        let dstyle = read_u16_str(cur, MAX_COMPACT_STYLE_STR_BYTES)?.to_string();
+        let color_theme = if (diag_flags & 0x04) != 0 {
+            let theme = read_u8(cur)?;
+            let tint = f32::from_bits(read_u32(cur)?);
+            if !tint.is_finite() {
+                return None;
+            }
+            Some((theme, tint))
+        } else {
+            None
+        };
+        Some(crate::style_ext::DiagBorder {
+            style: dstyle,
+            color: dcolor,
+            color_theme,
+            up: (diag_flags & 0x01) != 0,
+            down: (diag_flags & 0x02) != 0,
+        })
+    } else {
+        None
+    };
+    Some(crate::style::CellStyle {
+        bold: (flags & (1 << 0)) != 0,
+        italic: (flags & (1 << 1)) != 0,
+        underline: (flags & (1 << 2)) != 0,
+        double_underline: (flags & (1 << 3)) != 0,
+        accounting_underline: (flags & (1 << 4)) != 0,
+        vertical_text: (flags & (1 << 5)) != 0,
+        strikethrough: (flags & (1 << 6)) != 0,
+        vert_align,
+        rotation,
+        font,
+        size,
+        color,
+        fill,
+        fill_pattern,
+        halign,
+        valign,
+        wrap: (flags & (1 << 7)) != 0,
+        shrink_to_fit: (flags & (1 << 8)) != 0,
+        indent,
+        format,
+        border,
+        diagonal,
+        locked: (flags & (1 << 9)) != 0,
+        hidden: (flags & (1 << 10)) != 0,
+    })
 }
 
 #[inline]
@@ -3454,6 +3792,23 @@ fn read_compact_op(cur: &mut &[u8]) -> Option<Op> {
         3 => ValueWire::Bool(true),
         4 => ValueWire::Text(read_str(cur, MAX_COMPACT_TEXT_BYTES)?.into()),
         5 => ValueWire::Error(Arc::from(read_str(cur, MAX_SHORT_TEXT)?)),
+        6 => {
+            let unit_len = read_u32(cur)? as usize;
+            if unit_len > MAX_COMPACT_TEXT_BYTES / 2 {
+                return None;
+            }
+            let byte_len = unit_len.checked_mul(2)?;
+            if cur.len() < byte_len {
+                return None;
+            }
+            let (raw, rest) = cur.split_at(byte_len);
+            *cur = rest;
+            let mut units = Vec::with_capacity(unit_len);
+            for pair in raw.chunks_exact(2) {
+                units.push(u16::from_le_bytes([pair[0], pair[1]]));
+            }
+            ValueWire::Text(crate::model::CellText::from_utf16(units))
+        }
         _ => return None,
     };
     let formula = if has_f {
@@ -3478,54 +3833,271 @@ fn write_compact_json(out: &mut Vec<u8>, msg: &Msg) {
     serde_json::to_writer(out, msg).expect("serializing a worksheet message into memory");
 }
 
-/// 零深拷贝直接从 `&[&Op]` 生成 `SnapshotChunk` 紧凑二进制帧负载
-pub fn encode_snapshot_chunk_ref_compact(ops: &[&Op], last: bool) -> Vec<u8> {
-    if ops.iter().any(|op| op.needs_utf16_text()) {
-        return encode_msg_compact(&Msg::SnapshotChunk { ops: ops.iter().map(|op| (*op).clone()).collect(), last });
-    }
+fn encode_snapshot_chunk_ref_compact_slice(ops: &[&Op], last: bool, allow_utf16_tag: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(6 + ops.len() * 34);
     out.push(COMPACT_TAG_SNAPSHOT_CHUNK);
     out.push(u8::from(last));
     out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
     for op in ops {
-        write_compact_op(&mut out, op);
+        write_compact_op_ext(&mut out, op, allow_utf16_tag);
     }
     out
 }
 
-/// 零深拷贝直接从 `&[&Op]` 生成 `Snapshot` 紧凑二进制帧负载
-pub fn encode_snapshot_ref_compact(ops: &[&Op]) -> Vec<u8> {
-    if ops.iter().any(|op| op.needs_utf16_text()) {
-        return encode_msg_compact(&Msg::Snapshot { ops: ops.iter().map(|op| (*op).clone()).collect() });
-    }
+fn encode_snapshot_ref_compact_slice(ops: &[&Op], allow_utf16_tag: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + ops.len() * 34);
     out.push(COMPACT_TAG_SNAPSHOT);
     out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
     for op in ops {
-        write_compact_op(&mut out, op);
+        write_compact_op_ext(&mut out, op, allow_utf16_tag);
     }
     out
 }
 
-/// 零深拷贝直接从 `&[Arc<Op>]` 生成 `Ops`（或单条 `Op`）紧凑二进制帧负载
-pub fn encode_arc_ops_compact(ops: &[Arc<Op>]) -> Vec<u8> {
-    if ops.iter().any(|op| op.needs_utf16_text()) {
-        return if ops.len() == 1 { encode_msg_compact(&Msg::Op((*ops[0]).clone())) } else {
-            encode_msg_compact(&Msg::Ops { ops: ops.iter().map(|op| (**op).clone()).collect() })
-        };
-    }
+fn encode_arc_ops_compact_slice(ops: &[Arc<Op>], allow_utf16_tag: bool) -> Vec<u8> {
     if ops.len() == 1 {
         let mut out = Vec::with_capacity(40);
         out.push(COMPACT_TAG_OP);
-        write_compact_op(&mut out, &ops[0]);
+        write_compact_op_ext(&mut out, &ops[0], allow_utf16_tag);
         return out;
     }
     let mut out = Vec::with_capacity(5 + ops.len() * 34);
     out.push(COMPACT_TAG_OPS);
     out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
     for op in ops {
-        write_compact_op(&mut out, op);
+        write_compact_op_ext(&mut out, op, allow_utf16_tag);
     }
+    out
+}
+
+/// 零深拷贝直接从 `&[&Op]` 生成 `SnapshotChunk` 紧凑二进制帧列表：
+/// - `allow_utf16_tag == true`（Gen 8）：单帧二进制直出（孤立 UTF-16 代理对走 `value_tag = 6`），零 JSON 回退与深拷贝；
+/// - `allow_utf16_tag == false`（Gen 7）：仅把含孤立 UTF-16 代理对的连续片段拆成极小 `COMPACT_TAG_JSON` 帧，
+///   其余正常片段仍保持零深拷贝二进制紧凑编码，`last` 仅置于最后一帧。
+pub fn encode_snapshot_chunk_ref_compact_frames(
+    ops: &[&Op],
+    last: bool,
+    allow_utf16_tag: bool,
+) -> Vec<Vec<u8>> {
+    if allow_utf16_tag || ops.is_empty() || !ops.iter().any(|op| op.needs_utf16_text()) {
+        return vec![encode_snapshot_chunk_ref_compact_slice(ops, last, allow_utf16_tag)];
+    }
+    let mut frames = Vec::new();
+    let mut i = 0usize;
+    while i < ops.len() {
+        let is_utf16 = ops[i].needs_utf16_text();
+        let mut j = i + 1;
+        while j < ops.len() && ops[j].needs_utf16_text() == is_utf16 {
+            j += 1;
+        }
+        let frame_last = last && j == ops.len();
+        if is_utf16 {
+            let mut buf = Vec::new();
+            write_compact_json(
+                &mut buf,
+                &Msg::SnapshotChunk {
+                    ops: ops[i..j].iter().map(|op| (*op).clone()).collect(),
+                    last: frame_last,
+                },
+            );
+            frames.push(buf);
+        } else {
+            frames.push(encode_snapshot_chunk_ref_compact_slice(&ops[i..j], frame_last, false));
+        }
+        i = j;
+    }
+    frames
+}
+
+/// 零深拷贝直接从 `&[&Op]` 生成 `Snapshot` 紧凑二进制帧列表（`allow_utf16_tag` 规则同上；
+/// Gen 7 拆分时前置片段为 `SnapshotChunk { last: false }`，最后一段为 `Snapshot`）。
+pub fn encode_snapshot_ref_compact_frames(ops: &[&Op], allow_utf16_tag: bool) -> Vec<Vec<u8>> {
+    if allow_utf16_tag || ops.is_empty() || !ops.iter().any(|op| op.needs_utf16_text()) {
+        return vec![encode_snapshot_ref_compact_slice(ops, allow_utf16_tag)];
+    }
+    let mut frames = Vec::new();
+    let mut i = 0usize;
+    while i < ops.len() {
+        let is_utf16 = ops[i].needs_utf16_text();
+        let mut j = i + 1;
+        while j < ops.len() && ops[j].needs_utf16_text() == is_utf16 {
+            j += 1;
+        }
+        let is_final = j == ops.len();
+        if is_utf16 {
+            let mut buf = Vec::new();
+            let cloned: Vec<Op> = ops[i..j].iter().map(|op| (*op).clone()).collect();
+            if is_final {
+                write_compact_json(&mut buf, &Msg::Snapshot { ops: cloned });
+            } else {
+                write_compact_json(&mut buf, &Msg::SnapshotChunk { ops: cloned, last: false });
+            }
+            frames.push(buf);
+        } else if is_final {
+            frames.push(encode_snapshot_ref_compact_slice(&ops[i..j], false));
+        } else {
+            frames.push(encode_snapshot_chunk_ref_compact_slice(&ops[i..j], false, false));
+        }
+        i = j;
+    }
+    frames
+}
+
+/// 零深拷贝直接从 `&[Arc<Op>]` 生成 `Ops` / `Op` 紧凑二进制帧列表（空切片返回空列表；
+/// Gen 8 单帧直出 `value_tag = 6`，Gen 7 仅隔离孤立 UTF-16 片段走 JSON，不降级整批）。
+pub fn encode_arc_ops_compact_frames(ops: &[Arc<Op>], allow_utf16_tag: bool) -> Vec<Vec<u8>> {
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    if allow_utf16_tag || !ops.iter().any(|op| op.needs_utf16_text()) {
+        return vec![encode_arc_ops_compact_slice(ops, allow_utf16_tag)];
+    }
+    let mut frames = Vec::new();
+    let mut i = 0usize;
+    while i < ops.len() {
+        let is_utf16 = ops[i].needs_utf16_text();
+        let mut j = i + 1;
+        while j < ops.len() && ops[j].needs_utf16_text() == is_utf16 {
+            j += 1;
+        }
+        if is_utf16 {
+            let mut buf = Vec::new();
+            if j - i == 1 {
+                write_compact_json(&mut buf, &Msg::Op((*ops[i]).clone()));
+            } else {
+                write_compact_json(
+                    &mut buf,
+                    &Msg::Ops {
+                        ops: ops[i..j].iter().map(|op| (**op).clone()).collect(),
+                    },
+                );
+            }
+            frames.push(buf);
+        } else {
+            frames.push(encode_arc_ops_compact_slice(&ops[i..j], false));
+        }
+        i = j;
+    }
+    frames
+}
+
+/// 零深拷贝直接从 `&[&Op]` 生成 `SnapshotChunk` 紧凑二进制帧负载（保留 Gen 7 兼容签名）
+pub fn encode_snapshot_chunk_ref_compact(ops: &[&Op], last: bool) -> Vec<u8> {
+    if ops.iter().any(|op| op.needs_utf16_text()) {
+        return encode_msg_compact(&Msg::SnapshotChunk { ops: ops.iter().map(|op| (*op).clone()).collect(), last });
+    }
+    encode_snapshot_chunk_ref_compact_slice(ops, last, false)
+}
+
+/// 零深拷贝直接从 `&[&Op]` 生成 `Snapshot` 紧凑二进制帧负载（保留 Gen 7 兼容签名）
+pub fn encode_snapshot_ref_compact(ops: &[&Op]) -> Vec<u8> {
+    if ops.iter().any(|op| op.needs_utf16_text()) {
+        return encode_msg_compact(&Msg::Snapshot { ops: ops.iter().map(|op| (*op).clone()).collect() });
+    }
+    encode_snapshot_ref_compact_slice(ops, false)
+}
+
+/// 零深拷贝直接从 `&[Arc<Op>]` 生成 `Ops`（或单条 `Op`）紧凑二进制帧负载（保留 Gen 7 兼容签名）
+pub fn encode_arc_ops_compact(ops: &[Arc<Op>]) -> Vec<u8> {
+    if ops.iter().any(|op| op.needs_utf16_text()) {
+        return if ops.len() == 1 { encode_msg_compact(&Msg::Op((*ops[0]).clone())) } else {
+            encode_msg_compact(&Msg::Ops { ops: ops.iter().map(|op| (**op).clone()).collect() })
+        };
+    }
+    encode_arc_ops_compact_slice(ops, false)
+}
+
+/// 直接编码原生二进制 `CellShiftOverlayPart`（`COMPACT_TAG_OVERLAY_PART = 0x0A`，零 hex 膨胀与零克隆）
+pub fn encode_overlay_part_compact(seq: u64, index: u32, last: bool, raw_data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 8 + 4 + 1 + 4 + raw_data.len());
+    out.push(COMPACT_TAG_OVERLAY_PART);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&index.to_le_bytes());
+    out.push(u8::from(last));
+    out.extend_from_slice(&(raw_data.len() as u32).to_le_bytes());
+    out.extend_from_slice(raw_data);
+    out
+}
+
+fn write_compact_style_palette_def_into(
+    styles: &[crate::style::CellStyle],
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
+    out.reserve(5 + styles.len().saturating_mul(32));
+    out.push(COMPACT_TAG_STYLE_PALETTE_DEF);
+    out.extend_from_slice(&(styles.len() as u32).to_le_bytes());
+    for st in styles {
+        if !write_compact_cell_style(out, st) {
+            out.clear();
+            return false;
+        }
+    }
+    true
+}
+
+/// 直接编码 Gen 8 共享样式调色板定义（`COMPACT_TAG_STYLE_PALETTE_DEF = 0x0B`）。
+/// 若个别样式含超长字符串则自动回退 `COMPACT_TAG_JSON`。
+pub fn encode_style_palette_def_compact(styles: &[crate::style::CellStyle]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if write_compact_style_palette_def_into(styles, &mut out) {
+        return out;
+    }
+    write_compact_json(&mut out, &Msg::StylePaletteDef { styles: styles.to_vec() });
+    out
+}
+
+/// 直接编码 Gen 8 共享样式调色板引用分片（`COMPACT_TAG_STYLE_PALETTE_REFS = 0x0C`，14B/条，零重复样式字节）。
+pub fn encode_style_palette_refs_compact(items: &[(usize, u32, u32, u16)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + items.len().saturating_mul(14));
+    out.push(COMPACT_TAG_STYLE_PALETTE_REFS);
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for &(sh, r, c, idx) in items {
+        out.extend_from_slice(&(u32::try_from(sh).unwrap_or(u32::MAX)).to_le_bytes());
+        out.extend_from_slice(&r.to_le_bytes());
+        out.extend_from_slice(&c.to_le_bytes());
+        out.extend_from_slice(&idx.to_le_bytes());
+    }
+    out
+}
+
+/// 直接编码 Gen 8 批量合并区域快照（`COMPACT_TAG_MERGE_SNAPSHOT = 0x0D`，21B/条）。
+pub fn encode_merge_snapshot_compact(items: &[(usize, u32, u32, u32, u32, bool)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + items.len().saturating_mul(21));
+    out.push(COMPACT_TAG_MERGE_SNAPSHOT);
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for &(sh, r1, c1, r2, c2, on) in items {
+        out.extend_from_slice(&(u32::try_from(sh).unwrap_or(u32::MAX)).to_le_bytes());
+        out.extend_from_slice(&r1.to_le_bytes());
+        out.extend_from_slice(&c1.to_le_bytes());
+        out.extend_from_slice(&r2.to_le_bytes());
+        out.extend_from_slice(&c2.to_le_bytes());
+        out.push(u8::from(on));
+    }
+    out
+}
+
+/// 直接编码 Gen 8 实时合并操作（`COMPACT_TAG_MERGE_OP = 0x0E`，固定 34 字节）。
+pub fn encode_merge_op_compact(
+    site: u32,
+    sheet: usize,
+    ts: u64,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+    on: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(34);
+    out.push(COMPACT_TAG_MERGE_OP);
+    out.extend_from_slice(&site.to_le_bytes());
+    out.extend_from_slice(&(u32::try_from(sheet).unwrap_or(u32::MAX)).to_le_bytes());
+    out.extend_from_slice(&ts.to_le_bytes());
+    out.extend_from_slice(&r1.to_le_bytes());
+    out.extend_from_slice(&c1.to_le_bytes());
+    out.extend_from_slice(&r2.to_le_bytes());
+    out.extend_from_slice(&c2.to_le_bytes());
+    out.push(u8::from(on));
     out
 }
 
@@ -3566,24 +4138,26 @@ pub fn peek_compact_update_slice_target(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((from_site, to_site))
 }
 
-/// 将任意 `Msg` 编码为紧凑二进制内层帧并写入 `out`
-pub fn encode_msg_compact_into(msg: &Msg, out: &mut Vec<u8>) {
+/// 按目标对端代际将任意 `Msg` 编码为紧凑二进制内层帧并写入 `out`：
+/// - `allow_v8 == true`：启用 Gen 8 紧凑扩展（`value_tag = 6` UTF-16 代理对、`0x0E` MergeOp、空 `CellShiftOverlayPart` 走 `0x0A`）；
+/// - `allow_v8 == false`：对 Gen 7 共享消息严格保持 `0x00..=0x09` 线缆兼容（Gen 8 专用消息 `StylePaletteDef`/`StylePaletteRefs`/`MergeSnapshot` 及含 `raw_data` 的 `CellShiftOverlayPart` 仍走 `0x0A..=0x0D`）。
+pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<u8>) {
     out.clear();
     match msg {
-        Msg::Op(op) if op.needs_utf16_text() => write_compact_json(out, msg),
+        Msg::Op(op) if !allow_v8 && op.needs_utf16_text() => write_compact_json(out, msg),
         Msg::Ops { ops } | Msg::Snapshot { ops } | Msg::SnapshotChunk { ops, .. }
-            if ops.iter().any(Op::needs_utf16_text) => write_compact_json(out, msg),
+            if !allow_v8 && ops.iter().any(Op::needs_utf16_text) => write_compact_json(out, msg),
         Msg::Op(op) => {
             out.reserve(40);
             out.push(COMPACT_TAG_OP);
-            write_compact_op(out, op);
+            write_compact_op_ext(out, op, allow_v8);
         }
         Msg::Ops { ops } => {
             out.reserve(5 + ops.len() * 34);
             out.push(COMPACT_TAG_OPS);
             out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
             for op in ops {
-                write_compact_op(out, op);
+                write_compact_op_ext(out, op, allow_v8);
             }
         }
         Msg::Snapshot { ops } => {
@@ -3591,7 +4165,7 @@ pub fn encode_msg_compact_into(msg: &Msg, out: &mut Vec<u8>) {
             out.push(COMPACT_TAG_SNAPSHOT);
             out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
             for op in ops {
-                write_compact_op(out, op);
+                write_compact_op_ext(out, op, allow_v8);
             }
         }
         Msg::SnapshotChunk { ops, last } => {
@@ -3600,7 +4174,7 @@ pub fn encode_msg_compact_into(msg: &Msg, out: &mut Vec<u8>) {
             out.push(u8::from(*last));
             out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
             for op in ops {
-                write_compact_op(out, op);
+                write_compact_op_ext(out, op, allow_v8);
             }
         }
         Msg::StylePaletteOp {
@@ -3646,6 +4220,38 @@ pub fn encode_msg_compact_into(msg: &Msg, out: &mut Vec<u8>) {
             }
             out.push(COMPACT_TAG_JSON);
             let _ = serde_json::to_writer(&mut *out, msg);
+        }
+        Msg::StylePaletteDef { styles } => {
+            if !write_compact_style_palette_def_into(styles, out) {
+                write_compact_json(out, msg);
+            }
+        }
+        Msg::StylePaletteRefs { items } => {
+            *out = encode_style_palette_refs_compact(items);
+        }
+        Msg::MergeSnapshot { items } => {
+            *out = encode_merge_snapshot_compact(items);
+        }
+        Msg::MergeOp {
+            site,
+            sheet,
+            ts,
+            r1,
+            c1,
+            r2,
+            c2,
+            on,
+        } if allow_v8 => {
+            *out = encode_merge_op_compact(*site, *sheet, *ts, *r1, *c1, *r2, *c2, *on);
+        }
+        Msg::CellShiftOverlayPart {
+            seq,
+            index,
+            last,
+            data,
+            raw_data,
+        } if !raw_data.is_empty() || (allow_v8 && data.is_empty()) => {
+            *out = encode_overlay_part_compact(*seq, *index, *last, raw_data);
         }
         Msg::CursorMsg(cur) => {
             let nb = cur.name.as_bytes();
@@ -3728,6 +4334,25 @@ pub fn encode_msg_compact_into(msg: &Msg, out: &mut Vec<u8>) {
     }
 }
 
+pub fn encode_msg_compact_for_gen(msg: &Msg, allow_v8: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_msg_compact_for_gen_into(msg, allow_v8, &mut out);
+    out
+}
+
+pub fn encode_msg_compact_v8_into(msg: &Msg, out: &mut Vec<u8>) {
+    encode_msg_compact_for_gen_into(msg, true, out);
+}
+
+pub fn encode_msg_compact_v8(msg: &Msg) -> Vec<u8> {
+    encode_msg_compact_for_gen(msg, true)
+}
+
+/// 将任意 `Msg` 编码为紧凑二进制内层帧并写入 `out`（对 Gen 7 共享消息保持 Gen 7 兼容编码）
+pub fn encode_msg_compact_into(msg: &Msg, out: &mut Vec<u8>) {
+    encode_msg_compact_for_gen_into(msg, false, out);
+}
+
 pub fn encode_msg_compact(msg: &Msg) -> Vec<u8> {
     let mut out = Vec::new();
     encode_msg_compact_into(msg, &mut out);
@@ -3736,7 +4361,7 @@ pub fn encode_msg_compact(msg: &Msg) -> Vec<u8> {
 
 /// 解码紧凑二进制内层帧为 `Msg`（含严格边界与 OOM 防护检查）
 pub fn decode_msg_compact(bytes: &[u8]) -> Option<Msg> {
-        let mut cur = bytes;
+    let mut cur = bytes;
     let tag = read_u8(&mut cur)?;
     match tag {
         COMPACT_TAG_JSON => serde_json::from_slice(cur).ok(),
@@ -3893,6 +4518,102 @@ pub fn decode_msg_compact(bytes: &[u8]) -> Option<Msg> {
                 data_b64: String::new(),
                 raw_data: raw_bytes.to_vec(),
                 done,
+            })
+        }
+        COMPACT_TAG_OVERLAY_PART => {
+            let seq = read_u64(&mut cur)?;
+            let index = read_u32(&mut cur)?;
+            if index >= 4096 {
+                return None;
+            }
+            let last_b = read_u8(&mut cur)?;
+            if last_b > 1 {
+                return None;
+            }
+            let raw_bytes = read_bytes(&mut cur, MAX_COMPACT_OVERLAY_PART_BYTES)?;
+            if !cur.is_empty() {
+                return None;
+            }
+            Some(Msg::CellShiftOverlayPart {
+                seq,
+                index,
+                last: last_b != 0,
+                data: String::new(),
+                raw_data: raw_bytes.to_vec(),
+            })
+        }
+        COMPACT_TAG_STYLE_PALETTE_DEF => {
+            let count = read_u32(&mut cur)? as usize;
+            if count > u16::MAX as usize + 1
+                || cur.len() < count.saturating_mul(MIN_COMPACT_CELL_STYLE_BYTES)
+            {
+                return None;
+            }
+            let mut styles = Vec::with_capacity(count);
+            for _ in 0..count {
+                styles.push(read_compact_cell_style(&mut cur)?);
+            }
+            cur.is_empty().then_some(Msg::StylePaletteDef { styles })
+        }
+        COMPACT_TAG_STYLE_PALETTE_REFS => {
+            let count = read_u32(&mut cur)? as usize;
+            if count > MAX_BATCH_ITEMS || cur.len() != count.saturating_mul(14) {
+                return None;
+            }
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                let sh = read_u32(&mut cur)? as usize;
+                let r = read_u32(&mut cur)?;
+                let c = read_u32(&mut cur)?;
+                let idx = read_u16(&mut cur)?;
+                items.push((sh, r, c, idx));
+            }
+            Some(Msg::StylePaletteRefs { items })
+        }
+        COMPACT_TAG_MERGE_SNAPSHOT => {
+            let count = read_u32(&mut cur)? as usize;
+            if count > MAX_BATCH_ITEMS || cur.len() != count.saturating_mul(21) {
+                return None;
+            }
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                let sh = read_u32(&mut cur)? as usize;
+                let r1 = read_u32(&mut cur)?;
+                let c1 = read_u32(&mut cur)?;
+                let r2 = read_u32(&mut cur)?;
+                let c2 = read_u32(&mut cur)?;
+                let on_b = read_u8(&mut cur)?;
+                if on_b > 1 {
+                    return None;
+                }
+                items.push((sh, r1, c1, r2, c2, on_b != 0));
+            }
+            Some(Msg::MergeSnapshot { items })
+        }
+        COMPACT_TAG_MERGE_OP => {
+            if cur.len() != 33 {
+                return None;
+            }
+            let site = read_u32(&mut cur)?;
+            let sheet = read_u32(&mut cur)? as usize;
+            let ts = read_u64(&mut cur)?;
+            let r1 = read_u32(&mut cur)?;
+            let c1 = read_u32(&mut cur)?;
+            let r2 = read_u32(&mut cur)?;
+            let c2 = read_u32(&mut cur)?;
+            let on_b = read_u8(&mut cur)?;
+            if on_b > 1 {
+                return None;
+            }
+            Some(Msg::MergeOp {
+                site,
+                sheet,
+                ts,
+                r1,
+                c1,
+                r2,
+                c2,
+                on: on_b != 0,
             })
         }
         _ => None,
@@ -8146,12 +8867,13 @@ mod tests {
     #[test]
     fn protocol_generation_negotiation_matrix_and_copy() {
         // Window invariant: current generation N supports N and N - 1.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 7);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 6);
+        assert_eq!(PROTOCOL_GEN_CURRENT, 8);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 7);
         assert_eq!(PROTOCOL_GEN_CANVAS_OBJECT_TX, 5);
         assert_eq!(PROTOCOL_GEN_SHEET_FILTER_SYNC, 6);
         assert_eq!(PROTOCOL_GEN_PEER_EQ_META, 6);
         assert_eq!(PROTOCOL_GEN_DYNAMIC_ARRAY_TX, 7);
+        assert_eq!(PROTOCOL_GEN_COMPACT_PERF_V8, 8);
         assert_eq!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED, 1);
 
         // N <-> N: Compatible, no denial, no upgrade notice.
@@ -8169,8 +8891,8 @@ mod tests {
         assert!(same.upgrade_notice(ProtocolRole::Host, Some("张三")).is_none());
         assert!(same.upgrade_notice(ProtocolRole::Guest, None).is_none());
 
-        // N <-> N - 1 (Gen 6): UpgradeRecommended, allowed with clear Chinese guidance.
-        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 5);
+        // N <-> N - 1 (Gen 7): UpgradeRecommended, allowed with clear Chinese guidance.
+        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 6);
         assert_eq!(
             prev,
             ProtocolNegotiation::UpgradeRecommended {
@@ -8182,9 +8904,9 @@ mod tests {
         assert!(prev.is_upgrade_recommended() && prev.is_allowed() && !prev.is_rejected());
         assert!(prev.denial_message(ProtocolRole::Host).is_none());
         let host_notice = prev.upgrade_notice(ProtocolRole::Host, Some("李四")).unwrap();
-        assert!(host_notice.contains("李四") && host_notice.contains("第 6 代") && host_notice.contains("升级"));
+        assert!(host_notice.contains("李四") && host_notice.contains("第 7 代") && host_notice.contains("升级"));
         let guest_notice = prev.upgrade_notice(ProtocolRole::Guest, None).unwrap();
-        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 6 代") && guest_notice.contains("升级"));
+        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 7 代") && guest_notice.contains("升级"));
 
         // N <-> N + 1 (future peer that still accepts N): UpgradeRecommended.
         let next = negotiate_with_current(PROTOCOL_GEN_CURRENT + 1, PROTOCOL_GEN_CURRENT);
@@ -8192,11 +8914,13 @@ mod tests {
         let guest_upgrade_self = next.upgrade_notice(ProtocolRole::Guest, None).unwrap();
         assert!(guest_upgrade_self.contains("新版协作协议") && guest_upgrade_self.contains("升级本机"));
 
-        // N <-> Gen 5 / Gen 4 / Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        // N <-> Gen 6 / Gen 5 / Gen 4 / Gen 3 / Gen 2 (< N - 1): RejectedTooOld for both Host and Guest.
+        let gen6 = negotiate_with_current(6, 5);
+        assert!(gen6.is_rejected() && !gen6.is_allowed());
+        assert!(gen6.denial_message(ProtocolRole::Host).unwrap().contains("升级客户端"));
+        assert!(gen6.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
         let gen5 = negotiate_with_current(5, 4);
         assert!(gen5.is_rejected() && !gen5.is_allowed());
-        assert!(gen5.denial_message(ProtocolRole::Host).unwrap().contains("升级客户端"));
-        assert!(gen5.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
         let gen4 = negotiate_with_current(4, 3);
         assert!(gen4.is_rejected() && !gen4.is_allowed());
         let gen3 = negotiate_with_current(3, 2);
@@ -8225,7 +8949,7 @@ mod tests {
         assert!(gen0.is_rejected());
         assert!(gen0.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
 
-        // N <-> Future Gen 9 requiring min Gen 8 (> N): RejectedTooOld pointing at local upgrade.
+        // N <-> Future Gen 10 requiring min Gen 9 (> N): RejectedTooOld pointing at local upgrade.
         let future_too_new = negotiate_with_current(PROTOCOL_GEN_CURRENT + 2, PROTOCOL_GEN_CURRENT + 1);
         assert_eq!(
             future_too_new,
@@ -8240,7 +8964,7 @@ mod tests {
         let host_too_old = future_too_new.denial_message(ProtocolRole::Host).unwrap();
         assert!(host_too_old.contains("升级宿主") && host_too_old.contains("低于对方最低要求"));
 
-        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=7, min=9): rejected as local below min.
+        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=8, min=10): rejected as local below min.
         let corrupt = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_CURRENT + 2);
         assert!(corrupt.is_rejected());
         assert!(corrupt.denial_message(ProtocolRole::Guest).unwrap().contains("升级客户端"));
@@ -8248,24 +8972,23 @@ mod tests {
 
     #[test]
     fn protocol_handshake_messages_effective_capabilities_and_registry_completeness() {
-        // 1. Minimal Gen 7 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
-        //    plus Gen 4 `supports_sheet_tab_tx()`, Gen 5 `supports_canvas_object_tx()`, and Gen 6
-        //    `supports_sheet_filter_sync()`, while preserving optional transport negotiation (binary_v3 / compact_v3).
-        let minimal_gen7_text: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":2,"name":"Gen7Text","doc":"d","proof":"p","protocol_gen":7,"min_protocol_gen":6,"binary_v3":false,"compact_v3":false}"#,
+        // 1. Minimal Gen 8 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
+        //    plus Gen 4..8 capabilities, while preserving optional transport negotiation (binary_v3 / compact_v3).
+        let minimal_gen8_text: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":2,"name":"Gen8Text","doc":"d","proof":"p","protocol_gen":8,"min_protocol_gen":7,"binary_v3":false,"compact_v3":false}"#,
         )
         .unwrap();
-        assert_eq!(minimal_gen7_text.effective_protocol_gen(), Some(7));
-        assert_eq!(minimal_gen7_text.effective_min_protocol_gen(), Some(6));
+        assert_eq!(minimal_gen8_text.effective_protocol_gen(), Some(8));
+        assert_eq!(minimal_gen8_text.effective_min_protocol_gen(), Some(7));
         assert_eq!(
-            minimal_gen7_text.negotiate_protocol(),
+            minimal_gen8_text.negotiate_protocol(),
             Some(ProtocolNegotiation::Compatible {
-                local_gen: 7,
-                peer_gen: 7,
+                local_gen: 8,
+                peer_gen: 8,
             })
         );
-        let caps = minimal_gen7_text.effective_capabilities().unwrap();
-        assert_eq!(caps.protocol_gen, 7);
+        let caps = minimal_gen8_text.effective_capabilities().unwrap();
+        assert_eq!(caps.protocol_gen, 8);
         assert!(caps.reorder_tx && caps.cell_shifts && caps.room_tx && caps.full_tx_overlay);
         assert!(caps.conditional_paste && caps.table_image_sync && caps.overlay_unicode_labels);
         assert!(caps.pivot_sync && caps.validation_sync && caps.table_filter_sync);
@@ -8276,19 +8999,28 @@ mod tests {
         assert!(caps.supports_sheet_filter_sync());
         assert!(caps.supports_peer_eq_meta());
         assert!(caps.supports_dynamic_array_tx());
+        assert!(caps.supports_merge_snapshot());
         assert!(!caps.binary_v3 && !caps.compact_v3 && !caps.uses_compact_v3());
+        assert!(!caps.supports_lz4_v3() && !caps.supports_compact_perf_v8());
 
-        // 2. Both directions preserve Gen 6 features only when their prerequisites are advertised.
+        // Gen 8 with binary_v3 only -> LZ4 enabled, compact_perf_v8 disabled.
+        let gen8_bin = ProtocolCapabilities::current_with_transport(true, false);
+        assert!(gen8_bin.supports_lz4_v3() && !gen8_bin.supports_compact_perf_v8() && gen8_bin.supports_merge_snapshot());
+        // Gen 8 with binary_v3 + compact_v3 -> all v8 transport features enabled.
+        let gen8_compact = ProtocolCapabilities::current_with_transport(true, true);
+        assert!(gen8_compact.supports_lz4_v3() && gen8_compact.supports_compact_perf_v8() && gen8_compact.supports_merge_snapshot());
+
+        // 2. Both directions preserve Gen 7 (N - 1) features with UpgradeRecommended and disable Gen 8 wire features.
         for kind in ["Hello", "Welcome"] {
             let mut wire = serde_json::json!({
-                "t": kind, "site": 3, "doc": "d", "protocol_gen": 6, "min_protocol_gen": 5,
+                "t": kind, "site": 3, "doc": "d", "protocol_gen": 7, "min_protocol_gen": 6,
                 "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true, "full_tx_overlay": true,
                 "conditional_paste": true, "table_image_sync": true, "sort_permutation": true,
                 "palette_styles": true, "pivot_sync": true, "validation_sync": true,
-                "table_filter_sync": true, "binary_v3": true, "compact_v3": false,
+                "table_filter_sync": true, "binary_v3": true, "compact_v3": true,
             });
             if kind == "Hello" {
-                wire["name"] = "Gen6".into();
+                wire["name"] = "Gen7".into();
                 wire["proof"] = "p".into();
                 wire["overlay_unicode_labels"] = true.into();
             } else {
@@ -8297,14 +9029,15 @@ mod tests {
                 wire["structural_ack"] = true.into();
                 wire["thread_changes"] = true.into();
             }
-            let gen6: Msg = serde_json::from_value(wire.clone()).unwrap();
-            assert!(gen6.negotiate_protocol().unwrap().is_upgrade_recommended());
-            let caps6 = gen6.effective_capabilities().unwrap();
-            assert_eq!(caps6.protocol_gen, 6);
-            assert!(caps6.supports_sheet_tab_tx() && caps6.supports_canvas_object_tx());
-            assert!(caps6.supports_full_reorder_tx() && caps6.supports_sheet_filter_sync());
-            assert!(caps6.supports_peer_eq_meta() && !caps6.supports_dynamic_array_tx());
-            assert!(caps6.binary_v3 && !caps6.uses_compact_v3());
+            let gen7: Msg = serde_json::from_value(wire.clone()).unwrap();
+            assert!(gen7.negotiate_protocol().unwrap().is_upgrade_recommended());
+            let caps7 = gen7.effective_capabilities().unwrap();
+            assert_eq!(caps7.protocol_gen, 7);
+            assert!(caps7.supports_sheet_tab_tx() && caps7.supports_canvas_object_tx());
+            assert!(caps7.supports_full_reorder_tx() && caps7.supports_sheet_filter_sync());
+            assert!(caps7.supports_peer_eq_meta() && caps7.supports_dynamic_array_tx());
+            assert!(caps7.binary_v3 && caps7.uses_compact_v3());
+            assert!(!caps7.supports_lz4_v3() && !caps7.supports_compact_perf_v8() && !caps7.supports_merge_snapshot());
 
             for missing in ["table_filter_sync", "room_tx", "conditional_paste"] {
                 let mut partial = wire.clone();
@@ -8315,27 +9048,36 @@ mod tests {
                 assert_eq!(limited.supports_sheet_filter_sync(), missing != "table_filter_sync");
                 assert_eq!(limited.supports_peer_eq_meta(), missing != "room_tx");
                 assert_eq!(limited.supports_full_reorder_tx(), missing == "table_filter_sync");
-                assert!(!limited.supports_dynamic_array_tx());
+                assert!(limited.supports_dynamic_array_tx());
+                assert!(!limited.supports_compact_perf_v8());
             }
         }
 
-        // Gen 5 fields remain readable for diagnosis, but the generation is below the window.
+        // Gen 6 fields remain readable for diagnosis, but Gen 6 is now below the [7, 8] window.
+        let legacy_gen6: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":3,"name":"Gen6","doc":"d","proof":"p","protocol_gen":6,"min_protocol_gen":5,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_gen6.effective_protocol_gen(), Some(6));
+        assert!(legacy_gen6.negotiate_protocol().unwrap().is_rejected());
+        let caps6 = legacy_gen6.effective_capabilities().unwrap();
+        assert_eq!(caps6.protocol_gen, 6);
+        assert!(caps6.reorder_tx && caps6.cell_shifts && caps6.room_tx && caps6.full_tx_overlay);
+        assert!(!caps6.conditional_paste && !caps6.supports_full_reorder_tx());
+        assert!(caps6.supports_sheet_tab_tx());
+        assert!(caps6.supports_canvas_object_tx());
+        assert!(caps6.supports_peer_eq_meta());
+        assert!(!caps6.supports_dynamic_array_tx());
+        assert!(caps6.binary_v3 && !caps6.compact_v3);
+
+        // 3. Gen 5 / Gen 4 / Gen 3 / Gen 2 / Gen 1 (< N - 1) legacy JSON is rejected.
         let legacy_gen5: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":3,"name":"Gen5","doc":"d","proof":"p","protocol_gen":5,"min_protocol_gen":4,"reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
+            r#"{"t":"Hello","site":8,"name":"Gen5","doc":"d","proof":"p","protocol_gen":5,"min_protocol_gen":4,"reorder_tx":true,"cell_shifts_v2":true}"#,
         )
         .unwrap();
         assert_eq!(legacy_gen5.effective_protocol_gen(), Some(5));
         assert!(legacy_gen5.negotiate_protocol().unwrap().is_rejected());
-        let caps5 = legacy_gen5.effective_capabilities().unwrap();
-        assert_eq!(caps5.protocol_gen, 5);
-        assert!(caps5.reorder_tx && caps5.cell_shifts && caps5.room_tx && caps5.full_tx_overlay);
-        assert!(!caps5.conditional_paste && !caps5.supports_full_reorder_tx());
-        assert!(caps5.supports_sheet_tab_tx());
-        assert!(caps5.supports_canvas_object_tx());
-        assert!(!caps5.supports_sheet_filter_sync());
-        assert!(caps5.binary_v3 && !caps5.compact_v3);
 
-        // 3. Gen 4 / Gen 3 / Gen 2 / Gen 1 (< N - 1) legacy JSON is rejected.
         let legacy_gen4: Msg = serde_json::from_str(
             r#"{"t":"Hello","site":7,"name":"Gen4","doc":"d","proof":"p","protocol_gen":4,"min_protocol_gen":3,"reorder_tx":true,"cell_shifts_v2":true}"#,
         )
@@ -9464,5 +10206,417 @@ mod tests {
             );
         }
         assert_eq!(base_batch.cell_style_id(0, 1000, 0), Some(0));
+    }
+
+    #[test]
+    fn compact_v8_cell_style_binary_roundtrip_all_fields_parity() {
+        use crate::style::{Border, CellStyle};
+        use crate::style_ext::{DiagBorder, SimpleFillPattern};
+
+        let samples = vec![
+            CellStyle::default(),
+            CellStyle::default_dark(),
+            // Fully populated style exercising every single one of the 24 CellStyle fields.
+            CellStyle {
+                bold: true,
+                italic: true,
+                underline: true,
+                double_underline: true,
+                accounting_underline: true,
+                vertical_text: true,
+                strikethrough: true,
+                vert_align: 2,
+                rotation: -45,
+                font: "微软雅黑".into(),
+                size: 13.75,
+                color: [0x12, 0x34, 0x56],
+                fill: Some([0xFE, 0xDC, 0xBA]),
+                fill_pattern: Some(SimpleFillPattern { kind: 14, fg: [0x99, 0x88, 0x77] }),
+                halign: 5,
+                valign: 3,
+                wrap: true,
+                shrink_to_fit: true,
+                indent: 7,
+                format: "¥#,##0.00;[Red]-¥#,##0.00".into(),
+                border: [
+                    Border { style: 1, color: [10, 20, 30] },
+                    Border { style: 0, color: [40, 50, 60] }, // non-default color with style=0 preserved
+                    Border { style: 13, color: [70, 80, 90] },
+                    Border { style: 4, color: [200, 210, 220] },
+                ],
+                diagonal: Some(DiagBorder {
+                    style: "mediumDashDot".into(),
+                    color: [11, 22, 33],
+                    color_theme: Some((4, -0.25)),
+                    up: true,
+                    down: true,
+                }),
+                locked: false,
+                hidden: true,
+            },
+            // Partial style: diagonal without color_theme, single bottom border, positive rotation.
+            CellStyle {
+                bold: false,
+                italic: true,
+                underline: false,
+                double_underline: false,
+                accounting_underline: false,
+                vertical_text: false,
+                strikethrough: false,
+                vert_align: 1,
+                rotation: 90,
+                font: "JetBrains Mono".into(),
+                size: 9.5,
+                color: [255, 255, 255],
+                fill: None,
+                fill_pattern: None,
+                halign: 2,
+                valign: 1,
+                wrap: false,
+                shrink_to_fit: true,
+                indent: 0,
+                format: "0.00%".into(),
+                border: [
+                    Border::default(),
+                    Border::default(),
+                    Border::default(),
+                    Border { style: 2, color: [0, 0, 0] },
+                ],
+                diagonal: Some(DiagBorder {
+                    style: "thin".into(),
+                    color: [5, 6, 7],
+                    color_theme: None,
+                    up: false,
+                    down: true,
+                }),
+                locked: true,
+                hidden: false,
+            },
+        ];
+
+        let encoded = encode_style_palette_def_compact(&samples);
+        assert_eq!(encoded[0], COMPACT_TAG_STYLE_PALETTE_DEF);
+        // Binary style palette must be much more compact than JSON.
+        let json_len = serde_json::to_vec(&Msg::StylePaletteDef { styles: samples.clone() })
+            .unwrap()
+            .len();
+        assert!(
+            encoded.len() * 3 < json_len,
+            "compact binary CellStyle palette should be >3x smaller than JSON: {} vs {}",
+            encoded.len(),
+            json_len
+        );
+
+        match decode_msg_compact(&encoded) {
+            Some(Msg::StylePaletteDef { styles }) => {
+                assert_eq!(styles, samples);
+                // Also verify hash parity (including diagonal & fill_pattern).
+                for (a, b) in styles.iter().zip(samples.iter()) {
+                    assert_eq!(cell_style_hash(a), cell_style_hash(b));
+                }
+            }
+            other => panic!("expected StylePaletteDef, got {other:?}"),
+        }
+
+        // Reject reserved flag bits, non-finite float size/tint, invalid border/diag masks, and OOM counts.
+        let mut bad_reserved = encoded.clone();
+        bad_reserved[5 + 1] |= 0x80; // bit 15 of flags in first style
+        assert!(decode_msg_compact(&bad_reserved).is_none());
+
+        let mut oom_def = vec![COMPACT_TAG_STYLE_PALETTE_DEF];
+        oom_def.extend_from_slice(&65_536u32.to_le_bytes());
+        assert!(decode_msg_compact(&oom_def).is_none());
+
+        let mut over_cap_def = vec![COMPACT_TAG_STYLE_PALETTE_DEF];
+        over_cap_def.extend_from_slice(&65_537u32.to_le_bytes());
+        assert!(decode_msg_compact(&over_cap_def).is_none());
+    }
+
+    #[test]
+    fn compact_v8_overlay_part_style_palette_def_refs_and_merge_snapshot_roundtrip_and_bounds() {
+        use crate::style::CellStyle;
+
+        // 1. CellShiftOverlayPart: binary 0x0A roundtrip + legacy JSON compat + bounds.
+        let raw_payload: Vec<u8> = (0..2048).map(|i| ((i * 73 + 11) & 0xFF) as u8).collect();
+        let ov_bin = encode_overlay_part_compact(42, 3, true, &raw_payload);
+        assert_eq!(ov_bin[0], COMPACT_TAG_OVERLAY_PART);
+        assert_eq!(ov_bin.len(), 1 + 8 + 4 + 1 + 4 + raw_payload.len());
+        match decode_msg_compact(&ov_bin) {
+            Some(Msg::CellShiftOverlayPart { seq, index, last, data, raw_data }) => {
+                assert_eq!(seq, 42);
+                assert_eq!(index, 3);
+                assert!(last);
+                assert!(data.is_empty());
+                assert_eq!(raw_data, raw_payload);
+            }
+            other => panic!("expected CellShiftOverlayPart, got {other:?}"),
+        }
+        // Legacy hex JSON part stays Gen 7 compatible under encode_msg_compact.
+        let legacy_ov = Msg::CellShiftOverlayPart {
+            seq: 7,
+            index: 0,
+            last: false,
+            data: "deadbeef".into(),
+            raw_data: Vec::new(),
+        };
+        assert!(legacy_ov.is_within_limits());
+        let legacy_json = serde_json::to_string(&legacy_ov).unwrap();
+        assert!(!legacy_json.contains("raw_data"), "empty raw_data must be omitted in JSON");
+        assert_eq!(encode_msg_compact(&legacy_ov)[0], COMPACT_TAG_JSON);
+        // Legacy JSON missing raw_data deserializes cleanly.
+        let parsed_old: Msg = serde_json::from_str(
+            r#"{"t":"CellShiftOverlayPart","seq":7,"index":0,"last":false,"data":"deadbeef"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed_old,
+            Msg::CellShiftOverlayPart { seq: 7, index: 0, last: false, ref data, ref raw_data }
+                if data == "deadbeef" && raw_data.is_empty()
+        ));
+        // Bounds checks on overlay part (index >= 4096, raw_data > 512 KiB, invalid last byte).
+        let bad_ov_index = encode_overlay_part_compact(1, 4096, false, b"abc");
+        assert!(decode_msg_compact(&bad_ov_index).is_none());
+        let bad_ov_len = encode_overlay_part_compact(1, 0, false, &vec![0u8; 512 * 1024 + 1]);
+        assert!(decode_msg_compact(&bad_ov_len).is_none());
+        let mut bad_ov_last = encode_overlay_part_compact(1, 0, true, b"abc");
+        bad_ov_last[1 + 8 + 4] = 2;
+        assert!(decode_msg_compact(&bad_ov_last).is_none());
+        let oversize_ov_msg = Msg::CellShiftOverlayPart {
+            seq: 1,
+            index: 0,
+            last: true,
+            data: String::new(),
+            raw_data: vec![0u8; 512 * 1024 + 1],
+        };
+        assert!(!oversize_ov_msg.is_within_limits());
+
+        // 2. StylePaletteDef & StylePaletteRefs roundtrip, guest rejection, and bounds.
+        let def_msg = Msg::StylePaletteDef {
+            styles: vec![CellStyle::default_dark()],
+        };
+        assert!(def_msg.is_within_limits());
+        assert!(def_msg.validate_guest_write(10).is_err());
+        assert_eq!(encode_msg_compact(&def_msg)[0], COMPACT_TAG_STYLE_PALETTE_DEF);
+
+        let ref_items = vec![(0usize, 0u32, 0u32, 0u16), (2, 100_000, 12, 42), (3, 1, 16_383, 65_535)];
+        let refs_bin = encode_style_palette_refs_compact(&ref_items);
+        assert_eq!(refs_bin[0], COMPACT_TAG_STYLE_PALETTE_REFS);
+        assert_eq!(refs_bin.len(), 5 + ref_items.len() * 14);
+        match decode_msg_compact(&refs_bin) {
+            Some(Msg::StylePaletteRefs { items }) => assert_eq!(items, ref_items),
+            other => panic!("expected StylePaletteRefs, got {other:?}"),
+        }
+        let refs_msg = Msg::StylePaletteRefs { items: ref_items };
+        assert!(refs_msg.is_within_limits());
+        assert!(refs_msg.validate_guest_write(10).is_err());
+        assert!(!Msg::StylePaletteRefs { items: vec![(0, MAX_ROWS, 0, 0)] }.is_within_limits());
+        // Truncated/trailing StylePaletteRefs rejected.
+        assert!(decode_msg_compact(&refs_bin[..refs_bin.len() - 1]).is_none());
+        let mut refs_extra = refs_bin.clone();
+        refs_extra.push(0);
+        assert!(decode_msg_compact(&refs_extra).is_none());
+
+        // 3. MergeSnapshot (0x0D, 21B/item) & MergeOp (0x0E, 34B) roundtrip & bounds.
+        let merges = vec![
+            (0usize, 0u32, 0u32, 2u32, 3u32, true),
+            (1, 10, 5, 10, 8, false),
+        ];
+        let merge_snap_bin = encode_merge_snapshot_compact(&merges);
+        assert_eq!(merge_snap_bin[0], COMPACT_TAG_MERGE_SNAPSHOT);
+        assert_eq!(merge_snap_bin.len(), 5 + merges.len() * 21);
+        match decode_msg_compact(&merge_snap_bin) {
+            Some(Msg::MergeSnapshot { items }) => assert_eq!(items, merges),
+            other => panic!("expected MergeSnapshot, got {other:?}"),
+        }
+        let merge_snap_msg = Msg::MergeSnapshot { items: merges };
+        assert!(merge_snap_msg.is_within_limits());
+        assert!(merge_snap_msg.validate_guest_write(10).is_err());
+        // Inverted rect rejected by is_within_limits.
+        assert!(!Msg::MergeSnapshot { items: vec![(0, 5, 0, 3, 2, true)] }.is_within_limits());
+        // Corrupt boolean byte rejected by decoder.
+        let mut bad_merge_snap = merge_snap_bin.clone();
+        bad_merge_snap[5 + 20] = 9;
+        assert!(decode_msg_compact(&bad_merge_snap).is_none());
+
+        // MergeOp: Gen 8 uses 0x0E (34B), Gen 7 encode_msg_compact stays COMPACT_TAG_JSON!
+        let merge_op = Msg::MergeOp {
+            site: 4,
+            sheet: 2,
+            ts: 999,
+            r1: 1,
+            c1: 2,
+            r2: 5,
+            c2: 6,
+            on: true,
+        };
+        let merge_v8 = encode_msg_compact_v8(&merge_op);
+        assert_eq!(merge_v8[0], COMPACT_TAG_MERGE_OP);
+        assert_eq!(merge_v8.len(), 34);
+        assert_eq!(merge_v8, encode_merge_op_compact(4, 2, 999, 1, 2, 5, 6, true));
+        match decode_msg_compact(&merge_v8) {
+            Some(Msg::MergeOp { site: 4, sheet: 2, ts: 999, r1: 1, c1: 2, r2: 5, c2: 6, on: true }) => {}
+            other => panic!("expected MergeOp, got {other:?}"),
+        }
+        let merge_v7 = encode_msg_compact(&merge_op);
+        assert_eq!(merge_v7[0], COMPACT_TAG_JSON);
+        assert!(decode_msg_compact(&merge_v8[..33]).is_none());
+        let mut bad_merge_op = merge_v8.clone();
+        bad_merge_op[33] = 2;
+        assert!(decode_msg_compact(&bad_merge_op).is_none());
+    }
+
+    #[test]
+    fn compact_utf16_unpaired_surrogate_v8_single_frame_and_v7_isolated_split_no_batch_downgrade() {
+        let unpaired_units = vec![0x0041u16, 0xD800, 0x0042, 0xDC00, 0x4E2D];
+        let unpaired_text = crate::model::CellText::from_utf16(unpaired_units.clone());
+        assert_eq!(unpaired_text.unpaired_units(), Some(unpaired_units.as_slice()));
+
+        let make_num = |row: u32, ts: u64| Op {
+            sheet: 0,
+            row,
+            col: 1,
+            value: ValueWire::Number(row as f64),
+            formula: None,
+            ts,
+            site: 1,
+        };
+        let make_utf16 = |row: u32, ts: u64, with_formula: bool| Op {
+            sheet: 0,
+            row,
+            col: 1,
+            value: ValueWire::Text(unpaired_text.clone()),
+            formula: with_formula.then(|| Arc::from("=MID(\"😀\",1,1)")),
+            ts,
+            site: 1,
+        };
+
+        // Build a 100-op batch with 1 unpaired UTF-16 op in the middle (index 40) and 1 at the end (index 99).
+        let mut ops_owned = Vec::with_capacity(100);
+        for i in 0..100u32 {
+            if i == 40 {
+                ops_owned.push(make_utf16(i, 100 + i as u64, true));
+            } else if i == 99 {
+                ops_owned.push(make_utf16(i, 100 + i as u64, false));
+            } else {
+                ops_owned.push(make_num(i, 100 + i as u64));
+            }
+        }
+        let op_refs: Vec<&Op> = ops_owned.iter().collect();
+        let arc_ops: Vec<Arc<Op>> = ops_owned.iter().cloned().map(Arc::new).collect();
+
+        // 1. Gen 8 (allow_utf16_tag = true): SnapshotChunk emits ONE single compact binary frame!
+        let v8_chunk_frames = encode_snapshot_chunk_ref_compact_frames(&op_refs, true, true);
+        assert_eq!(v8_chunk_frames.len(), 1);
+        assert_eq!(v8_chunk_frames[0][0], COMPACT_TAG_SNAPSHOT_CHUNK);
+        match decode_msg_compact(&v8_chunk_frames[0]) {
+            Some(Msg::SnapshotChunk { ops, last }) => {
+                assert!(last);
+                assert_eq!(ops, ops_owned);
+                assert_eq!(
+                    match &ops[40].value {
+                        ValueWire::Text(t) => t.unpaired_units(),
+                        _ => None,
+                    },
+                    Some(unpaired_units.as_slice())
+                );
+                assert_eq!(ops[40].formula.as_deref(), Some("=MID(\"😀\",1,1)"));
+            }
+            other => panic!("expected v8 SnapshotChunk, got {other:?}"),
+        }
+
+        // 2. Gen 7 (allow_utf16_tag = false): splits into 4 runs [0..40 bin, 40..41 json, 41..99 bin, 99..100 json],
+        //    preserving last=true ONLY on the final frame and NEVER downgrading normal ops to JSON!
+        let v7_chunk_frames = encode_snapshot_chunk_ref_compact_frames(&op_refs, true, false);
+        assert_eq!(v7_chunk_frames.len(), 4);
+        assert_eq!(v7_chunk_frames[0][0], COMPACT_TAG_SNAPSHOT_CHUNK);
+        assert_eq!(v7_chunk_frames[1][0], COMPACT_TAG_JSON);
+        assert_eq!(v7_chunk_frames[2][0], COMPACT_TAG_SNAPSHOT_CHUNK);
+        assert_eq!(v7_chunk_frames[3][0], COMPACT_TAG_JSON);
+        let mut reassembled = Vec::new();
+        for (idx, frame) in v7_chunk_frames.iter().enumerate() {
+            match decode_msg_compact(frame) {
+                Some(Msg::SnapshotChunk { ops, last }) => {
+                    assert_eq!(last, idx + 1 == v7_chunk_frames.len());
+                    reassembled.extend(ops);
+                }
+                other => panic!("expected SnapshotChunk at frame {idx}, got {other:?}"),
+            }
+        }
+        assert_eq!(reassembled, ops_owned);
+
+        // Empty snapshot chunk still emits 1 frame preserving `last`.
+        let empty_v7 = encode_snapshot_chunk_ref_compact_frames(&[], true, false);
+        assert_eq!(empty_v7.len(), 1);
+        assert!(matches!(
+            decode_msg_compact(&empty_v7[0]),
+            Some(Msg::SnapshotChunk { ref ops, last: true }) if ops.is_empty()
+        ));
+
+        // 3. Snapshot ref frames: v8 single Snapshot frame vs v7 [SnapshotChunk(last=false)..., Snapshot].
+        let v8_snap = encode_snapshot_ref_compact_frames(&op_refs, true);
+        assert_eq!(v8_snap.len(), 1);
+        assert_eq!(v8_snap[0][0], COMPACT_TAG_SNAPSHOT);
+        assert!(matches!(
+            decode_msg_compact(&v8_snap[0]),
+            Some(Msg::Snapshot { ref ops }) if ops == &ops_owned
+        ));
+
+        let v7_snap = encode_snapshot_ref_compact_frames(&op_refs, false);
+        assert_eq!(v7_snap.len(), 4);
+        assert_eq!(v7_snap[0][0], COMPACT_TAG_SNAPSHOT_CHUNK);
+        assert_eq!(v7_snap[1][0], COMPACT_TAG_JSON);
+        assert_eq!(v7_snap[2][0], COMPACT_TAG_SNAPSHOT_CHUNK);
+        assert_eq!(v7_snap[3][0], COMPACT_TAG_JSON);
+        let mut snap_reassembled = Vec::new();
+        for (idx, frame) in v7_snap.iter().enumerate() {
+            match decode_msg_compact(frame) {
+                Some(Msg::SnapshotChunk { ops, last }) => {
+                    assert!(!last && idx + 1 < v7_snap.len());
+                    snap_reassembled.extend(ops);
+                }
+                Some(Msg::Snapshot { ops }) => {
+                    assert_eq!(idx + 1, v7_snap.len());
+                    snap_reassembled.extend(ops);
+                }
+                other => panic!("unexpected frame at {idx}: {other:?}"),
+            }
+        }
+        assert_eq!(snap_reassembled, ops_owned);
+
+        // 4. Arc<Op> frames: v8 single Ops frame vs v7 split without batch downgrade.
+        assert!(encode_arc_ops_compact_frames(&[], true).is_empty());
+        let v8_arc = encode_arc_ops_compact_frames(&arc_ops, true);
+        assert_eq!(v8_arc.len(), 1);
+        assert_eq!(v8_arc[0][0], COMPACT_TAG_OPS);
+        assert!(matches!(
+            decode_msg_compact(&v8_arc[0]),
+            Some(Msg::Ops { ref ops }) if ops == &ops_owned
+        ));
+
+        let v7_arc = encode_arc_ops_compact_frames(&arc_ops, false);
+        assert_eq!(v7_arc.len(), 4);
+        assert_eq!(v7_arc[0][0], COMPACT_TAG_OPS);
+        assert_eq!(v7_arc[1][0], COMPACT_TAG_JSON);
+        assert_eq!(v7_arc[2][0], COMPACT_TAG_OPS);
+        assert_eq!(v7_arc[3][0], COMPACT_TAG_JSON);
+        let mut arc_reassembled = Vec::new();
+        for frame in &v7_arc {
+            match decode_msg_compact(frame) {
+                Some(Msg::Op(op)) => arc_reassembled.push(op),
+                Some(Msg::Ops { ops }) => arc_reassembled.extend(ops),
+                other => panic!("unexpected arc frame: {other:?}"),
+            }
+        }
+        assert_eq!(arc_reassembled, ops_owned);
+
+        // 5. Decoder bounds check on value_tag = 6 (unit_len > MAX_COMPACT_TEXT_BYTES / 2 or truncated).
+        let single_utf16 = encode_msg_compact_v8(&Msg::Op(make_utf16(1, 2, false)));
+        assert_eq!(single_utf16[0], COMPACT_TAG_OP);
+        let mut bad_unit_len = single_utf16.clone();
+        // Offset of unit_len: 1 (tag) + 4 (sheet) + 4 (row) + 4 (col) + 8 (ts) + 4 (site) + 1 (val_tag=6) = 26
+        let too_many_units = (MAX_COMPACT_TEXT_BYTES / 2 + 1) as u32;
+        bad_unit_len[26..30].copy_from_slice(&too_many_units.to_le_bytes());
+        assert!(decode_msg_compact(&bad_unit_len).is_none());
+        assert!(decode_msg_compact(&single_utf16[..single_utf16.len() - 1]).is_none());
     }
 }

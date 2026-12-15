@@ -3474,6 +3474,7 @@ fn phase7_f2_new_guest_against_legacy_host_gates_axis_permute_and_handles_v0_sna
                 index: 0,
                 last: true,
                 data: hex::encode(&v0_bytes),
+                raw_data: Vec::new(),
             })
             .unwrap(),
         );
@@ -5598,7 +5599,7 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
         jh.join().unwrap()
     };
 
-    // 1. Retired Gen 5 peer is denied immediately at handshake.
+    // 1. Retired Gen 6 peer is denied immediately at handshake.
     let retired_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED.saturating_sub(1);
     let jh_retired = spawn_handshake(30, retired_gen, true);
     let (_, _, retired_denial) = wait_handshake(&mut host, &mut guest4, jh_retired);
@@ -5614,18 +5615,18 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
         "expected upgrade guidance for Gen {retired_gen} peer: {retired_denial}"
     );
 
-    // 2. A Gen 6 peer without table_filter_sync keeps SheetTab and CanvasObjects available.
+    // 2. A Gen 7 peer without table_filter_sync keeps SheetTab and CanvasObjects available.
     let jh = spawn_handshake(
         3,
         sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
         false,
     );
     let (limited_stream, _limited_sess, welcome) = wait_handshake(&mut host, &mut guest4, jh);
-    assert_eq!(welcome["t"], "Welcome", "limited Gen 6 peer should be admitted: {welcome}");
+    assert_eq!(welcome["t"], "Welcome", "limited Gen 7 peer should be admitted: {welcome}");
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         6000,
-        "host sees limited Gen 6 peer join and disables sheet-filter sync while keeping sheet-tab and canvas-object tx",
+        "host sees limited Gen 7 peer join and disables sheet-filter sync while keeping sheet-tab and canvas-object tx",
         |p| {
             p[0].net.as_ref().unwrap().supports_sheet_tab_tx()
                 && p[0].net.as_ref().unwrap().supports_canvas_object_tx()
@@ -5633,16 +5634,16 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
         },
     );
 
-    // SheetTab tx still commits while the limited Gen 6 peer is online.
+    // SheetTab tx still commits while the limited Gen 7 peer is online.
     host.add_sheet();
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         8000,
-        "SheetTab add_sheet commits with limited Gen 6 peer online",
+        "SheetTab add_sheet commits with limited Gen 7 peer online",
         |p| p.iter().all(|a| a.wb.sheets.len() == 2),
     );
 
-    // A guest requesting a SheetFilter while limited Gen 6 peer is online is corrected back by host.
+    // A guest requesting a SheetFilter while limited Gen 7 peer is online is corrected back by host.
     host.switch_sheet_view(0);
     guest4.switch_sheet_view(0);
     for (r, txt) in [(0, "Cat"), (1, "A"), (2, "B")] {
@@ -5659,17 +5660,17 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         6000,
-        "guest sheet-filter rejected with correction while limited Gen 6 peer is online",
+        "guest sheet-filter rejected with correction while limited Gen 7 peer is online",
         |p| p[1].wb.sheet(0).filter.is_none() && p[1].status.contains("已恢复主持人"),
     );
     assert!(host.wb.sheet(0).filter.is_none());
 
-    // 3. limited Gen 6 peer leaves -> SheetFilter sync becomes enabled -> host enables AutoFilter cleanly.
+    // 3. limited Gen 7 peer leaves -> SheetFilter sync becomes enabled -> host enables AutoFilter cleanly.
     drop(limited_stream);
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         6000,
-        "host re-enables sheet-filter sync after limited Gen 6 peer leaves",
+        "host re-enables sheet-filter sync after limited Gen 7 peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_sheet_filter_sync(),
     );
     host.sel = (0, 0);
@@ -5678,11 +5679,11 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
     poll_peers_until(
         &mut [&mut host, &mut guest4],
         8000,
-        "host sheet-filter commits after limited Gen 6 peer leaves",
+        "host sheet-filter commits after limited Gen 7 peer leaves",
         |p| p.iter().all(|a| a.wb.sheet(0).filter.is_some()),
     );
 
-    // 4. A limited Gen 6 peer attempting to rejoin AFTER SheetFilter sync committed is denied with upgrade message.
+    // 4. A limited Gen 7 peer attempting to rejoin AFTER SheetFilter sync committed is denied with upgrade message.
     let jh2 = spawn_handshake(
         4,
         sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
@@ -5693,7 +5694,7 @@ fn collab_sheet_tab_gen4_gen3_interop_gates_legacy_peers_and_guides_upgrade() {
     let reason = refusal["reason"].as_str().unwrap_or("");
     assert!(
         reason.contains("工作表筛选同步") && reason.contains("升级客户端"),
-        "unexpected limited Gen 6 rejoin denial reason: {reason}"
+        "unexpected limited Gen 7 rejoin denial reason: {reason}"
     );
 
     guest4.leave_session();

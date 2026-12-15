@@ -110,6 +110,16 @@ pub(super) struct ShiftJournal {
     used_subtotal_tx: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
+    #[cfg(test)]
+    room_tx_json_serializations: u64,
+    #[cfg(test)]
+    pivot_sync_json_serializations: u64,
+    #[cfg(test)]
+    pivot_sync_length_checks: u64,
+    #[cfg(test)]
+    cell_shift_json_serializations: u64,
+    #[cfg(test)]
+    preencoded_room_deliveries: u64,
 }
 
 impl ShiftJournal {
@@ -236,9 +246,31 @@ pub(super) struct OverlayCacheKey {
     pub(super) coord_ack_seq: u64,
 }
 
+struct EncodedOverlayParts {
+    compact_v8: Arc<[Arc<sheetcore::wire::PreparedPayload>]>,
+    legacy_hex: Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>>,
+}
+
 enum PreparedOverlayBody {
     Pending(Box<CellShiftOverlay>),
-    Encoded(Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>>),
+    Encoded(Option<EncodedOverlayParts>),
+}
+
+fn encode_legacy_overlay_part(
+    seq: u64,
+    index: u32,
+    last: bool,
+    raw_chunk: &[u8],
+) -> Option<Arc<sheetcore::wire::PreparedPayload>> {
+    let msg = Msg::CellShiftOverlayPart {
+        seq,
+        index,
+        last,
+        data: hex::encode(raw_chunk),
+        raw_data: Vec::new(),
+    };
+    let line = serde_json::to_string(&msg).ok()?;
+    Some(sheetcore::wire::prepare_payload(&line, true))
 }
 
 pub(super) struct PreparedOverlayIntro {
@@ -248,6 +280,8 @@ pub(super) struct PreparedOverlayIntro {
     body: Mutex<PreparedOverlayBody>,
     #[cfg(test)]
     encode_calls: AtomicU64,
+    #[cfg(test)]
+    legacy_encode_calls: AtomicU64,
 }
 
 impl PreparedOverlayIntro {
@@ -261,13 +295,49 @@ impl PreparedOverlayIntro {
             body: Mutex::new(PreparedOverlayBody::Pending(Box::new(overlay))),
             #[cfg(test)]
             encode_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            legacy_encode_calls: AtomicU64::new(0),
         }
     }
 
-    pub(super) fn encoded_parts(&self) -> Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>> {
+    pub(super) fn encoded_parts(
+        &self,
+        use_compact_v8: bool,
+    ) -> Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>> {
         let mut guard = lock_unpoison(&self.body);
-        if let PreparedOverlayBody::Encoded(parts) = &*guard {
-            return parts.clone();
+        if let PreparedOverlayBody::Encoded(parts_opt) = &mut *guard {
+            let parts = parts_opt.as_mut()?;
+            if use_compact_v8 {
+                return Some(Arc::clone(&parts.compact_v8));
+            }
+            if let Some(legacy) = &parts.legacy_hex {
+                return Some(Arc::clone(legacy));
+            }
+            #[cfg(test)]
+            self.legacy_encode_calls.fetch_add(1, Ordering::AcqRel);
+            let mut legacy_frames = Vec::with_capacity(parts.compact_v8.len());
+            let mut total_raw_bytes = 0usize;
+            for frame in parts.compact_v8.iter() {
+                let raw_compact = frame.decode_compact_bytes()?;
+                let Msg::CellShiftOverlayPart {
+                    seq,
+                    index,
+                    last,
+                    raw_data,
+                    ..
+                } = sheetcore::sync::decode_msg_compact(&raw_compact)?
+                else {
+                    return None;
+                };
+                total_raw_bytes = total_raw_bytes.saturating_add(raw_data.len());
+                legacy_frames.push(encode_legacy_overlay_part(seq, index, last, &raw_data)?);
+            }
+            if total_raw_bytes >= 256 * 1024 {
+                crate::recalc_sched::collect_current_thread_heap();
+            }
+            let legacy = Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from(legacy_frames);
+            parts.legacy_hex = Some(Arc::clone(&legacy));
+            return Some(legacy);
         }
         let prev = std::mem::replace(&mut *guard, PreparedOverlayBody::Encoded(None));
         let PreparedOverlayBody::Pending(overlay) = prev else {
@@ -278,36 +348,69 @@ impl PreparedOverlayIntro {
         let encoded = (|| {
             let bytes = serde_json::to_vec(&*overlay).ok()?;
             let byte_len = bytes.len();
-            let chunks = bytes.chunks(512 * 1024);
+            let chunks = bytes.chunks(sheetcore::sync::MAX_COMPACT_OVERLAY_PART_BYTES);
             let parts = chunks.len();
             if parts > 4096 {
                 return None;
             }
-            let mut frames = Vec::with_capacity(parts);
+            let mut compact_frames = Vec::with_capacity(parts);
+            let mut legacy_frames = (!use_compact_v8).then(|| Vec::with_capacity(parts));
+            #[cfg(test)]
+            if !use_compact_v8 {
+                self.legacy_encode_calls.fetch_add(1, Ordering::AcqRel);
+            }
             for (n, buf) in chunks.enumerate() {
-                let msg = Msg::CellShiftOverlayPart {
-                    seq: self.key.coord_ack_seq,
-                    index: n as u32,
-                    last: n + 1 == parts,
-                    data: hex::encode(buf),
-                };
-                let line = serde_json::to_string(&msg).ok()?;
-                frames.push(sheetcore::wire::prepare_payload(&line, true));
+                let index = n as u32;
+                let last = n + 1 == parts;
+                let raw_compact = sheetcore::sync::encode_overlay_part_compact(
+                    self.key.coord_ack_seq,
+                    index,
+                    last,
+                    buf,
+                );
+                compact_frames.push(sheetcore::wire::prepare_compact_payload_with_codec(
+                    raw_compact,
+                    sheetcore::wire::WireCompression::Lz4,
+                ));
+                if let Some(legacy) = legacy_frames.as_mut() {
+                    legacy.push(encode_legacy_overlay_part(
+                        self.key.coord_ack_seq,
+                        index,
+                        last,
+                        buf,
+                    )?);
+                }
             }
             drop(bytes);
             drop(overlay);
             if byte_len >= 256 * 1024 {
                 crate::recalc_sched::collect_current_thread_heap();
             }
-            Some(Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from(frames))
+            Some(EncodedOverlayParts {
+                compact_v8: Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from(compact_frames),
+                legacy_hex: legacy_frames
+                    .map(Arc::<[Arc<sheetcore::wire::PreparedPayload>]>::from),
+            })
         })();
-        *guard = PreparedOverlayBody::Encoded(encoded.clone());
-        encoded
+        let result = encoded.as_ref().and_then(|parts| {
+            if use_compact_v8 {
+                Some(Arc::clone(&parts.compact_v8))
+            } else {
+                parts.legacy_hex.as_ref().map(Arc::clone)
+            }
+        });
+        *guard = PreparedOverlayBody::Encoded(encoded);
+        result
     }
 
     #[cfg(test)]
     pub(super) fn encode_calls(&self) -> u64 {
         self.encode_calls.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn legacy_encode_calls(&self) -> u64 {
+        self.legacy_encode_calls.load(Ordering::Acquire)
     }
 }
 
@@ -1014,6 +1117,71 @@ impl std::io::Write for BoundedBufWriter {
     }
 }
 
+/// Zero-allocation byte-counting writer that aborts as soon as serialized JSON exceeds `limit`.
+struct BoundedCountWriter {
+    written: usize,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl BoundedCountWriter {
+    #[inline]
+    fn new(limit: usize) -> Self {
+        Self {
+            written: 0,
+            limit,
+            overflowed: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedCountWriter {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(data.len());
+        if next > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "wire json limit exceeded",
+            ));
+        }
+        self.written = next;
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_bounded_json_len<T: serde::Serialize>(
+    value: &T,
+    limit: usize,
+    too_large_msg: &'static str,
+) -> Result<usize, String> {
+    let mut writer = BoundedCountWriter::new(limit);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(writer.written),
+        Err(_) if writer.overflowed => Err(too_large_msg.into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn serialize_bounded_json<T: serde::Serialize>(
+    value: &T,
+    limit: usize,
+    too_large_msg: &'static str,
+) -> Result<String, String> {
+    let mut writer = BoundedBufWriter::new(limit);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => String::from_utf8(writer.out).map_err(|e| e.to_string()),
+        Err(_) if writer.overflowed => Err(too_large_msg.into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn fingerprint_bounded_json<T: serde::Serialize>(
     value: &T,
     limit: usize,
@@ -1101,8 +1269,108 @@ pub(super) fn encode_room_tx_committed_line(
     line
 }
 
+/// Encode `Msg::CellShiftRequest` JSON directly in one pass while enforcing `patch_len <= limit`.
+fn encode_cell_shift_request_line_bounded(
+    site: u32,
+    id: u64,
+    phase: CellShiftPhase,
+    revision: usize,
+    patch: &CellShiftPatch,
+    limit: usize,
+) -> Result<String, String> {
+    use std::io::Write as _;
+    let mut prefix = Vec::with_capacity(128);
+    let _ = write!(
+        prefix,
+        r#"{{"t":"CellShiftRequest","site":{site},"id":{id},"phase":"{}","revision":{revision},"patch":"#,
+        phase_wire_str(phase)
+    );
+    let mut writer = BoundedBufWriter::with_prefix(prefix, limit);
+    match serde_json::to_writer(&mut writer, patch) {
+        Ok(()) => {
+            writer.out.push(b'}');
+            String::from_utf8(writer.out).map_err(|e| e.to_string())
+        }
+        Err(_) if writer.overflowed => Err("局部插删操作超过协作单条消息上限".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Wrap pre-serialized `CellShiftPatch` JSON into the exact `Msg::CellShiftCommitted` wire line.
+pub(super) fn encode_cell_shift_committed_line(
+    site: u32,
+    id: u64,
+    phase: CellShiftPhase,
+    first_ts: u64,
+    seq: u64,
+    patch_json: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let mut line = String::with_capacity(patch_json.len().saturating_add(160));
+    let _ = write!(
+        line,
+        r#"{{"t":"CellShiftCommitted","site":{site},"id":{id},"phase":"{}","first_ts":{first_ts},"seq":{seq},"patch":"#,
+        phase_wire_str(phase)
+    );
+    line.push_str(patch_json);
+    line.push('}');
+    line
+}
+
+/// Encode `Msg::PivotSyncRequest` JSON directly in one pass while enforcing `patch_len <= limit`.
+fn encode_pivot_sync_request_line_bounded(
+    site: u32,
+    id: u64,
+    revision: usize,
+    patch: &sheetcore::pivot_sync::PivotSyncPatch,
+    limit: usize,
+) -> Result<String, String> {
+    use std::io::Write as _;
+    let mut prefix = Vec::with_capacity(128);
+    let _ = write!(
+        prefix,
+        r#"{{"t":"PivotSyncRequest","site":{site},"id":{id},"revision":{revision},"patch":"#
+    );
+    let mut writer = BoundedBufWriter::with_prefix(prefix, limit);
+    match serde_json::to_writer(&mut writer, patch) {
+        Ok(()) => {
+            writer.out.push(b'}');
+            String::from_utf8(writer.out).map_err(|e| e.to_string())
+        }
+        Err(_) if writer.overflowed => Err("透视表同步操作超过单条消息上限".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Wrap pre-serialized `PivotSyncPatch` JSON into the exact `Msg::PivotSyncCommitted` wire line.
+pub(super) fn encode_pivot_sync_committed_line(
+    site: u32,
+    id: u64,
+    first_ts: u64,
+    seq: u64,
+    patch_json: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let mut line = String::with_capacity(patch_json.len().saturating_add(160));
+    let _ = write!(
+        line,
+        r#"{{"t":"PivotSyncCommitted","site":{site},"id":{id},"first_ts":{first_ts},"seq":{seq},"patch":"#
+    );
+    line.push_str(patch_json);
+    line.push('}');
+    line
+}
+
 fn fingerprint(patch: &CellShiftPatch) -> Result<[u8; 32], String> {
     fingerprint_bounded_json(
+        patch,
+        MAX_PLAIN_LINE - 1024,
+        "局部插删操作超过协作单条消息上限",
+    )
+}
+
+fn serialize_and_hash_cell_shift(patch: &CellShiftPatch) -> Result<(String, [u8; 32]), String> {
+    serialize_and_hash_bounded_json(
         patch,
         MAX_PLAIN_LINE - 1024,
         "局部插删操作超过协作单条消息上限",
@@ -1169,8 +1437,35 @@ fn conditional_paste_wire_identical(
     })
 }
 
-fn fingerprint_pivot_sync(patch: &sheetcore::pivot_sync::PivotSyncPatch) -> Result<[u8; 32], String> {
-    fingerprint_bounded_json(
+/// Returns `true` only when `a` and `b` are guaranteed to produce bit-for-bit identical
+/// `serde_json` wire bytes (including signed-zero cell numbers and style sizes), allowing a
+/// no-op `CellShiftPatch::canonical_forward` clone to reuse the pre-serialized JSON & digest.
+fn cell_shift_wire_identical(a: &CellShiftPatch, b: &CellShiftPatch) -> bool {
+    if a != b {
+        return false;
+    }
+    a.cells.iter().zip(b.cells.iter()).all(|(ca, cb)| {
+        value_wire_bit_eq(&ca.before.value, &cb.before.value)
+            && value_wire_bit_eq(&ca.after.value, &cb.after.value)
+            && opt_style_bit_eq(ca.before_style.as_ref(), cb.before_style.as_ref())
+            && opt_style_bit_eq(ca.after_style.as_ref(), cb.after_style.as_ref())
+    })
+}
+
+fn check_pivot_sync_wire_len(
+    patch: &sheetcore::pivot_sync::PivotSyncPatch,
+) -> Result<usize, String> {
+    check_bounded_json_len(
+        patch,
+        MAX_PLAIN_LINE - 1024,
+        "透视表同步操作超过单条消息上限",
+    )
+}
+
+fn serialize_pivot_sync_bounded(
+    patch: &sheetcore::pivot_sync::PivotSyncPatch,
+) -> Result<String, String> {
+    serialize_bounded_json(
         patch,
         MAX_PLAIN_LINE - 1024,
         "透视表同步操作超过单条消息上限",
@@ -1783,11 +2078,11 @@ impl CellShiftHost {
         patch: Arc<CellShiftPatch>,
         conn: Option<u64>,
     ) -> Result<(), String> {
-        self.validate_and_commit_with_digest(site, id, phase, revision, patch, conn, None)
+        self.validate_and_commit_cached(site, id, phase, revision, patch, conn, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn validate_and_commit_with_digest(
+    fn validate_and_commit_cached(
         &self,
         site: u32,
         id: u64,
@@ -1795,14 +2090,26 @@ impl CellShiftHost {
         revision: usize,
         patch: Arc<CellShiftPatch>,
         conn: Option<u64>,
-        precomputed_digest: Option<[u8; 32]>,
+        precomputed: Option<([u8; 32], Option<String>)>,
     ) -> Result<(), String> {
-        if id == 0 || !patch.wire_valid() {
+        if id == 0 || (precomputed.is_none() && !patch.wire_valid()) {
             return Err("无效的单元格移动操作".into());
         }
-        let digest = match precomputed_digest {
-            Some(d) => d,
-            None => fingerprint(&patch)?,
+        let (digest, precomputed_json) = match precomputed {
+            Some((d, json)) => (d, json),
+            None => {
+                let has_peers = !lock_unpoison(&self.roster).peers.is_empty();
+                if has_peers {
+                    let (json, d) = serialize_and_hash_cell_shift(&patch)?;
+                    #[cfg(test)]
+                    {
+                        lock_unpoison(&self.transactions).cell_shift_json_serializations += 1;
+                    }
+                    (d, Some(json))
+                } else {
+                    (fingerprint(&patch)?, None)
+                }
+            }
         };
         let (tx, rx) = channel();
         let observed = {
@@ -1843,12 +2150,26 @@ impl CellShiftHost {
         let canonical = rx
             .recv_timeout(Duration::from_secs(12))
             .map_err(|_| "宿主未能及时核对工作簿，请重试".to_string())??;
-        let canonical_digest = if Arc::ptr_eq(&canonical, &patch) {
-            digest
+        let same_as_request = Arc::ptr_eq(&canonical, &patch)
+            || cell_shift_wire_identical(&canonical, &patch);
+        let canonical = if same_as_request { patch } else { canonical };
+        let (canonical_digest, canonical_json) = if same_as_request {
+            (digest, precomputed_json)
         } else {
-            fingerprint(&canonical)?
+            drop(precomputed_json);
+            let has_peers = !lock_unpoison(&self.roster).peers.is_empty();
+            if has_peers {
+                let (json, d) = serialize_and_hash_cell_shift(&canonical)?;
+                #[cfg(test)]
+                {
+                    lock_unpoison(&self.transactions).cell_shift_json_serializations += 1;
+                }
+                (d, Some(json))
+            } else {
+                (fingerprint(&canonical)?, None)
+            }
         };
-        if !canonical.wire_valid()
+        if (!same_as_request && !canonical.wire_valid())
             || (phase != CellShiftPhase::Forward && canonical_digest != digest)
         {
             return Err("宿主历史与操作不匹配".into());
@@ -1940,17 +2261,32 @@ impl CellShiftHost {
             },
             std::time::Instant::now(),
         );
+        #[cfg(test)]
+        if canonical_json.is_some() {
+            journal.preencoded_room_deliveries += 1;
+        }
         drop(journal);
         drop(wm);
-        let msg = Msg::CellShiftCommitted {
-            site,
-            id,
-            phase,
-            first_ts,
-            seq,
-            patch: canonical.clone(),
+        let room_change = if let Some(patch_json) = canonical_json {
+            RoomChange::PreEncodedLine(encode_cell_shift_committed_line(
+                site,
+                id,
+                phase,
+                first_ts,
+                seq,
+                &patch_json,
+            ))
+        } else {
+            RoomChange::Message(Msg::CellShiftCommitted {
+                site,
+                id,
+                phase,
+                first_ts,
+                seq,
+                patch: canonical.clone(),
+            })
         };
-        queue_room_change(&self.cmd, &self.roster, None, RoomChange::Message(msg));
+        queue_room_change(&self.cmd, &self.roster, None, room_change);
         let _ = self.events.send(NetEvent::CellShiftCommitted {
             site,
             id,
@@ -2062,7 +2398,19 @@ impl CellShiftHost {
         );
         let (digest, precomputed_json) = match precomputed {
             Some((d, json)) => (d, json),
-            None => (fingerprint_room_tx(&patch)?, None),
+            None => {
+                let has_peers = !lock_unpoison(&self.roster).peers.is_empty();
+                if has_peers {
+                    let (json, d) = serialize_and_hash_room_tx(&patch)?;
+                    #[cfg(test)]
+                    {
+                        lock_unpoison(&self.transactions).room_tx_json_serializations += 1;
+                    }
+                    (d, Some(json))
+                } else {
+                    (fingerprint_room_tx(&patch)?, None)
+                }
+            }
         };
         let (tx, rx) = channel();
         let observed = {
@@ -2109,6 +2457,9 @@ impl CellShiftHost {
                 (RoomTxPatch::ConditionalPaste(a), RoomTxPatch::ConditionalPaste(b)) => {
                     conditional_paste_wire_identical(a, b)
                 }
+                (RoomTxPatch::DefinedNames(a), RoomTxPatch::DefinedNames(b)) => a == b,
+                (RoomTxPatch::AxisPermute(a), RoomTxPatch::AxisPermute(b)) => a == b,
+                (RoomTxPatch::DeleteRowIntervals(a), RoomTxPatch::DeleteRowIntervals(b)) => a == b,
                 _ => false,
             };
         let canonical = if same_as_request { patch } else { canonical };
@@ -2119,6 +2470,10 @@ impl CellShiftHost {
             let has_peers = !lock_unpoison(&self.roster).peers.is_empty();
             if has_peers {
                 let (json, d) = serialize_and_hash_room_tx(&canonical)?;
+                #[cfg(test)]
+                {
+                    lock_unpoison(&self.transactions).room_tx_json_serializations += 1;
+                }
                 (d, Some(json))
             } else {
                 (fingerprint_room_tx(&canonical)?, None)
@@ -2416,6 +2771,10 @@ impl CellShiftHost {
             },
             std::time::Instant::now(),
         );
+        #[cfg(test)]
+        if canonical_json.is_some() {
+            journal.preencoded_room_deliveries += 1;
+        }
         drop(journal);
         drop(wm);
         let room_change = if let Some(patch_json) = canonical_json {
@@ -3176,24 +3535,42 @@ impl CellShiftHost {
         seq
     }
 
-    fn broadcast_pivot_sync_to_peers(
+    fn has_pivot_sync_peers(&self) -> bool {
+        let roster = lock_unpoison(&self.roster);
+        roster.peers.iter().any(|(&peer_site, &(conn_id, ..))| {
+            roster.peer_has_cap(peer_site, conn_id, |c| c.pivot_sync)
+        })
+    }
+
+    fn deliver_pivot_sync_to_peers(
         &self,
         site: u32,
         id: u64,
         first_ts: u64,
         seq: u64,
         patch: &Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+        patch_json: Option<String>,
     ) {
         let (pivot_peers, legacy_peers) = lock_unpoison(&self.roster).split_pivot_sync_senders(None);
         if !pivot_peers.is_empty() {
-            let msg = Msg::PivotSyncCommitted {
-                site,
-                id,
-                first_ts,
-                seq,
-                patch: patch.clone(),
+            let change = if let Some(json) = patch_json {
+                #[cfg(test)]
+                {
+                    lock_unpoison(&self.transactions).preencoded_room_deliveries += 1;
+                }
+                RoomChange::PreEncodedLine(encode_pivot_sync_committed_line(
+                    site, id, first_ts, seq, &json,
+                ))
+            } else {
+                RoomChange::Message(Msg::PivotSyncCommitted {
+                    site,
+                    id,
+                    first_ts,
+                    seq,
+                    patch: patch.clone(),
+                })
             };
-            let _ = self.cmd.send(Cmd::Deliver(pivot_peers, RoomChange::Message(msg)));
+            let _ = self.cmd.send(Cmd::Deliver(pivot_peers, change));
         }
         if !legacy_peers.is_empty() && !patch.changes_sheets() {
             // Graceful degradation for legacy `!pivot_sync` guests: deliver rendered cells, styles, and widths.
@@ -3258,7 +3635,21 @@ impl CellShiftHost {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的透视表同步操作".into());
         }
-        fingerprint_pivot_sync(&patch)?;
+        let patch_json = if self.has_pivot_sync_peers() {
+            let json = serialize_pivot_sync_bounded(&patch)?;
+            #[cfg(test)]
+            {
+                lock_unpoison(&self.transactions).pivot_sync_json_serializations += 1;
+            }
+            Some(json)
+        } else {
+            check_pivot_sync_wire_len(&patch)?;
+            #[cfg(test)]
+            {
+                lock_unpoison(&self.transactions).pivot_sync_length_checks += 1;
+            }
+            None
+        };
         let _order = lock_unpoison(&self.order);
         let revision = lock_unpoison(&self.structs).len();
         let mut wm = lock_unpoison(&self.wm);
@@ -3289,7 +3680,7 @@ impl CellShiftHost {
             self.store_seeded_overlay(wm.overlay_rev, wm.save_gen, wm.current_overlay_tag(), ov);
         }
         drop(wm);
-        self.broadcast_pivot_sync_to_peers(site, id, first_ts, seq, &patch);
+        self.deliver_pivot_sync_to_peers(site, id, first_ts, seq, &patch, patch_json);
         if let Some(ts) = accepted_ts {
             emit_room_watermark_ack(&self.cmd, &self.roster, seq, revision, site, ts);
         } else {
@@ -3310,7 +3701,21 @@ impl CellShiftHost {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的透视表同步操作".into());
         }
-        fingerprint_pivot_sync(&patch)?;
+        let pre_patch_json = if self.has_pivot_sync_peers() {
+            let json = serialize_pivot_sync_bounded(&patch)?;
+            #[cfg(test)]
+            {
+                lock_unpoison(&self.transactions).pivot_sync_json_serializations += 1;
+            }
+            Some(json)
+        } else {
+            check_pivot_sync_wire_len(&patch)?;
+            #[cfg(test)]
+            {
+                lock_unpoison(&self.transactions).pivot_sync_length_checks += 1;
+            }
+            None
+        };
         let (tx, rx) = channel();
         let observed = {
             let _order = lock_unpoison(&self.order);
@@ -3339,10 +3744,30 @@ impl CellShiftHost {
         let canonical = rx
             .recv_timeout(Duration::from_secs(12))
             .map_err(|_| "宿主未能及时核对透视表，请重试".to_string())??;
-        if !canonical.wire_valid() {
+        let same_as_request = Arc::ptr_eq(&canonical, &patch);
+        if !same_as_request && !canonical.wire_valid() {
             return Err("宿主核对后的透视表操作无效".into());
         }
-        fingerprint_pivot_sync(&canonical)?;
+        let canonical_json = if same_as_request {
+            pre_patch_json
+        } else {
+            drop(pre_patch_json);
+            if self.has_pivot_sync_peers() {
+                let json = serialize_pivot_sync_bounded(&canonical)?;
+                #[cfg(test)]
+                {
+                    lock_unpoison(&self.transactions).pivot_sync_json_serializations += 1;
+                }
+                Some(json)
+            } else {
+                check_pivot_sync_wire_len(&canonical)?;
+                #[cfg(test)]
+                {
+                    lock_unpoison(&self.transactions).pivot_sync_length_checks += 1;
+                }
+                None
+            }
+        };
         let _order = lock_unpoison(&self.order);
         {
             let roster = lock_unpoison(&self.roster);
@@ -3385,7 +3810,7 @@ impl CellShiftHost {
             }
         }
         drop(wm);
-        self.broadcast_pivot_sync_to_peers(site, id, first_ts, seq, &canonical);
+        self.deliver_pivot_sync_to_peers(site, id, first_ts, seq, &canonical, canonical_json);
         let _ = self.events.send(NetEvent::PivotSyncCommitted {
             site,
             id,
@@ -3754,11 +4179,15 @@ pub(super) struct ShiftIntro {
     receipt: Option<Msg>,
 }
 impl ShiftIntro {
-    pub(super) fn send(&self, tx: &std::sync::mpsc::SyncSender<IntroFrame>) -> bool {
+    pub(super) fn send(
+        &self,
+        tx: &std::sync::mpsc::SyncSender<IntroFrame>,
+        use_compact_v8: bool,
+    ) -> bool {
         let Some(overlay) = &self.overlay else {
             return true;
         };
-        let Some(parts) = overlay.encoded_parts() else {
+        let Some(parts) = overlay.encoded_parts(use_compact_v8) else {
             return false;
         };
         for frame in parts.iter() {
@@ -3845,42 +4274,68 @@ impl Net {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的单元格移动操作".into());
         }
-        let digest = fingerprint(&patch)?;
-        if self.pending_structure.swap(true, Ordering::AcqRel) {
-            return Err("正在等待宿主确认上一项结构操作".into());
-        }
-        *lock_unpoison(&self.shift_pending) = Some((id, phase, patch.clone()));
-        let revision = self.structure_seen();
         if let Some(host) = self.shift_host.clone() {
+            if self.pending_structure.swap(true, Ordering::AcqRel) {
+                return Err("正在等待宿主确认上一项结构操作".into());
+            }
+            *lock_unpoison(&self.shift_pending) = Some((id, phase, patch.clone()));
+            let revision = self.structure_seen();
             let site = self.site;
             let pending = self.shift_pending.clone();
             spawn_collecting_thread(move || {
-                if let Err(reason) = host.validate_and_commit_with_digest(
-                    site,
-                    id,
-                    phase,
-                    revision,
-                    patch,
-                    None,
-                    Some(digest),
-                ) {
-                    reject_pending_shift(&host.events, &pending, id, phase, reason);
+                let precomputed = {
+                    let has_peers = !lock_unpoison(&host.roster).peers.is_empty();
+                    if has_peers {
+                        serialize_and_hash_cell_shift(&patch).map(|(json, digest)| {
+                            #[cfg(test)]
+                            {
+                                lock_unpoison(&host.transactions).cell_shift_json_serializations += 1;
+                            }
+                            (digest, Some(json))
+                        })
+                    } else {
+                        fingerprint(&patch).map(|digest| (digest, None))
+                    }
+                };
+                match precomputed {
+                    Ok(pre) => {
+                        if let Err(reason) = host.validate_and_commit_cached(
+                            site,
+                            id,
+                            phase,
+                            revision,
+                            patch,
+                            None,
+                            Some(pre),
+                        ) {
+                            reject_pending_shift(&host.events, &pending, id, phase, reason);
+                        }
+                    }
+                    Err(reason) => {
+                        reject_pending_shift(&host.events, &pending, id, phase, reason);
+                    }
                 }
             });
             return Ok(());
         }
-        let msg = Msg::CellShiftRequest {
-            site: self.site,
+        let revision = self.structure_seen();
+        let line = encode_cell_shift_request_line_bounded(
+            self.site,
             id,
             phase,
             revision,
-            patch,
-        };
+            &patch,
+            MAX_PLAIN_LINE - 1024,
+        )?;
+        if self.pending_structure.swap(true, Ordering::AcqRel) {
+            return Err("正在等待宿主确认上一项结构操作".into());
+        }
+        *lock_unpoison(&self.shift_pending) = Some((id, phase, patch));
         if self
             .cmd
-            .send(Cmd::GuestStructure(
+            .send(Cmd::GuestStructureLine(
                 self.connection_generation.load(Ordering::Acquire),
-                msg,
+                line,
             ))
             .is_err()
         {
@@ -3964,8 +4419,13 @@ impl Net {
                 let precomputed = {
                     let has_peers = !lock_unpoison(&host.roster).peers.is_empty();
                     if has_peers {
-                        serialize_and_hash_room_tx(&patch)
-                            .map(|(json, digest)| (digest, Some(json)))
+                        serialize_and_hash_room_tx(&patch).map(|(json, digest)| {
+                            #[cfg(test)]
+                            {
+                                lock_unpoison(&host.transactions).room_tx_json_serializations += 1;
+                            }
+                            (digest, Some(json))
+                        })
                     } else {
                         fingerprint_room_tx(&patch).map(|digest| (digest, None))
                     }
@@ -4068,19 +4528,19 @@ impl Net {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的透视表同步操作".into());
         }
-        fingerprint_pivot_sync(&patch)?;
         let revision = self.structure_seen();
-        let msg = Msg::PivotSyncRequest {
-            site: self.site,
+        let line = encode_pivot_sync_request_line_bounded(
+            self.site,
             id,
             revision,
-            patch,
-        };
+            &patch,
+            MAX_PLAIN_LINE - 1024,
+        )?;
         if self
             .cmd
-            .send(Cmd::GuestStructure(
+            .send(Cmd::GuestStructureLine(
                 self.connection_generation.load(Ordering::Acquire),
-                msg,
+                line,
             ))
             .is_err()
         {
@@ -4651,5 +5111,661 @@ mod shift_journal_tests {
 
         guest.shutdown();
         host.shutdown();
+    }
+
+    #[test]
+    fn overlay_intro_v8_compact_binary_eliminates_hex_bloat_and_falls_back_for_gen7() {
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].merges.push((0, 0, 0, 3));
+        wb.names
+            .push(("SalesTotal".into(), None, "Sheet1!$A$1:$D$100".into()));
+        let filler = "财务核对明细数据".repeat(20);
+        for r in 0..1200u32 {
+            wb.sheets[0].notes.insert(
+                sheetcore::CellRef::new(r, 0),
+                sheetcore::notes::Note {
+                    r,
+                    c: 0,
+                    text: format!("批注内容-{r:04}-{filler}"),
+                    author: "Auditor".into(),
+                },
+            );
+        }
+        let overlay = CellShiftOverlay::capture(&wb);
+        let expected_raw = serde_json::to_vec(&overlay).unwrap();
+        assert!(
+            expected_raw.len() > sheetcore::sync::MAX_COMPACT_OVERLAY_PART_BYTES,
+            "test overlay should span multiple 512 KiB chunks (got {} bytes)",
+            expected_raw.len()
+        );
+        let key = OverlayCacheKey {
+            overlay_rev: 3,
+            save_gen: 1,
+            app_overlay_rev: 2,
+            coord_ack_seq: 42,
+        };
+        let prepared = Arc::new(PreparedOverlayIntro::from_overlay(key, overlay.clone()));
+
+        // 1. Gen 8 compact binary path: zero hex encode, LZ4 compressed, cached on repeat calls.
+        let v8_parts_1 = prepared.encoded_parts(true).expect("v8 compact parts");
+        let v8_parts_2 = prepared.encoded_parts(true).expect("v8 cached parts");
+        assert!(Arc::ptr_eq(&v8_parts_1, &v8_parts_2));
+        assert_eq!(prepared.encode_calls(), 1);
+        assert_eq!(
+            prepared.legacy_encode_calls(),
+            0,
+            "Gen 8-only joiners must never trigger legacy hex JSON encoding"
+        );
+        assert!(v8_parts_1.len() >= 2);
+
+        let mut v8_reassembled = Vec::with_capacity(expected_raw.len());
+        let mut v8_uncompressed_total = 0usize;
+        for (idx, frame) in v8_parts_1.iter().enumerate() {
+            assert!(frame.is_compact_bin(), "v8 overlay frame must be compact binary");
+            assert_eq!(
+                frame.compression(),
+                sheetcore::wire::WireCompression::Lz4,
+                "compressible v8 overlay chunk must use LZ4"
+            );
+            let raw_compact = frame
+                .decode_compact_bytes()
+                .expect("decode v8 compact frame");
+            v8_uncompressed_total += raw_compact.len();
+            assert_eq!(raw_compact[0], sheetcore::sync::COMPACT_TAG_OVERLAY_PART);
+            let Some(Msg::CellShiftOverlayPart {
+                seq,
+                index,
+                last,
+                data,
+                raw_data,
+            }) = sheetcore::sync::decode_msg_compact(&raw_compact)
+            else {
+                panic!("expected decoded CellShiftOverlayPart");
+            };
+            assert_eq!(seq, 42);
+            assert_eq!(index, idx as u32);
+            assert_eq!(last, idx + 1 == v8_parts_1.len());
+            assert!(data.is_empty(), "compact v8 overlay part must carry zero hex string");
+            v8_reassembled.extend_from_slice(&raw_data);
+        }
+        assert_eq!(v8_reassembled, expected_raw);
+        let parsed_v8: CellShiftOverlay = serde_json::from_slice(&v8_reassembled).unwrap();
+        assert!(parsed_v8.wire_valid());
+
+        // 2. Lazy Gen 7 fallback: transcodes from cached compact parts once and caches hex JSON.
+        let v7_parts_1 = prepared.encoded_parts(false).expect("v7 legacy parts");
+        let v7_parts_2 = prepared.encoded_parts(false).expect("v7 cached parts");
+        assert!(Arc::ptr_eq(&v7_parts_1, &v7_parts_2));
+        assert_eq!(
+            prepared.encode_calls(),
+            1,
+            "lazy Gen 7 fallback must not re-serialize CellShiftOverlay"
+        );
+        assert_eq!(prepared.legacy_encode_calls(), 1);
+        assert_eq!(v7_parts_1.len(), v8_parts_1.len());
+
+        let mut v7_reassembled = Vec::with_capacity(expected_raw.len());
+        let mut v7_uncompressed_total = 0usize;
+        for (idx, frame) in v7_parts_1.iter().enumerate() {
+            assert!(!frame.is_compact_bin(), "Gen 7 overlay frame must be JSON text");
+            assert_ne!(
+                frame.compression(),
+                sheetcore::wire::WireCompression::Lz4,
+                "Gen 7 overlay frame must never emit LZ4"
+            );
+            let plain = frame.decode_plain_bytes().expect("decode v7 plain frame");
+            v7_uncompressed_total += plain.len();
+            let Msg::CellShiftOverlayPart {
+                seq,
+                index,
+                last,
+                data,
+                raw_data,
+            } = serde_json::from_slice::<Msg>(&plain).expect("parse Gen 7 JSON overlay part")
+            else {
+                panic!("expected JSON CellShiftOverlayPart");
+            };
+            assert_eq!(seq, 42);
+            assert_eq!(index, idx as u32);
+            assert_eq!(last, idx + 1 == v7_parts_1.len());
+            assert!(raw_data.is_empty(), "Gen 7 JSON must omit raw_data");
+            let decoded_chunk = hex::decode(&data).expect("valid hex chunk");
+            v7_reassembled.extend_from_slice(&decoded_chunk);
+        }
+        assert_eq!(v7_reassembled, expected_raw);
+        assert!(
+            v8_uncompressed_total * 100 < v7_uncompressed_total * 55,
+            "compact binary 0x0A ({v8_uncompressed_total} B) must eliminate 2x hex bloat vs legacy JSON ({v7_uncompressed_total} B)"
+        );
+
+        // 3. ShiftIntro::send routes matching cached PreparedPayload frames for v8 vs Gen 7.
+        let intro = ShiftIntro {
+            overlay: Some(Arc::clone(&prepared)),
+            receipt: None,
+        };
+        for (use_compact_v8, expected_parts) in [(true, &v8_parts_1), (false, &v7_parts_1)] {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<IntroFrame>(32);
+            assert!(intro.send(&tx, use_compact_v8));
+            drop(tx);
+            let sent: Vec<_> = rx.iter().collect();
+            assert_eq!(sent.len(), expected_parts.len());
+            for (frame, expected) in sent.iter().zip(expected_parts.iter()) {
+                let IntroFrame::Prepared(p) = frame else {
+                    panic!("expected IntroFrame::Prepared");
+                };
+                assert!(Arc::ptr_eq(p, expected));
+            }
+        }
+
+        // 4. Gen-7-first join order also builds both cleanly with a single overlay serialization.
+        let prepared_v7_first = Arc::new(PreparedOverlayIntro::from_overlay(key, overlay));
+        let first_v7 = prepared_v7_first.encoded_parts(false).unwrap();
+        let then_v8 = prepared_v7_first.encoded_parts(true).unwrap();
+        assert_eq!(prepared_v7_first.encode_calls(), 1);
+        assert_eq!(prepared_v7_first.legacy_encode_calls(), 1);
+        assert_eq!(first_v7.len(), then_v8.len());
+        assert!(then_v8.iter().all(|f| f.is_compact_bin()));
+        assert!(first_v7.iter().all(|f| !f.is_compact_bin()));
+    }
+
+    #[test]
+    fn pivot_sync_and_cell_shift_preencoded_lines_match_serde_json_byte_for_byte() {
+        // 1. PivotSyncRequest & PivotSyncCommitted byte-for-byte parity + bounded size checks.
+        let pivot_patch = Arc::new(sheetcore::pivot_sync::PivotSyncPatch {
+            label: "刷新\"透视表\\汇总\"".into(),
+            style_palette: vec![(
+                sheetcore::style::CellStyle::default_dark(),
+                sheetcore::cell_shift_patch::StyleExtras::default(),
+            )],
+            cells: vec![
+                sheetcore::pivot_sync::PivotCellPatch {
+                    sheet: 0,
+                    row: 5,
+                    col: 0,
+                    value: sheetcore::cell_shift_patch::ShiftValue {
+                        value: sheetcore::sync::ValueWire::Number(123.5),
+                        formula: None,
+                    },
+                    style_idx: Some(0),
+                },
+                sheetcore::pivot_sync::PivotCellPatch {
+                    sheet: 0,
+                    row: 5,
+                    col: 1,
+                    value: sheetcore::cell_shift_patch::ShiftValue {
+                        value: sheetcore::sync::ValueWire::Text("合计\"A\\B\"".into()),
+                        formula: None,
+                    },
+                    style_idx: None,
+                },
+            ],
+            col_widths: vec![(0, 0, Some(96.0)), (0, 1, None)],
+            base_pivots_digest: Some([0x5A; 32]),
+            ..Default::default()
+        });
+        assert!(pivot_patch.wire_valid());
+
+        let pivot_json = serialize_pivot_sync_bounded(&pivot_patch).unwrap();
+        let pivot_expected_json = serde_json::to_string(&*pivot_patch).unwrap();
+        assert_eq!(pivot_json, pivot_expected_json);
+        assert_eq!(
+            check_bounded_json_len(&*pivot_patch, pivot_json.len(), "too big").unwrap(),
+            pivot_json.len()
+        );
+        assert_eq!(
+            check_bounded_json_len(&*pivot_patch, pivot_json.len() - 1, "too big").unwrap_err(),
+            "too big"
+        );
+        assert_eq!(
+            serialize_bounded_json(&*pivot_patch, pivot_json.len() - 1, "too big").unwrap_err(),
+            "too big"
+        );
+
+        let pivot_req_expected = serde_json::to_string(&Msg::PivotSyncRequest {
+            site: 7,
+            id: 42,
+            revision: 13,
+            patch: pivot_patch.clone(),
+        })
+        .unwrap();
+        let pivot_req_fast = encode_pivot_sync_request_line_bounded(
+            7,
+            42,
+            13,
+            &pivot_patch,
+            pivot_json.len(),
+        )
+        .unwrap();
+        assert_eq!(pivot_req_fast, pivot_req_expected);
+        assert_eq!(
+            encode_pivot_sync_request_line_bounded(7, 42, 13, &pivot_patch, pivot_json.len() - 1)
+                .unwrap_err(),
+            "透视表同步操作超过单条消息上限"
+        );
+
+        let pivot_com_expected = serde_json::to_string(&Msg::PivotSyncCommitted {
+            site: 7,
+            id: 42,
+            first_ts: 1001,
+            seq: 88,
+            patch: pivot_patch.clone(),
+        })
+        .unwrap();
+        let pivot_com_fast = encode_pivot_sync_committed_line(7, 42, 1001, 88, &pivot_json);
+        assert_eq!(pivot_com_fast, pivot_com_expected);
+
+        // 2. CellShiftRequest & CellShiftCommitted byte-for-byte parity across all 3 phases.
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(0.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            1,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("含引号\"与\\斜杠".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            2,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(0.0),
+                formula: Some("=A1+1".into()),
+            },
+        );
+        let shift_patch = Arc::new(
+            CellShiftPatch::prepare(
+                &wb,
+                0,
+                sheetcore::structural::CellShift::new(
+                    (0, 0, 1, 0),
+                    sheetcore::cells::Shift::Vertical,
+                    true,
+                ),
+            )
+            .expect("prepare cell shift patch"),
+        );
+        assert!(shift_patch.wire_valid());
+
+        let (shift_json, shift_digest) = serialize_and_hash_cell_shift(&shift_patch).unwrap();
+        assert_eq!(shift_json, serde_json::to_string(&*shift_patch).unwrap());
+        assert_eq!(shift_digest, fingerprint(&shift_patch).unwrap());
+
+        for phase in [
+            CellShiftPhase::Forward,
+            CellShiftPhase::Undo,
+            CellShiftPhase::Redo,
+        ] {
+            let cs_req_expected = serde_json::to_string(&Msg::CellShiftRequest {
+                site: 7,
+                id: 55,
+                phase,
+                revision: 9,
+                patch: shift_patch.clone(),
+            })
+            .unwrap();
+            let cs_req_fast = encode_cell_shift_request_line_bounded(
+                7,
+                55,
+                phase,
+                9,
+                &shift_patch,
+                shift_json.len(),
+            )
+            .unwrap();
+            assert_eq!(cs_req_fast, cs_req_expected, "CellShiftRequest mismatch for {phase:?}");
+            assert_eq!(
+                encode_cell_shift_request_line_bounded(
+                    7,
+                    55,
+                    phase,
+                    9,
+                    &shift_patch,
+                    shift_json.len() - 1,
+                )
+                .unwrap_err(),
+                "局部插删操作超过协作单条消息上限"
+            );
+
+            let cs_com_expected = serde_json::to_string(&Msg::CellShiftCommitted {
+                site: 7,
+                id: 55,
+                phase,
+                first_ts: 2002,
+                seq: 99,
+                patch: shift_patch.clone(),
+            })
+            .unwrap();
+            let cs_com_fast =
+                encode_cell_shift_committed_line(7, 55, phase, 2002, 99, &shift_json);
+            assert_eq!(cs_com_fast, cs_com_expected, "CellShiftCommitted mismatch for {phase:?}");
+        }
+
+        // 3. `cell_shift_wire_identical` preserves signed-zero float fidelity.
+        let mut neg_zero = (*shift_patch).clone();
+        let zero_cell = neg_zero
+            .cells
+            .iter_mut()
+            .find(|c| matches!(c.before.value, sheetcore::sync::ValueWire::Number(n) if n == 0.0))
+            .expect("cell with 0.0");
+        zero_cell.before.value = sheetcore::sync::ValueWire::Number(-0.0);
+        assert_eq!(*shift_patch, neg_zero);
+        assert!(!cell_shift_wire_identical(&shift_patch, &neg_zero));
+        assert!(cell_shift_wire_identical(&shift_patch, &(*shift_patch).clone()));
+    }
+
+    #[test]
+    fn guest_to_host_room_tx_and_pivot_sync_avoid_redundant_json_serialization() {
+        let _env = crate::test_env::TestEnv::new("claim3-avoid-redundant-json");
+        let (host, port) = crate::net::tests::host_for_test(1, "Host", "doc", "pw");
+
+        let mut wb = sheetcore::model::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(10.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            1,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(20.0),
+                formula: None,
+            },
+        );
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+
+        let metrics = |net: &Net| -> (u64, u64, u64, u64, u64) {
+            let j = lock_unpoison(&net.shift_host.as_ref().unwrap().transactions);
+            (
+                j.room_tx_json_serializations,
+                j.pivot_sync_json_serializations,
+                j.pivot_sync_length_checks,
+                j.cell_shift_json_serializations,
+                j.preencoded_room_deliveries,
+            )
+        };
+
+        let pivot_patch = Arc::new(sheetcore::pivot_sync::PivotSyncPatch {
+            label: "刷新透视表".into(),
+            cells: vec![sheetcore::pivot_sync::PivotCellPatch {
+                sheet: 0,
+                row: 5,
+                col: 0,
+                value: sheetcore::cell_shift_patch::ShiftValue {
+                    value: sheetcore::sync::ValueWire::Number(88.5),
+                    formula: None,
+                },
+                style_idx: None,
+            }],
+            ..Default::default()
+        });
+
+        // 1. Solo host `commit_host_pivot_sync` must use zero-alloc length check (0 JSON String allocs).
+        host.commit_host_pivot_sync(
+            7001,
+            pivot_patch.clone(),
+            Some(CellShiftOverlay::capture(&wb)),
+        )
+        .expect("solo host pivot commit");
+        assert_eq!(
+            metrics(&host),
+            (0, 0, 1, 0, 0),
+            "solo host pivot sync must check bounded length without serializing JSON String"
+        );
+
+        // 2. Connect Gen 8 guest and wait for snapshot completion.
+        let guest = crate::net::join(
+            2,
+            "Guest".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw".into(),
+        )
+        .expect("guest connect");
+        let wait_evt = |net: &Net, pred: fn(&NetEvent) -> bool| -> NetEvent {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let e = net
+                    .events
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .expect("timed out waiting for expected NetEvent");
+                if pred(&e) {
+                    return e;
+                }
+                if let NetEvent::Denied(reason)
+                | NetEvent::StructuralRejected(reason)
+                | NetEvent::PivotSyncRejected { reason, .. } = &e
+                {
+                    panic!("unexpected rejection while waiting for event: {reason}");
+                }
+            }
+        };
+        let _ = wait_evt(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+        let _ = wait_evt(&guest, |e| {
+            matches!(
+                e,
+                NetEvent::SnapshotDone
+                    | NetEvent::PreparedSnapshotDone(_)
+                    | NetEvent::DeltaSnapshotDone(_)
+            )
+        });
+
+        // 3. Host `commit_host_pivot_sync` with pivot peer: exactly 1 JSON serialization -> PreEncodedLine.
+        host.commit_host_pivot_sync(7002, pivot_patch.clone(), None)
+            .expect("host pivot commit with peer");
+        let NetEvent::PivotSyncCommitted {
+            id: gp_id,
+            patch: gp_patch,
+            ..
+        } = wait_evt(&guest, |e| matches!(e, NetEvent::PivotSyncCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(gp_id, 7002);
+        assert_eq!(*gp_patch, *pivot_patch);
+        assert_eq!(
+            metrics(&host),
+            (0, 1, 1, 0, 1),
+            "host pivot sync with peer must serialize once and emit PreEncodedLine"
+        );
+
+        // 4. Guest -> Host `PivotSyncRequest` -> `validate_and_commit_pivot_sync`: 1x JSON (reused via Arc::ptr_eq).
+        guest
+            .request_pivot_sync(7003, pivot_patch.clone())
+            .expect("guest request_pivot_sync");
+        let NetEvent::CheckPivotSync { patch, reply, .. } =
+            wait_evt(&host, |e| matches!(e, NetEvent::CheckPivotSync { .. }))
+        else {
+            unreachable!()
+        };
+        reply.send(Ok(patch)).unwrap();
+        let NetEvent::PivotSyncCommitted { id: hp_id, .. } =
+            wait_evt(&host, |e| matches!(e, NetEvent::PivotSyncCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(hp_id, 7003);
+        let NetEvent::PivotSyncCommitted {
+            id: gp_id2,
+            patch: gp_patch2,
+            ..
+        } = wait_evt(&guest, |e| matches!(e, NetEvent::PivotSyncCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(gp_id2, 7003);
+        assert_eq!(*gp_patch2, *pivot_patch);
+        assert_eq!(
+            metrics(&host),
+            (0, 2, 1, 0, 2),
+            "guest->host pivot sync must serialize once (no redundant request/canonical/broadcast re-encode)"
+        );
+
+        // 5. Guest -> Host `RoomTxRequest` (DefinedNames & ConditionalPaste with fresh cloned Arc): 1x JSON each.
+        let dn_patch = Arc::new(RoomTxPatch::DefinedNames(sheetcore::tx::DefinedNamesPatch {
+            sheet_names: vec![(0, "Sheet1".into())],
+            before: Vec::new(),
+            after: vec![("Rate".into(), None, "=0.13".into())],
+        }));
+        guest
+            .request_room_tx(7004, CellShiftPhase::Forward, dn_patch.clone())
+            .expect("guest request_room_tx DefinedNames");
+        let NetEvent::CheckRoomTx { patch, reply, .. } =
+            wait_evt(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+        else {
+            unreachable!()
+        };
+        // Mimic `canonical_forward` returning a fresh equal Arc.
+        reply.send(Ok(Arc::new((*patch).clone()))).unwrap();
+        let NetEvent::RoomTxCommitted { id: h_dn_id, .. } =
+            wait_evt(&host, |e| matches!(e, NetEvent::RoomTxCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(h_dn_id, 7004);
+        let NetEvent::RoomTxCommitted {
+            id: g_dn_id,
+            patch: g_dn_patch,
+            ..
+        } = wait_evt(&guest, |e| matches!(e, NetEvent::RoomTxCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(g_dn_id, 7004);
+        assert_eq!(*g_dn_patch, *dn_patch);
+        guest.finish_structure();
+        assert_eq!(
+            metrics(&host),
+            (1, 2, 1, 0, 3),
+            "guest->host DefinedNames RoomTx must serialize once and emit RoomTxCommittedPreEncoded"
+        );
+
+        let mut after_cp = wb.clone();
+        after_cp.sheets[0].set(
+            0,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(99.0),
+                formula: None,
+            },
+        );
+        let cp_patch = Arc::new(RoomTxPatch::ConditionalPaste(
+            sheetcore::cell_shift_patch::ConditionalPastePatch::between(
+                &wb, &after_cp, 0, true, false,
+            )
+            .expect("conditional paste patch"),
+        ));
+        guest
+            .request_room_tx(7005, CellShiftPhase::Forward, cp_patch.clone())
+            .expect("guest request_room_tx ConditionalPaste");
+        let NetEvent::CheckRoomTx { patch, reply, .. } =
+            wait_evt(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+        else {
+            unreachable!()
+        };
+        reply.send(Ok(Arc::new((*patch).clone()))).unwrap();
+        let NetEvent::RoomTxCommitted { id: h_cp_id, .. } =
+            wait_evt(&host, |e| matches!(e, NetEvent::RoomTxCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(h_cp_id, 7005);
+        let NetEvent::RoomTxCommitted {
+            id: g_cp_id,
+            patch: g_cp_patch,
+            ..
+        } = wait_evt(&guest, |e| matches!(e, NetEvent::RoomTxCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(g_cp_id, 7005);
+        assert_eq!(*g_cp_patch, *cp_patch);
+        guest.finish_structure();
+        assert_eq!(
+            metrics(&host),
+            (2, 2, 1, 0, 4),
+            "guest->host ConditionalPaste RoomTx must serialize once via conditional_paste_wire_identical"
+        );
+
+        // 6. Guest -> Host `CellShiftRequest` with fresh cloned Arc: 1x JSON -> PreEncodedLine.
+        let shift_patch = Arc::new(
+            CellShiftPatch::prepare(
+                &wb,
+                0,
+                sheetcore::structural::CellShift::new(
+                    (0, 0, 1, 0),
+                    sheetcore::cells::Shift::Vertical,
+                    true,
+                ),
+            )
+            .expect("prepare cell shift"),
+        );
+        guest
+            .request_cell_shift(7006, CellShiftPhase::Forward, shift_patch.clone())
+            .expect("guest request_cell_shift");
+        let NetEvent::CheckCellShift { patch, reply, .. } =
+            wait_evt(&host, |e| matches!(e, NetEvent::CheckCellShift { .. }))
+        else {
+            unreachable!()
+        };
+        reply.send(Ok(Arc::new((*patch).clone()))).unwrap();
+        let NetEvent::CellShiftCommitted {
+            id: h_cs_id,
+            seq: h_cs_seq,
+            ..
+        } = wait_evt(&host, |e| matches!(e, NetEvent::CellShiftCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(h_cs_id, 7006);
+        let NetEvent::CellShiftCommitted {
+            id: g_cs_id,
+            seq: g_cs_seq,
+            patch: g_cs_patch,
+            ..
+        } = wait_evt(&guest, |e| matches!(e, NetEvent::CellShiftCommitted { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(g_cs_id, 7006);
+        assert_eq!(g_cs_seq, h_cs_seq);
+        assert_eq!(*g_cs_patch, *shift_patch);
+        guest.finish_structure();
+        guest.ack_cell_shift(g_cs_seq);
+        host.ack_cell_shift(h_cs_seq);
+        assert_eq!(
+            metrics(&host),
+            (2, 2, 1, 1, 5),
+            "guest->host CellShift must serialize once via cell_shift_wire_identical and emit PreEncodedLine"
+        );
+
+        drop(guest);
+        drop(host);
     }
 }

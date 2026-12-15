@@ -265,6 +265,22 @@ fn handshake_room_with_features(port: u16, site: u32, full_tx_overlay: bool, con
 
 fn handshake_room_capabilities(port: u16, site: u32, full_tx_overlay: bool, conditional: bool, record_moves: bool)
     -> (BufReader<TcpStream>, TcpStream, sheetcore::wire::Session, serde_json::Value) {
+    let proto_gen = if record_moves {
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED
+    } else {
+        1
+    };
+    handshake_room_with_gen(port, site, proto_gen, full_tx_overlay, conditional, record_moves)
+}
+
+fn handshake_room_with_gen(
+    port: u16,
+    site: u32,
+    proto_gen: u16,
+    full_tx_overlay: bool,
+    conditional: bool,
+    record_moves: bool,
+) -> (BufReader<TcpStream>, TcpStream, sheetcore::wire::Session, serde_json::Value) {
     use serde_json::{json, Value};
     let writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
     writer
@@ -289,7 +305,7 @@ fn handshake_room_capabilities(port: u16, site: u32, full_tx_overlay: bool, cond
         "doc": "doc",
         "proof": room.proof(challenge["nonce"].as_u64().unwrap()),
         "auth": format!("legacy-rtx-{site}"),
-        "protocol_gen": if record_moves { sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED } else { 1 },
+        "protocol_gen": proto_gen,
         "min_protocol_gen": 1,
         "base_hash": "",
         "cell_shifts_v2": true,
@@ -565,6 +581,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             index: 0,
             last: true,
             data: hex::encode(&future_bytes),
+            raw_data: Vec::new(),
         });
         send_msg(&Msg::Snapshot { ops: Vec::new() });
         // Keep socket open until guest closes/denies so Windows TCP does not RST unread frames.
@@ -699,6 +716,7 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
                 index: 0,
                 last: true,
                 data: hex::encode(&v0_bytes),
+                raw_data: Vec::new(),
             })
             .unwrap(),
         );
@@ -764,24 +782,33 @@ fn dynamic_array_tx_gates_gen6_before_commit_and_on_late_join() {
     let patch = Arc::new(RoomTxPatch::ConditionalPaste(
         sheetcore::cell_shift_patch::ConditionalPastePatch::between(&before, &after, 0, true, false).unwrap(),
     ));
+    // Under Gen 8 (min Gen 7), retired Gen 6 peers are gated at handshake before commit.
+    let (_, _, _, retired_before) = handshake_room_with_gen(port, 2, 6, true, true, true);
+    assert_eq!(retired_before["t"], "Denied", "{retired_before}");
+    assert!(
+        retired_before["reason"].as_str().unwrap_or("").contains("升级客户端"),
+        "{retired_before}"
+    );
+    // Gen 7 (N - 1) peers support dynamic array transactions and commit cleanly.
     let (r, w, _, welcome) = handshake_room_with_features(port, 2, true, true);
-    assert_eq!(welcome["t"], "Welcome");
+    assert_eq!(welcome["t"], "Welcome", "{welcome}");
     wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
-    assert!(!host.supports_dynamic_array_tx());
-    let msg = host.request_room_tx(3, CellShiftPhase::Forward, patch.clone()).unwrap_err();
-    assert!(msg.contains("动态数组"), "{msg}");
-    assert!(!host.pending_structure());
-    drop((r, w));
-    wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
+    assert!(host.supports_dynamic_array_tx());
     host.request_room_tx(4, CellShiftPhase::Forward, patch.clone()).unwrap();
     let NetEvent::CheckRoomTx { reply, .. } =
         wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. })) else { unreachable!() };
     reply.send(Ok(patch)).unwrap();
     wait_event(&host, |e| matches!(e, NetEvent::RoomTxCommitted { id: 4, .. }));
     host.finish_structure();
-    let (_, _, _, denied) = handshake_room_with_features(port, 3, true, true);
-    assert_eq!(denied["t"], "Denied");
-    assert!(denied["reason"].as_str().unwrap().contains("动态数组"), "{denied}");
+    // Late Gen 7 peers join cleanly after dynamic array commit; retired Gen 6 peers remain denied.
+    let late_join = std::thread::spawn(move || handshake_room_with_features(port, 3, true, true));
+    send_overlay(&host, &after);
+    let (r3, w3, _, late_gen7) = late_join.join().unwrap();
+    assert_eq!(late_gen7["t"], "Welcome", "{late_gen7}");
+    let (_, _, _, denied) = handshake_room_with_gen(port, 4, 6, true, true, true);
+    assert_eq!(denied["t"], "Denied", "{denied}");
+    assert!(denied["reason"].as_str().unwrap_or("").contains("升级客户端"), "{denied}");
+    drop((r3, w3, r, w));
 }
 
 #[test]

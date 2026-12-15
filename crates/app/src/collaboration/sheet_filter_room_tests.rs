@@ -3,7 +3,7 @@
 //! AI `set_filter`/clear/disable/reapply), in-place Advanced Filter, host CAS conflict rollback,
 //! `ProtOp::AutoFilter` protection, Undo/Redo, `SUBTOTAL`/`AGGREGATE` convergence,
 //! coexistence with `TableFilter` & `hidden_rows_user`, late-join/reconnect/failover,
-//! delegated save + `.xlsx` roundtrip, and Gen 7 <-> Gen 6 interop.
+//! delegated save + `.xlsx` roundtrip, and Gen 8 <-> Gen 7 interop.
 
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
@@ -1006,8 +1006,8 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
         (stream, resp)
     };
 
-    // 1. Even complete Gen 5 handshakes are outside the Gen 7/6 window.
-    for generation in [4, 5] {
+    // 1. Even complete Gen 4..6 handshakes are outside the Gen 8/7 window.
+    for generation in [4, 5, 6] {
         let jh = std::thread::spawn({
             let f = handshake.clone();
             move || f(10, generation, true)
@@ -1018,25 +1018,25 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
         assert!(denied["reason"].as_str().unwrap_or("").contains("升级客户端"));
     }
 
-    // 2. A regular Gen 6 member supports SheetFilter. A second peer lacks table_filter_sync.
+    // 2. A regular Gen 7 member supports SheetFilter. A second peer lacks table_filter_sync.
     let jh_full = std::thread::spawn({
         let f = handshake.clone();
-        move || f(13, 6, true)
+        move || f(13, 7, true)
     });
-    poll_until(&mut [&mut host, &mut guest6], "wait full Gen 6 join", |_| jh_full.is_finished());
-    let (_gen6_stream, full) = jh_full.join().unwrap();
+    poll_until(&mut [&mut host, &mut guest6], "wait full Gen 7 join", |_| jh_full.is_finished());
+    let (_gen7_stream, full) = jh_full.join().unwrap();
     assert_eq!(full["t"], "Welcome", "{full}");
     assert!(host.net.as_ref().unwrap().supports_sheet_filter_sync());
     let jh = std::thread::spawn({
         let f = handshake.clone();
-        move || f(11, 6, false)
+        move || f(11, 7, false)
     });
-    poll_until(&mut [&mut host, &mut guest6], "wait limited Gen 6 join", |_| jh.is_finished());
+    poll_until(&mut [&mut host, &mut guest6], "wait limited Gen 7 join", |_| jh.is_finished());
     let (limited_stream, welcome) = jh.join().unwrap();
     assert_eq!(welcome["t"], "Welcome", "{welcome}");
     poll_until(
         &mut [&mut host, &mut guest6],
-        "host gates Gen 6 SheetFilter while limited Gen 6 peer is online",
+        "host gates SheetFilter while limited Gen 7 peer is online",
         |p| {
             let n = p[0].net.as_ref().unwrap();
             !n.supports_sheet_filter_sync() && n.supports_table_filters() && n.supports_canvas_object_tx()
@@ -1056,15 +1056,15 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     guest6.start_filter();
     poll_until(
         &mut [&mut host, &mut guest6],
-        "guest6 sheet filter rolled back while limited Gen 6 peer is online",
+        "guest6 sheet filter rolled back while limited Gen 7 peer is online",
         |p| p[1].wb.sheet(0).ordinary_filter().is_none() && p[1].status.contains("已恢复主持人"),
     );
 
-    // 3. limited Gen 6 peer leaves -> Gen 6 SheetFilter re-enables and Guest6 enables & filters cleanly!
+    // 3. limited Gen 7 peer leaves -> SheetFilter re-enables and Guest6 enables & filters cleanly!
     drop(limited_stream);
     poll_until(
         &mut [&mut host, &mut guest6],
-        "host re-enables Gen 6 SheetFilter after limited Gen 6 peer leaves",
+        "host re-enables SheetFilter after limited Gen 7 peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_sheet_filter_sync(),
     );
     guest6.sel = (1, 0);
@@ -1072,7 +1072,7 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     guest6.filter_by_cell_value();
     poll_until(
         &mut [&mut host, &mut guest6],
-        "guest6 filter_by_cell_value converges after limited Gen 6 peer leaves",
+        "guest6 filter_by_cell_value converges after limited Gen 7 peer leaves",
         |p| {
             p.iter().all(|a| {
                 a.wb.sheet(0).ordinary_filter().is_some()
@@ -1081,11 +1081,11 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
         },
     );
 
-    // 4. Once the room has used SheetFilter, the limited Gen 6 peer must upgrade to rejoin.
-    let jh_rejoin = std::thread::spawn(move || handshake(12, 6, false));
+    // 4. Once the room has used SheetFilter, the limited Gen 7 peer must upgrade to rejoin.
+    let jh_rejoin = std::thread::spawn(move || handshake(12, 7, false));
     poll_until(
         &mut [&mut host, &mut guest6],
-        "wait limited Gen 6 rejoin denial",
+        "wait limited Gen 7 rejoin denial",
         |_| jh_rejoin.is_finished(),
     );
     let (_, limited_denial) = jh_rejoin.join().unwrap();
@@ -1093,7 +1093,7 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     let reason = limited_denial["reason"].as_str().unwrap_or("");
     assert!(
         reason.contains("工作表筛选同步") && reason.contains("升级客户端"),
-        "unexpected limited Gen 6 rejoin denial reason: {reason}"
+        "unexpected limited Gen 7 rejoin denial reason: {reason}"
     );
 
     guest6.leave_session();

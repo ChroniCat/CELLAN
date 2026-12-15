@@ -1,5 +1,5 @@
 //! Comprehensive multi-peer TCP room tests for Batch 1 of CELLAN Full Peer Equality
-//! (Host == Guest) introduced in Gen 6, exercised across Gen 7 and Gen 6.
+//! (Host == Guest) introduced in Gen 6, exercised across Gen 8 and Gen 7.
 //! - AI equal access (`set_conditional_format`, `set_validation`, stale host warning removal)
 //! - Forecast & Scenario Summary sheet creation via `RoomTxPatch::SheetTab` + structure lock
 //! - Freeze Panes, Page Setup, Manual Page Breaks, Outline Grouping & Settings + undo/redo + `.xlsx` roundtrip
@@ -7,7 +7,7 @@
 //! - Sparklines, TabColor, Scenarios, IgnoredErrors, SheetView (zoom strictly local non-dirty), CalcSettings + delegated save coverage
 //! - Guest Edit Audit opt-in / strict tamper upgrade over TCP (`Msg::AuditModeReq` -> `AuditSync` / `AuditModeRejected`)
 //! - Invite-code guest remote host save (`Msg::SaveReq` -> `Msg::Saved` / `Msg::SaveRejected`)
-//! - Gen 6 capability checks and Gen 5 upgrade guidance.
+//! - Gen 7 capability checks and Gen 6 upgrade guidance.
 
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
@@ -1941,31 +1941,36 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
         jh.join().unwrap()
     };
 
-    // 1. Gen 5 is outside the window. A full Gen 6 peer can participate throughout.
-    let (_, _, retired) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(7, 5, true)));
-    assert_eq!(retired["t"], "Denied", "{retired}");
-    assert!(retired["reason"].as_str().unwrap_or("").contains("升级客户端"));
-    let (_gen6_stream, _, full) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(6, 6, true)));
+    // 1. Gen 5 & Gen 6 are outside the Gen 8/7 window. A full Gen 7 peer can participate throughout.
+    for retired_gen in [5u16, 6] {
+        let (_, _, retired) = wait_hs(
+            &mut host,
+            &mut guest6,
+            std::thread::spawn(move || handshake(7, retired_gen, true)),
+        );
+        assert_eq!(retired["t"], "Denied", "{retired}");
+        assert!(retired["reason"].as_str().unwrap_or("").contains("升级客户端"));
+    }
+    let (_gen7_stream, _, full) =
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(6, 7, true)));
     assert_eq!(full["t"], "Welcome", "{full}");
     assert!(host.net.as_ref().unwrap().supports_peer_eq_meta());
 
-    // A Gen 6 peer without RoomTx may join only before the room has used peer-equality metadata.
+    // A Gen 7 peer without RoomTx may join only before the room has used peer-equality metadata.
     let (limited_stream, _limited_sess, welcome) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(3, 6, false)));
-    assert_eq!(welcome["t"], "Welcome", "limited Gen 6 peer should join: {welcome}");
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(3, 7, false)));
+    assert_eq!(welcome["t"], "Welcome", "limited Gen 7 peer should join: {welcome}");
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "host sees limited Gen 6 peer online and gates peer_eq_meta",
+        "host sees limited Gen 7 peer online and gates peer_eq_meta",
         |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
 
-    // 2. While limited Gen 6 peer is online:
-    //    - Host cannot commit Gen 6 TabColor (blocked cleanly with upgrade guidance);
-    //    - Guest's Gen 6 TabColor is rolled back by host!
-    //    - Gen 5 Freeze STILL succeeds!
+    // 2. While limited Gen 7 peer is online:
+    //    - Host cannot commit peer-eq TabColor (blocked cleanly with upgrade guidance);
+    //    - Guest's peer-eq TabColor is rolled back by host!
+    //    - Freeze STILL succeeds!
     let host_err = host
         .commit_peer_eq_meta(
             0,
@@ -1990,24 +1995,24 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "host rolls back guest TabColor while limited Gen 6 peer online",
+        "host rolls back guest TabColor while limited Gen 7 peer online",
         |p| p[0].wb.sheet(0).tab_color.is_none() && p[1].wb.sheet(0).tab_color.is_none(),
     );
     host.commit_peer_eq_meta(0, "冻结", SheetMetaKind::Freeze(Some((1, 0))))
-        .expect("Gen 5 Freeze must remain allowed with limited Gen 6 peer online");
+        .expect("Freeze must remain allowed with limited Gen 7 peer online");
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "Freeze syncs even with limited Gen 6 peer online",
+        "Freeze syncs even with limited Gen 7 peer online",
         |p| p[1].wb.sheet(0).freeze == Some((1, 0)),
     );
 
-    // 3. limited Gen 6 peer leaves -> Gen 6 peer-eq metadata commits & latches `used_peer_eq_meta_sync`!
+    // 3. limited Gen 7 peer leaves -> peer-eq metadata commits & latches `used_peer_eq_meta_sync`!
     drop(limited_stream);
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "host re-enables peer_eq_meta after limited Gen 6 peer leaves",
+        "host re-enables peer_eq_meta after limited Gen 7 peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
     let before_out = OutlineState::capture(guest6.wb.sheet(0));
@@ -2026,21 +2031,21 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
     poll_until(
         &mut [&mut host, &mut guest6],
         6000,
-        "guest Outline commits after limited Gen 6 peer leaves",
+        "guest Outline commits after limited Gen 7 peer leaves",
         |p| p[0].wb.sheet(0).row_levels.get(&1) == Some(&1),
     );
 
-    // 4. Reject both a limited Gen 6 rejoin and a retired Gen 5 peer.
+    // 4. Reject both a limited Gen 7 rejoin and a retired Gen 6 peer.
     let (_, _, limited) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(5, 6, false)));
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(5, 7, false)));
     assert_eq!(limited["t"], "Denied", "{limited}");
     assert!(limited["reason"].as_str().unwrap_or("").contains("工作表元数据"));
     let (_late_s, _late_sess, denied) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(4, 5, true)));
-    assert_eq!(denied["t"], "Denied", "late Gen 5 peer must be denied: {denied}");
+        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(4, 6, true)));
+    assert_eq!(denied["t"], "Denied", "late Gen 6 peer must be denied: {denied}");
     assert!(
         denied["reason"].as_str().unwrap_or("").contains("升级"),
-        "expected upgrade guidance for late Gen 5 peer: {denied}"
+        "expected upgrade guidance for late Gen 6 peer: {denied}"
     );
 
     guest6.leave_session();

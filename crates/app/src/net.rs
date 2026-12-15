@@ -15,10 +15,20 @@ use std::time::Duration;
 
 #[path = "net_cell_shift.rs"]
 mod cell_shift;
+#[path = "net_seeder.rs"]
+mod net_seeder;
+#[path = "net_cursor.rs"]
+mod net_cursor;
+#[path = "net_snapshot_cache.rs"]
+mod net_snapshot_cache;
 pub(crate) use cell_shift::{cell_shift_ops, paste_cell_ops, pivot_sync_ops};
 use cell_shift::{
     CellShiftHost, RoomTxPending, ShiftPending, finish_shift_snapshot, reject_pending_room_tx,
     reject_pending_shift, structural_anchor,
+};
+use net_seeder::{
+    SendSliceOutcome, SharedUpdateSeed, TrySendSliceOutcome, UpdateRelayQueue, UpdateSeedJob,
+    UpdateSeederQueue, make_update_slice_payload,
 };
 use sheetcore::cell_shift_patch::{CellShiftOverlay, CellShiftPatch};
 use sheetcore::sync::CellShiftPhase;
@@ -389,6 +399,7 @@ enum RoomChange {
     Cells(Vec<Op>),
     SharedCells(Vec<Arc<Op>>),
     Message(Msg),
+    PreEncodedLine(String),
     RoomTxCommittedPreEncoded {
         site: u32,
         id: u64,
@@ -466,38 +477,80 @@ fn shared_cell_frames_to_peers(ops: &[Arc<Op>], peers: &[LiveSender]) {
         if slice.is_empty() {
             return;
         }
-        let any_compact = peers.iter().any(|p| p.is_compact_v3());
-        let any_legacy = peers.iter().any(|p| !p.is_compact_v3());
-        let compact_prep = any_compact.then(|| {
-            // Host -> Guest cell frames use SnapshotChunk { last: false } when len > 1, or Op when len == 1
-            let raw = if slice.len() == 1 {
-                sheetcore::sync::encode_arc_ops_compact(slice)
+        let any_v8_compact = peers.iter().any(LiveSender::uses_compact_v8);
+        let any_v7_compact = peers
+            .iter()
+            .any(|p| p.is_compact_v3() && !p.uses_compact_v8());
+        let any_json_lz4 = peers.iter().any(|p| !p.is_compact_v3() && p.uses_lz4());
+        let any_json_deflate = peers.iter().any(|p| !p.is_compact_v3() && !p.uses_lz4());
+
+        let refs_opt: Option<Vec<&Op>> =
+            (slice.len() > 1).then(|| slice.iter().map(Arc::as_ref).collect());
+
+        let build_compact = |allow_utf16: bool, codec: sheetcore::wire::WireCompression| {
+            let raw_frames = if slice.len() == 1 {
+                sheetcore::sync::encode_arc_ops_compact_frames(slice, allow_utf16)
             } else {
-                let refs: Vec<&Op> = slice.iter().map(Arc::as_ref).collect();
-                sheetcore::sync::encode_snapshot_chunk_ref_compact(&refs, false)
+                sheetcore::sync::encode_snapshot_chunk_ref_compact_frames(
+                    refs_opt.as_deref().unwrap_or(&[]),
+                    false,
+                    allow_utf16,
+                )
             };
-            sheetcore::wire::prepare_compact_payload(raw, true)
-        });
-        let legacy_prep = any_legacy.then(|| {
-            let line = if slice.len() == 1 {
+            raw_frames
+                .into_iter()
+                .map(|raw| sheetcore::wire::prepare_compact_payload_with_codec(raw, codec))
+                .collect::<Vec<_>>()
+        };
+
+        let v8_compact_frames = any_v8_compact
+            .then(|| build_compact(true, sheetcore::wire::WireCompression::Lz4));
+        let v7_compact_frames = any_v7_compact
+            .then(|| build_compact(false, sheetcore::wire::WireCompression::Deflate));
+
+        let legacy_line = (any_json_lz4 || any_json_deflate).then(|| {
+            if slice.len() == 1 {
                 serde_json::to_string(&Msg::Op((*slice[0]).clone())).unwrap()
             } else {
-                let refs: Vec<&Op> = slice.iter().map(Arc::as_ref).collect();
                 serde_json::to_string(&sheetcore::sync::SnapshotChunkRef {
                     t: "SnapshotChunk",
-                    ops: &refs,
+                    ops: refs_opt.as_deref().unwrap_or(&[]),
                     last: false,
                 })
                 .unwrap()
-            };
-            sheetcore::wire::prepare_payload(&line, true)
+            }
         });
+        let json_lz4_prep = any_json_lz4.then(|| {
+            sheetcore::wire::prepare_payload_with_codec(
+                legacy_line.as_deref().unwrap_or(""),
+                sheetcore::wire::WireCompression::Lz4,
+            )
+        });
+        let json_deflate_prep = any_json_deflate.then(|| {
+            sheetcore::wire::prepare_payload_with_codec(
+                legacy_line.as_deref().unwrap_or(""),
+                sheetcore::wire::WireCompression::Deflate,
+            )
+        });
+
         for peer in peers {
-            if peer.is_compact_v3() {
-                if let Some(ref p) = compact_prep {
+            if peer.uses_compact_v8() {
+                if let Some(ref frames) = v8_compact_frames {
+                    for f in frames {
+                        let _ = peer.send_prepared(Arc::clone(f));
+                    }
+                }
+            } else if peer.is_compact_v3() {
+                if let Some(ref frames) = v7_compact_frames {
+                    for f in frames {
+                        let _ = peer.send_prepared(Arc::clone(f));
+                    }
+                }
+            } else if peer.uses_lz4() {
+                if let Some(ref p) = json_lz4_prep {
                     let _ = peer.send_prepared(Arc::clone(p));
                 }
-            } else if let Some(ref p) = legacy_prep {
+            } else if let Some(ref p) = json_deflate_prep {
                 let _ = peer.send_prepared(Arc::clone(p));
             }
         }
@@ -517,7 +570,8 @@ fn shared_cell_frames_to_peers(ops: &[Arc<Op>], peers: &[LiveSender]) {
     }
 }
 
-const LOW_PRIO_UPDATE_CAP: usize = 4;
+const LOW_PRIO_UPDATE_CAP: usize = 8;
+const HOST_SORT_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
 type LowPrioUpdateQueue = Arc<(
     Mutex<(std::collections::VecDeque<Arc<sheetcore::wire::PreparedPayload>>, bool)>,
@@ -543,6 +597,7 @@ enum LiveFrame {
     Sort(Arc<SortBatch>),
     Correction(Arc<SortCorrection>),
     Flush(PeerFlush),
+    PumpCursors,
     PumpUpdate,
 }
 
@@ -569,13 +624,17 @@ const STYLE_PALETTE_EVENT_THRESHOLD: usize = 1024;
 struct LiveSender {
     tx: std::sync::mpsc::SyncSender<LiveFrame>,
     compact_v3: Arc<AtomicBool>,
+    use_lz4: Arc<AtomicBool>,
+    use_compact_v8: Arc<AtomicBool>,
     palette_styles: Arc<AtomicBool>,
+    cursor_mailbox: net_cursor::PeerCursorMailbox,
     low_prio_update: LowPrioUpdateQueue,
     peer_stream: Option<Arc<TcpStream>>,
     overflowed: Arc<AtomicBool>,
 }
 
 impl LiveSender {
+    #[cfg(test)]
     fn new(
         tx: std::sync::mpsc::SyncSender<LiveFrame>,
         compact_v3: Arc<AtomicBool>,
@@ -596,7 +655,10 @@ impl LiveSender {
             Self {
                 tx,
                 compact_v3,
+                use_lz4: Arc::new(AtomicBool::new(false)),
+                use_compact_v8: Arc::new(AtomicBool::new(false)),
                 palette_styles: Arc::new(AtomicBool::new(false)),
+                cursor_mailbox: net_cursor::PeerCursorMailbox::new(),
                 low_prio_update: q.clone(),
                 peer_stream,
                 overflowed: Arc::new(AtomicBool::new(false)),
@@ -610,6 +672,16 @@ impl LiveSender {
         self.compact_v3.load(Ordering::Acquire)
     }
 
+    #[inline]
+    fn uses_lz4(&self) -> bool {
+        self.use_lz4.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn uses_compact_v8(&self) -> bool {
+        self.use_compact_v8.load(Ordering::Acquire)
+    }
+
     fn try_push(&self, frame: LiveFrame) -> Result<(), ()> {
         match self.tx.try_send(frame) {
             Ok(()) => Ok(()),
@@ -618,6 +690,7 @@ impl LiveSender {
                     if let Some(stream) = &self.peer_stream {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                     }
+                    self.cursor_mailbox.close();
                     let (lock, cvar) = &*self.low_prio_update;
                     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                     g.1 = true;
@@ -646,76 +719,270 @@ impl LiveSender {
         self.try_push(frame)
     }
 
-    /// 低优先级投递 P2P 自更新分片：队列上限 `LOW_PRIO_UPDATE_CAP` 背压限流，且写线程始终优先排空实时协作帧。
-    fn send_update_slice(&self, payload: Arc<sheetcore::wire::PreparedPayload>) -> Result<(), ()> {
+    fn enqueue_cursor(
+        &self,
+        sender_site: u32,
+        payload: Arc<sheetcore::wire::PreparedPayload>,
+    ) {
+        if self.cursor_mailbox.enqueue(sender_site, payload) {
+            match self.tx.try_send(LiveFrame::PumpCursors) {
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    self.cursor_mailbox.close();
+                }
+            }
+        }
+    }
+
+    /// 非阻塞投递低优先级 P2P 更新分片（供宿主中继零跳快路径使用，绝不阻塞发送方读线程）。
+    fn try_send_update_slice(
+        &self,
+        payload: &Arc<sheetcore::wire::PreparedPayload>,
+    ) -> TrySendSliceOutcome {
+        let (lock, _) = &*self.low_prio_update;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 {
+            return TrySendSliceOutcome::Closed;
+        }
+        if guard.0.len() >= LOW_PRIO_UPDATE_CAP {
+            return TrySendSliceOutcome::Full;
+        }
+        guard.0.push_back(Arc::clone(payload));
+        drop(guard);
+        match self.tx.try_send(LiveFrame::PumpUpdate) {
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => TrySendSliceOutcome::Sent,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => TrySendSliceOutcome::Closed,
+        }
+    }
+
+    /// 限时低优先级投递 P2P 自更新分片：队列满时最多等待 `timeout`，超时返回 `Stalled` 防止慢节点永久占死供种线程。
+    fn send_update_slice_timeout(
+        &self,
+        payload: Arc<sheetcore::wire::PreparedPayload>,
+        timeout: Duration,
+    ) -> SendSliceOutcome {
         let (lock, cvar) = &*self.low_prio_update;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.0.len() >= LOW_PRIO_UPDATE_CAP && !guard.1 {
-            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
         if guard.1 {
-            return Err(());
+            return SendSliceOutcome::Closed;
+        }
+        if guard.0.len() >= LOW_PRIO_UPDATE_CAP {
+            if timeout.is_zero() {
+                return SendSliceOutcome::Stalled;
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            while guard.0.len() >= LOW_PRIO_UPDATE_CAP && !guard.1 {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return SendSliceOutcome::Stalled;
+                };
+                if rem.is_zero() {
+                    return SendSliceOutcome::Stalled;
+                }
+                let (g2, wait_res) = cvar
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g2;
+                if wait_res.timed_out() && guard.0.len() >= LOW_PRIO_UPDATE_CAP && !guard.1 {
+                    return SendSliceOutcome::Stalled;
+                }
+            }
+            if guard.1 {
+                return SendSliceOutcome::Closed;
+            }
         }
         guard.0.push_back(payload);
         drop(guard);
         // Best-effort wake: if high-priority queue is already full, writer drains low_prio_q after it empties.
         match self.tx.try_send(LiveFrame::PumpUpdate) {
-            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => Ok(()),
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(()),
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => SendSliceOutcome::Sent,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => SendSliceOutcome::Closed,
         }
     }
 }
 
-/// 广播同一明文帧给多个在线 peer 时，先预压缩一次再通过 `Arc<PreparedPayload>` 零拷贝共享给各写线程。
-fn broadcast_line_to(peers: &[LiveSender], line: String) {
+/// 分发同一明文帧给多个在线 peer：按活跃压缩编码最多预压缩 2 份（LZ4 / Deflate）并通过 `Arc<PreparedPayload>` 共享。
+fn fanout_line_to(peers: &[LiveSender], line: String) {
     match peers.len() {
         0 => {}
         1 => {
             let _ = peers[0].send(line);
         }
         _ => {
-            let prepared = sheetcore::wire::prepare_payload(&line, true);
+            let any_lz4 = peers.iter().any(LiveSender::uses_lz4);
+            let any_deflate = peers.iter().any(|p| !p.uses_lz4());
+            let lz4_prep = any_lz4.then(|| {
+                sheetcore::wire::prepare_payload_with_codec(
+                    &line,
+                    sheetcore::wire::WireCompression::Lz4,
+                )
+            });
+            let deflate_prep = any_deflate.then(|| {
+                sheetcore::wire::prepare_payload_with_codec(
+                    &line,
+                    sheetcore::wire::WireCompression::Deflate,
+                )
+            });
             for peer in peers {
-                let _ = peer.send_prepared(Arc::clone(&prepared));
+                let prep = if peer.uses_lz4() {
+                    lz4_prep.as_ref()
+                } else {
+                    deflate_prep.as_ref()
+                };
+                if let Some(p) = prep {
+                    let _ = peer.send_prepared(Arc::clone(p));
+                }
             }
         }
     }
 }
 
-/// 广播结构化 `Msg` 给多个在线 peer：`compact_v3` 节点共享单份紧凑二进制预压缩帧，旧版节点按需共享 JSON 帧。
-fn broadcast_msg_to(peers: &[LiveSender], msg: &Msg) {
+/// 分发结构化 `Msg` 给多个在线 peer：按代际与压缩编码最多预构建 1 份/活跃档位（Gen 8 紧凑+LZ4、Gen 7 紧凑+Deflate、JSON+LZ4/Deflate）。
+fn fanout_msg_to(peers: &[LiveSender], msg: &Msg) {
     if peers.is_empty() {
         return;
     }
     if peers.len() == 1 {
         if peers[0].is_compact_v3() {
-            let _ = peers[0].send_compact(sheetcore::sync::encode_msg_compact(msg));
+            let raw = sheetcore::sync::encode_msg_compact_for_gen(msg, peers[0].uses_compact_v8());
+            let _ = peers[0].send_compact(raw);
         } else if let Ok(line) = serde_json::to_string(msg) {
             let _ = peers[0].send(line);
         }
         return;
     }
-    let any_compact = peers.iter().any(|p| p.is_compact_v3());
-    let any_legacy = peers.iter().any(|p| !p.is_compact_v3());
-    let compact_prep = any_compact.then(|| {
-        sheetcore::wire::prepare_compact_payload(sheetcore::sync::encode_msg_compact(msg), true)
+    let any_v8_compact = peers.iter().any(LiveSender::uses_compact_v8);
+    let any_v7_compact = peers
+        .iter()
+        .any(|p| p.is_compact_v3() && !p.uses_compact_v8());
+    let any_json_lz4 = peers.iter().any(|p| !p.is_compact_v3() && p.uses_lz4());
+    let any_json_deflate = peers.iter().any(|p| !p.is_compact_v3() && !p.uses_lz4());
+
+    let v8_compact_prep = any_v8_compact.then(|| {
+        sheetcore::wire::prepare_compact_payload_with_codec(
+            sheetcore::sync::encode_msg_compact_for_gen(msg, true),
+            sheetcore::wire::WireCompression::Lz4,
+        )
     });
-    let legacy_prep = if any_legacy {
-        serde_json::to_string(msg)
-            .ok()
-            .map(|line| sheetcore::wire::prepare_payload(&line, true))
+    let v7_compact_prep = any_v7_compact.then(|| {
+        sheetcore::wire::prepare_compact_payload_with_codec(
+            sheetcore::sync::encode_msg_compact_for_gen(msg, false),
+            sheetcore::wire::WireCompression::Deflate,
+        )
+    });
+    let json_line = if any_json_lz4 || any_json_deflate {
+        serde_json::to_string(msg).ok()
     } else {
         None
     };
+    let json_lz4_prep = if any_json_lz4 {
+        json_line.as_deref().map(|line| {
+            sheetcore::wire::prepare_payload_with_codec(line, sheetcore::wire::WireCompression::Lz4)
+        })
+    } else {
+        None
+    };
+    let json_deflate_prep = if any_json_deflate {
+        json_line.as_deref().map(|line| {
+            sheetcore::wire::prepare_payload_with_codec(
+                line,
+                sheetcore::wire::WireCompression::Deflate,
+            )
+        })
+    } else {
+        None
+    };
+
     for peer in peers {
-        if peer.is_compact_v3() {
-            if let Some(ref p) = compact_prep {
+        if peer.uses_compact_v8() {
+            if let Some(ref p) = v8_compact_prep {
                 let _ = peer.send_prepared(Arc::clone(p));
             }
-        } else if let Some(ref p) = legacy_prep {
+        } else if peer.is_compact_v3() {
+            if let Some(ref p) = v7_compact_prep {
+                let _ = peer.send_prepared(Arc::clone(p));
+            }
+        } else if peer.uses_lz4() {
+            if let Some(ref p) = json_lz4_prep {
+                let _ = peer.send_prepared(Arc::clone(p));
+            }
+        } else if let Some(ref p) = json_deflate_prep {
             let _ = peer.send_prepared(Arc::clone(p));
         }
     }
+}
+
+/// 零队头阻塞光标快路径：编码一次并直接投递至各目标 peer 的合并邮箱，彻底绕开宿主 `HostDispatchQueue`。
+fn deliver_cursor_to_peers(sender_site: u32, cur: &Cursor, peers: &[(u32, LiveSender)]) {
+    if peers.is_empty() {
+        return;
+    }
+    let mut any_compact = false;
+    let mut any_legacy = false;
+    for (psite, peer) in peers {
+        if *psite == sender_site {
+            continue;
+        }
+        if peer.is_compact_v3() {
+            any_compact = true;
+        } else {
+            any_legacy = true;
+        }
+    }
+    if !any_compact && !any_legacy {
+        return;
+    }
+    let msg = Msg::CursorMsg(cur.clone());
+    let compact_prep = any_compact.then(|| {
+        sheetcore::wire::prepare_compact_payload_with_codec(
+            sheetcore::sync::encode_msg_compact(&msg),
+            sheetcore::wire::WireCompression::None,
+        )
+    });
+    let legacy_prep = if any_legacy {
+        serde_json::to_string(&msg).ok().map(|line| {
+            sheetcore::wire::prepare_payload_with_codec(
+                &line,
+                sheetcore::wire::WireCompression::None,
+            )
+        })
+    } else {
+        None
+    };
+    for (psite, peer) in peers {
+        if *psite == sender_site {
+            continue;
+        }
+        if peer.is_compact_v3() {
+            if let Some(ref p) = compact_prep {
+                peer.enqueue_cursor(sender_site, Arc::clone(p));
+            }
+        } else if let Some(ref p) = legacy_prep {
+            peer.enqueue_cursor(sender_site, Arc::clone(p));
+        }
+    }
+}
+
+fn is_priority_host_cmd(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Deliver(
+            _,
+            RoomChange::Message(
+                Msg::LockOk { .. }
+                    | Msg::LockDeny { .. }
+                    | Msg::LockRelease { .. }
+                    | Msg::WriteDeny { .. }
+                    | Msg::StructuralRejected { .. }
+                    | Msg::CellShiftRejected { .. }
+                    | Msg::RoomTxRejected { .. }
+                    | Msg::PivotSyncRejected { .. }
+                    | Msg::CellShiftResync
+                    | Msg::SaveRejected { .. }
+                    | Msg::AuditModeRejected { .. }
+                    | Msg::RangeUnlockResult { .. }
+            )
+        )
+    )
 }
 
 fn ordinary_sort_frames(batch: &SortBatch, to_host: bool, batched: bool, mut send: impl FnMut(String) -> bool) -> bool {
@@ -871,8 +1138,9 @@ struct RoomRoster {
     host_site: u32,
     next_conn_id: u64,
     peers: HashMap<u32, (u64, LiveSender, Weak<TcpStream>)>,
+    senders_snapshot: Arc<[(u32, LiveSender)]>,
     connecting: HashMap<u32, (u64, Weak<TcpStream>)>,
-    names: HashMap<u32, (String, u8)>,
+    names: HashMap<u32, (Arc<str>, u8)>,
     auth_hashes: HashMap<u32, [u8; 32]>,
     /// 已入房成员的统一有效协议能力（由协议代际与可选传输字段推导；取代原先 9 张独立开关映射表）。
     peer_caps: HashMap<u32, (u64, sheetcore::sync::ProtocolCapabilities)>,
@@ -907,16 +1175,36 @@ impl RoomRoster {
     fn new(host_site: u32, host_name: String) -> Self {
         let mut names = HashMap::new();
         let canonical = clean_member_name(&host_name, host_site);
-        names.insert(host_site, (canonical, (host_site % 7) as u8));
+        names.insert(host_site, (Arc::<str>::from(canonical), (host_site % 7) as u8));
         Self {
             host_site,
             next_conn_id: 0,
             peers: HashMap::new(),
+            senders_snapshot: Arc::from([]),
             connecting: HashMap::new(),
             names,
             auth_hashes: HashMap::new(),
             peer_caps: HashMap::new(),
         }
+    }
+
+    fn refresh_senders_snapshot(&mut self) {
+        let snap: Vec<(u32, LiveSender)> = self
+            .peers
+            .iter()
+            .map(|(&s, (_, ptx, _))| (s, ptx.clone()))
+            .collect();
+        self.senders_snapshot = Arc::from(snap);
+    }
+
+    /// 单锁零分配光标路由查询：一次加锁返回规范化 `Arc<str>` 显示名与只读在线 sender 快照。
+    fn cursor_route(&self, site: u32) -> (Arc<str>, Arc<[(u32, LiveSender)]>) {
+        let name = self
+            .names
+            .get(&site)
+            .map(|(n, _)| Arc::clone(n))
+            .unwrap_or_else(|| Arc::<str>::from(format!("用户#{site}")));
+        (name, Arc::clone(&self.senders_snapshot))
     }
 
     fn set_peer_caps(
@@ -961,7 +1249,7 @@ impl RoomRoster {
         let taken = |cand: &str| {
             self.names
                 .iter()
-                .any(|(s, (n, _))| *s != site && n == cand)
+                .any(|(s, (n, _))| *s != site && n.as_ref() == cand)
         };
         if !taken(&base) {
             return base;
@@ -983,7 +1271,7 @@ impl RoomRoster {
     fn name_of(&self, site: u32) -> String {
         self.names
             .get(&site)
-            .map(|(n, _)| n.clone())
+            .map(|(n, _)| n.to_string())
             .unwrap_or_else(|| format!("用户#{site}"))
     }
 
@@ -1012,6 +1300,7 @@ impl RoomRoster {
             }
             if let Some((_, _, old_w)) = self.peers.remove(&site) {
                 evicted_stream = old_w.upgrade();
+                self.refresh_senders_snapshot();
             }
             if let Some((_, old_w)) = self.connecting.remove(&site)
                 && evicted_stream.is_none()
@@ -1024,14 +1313,15 @@ impl RoomRoster {
         let known: Vec<(u32, String, u8)> = self
             .names
             .iter()
-            .map(|(s, (n, c))| (*s, n.clone(), *c))
+            .map(|(s, (n, c))| (*s, n.to_string(), *c))
             .collect();
         let canonical = self.unique_name_for(site, raw_name);
         let color = (site % 7) as u8;
         self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
         let conn_id = self.next_conn_id;
         self.connecting.insert(site, (conn_id, Arc::downgrade(stream)));
-        self.names.insert(site, (canonical.clone(), color));
+        self.names
+            .insert(site, (Arc::<str>::from(canonical.as_str()), color));
         Ok((conn_id, canonical, known, evicted_stream))
     }
 
@@ -1045,6 +1335,7 @@ impl RoomRoster {
         if self.connecting.get(&site).is_some_and(|(id, _)| *id == conn_id) {
             self.connecting.remove(&site);
             self.peers.insert(site, (conn_id, tx, Arc::downgrade(stream)));
+            self.refresh_senders_snapshot();
         }
         self.peers
             .iter()
@@ -1056,7 +1347,8 @@ impl RoomRoster {
     fn rename_member(&mut self, site: u32, raw_name: &str) -> String {
         let canonical = self.unique_name_for(site, raw_name);
         let color = (site % 7) as u8;
-        self.names.insert(site, (canonical.clone(), color));
+        self.names
+            .insert(site, (Arc::<str>::from(canonical.as_str()), color));
         canonical
     }
 
@@ -1075,6 +1367,7 @@ impl RoomRoster {
         if site != self.host_site {
             if matched_peer {
                 self.peers.remove(&site);
+                self.refresh_senders_snapshot();
             }
             self.peer_caps.remove(&site);
             self.names.remove(&site);
@@ -1123,207 +1416,6 @@ struct ActivePeerDownload {
     prefix_hash: crate::update::PrefixSha256,
     written: u64,
     last_pct: u64,
-}
-
-type SharedUpdateSeed =
-    Arc<Mutex<Option<(std::path::PathBuf, crate::update::SignedManifest)>>>;
-
-fn resolve_local_seed(
-    override_seed: &SharedUpdateSeed,
-) -> Option<(std::path::PathBuf, crate::update::SignedManifest)> {
-    if let Ok(g) = override_seed.lock() {
-        if let Some(pair) = g.clone() {
-            return Some(pair);
-        }
-    }
-    crate::update::local_signed_bundle()
-}
-
-const UPDATE_SLICE_RAW_BYTES: usize = 192 * 1024;
-const MAX_PENDING_SEED_JOBS: usize = 16;
-
-struct UpdateSeedJob {
-    my_site: u32,
-    to_site: u32,
-    req_version: String,
-    seed_override: SharedUpdateSeed,
-    alive: Arc<AtomicBool>,
-    use_compact_bin: Arc<AtomicBool>,
-    send_slice: Box<dyn Fn(Arc<sheetcore::wire::PreparedPayload>) -> bool + Send + 'static>,
-}
-
-#[derive(Clone, Default)]
-struct UpdateSeederQueue {
-    inner: Arc<(Mutex<UpdateSeederInner>, std::sync::Condvar)>,
-}
-
-#[derive(Default)]
-struct UpdateSeederInner {
-    queue: std::collections::VecDeque<UpdateSeedJob>,
-    worker_running: bool,
-    stopped: bool,
-}
-
-fn make_update_slice_payload(
-    from_site: u32,
-    to_site: u32,
-    version: &str,
-    offset: u64,
-    total: u64,
-    chunk: &[u8],
-    done: bool,
-    compact_bin: bool,
-) -> Arc<sheetcore::wire::PreparedPayload> {
-    if compact_bin {
-        let raw = sheetcore::sync::encode_update_slice_compact(
-            from_site, to_site, version, offset, total, chunk, done,
-        );
-        sheetcore::wire::prepare_compact_payload(raw, false)
-    } else {
-        let msg = Msg::UpdateSlice {
-            from_site,
-            to_site,
-            version: version.to_string(),
-            offset,
-            total,
-            data_b64: sheetcore::wire::b64_encode(chunk),
-            raw_data: Vec::new(),
-            done,
-        };
-        let json = serde_json::to_string(&msg).unwrap_or_default();
-        sheetcore::wire::prepare_payload(&json, false)
-    }
-}
-
-impl UpdateSeederQueue {
-    fn enqueue(&self, job: UpdateSeedJob) {
-        let (lock, cvar) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if g.stopped {
-            return;
-        }
-        if g.queue
-            .iter()
-            .any(|j| j.to_site == job.to_site && j.req_version == job.req_version)
-        {
-            return;
-        }
-        if g.queue.len() >= MAX_PENDING_SEED_JOBS {
-            let compact = job.use_compact_bin.load(Ordering::Acquire);
-            let reject = make_update_slice_payload(
-                job.my_site,
-                job.to_site,
-                &job.req_version,
-                0,
-                0,
-                &[],
-                true,
-                compact,
-            );
-            drop(g);
-            let _ = (job.send_slice)(reject);
-            return;
-        }
-        g.queue.push_back(job);
-        if !g.worker_running {
-            g.worker_running = true;
-            let runner = self.inner.clone();
-            spawn_collecting_thread(move || {
-                let (lock, cvar) = &*runner;
-                let mut buf = vec![0u8; UPDATE_SLICE_RAW_BYTES];
-                loop {
-                    let job = {
-                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if g.stopped {
-                            g.queue.clear();
-                            g.worker_running = false;
-                            return;
-                        }
-                        match g.queue.pop_front() {
-                            Some(j) => j,
-                            None => {
-                                let (mut g2, _) =
-                                    cvar.wait_timeout(g, Duration::from_millis(50)).unwrap();
-                                if g2.stopped {
-                                    g2.queue.clear();
-                                    g2.worker_running = false;
-                                    return;
-                                }
-                                match g2.queue.pop_front() {
-                                    Some(j) => j,
-                                    None => {
-                                        g2.worker_running = false;
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    run_single_seed_job(job, &mut buf);
-                }
-            });
-        } else {
-            cvar.notify_one();
-        }
-    }
-
-    fn shutdown(&self) {
-        let (lock, cvar) = &*self.inner;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        g.stopped = true;
-        g.queue.clear();
-        cvar.notify_all();
-    }
-}
-
-fn run_single_seed_job(job: UpdateSeedJob, buf: &mut [u8]) {
-    if !job.alive.load(Ordering::Acquire) {
-        return;
-    }
-    let Some((exe_path, manifest)) = resolve_local_seed(&job.seed_override) else {
-        return;
-    };
-    if manifest.version != job.req_version || !crate::update::verify_manifest_sig(&manifest) {
-        return;
-    }
-    let Ok(mut f) = std::fs::File::open(&exe_path) else {
-        return;
-    };
-    let Ok(md) = f.metadata() else {
-        return;
-    };
-    let total = md.len();
-    if total == 0 || total > 256 * 1024 * 1024 {
-        return;
-    }
-    let mut offset = 0u64;
-    while job.alive.load(Ordering::Acquire) {
-        let n = match std::io::Read::read(&mut f, buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        let next_off = offset + n as u64;
-        let done = next_off >= total;
-        let compact = job.use_compact_bin.load(Ordering::Acquire);
-        let payload = make_update_slice_payload(
-            job.my_site,
-            job.to_site,
-            &manifest.version,
-            offset,
-            total,
-            &buf[..n],
-            done,
-            compact,
-        );
-        if !(job.send_slice)(payload) {
-            break;
-        }
-        offset = next_off;
-        if done {
-            break;
-        }
-    }
 }
 
 fn accept_incoming_update_slice(
@@ -2074,6 +2166,15 @@ impl PreparedGuestSnapshot {
 #[derive(Clone, Debug)]
 struct HostWatermark {
     seq: u64,
+    /// Monotonic generation bumped on every `reset()` (`seed_snapshot` / teardown) so
+    /// `HostSnapshotCache` keys never collide across snapshot re-seeds.
+    seed_gen: u64,
+    /// Split snapshot revisions: value-only edits bump `cells_rev` (keeping style & merge
+    /// snapshot caches hot); style-only edits bump `styles_rev`; merge edits bump `merges_rev`;
+    /// structural/sort/tx mutations bump all three.
+    cells_rev: u64,
+    styles_rev: u64,
+    merges_rev: u64,
     /// Monotonic revision bumped ONLY on overlay-affecting mutations (styles, axis styles,
     /// merges, sheet metadata, structural shifts, room/pivot/shift transactions, formula
     /// additions/removals, saves, or clean->dirty transition). Plain cell value edits on
@@ -2115,6 +2216,10 @@ impl Default for HostWatermark {
     fn default() -> Self {
         Self {
             seq: 1,
+            seed_gen: 1,
+            cells_rev: 1,
+            styles_rev: 1,
+            merges_rev: 1,
             overlay_rev: 1,
             overlay_tag: Arc::new(AtomicU64::new(1)),
             clean_since_seed_or_save: false,
@@ -2144,6 +2249,10 @@ impl HostWatermark {
             overlay_tag.store(1, Ordering::Release);
         }
         *self = Self {
+            seed_gen: self.seed_gen.saturating_add(1).max(1),
+            cells_rev: self.cells_rev.saturating_add(1).max(1),
+            styles_rev: self.styles_rev.saturating_add(1).max(1),
+            merges_rev: self.merges_rev.saturating_add(1).max(1),
             overlay_rev: self.overlay_rev.saturating_add(1).max(1),
             overlay_tag,
             readback_gen: self.readback_gen.wrapping_add(1),
@@ -2230,11 +2339,22 @@ impl HostWatermark {
         self.overlay_rev
     }
 
-    fn bump(&mut self) -> u64 {
+    fn bump_seq_only(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
         self.bump_overlay_rev();
         self.clean_since_seed_or_save = false;
         self.seq
+    }
+
+    fn bump_all_snapshot_revs(&mut self) {
+        self.cells_rev = self.cells_rev.saturating_add(1);
+        self.styles_rev = self.styles_rev.saturating_add(1);
+        self.merges_rev = self.merges_rev.saturating_add(1);
+    }
+
+    fn bump(&mut self) -> u64 {
+        self.bump_all_snapshot_revs();
+        self.bump_seq_only()
     }
 
     fn record_ops<'a>(&mut self, ops: impl IntoIterator<Item = &'a Op>) -> u64 {
@@ -2244,6 +2364,7 @@ impl HostWatermark {
     /// Record ops into `op_seqs` right before `finalize_structural_barrier()` clears `op_log`.
     fn record_ops_for_barrier<'a>(&mut self, ops: impl IntoIterator<Item = &'a Op>) -> u64 {
         self.seq = self.seq.saturating_add(1);
+        self.cells_rev = self.cells_rev.saturating_add(1);
         let seq = self.seq;
         if self.clean_since_seed_or_save {
             self.clean_since_seed_or_save = false;
@@ -2271,7 +2392,8 @@ impl HostWatermark {
         count_hint: usize,
         keys: impl IntoIterator<Item = SeqKey>,
     ) -> u64 {
-        let seq = self.bump();
+        let seq = self.bump_seq_only();
+        self.styles_rev = self.styles_rev.saturating_add(1);
         let iter = keys.into_iter();
         if count_hint > 64 || iter.size_hint().0 > 64 {
             let mut batch: Vec<SeqKey> = Vec::with_capacity(count_hint.max(iter.size_hint().0));
@@ -2296,6 +2418,7 @@ impl HostWatermark {
         touches_formula: bool,
     ) -> u64 {
         self.seq = self.seq.saturating_add(1);
+        self.cells_rev = self.cells_rev.saturating_add(1);
         let seq = self.seq;
         if self.clean_since_seed_or_save || touches_formula {
             self.clean_since_seed_or_save = false;
@@ -2324,7 +2447,8 @@ impl HostWatermark {
         sheet: usize,
         coords: impl IntoIterator<Item = (u32, u32)>,
     ) -> u64 {
-        let seq = self.bump();
+        let seq = self.bump_seq_only();
+        self.styles_rev = self.styles_rev.saturating_add(1);
         for (r, c) in coords {
             let key = (sheet, r, c);
             if self.style_seqs.insert_cow(key, seq) != Some(seq) {
@@ -2355,7 +2479,7 @@ impl HostWatermark {
     }
 
     fn record_axis(&mut self, sheet: usize, patch: &AxisStylePatch) -> u64 {
-        let seq = self.bump();
+        let seq = self.bump_seq_only();
         self.cached_axis = None;
         if !patch.rows.is_empty() {
             let rm = Arc::make_mut(&mut self.axis_rows).entry(sheet).or_default();
@@ -2401,7 +2525,8 @@ impl HostWatermark {
     }
 
     fn record_merge(&mut self, sheet: usize, rect: (u32, u32, u32, u32), on: bool) -> u64 {
-        let seq = self.bump();
+        let seq = self.bump_seq_only();
+        self.merges_rev = self.merges_rev.saturating_add(1);
         let log = Arc::make_mut(&mut self.merges);
         if log.len() >= MAX_WATERMARK_META_LOG
             && let Some(evicted) = log.pop_front()
@@ -2413,7 +2538,10 @@ impl HostWatermark {
     }
 
     fn record_sheet_meta(&mut self, sheet: usize, kind: sheetcore::sync::SheetMetaKind) -> u64 {
-        let seq = self.bump();
+        let seq = self.bump_seq_only();
+        if matches!(kind, sheetcore::sync::SheetMetaKind::SheetTab(_)) {
+            self.bump_all_snapshot_revs();
+        }
         let log = Arc::make_mut(&mut self.sheet_meta);
         if log.len() >= MAX_WATERMARK_META_LOG
             && let Some(evicted) = log.pop_front()
@@ -2680,6 +2808,7 @@ impl HostWatermark {
         Arc::make_mut(&mut self.checkpoints).clear();
         self.op_log.clear();
         self.style_log.clear();
+        self.bump_all_snapshot_revs();
     }
 
     fn remap_sheets_remove(&mut self, at: usize, count: usize) {
@@ -2730,6 +2859,7 @@ impl HostWatermark {
         Arc::make_mut(&mut self.checkpoints).clear();
         self.op_log.clear();
         self.style_log.clear();
+        self.bump_all_snapshot_revs();
     }
 
     fn remap_sheets_reorder(&mut self, from: usize, to: usize) {
@@ -2762,6 +2892,7 @@ impl HostWatermark {
         Arc::make_mut(&mut self.checkpoints).clear();
         self.op_log.clear();
         self.style_log.clear();
+        self.bump_all_snapshot_revs();
     }
 
     fn remap_sheets_duplicate(&mut self, from: usize, to: usize) {
@@ -2821,6 +2952,7 @@ impl HostWatermark {
         Arc::make_mut(&mut self.checkpoints).clear();
         self.op_log.clear();
         self.style_log.clear();
+        self.bump_all_snapshot_revs();
     }
 }
 
@@ -3316,6 +3448,7 @@ pub struct Net {
     pending_sorts: Arc<Mutex<std::collections::BTreeMap<u64,Arc<SortBatch>>>>,
     local_sort_ranges: Mutex<Vec<(u64,u64)>>,
     cmd: Sender<Cmd>,
+    host_dispatch: Option<net_cursor::HostDispatchQueue<Cmd>>,
     pub events: Receiver<NetEvent>,
     // Coalesced events deferred at a UI frame boundary. Owned by the same
     // connection as the receiver so changing rooms cannot leak queued writes.
@@ -3340,6 +3473,8 @@ pub struct Net {
     host_baseline: Option<SharedBaseline>,
     formula_keys: Option<Arc<Mutex<BTreeSet<(usize, u32, u32)>>>>,
     host_watermark: Option<Arc<Mutex<HostWatermark>>>,
+    host_snapshot_cache: Option<net_snapshot_cache::HostSnapshotCache>,
+    host_relay_queue: Option<UpdateRelayQueue>,
     host_max_clock: Option<Arc<AtomicU64>>,
     host_wake_addr: Option<std::net::SocketAddr>,
     state: Option<SharedGrid<Op>>,
@@ -3353,6 +3488,8 @@ pub struct Net {
     pub(crate) before_sort_reply: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg(test)]
     pub(crate) before_sort_commit: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    #[cfg(test)]
+    host_sort_reply_timeout_ms: Arc<AtomicU64>,
     /// 宿主自己也是参与者：本地租约表 + 光标表 + 事件入口
     host_locks: Option<Arc<Mutex<sheetcore::sync::LockTable>>>,
     host_cursors: Option<Arc<Mutex<HashMap<u32, Cursor>>>>,
@@ -3403,6 +3540,16 @@ struct CursorSendThrottle {
 
 impl CursorSendThrottle {
     fn send_throttled(&self, cur: Cursor, cmd: &Sender<Cmd>, alive: &Arc<AtomicBool>) {
+        let cmd = cmd.clone();
+        self.send_throttled_with(cur, alive, move |latest| {
+            cmd.send(Cmd::BroadcastMsg(Msg::CursorMsg(latest))).is_ok()
+        });
+    }
+
+    fn send_throttled_with<F>(&self, cur: Cursor, alive: &Arc<AtomicBool>, emit: F)
+    where
+        F: Fn(Cursor) -> bool + Send + 'static,
+    {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if g.stopped {
@@ -3416,7 +3563,7 @@ impl CursorSendThrottle {
             // 前缘 0ms 立即发送：首次或间隔 >= 33ms 直接投递，零额外延迟、不唤醒辅助线程
             g.last_sent = Some(now);
             drop(g);
-            let _ = cmd.send(Cmd::BroadcastMsg(Msg::CursorMsg(cur)));
+            let _ = emit(cur);
             return;
         }
         // 33ms 窗口内高频连发：合并覆盖单槽 `pending`，复用常驻空闲退避线程尾随补发最终位置
@@ -3429,61 +3576,60 @@ impl CursorSendThrottle {
         #[cfg(test)]
         self.spawns.fetch_add(1, Ordering::Relaxed);
         let runner = self.inner.clone();
-        let cmd = cmd.clone();
         let alive = alive.clone();
         let _ = spawn_named_collecting_thread("cellan-cursor-throttle", move || {
             let (lock, cvar) = &*runner;
-                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if g.stopped || !alive.load(Ordering::Acquire) {
+                    g.pending = None;
+                    g.worker_armed = false;
+                    return;
+                }
+                if g.pending.is_none() {
+                    let (g2, wait_res) = cvar
+                        .wait_timeout(g, CURSOR_WORKER_IDLE_TTL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = g2;
                     if g.stopped || !alive.load(Ordering::Acquire) {
                         g.pending = None;
                         g.worker_armed = false;
                         return;
                     }
-                    if g.pending.is_none() {
-                        let (g2, wait_res) = cvar
-                            .wait_timeout(g, CURSOR_WORKER_IDLE_TTL)
-                            .unwrap_or_else(|e| e.into_inner());
-                        g = g2;
-                        if g.stopped || !alive.load(Ordering::Acquire) {
-                            g.pending = None;
-                            g.worker_armed = false;
-                            return;
-                        }
-                        if g.pending.is_none() && wait_res.timed_out() {
-                            g.worker_armed = false;
-                            return;
-                        }
-                        continue;
-                    }
-                    let wait_dur = g
-                        .last_sent
-                        .map(|t| {
-                            (t + CURSOR_SEND_THROTTLE)
-                                .saturating_duration_since(std::time::Instant::now())
-                        })
-                        .unwrap_or(Duration::ZERO);
-                    if !wait_dur.is_zero() {
-                        let (g2, _) = cvar
-                            .wait_timeout(g, wait_dur)
-                            .unwrap_or_else(|e| e.into_inner());
-                        g = g2;
-                        continue;
-                    }
-                    let Some(latest) = g.pending.take() else {
-                        continue;
-                    };
-                    g.last_sent = Some(std::time::Instant::now());
-                    drop(g);
-                    if cmd.send(Cmd::BroadcastMsg(Msg::CursorMsg(latest))).is_err() {
-                        let mut g_err = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        g_err.pending = None;
-                        g_err.worker_armed = false;
+                    if g.pending.is_none() && wait_res.timed_out() {
+                        g.worker_armed = false;
                         return;
                     }
-                    g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
                 }
-            });
+                let wait_dur = g
+                    .last_sent
+                    .map(|t| {
+                        (t + CURSOR_SEND_THROTTLE)
+                            .saturating_duration_since(std::time::Instant::now())
+                    })
+                    .unwrap_or(Duration::ZERO);
+                if !wait_dur.is_zero() {
+                    let (g2, _) = cvar
+                        .wait_timeout(g, wait_dur)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = g2;
+                    continue;
+                }
+                let Some(latest) = g.pending.take() else {
+                    continue;
+                };
+                g.last_sent = Some(std::time::Instant::now());
+                drop(g);
+                if !emit(latest) {
+                    let mut g_err = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g_err.pending = None;
+                    g_err.worker_armed = false;
+                    return;
+                }
+                g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        });
     }
 
     fn rename_pending(&self, canonical: &str) {
@@ -3915,6 +4061,15 @@ impl Drop for Net {
         if let Some(wm) = self.host_watermark.take() {
             lock_unpoison(&wm).reset();
         }
+        if let Some(cache) = self.host_snapshot_cache.take() {
+            cache.clear();
+        }
+        if let Some(relay) = self.host_relay_queue.take() {
+            relay.stop();
+        }
+        if let Some(dispatch) = self.host_dispatch.take() {
+            dispatch.stop_and_clear();
+        }
         if let Some(fk) = self.formula_keys.take() {
             lock_unpoison(&fk).clear();
         }
@@ -4088,10 +4243,14 @@ fn write_binary_frame<W: Write>(stream: &mut W, frame: &[u8]) -> std::io::Result
 
 /// 宿主写线程内部控制前缀：明文未加密拒绝报文（认证失败时发给尚未建立会话的对端）
 const CTRL_RAW_LINE_PREFIX: char = '\u{1}';
-/// 宿主写线程内部控制哨兵：写完 v2 `Welcome` 后原子切换至 v3 二进制帧封装（JSON 内层）
+/// 宿主写线程内部控制哨兵：写完 v2 `Welcome` 后原子切换至 v3 二进制帧封装（JSON 内层 + Deflate）
 const CTRL_ENABLE_BINARY_V3: &str = "\u{2}";
-/// 宿主写线程内部控制哨兵：写完 v2 `Welcome` 后原子切换至 v3 紧凑二进制帧封装（`V3_FLAG_COMPACT_BIN`）
+/// 宿主写线程内部控制哨兵：写完 v2 `Welcome` 后原子切换至 v3 紧凑二进制帧封装（`V3_FLAG_COMPACT_BIN` + Deflate）
 const CTRL_ENABLE_COMPACT_V3: &str = "\u{3}";
+/// 宿主写线程内部控制哨兵：写完 v2 `Welcome` 后原子切换至 v3 二进制帧封装（JSON 内层 + LZ4）
+const CTRL_ENABLE_BINARY_V3_LZ4: &str = "\u{4}";
+/// 宿主写线程内部控制哨兵：写完 v2 `Welcome` 后原子切换至 v3 紧凑二进制帧封装（Gen 8 + LZ4）
+const CTRL_ENABLE_COMPACT_V3_LZ4: &str = "\u{5}";
 
 enum IntroFrame {
     Line(String),
@@ -4157,6 +4316,8 @@ struct HostOutput {
     sess: sheetcore::wire::Session,
     binary_v3: bool,
     compact_v3: bool,
+    use_lz4: bool,
+    use_compact_v8: bool,
     scratch: Vec<u8>,
 }
 
@@ -4167,13 +4328,30 @@ impl HostOutput {
             sess,
             binary_v3: false,
             compact_v3: false,
+            use_lz4: false,
+            use_compact_v8: false,
             scratch: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn use_lz4(&self) -> bool {
+        self.use_lz4
+    }
+
+    #[inline]
+    fn wire_codec(&self) -> sheetcore::wire::WireCompression {
+        if self.use_lz4 {
+            sheetcore::wire::WireCompression::Lz4
+        } else {
+            sheetcore::wire::WireCompression::Deflate
         }
     }
 
     fn write_plain_opt(&mut self, plain: &str, flush: bool) -> std::io::Result<()> {
         if self.binary_v3 {
-            self.sess.seal_binary_into(plain, true, &mut self.scratch);
+            self.sess
+                .seal_binary_with_codec_into(plain, self.wire_codec(), &mut self.scratch);
             let res = write_binary_frame_opt(&mut self.writer, &self.scratch, flush);
             if self.scratch.capacity() > 512 * 1024 {
                 self.scratch = Vec::new();
@@ -4192,7 +4370,7 @@ impl HostOutput {
     fn write_compact_opt(&mut self, raw: &[u8], flush: bool) -> std::io::Result<()> {
         if self.binary_v3 && self.compact_v3 {
             self.sess
-                .seal_compact_binary_into(raw, true, &mut self.scratch);
+                .seal_compact_binary_with_codec_into(raw, self.wire_codec(), &mut self.scratch);
             let res = write_binary_frame_opt(&mut self.writer, &self.scratch, flush);
             if self.scratch.capacity() > 512 * 1024 {
                 self.scratch = Vec::new();
@@ -4215,7 +4393,30 @@ impl HostOutput {
         prepared: &sheetcore::wire::PreparedPayload,
         flush: bool,
     ) -> std::io::Result<()> {
+        let lz4_unsupported =
+            prepared.compression() == sheetcore::wire::WireCompression::Lz4 && !self.use_lz4;
         if self.binary_v3 && (!prepared.is_compact_bin() || self.compact_v3) {
+            if lz4_unsupported {
+                // Defense-in-depth: never send V3_FLAG_LZ4 to a Gen 7 peer; transcode safely to Deflate.
+                if prepared.is_compact_bin() {
+                    let Some(raw) = prepared.decode_compact_bytes() else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid compact LZ4 prepared payload",
+                        ));
+                    };
+                    return self.write_compact_opt(&raw, flush);
+                }
+                let Some(plain_bytes) = prepared.decode_plain_bytes() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid JSON LZ4 prepared payload",
+                    ));
+                };
+                let plain = std::str::from_utf8(&plain_bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                return self.write_plain_opt(plain, flush);
+            }
             self.sess.seal_prepared_binary_into(prepared, &mut self.scratch);
             let res = write_binary_frame_opt(&mut self.writer, &self.scratch, flush);
             if self.scratch.capacity() > 512 * 1024 {
@@ -4252,14 +4453,26 @@ struct GuestSend {
     sort_permutation: bool,
     binary_v3: bool,
     compact_v3: bool,
+    use_lz4: bool,
+    use_compact_v8: bool,
     scratch: Vec<u8>,
     acks: Arc<Mutex<Receiver<(u64, SortResponse)>>>,
 }
 
 impl GuestSend {
+    #[inline]
+    fn wire_codec(&self) -> sheetcore::wire::WireCompression {
+        if self.use_lz4 {
+            sheetcore::wire::WireCompression::Lz4
+        } else {
+            sheetcore::wire::WireCompression::Deflate
+        }
+    }
+
     fn write_plain_opt<W: Write>(&mut self, w: &mut W, plain: &str, flush: bool) -> std::io::Result<()> {
         if self.binary_v3 {
-            self.sess.seal_binary_into(plain, true, &mut self.scratch);
+            self.sess
+                .seal_binary_with_codec_into(plain, self.wire_codec(), &mut self.scratch);
             let res = write_binary_frame_opt(w, &self.scratch, flush);
             if self.scratch.capacity() > 512 * 1024 {
                 self.scratch = Vec::new();
@@ -4277,9 +4490,9 @@ impl GuestSend {
 
     fn write_msg_opt<W: Write>(&mut self, w: &mut W, msg: &Msg, flush: bool) -> std::io::Result<()> {
         if self.binary_v3 && self.compact_v3 {
-            let raw = sheetcore::sync::encode_msg_compact(msg);
+            let raw = sheetcore::sync::encode_msg_compact_for_gen(msg, self.use_compact_v8);
             self.sess
-                .seal_compact_binary_into(&raw, true, &mut self.scratch);
+                .seal_compact_binary_with_codec_into(&raw, self.wire_codec(), &mut self.scratch);
             let res = write_binary_frame_opt(w, &self.scratch, flush);
             if self.scratch.capacity() > 512 * 1024 {
                 self.scratch = Vec::new();
@@ -4298,7 +4511,38 @@ impl GuestSend {
         prepared: &sheetcore::wire::PreparedPayload,
         flush: bool,
     ) -> std::io::Result<()> {
+        let lz4_unsupported =
+            prepared.compression() == sheetcore::wire::WireCompression::Lz4 && !self.use_lz4;
         if self.binary_v3 && (!prepared.is_compact_bin() || self.compact_v3) {
+            if lz4_unsupported {
+                if prepared.is_compact_bin() {
+                    let Some(raw) = prepared.decode_compact_bytes() else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid compact LZ4 prepared payload",
+                        ));
+                    };
+                    self.sess.seal_compact_binary_with_codec_into(
+                        &raw,
+                        self.wire_codec(),
+                        &mut self.scratch,
+                    );
+                    let res = write_binary_frame_opt(w, &self.scratch, flush);
+                    if self.scratch.capacity() > 512 * 1024 {
+                        self.scratch = Vec::new();
+                    }
+                    return res;
+                }
+                let Some(plain_bytes) = prepared.decode_plain_bytes() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid JSON LZ4 prepared payload",
+                    ));
+                };
+                let plain = std::str::from_utf8(&plain_bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                return self.write_plain_opt(w, plain, flush);
+            }
             self.sess.seal_prepared_binary_into(prepared, &mut self.scratch);
             let res = write_binary_frame_opt(w, &self.scratch, flush);
             if self.scratch.capacity() > 512 * 1024 {
@@ -6516,6 +6760,7 @@ impl OverlayStylePaletteEmitter {
 
 /// 流式下发样式快照（合并只读 `BaselineBook` 与稀疏覆盖 `Grid<CellStyle>`，零百万级中间 Vec）：
 /// 现代客户端按 `StyleId` / `Arc` 指针直接构造调色板分片，消除逐格克隆 `CellStyle` 与重复哈希。
+#[cfg(test)]
 fn stream_snapshot_styles(
     baseline: Option<&BaselineBook>,
     overlay: &Grid<sheetcore::style::CellStyle>,
@@ -6621,14 +6866,23 @@ fn stream_snapshot_styles(
 fn send_snapshot_chunk_refs(
     refs: &[&Op],
     compact_v3: bool,
+    allow_utf16_tag: bool,
     tx: &std::sync::mpsc::SyncSender<IntroFrame>,
 ) -> bool {
     if refs.is_empty() {
         return true;
     }
     if compact_v3 {
-        let raw = sheetcore::sync::encode_snapshot_chunk_ref_compact(refs, false);
-        tx.send(IntroFrame::Compact(raw)).is_ok()
+        for raw in sheetcore::sync::encode_snapshot_chunk_ref_compact_frames(
+            refs,
+            false,
+            allow_utf16_tag,
+        ) {
+            if tx.send(IntroFrame::Compact(raw)).is_err() {
+                return false;
+            }
+        }
+        true
     } else {
         let frame = sheetcore::sync::SnapshotChunkRef {
             t: "SnapshotChunk",
@@ -6640,6 +6894,7 @@ fn send_snapshot_chunk_refs(
 }
 
 /// 流式下发单元格快照（直接借用 `&Op` 序列化，空覆盖表完全跳过 B-Tree 探查，紧凑模式下零 JSON 分配）
+#[cfg(test)]
 fn stream_snapshot_ops(
     baseline: Option<&BaselineBook>,
     overlay: &Grid<Op>,
@@ -6659,7 +6914,7 @@ fn stream_snapshot_ops(
             return true;
         }
         let refs: Vec<&Op> = chunk.iter().collect();
-        send_snapshot_chunk_refs(&refs, compact_v3, tx)
+        send_snapshot_chunk_refs(&refs, compact_v3, false, tx)
     };
 
     if let Some(base) = baseline {
@@ -6714,7 +6969,7 @@ fn stream_snapshot_ops(
             let text_len = op.value.text_payload_len();
             let size = text_len + op.formula.as_deref().map_or(0, str::len) + 64;
             if !refs.is_empty() && (refs.len() >= chunk_cap || bytes + size > byte_cap) {
-                if !send_snapshot_chunk_refs(&refs, compact_v3, tx) {
+                if !send_snapshot_chunk_refs(&refs, compact_v3, false, tx) {
                     return false;
                 }
                 refs.clear();
@@ -6723,7 +6978,7 @@ fn stream_snapshot_ops(
             bytes += size;
             refs.push(op);
         }
-        if !refs.is_empty() && !send_snapshot_chunk_refs(&refs, compact_v3, tx) {
+        if !refs.is_empty() && !send_snapshot_chunk_refs(&refs, compact_v3, false, tx) {
             return false;
         }
     }
@@ -7029,6 +7284,12 @@ impl Net {
             .store(block, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_host_sort_reply_timeout_for_test(&self, timeout: Duration) {
+        self.host_sort_reply_timeout_ms
+            .store(timeout.as_millis().max(1) as u64, Ordering::Release);
+    }
+
     /// 供宿主后台心跳线程监听 `Net::shutdown()`，确保即便测试或异常路径直接关闭 `Net`，心跳线程也会立即停写退出。
     pub fn alive_flag(&self) -> Arc<AtomicBool> {
         self.alive.clone()
@@ -7174,6 +7435,9 @@ impl Net {
             ha.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         *self.staged_save_cursor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(cache) = &self.host_snapshot_cache {
+            cache.clear();
+        }
         let mut seeded_wm_key = None;
         if let Some(wm) = &self.host_watermark {
             let mut w_guard = wm.lock().unwrap_or_else(|e| e.into_inner());
@@ -7308,8 +7572,22 @@ impl Net {
     fn expire_host_locks(&self) {
         let Some(locks) = &self.host_locks else { return };
         let dead = locks.lock().unwrap_or_else(|e| e.into_inner()).expire(self.host_now_ms());
+        if dead.is_empty() {
+            return;
+        }
+        let peers = self
+            .host_roster
+            .as_ref()
+            .map(|r| lock_unpoison(r).all_senders())
+            .unwrap_or_default();
         for (sheet, row, col, site) in dead {
-            if let Ok(s) = serde_json::to_string(&Msg::LockRelease { site, sheet, row, col }) {
+            let msg = Msg::LockRelease { site, sheet, row, col };
+            if let Some(dispatch) = &self.host_dispatch {
+                if !peers.is_empty() {
+                    let _ = dispatch
+                        .push_priority(Cmd::Deliver(peers.clone(), RoomChange::Message(msg)));
+                }
+            } else if let Ok(s) = serde_json::to_string(&msg) {
                 let _ = self.cmd.send(Cmd::Broadcast(s));
             }
             let _ = self.evt_tx.send(NetEvent::LockRelease { site, sheet, row, col });
@@ -7942,21 +8220,36 @@ impl Net {
                 };
                 (outcome, evicted)
             };
-            for (psh, pr, pc) in evicted {
-                if let Ok(s) = serde_json::to_string(&Msg::LockRelease {
-                    site: self.site,
-                    sheet: psh,
-                    row: pr,
-                    col: pc,
-                }) {
-                    let _ = self.cmd.send(Cmd::Broadcast(s));
+            if !evicted.is_empty() {
+                let peers = self
+                    .host_roster
+                    .as_ref()
+                    .map(|r| lock_unpoison(r).all_senders())
+                    .unwrap_or_default();
+                for (psh, pr, pc) in evicted {
+                    let msg = Msg::LockRelease {
+                        site: self.site,
+                        sheet: psh,
+                        row: pr,
+                        col: pc,
+                    };
+                    if let Some(dispatch) = &self.host_dispatch {
+                        if !peers.is_empty() {
+                            let _ = dispatch.push_priority(Cmd::Deliver(
+                                peers.clone(),
+                                RoomChange::Message(msg),
+                            ));
+                        }
+                    } else if let Ok(s) = serde_json::to_string(&msg) {
+                        let _ = self.cmd.send(Cmd::Broadcast(s));
+                    }
+                    let _ = self.evt_tx.send(NetEvent::LockRelease {
+                        site: self.site,
+                        sheet: psh,
+                        row: pr,
+                        col: pc,
+                    });
                 }
-                let _ = self.evt_tx.send(NetEvent::LockRelease {
-                    site: self.site,
-                    sheet: psh,
-                    row: pr,
-                    col: pc,
-                });
             }
             match outcome {
                 sheetcore::sync::LockOutcome::Denied { holder, name: hn } => {
@@ -7976,7 +8269,14 @@ impl Net {
                         row,
                         col,
                     };
-                    if let Ok(s) = serde_json::to_string(&msg) {
+                    if let (Some(dispatch), Some(roster)) = (&self.host_dispatch, &self.host_roster)
+                    {
+                        let peers = lock_unpoison(roster).all_senders();
+                        if !peers.is_empty() {
+                            let _ = dispatch
+                                .push_priority(Cmd::Deliver(peers, RoomChange::Message(msg)));
+                        }
+                    } else if let Ok(s) = serde_json::to_string(&msg) {
                         let _ = self.cmd.send(Cmd::Broadcast(s));
                     }
                     let _ = self.evt_tx.send(NetEvent::LockOk {
@@ -8009,7 +8309,12 @@ impl Net {
             }
         }
         let msg = Msg::LockRelease { site: self.site, sheet, row, col };
-        if let Ok(s) = serde_json::to_string(&msg) {
+        if let (Some(dispatch), Some(roster)) = (&self.host_dispatch, &self.host_roster) {
+            let peers = lock_unpoison(roster).all_senders();
+            if !peers.is_empty() {
+                let _ = dispatch.push_priority(Cmd::Deliver(peers, RoomChange::Message(msg)));
+            }
+        } else if let Ok(s) = serde_json::to_string(&msg) {
             let _ = self.cmd.send(Cmd::Broadcast(s));
         }
     }
@@ -8882,9 +9187,9 @@ impl Net {
             if let Some(seq) = wm_seq {
                 emit_room_watermark(&self.cmd, roster, seq, struct_rev);
             }
-        } else if let Ok(s) = serde_json::to_string(&msg) {
+        } else {
             self.note_local_watermark_edit();
-            let _ = self.cmd.send(Cmd::Broadcast(s));
+            let _ = self.cmd.send(Cmd::BroadcastMsg(msg));
         }
     }
 
@@ -9280,7 +9585,19 @@ impl Net {
         cur.site = self.site;
         cur.color = (self.site % 7) as u8;
         if let Some(roster) = &self.host_roster {
-            cur.name = roster.lock().unwrap_or_else(|e| e.into_inner()).name_of(self.site);
+            let (auth_name, _) = lock_unpoison(roster).cursor_route(self.site);
+            cur.name = auth_name.to_string();
+            if let Some(hc) = &self.host_cursors {
+                hc.lock().unwrap_or_else(|e| e.into_inner()).insert(cur.site, cur.clone());
+            }
+            let roster = Arc::clone(roster);
+            let host_site = self.site;
+            self.cursor_throttle.send_throttled_with(cur, &self.alive, move |latest| {
+                let (_, peers_snap) = lock_unpoison(&roster).cursor_route(host_site);
+                deliver_cursor_to_peers(host_site, &latest, &peers_snap);
+                true
+            });
+            return;
         }
         if let Some(hc) = &self.host_cursors {
             hc.lock().unwrap_or_else(|e| e.into_inner()).insert(cur.site, cur.clone());
@@ -9687,11 +10004,20 @@ impl Net {
             let _ = socket.shutdown(std::net::Shutdown::Write);
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
-        self.seeder_queue.shutdown();
+        self.seeder_queue.stop();
+        if let Some(ref relay) = self.host_relay_queue {
+            relay.stop();
+        }
+        if let Some(ref cache) = self.host_snapshot_cache {
+            cache.clear();
+        }
         self.cursor_throttle.shutdown();
         self.audit_sync_sender.shutdown();
         self.finish_structure();
         self.pending_sorts.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some(ref dispatch) = self.host_dispatch {
+            dispatch.stop_and_clear();
+        }
         let _ = self.cmd.send(Cmd::Stop);
         crate::recalc_sched::collect_current_thread_heap();
         sheetcore::formula::request_worker_heap_collect();
@@ -9835,6 +10161,17 @@ fn host_initialized(
     let room_salt_b64 = sheetcore::wire::b64_encode(&room_salt);
     let sockets = Arc::new(Mutex::new(Vec::new()));
     let (cmd_tx, cmd_rx) = channel::<Cmd>();
+    let host_dispatch = net_cursor::HostDispatchQueue::<Cmd>::new();
+    let host_dispatch_for_self = host_dispatch.clone();
+    let host_snapshot_cache = net_snapshot_cache::HostSnapshotCache::new();
+    let host_snapshot_cache_for_self = host_snapshot_cache.clone();
+    let host_relay_queue = UpdateRelayQueue::new();
+    let host_relay_queue_for_self = host_relay_queue.clone();
+    #[cfg(test)]
+    let host_sort_reply_timeout_ms =
+        Arc::new(AtomicU64::new(HOST_SORT_REPLY_TIMEOUT.as_millis() as u64));
+    #[cfg(test)]
+    let host_sort_reply_timeout_for_self = host_sort_reply_timeout_ms.clone();
     let (evt_raw_tx, evt_rx) = channel::<NetEvent>();
     let (evt_tx, wake_ctx) = EvtTx::new(evt_raw_tx, true);
     let alive = Arc::new(AtomicBool::new(true));
@@ -9868,15 +10205,35 @@ fn host_initialized(
     #[cfg(test)]
     let block_exit_flush_for_test = Arc::new(AtomicBool::new(false));
 
-    // 广播与定向单播分发
+    // 命令桥接线程：零压缩零 I/O，仅按 FIFO 将 mpsc 批量命令送入 HostDispatchQueue 双通道队列
+    {
+        let bridge_dispatch = host_dispatch.clone();
+        spawn_collecting_thread(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                if matches!(cmd, Cmd::Stop) {
+                    bridge_dispatch.stop();
+                    return;
+                }
+                if is_priority_host_cmd(&cmd) {
+                    let _ = bridge_dispatch.push_priority(cmd);
+                } else {
+                    let _ = bridge_dispatch.push_bulk(cmd);
+                }
+            }
+            bridge_dispatch.stop();
+        });
+    }
+
+    // 广播与定向单播分发（双车道：高优控制帧严格先于大批量压缩帧出队）
     {
         let roster = roster.clone();
         let dispatch_events = evt_tx.clone();
         let alive = alive.clone();
+        let dispatch_rx = host_dispatch.clone();
         #[cfg(test)]
         let block_exit_flush_for_dispatcher = block_exit_flush_for_test.clone();
         spawn_collecting_thread(move || {
-            while let Ok(cmd) = cmd_rx.recv() {
+            while let Some(cmd) = dispatch_rx.recv_next() {
                 if !alive.load(Ordering::SeqCst) {
                     break;
                 }
@@ -9894,7 +10251,7 @@ fn host_initialized(
                     }
                     Cmd::BroadcastMsg(msg) => {
                         let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        broadcast_msg_to(&senders, &msg);
+                        fanout_msg_to(&senders, &msg);
                     }
                     Cmd::GuestStructure(..)
                     | Cmd::GuestStructureLine(..)
@@ -9905,7 +10262,7 @@ fn host_initialized(
                     Cmd::Style(_) => unreachable!("client style dispatch is guest-only"),
                     Cmd::Deliver(peers, change) => {
                         let send = |line: String| {
-                            broadcast_line_to(&peers, line);
+                            fanout_line_to(&peers, line);
                         };
                         match change {
                             RoomChange::Sort(batch) => {
@@ -9914,7 +10271,9 @@ fn host_initialized(
                                 }
                             }
                             RoomChange::Correction(correction) => {
-                                for peer in &peers { let _ = peer.send_frame(LiveFrame::Correction(correction.clone())); }
+                                for peer in &peers {
+                                    let _ = peer.send_frame(LiveFrame::Correction(correction.clone()));
+                                }
                             }
                             RoomChange::Cells(ops) => {
                                 let shared: Vec<Arc<Op>> = ops.into_iter().map(Arc::new).collect();
@@ -9922,6 +10281,9 @@ fn host_initialized(
                             }
                             RoomChange::SharedCells(ops) => {
                                 shared_cell_frames_to_peers(&ops, &peers);
+                            }
+                            RoomChange::PreEncodedLine(line) => {
+                                send(line);
                             }
                             RoomChange::RoomTxCommittedPreEncoded {
                                 site,
@@ -9941,8 +10303,8 @@ fn host_initialized(
                                 ));
                             }
                             RoomChange::Message(msg) => match &msg {
-                                Msg::Watermark { .. } | Msg::CursorMsg(_) => {
-                                    broadcast_msg_to(&peers, &msg);
+                                Msg::Watermark { .. } | Msg::CursorMsg(_) | Msg::MergeOp { .. } => {
+                                    fanout_msg_to(&peers, &msg);
                                 }
                                 Msg::StylePaletteOp { site, sheet, ts, palette, items }
                                     if items.len() <= sheetcore::sync::MAX_BATCH_ITEMS =>
@@ -9953,21 +10315,47 @@ fn host_initialized(
                                         palette_peers.into_iter().partition(LiveSender::is_compact_v3);
                                     if !plain_peers.is_empty() && !send_plain_palette_styles(
                                         *site, *sheet, *ts, palette, items, MAX_PLAIN_LINE,
-                                        |line| { broadcast_line_to(&plain_peers, line); true },
+                                        |line| { fanout_line_to(&plain_peers, line); true },
                                     ) {
                                         let _ = dispatch_events.send(NetEvent::Error("协作修改未能完整发送".into()));
                                     }
                                     if !compact_peers.is_empty() {
-                                        let raw = sheetcore::sync::encode_msg_compact(&msg);
+                                        let mut raw = sheetcore::sync::encode_msg_compact(&msg);
                                         if raw.len() <= MAX_PLAIN_LINE {
-                                            let prep =
-                                                sheetcore::wire::prepare_compact_payload(raw, true);
+                                            let any_lz4 =
+                                                compact_peers.iter().any(LiveSender::uses_lz4);
+                                            let any_deflate =
+                                                compact_peers.iter().any(|p| !p.uses_lz4());
+                                            let lz4_prep = any_lz4.then(|| {
+                                                let bytes = if any_deflate {
+                                                    raw.clone()
+                                                } else {
+                                                    std::mem::take(&mut raw)
+                                                };
+                                                sheetcore::wire::prepare_compact_payload_with_codec(
+                                                    bytes,
+                                                    sheetcore::wire::WireCompression::Lz4,
+                                                )
+                                            });
+                                            let deflate_prep = any_deflate.then(|| {
+                                                sheetcore::wire::prepare_compact_payload_with_codec(
+                                                    raw,
+                                                    sheetcore::wire::WireCompression::Deflate,
+                                                )
+                                            });
                                             for p in &compact_peers {
-                                                let _ = p.send_prepared(Arc::clone(&prep));
+                                                let prep = if p.uses_lz4() {
+                                                    lz4_prep.as_ref()
+                                                } else {
+                                                    deflate_prep.as_ref()
+                                                };
+                                                if let Some(prep) = prep {
+                                                    let _ = p.send_prepared(Arc::clone(prep));
+                                                }
                                             }
                                         } else {
                                             let send_c = |line: String| {
-                                                broadcast_line_to(&compact_peers, line);
+                                                fanout_line_to(&compact_peers, line);
                                                 true
                                             };
                                             if !send_room_message(msg.clone(), MAX_PLAIN_LINE, send_c, || {}) {
@@ -9977,7 +10365,7 @@ fn host_initialized(
                                     }
                                     if !legacy_peers.is_empty() {
                                         let send_l = |line: String| {
-                                            broadcast_line_to(&legacy_peers, line);
+                                            fanout_line_to(&legacy_peers, line);
                                             true
                                         };
                                         if !send_room_message(msg, MAX_PLAIN_LINE, send_l, || {}) {
@@ -9995,7 +10383,7 @@ fn host_initialized(
                     }
                     Cmd::Broadcast(s) => {
                         let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
-                        broadcast_line_to(&senders, s);
+                        fanout_line_to(&senders, s);
                     }
                     Cmd::SendTo(target_site, s) => {
                         let target = roster.lock().unwrap_or_else(|e| e.into_inner()).sender_of(target_site);
@@ -10100,8 +10488,10 @@ fn host_initialized(
 
     // 租约巡检：断线/崩溃的人 20 秒后自动放锁（可被 shutdown 立即唤醒退出）
     {
+        let room_order = room_order.clone();
         let locks = locks.clone();
         let roster = roster.clone();
+        let host_dispatch = host_dispatch.clone();
         let alive = alive.clone();
         let stop_signal = stop_signal.clone();
         let evt_tx = evt_tx.clone();
@@ -10110,16 +10500,21 @@ fn host_initialized(
             if wait_or_stopped(&stop_signal, &alive, Duration::from_secs(5)) {
                 break;
             }
-            let dead = locks.lock().unwrap_or_else(|e| e.into_inner()).expire(now_ms());
+            if lock_unpoison(&locks).is_empty() {
+                continue;
+            }
+            let _order = lock_unpoison(&room_order);
+            let dead = lock_unpoison(&locks).expire(now_ms());
             if dead.is_empty() {
                 continue;
             }
-            let senders = roster.lock().unwrap_or_else(|e| e.into_inner()).all_senders();
+            let senders = lock_unpoison(&roster).all_senders();
             for (sheet, row, col, site) in dead {
-                let line = serde_json::to_string(&Msg::LockRelease { site, sheet, row, col })
-                    .unwrap();
-                for ptx in &senders {
-                    let _ = ptx.send(line.clone());
+                if !senders.is_empty() {
+                    let _ = host_dispatch.push_priority(Cmd::Deliver(
+                        senders.clone(),
+                        RoomChange::Message(Msg::LockRelease { site, sheet, row, col }),
+                    ));
                 }
                 let _ = evt_tx.send(NetEvent::LockRelease { site, sheet, row, col });
             }
@@ -10158,6 +10553,11 @@ fn host_initialized(
         #[cfg(test)]
         let before_sort_commit = before_sort_commit.clone();
         let cmd = cmd_tx.clone();
+        let host_dispatch_outer = host_dispatch.clone();
+        let snapshot_cache_outer = host_snapshot_cache.clone();
+        let relay_queue_outer = host_relay_queue.clone();
+        #[cfg(test)]
+        let host_sort_reply_timeout_outer = host_sort_reply_timeout_ms.clone();
         let roster = roster.clone();
         let host_baseline_outer = host_baseline.clone();
         let formula_keys_outer = formula_keys.clone();
@@ -10250,6 +10650,11 @@ fn host_initialized(
                 #[cfg(test)]
                 let before_sort_commit = before_sort_commit.clone();
                 let cmd = cmd.clone();
+                let host_dispatch = host_dispatch_outer.clone();
+                let snapshot_cache = snapshot_cache_outer.clone();
+                let relay_queue = relay_queue_outer.clone();
+                #[cfg(test)]
+                let host_sort_reply_timeout_ms = host_sort_reply_timeout_outer.clone();
                 let host_baseline = host_baseline_outer.clone();
                 let formula_keys = formula_keys_outer.clone();
                 let host_watermark = host_watermark_outer.clone();
@@ -10319,19 +10724,38 @@ fn host_initialized(
                     let (ack_tx, ack_rx) = channel::<(u64,SortResponse)>();
                     let can_sort = Arc::new(AtomicBool::new(false));
                     let write_sort = can_sort.clone();
+                    let write_palette = tx.palette_styles.clone();
+                    let writer_cursor_mailbox = tx.cursor_mailbox.clone();
                     let (intro, intro_rx) = std::sync::mpsc::sync_channel::<IntroFrame>(8);
                     let mut intro = Some(intro);
                     let write_out = output.clone();
+                    #[cfg(test)]
+                    let writer_sort_timeout_ms = host_sort_reply_timeout_ms.clone();
                     spawn_collecting_thread(move || {
                         let send_line_opt = |s: String, flush: bool| -> bool {
                             let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
                             if s == CTRL_ENABLE_BINARY_V3 {
                                 out.binary_v3 = true;
+                                out.use_lz4 = false;
                                 return !flush || out.writer.flush().is_ok();
                             }
                             if s == CTRL_ENABLE_COMPACT_V3 {
                                 out.binary_v3 = true;
                                 out.compact_v3 = true;
+                                out.use_lz4 = false;
+                                out.use_compact_v8 = false;
+                                return !flush || out.writer.flush().is_ok();
+                            }
+                            if s == CTRL_ENABLE_BINARY_V3_LZ4 {
+                                out.binary_v3 = true;
+                                out.use_lz4 = true;
+                                return !flush || out.writer.flush().is_ok();
+                            }
+                            if s == CTRL_ENABLE_COMPACT_V3_LZ4 {
+                                out.binary_v3 = true;
+                                out.compact_v3 = true;
+                                out.use_lz4 = true;
+                                out.use_compact_v8 = true;
                                 return !flush || out.writer.flush().is_ok();
                             }
                             if let Some(denial) = s.strip_prefix(CTRL_RAW_LINE_PREFIX) {
@@ -10339,7 +10763,6 @@ fn host_initialized(
                             }
                             out.write_plain_opt(&s, flush).is_ok()
                         };
-                        let send_line = |s: String| send_line_opt(s, true);
 
                         let mut intro_ok = true;
                         let mut pending_intro = intro_rx.recv().ok();
@@ -10371,6 +10794,28 @@ fn host_initialized(
                         }
                         crate::recalc_sched::collect_current_thread_heap();
 
+                        let mut cursor_batch: Vec<Arc<sheetcore::wire::PreparedPayload>> = Vec::new();
+                        let drain_cursors = |batch: &mut Vec<Arc<sheetcore::wire::PreparedPayload>>,
+                                             flush_end: bool|
+                         -> bool {
+                            batch.clear();
+                            writer_cursor_mailbox.drain(batch);
+                            if batch.is_empty() {
+                                return true;
+                            }
+                            let last_idx = batch.len() - 1;
+                            let mut out = write_out.lock().unwrap_or_else(|e| e.into_inner());
+                            for (idx, payload) in batch.iter().enumerate() {
+                                if out
+                                    .write_prepared_opt(payload, flush_end && idx == last_idx)
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                            }
+                            true
+                        };
+
                         if intro_ok {
                             let mut next_frame = rx.recv().ok();
                             while let Some(first) = next_frame.take() {
@@ -10379,6 +10824,7 @@ fn host_initialized(
                                 while let Some(frame) = cur.take() {
                                     let peek = rx.try_recv().ok();
                                     let flush_now = peek.is_none()
+                                        && writer_cursor_mailbox.is_empty()
                                         && low_prio_q.0.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty();
                                     let ok = match frame {
                                         LiveFrame::Line(line) => send_line_opt(line, flush_now),
@@ -10391,17 +10837,130 @@ fn host_initialized(
                                             out.write_prepared_opt(&prepared, flush_now).is_ok()
                                         }
                                         LiveFrame::Correction(correction) => {
-                                            correction.chunks(|sheet,first_ts,items| send_room_message(
-                                                Msg::SortRepairs { sheet,first_ts,items },MAX_PLAIN_LINE,send_line,|| {}))
-                                                && send_line(serde_json::to_string(&Msg::SortRepairDone { first_ts:correction.batch.plan.first_ts }).unwrap())
+                                            correction.chunks(|sheet, first_ts, items| {
+                                                send_room_message(
+                                                    Msg::SortRepairs { sheet, first_ts, items },
+                                                    MAX_PLAIN_LINE,
+                                                    |s| send_line_opt(s, false),
+                                                    || {},
+                                                )
+                                            }) && send_line_opt(
+                                                serde_json::to_string(&Msg::SortRepairDone {
+                                                    first_ts: correction.batch.plan.first_ts,
+                                                })
+                                                .unwrap(),
+                                                true,
+                                            )
                                         }
-                                        LiveFrame::Sort(batch) => send_sort(&batch, write_sort.load(Ordering::Acquire), false, true, &ack_rx, send_line),
+                                        LiveFrame::Sort(batch) => {
+                                            let sort_capable = write_sort.load(Ordering::Acquire);
+                                            let (use_compact_v3, use_lz4) = {
+                                                let out = write_out
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                (out.binary_v3 && out.compact_v3, out.use_lz4())
+                                            };
+                                            let use_palette =
+                                                write_palette.load(Ordering::Acquire);
+                                            let mut need_fallback = !sort_capable;
+                                            let mut sort_ok = true;
+                                            if sort_capable {
+                                                let offer = batch.prepared_offer(use_lz4);
+                                                sort_ok = {
+                                                    let mut out = write_out
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    out.write_prepared_opt(&offer, true).is_ok()
+                                                };
+                                                if sort_ok {
+                                                    let timeout = {
+                                                        #[cfg(test)]
+                                                        {
+                                                            Duration::from_millis(
+                                                                writer_sort_timeout_ms
+                                                                    .load(Ordering::Acquire)
+                                                                    .max(1),
+                                                            )
+                                                        }
+                                                        #[cfg(not(test))]
+                                                        {
+                                                            HOST_SORT_REPLY_TIMEOUT
+                                                        }
+                                                    };
+                                                    let deadline =
+                                                        std::time::Instant::now() + timeout;
+                                                    let target_ts = batch.plan.first_ts;
+                                                    let outcome = loop {
+                                                        let Some(rem) = deadline
+                                                            .checked_duration_since(
+                                                                std::time::Instant::now(),
+                                                            )
+                                                        else {
+                                                            break Some(SortResponse::NeedCells);
+                                                        };
+                                                        match ack_rx.recv_timeout(rem) {
+                                                            Ok((id, resp)) if id == target_ts => {
+                                                                break Some(resp);
+                                                            }
+                                                            Ok(_) => continue,
+                                                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                                                break Some(SortResponse::NeedCells);
+                                                            }
+                                                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                                                break None;
+                                                            }
+                                                        }
+                                                    };
+                                                    match outcome {
+                                                        Some(SortResponse::Accepted) => {
+                                                            need_fallback = false;
+                                                        }
+                                                        Some(_) => need_fallback = true,
+                                                        None => sort_ok = false,
+                                                    }
+                                                }
+                                            }
+                                            if sort_ok && need_fallback {
+                                                let profile =
+                                                    crate::net_sort::SortFallbackProfile::from_peer_caps(
+                                                        use_compact_v3,
+                                                        use_lz4,
+                                                        use_palette,
+                                                    );
+                                                let frames =
+                                                    batch.prepared_fallback_frames(profile);
+                                                let last_idx = frames.len().saturating_sub(1);
+                                                for (idx, frame) in frames.iter().enumerate() {
+                                                    let mut out = write_out
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    if out
+                                                        .write_prepared_opt(frame, idx == last_idx)
+                                                        .is_err()
+                                                    {
+                                                        sort_ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            sort_ok
+                                        }
                                         LiveFrame::Flush(mut marker) => {
                                             let ok = lock_unpoison(&write_out).writer.flush().is_ok();
                                             if ok {
                                                 marker.0.take();
                                             }
                                             ok
+                                        }
+                                        LiveFrame::PumpCursors => {
+                                            let flush_cursors = peek.is_none()
+                                                && low_prio_q
+                                                    .0
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .0
+                                                    .is_empty();
+                                            drain_cursors(&mut cursor_batch, flush_cursors)
                                         }
                                         LiveFrame::PumpUpdate => true,
                                     };
@@ -10413,6 +10972,17 @@ fn host_initialized(
                                 }
                                 if !batch_ok {
                                     break;
+                                }
+                                if !writer_cursor_mailbox.is_empty() {
+                                    let flush_cursors = low_prio_q
+                                        .0
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .0
+                                        .is_empty();
+                                    if !drain_cursors(&mut cursor_batch, flush_cursors) {
+                                        break;
+                                    }
                                 }
                                 // 高优通道已排空：穿插发送低优 P2P 更新分片，每发 1 片立即检查是否有新实时协作帧到达
                                 let mut slice_ok = true;
@@ -10455,6 +11025,7 @@ fn host_initialized(
                                 }
                             }
                         }
+                        writer_cursor_mailbox.close();
                         {
                             let (lock, cvar) = &*low_prio_q;
                             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -10475,15 +11046,17 @@ fn host_initialized(
                         }
                         let senders = lock_unpoison(&roster).all_senders();
                         for (sheet, row, col, lsite) in dead {
-                            let _ = cmd.send(Cmd::Deliver(
-                                senders.clone(),
-                                RoomChange::Message(Msg::LockRelease {
-                                    site: lsite,
-                                    sheet,
-                                    row,
-                                    col,
-                                }),
-                            ));
+                            if !senders.is_empty() {
+                                let _ = host_dispatch.push_priority(Cmd::Deliver(
+                                    senders.clone(),
+                                    RoomChange::Message(Msg::LockRelease {
+                                        site: lsite,
+                                        sheet,
+                                        row,
+                                        col,
+                                    }),
+                                ));
+                            }
                             let _ = evt_tx.send(NetEvent::LockRelease {
                                 site: lsite,
                                 sheet,
@@ -10557,8 +11130,21 @@ fn host_initialized(
                                         if let Some(target_tx) = roster.lock().unwrap_or_else(|e| e.into_inner()).sender_of(to_s)
                                             && target_tx.is_compact_v3()
                                         {
-                                            let _ = target_tx.send_update_slice(
-                                                sheetcore::wire::prepare_compact_payload(bytes, false),
+                                            let payload = sheetcore::wire::prepare_compact_payload(
+                                                bytes,
+                                                false,
+                                            );
+                                            let relay_target = target_tx.clone();
+                                            let _ = relay_queue.try_relay_with(
+                                                to_s,
+                                                payload,
+                                                |p| target_tx.try_send_update_slice(p),
+                                                move || {
+                                                    Arc::new(move |p, timeout| {
+                                                        relay_target
+                                                            .send_update_slice_timeout(p, timeout)
+                                                    })
+                                                },
                                             );
                                             continue;
                                         }
@@ -10663,7 +11249,11 @@ fn host_initialized(
                                 );
                                 can_sort.store(caps.sort_permutation, Ordering::Release);
                                 let use_compact_v3 = caps.uses_compact_v3();
+                                let use_lz4 = caps.supports_lz4_v3();
+                                let use_compact_v8 = caps.supports_compact_perf_v8();
                                 peer_compact_flag.store(use_compact_v3, Ordering::Release);
+                                live_tx.use_lz4.store(use_lz4, Ordering::Release);
+                                live_tx.use_compact_v8.store(use_compact_v8, Ordering::Release);
                                 live_tx.palette_styles.store(caps.palette_styles, Ordering::Release);
                                 let order = lock_unpoison(&room_order);
                                 let (order, shift_intro) = match shift_host.capture_intro(
@@ -10855,9 +11445,13 @@ fn host_initialized(
                                     })
                                     .unwrap(),
                                 ));
-                                // Welcome 仍按 v2 文本行发出；紧随 Welcome 之后切换为协商一致的 v3 流帧
-                                if use_compact_v3 {
+                                // Welcome 仍按 v2 文本行发出；紧随 Welcome 之后切换为协商一致的 v3 流帧（含 Gen 8 LZ4）
+                                if use_compact_v8 {
+                                    let _ = tx.send(IntroFrame::Line(CTRL_ENABLE_COMPACT_V3_LZ4.to_string()));
+                                } else if use_compact_v3 {
                                     let _ = tx.send(IntroFrame::Line(CTRL_ENABLE_COMPACT_V3.to_string()));
+                                } else if use_lz4 {
+                                    let _ = tx.send(IntroFrame::Line(CTRL_ENABLE_BINARY_V3_LZ4.to_string()));
                                 } else if caps.binary_v3 {
                                     let _ = tx.send(IntroFrame::Line(CTRL_ENABLE_BINARY_V3.to_string()));
                                 }
@@ -10992,11 +11586,13 @@ fn host_initialized(
                                         }
                                     }
                                 }
+                                let snapshot_profile =
+                                    net_snapshot_cache::SnapshotProfile::from_caps(&caps);
                                 if is_wm_delta {
                                     // 水位增量重连/检查点入房：按 partition_point 切片 O(log N + Δ) 发送 seq > delta_wm 的变更样式与单元格
                                     let use_seq_log = delta_wm >= wm_snapshot.log_floor_seq;
                                     let mut style_ok = true;
-                                    if palette_styles {
+                                    if caps.palette_styles {
                                         let mut emitter = OverlayStylePaletteEmitter::new(use_compact_v3);
                                         if use_seq_log {
                                             for (seq, key) in wm_snapshot.style_log.since(delta_wm) {
@@ -11068,22 +11664,26 @@ fn host_initialized(
                                         &wm_snapshot.merges,
                                         |(seq, ..)| *seq <= delta_wm,
                                     );
-                                    for &(_, msh, r1, c1, r2, c2, on) in
-                                        wm_snapshot.merges.iter().skip(merge_start)
-                                    {
-                                        let _ = tx.send(IntroFrame::Line(
-                                            serde_json::to_string(&Msg::MergeOp {
-                                                site: 0,
-                                                sheet: msh,
-                                                ts: 0,
-                                                r1,
-                                                c1,
-                                                r2,
-                                                c2,
-                                                on,
-                                            })
-                                            .unwrap(),
-                                        ));
+                                    let mut merges_ok = true;
+                                    net_snapshot_cache::build_snapshot_merges_iter(
+                                        wm_snapshot
+                                            .merges
+                                            .iter()
+                                            .skip(merge_start)
+                                            .map(|&(_, msh, r1, c1, r2, c2, on)| {
+                                                (msh, r1, c1, r2, c2, on)
+                                            }),
+                                        snapshot_profile,
+                                        &mut |chunk| {
+                                            if merges_ok
+                                                && tx.send(IntroFrame::Prepared(chunk)).is_err()
+                                            {
+                                                merges_ok = false;
+                                            }
+                                        },
+                                    );
+                                    if !merges_ok {
+                                        break;
                                     }
                                     let meta_start = deque_partition_point(
                                         &wm_snapshot.sheet_meta,
@@ -11114,7 +11714,12 @@ fn host_initialized(
                                         if let Some(op) = ops_grid.get(&key) {
                                             op_refs.push(op.as_ref());
                                             if op_refs.len() >= op_chunk_cap {
-                                                if !send_snapshot_chunk_refs(&op_refs, use_compact_v3, &tx) {
+                                                if !send_snapshot_chunk_refs(
+                                                    &op_refs,
+                                                    use_compact_v3,
+                                                    use_compact_v8,
+                                                    &tx,
+                                                ) {
                                                     return false;
                                                 }
                                                 op_refs.clear();
@@ -11140,10 +11745,87 @@ fn host_initialized(
                                             }
                                         }
                                     }
-                                    if !ops_ok || !send_snapshot_chunk_refs(&op_refs, use_compact_v3, &tx) {
+                                    if !ops_ok
+                                        || !send_snapshot_chunk_refs(
+                                            &op_refs,
+                                            use_compact_v3,
+                                            use_compact_v8,
+                                            &tx,
+                                        )
+                                    {
                                         break;
                                     }
-                                    if !shift_intro.send(&tx) { break; }
+                                    if !shift_intro.send(&tx, use_compact_v8) {
+                                        break;
+                                    }
+                                    let end_ok = if use_compact_v3 {
+                                        tx.send(IntroFrame::Compact(
+                                            sheetcore::sync::encode_snapshot_ref_compact(&[]),
+                                        ))
+                                        .is_ok()
+                                    } else {
+                                        tx.send(IntroFrame::Line(
+                                            serde_json::to_string(&Msg::Snapshot { ops: Vec::new() })
+                                                .unwrap(),
+                                        ))
+                                        .is_ok()
+                                    };
+                                    if !end_ok {
+                                        break;
+                                    }
+                                } else if can_legacy_hash_delta {
+                                    // 旧版哈希增量路径：不污染全量快照缓存，复用同档位分片构建器
+                                    let mut ok = true;
+                                    net_snapshot_cache::build_snapshot_styles_chunks(
+                                        None,
+                                        &styles_grid,
+                                        snapshot_profile,
+                                        &mut |chunk| {
+                                            if ok && tx.send(IntroFrame::Prepared(chunk)).is_err() {
+                                                ok = false;
+                                            }
+                                        },
+                                    );
+                                    if !ok {
+                                        break;
+                                    }
+                                    net_snapshot_cache::build_snapshot_merges_chunks(
+                                        &merges,
+                                        snapshot_profile,
+                                        &mut |chunk| {
+                                            if ok && tx.send(IntroFrame::Prepared(chunk)).is_err() {
+                                                ok = false;
+                                            }
+                                        },
+                                    );
+                                    if !ok {
+                                        break;
+                                    }
+                                    if !meta_items_snap.is_empty() {
+                                        let _ = tx.send(IntroFrame::Line(
+                                            serde_json::to_string(&Msg::SheetMetaSnapshot {
+                                                items: meta_items_snap,
+                                            })
+                                            .unwrap(),
+                                        ));
+                                    }
+                                    net_snapshot_cache::build_snapshot_cells_chunks(
+                                        None,
+                                        &ops_grid,
+                                        snapshot_profile,
+                                        false,
+                                        &mut |chunk| {
+                                            if ok && tx.send(IntroFrame::Prepared(chunk)).is_err() {
+                                                ok = false;
+                                            }
+                                        },
+                                    );
+                                    if !ok {
+                                        break;
+                                    }
+                                    if !shift_intro.send(&tx, use_compact_v8) {
+                                        break;
+                                    }
                                     let end_ok = if use_compact_v3 {
                                         tx.send(IntroFrame::Compact(
                                             sheetcore::sync::encode_snapshot_ref_compact(&[]),
@@ -11160,30 +11842,45 @@ fn host_initialized(
                                         break;
                                     }
                                 } else {
-                                    // 样式与单元格流式分片下发（零百万格深拷贝）
-                                    if !stream_snapshot_styles(
-                                        base_arc.as_deref(),
-                                        &styles_grid,
-                                        palette_styles,
-                                        use_compact_v3,
-                                        &tx,
+                                    // 全量快照单飞流式共享缓存：多成员并发入房仅遍历/压缩一次，后续成员零 CPU 复用
+                                    let styles_key = net_snapshot_cache::SnapshotCacheKey {
+                                        kind: net_snapshot_cache::SnapshotKind::Styles,
+                                        seed_gen: wm_snapshot.seed_gen,
+                                        rev: wm_snapshot.styles_rev,
+                                        profile: snapshot_profile,
+                                    };
+                                    if !snapshot_cache.stream_or_build(
+                                        styles_key,
+                                        |emit| {
+                                            net_snapshot_cache::build_snapshot_styles_chunks(
+                                                base_arc.as_deref(),
+                                                &styles_grid,
+                                                snapshot_profile,
+                                                emit,
+                                            );
+                                        },
+                                        |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                     ) {
                                         break;
                                     }
-                                    for (msh, r1, c1, r2, c2, on) in merges {
-                                        let _ = tx.send(IntroFrame::Line(
-                                            serde_json::to_string(&Msg::MergeOp {
-                                                site: 0,
-                                                sheet: msh,
-                                                ts: 0,
-                                                r1,
-                                                c1,
-                                                r2,
-                                                c2,
-                                                on,
-                                            })
-                                            .unwrap(),
-                                        ));
+                                    let merges_key = net_snapshot_cache::SnapshotCacheKey {
+                                        kind: net_snapshot_cache::SnapshotKind::Merges,
+                                        seed_gen: wm_snapshot.seed_gen,
+                                        rev: wm_snapshot.merges_rev,
+                                        profile: snapshot_profile,
+                                    };
+                                    if !snapshot_cache.stream_or_build(
+                                        merges_key,
+                                        |emit| {
+                                            net_snapshot_cache::build_snapshot_merges_chunks(
+                                                &merges,
+                                                snapshot_profile,
+                                                emit,
+                                            );
+                                        },
+                                        |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
+                                    ) {
+                                        break;
                                     }
                                     if !meta_items_snap.is_empty() {
                                         let _ = tx.send(IntroFrame::Line(
@@ -11193,15 +11890,30 @@ fn host_initialized(
                                             .unwrap(),
                                         ));
                                     }
-                                    if !stream_snapshot_ops(
-                                        base_arc.as_deref(),
-                                        &ops_grid,
-                                        use_compact_v3,
-                                        &tx,
+                                    let cells_key = net_snapshot_cache::SnapshotCacheKey {
+                                        kind: net_snapshot_cache::SnapshotKind::Cells,
+                                        seed_gen: wm_snapshot.seed_gen,
+                                        rev: wm_snapshot.cells_rev,
+                                        profile: snapshot_profile,
+                                    };
+                                    if !snapshot_cache.stream_or_build(
+                                        cells_key,
+                                        |emit| {
+                                            net_snapshot_cache::build_snapshot_cells_chunks(
+                                                base_arc.as_deref(),
+                                                &ops_grid,
+                                                snapshot_profile,
+                                                false,
+                                                emit,
+                                            );
+                                        },
+                                        |chunk| tx.send(IntroFrame::Prepared(chunk)).is_ok(),
                                     ) {
                                         break;
                                     }
-                                    if !shift_intro.send(&tx) { break; }
+                                    if !shift_intro.send(&tx, use_compact_v8) {
+                                        break;
+                                    }
                                     let end_ok = if use_compact_v3 {
                                         tx.send(IntroFrame::Compact(
                                             sheetcore::sync::encode_snapshot_ref_compact(&[]),
@@ -11354,7 +12066,7 @@ fn host_initialized(
                                     table_filter_sync: caps.table_filter_sync,
                                 })
                                 .unwrap();
-                                broadcast_line_to(&other_peers, hello);
+                                fanout_line_to(&other_peers, hello);
                                 drop(base_arc);
                                 drop(ops_grid);
                                 drop(styles_grid);
@@ -11371,7 +12083,7 @@ fn host_initialized(
                             Msg::CellShiftRequest { site, id, phase, revision, patch } => {
                                 if hello_site != Some(site) { break; }
                                 if let Err(reason) = shift_host.validate_and_commit(site,id,phase,revision,patch,Some(hello_conn_id)) {
-                                    let _ = cmd.send(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(Msg::CellShiftRejected {id,phase,reason})));
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(Msg::CellShiftRejected {id,phase,reason})));
                                 }
                             }
                             Msg::RoomTxAck { site, seq } => {
@@ -11382,7 +12094,7 @@ fn host_initialized(
                             Msg::RoomTxRequest { site, id, phase, revision, patch } => {
                                 if hello_site != Some(site) { break; }
                                 if let Err(reason) = shift_host.validate_and_commit_room_tx(site, id, phase, revision, patch, Some(hello_conn_id)) {
-                                    let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::RoomTxRejected { id, phase, reason })));
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::RoomTxRejected { id, phase, reason })));
                                 }
                             }
                             Msg::PivotSyncAck { site, seq } => {
@@ -11393,7 +12105,7 @@ fn host_initialized(
                             Msg::PivotSyncRequest { site, id, revision, patch } => {
                                 if hello_site != Some(site) { break; }
                                 if let Err(reason) = shift_host.validate_and_commit_pivot_sync(site, id, revision, patch, Some(hello_conn_id)) {
-                                    let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::PivotSyncRejected { id, reason })));
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::PivotSyncRejected { id, reason })));
                                 }
                             }
                             Msg::SortReply { first_ts, outcome } if can_sort.load(Ordering::Acquire) => {
@@ -11456,7 +12168,7 @@ fn host_initialized(
                                 let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                 let history = structs.lock().unwrap_or_else(|e| e.into_inner());
                                 if structural_revision < history.base_rev() {
-                                    let _ = cmd.send(Cmd::Deliver(
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(
                                         vec![tx.clone()],
                                         RoomChange::Message(Msg::CellShiftResync),
                                     ));
@@ -11542,7 +12254,7 @@ fn host_initialized(
                                             revert_ops: vec![(op.row, op.col, prev)],
                                             revert_styles: Vec::new(), revert_axis_styles: None, revert_merge: None,
                                         };
-                                        let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
+                                        let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
                                         false
                                     });
                                 }
@@ -11576,19 +12288,15 @@ fn host_initialized(
                                 if c.site != conn_site {
                                     continue;
                                 }
-                                // Ephemeral presence updates do not participate in cell/structural
-                                // watermark ordering; keep them off the global `room_order` mutex so
-                                // cursor broadcasts never block behind 200k-cell batches or vice versa.
+                                // Ephemeral presence updates bypass both `room_order` and `HostDispatchQueue`:
+                                // single-lock roster lookup + direct per-peer `PeerCursorMailbox` coalescing.
                                 c.site = conn_site;
                                 c.color = (conn_site % 7) as u8;
-                                c.name = lock_unpoison(&roster).name_of(conn_site);
+                                let (auth_name, peers_snap) =
+                                    lock_unpoison(&roster).cursor_route(conn_site);
+                                c.name = auth_name.to_string();
                                 lock_unpoison(&cursors).insert(conn_site, c.clone());
-                                queue_room_change(
-                                    &cmd,
-                                    &roster,
-                                    Some(conn_site),
-                                    RoomChange::Message(Msg::CursorMsg(c.clone())),
-                                );
+                                deliver_cursor_to_peers(conn_site, &c, &peers_snap);
                                 let _ = evt_tx.send_cursor(NetEvent::Cursor(c));
                             }
                             Msg::Rename { site, name } => {
@@ -11642,9 +12350,9 @@ fn host_initialized(
                                             .is_none_or(|mut later| later.any(|(s,_)| *s==sheet))
                                     }) {
                                         let revision = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
-                                        let _ = cmd.send(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(Msg::StructureRevision { revision })));
+                                        let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(Msg::StructureRevision { revision })));
                                         let msg = Msg::StructuralRejected { reason: "工作表结构已变更，请重新执行插删操作".into() };
-                                        let _ = cmd.send(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(msg)));
+                                        let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(msg)));
                                         break;
                                     }
                                     expire_and_broadcast();
@@ -11661,10 +12369,10 @@ fn host_initialized(
                                         if revision.is_some() {
                                             let reason = if holder == 0 { format!("{holder_name}，请重新执行{}", op.label()) }
                                                 else { format!("{holder_name} 正在编辑 {}，宿主未执行{}",sheetcore::model::cell_name(row,col),op.label()) };
-                                            let _ = cmd.send(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(Msg::StructuralRejected { reason })));
+                                            let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()],RoomChange::Message(Msg::StructuralRejected { reason })));
                                             break;
                                         }
-                                        let _ = cmd.send(Cmd::Deliver(
+                                        let _ = host_dispatch.push_priority(Cmd::Deliver(
                                             vec![tx.clone()],
                                             RoomChange::Message(Msg::LockDeny {
                                                 site: conn_site,
@@ -11689,7 +12397,7 @@ fn host_initialized(
                                             })
                                             .is_err()
                                         {
-                                            let _ = cmd.send(Cmd::Deliver(
+                                            let _ = host_dispatch.push_priority(Cmd::Deliver(
                                                 vec![tx.clone()],
                                                 RoomChange::Message(Msg::StructuralRejected { reason: "宿主已关闭".into() }),
                                             ));
@@ -11701,7 +12409,7 @@ fn host_initialized(
                                             Err(_) => Err("宿主未能及时核对工作簿，请重试".into()),
                                         };
                                         if let Err(reason) = check_res {
-                                            let _ = cmd.send(Cmd::Deliver(
+                                            let _ = host_dispatch.push_priority(Cmd::Deliver(
                                                 vec![tx.clone()],
                                                 RoomChange::Message(Msg::StructuralRejected { reason }),
                                             ));
@@ -11715,7 +12423,7 @@ fn host_initialized(
                                             if attempts < 2 {
                                                 continue;
                                             }
-                                            let _ = cmd.send(Cmd::Deliver(
+                                            let _ = host_dispatch.push_priority(Cmd::Deliver(
                                                 vec![tx.clone()],
                                                 RoomChange::Message(Msg::StructuralRejected {
                                                     reason: "核对期间工作簿已有新编辑，请重新执行插删操作".into(),
@@ -11739,7 +12447,7 @@ fn host_initialized(
                                             } else {
                                                 format!("{holder_name} 正在编辑 {}，宿主未执行{}", sheetcore::model::cell_name(row, col), op.label())
                                             };
-                                            let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::StructuralRejected { reason })));
+                                            let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::StructuralRejected { reason })));
                                             break;
                                         }
                                     } else if let Some(reason) = host_structural_tail_overflow(
@@ -11752,7 +12460,7 @@ fn host_initialized(
                                         sheet,
                                         &op,
                                     ) {
-                                        let _ = cmd.send(Cmd::Deliver(
+                                        let _ = host_dispatch.push_priority(Cmd::Deliver(
                                             vec![tx.clone()],
                                             RoomChange::Message(Msg::StructuralRejected { reason }),
                                         ));
@@ -11831,7 +12539,7 @@ fn host_initialized(
                                         holder, holder_name, sheet, row, col,
                                         revert_ops: Vec::new(), revert_styles, revert_axis_styles: None, revert_merge: None,
                                     };
-                                    let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
                                     continue;
                                 }
                                 // 直接按调色板写入宿主共享样式并原样透传 `StylePaletteOp`，彻底消除 decode -> re-encode 与逐格哈希！
@@ -11883,6 +12591,9 @@ fn host_initialized(
                                 if site != conn_site {
                                     continue;
                                 }
+                                // 调色板哈希与去重移出全局 room_order 锁，避免大批量样式重编码阻塞房间仲裁
+                                let pre_encoded_palette = (items.len() > 1)
+                                    .then(|| sheetcore::sync::encode_style_palette(&items));
                                 let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                 expire_and_broadcast();
                                 let conflict = {
@@ -11929,15 +12640,14 @@ fn host_initialized(
                                         holder, holder_name, sheet, row, col,
                                         revert_ops: Vec::new(), revert_styles, revert_axis_styles: None, revert_merge: None,
                                     };
-                                    let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
                                     continue;
                                 }
                                 update_host_styles(&styles, &delta_styles, sheet, &items);
                                 let seq = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).record_styles(sheet, &items);
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 let exclude = (!can_sort.load(Ordering::Acquire)).then_some(conn_site);
-                                let fwd_msg = if items.len() > 1 {
-                                    let (palette, encoded) = sheetcore::sync::encode_style_palette(&items);
+                                let fwd_msg = if let Some((palette, encoded)) = pre_encoded_palette {
                                     Msg::StylePaletteOp {
                                         site: conn_site,
                                         sheet,
@@ -11996,7 +12706,7 @@ fn host_initialized(
                                             .unwrap_or_else(|e| e.into_inner())
                                             .authoritative_axis_revert(sheet, &patch),
                                     );
-                                    let _ = cmd.send(Cmd::Deliver(
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(
                                         vec![tx.clone()],
                                         RoomChange::Message(Msg::WriteDeny {
                                             holder,
@@ -12049,11 +12759,11 @@ fn host_initialized(
                                 // Toggling this rectangle cannot undo an optimistic change after its
                                 // original merge moved. Restore the guest from the current room state.
                                 if shift_host.needs_ack(conn_site, hello_conn_id) {
-                                    let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::CellShiftResync)));
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::CellShiftResync)));
                                     continue;
                                 }
                                 if let Some((holder, holder_name, row, col)) = conflict {
-                                    let _ = cmd.send(Cmd::Deliver(
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(
                                         vec![tx.clone()],
                                         RoomChange::Message(Msg::WriteDeny {
                                             holder,
@@ -12105,7 +12815,7 @@ fn host_initialized(
                                 }
                                 let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
                                 if shift_host.needs_ack(conn_site, hello_conn_id) {
-                                    let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::CellShiftResync)));
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::CellShiftResync)));
                                     continue;
                                 }
                                 if kind.is_host_arbitrated_filter() {
@@ -12195,7 +12905,7 @@ fn host_initialized(
                                 expire_and_broadcast();
                                 if shift_host.needs_ack(conn_site, hello_conn_id) {
                                     let denial = Msg::LockDeny { site:conn_site, sheet,row,col,holder:0,holder_name:"工作表位置已变更".into() };
-                                    let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(denial)));
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(denial)));
                                     continue;
                                 }
                                 let auth_name = roster.lock().unwrap_or_else(|e| e.into_inner()).name_of(conn_site);
@@ -12218,15 +12928,17 @@ fn host_initialized(
                                 if !evicted.is_empty() {
                                     let all = lock_unpoison(&roster).all_senders();
                                     for (psh, pr, pc) in evicted {
-                                        let _ = cmd.send(Cmd::Deliver(
-                                            all.clone(),
-                                            RoomChange::Message(Msg::LockRelease {
-                                                site: conn_site,
-                                                sheet: psh,
-                                                row: pr,
-                                                col: pc,
-                                            }),
-                                        ));
+                                        if !all.is_empty() {
+                                            let _ = host_dispatch.push_priority(Cmd::Deliver(
+                                                all.clone(),
+                                                RoomChange::Message(Msg::LockRelease {
+                                                    site: conn_site,
+                                                    sheet: psh,
+                                                    row: pr,
+                                                    col: pc,
+                                                }),
+                                            ));
+                                        }
                                         let _ = evt_tx.send(NetEvent::LockRelease {
                                             site: conn_site,
                                             sheet: psh,
@@ -12237,7 +12949,7 @@ fn host_initialized(
                                 }
                                 match outcome {
                                     sheetcore::sync::LockOutcome::Denied { holder, name: hn } => {
-                                        let _ = cmd.send(Cmd::Deliver(
+                                        let _ = host_dispatch.push_priority(Cmd::Deliver(
                                             vec![tx.clone()],
                                             RoomChange::Message(Msg::LockDeny {
                                                 site: conn_site,
@@ -12253,7 +12965,7 @@ fn host_initialized(
                                         let mut targets =
                                             lock_unpoison(&roster).other_senders(Some(conn_site));
                                         targets.push(tx.clone());
-                                        let _ = cmd.send(Cmd::Deliver(
+                                        let _ = host_dispatch.push_priority(Cmd::Deliver(
                                             targets,
                                             RoomChange::Message(Msg::LockOk {
                                                 site: conn_site,
@@ -12282,17 +12994,18 @@ fn host_initialized(
                                 let _order = lock_unpoison(&room_order);
                                 let ok = lock_unpoison(&locks).release(sheet, row, col, conn_site);
                                 if ok {
-                                    queue_room_change(
-                                        &cmd,
-                                        &roster,
-                                        Some(conn_site),
-                                        RoomChange::Message(Msg::LockRelease {
-                                            site: conn_site,
-                                            sheet,
-                                            row,
-                                            col,
-                                        }),
-                                    );
+                                    let others = lock_unpoison(&roster).other_senders(Some(conn_site));
+                                    if !others.is_empty() {
+                                        let _ = host_dispatch.push_priority(Cmd::Deliver(
+                                            others,
+                                            RoomChange::Message(Msg::LockRelease {
+                                                site: conn_site,
+                                                sheet,
+                                                row,
+                                                col,
+                                            }),
+                                        ));
+                                    }
                                     let _ = evt_tx.send(NetEvent::LockRelease {
                                         site: conn_site,
                                         sheet,
@@ -12380,8 +13093,8 @@ fn host_initialized(
                                         seed_override: seed_override.clone(),
                                         alive: alive_conn.clone(),
                                         use_compact_bin,
-                                        send_slice: Box::new(move |payload| {
-                                            peer_tx.send_update_slice(payload).is_ok()
+                                        send_slice: Box::new(move |payload, timeout| {
+                                            peer_tx.send_update_slice_timeout(payload, timeout)
                                         }),
                                     });
                                 } else if let Some(target_tx) =
@@ -12426,14 +13139,12 @@ fn host_initialized(
                                     roster.lock().unwrap_or_else(|e| e.into_inner()).sender_of(to_site)
                                 {
                                     let target_compact = target_tx.is_compact_v3();
-                                    if !target_compact
+                                    let payload_opt = if !target_compact
                                         && raw_data.is_empty()
                                         && let Some(ref raw_line) = raw_json_line
                                     {
                                         // 旧版 JSON 客户端到旧版 JSON 客户端：原样透传免重编码
-                                        let _ = target_tx.send_update_slice(
-                                            sheetcore::wire::prepare_payload(raw_line, false),
-                                        );
+                                        Some(sheetcore::wire::prepare_payload(raw_line, false))
                                     } else {
                                         let decoded_tmp;
                                         let slice_bytes: &[u8] = if !raw_data.is_empty()
@@ -12446,7 +13157,7 @@ fn host_initialized(
                                         } else {
                                             continue;
                                         };
-                                        let payload = make_update_slice_payload(
+                                        Some(make_update_slice_payload(
                                             conn_site,
                                             to_site,
                                             &version,
@@ -12455,8 +13166,21 @@ fn host_initialized(
                                             slice_bytes,
                                             done,
                                             target_compact,
+                                        ))
+                                    };
+                                    if let Some(payload) = payload_opt {
+                                        let relay_target = target_tx.clone();
+                                        let _ = relay_queue.try_relay_with(
+                                            to_site,
+                                            payload,
+                                            |p| target_tx.try_send_update_slice(p),
+                                            move || {
+                                                Arc::new(move |p, timeout| {
+                                                    relay_target
+                                                        .send_update_slice_timeout(p, timeout)
+                                                })
+                                            },
                                         );
-                                        let _ = target_tx.send_update_slice(payload);
                                     }
                                 }
                             }
@@ -12504,7 +13228,7 @@ fn host_initialized(
                                 })
                                 .unwrap();
                                 let others = roster.lock().unwrap_or_else(|e| e.into_inner()).other_senders(Some(conn_site));
-                                broadcast_line_to(&others, fwd);
+                                fanout_line_to(&others, fwd);
                             }
                             Msg::AuditAttest {
                                 site: att_site,
@@ -12607,6 +13331,7 @@ fn host_initialized(
                             *lock_unpoison(&host_protocol_upgrade_notice) = None;
                         }
                         if let Some(remaining) = remaining_opt {
+                            relay_queue.clear_target(site);
                             shift_host.on_peer_left(site, hello_conn_id, saw_bye);
                             lock_unpoison(&cursors).remove(&site);
                             lock_unpoison(&audit_ids).remove(&site);
@@ -12618,15 +13343,17 @@ fn host_initialized(
                                 .collect();
                             for (sheet, row, col) in mine {
                                 lock_unpoison(&locks).release(sheet, row, col, site);
-                                let _ = cmd.send(Cmd::Deliver(
-                                    remaining.clone(),
-                                    RoomChange::Message(Msg::LockRelease {
-                                        site,
-                                        sheet,
-                                        row,
-                                        col,
-                                    }),
-                                ));
+                                if !remaining.is_empty() {
+                                    let _ = host_dispatch.push_priority(Cmd::Deliver(
+                                        remaining.clone(),
+                                        RoomChange::Message(Msg::LockRelease {
+                                            site,
+                                            sheet,
+                                            row,
+                                            col,
+                                        }),
+                                    ));
+                                }
                                 let _ = evt_tx.send(NetEvent::LockRelease {
                                     site,
                                     sheet,
@@ -12649,6 +13376,7 @@ fn host_initialized(
     let net = Net {
         site,
         cmd: cmd_tx,
+        host_dispatch: Some(host_dispatch_for_self),
         events: evt_rx,
         frame_tail: Default::default(),
         takeover: Default::default(),
@@ -12667,6 +13395,8 @@ fn host_initialized(
         host_baseline: Some(host_baseline_for_self),
         formula_keys: Some(formula_keys_for_self),
         host_watermark: Some(host_watermark_for_self),
+        host_snapshot_cache: Some(host_snapshot_cache_for_self),
+        host_relay_queue: Some(host_relay_queue_for_self),
         host_max_clock: Some(host_max_clock_for_self),
         host_wake_addr: Some(host_wake_addr),
         state: Some(state),
@@ -12681,6 +13411,8 @@ fn host_initialized(
         before_sort_reply,
         #[cfg(test)]
         before_sort_commit,
+        #[cfg(test)]
+        host_sort_reply_timeout_ms: host_sort_reply_timeout_for_self,
         host_locks: Some(locks_for_self),
         host_cursors: Some(cursors_for_self),
         host_styles: Some(styles_for_self),
@@ -12966,6 +13698,7 @@ struct PreparedGuestSnapshotBuilder {
     merge_ops: Vec<(usize, u32, u32, u32, u32, bool)>,
     overlay_ops: Vec<Op>,
     pal_ids: Vec<u16>,
+    snapshot_pal_ids: Vec<u16>,
     max_ts: u64,
     host_site: u32,
 }
@@ -12980,6 +13713,7 @@ impl PreparedGuestSnapshotBuilder {
             merge_ops: Vec::new(),
             overlay_ops: Vec::new(),
             pal_ids: Vec::new(),
+            snapshot_pal_ids: Vec::new(),
             max_ts: 1,
             host_site: 1,
         }
@@ -13048,8 +13782,30 @@ impl PreparedGuestSnapshotBuilder {
         }
     }
 
+    fn apply_style_palette_def(&mut self, styles: Vec<sheetcore::style::CellStyle>) {
+        self.snapshot_pal_ids.reserve(styles.len());
+        for st in styles {
+            self.snapshot_pal_ids.push(self.styles.intern(st));
+        }
+    }
+
+    fn apply_style_palette_refs(&mut self, items: &[(usize, u32, u32, u16)]) {
+        if let Some(&max_si) = items.iter().map(|(si, ..)| si).max() {
+            let _ = self.ensure_sheet(max_si);
+        }
+        for &(si, r, c, idx) in items {
+            if let Some(&sid) = self.snapshot_pal_ids.get(idx as usize) {
+                self.sheets[si].set_style_loaded(r, c, sid);
+            }
+        }
+    }
+
     fn apply_merge(&mut self, sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32, on: bool) {
         self.merge_ops.push((sheet, r1, c1, r2, c2, on));
+    }
+
+    fn apply_merge_snapshot(&mut self, items: Vec<(usize, u32, u32, u32, u32, bool)>) {
+        self.merge_ops.extend(items);
     }
 
     fn apply_ops(&mut self, ops: Vec<Op>) {
@@ -13093,6 +13849,8 @@ fn send_guest_shared_ops<W: Write>(gs: &mut GuestSend, w: &mut W, ops: &[Arc<Op>
         return;
     }
     if gs.binary_v3 && gs.compact_v3 && gs.batch_ops {
+        let codec = gs.wire_codec();
+        let allow_utf16 = gs.use_compact_v8;
         let mut start = 0usize;
         let mut bytes = 0usize;
         for (idx, op) in ops.iter().enumerate() {
@@ -13101,18 +13859,24 @@ fn send_guest_shared_ops<W: Write>(gs: &mut GuestSend, w: &mut W, ops: &[Arc<Op>
             if idx > start
                 && (idx - start >= sheetcore::sync::LIVE_OP_BATCH || bytes + size > 256 * 1024)
             {
-                let raw = sheetcore::sync::encode_arc_ops_compact(&ops[start..idx]);
-                gs.sess.seal_compact_binary_into(&raw, true, &mut gs.scratch);
-                let _ = write_binary_frame_opt(w, &gs.scratch, false);
+                for raw in sheetcore::sync::encode_arc_ops_compact_frames(&ops[start..idx], allow_utf16) {
+                    gs.sess
+                        .seal_compact_binary_with_codec_into(&raw, codec, &mut gs.scratch);
+                    let _ = write_binary_frame_opt(w, &gs.scratch, false);
+                }
                 start = idx;
                 bytes = 0;
             }
             bytes += size;
         }
         if start < ops.len() {
-            let raw = sheetcore::sync::encode_arc_ops_compact(&ops[start..]);
-            gs.sess.seal_compact_binary_into(&raw, true, &mut gs.scratch);
-            let _ = write_binary_frame_opt(w, &gs.scratch, true);
+            let frames = sheetcore::sync::encode_arc_ops_compact_frames(&ops[start..], allow_utf16);
+            let last_idx = frames.len().saturating_sub(1);
+            for (i, raw) in frames.into_iter().enumerate() {
+                gs.sess
+                    .seal_compact_binary_with_codec_into(&raw, codec, &mut gs.scratch);
+                let _ = write_binary_frame_opt(w, &gs.scratch, i == last_idx);
+            }
             if gs.scratch.capacity() > 512 * 1024 {
                 gs.scratch = Vec::new();
             }
@@ -13325,7 +14089,9 @@ fn join_session(
                                     let raw = sheetcore::sync::encode_msg_compact(&msg);
                                     if raw.len() <= MAX_PLAIN_LINE {
                                         unconfirmed_styles_for_writer.fetch_add(1, Ordering::AcqRel);
-                                        gs.sess.seal_compact_binary_into(&raw, true, &mut gs.scratch);
+                                        let codec = gs.wire_codec();
+                                        gs.sess
+                                            .seal_compact_binary_with_codec_into(&raw, codec, &mut gs.scratch);
                                         if write_binary_frame_opt(w, &gs.scratch, flush_now).is_err() {
                                             let _ = unconfirmed_styles_for_writer.try_update(
                                                 Ordering::AcqRel,
@@ -13580,6 +14346,7 @@ fn join_session(
                 let mut shift_receipt = false;
                 let mut overlay_complete = false;
                 let mut pending_snap_ops: Vec<Op> = Vec::new();
+                let mut snapshot_pal_styles: Vec<sheetcore::style::CellStyle> = Vec::new();
                 let mut snap_builder: Option<PreparedGuestSnapshotBuilder> = None;
                 let mut delta_builder: Option<DeltaCollector> = None;
                 let mut conn_room_id = String::new();
@@ -13945,6 +14712,7 @@ fn join_session(
                             got_welcome = true;
                             in_initial_snapshot = true;
                             pending_snap_ops.clear();
+                            snapshot_pal_styles.clear();
                             snap_builder = (!delta_sync
                                 && fast_handoff_for_reader.load(Ordering::Acquire))
                             .then(|| {
@@ -13968,6 +14736,8 @@ fn join_session(
                                     sort_permutation: caps.sort_permutation,
                                     binary_v3: caps.binary_v3,
                                     compact_v3: use_compact,
+                                    use_lz4: caps.supports_lz4_v3(),
+                                    use_compact_v8: caps.supports_compact_perf_v8(),
                                     scratch: Vec::new(),
                                     acks: sort_replies.clone(),
                                 });
@@ -14095,6 +14865,9 @@ fn join_session(
                             if pending_snap_ops.capacity() > 0 {
                                 pending_snap_ops = Vec::new();
                             }
+                            if snapshot_pal_styles.capacity() > 0 {
+                                snapshot_pal_styles = Vec::new();
+                            }
                             if shift_overlay.capacity() > 0 {
                                 shift_overlay = Vec::new();
                             }
@@ -14148,10 +14921,14 @@ fn join_session(
                                 let _ = evt_tx.send(NetEvent::CellShiftCommitted {site,id,phase,first_ts,seq,patch,snapshot:false});
                             }
                         }
-                        Msg::CellShiftOverlayPart { seq, index, last, data } => {
+                        Msg::CellShiftOverlayPart { seq, index, last, data, raw_data } => {
                             if !shift_cap_reader.load(Ordering::Acquire) || !in_initial_snapshot || overlay_complete || index != shift_parts || index>0 && seq!=shift_seq { break; }
-                            let Ok(bytes)=hex::decode(data) else {break};
-                            shift_overlay.extend(bytes);
+                            if !raw_data.is_empty() {
+                                shift_overlay.extend_from_slice(&raw_data);
+                            } else {
+                                let Ok(bytes) = hex::decode(data) else { break };
+                                shift_overlay.extend(bytes);
+                            }
                             shift_parts += 1;
                             shift_seq = seq;
                             if last {
@@ -14315,6 +15092,38 @@ fn join_session(
                                 });
                             }
                         }
+                        Msg::StylePaletteDef { styles } => {
+                            if in_initial_snapshot {
+                                if let Some(b) = snap_builder.as_mut() {
+                                    b.apply_style_palette_def(styles);
+                                } else {
+                                    snapshot_pal_styles.extend(styles);
+                                }
+                            }
+                        }
+                        Msg::StylePaletteRefs { items } => {
+                            if in_initial_snapshot {
+                                if let Some(b) = snap_builder.as_mut() {
+                                    b.apply_style_palette_refs(&items);
+                                } else if !items.is_empty() {
+                                    let decoded: Vec<(usize, u32, u32, sheetcore::style::CellStyle)> = items
+                                        .into_iter()
+                                        .filter_map(|(si, r, c, idx)| {
+                                            snapshot_pal_styles
+                                                .get(idx as usize)
+                                                .map(|st| (si, r, c, st.clone()))
+                                        })
+                                        .collect();
+                                    if !decoded.is_empty() {
+                                        let _ = evt_tx.send_snapshot_batch(NetEvent::Styles {
+                                            site: 0,
+                                            items: decoded,
+                                            snapshot: true,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         Msg::AxisStyleOp { site: author, sheet, patch, .. } => {
                             unrelated_change |= !in_initial_snapshot && author != site;
                             if author == site {
@@ -14353,6 +15162,22 @@ fn join_session(
                                     rect: (r1, c1, r2, c2),
                                     on,
                                 });
+                            }
+                        }
+                        Msg::MergeSnapshot { items } => {
+                            if in_initial_snapshot
+                                && let Some(b) = snap_builder.as_mut()
+                            {
+                                b.apply_merge_snapshot(items);
+                            } else {
+                                for (sheet, r1, c1, r2, c2, on) in items {
+                                    let _ = evt_tx.send(NetEvent::Merge {
+                                        site: 0,
+                                        sheet,
+                                        rect: (r1, c1, r2, c2),
+                                        on,
+                                    });
+                                }
                             }
                         }
                         Msg::SheetMetaOp { site: msite, sheet, ts: _, kind } => {
@@ -14501,18 +15326,48 @@ fn join_session(
                                     seed_override: client_seed_override.clone(),
                                     alive: alive.clone(),
                                     use_compact_bin,
-                                    send_slice: Box::new(move |payload| {
+                                    send_slice: Box::new(move |payload, timeout| {
                                         let (lock, cvar) = &*low_q;
                                         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                        while g.0.len() >= LOW_PRIO_UPDATE_CAP && !g.1 {
-                                            g = cvar.wait(g).unwrap();
-                                        }
                                         if g.1 {
-                                            return false;
+                                            return SendSliceOutcome::Closed;
+                                        }
+                                        if g.0.len() >= LOW_PRIO_UPDATE_CAP {
+                                            if timeout.is_zero() {
+                                                return SendSliceOutcome::Stalled;
+                                            }
+                                            let deadline = std::time::Instant::now() + timeout;
+                                            while g.0.len() >= LOW_PRIO_UPDATE_CAP && !g.1 {
+                                                let Some(rem) = deadline.checked_duration_since(
+                                                    std::time::Instant::now(),
+                                                ) else {
+                                                    return SendSliceOutcome::Stalled;
+                                                };
+                                                if rem.is_zero() {
+                                                    return SendSliceOutcome::Stalled;
+                                                }
+                                                let (g2, wait_res) = cvar
+                                                    .wait_timeout(g, rem)
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                g = g2;
+                                                if wait_res.timed_out()
+                                                    && g.0.len() >= LOW_PRIO_UPDATE_CAP
+                                                    && !g.1
+                                                {
+                                                    return SendSliceOutcome::Stalled;
+                                                }
+                                            }
+                                            if g.1 {
+                                                return SendSliceOutcome::Closed;
+                                            }
                                         }
                                         g.0.push_back(payload);
                                         drop(g);
-                                        out_tx.send(Cmd::PumpUpdate).is_ok()
+                                        if out_tx.send(Cmd::PumpUpdate).is_ok() {
+                                            SendSliceOutcome::Sent
+                                        } else {
+                                            SendSliceOutcome::Closed
+                                        }
                                     }),
                                 });
                             }
@@ -14617,6 +15472,7 @@ fn join_session(
                 drop(snap_builder);
                 drop(delta_builder);
                 drop(pending_snap_ops);
+                drop(snapshot_pal_styles);
                 drop(shift_overlay);
                 crate::recalc_sched::collect_current_thread_heap();
                 if denied {
@@ -14646,6 +15502,7 @@ fn join_session(
     Ok(Net {
         site,
         cmd: cmd_tx,
+        host_dispatch: None,
         events: evt_rx,
         frame_tail: Default::default(),
         takeover: Default::default(),
@@ -14664,6 +15521,8 @@ fn join_session(
         host_baseline: None,
         formula_keys: None,
         host_watermark: None,
+        host_snapshot_cache: None,
+        host_relay_queue: None,
         host_max_clock: None,
         host_wake_addr: None,
         state: None,
@@ -14677,6 +15536,10 @@ fn join_session(
         before_sort_reply: Default::default(),
         #[cfg(test)]
         before_sort_commit: Default::default(),
+        #[cfg(test)]
+        host_sort_reply_timeout_ms: Arc::new(AtomicU64::new(
+            HOST_SORT_REPLY_TIMEOUT.as_millis() as u64,
+        )),
         host_locks: None,
         host_cursors: None,
         host_styles: None,
@@ -15287,8 +16150,8 @@ mod integrity_tests {
             doc: "doc".into(),
             proof: room.proof(nonce),
             auth: auth.into(),
-            protocol_gen: 0,
-            min_protocol_gen: 0,
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -16511,8 +17374,8 @@ mod integrity_tests {
             doc: "doc".into(),
             proof: room.proof(nonce),
             auth: auth.into(),
-            protocol_gen: 0,
-            min_protocol_gen: 0,
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -17842,6 +18705,8 @@ mod integrity_tests {
                 sort_permutation: true,
                 binary_v3,
                 compact_v3: false,
+                use_lz4: false,
+                use_compact_v8: false,
                 scratch: Vec::new(),
                 acks: Arc::new(Mutex::new(ack_rx)),
             };
@@ -18362,7 +19227,7 @@ mod integrity_tests {
     fn m3c_protocol_gen_n_to_n_minus_1_interops_and_surfaces_upgrade_guidance_both_sides() {
         let _env = crate::test_env::TestEnv::new("m3c-proto-n-to-n-1");
 
-        // 1. Gen 3 Host <-> Gen 2 (N - 1) Guest: admitted + host gets ProtocolUpgradeNotice + clears when guest leaves.
+        // 1. Gen N (8) Host <-> Gen N-1 (7) Guest: admitted + host gets ProtocolUpgradeNotice + clears when guest leaves.
         let (host, port) = host_for_test(1, "Host", "doc", "test-pw");
         let (mut legacy, welcome) = thread_compat_tests::LegacyPeer::handshake(port, 2, "", 0);
         assert_eq!(welcome["t"], "Welcome");
@@ -18414,7 +19279,7 @@ mod integrity_tests {
         );
         host.shutdown();
 
-        // 2. Gen 3 Guest <-> Gen 2 (N - 1) Host: admitted + guest gets ProtocolUpgradeNotice + v2 text interop.
+        // 2. Gen N (8) Guest <-> Gen N-1 (7) Host: admitted + guest gets ProtocolUpgradeNotice + v2 text interop.
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mock_port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -18494,10 +19359,16 @@ mod integrity_tests {
     fn m3c_protocol_gen_rejected_on_initial_join_and_reconnect_both_directions() {
         let _env = crate::test_env::TestEnv::new("m3c-proto-reject-init-reconnect");
 
-        // 1. Gen 3 Host rejects explicit Gen 1 client AND future client requiring min_protocol_gen = 4.
+        // 1. Gen N (8) Host rejects explicit Gen 1, retired Gen N-2 (6), AND future client requiring min_protocol_gen = N+1.
         let (host, port) = host_for_test(1, "Host", "doc", "test-pw");
         for (site, pgen, pmin, expect_substr) in [
             (2, 1u16, 1u16, "升级客户端"),
+            (
+                4,
+                sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED - 1,
+                sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED - 1,
+                "升级客户端",
+            ),
             (
                 3,
                 sheetcore::sync::PROTOCOL_GEN_CURRENT + 2,
@@ -20122,6 +20993,1559 @@ mod integrity_tests {
         );
 
         guest.shutdown();
+        host.shutdown();
+    }
+
+    struct RawCompactPeer {
+        w: TcpStream,
+        r: BufReader<TcpStream>,
+        sess: sheetcore::wire::Session,
+        binary_v3: bool,
+        compact_v3: bool,
+        use_lz4: bool,
+        use_compact_v8: bool,
+        #[allow(dead_code)]
+        welcome: Msg,
+    }
+
+    impl RawCompactPeer {
+        #[allow(clippy::too_many_arguments)]
+        fn connect(
+            port: u16,
+            site: u32,
+            name: &str,
+            doc: &str,
+            password: &str,
+            protocol_gen: u16,
+            min_protocol_gen: u16,
+            binary_v3: bool,
+            compact_v3: bool,
+            sort_permutation: bool,
+            palette_styles: bool,
+        ) -> Self {
+            let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect RawCompactPeer");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut w = stream.try_clone().unwrap();
+            let mut r = BufReader::new(stream);
+            let ch_line = read_line_bounded(&mut r, MAX_PREAUTH_LINE)
+                .unwrap()
+                .expect("ChallengeSalt");
+            let Msg::ChallengeSalt {
+                nonce,
+                salt,
+                room_salt,
+                ..
+            } = serde_json::from_str::<Msg>(&ch_line).expect("parse ChallengeSalt")
+            else {
+                panic!("expected ChallengeSalt, got {ch_line}");
+            };
+            let raw_salt = sheetcore::wire::b64_decode(&salt).unwrap();
+            let room_raw = sheetcore::wire::b64_decode(&room_salt).unwrap();
+            let rk = sheetcore::wire::RoomKey::derive(password, &room_raw);
+            let mut sess = sheetcore::wire::Session::client_side(&rk, &raw_salt);
+            let hello = Msg::Hello {
+                site,
+                name: name.into(),
+                doc: doc.into(),
+                proof: rk.proof(nonce),
+                auth: format!("raw-compact-auth-{site}"),
+                protocol_gen,
+                min_protocol_gen,
+                base_hash: String::new(),
+                cell_shifts: true,
+                room_tx: true,
+                full_tx_overlay: true,
+                conditional_paste: true,
+                reorder_tx: true,
+                table_image_sync: true,
+                sort_permutation,
+                palette_styles,
+                resume_room: String::new(),
+                resume_watermark: 0,
+                resume_struct_rev: 0,
+                binary_v3,
+                compact_v3,
+                overlay_unicode_labels: true,
+                pivot_sync: true,
+                validation_sync: true,
+                table_filter_sync: true,
+            };
+            write_line(&mut w, &sess.seal(&serde_json::to_string(&hello).unwrap())).unwrap();
+            let welcome_frame = read_wire_frame(&mut r, MAX_LINE, false)
+                .unwrap()
+                .expect("Welcome frame");
+            let WireFrame::Text(welcome_line) = welcome_frame else {
+                panic!("Welcome must be a v2 text frame");
+            };
+            let welcome_plain = sess.open(&welcome_line).expect("open Welcome");
+            let welcome: Msg = serde_json::from_str(&welcome_plain).expect("parse Welcome");
+            let (neg_bin, neg_compact) = match &welcome {
+                Msg::Welcome {
+                    binary_v3,
+                    compact_v3,
+                    ..
+                } => (*binary_v3, *compact_v3),
+                other => panic!("expected Welcome, got {other:?}"),
+            };
+            let use_lz4 =
+                protocol_gen >= sheetcore::sync::PROTOCOL_GEN_COMPACT_PERF_V8 && neg_bin;
+            let use_compact_v8 = use_lz4 && neg_compact;
+            Self {
+                w,
+                r,
+                sess,
+                binary_v3: neg_bin,
+                compact_v3: neg_compact,
+                use_lz4,
+                use_compact_v8,
+                welcome,
+            }
+        }
+
+        fn read_frame(&mut self) -> (Option<u8>, Option<u8>, Msg) {
+            let frame = read_wire_frame(&mut self.r, MAX_LINE, self.binary_v3)
+                .expect("read wire frame")
+                .expect("unexpected EOF");
+            match frame {
+                WireFrame::Text(line) => {
+                    let plain = self.sess.open(&line).expect("open v2 text frame");
+                    let msg: Msg = serde_json::from_str(&plain).expect("parse v2 json");
+                    (None, None, msg)
+                }
+                WireFrame::Binary(body) => {
+                    let flags = body[0];
+                    match self
+                        .sess
+                        .open_binary_frame_owned(body)
+                        .expect("open v3 binary frame")
+                    {
+                        sheetcore::wire::DecodedWireFrame::Text(plain) => {
+                            let msg: Msg = serde_json::from_str(&plain).expect("parse v3 json");
+                            (Some(flags), None, msg)
+                        }
+                        sheetcore::wire::DecodedWireFrame::Compact(raw) => {
+                            let tag = raw.first().copied();
+                            let msg = sheetcore::sync::decode_msg_compact(&raw)
+                                .expect("decode compact frame");
+                            (Some(flags), tag, msg)
+                        }
+                    }
+                }
+            }
+        }
+
+        fn send_msg(&mut self, msg: &Msg) {
+            let codec = if self.use_lz4 {
+                sheetcore::wire::WireCompression::Lz4
+            } else {
+                sheetcore::wire::WireCompression::Deflate
+            };
+            if self.binary_v3 && self.compact_v3 {
+                let raw = sheetcore::sync::encode_msg_compact_for_gen(msg, self.use_compact_v8);
+                let mut scratch = Vec::new();
+                self.sess
+                    .seal_compact_binary_with_codec_into(&raw, codec, &mut scratch);
+                write_binary_frame(&mut self.w, &scratch).unwrap();
+            } else if self.binary_v3 {
+                let plain = serde_json::to_string(msg).unwrap();
+                let mut scratch = Vec::new();
+                self.sess
+                    .seal_binary_with_codec_into(&plain, codec, &mut scratch);
+                write_binary_frame(&mut self.w, &scratch).unwrap();
+            } else {
+                let plain = serde_json::to_string(msg).unwrap();
+                write_line(&mut self.w, &self.sess.seal(&plain)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn host_sort_reply_timeout_falls_back_without_hanging_writer() {
+        let _env = crate::test_env::TestEnv::new("sort-reply-timeout-fallback");
+        let (host, port) = host_for_test(1, "Host", "sort-doc", "pw-sort-timeout");
+        host.set_host_sort_reply_timeout_for_test(Duration::from_millis(150));
+
+        let mut wb = sheetcore::Workbook::new_blank();
+        let mut style_a = CellStyle::default();
+        style_a.bold = true;
+        let mut style_b = CellStyle::default();
+        style_b.italic = true;
+        let sid_a = wb.styles.intern(style_a.clone());
+        let sid_b = wb.styles.intern(style_b.clone());
+        for r in 0..8u32 {
+            wb.sheet_mut(0).set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(f64::from(r + 1)),
+                    formula: None,
+                },
+            );
+            wb.sheet_mut(0).set(
+                r,
+                1,
+                sheetcore::Cell {
+                    value: sheetcore::Value::text(format!("row-{r}")),
+                    formula: None,
+                },
+            );
+            wb.sheet_mut(0).set_style(r, 0, if r % 2 == 0 { sid_a } else { sid_b });
+        }
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+
+        let mut silent = RawCompactPeer::connect(
+            port,
+            2,
+            "SilentPeer",
+            "sort-doc",
+            "pw-sort-timeout",
+            sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            true,
+            true,
+            true,
+            true,
+        );
+        loop {
+            let (_, _, msg) = silent.read_frame();
+            if matches!(msg, Msg::Snapshot { .. } | Msg::SnapshotChunk { last: true, .. }) {
+                break;
+            }
+        }
+        assert!(wait_event(&host, 4000, |e| matches!(e, NetEvent::PeerJoined(2, ..))).is_some());
+
+        // Construct a reverse-row SortBatch (rows 7..=0 -> 0..=7) with styles and broadcast it.
+        let plan = sheetcore::sync::SortPermutation {
+            structural_revision: 0,
+            sheet: 0,
+            name: wb.sheet(0).name.clone(),
+            region: (0, 0, 7, 1),
+            horizontal: false,
+            order: (0..8u32).rev().collect(),
+            first_ts: 100,
+            site: 1,
+            digest: [0u8; 32],
+        };
+        let mut ops = Vec::new();
+        let mut styles = Vec::new();
+        let mut ts = 100u64;
+        for dst_r in 0..8u32 {
+            let src_r = 7 - dst_r;
+            ops.push(Arc::new(Op {
+                sheet: 0,
+                row: dst_r,
+                col: 0,
+                value: ValueWire::Number(f64::from(src_r + 1)),
+                formula: None,
+                ts,
+                site: 1,
+            }));
+            ts += 1;
+            ops.push(Arc::new(Op {
+                sheet: 0,
+                row: dst_r,
+                col: 1,
+                value: ValueWire::Text(format!("row-{src_r}").into()),
+                formula: None,
+                ts,
+                site: 1,
+            }));
+            ts += 1;
+            styles.push((
+                dst_r,
+                0,
+                if src_r % 2 == 0 {
+                    style_a.clone()
+                } else {
+                    style_b.clone()
+                },
+            ));
+        }
+        host.broadcast_sort(crate::net_sort::SortBatch::new(plan, ops, styles));
+
+        // Peer receives SortPermutation and intentionally NEVER replies with SortReply.
+        // Host writer must time out (~150ms) and stream fallback ops + styles cleanly.
+        let mut saw_offer_at: Option<std::time::Instant> = None;
+        let mut fallback_ops: BTreeMap<(u32, u32), ValueWire> = BTreeMap::new();
+        let mut fallback_styles: BTreeMap<(u32, u32), CellStyle> = BTreeMap::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline
+            && (fallback_ops.len() < 16 || fallback_styles.len() < 8)
+        {
+            let (_, _, msg) = silent.read_frame();
+            match msg {
+                Msg::SortPermutation(p) => {
+                    assert_eq!(p.first_ts, 100);
+                    saw_offer_at = Some(std::time::Instant::now());
+                }
+                Msg::Ops { ops } | Msg::SnapshotChunk { ops, .. } => {
+                    for o in ops {
+                        fallback_ops.insert((o.row, o.col), o.value);
+                    }
+                }
+                Msg::Op(o) => {
+                    fallback_ops.insert((o.row, o.col), o.value);
+                }
+                Msg::StylePaletteOp { palette, items, .. } => {
+                    for (r, c, idx) in items {
+                        fallback_styles.insert((r, c), palette[idx as usize].clone());
+                    }
+                }
+                Msg::StyleOp { items, .. } => {
+                    for (r, c, st) in items {
+                        fallback_styles.insert((r, c), st);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let offer_time = saw_offer_at.expect("peer must receive SortPermutation offer first");
+        assert!(
+            offer_time.elapsed() < Duration::from_secs(3),
+            "fallback after timeout must finish promptly without hanging"
+        );
+        assert_eq!(fallback_ops.len(), 16, "all 16 sorted cells must be sent via fallback");
+        assert_eq!(fallback_ops.get(&(0, 0)), Some(&ValueWire::Number(8.0)));
+        assert_eq!(fallback_ops.get(&(7, 0)), Some(&ValueWire::Number(1.0)));
+        assert_eq!(fallback_styles.len(), 8, "all 8 sorted styles must be sent via fallback");
+        assert_eq!(fallback_styles.get(&(0, 0)), Some(&style_b));
+        assert_eq!(fallback_styles.get(&(7, 0)), Some(&style_a));
+
+        // Verify the peer writer resumed normally after timeout fallback by delivering a live Op.
+        host.broadcast_op(Op {
+            sheet: 0,
+            row: 20,
+            col: 0,
+            value: ValueWire::Text("after-sort-timeout".into()),
+            formula: None,
+            ts: 500,
+            site: 1,
+        });
+        let mut saw_live_after = false;
+        for _ in 0..16 {
+            let (_, _, msg) = silent.read_frame();
+            match msg {
+                Msg::Op(o) if o.row == 20 && o.value == ValueWire::Text("after-sort-timeout".into()) => {
+                    saw_live_after = true;
+                    break;
+                }
+                Msg::Ops { ops }
+                    if ops
+                        .iter()
+                        .any(|o| o.row == 20 && o.value == ValueWire::Text("after-sort-timeout".into())) =>
+                {
+                    saw_live_after = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_live_after,
+            "host peer writer must keep delivering live frames after sort reply timeout"
+        );
+        drop(silent);
+        host.shutdown();
+    }
+
+    #[test]
+    fn snapshot_v8_shared_style_palette_and_batched_merge_snapshot_converge_with_gen7_fallback() {
+        let _env = crate::test_env::TestEnv::new("snap-v8-pal-merge-conv");
+        let (host, port) = host_for_test(1, "Host", "snap-v8-doc", "pw-v8-snap");
+        let addr = format!("127.0.0.1:{port}");
+
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets.push(sheetcore::Sheet::new("Second".to_string()));
+        let mut st_bold = CellStyle::default();
+        st_bold.bold = true;
+        let mut st_italic = CellStyle::default();
+        st_italic.italic = true;
+        let mut st_fill = CellStyle::default();
+        st_fill.underline = true;
+        let sid_bold = wb.styles.intern(st_bold.clone());
+        let sid_italic = wb.styles.intern(st_italic.clone());
+        let sid_fill = wb.styles.intern(st_fill.clone());
+
+        // Column 1 has bold default style; row 2 col 1 overrides with explicit default style (sid=0).
+        wb.sheet_mut(0).set_col_style(1, sid_bold);
+        wb.sheet_mut(0).set_style(2, 1, 0);
+
+        let unpaired_units = vec![0xD83Du16, b'V' as u16, b'8' as u16];
+        let unpaired_text = sheetcore::model::CellText::from_utf16(unpaired_units.clone());
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text(unpaired_text.clone()),
+                formula: None,
+            },
+        );
+        for r in 1..40u32 {
+            wb.sheet_mut(0).set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::text(format!("snapshot-cell-payload-row-{r:03}")),
+                    formula: None,
+                },
+            );
+            wb.sheet_mut(0).set(
+                r,
+                1,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(f64::from(r) * 1.25),
+                    formula: None,
+                },
+            );
+            if r != 2 {
+                wb.sheet_mut(0).set_style(
+                    r,
+                    0,
+                    match r % 3 {
+                        0 => sid_bold,
+                        1 => sid_italic,
+                        _ => sid_fill,
+                    },
+                );
+            }
+        }
+        for r in 0..10u32 {
+            wb.sheet_mut(1).set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::text(format!("sheet2-item-{r}")),
+                    formula: None,
+                },
+            );
+            wb.sheet_mut(1).set_style(r, 0, sid_fill);
+        }
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        // Broadcast 12 merges across both sheets into host `delta_merges` so full snapshot streams them.
+        for i in 0..8u32 {
+            host.broadcast_merge(0, (i * 2, 3, i * 2, 4), true);
+        }
+        for i in 0..2u32 {
+            host.broadcast_merge(1, (i * 2, 2, i * 2, 3), true);
+        }
+        host.broadcast_merge(0, (30, 3, 30, 5), true);
+        host.broadcast_merge(1, (8, 2, 8, 4), true);
+
+        let (seed0, cells_rev0, styles_rev0, merges_rev0) = {
+            let wm = lock_unpoison(host.host_watermark.as_ref().unwrap());
+            (wm.seed_gen, wm.cells_rev, wm.styles_rev, wm.merges_rev)
+        };
+
+        // 1. Gen 8 raw compact probe: verify LZ4 + 0x0B + 0x0C + 0x0D wire tags & exact data.
+        let mut p8 = RawCompactPeer::connect(
+            port,
+            2,
+            "ProbeGen8",
+            "snap-v8-doc",
+            "pw-v8-snap",
+            sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            true,
+            true,
+            true,
+            true,
+        );
+        let mut p8_lz4 = false;
+        let mut p8_pal_def = false;
+        let mut p8_pal_refs = false;
+        let mut p8_merge_snap = false;
+        let mut p8_palette: Vec<CellStyle> = Vec::new();
+        let mut p8_styles: BTreeMap<(usize, u32, u32), CellStyle> = BTreeMap::new();
+        let mut p8_merges: BTreeSet<(usize, u32, u32, u32, u32, bool)> = BTreeSet::new();
+        let mut p8_ops: BTreeMap<(usize, u32, u32), ValueWire> = BTreeMap::new();
+        loop {
+            let (flags, tag, msg) = p8.read_frame();
+            if flags.is_some_and(|f| (f & sheetcore::wire::V3_FLAG_LZ4) != 0) {
+                p8_lz4 = true;
+            }
+            if tag == Some(sheetcore::sync::COMPACT_TAG_STYLE_PALETTE_DEF) {
+                p8_pal_def = true;
+            }
+            if tag == Some(sheetcore::sync::COMPACT_TAG_STYLE_PALETTE_REFS) {
+                p8_pal_refs = true;
+            }
+            if tag == Some(sheetcore::sync::COMPACT_TAG_MERGE_SNAPSHOT) {
+                p8_merge_snap = true;
+            }
+            match msg {
+                Msg::StylePaletteDef { styles } => p8_palette.extend(styles),
+                Msg::StylePaletteRefs { items } => {
+                    for (si, r, c, idx) in items {
+                        p8_styles.insert((si, r, c), p8_palette[idx as usize].clone());
+                    }
+                }
+                Msg::MergeSnapshot { items } => {
+                    for m in items {
+                        p8_merges.insert(m);
+                    }
+                }
+                Msg::SnapshotChunk { ops, last } => {
+                    for o in ops {
+                        p8_ops.insert((o.sheet, o.row, o.col), o.value);
+                    }
+                    if last {
+                        break;
+                    }
+                }
+                Msg::Snapshot { ops } => {
+                    for o in ops {
+                        p8_ops.insert((o.sheet, o.row, o.col), o.value);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(p8_lz4, "Gen 8 snapshot must use V3_FLAG_LZ4 on compressible chunks");
+        assert!(p8_pal_def && p8_pal_refs, "Gen 8 snapshot must use 0x0B + 0x0C shared palette");
+        assert!(p8_merge_snap, "Gen 8 snapshot must batch merges in 0x0D MergeSnapshot");
+        assert_eq!(p8_styles.get(&(0, 2, 1)), Some(wb.styles.get(0)), "explicit sid=0 override must be preserved");
+        assert_eq!(p8_merges.len(), 12);
+        assert!(matches!(
+            p8_ops.get(&(0, 0, 0)),
+            Some(ValueWire::Text(t)) if t.unpaired_units() == Some(unpaired_units.as_slice())
+        ));
+        assert!(
+            host.host_snapshot_cache.as_ref().unwrap().cached_bytes() > 0,
+            "HostSnapshotCache must cache built snapshot chunks"
+        );
+
+        // 2. Gen 7 raw compact probe: ZERO LZ4, ZERO Gen 8 tags, identical decoded state.
+        let mut p7 = RawCompactPeer::connect(
+            port,
+            3,
+            "ProbeGen7",
+            "snap-v8-doc",
+            "pw-v8-snap",
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            true,
+            true,
+            true,
+            true,
+        );
+        let mut p7_pal_snap = false;
+        let mut p7_merge_ops = 0usize;
+        let mut p7_styles: BTreeMap<(usize, u32, u32), CellStyle> = BTreeMap::new();
+        let mut p7_merges: BTreeSet<(usize, u32, u32, u32, u32, bool)> = BTreeSet::new();
+        let mut p7_ops: BTreeMap<(usize, u32, u32), ValueWire> = BTreeMap::new();
+        loop {
+            let (flags, tag, msg) = p7.read_frame();
+            assert_eq!(
+                flags.unwrap_or(0) & sheetcore::wire::V3_FLAG_LZ4,
+                0,
+                "Gen 7 peer must NEVER receive V3_FLAG_LZ4"
+            );
+            assert!(
+                !matches!(
+                    tag,
+                    Some(
+                        sheetcore::sync::COMPACT_TAG_OVERLAY_PART
+                            | sheetcore::sync::COMPACT_TAG_STYLE_PALETTE_DEF
+                            | sheetcore::sync::COMPACT_TAG_STYLE_PALETTE_REFS
+                            | sheetcore::sync::COMPACT_TAG_MERGE_SNAPSHOT
+                            | sheetcore::sync::COMPACT_TAG_MERGE_OP
+                    )
+                ),
+                "Gen 7 peer must NEVER receive Gen 8 compact tags: {tag:?}"
+            );
+            match msg {
+                Msg::StylePaletteSnapshot { palette, items } => {
+                    p7_pal_snap = true;
+                    for (si, r, c, idx) in items {
+                        p7_styles.insert((si, r, c), palette[idx as usize].clone());
+                    }
+                }
+                Msg::MergeOp {
+                    sheet,
+                    r1,
+                    c1,
+                    r2,
+                    c2,
+                    on,
+                    ..
+                } => {
+                    p7_merge_ops += 1;
+                    p7_merges.insert((sheet, r1, c1, r2, c2, on));
+                }
+                Msg::SnapshotChunk { ops, last } => {
+                    for o in ops {
+                        p7_ops.insert((o.sheet, o.row, o.col), o.value);
+                    }
+                    if last {
+                        break;
+                    }
+                }
+                Msg::Snapshot { ops } => {
+                    for o in ops {
+                        p7_ops.insert((o.sheet, o.row, o.col), o.value);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(p7_pal_snap, "Gen 7 peer must receive StylePaletteSnapshot");
+        assert_eq!(p7_merge_ops, 12, "Gen 7 peer must receive individual MergeOp frames");
+        assert_eq!(p7_styles, p8_styles, "Gen 7 and Gen 8 snapshot styles must converge identically");
+        assert_eq!(p7_merges, p8_merges, "Gen 7 and Gen 8 snapshot merges must converge identically");
+        assert_eq!(p7_ops, p8_ops, "Gen 7 and Gen 8 snapshot cells must converge identically");
+
+        // 3. Real Gen 8 guest (event stream mode) & real Gen 8 guest (fast prepared handoff mode).
+        let g_stream = join(4, "GuestStream".into(), "snap-v8-doc".into(), &addr, "pw-v8-snap".into()).unwrap();
+        let mut gs_styles: BTreeMap<(usize, u32, u32), CellStyle> = BTreeMap::new();
+        let mut gs_merges: BTreeSet<(usize, u32, u32, u32, u32, bool)> = BTreeSet::new();
+        let mut gs_ops: BTreeMap<(usize, u32, u32), ValueWire> = BTreeMap::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream_done = false;
+        while std::time::Instant::now() < deadline && !stream_done {
+            match g_stream
+                .events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(NetEvent::Styles { items, .. }) => {
+                    for (si, r, c, st) in items {
+                        gs_styles.insert((si, r, c), st);
+                    }
+                }
+                Ok(NetEvent::Merge {
+                    sheet,
+                    rect: (r1, c1, r2, c2),
+                    on,
+                    ..
+                }) => {
+                    gs_merges.insert((sheet, r1, c1, r2, c2, on));
+                }
+                Ok(NetEvent::Ops(ops)) => {
+                    for o in ops {
+                        gs_ops.insert((o.sheet, o.row, o.col), o.value);
+                    }
+                }
+                Ok(NetEvent::SnapshotDone) => stream_done = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(stream_done, "streaming Gen 8 guest must complete SnapshotDone");
+        assert_eq!(gs_styles, p8_styles);
+        assert_eq!(gs_merges, p8_merges);
+        assert_eq!(gs_ops, p8_ops);
+
+        let g_fast = join(5, "GuestFast".into(), "snap-v8-doc".into(), &addr, "pw-v8-snap".into()).unwrap();
+        g_fast.enable_fast_snapshot_handoff();
+        let Some(NetEvent::PreparedSnapshotDone(prepared)) = wait_event(&g_fast, 5000, |e| {
+            matches!(e, NetEvent::PreparedSnapshotDone(_))
+        }) else {
+            panic!("fast Gen 8 guest must deliver PreparedSnapshotDone");
+        };
+        let mut fast_wb = sheetcore::Workbook::new_blank();
+        let mut fast_peer = sheetcore::sync::Peer::new(5);
+        prepared.install(&mut fast_wb, Some(&mut fast_peer));
+        assert_eq!(
+            fast_wb.sheet(0).value(0, 0),
+            sheetcore::Value::Text(unpaired_text)
+        );
+        assert_eq!(
+            fast_wb.styles.get(fast_wb.sheet(0).style_of(1, 0)),
+            &st_italic
+        );
+        assert_eq!(
+            fast_wb.styles.get(fast_wb.sheet(0).style_of(2, 1)),
+            wb.styles.get(0)
+        );
+        assert_eq!(fast_wb.sheet(0).merges.len() + fast_wb.sheet(1).merges.len(), 12);
+
+        // 4. Value-only edit bumps only cells_rev; seed_snapshot clears cache & bumps seed_gen.
+        host.broadcast_op(Op {
+            sheet: 0,
+            row: 50,
+            col: 0,
+            value: ValueWire::Number(999.0),
+            formula: None,
+            ts: 800,
+            site: 1,
+        });
+        {
+            let wm = lock_unpoison(host.host_watermark.as_ref().unwrap());
+            assert!(wm.cells_rev > cells_rev0, "value edit must bump cells_rev");
+            assert_eq!(wm.styles_rev, styles_rev0, "value edit must NOT bump styles_rev");
+            assert_eq!(wm.merges_rev, merges_rev0, "value edit must NOT bump merges_rev");
+            assert_eq!(wm.seed_gen, seed0);
+        }
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        assert_eq!(
+            host.host_snapshot_cache.as_ref().unwrap().cached_bytes(),
+            0,
+            "seed_snapshot must clear HostSnapshotCache"
+        );
+        assert!(
+            lock_unpoison(host.host_watermark.as_ref().unwrap()).seed_gen > seed0,
+            "seed_snapshot must bump seed_gen"
+        );
+
+        g_stream.shutdown();
+        g_fast.shutdown();
+        drop((p8, p7));
+        host.shutdown();
+    }
+
+    #[test]
+    fn gen8_host_and_gen7_guest_full_bidirectional_interop_snapshot_overlay_merges_and_utf16() {
+        let _env = crate::test_env::TestEnv::new("gen8-gen7-full-bidir-interop");
+        let (host, port) = host_for_test(1, "Host", "interop-doc", "pw-interop");
+        let addr = format!("127.0.0.1:{port}");
+
+        // Part A: Gen 8 Host + mixed room (Gen 7 compact peer + Gen 8 compact probe + real Gen 8 guest)
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheet_mut(0).name = "财务明细".into();
+        let def_patch = sheetcore::tx::DefinedNamesPatch::prepare(
+            &wb,
+            &sheetcore::tx::DefinedNameIntent::Define {
+                name: "TaxRate".into(),
+                scope: None,
+                formula: "0.13".into(),
+            },
+        )
+        .expect("prepare TaxRate");
+        let _ = def_patch.apply(&mut wb, true);
+        let init_u16 = vec![0xD800u16, b'I' as u16, b'N' as u16];
+        wb.sheet_mut(0).set(
+            1,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text(sheetcore::model::CellText::from_utf16(
+                    init_u16.clone(),
+                )),
+                formula: None,
+            },
+        );
+        for r in 2..36u32 {
+            wb.sheet_mut(0).set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::text(format!("interop-seed-cell-payload-{r:03}")),
+                    formula: None,
+                },
+            );
+        }
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        host.broadcast_merge(0, (0, 0, 0, 2), true);
+        host.broadcast_merge(0, (0, 3, 0, 5), true);
+        wb.sheet_mut(0).merges.push((0, 0, 0, 2));
+        wb.sheet_mut(0).merges.push((0, 3, 0, 5));
+        if let Some(sh) = &host.shift_host {
+            let (overlay_rev, save_gen, overlay_tag) = {
+                let w = lock_unpoison(host.host_watermark.as_ref().unwrap());
+                (w.overlay_rev, w.save_gen, w.current_overlay_tag())
+            };
+            sh.store_seeded_overlay_with_wb(
+                overlay_rev,
+                save_gen,
+                overlay_tag,
+                CellShiftOverlay::capture(&wb),
+                &wb,
+            );
+        }
+
+        // 1. Connect Gen 7 compact raw peer and inspect snapshot + overlay frames.
+        let mut g7 = RawCompactPeer::connect(
+            port,
+            2,
+            "Gen7Guest",
+            "interop-doc",
+            "pw-interop",
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            true,
+            true,
+            true,
+            true,
+        );
+        let mut g7_overlay_hex_bytes: Vec<u8> = Vec::new();
+        let mut g7_saw_init_u16 = false;
+        let mut g7_merges = 0usize;
+        loop {
+            let (flags, tag, msg) = g7.read_frame();
+            assert_eq!(
+                flags.unwrap_or(0) & sheetcore::wire::V3_FLAG_LZ4,
+                0,
+                "Gen 7 snapshot must never set V3_FLAG_LZ4"
+            );
+            assert!(
+                !matches!(
+                    tag,
+                    Some(
+                        sheetcore::sync::COMPACT_TAG_OVERLAY_PART
+                            | sheetcore::sync::COMPACT_TAG_STYLE_PALETTE_DEF
+                            | sheetcore::sync::COMPACT_TAG_STYLE_PALETTE_REFS
+                            | sheetcore::sync::COMPACT_TAG_MERGE_SNAPSHOT
+                            | sheetcore::sync::COMPACT_TAG_MERGE_OP
+                    )
+                ),
+                "Gen 7 snapshot must never receive Gen 8 tags: {tag:?}"
+            );
+            match msg {
+                Msg::CellShiftOverlayPart { data, raw_data, .. } => {
+                    assert!(raw_data.is_empty(), "Gen 7 overlay must use legacy hex data, not raw_data");
+                    assert!(!data.is_empty(), "Gen 7 overlay hex data must be non-empty");
+                    g7_overlay_hex_bytes.extend(
+                        hex::decode(&data).expect("valid Gen 7 overlay hex"),
+                    );
+                }
+                Msg::MergeOp { .. } => g7_merges += 1,
+                Msg::SnapshotChunk { ops, last } => {
+                    for o in ops {
+                        if o.row == 1
+                            && o.col == 1
+                            && matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(init_u16.as_slice()))
+                        {
+                            g7_saw_init_u16 = true;
+                        }
+                    }
+                    if last {
+                        break;
+                    }
+                }
+                Msg::Snapshot { ops } => {
+                    for o in ops {
+                        if o.row == 1
+                            && o.col == 1
+                            && matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(init_u16.as_slice()))
+                        {
+                            g7_saw_init_u16 = true;
+                        }
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(g7_saw_init_u16, "Gen 7 guest must receive exact unpaired UTF-16 cell");
+        assert_eq!(g7_merges, 2, "Gen 7 guest must receive both merges");
+        let g7_overlay: CellShiftOverlay =
+            serde_json::from_slice(&g7_overlay_hex_bytes).expect("Gen 7 overlay must decode");
+        assert!(g7_overlay.wire_valid(), "Gen 7 overlay must be valid");
+        assert!(
+            wait_event(&host, 4000, |e| matches!(
+                e,
+                NetEvent::ProtocolUpgradeNotice {
+                    negotiation: sheetcore::sync::ProtocolNegotiation::UpgradeRecommended {
+                        local_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                        peer_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                        ..
+                    },
+                    ..
+                }
+            ))
+            .is_some(),
+            "host must surface UpgradeRecommended for Gen 7 guest"
+        );
+
+        // 2. Connect Gen 8 compact raw probe + real Gen 8 guest; verify binary 0x0A overlay.
+        let mut g8_probe = RawCompactPeer::connect(
+            port,
+            3,
+            "Gen8Probe",
+            "interop-doc",
+            "pw-interop",
+            sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            true,
+            true,
+            true,
+            true,
+        );
+        let mut g8_saw_bin_overlay_tag = false;
+        let mut g8_overlay_raw_bytes: Vec<u8> = Vec::new();
+        loop {
+            let (_, tag, msg) = g8_probe.read_frame();
+            if tag == Some(sheetcore::sync::COMPACT_TAG_OVERLAY_PART) {
+                g8_saw_bin_overlay_tag = true;
+            }
+            match msg {
+                Msg::CellShiftOverlayPart { data, raw_data, .. } => {
+                    assert!(data.is_empty(), "Gen 8 overlay must use raw_data instead of hex");
+                    assert!(!raw_data.is_empty());
+                    g8_overlay_raw_bytes.extend(raw_data);
+                }
+                Msg::Snapshot { .. } | Msg::SnapshotChunk { last: true, .. } => break,
+                _ => {}
+            }
+        }
+        assert!(g8_saw_bin_overlay_tag, "Gen 8 probe must receive 0x0A binary overlay part");
+        assert_eq!(g8_overlay_raw_bytes, g7_overlay_hex_bytes, "Gen 8 binary and Gen 7 hex overlays must be byte-identical");
+
+        let g8_real = join(4, "Gen8Real".into(), "interop-doc".into(), &addr, "pw-interop".into()).unwrap();
+        let mut g8_real_got_overlay = false;
+        let mut g8_real_got_u16 = false;
+        let mut g8_real_done = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !g8_real_done {
+            match g8_real
+                .events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(NetEvent::CellShiftOverlay { overlay, .. }) => {
+                    assert!(overlay.wire_valid());
+                    g8_real_got_overlay = true;
+                }
+                Ok(NetEvent::Ops(ops)) => {
+                    if ops.iter().any(|o| {
+                        o.row == 1
+                            && o.col == 1
+                            && matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(init_u16.as_slice()))
+                    }) {
+                        g8_real_got_u16 = true;
+                    }
+                }
+                Ok(NetEvent::SnapshotDone) => g8_real_done = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(g8_real_done && g8_real_got_overlay && g8_real_got_u16);
+        assert!(wait_event(&host, 4000, |e| matches!(e, NetEvent::PeerJoined(4, ..))).is_some());
+
+        // 3. Live Host -> both Gen 7 & Gen 8: UTF-16 batch + live MergeOp.
+        let host_live_u16 = vec![0xDC00u16, b'H' as u16];
+        let mut host_batch: Vec<Op> = (0..12u32)
+            .map(|i| Op {
+                sheet: 0,
+                row: 40 + i,
+                col: 0,
+                value: ValueWire::Text(format!("host-live-batch-item-{i:02}").into()),
+                formula: None,
+                ts: 200 + u64::from(i),
+                site: 1,
+            })
+            .collect();
+        host_batch.push(Op {
+            sheet: 0,
+            row: 2,
+            col: 2,
+            value: ValueWire::Text(sheetcore::model::CellText::from_utf16(
+                host_live_u16.clone(),
+            )),
+            formula: None,
+            ts: 220,
+            site: 1,
+        });
+        host.broadcast_ops(host_batch);
+        host.broadcast_merge(0, (10, 0, 10, 2), true);
+
+        let mut g7_got_host_u16 = false;
+        let mut g7_got_host_merge = false;
+        for _ in 0..24 {
+            if g7_got_host_u16 && g7_got_host_merge {
+                break;
+            }
+            let (flags, tag, msg) = g7.read_frame();
+            assert_eq!(flags.unwrap_or(0) & sheetcore::wire::V3_FLAG_LZ4, 0);
+            assert_ne!(tag, Some(sheetcore::sync::COMPACT_TAG_MERGE_OP));
+            match msg {
+                Msg::Op(o) if o.row == 2 && o.col == 2 => {
+                    assert!(matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(host_live_u16.as_slice())));
+                    g7_got_host_u16 = true;
+                }
+                Msg::Ops { ops } | Msg::SnapshotChunk { ops, .. } => {
+                    if ops.iter().any(|o| {
+                        o.row == 2
+                            && o.col == 2
+                            && matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(host_live_u16.as_slice()))
+                    }) {
+                        g7_got_host_u16 = true;
+                    }
+                }
+                Msg::MergeOp {
+                    r1: 10,
+                    c1: 0,
+                    r2: 10,
+                    c2: 2,
+                    on: true,
+                    ..
+                } => g7_got_host_merge = true,
+                _ => {}
+            }
+        }
+        assert!(g7_got_host_u16 && g7_got_host_merge);
+
+        let mut g8_probe_got_compact_ops_u16 = false;
+        let mut g8_probe_got_0e_merge = false;
+        for _ in 0..24 {
+            if g8_probe_got_compact_ops_u16 && g8_probe_got_0e_merge {
+                break;
+            }
+            let (_, tag, msg) = g8_probe.read_frame();
+            match msg {
+                Msg::Ops { ops } | Msg::SnapshotChunk { ops, .. }
+                    if ops.iter().any(|o| {
+                        o.row == 2
+                            && o.col == 2
+                            && matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(host_live_u16.as_slice()))
+                    }) =>
+                {
+                    assert!(
+                        matches!(
+                            tag,
+                            Some(
+                                sheetcore::sync::COMPACT_TAG_OPS
+                                    | sheetcore::sync::COMPACT_TAG_SNAPSHOT_CHUNK
+                            )
+                        ),
+                        "Gen 8 batch with unpaired UTF-16 must stay compact (value_tag=6), not downgrade to JSON; got tag={tag:?}"
+                    );
+                    g8_probe_got_compact_ops_u16 = true;
+                }
+                Msg::MergeOp {
+                    r1: 10,
+                    c1: 0,
+                    r2: 10,
+                    c2: 2,
+                    on: true,
+                    ..
+                } => {
+                    assert_eq!(
+                        tag,
+                        Some(sheetcore::sync::COMPACT_TAG_MERGE_OP),
+                        "Gen 8 live MergeOp must encode via 0x0E"
+                    );
+                    g8_probe_got_0e_merge = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(g8_probe_got_compact_ops_u16 && g8_probe_got_0e_merge);
+
+        // 4. Live Gen 7 guest -> Host & Gen 8 real guest (Op + MergeOp).
+        g7.send_msg(&Msg::Op(Op {
+            sheet: 0,
+            row: 3,
+            col: 3,
+            value: ValueWire::Number(707.0),
+            formula: None,
+            ts: 300,
+            site: 2,
+        }));
+        g7.send_msg(&Msg::MergeOp {
+            site: 2,
+            sheet: 0,
+            ts: 301,
+            r1: 11,
+            c1: 0,
+            r2: 11,
+            c2: 2,
+            on: true,
+        });
+        assert!(wait_event(&host, 4000, |e| matches!(
+            e,
+            NetEvent::Ops(ops) if ops.iter().any(|o| o.row == 3 && o.col == 3 && o.value == ValueWire::Number(707.0))
+        ))
+        .is_some());
+        assert!(wait_event(&host, 4000, |e| matches!(
+            e,
+            NetEvent::Merge { rect: (11, 0, 11, 2), on: true, .. }
+        ))
+        .is_some());
+        assert!(wait_event(&g8_real, 4000, |e| matches!(
+            e,
+            NetEvent::Merge { rect: (11, 0, 11, 2), on: true, .. }
+        ))
+        .is_some());
+
+        // 5. Live Gen 8 real guest -> Host & Gen 7 guest (UTF-16 Op + MergeOp).
+        let g8_live_u16 = vec![0xD83Du16, b'G' as u16];
+        g8_real.broadcast_ops(vec![Op {
+            sheet: 0,
+            row: 4,
+            col: 4,
+            value: ValueWire::Text(sheetcore::model::CellText::from_utf16(
+                g8_live_u16.clone(),
+            )),
+            formula: None,
+            ts: 400,
+            site: 4,
+        }]);
+        g8_real.broadcast_merge(0, (12, 0, 12, 3), true);
+        assert!(wait_event(&host, 4000, |e| matches!(
+            e,
+            NetEvent::Ops(ops) if ops.iter().any(|o| o.row == 4 && o.col == 4 && matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(g8_live_u16.as_slice())))
+        ))
+        .is_some());
+        let mut g7_got_g8_u16 = false;
+        let mut g7_got_g8_merge = false;
+        for _ in 0..24 {
+            if g7_got_g8_u16 && g7_got_g8_merge {
+                break;
+            }
+            let (flags, tag, msg) = g7.read_frame();
+            assert_eq!(flags.unwrap_or(0) & sheetcore::wire::V3_FLAG_LZ4, 0);
+            assert_ne!(tag, Some(sheetcore::sync::COMPACT_TAG_MERGE_OP));
+            match msg {
+                Msg::Op(o) if o.row == 4 && o.col == 4 => {
+                    assert!(matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(g8_live_u16.as_slice())));
+                    g7_got_g8_u16 = true;
+                }
+                Msg::Ops { ops } | Msg::SnapshotChunk { ops, .. } => {
+                    if ops.iter().any(|o| {
+                        o.row == 4
+                            && o.col == 4
+                            && matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(g8_live_u16.as_slice()))
+                    }) {
+                        g7_got_g8_u16 = true;
+                    }
+                }
+                Msg::MergeOp {
+                    r1: 12,
+                    c1: 0,
+                    r2: 12,
+                    c2: 3,
+                    on: true,
+                    ..
+                } => g7_got_g8_merge = true,
+                _ => {}
+            }
+        }
+        assert!(g7_got_g8_u16 && g7_got_g8_merge);
+
+        g8_real.shutdown();
+        drop((g7, g8_probe));
+        host.shutdown();
+
+        // Part B: Mock Gen 7 compact TCP Host <-> Real Gen 8 join() Guest.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let expected_u16_b = vec![0xD801u16, b'B' as u16];
+        let expected_u16_b_srv = expected_u16_b.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut w = BufWriter::new(stream.try_clone().unwrap());
+            let mut r = BufReader::new(stream);
+            let salt = [11u8; 16];
+            let room_salt = [13u8; 16];
+            let rk = sheetcore::wire::RoomKey::derive("pw-g7-host", &room_salt);
+            let challenge = Msg::ChallengeSalt {
+                nonce: 777,
+                salt: sheetcore::wire::b64_encode(&salt),
+                room_salt: sheetcore::wire::b64_encode(&room_salt),
+                protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            };
+            write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
+            let mut sess = sheetcore::wire::Session::host_side(&rk, &salt);
+            let hello_line = read_line_bounded(&mut r, MAX_PREAUTH_LINE)
+                .unwrap()
+                .expect("Hello");
+            let hello: Msg = serde_json::from_str(&sess.open(&hello_line).unwrap()).unwrap();
+            assert!(matches!(
+                hello,
+                Msg::Hello {
+                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                    binary_v3: true,
+                    compact_v3: true,
+                    ..
+                }
+            ));
+            let welcome = Msg::Welcome {
+                site: 9,
+                doc: "g7-doc".into(),
+                peers: vec![(1, "Gen7Host".into(), 1)],
+                protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                delta_sync: false,
+                clock: 1,
+                batch_ops: true,
+                cell_shifts: true,
+                room_tx: true,
+                full_tx_overlay: true,
+                conditional_paste: true,
+                reorder_tx: true,
+                table_image_sync: true,
+                pivot_sync: true,
+                validation_sync: true,
+                table_filter_sync: true,
+                sort_permutation: true,
+                structural_ack: true,
+                thread_changes: true,
+                palette_styles: true,
+                room_id: "g7-room".into(),
+                watermark: 1,
+                structure_revision: 0,
+                binary_v3: true,
+                compact_v3: true,
+                acked_op_ts: 0,
+            };
+            write_line(&mut w, &sess.seal(&serde_json::to_string(&welcome).unwrap())).unwrap();
+            let snap_raw = sheetcore::sync::encode_snapshot_ref_compact(&[]);
+            let mut scratch = Vec::new();
+            sess.seal_compact_binary_with_codec_into(
+                &snap_raw,
+                sheetcore::wire::WireCompression::Deflate,
+                &mut scratch,
+            );
+            write_binary_frame(&mut w, &scratch).unwrap();
+
+            let mut saw_u16 = false;
+            let mut saw_merge = false;
+            for _ in 0..32 {
+                if saw_u16 && saw_merge {
+                    break;
+                }
+                let frame = read_wire_frame(&mut r, MAX_LINE, true)
+                    .unwrap()
+                    .expect("guest frame");
+                let WireFrame::Binary(body) = frame else {
+                    panic!("Gen 8 guest talking to Gen 7 compact host must use binary v3");
+                };
+                let flags = body[0];
+                assert_eq!(
+                    flags & sheetcore::wire::V3_FLAG_LZ4,
+                    0,
+                    "Gen 8 guest must NEVER send V3_FLAG_LZ4 to a Gen 7 host"
+                );
+                let msg = match sess.open_binary_frame_owned(body).unwrap() {
+                    sheetcore::wire::DecodedWireFrame::Text(plain) => {
+                        serde_json::from_str::<Msg>(&plain).unwrap()
+                    }
+                    sheetcore::wire::DecodedWireFrame::Compact(raw) => {
+                        let tag = raw[0];
+                        assert!(
+                            tag <= 0x09,
+                            "Gen 8 guest must NEVER send Gen 8 compact tag 0x{tag:02X} to Gen 7 host"
+                        );
+                        let m = sheetcore::sync::decode_msg_compact(&raw).unwrap();
+                        if matches!(m, Msg::Op(ref o) if o.row == 5 && o.col == 5)
+                            || matches!(m, Msg::Ops { ref ops } if ops.iter().any(|o| o.row == 5 && o.col == 5))
+                        {
+                            assert_eq!(
+                                tag,
+                                sheetcore::sync::COMPACT_TAG_JSON,
+                                "Gen 8 guest must isolate unpaired UTF-16 into JSON fallback for Gen 7 host"
+                            );
+                        }
+                        m
+                    }
+                };
+                match msg {
+                    Msg::Op(o) if o.row == 5 && o.col == 5 => {
+                        assert!(matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(expected_u16_b_srv.as_slice())));
+                        saw_u16 = true;
+                    }
+                    Msg::Ops { ops } => {
+                        if ops.iter().any(|o| {
+                            o.row == 5
+                                && o.col == 5
+                                && matches!(o.value, ValueWire::Text(ref t) if t.unpaired_units() == Some(expected_u16_b_srv.as_slice()))
+                        }) {
+                            saw_u16 = true;
+                        }
+                    }
+                    Msg::MergeOp {
+                        r1: 15,
+                        c1: 0,
+                        r2: 15,
+                        c2: 2,
+                        on: true,
+                        ..
+                    } => saw_merge = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_u16 && saw_merge, "Gen 7 host must decode Gen 8 guest UTF-16 op and MergeOp");
+        });
+
+        let g8_to_g7 = join(
+            9,
+            "Gen8Guest".into(),
+            "g7-doc".into(),
+            &format!("127.0.0.1:{mock_port}"),
+            "pw-g7-host".into(),
+        )
+        .unwrap();
+        let mut saw_notice = false;
+        let mut saw_snap = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !(saw_notice && saw_snap) {
+            match g8_to_g7
+                .events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(NetEvent::ProtocolUpgradeNotice { negotiation, .. }) => {
+                    assert!(negotiation.is_upgrade_recommended());
+                    saw_notice = true;
+                }
+                Ok(NetEvent::SnapshotDone) => saw_snap = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_notice && saw_snap);
+
+        let mut guest_batch: Vec<Op> = (0..30u32)
+            .map(|i| Op {
+                sheet: 0,
+                row: 100 + i,
+                col: 0,
+                value: ValueWire::Text(format!("g8-to-g7-compressible-payload-{i:03}").into()),
+                formula: None,
+                ts: 500 + u64::from(i),
+                site: 9,
+            })
+            .collect();
+        guest_batch.push(Op {
+            sheet: 0,
+            row: 5,
+            col: 5,
+            value: ValueWire::Text(sheetcore::model::CellText::from_utf16(expected_u16_b)),
+            formula: None,
+            ts: 550,
+            site: 9,
+        });
+        g8_to_g7.broadcast_ops(guest_batch);
+        g8_to_g7.broadcast_merge(0, (15, 0, 15, 2), true);
+        server.join().expect("mock Gen 7 host must succeed");
+        g8_to_g7.shutdown();
+    }
+
+    #[test]
+    fn host_lock_release_stays_strictly_fifo_before_lock_ok_under_bulk_traffic() {
+        let _env = crate::test_env::TestEnv::new("lock-release-fifo-before-lock-ok");
+        let (host, port) = host_for_test(1, "Host", "lock-fifo-doc", "pw-lock-fifo");
+
+        let mut peer_a = RawCompactPeer::connect(
+            port,
+            2,
+            "PeerA",
+            "lock-fifo-doc",
+            "pw-lock-fifo",
+            sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            true,
+            true,
+            true,
+            true,
+        );
+        loop {
+            let (_, _, msg) = peer_a.read_frame();
+            if matches!(msg, Msg::Snapshot { .. } | Msg::SnapshotChunk { last: true, .. }) {
+                break;
+            }
+        }
+        assert!(wait_event(&host, 4000, |e| matches!(e, NetEvent::PeerJoined(2, ..))).is_some());
+
+        let mut peer_b = RawCompactPeer::connect(
+            port,
+            3,
+            "PeerB",
+            "lock-fifo-doc",
+            "pw-lock-fifo",
+            sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            true,
+            true,
+            true,
+            true,
+        );
+        loop {
+            let (_, _, msg) = peer_b.read_frame();
+            if matches!(msg, Msg::Snapshot { .. } | Msg::SnapshotChunk { last: true, .. }) {
+                break;
+            }
+        }
+        assert!(wait_event(&host, 4000, |e| matches!(e, NetEvent::PeerJoined(3, ..))).is_some());
+
+        // 1. PeerA acquires initial lock at (0, 1, 1); drain LockOk on both peers.
+        peer_a.send_msg(&Msg::LockReq {
+            site: 2,
+            name: "PeerA".into(),
+            sheet: 0,
+            row: 1,
+            col: 1,
+        });
+        for p in [&mut peer_a, &mut peer_b] {
+            let mut got = false;
+            for _ in 0..16 {
+                let (_, _, msg) = p.read_frame();
+                if matches!(msg, Msg::LockOk { site: 2, sheet: 0, row: 1, col: 1, .. }) {
+                    got = true;
+                    break;
+                }
+            }
+            assert!(got, "both peers must observe initial LockOk(2, 1, 1)");
+        }
+
+        // 2. Flood bulk lane with large cell batches, then move PeerA's lock (1,1) -> (2,2).
+        // Evicted LockRelease(2, 1, 1) MUST arrive strictly BEFORE LockOk(2, 2, 2) on BOTH peers.
+        for batch_idx in 0..12u32 {
+            let ops: Vec<Op> = (0..400u32)
+                .map(|i| Op {
+                    sheet: 0,
+                    row: 100 + batch_idx * 400 + i,
+                    col: 0,
+                    value: ValueWire::Text(format!("bulk-paste-load-{batch_idx}-{i:04}").into()),
+                    formula: None,
+                    ts: 1000 + u64::from(batch_idx) * 400 + u64::from(i),
+                    site: 1,
+                })
+                .collect();
+            host.broadcast_ops(ops);
+        }
+        peer_a.send_msg(&Msg::LockReq {
+            site: 2,
+            name: "PeerA".into(),
+            sheet: 0,
+            row: 2,
+            col: 2,
+        });
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum LockEvt {
+            Release(u32, u32, u32),
+            Ok(u32, u32, u32),
+        }
+
+        let read_lock_events = |peer: &mut RawCompactPeer, target_count: usize| -> Vec<LockEvt> {
+            let mut evts = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while evts.len() < target_count && std::time::Instant::now() < deadline {
+                let (_, _, msg) = peer.read_frame();
+                match msg {
+                    Msg::LockRelease { site, row, col, .. } => {
+                        evts.push(LockEvt::Release(site, row, col));
+                    }
+                    Msg::LockOk { site, row, col, .. } => {
+                        evts.push(LockEvt::Ok(site, row, col));
+                    }
+                    _ => {}
+                }
+            }
+            evts
+        };
+
+        let expected_move = vec![LockEvt::Release(2, 1, 1), LockEvt::Ok(2, 2, 2)];
+        assert_eq!(
+            read_lock_events(&mut peer_a, 2),
+            expected_move,
+            "requester PeerA must receive evicted LockRelease strictly before new LockOk"
+        );
+        assert_eq!(
+            read_lock_events(&mut peer_b, 2),
+            expected_move,
+            "observer PeerB must receive evicted LockRelease strictly before new LockOk"
+        );
+
+        // 3. Host acquires (5,5), floods bulk ops, moves to (6,6), releases (6,6), and PeerA
+        // immediately acquires (6,6). Observer PeerB must see exact FIFO transitions without inversion.
+        host.request_lock(0, 5, 5, "Host");
+        assert_eq!(
+            read_lock_events(&mut peer_b, 1),
+            vec![LockEvt::Ok(1, 5, 5)]
+        );
+        for batch_idx in 0..8u32 {
+            let ops: Vec<Op> = (0..400u32)
+                .map(|i| Op {
+                    sheet: 0,
+                    row: 6000 + batch_idx * 400 + i,
+                    col: 0,
+                    value: ValueWire::Text(format!("bulk-paste-load2-{batch_idx}-{i:04}").into()),
+                    formula: None,
+                    ts: 10_000 + u64::from(batch_idx) * 400 + u64::from(i),
+                    site: 1,
+                })
+                .collect();
+            host.broadcast_ops(ops);
+        }
+        host.request_lock(0, 6, 6, "Host");
+        host.release_lock(0, 6, 6);
+        peer_a.send_msg(&Msg::LockReq {
+            site: 2,
+            name: "PeerA".into(),
+            sheet: 0,
+            row: 6,
+            col: 6,
+        });
+        assert_eq!(
+            read_lock_events(&mut peer_b, 5),
+            vec![
+                LockEvt::Release(1, 5, 5),
+                LockEvt::Ok(1, 6, 6),
+                LockEvt::Release(1, 6, 6),
+                LockEvt::Release(2, 2, 2),
+                LockEvt::Ok(2, 6, 6),
+            ],
+            "host move + release + peer re-acquire must remain strictly FIFO under bulk traffic"
+        );
+
+        drop((peer_a, peer_b));
         host.shutdown();
     }
 }

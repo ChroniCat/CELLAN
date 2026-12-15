@@ -1,5 +1,5 @@
 //! Comprehensive multi-peer TCP room tests for Batch 3 (Final Wave) of CELLAN Full Peer Equality
-//! (Host == Guest) introduced in Gen 6, exercised across Gen 7 and Gen 6.
+//! (Host == Guest) introduced in Gen 6, exercised across Gen 8 and Gen 7.
 //! 1. Reversible Whole-Row / Whole-Column Insert & Delete (`RoomTxPatch::AxisStructural`) + Undo/Redo + CAS + legacy fallback
 //! 2. Collaborative Data Subtotal (`RoomTxPatch::Subtotal`): Apply / Replace / Remove + Undo/Redo + outline & page breaks + delegated save
 //! 3. Transfer Sheet (Move / Copy) into Collaborating Background (Parked) Tab with zero data loss on target rejection
@@ -437,50 +437,50 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
     crate::structural_ops::structural(&mut guest, Structural::InsertRows { at: 0, n: 1 });
     assert_eq!(host.wb.sheet(0).value(0, 0), Value::Text("Row1".into()));
 
-    // 4. A Gen 6 peer lacking RoomTx requires legacy Msg::Structural in a fresh room.
+    // 4. A Gen 7 peer lacking RoomTx requires legacy Msg::Structural in a fresh room.
     let mut wb5 = Workbook::new_blank();
     wb5.sheet_mut(0).set(0, 0, cell_text("Top"));
     wb5.sheet_mut(0).set(1, 0, cell_text("Bot"));
     let (mut h5, mut g5, p5) = connect_room(wb5, "b3_gen5_fallback.xlsx", None);
-    let jh5 = std::thread::spawn(move || handshake_peer(p5, "b3_gen5_fallback.xlsx", 3, 6, false));
+    let jh5 = std::thread::spawn(move || handshake_peer(p5, "b3_gen5_fallback.xlsx", 3, 7, false));
     while !jh5.is_finished() {
         h5.poll_net();
         g5.poll_net();
         std::thread::sleep(Duration::from_millis(5));
     }
     let (_s5, _sess5, reply5) = jh5.join().unwrap();
-    assert_eq!(reply5["t"], "Welcome", "fresh room must admit limited Gen 6 peer: {reply5}");
+    assert_eq!(reply5["t"], "Welcome", "fresh room must admit limited Gen 7 peer: {reply5}");
     poll_until(
         &mut [&mut h5, &mut g5],
         4000,
-        "host registers limited Gen 6 peer in roster",
+        "host registers limited Gen 7 peer in roster",
         |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
     crate::structural_ops::structural(&mut h5, Structural::InsertRows { at: 1, n: 1 });
     poll_until(
         &mut [&mut h5, &mut g5],
         6000,
-        "legacy Msg::Structural fallback converges with a limited Gen 6 peer",
+        "legacy Msg::Structural fallback converges with a limited Gen 7 peer",
         |p| p[0].wb.sheet(0).value(2, 0) == Value::Text("Bot".into())
             && p[1].wb.sheet(0).value(2, 0) == Value::Text("Bot".into()),
     );
 
     // 5. The limited peer cannot join a room that has already used AxisStructural.
-    let jh_limited = std::thread::spawn(move || handshake_peer(port, "b3_axis_guards.xlsx", 5, 6, false));
+    let jh_limited = std::thread::spawn(move || handshake_peer(port, "b3_axis_guards.xlsx", 5, 7, false));
     poll_until(&mut [&mut host, &mut guest], 6000, "limited peer refusal", |_| {
         jh_limited.is_finished()
     });
     let (_, _, limited) = jh_limited.join().unwrap();
     assert_eq!(limited["t"], "Denied", "{limited}");
     assert!(limited["reason"].as_str().unwrap_or("").contains("升级客户端"));
-    let jh_rej = std::thread::spawn(move || handshake_peer(port, "b3_axis_guards.xlsx", 4, 5, true));
+    let jh_rej = std::thread::spawn(move || handshake_peer(port, "b3_axis_guards.xlsx", 4, 6, true));
     while !jh_rej.is_finished() {
         host.poll_net();
         guest.poll_net();
         std::thread::sleep(Duration::from_millis(5));
     }
     let (_s_rej, _sess_rej, reply_rej) = jh_rej.join().unwrap();
-    assert_eq!(reply_rej["t"], "Denied", "late Gen 5 join must be rejected after Gen 6 AxisStructural: {reply_rej}");
+    assert_eq!(reply_rej["t"], "Denied", "late Gen 6 join must be rejected after AxisStructural: {reply_rej}");
     assert!(
         reply_rej["reason"].as_str().unwrap_or("").contains("升级"),
         "expected upgrade message: {reply_rej}"
@@ -634,11 +634,11 @@ fn b3_subtotal_host_and_guest_apply_replace_remove_undo_redo_and_xlsx() {
     let late = join_late_gen6(port, "b3_subtotal.xlsx", 3, "LateSub", &mut host);
     assert_eq!(late.wb.sheet(0).formula_of(3, 1), Some("=SUBTOTAL(1,B2:B3)"));
     assert_eq!(late.wb.sheet(0).row_levels.get(&1), Some(&1));
-    let (_, _, limited) = handshake_peer(port, "b3_subtotal.xlsx", 5, 6, false);
+    let (_, _, limited) = handshake_peer(port, "b3_subtotal.xlsx", 5, 7, false);
     assert_eq!(limited["t"], "Denied", "{limited}");
     assert!(limited["reason"].as_str().unwrap_or("").contains("升级客户端"));
-    let (_s, _sess, err) = handshake_peer(port, "b3_subtotal.xlsx", 4, 5, true);
-    assert_eq!(err["t"], "Denied", "late Gen 5 join must be rejected after Gen 6 Subtotal: {err}");
+    let (_s, _sess, err) = handshake_peer(port, "b3_subtotal.xlsx", 4, 6, true);
+    assert_eq!(err["t"], "Denied", "late Gen 6 join must be rejected after Subtotal: {err}");
     assert!(
         err["reason"].as_str().unwrap_or("").contains("升级"),
         "expected upgrade message: {err}"

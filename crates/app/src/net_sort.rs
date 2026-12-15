@@ -3,7 +3,8 @@
 //! digest matches the sender are accepted. A miss requests ordinary cell frames.
 use sha2::{Digest, Sha256};
 use sheetcore::style::CellStyle;
-use sheetcore::sync::{Op, SortPermutation, ValueWire};
+use sheetcore::sync::{Msg, Op, SortPermutation, ValueWire};
+use sheetcore::wire::{PreparedPayload, WireCompression};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +147,11 @@ impl SortStyles {
     pub fn chunks(&self, chunk_size: usize) -> std::slice::Chunks<'_, StyleItem> {
         self.as_materialized_slice().chunks(chunk_size)
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_materialized(&self) -> bool {
+        self.materialized.get().is_some()
+    }
 }
 
 impl From<Vec<StyleItem>> for SortStyles {
@@ -186,12 +192,57 @@ impl<'a> IntoIterator for &'a SortStyles {
     }
 }
 
+const SORT_FALLBACK_MAX_PLAIN_LINE: usize = 64 * 1024 * 1024 / 4 * 3 - 64;
+const SORT_FALLBACK_MAX_COMPACT_PALETTE_JSON: usize = 8 * 1024 * 1024;
+const SORT_FALLBACK_OP_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SortFallbackProfile {
+    CompactV8Lz4,
+    CompactV7Deflate,
+    JsonPaletteDeflate,
+    JsonPlainDeflate,
+}
+
+impl SortFallbackProfile {
+    #[inline]
+    pub(crate) const fn from_peer_caps(
+        compact_v3: bool,
+        use_lz4: bool,
+        palette_styles: bool,
+    ) -> Self {
+        if compact_v3 {
+            if use_lz4 {
+                Self::CompactV8Lz4
+            } else {
+                Self::CompactV7Deflate
+            }
+        } else if palette_styles {
+            Self::JsonPaletteDeflate
+        } else {
+            Self::JsonPlainDeflate
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SortWireCache {
+    offer_json: std::sync::OnceLock<Arc<str>>,
+    offer_lz4: std::sync::OnceLock<Arc<PreparedPayload>>,
+    offer_deflate: std::sync::OnceLock<Arc<PreparedPayload>>,
+    fallback_compact_v8_lz4: std::sync::OnceLock<Arc<[Arc<PreparedPayload>]>>,
+    fallback_compact_v7_deflate: std::sync::OnceLock<Arc<[Arc<PreparedPayload>]>>,
+    fallback_json_palette_deflate: std::sync::OnceLock<Arc<[Arc<PreparedPayload>]>>,
+    fallback_json_plain_deflate: std::sync::OnceLock<Arc<[Arc<PreparedPayload>]>>,
+}
+
 #[derive(Debug)]
 pub(crate) struct SortBatch {
     pub plan: SortPermutation,
     pub ops: Vec<Arc<Op>>,
     pub styles: SortStyles,
     checksum: std::sync::OnceLock<[u8; 32]>,
+    wire_cache: SortWireCache,
 }
 
 impl SortBatch {
@@ -201,6 +252,7 @@ impl SortBatch {
             ops,
             styles: styles.into(),
             checksum: Default::default(),
+            wire_cache: Default::default(),
         }
     }
 
@@ -210,6 +262,109 @@ impl SortBatch {
             .checksum
             .get_or_init(|| digest(&self.ops, &self.styles));
         plan
+    }
+
+    fn offer_json(&self) -> &str {
+        self.wire_cache
+            .offer_json
+            .get_or_init(|| {
+                Arc::<str>::from(
+                    serde_json::to_string(&Msg::SortPermutation(self.offer()))
+                        .expect("serializable SortPermutation"),
+                )
+            })
+            .as_ref()
+    }
+
+    /// Lazily serialize & compress the `Msg::SortPermutation` offer once per codec
+    /// (`WireCompression::Lz4` vs `WireCompression::Deflate`) and share across all peers.
+    pub(crate) fn prepared_offer(&self, use_lz4: bool) -> Arc<PreparedPayload> {
+        let (slot, codec) = if use_lz4 {
+            (&self.wire_cache.offer_lz4, WireCompression::Lz4)
+        } else {
+            (&self.wire_cache.offer_deflate, WireCompression::Deflate)
+        };
+        Arc::clone(slot.get_or_init(|| {
+            sheetcore::wire::prepare_payload_with_codec(self.offer_json(), codec)
+        }))
+    }
+
+    /// Lazily build & compress host -> guest fallback cell + style frames once per peer profile.
+    ///
+    /// Compact and palette profiles encode styles directly from `self.styles.palette()` +
+    /// `self.styles.entries()` into `Msg::StylePaletteOp` without materializing per-cell clones.
+    pub(crate) fn prepared_fallback_frames(
+        &self,
+        profile: SortFallbackProfile,
+    ) -> Arc<[Arc<PreparedPayload>]> {
+        let slot = match profile {
+            SortFallbackProfile::CompactV8Lz4 => &self.wire_cache.fallback_compact_v8_lz4,
+            SortFallbackProfile::CompactV7Deflate => &self.wire_cache.fallback_compact_v7_deflate,
+            SortFallbackProfile::JsonPaletteDeflate => {
+                &self.wire_cache.fallback_json_palette_deflate
+            }
+            SortFallbackProfile::JsonPlainDeflate => &self.wire_cache.fallback_json_plain_deflate,
+        };
+        Arc::clone(slot.get_or_init(|| self.build_fallback_frames(profile)))
+    }
+
+    fn build_fallback_frames(&self, profile: SortFallbackProfile) -> Arc<[Arc<PreparedPayload>]> {
+        let mut out: Vec<Arc<PreparedPayload>> = Vec::new();
+        if !self.ops.is_empty() {
+            let mut start = 0usize;
+            let mut bytes = 0usize;
+            for (idx, op) in self.ops.iter().enumerate() {
+                let text_len = op.value.text_payload_len();
+                let size = text_len + op.formula.as_deref().map_or(0, str::len) + 96;
+                if idx > start
+                    && (idx - start >= sheetcore::sync::LIVE_OP_BATCH
+                        || bytes + size > SORT_FALLBACK_OP_BYTES)
+                {
+                    push_sort_fallback_ops_slice(&self.ops[start..idx], profile, &mut out);
+                    start = idx;
+                    bytes = 0;
+                }
+                bytes += size;
+            }
+            if start < self.ops.len() {
+                push_sort_fallback_ops_slice(&self.ops[start..], profile, &mut out);
+            }
+        }
+
+        if !self.styles.is_empty() {
+            let palette_arcs = self.styles.palette();
+            let entries = self.styles.entries();
+            match profile {
+                SortFallbackProfile::CompactV8Lz4
+                | SortFallbackProfile::CompactV7Deflate
+                | SortFallbackProfile::JsonPaletteDeflate => {
+                    let mut pidx_to_local = vec![u16::MAX; palette_arcs.len()];
+                    let mut used_pidxs = Vec::new();
+                    for chunk in entries.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
+                        push_sort_fallback_palette_styles_chunk(
+                            self.plan.site,
+                            self.plan.sheet,
+                            palette_arcs,
+                            chunk,
+                            &mut pidx_to_local,
+                            &mut used_pidxs,
+                            profile,
+                            &mut out,
+                        );
+                    }
+                }
+                SortFallbackProfile::JsonPlainDeflate => {
+                    push_sort_fallback_plain_styles(
+                        self.plan.site,
+                        self.plan.sheet,
+                        palette_arcs,
+                        entries,
+                        &mut out,
+                    );
+                }
+            }
+        }
+        Arc::from(out)
     }
 
     pub fn expand(
@@ -324,7 +479,256 @@ impl SortBatch {
             ops,
             styles,
             checksum: plan.digest.into(),
+            wire_cache: Default::default(),
         })
+    }
+}
+
+fn push_sort_fallback_ops_slice(
+    slice: &[Arc<Op>],
+    profile: SortFallbackProfile,
+    out: &mut Vec<Arc<PreparedPayload>>,
+) {
+    if slice.is_empty() {
+        return;
+    }
+    match profile {
+        SortFallbackProfile::CompactV8Lz4 | SortFallbackProfile::CompactV7Deflate => {
+            let allow_utf16_tag = matches!(profile, SortFallbackProfile::CompactV8Lz4);
+            let codec = if allow_utf16_tag {
+                WireCompression::Lz4
+            } else {
+                WireCompression::Deflate
+            };
+            let frames = if slice.len() == 1 {
+                sheetcore::sync::encode_arc_ops_compact_frames(slice, allow_utf16_tag)
+            } else {
+                let refs: Vec<&Op> = slice.iter().map(Arc::as_ref).collect();
+                sheetcore::sync::encode_snapshot_chunk_ref_compact_frames(
+                    &refs,
+                    false,
+                    allow_utf16_tag,
+                )
+            };
+            for raw in frames {
+                out.push(sheetcore::wire::prepare_compact_payload_with_codec(raw, codec));
+            }
+        }
+        SortFallbackProfile::JsonPaletteDeflate | SortFallbackProfile::JsonPlainDeflate => {
+            let line = if slice.len() == 1 {
+                serde_json::to_string(&Msg::Op((*slice[0]).clone()))
+            } else {
+                let refs: Vec<&Op> = slice.iter().map(Arc::as_ref).collect();
+                serde_json::to_string(&sheetcore::sync::SnapshotChunkRef {
+                    t: "SnapshotChunk",
+                    ops: &refs,
+                    last: false,
+                })
+            };
+            if let Ok(line) = line {
+                out.push(sheetcore::wire::prepare_payload_with_codec(
+                    &line,
+                    WireCompression::Deflate,
+                ));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_sort_fallback_palette_styles_chunk(
+    site: u32,
+    sheet: usize,
+    palette_arcs: &[Arc<CellStyle>],
+    chunk: &[(u32, u32, u32)],
+    pidx_to_local: &mut [u16],
+    used_pidxs: &mut Vec<usize>,
+    profile: SortFallbackProfile,
+    out: &mut Vec<Arc<PreparedPayload>>,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let mut local_palette: Vec<CellStyle> = Vec::new();
+    let mut local_items: Vec<(u32, u32, u16)> = Vec::with_capacity(chunk.len());
+    for &(row, col, pidx) in chunk {
+        let pidx_usize = pidx as usize;
+        let Some(st_arc) = palette_arcs.get(pidx_usize) else {
+            continue;
+        };
+        let local_idx = if pidx_to_local[pidx_usize] != u16::MAX {
+            pidx_to_local[pidx_usize]
+        } else {
+            let idx = u16::try_from(local_palette.len())
+                .expect("STYLE_PALETTE_CHUNK_ITEMS fits in u16");
+            local_palette.push((**st_arc).clone());
+            pidx_to_local[pidx_usize] = idx;
+            used_pidxs.push(pidx_usize);
+            idx
+        };
+        local_items.push((row, col, local_idx));
+    }
+    for idx in used_pidxs.drain(..) {
+        pidx_to_local[idx] = u16::MAX;
+    }
+    if local_items.is_empty() {
+        return;
+    }
+    let msg = Msg::StylePaletteOp {
+        site,
+        sheet,
+        ts: 0,
+        palette: local_palette,
+        items: local_items,
+    };
+    match profile {
+        SortFallbackProfile::CompactV8Lz4 | SortFallbackProfile::CompactV7Deflate => {
+            let allow_v8 = matches!(profile, SortFallbackProfile::CompactV8Lz4);
+            let codec = if allow_v8 {
+                WireCompression::Lz4
+            } else {
+                WireCompression::Deflate
+            };
+            let raw = sheetcore::sync::encode_msg_compact_for_gen(&msg, allow_v8);
+            let pal_ok = if raw.first() == Some(&sheetcore::sync::COMPACT_TAG_STYLE_PALETTE_OP)
+                && raw.len() >= 21
+            {
+                let pal_len = u32::from_le_bytes([raw[17], raw[18], raw[19], raw[20]]) as usize;
+                pal_len <= SORT_FALLBACK_MAX_COMPACT_PALETTE_JSON
+            } else {
+                raw.len() <= SORT_FALLBACK_MAX_PLAIN_LINE
+            };
+            if !pal_ok && chunk.len() > 1 {
+                let mid = chunk.len() / 2;
+                push_sort_fallback_palette_styles_chunk(
+                    site,
+                    sheet,
+                    palette_arcs,
+                    &chunk[..mid],
+                    pidx_to_local,
+                    used_pidxs,
+                    profile,
+                    out,
+                );
+                push_sort_fallback_palette_styles_chunk(
+                    site,
+                    sheet,
+                    palette_arcs,
+                    &chunk[mid..],
+                    pidx_to_local,
+                    used_pidxs,
+                    profile,
+                    out,
+                );
+                return;
+            }
+            out.push(sheetcore::wire::prepare_compact_payload_with_codec(raw, codec));
+        }
+        SortFallbackProfile::JsonPaletteDeflate => {
+            if let Ok(line) = serde_json::to_string(&msg)
+                && line.len() <= SORT_FALLBACK_MAX_PLAIN_LINE
+            {
+                out.push(sheetcore::wire::prepare_payload_with_codec(
+                    &line,
+                    WireCompression::Deflate,
+                ));
+                return;
+            }
+            if chunk.len() > 1 {
+                let mid = chunk.len() / 2;
+                push_sort_fallback_palette_styles_chunk(
+                    site,
+                    sheet,
+                    palette_arcs,
+                    &chunk[..mid],
+                    pidx_to_local,
+                    used_pidxs,
+                    profile,
+                    out,
+                );
+                push_sort_fallback_palette_styles_chunk(
+                    site,
+                    sheet,
+                    palette_arcs,
+                    &chunk[mid..],
+                    pidx_to_local,
+                    used_pidxs,
+                    profile,
+                    out,
+                );
+            }
+        }
+        SortFallbackProfile::JsonPlainDeflate => {}
+    }
+}
+
+fn push_sort_fallback_plain_styles(
+    site: u32,
+    sheet: usize,
+    palette_arcs: &[Arc<CellStyle>],
+    entries: &[(u32, u32, u32)],
+    out: &mut Vec<Arc<PreparedPayload>>,
+) {
+    #[derive(serde::Serialize)]
+    struct PlainStyleOpRef<'a> {
+        t: &'static str,
+        site: u32,
+        sheet: usize,
+        ts: u64,
+        items: &'a [(u32, u32, &'a CellStyle)],
+    }
+
+    let mut encoded_sizes: Vec<Option<usize>> = vec![None; palette_arcs.len()];
+    let mut from = 0usize;
+    while from < entries.len() {
+        let mut refs: Vec<(u32, u32, &CellStyle)> = Vec::new();
+        let mut bytes: usize = 128;
+        for &(row, col, pidx) in &entries[from..] {
+            let pidx_usize = pidx as usize;
+            let Some(style) = palette_arcs.get(pidx_usize).map(Arc::as_ref) else {
+                break;
+            };
+            let cost = *encoded_sizes[pidx_usize].get_or_insert_with(|| {
+                serde_json::to_vec(style).map_or(usize::MAX, |s| s.len().saturating_add(28))
+            });
+            if !refs.is_empty() && bytes.saturating_add(cost) > SORT_FALLBACK_MAX_PLAIN_LINE {
+                break;
+            }
+            refs.push((row, col, style));
+            bytes = bytes.saturating_add(cost);
+            if refs.len() >= sheetcore::sync::LIVE_OP_BATCH {
+                break;
+            }
+        }
+        if refs.is_empty() {
+            from += 1;
+            continue;
+        }
+        let mut count = refs.len();
+        loop {
+            let frame = PlainStyleOpRef {
+                t: "StyleOp",
+                site,
+                sheet,
+                ts: 0,
+                items: &refs[..count],
+            };
+            if let Ok(line) = serde_json::to_string(&frame)
+                && line.len() <= SORT_FALLBACK_MAX_PLAIN_LINE
+            {
+                out.push(sheetcore::wire::prepare_payload_with_codec(
+                    &line,
+                    WireCompression::Deflate,
+                ));
+                from += count;
+                break;
+            }
+            if count == 1 {
+                from += 1;
+                break;
+            }
+            count /= 2;
+        }
     }
 }
 
@@ -657,6 +1061,7 @@ pub(crate) fn from_sheet(
         ops,
         styles,
         checksum: plan.digest.into(),
+        wire_cache: Default::default(),
     })
 }
 
@@ -1451,6 +1856,231 @@ mod tests {
             assert_eq!(via_from_sheet.ops, via_expand.ops, "with_spill={with_spill}");
             assert_eq!(via_from_sheet.styles, via_expand.styles, "with_spill={with_spill}");
             assert_eq!(via_from_sheet.offer().digest, offer.digest, "with_spill={with_spill}");
+        }
+    }
+
+    #[test]
+    fn sort_batch_prepared_offer_and_fallback_frames_share_single_encode_without_materializing_styles() {
+        use super::{SortBatch, SortFallbackProfile, SortStyles};
+        use sheetcore::model::CellText;
+        use sheetcore::style::CellStyle;
+        use sheetcore::sync::{
+            COMPACT_TAG_JSON, COMPACT_TAG_SNAPSHOT_CHUNK, COMPACT_TAG_STYLE_PALETTE_OP, Msg, Op,
+            SortPermutation, ValueWire, decode_msg_compact,
+        };
+        use sheetcore::wire::WireCompression;
+        use std::sync::Arc;
+
+        let base_row = 10_000u32;
+        let n_rows = 240u32;
+        let order: Vec<u32> = (base_row..base_row + n_rows).rev().collect();
+        let unpaired_units = vec![0x0041u16, 0xD800, 0x0042, 0xDC00, 0x4E2D];
+        let unpaired_text = CellText::from_utf16(unpaired_units.clone());
+        assert_eq!(unpaired_text.unpaired_units(), Some(unpaired_units.as_slice()));
+
+        let palette_defs = [
+            CellStyle { bold: true, ..Default::default() },
+            CellStyle { italic: true, fill: Some([0xEE, 0xF2, 0xFF]), ..Default::default() },
+            CellStyle { format: "#,##0.00".into(), color: [0x1E, 0x40, 0xAF], ..Default::default() },
+        ];
+        let mut styles = SortStyles::new();
+        let pidxs: Vec<u32> = palette_defs
+            .iter()
+            .cloned()
+            .map(|st| styles.intern_style(st))
+            .collect();
+
+        let mut ops = Vec::with_capacity(n_rows as usize);
+        let mut expected_styles = Vec::with_capacity(n_rows as usize);
+        for offset in 0..n_rows {
+            let r = base_row + offset;
+            let value = if offset == 75 {
+                ValueWire::Text(unpaired_text.clone())
+            } else if offset % 2 == 0 {
+                ValueWire::Number((n_rows - offset) as f64)
+            } else {
+                ValueWire::Text(format!("row-payload-text-{offset:04}").into())
+            };
+            ops.push(Arc::new(Op {
+                sheet: 1,
+                row: r,
+                col: 2,
+                value,
+                formula: (offset % 10 == 0).then(|| Arc::<str>::from(format!("=A{}", r + 1))),
+                ts: 1000 + offset as u64,
+                site: 3,
+            }));
+            let pidx = pidxs[(offset as usize) % pidxs.len()];
+            styles.push_indexed(r, 2, pidx);
+            expected_styles.push((
+                r,
+                2,
+                palette_defs[(offset as usize) % palette_defs.len()].clone(),
+            ));
+        }
+
+        let plan = SortPermutation {
+            structural_revision: 4,
+            sheet: 1,
+            name: "Sheet2".into(),
+            region: (base_row, 2, base_row + n_rows - 1, 2),
+            horizontal: false,
+            order,
+            first_ts: 1000,
+            site: 3,
+            digest: [0; 32],
+        };
+        let batch = SortBatch::new(plan, ops.clone(), styles);
+        assert!(!batch.styles.is_materialized());
+
+        // 1. prepared_offer shares single Arc<PreparedPayload> per codec and matches offer()
+        let offer_lz4_a = batch.prepared_offer(true);
+        let offer_lz4_b = batch.prepared_offer(true);
+        let offer_def_a = batch.prepared_offer(false);
+        let offer_def_b = batch.prepared_offer(false);
+        assert!(Arc::ptr_eq(&offer_lz4_a, &offer_lz4_b));
+        assert!(Arc::ptr_eq(&offer_def_a, &offer_def_b));
+        assert!(!Arc::ptr_eq(&offer_lz4_a, &offer_def_a));
+        assert!(!offer_lz4_a.is_compact_bin());
+        assert!(!offer_def_a.is_compact_bin());
+        assert_eq!(offer_lz4_a.compression(), WireCompression::Lz4);
+        assert_eq!(offer_def_a.compression(), WireCompression::Deflate);
+
+        let expected_offer = batch.offer();
+        for payload in [&offer_lz4_a, &offer_def_a] {
+            let plain = payload.decode_plain_bytes().expect("decode offer bytes");
+            let msg: Msg = serde_json::from_slice(&plain).expect("parse SortPermutation JSON");
+            match msg {
+                Msg::SortPermutation(decoded) => {
+                    assert_eq!(decoded.structural_revision, expected_offer.structural_revision);
+                    assert_eq!(decoded.sheet, expected_offer.sheet);
+                    assert_eq!(decoded.name, expected_offer.name);
+                    assert_eq!(decoded.region, expected_offer.region);
+                    assert_eq!(decoded.horizontal, expected_offer.horizontal);
+                    assert_eq!(decoded.order, expected_offer.order);
+                    assert_eq!(decoded.first_ts, expected_offer.first_ts);
+                    assert_eq!(decoded.site, expected_offer.site);
+                    assert_eq!(decoded.digest, expected_offer.digest);
+                }
+                other => panic!("expected SortPermutation, got {other:?}"),
+            }
+        }
+        assert!(!batch.styles.is_materialized());
+
+        // 2. CompactV8Lz4: shared Arc<[Arc<PreparedPayload>]>, LZ4 codec, single compact op frame
+        //    with inline UTF-16 value_tag=6, StylePaletteOp compact frame, zero materialization.
+        let v8_a = batch.prepared_fallback_frames(SortFallbackProfile::CompactV8Lz4);
+        let v8_b = batch.prepared_fallback_frames(SortFallbackProfile::CompactV8Lz4);
+        assert!(Arc::ptr_eq(&v8_a, &v8_b));
+        assert_eq!(v8_a.len(), 2, "expected 1 compact op chunk + 1 compact StylePaletteOp");
+        assert!(Arc::ptr_eq(&v8_a[0], &v8_b[0]));
+        assert!(Arc::ptr_eq(&v8_a[1], &v8_b[1]));
+        assert!(v8_a[0].is_compact_bin());
+        assert!(v8_a[1].is_compact_bin());
+        assert_eq!(v8_a[0].compression(), WireCompression::Lz4);
+        assert_eq!(v8_a[1].compression(), WireCompression::Lz4);
+        let raw_v8_ops = v8_a[0].decode_compact_bytes().expect("decode v8 ops");
+        assert_eq!(raw_v8_ops[0], COMPACT_TAG_SNAPSHOT_CHUNK);
+        let raw_v8_styles = v8_a[1].decode_compact_bytes().expect("decode v8 styles");
+        assert_eq!(raw_v8_styles[0], COMPACT_TAG_STYLE_PALETTE_OP);
+
+        // 3. CompactV7Deflate: isolates ONLY the 1 unpaired UTF-16 op at index 75 into JSON
+        //    without downgrading the surrounding 239 normal ops, uses Deflate codec, zero materialization.
+        let v7_a = batch.prepared_fallback_frames(SortFallbackProfile::CompactV7Deflate);
+        let v7_b = batch.prepared_fallback_frames(SortFallbackProfile::CompactV7Deflate);
+        assert!(Arc::ptr_eq(&v7_a, &v7_b));
+        assert_eq!(
+            v7_a.len(),
+            4,
+            "expected [0..75] binary + [75..76] JSON + [76..240] binary + 1 StylePaletteOp"
+        );
+        let v7_tags: Vec<u8> = v7_a
+            .iter()
+            .map(|p| p.decode_compact_bytes().expect("v7 compact")[0])
+            .collect();
+        assert_eq!(
+            v7_tags,
+            vec![
+                COMPACT_TAG_SNAPSHOT_CHUNK,
+                COMPACT_TAG_JSON,
+                COMPACT_TAG_SNAPSHOT_CHUNK,
+                COMPACT_TAG_STYLE_PALETTE_OP,
+            ]
+        );
+        assert_eq!(v7_a[0].compression(), WireCompression::Deflate);
+        assert_eq!(v7_a[2].compression(), WireCompression::Deflate);
+        assert_eq!(v7_a[3].compression(), WireCompression::Deflate);
+
+        // 4. JsonPaletteDeflate & JsonPlainDeflate: shared caching, Deflate codec, zero materialization.
+        let json_pal_a = batch.prepared_fallback_frames(SortFallbackProfile::JsonPaletteDeflate);
+        let json_pal_b = batch.prepared_fallback_frames(SortFallbackProfile::JsonPaletteDeflate);
+        assert!(Arc::ptr_eq(&json_pal_a, &json_pal_b));
+        assert_eq!(json_pal_a[0].compression(), WireCompression::Deflate);
+        assert_eq!(json_pal_a[1].compression(), WireCompression::Deflate);
+
+        let json_plain_a = batch.prepared_fallback_frames(SortFallbackProfile::JsonPlainDeflate);
+        let json_plain_b = batch.prepared_fallback_frames(SortFallbackProfile::JsonPlainDeflate);
+        assert!(Arc::ptr_eq(&json_plain_a, &json_plain_b));
+        assert_eq!(json_plain_a[0].compression(), WireCompression::Deflate);
+        assert_eq!(json_plain_a[1].compression(), WireCompression::Deflate);
+
+        // None of the 4 profiles or offer paths ever triggered SortStyles::materialized!
+        assert!(!batch.styles.is_materialized());
+
+        // 5. Decode every profile's frames and verify exact op + style parity (including unpaired UTF-16).
+        let expected_ops: Vec<Op> = ops.iter().map(|o| (**o).clone()).collect();
+        for (profile, frames) in [
+            (SortFallbackProfile::CompactV8Lz4, &v8_a),
+            (SortFallbackProfile::CompactV7Deflate, &v7_a),
+            (SortFallbackProfile::JsonPaletteDeflate, &json_pal_a),
+            (SortFallbackProfile::JsonPlainDeflate, &json_plain_a),
+        ] {
+            let mut decoded_ops = Vec::new();
+            let mut decoded_styles = Vec::new();
+            let mut saw_palette_style = false;
+            let mut saw_plain_style = false;
+            for frame in frames.iter() {
+                let msg = if frame.is_compact_bin() {
+                    let raw = frame.decode_compact_bytes().expect("compact bytes");
+                    decode_msg_compact(&raw).expect("decode compact msg")
+                } else {
+                    let plain = frame.decode_plain_bytes().expect("plain bytes");
+                    serde_json::from_slice(&plain).expect("decode json msg")
+                };
+                match msg {
+                    Msg::Op(op) => decoded_ops.push(op),
+                    Msg::SnapshotChunk { ops: chunk, last } => {
+                        assert!(!last, "fallback ops chunk must have last=false ({profile:?})");
+                        decoded_ops.extend(chunk);
+                    }
+                    Msg::StylePaletteOp { site, sheet, ts, palette, items } => {
+                        assert_eq!((site, sheet, ts), (3, 1, 0));
+                        saw_palette_style = true;
+                        let expanded = sheetcore::sync::decode_style_palette(&palette, &items)
+                            .expect("valid palette refs");
+                        decoded_styles.extend(expanded);
+                    }
+                    Msg::StyleOp { site, sheet, ts, items } => {
+                        assert_eq!((site, sheet, ts), (3, 1, 0));
+                        saw_plain_style = true;
+                        decoded_styles.extend(items);
+                    }
+                    other => panic!("unexpected fallback msg for {profile:?}: {other:?}"),
+                }
+            }
+            assert_eq!(decoded_ops, expected_ops, "ops mismatch for {profile:?}");
+            match &decoded_ops[75].value {
+                ValueWire::Text(t) => {
+                    assert_eq!(t.unpaired_units(), Some(unpaired_units.as_slice()));
+                }
+                other => panic!("expected unpaired UTF-16 text at index 75, got {other:?}"),
+            }
+            assert_eq!(decoded_styles, expected_styles, "styles mismatch for {profile:?}");
+            if matches!(profile, SortFallbackProfile::JsonPlainDeflate) {
+                assert!(saw_plain_style && !saw_palette_style);
+            } else {
+                assert!(saw_palette_style && !saw_plain_style);
+            }
         }
     }
 }

@@ -112,6 +112,7 @@ pub(crate) mod xls_table;
 pub(crate) mod xls_validation;
 pub mod xls_write;
 pub mod wire;
+pub mod wire_lz4;
 pub mod sync;
 pub mod xlsx;
 pub(crate) use xlsx::biff8_reloc;

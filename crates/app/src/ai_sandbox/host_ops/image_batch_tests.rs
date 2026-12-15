@@ -227,15 +227,15 @@ fn embedded_batch_room_sync_undo_redo_and_guest_rejection() {
     let mounts = photos(&env, 201);
     let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
 
-    // 1) A Gen 6 host still supports ConditionalPaste image batches and guest undo/redo.
+    // 1) A Gen 7 host still supports ConditionalPaste image batches and guest undo/redo.
     let saved_neg = guest.net.as_ref().unwrap().protocol_negotiation();
     guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
-        sheetcore::sync::negotiate_with_current(6, 5),
+        sheetcore::sync::negotiate_with_current(7, 6),
     ));
     let guest_receipt = stage(&guest, &mounts, 3)
         .into_patch()
         .commit_to_app(&mut guest)
-        .expect("Gen 6 guest embedded batch must succeed");
+        .expect("Gen 7 guest embedded batch must succeed");
     let guest_tx = guest_receipt.pending_room_tx.unwrap();
     assert!(guest_receipt.undo_ids.is_empty() && !guest_receipt.mutated_workbook);
     until(&mut host, &mut guest, |h, g| {
@@ -287,9 +287,9 @@ fn embedded_batch_room_sync_undo_redo_and_guest_rejection() {
         "locked cell on protected sheet must reject guest embedded batch"
     );
     guest.wb.sheet_mut(0).protection = None;
-    //    (c) Gen 5 host negotiation cleanly rejects guest embedded batch with upgrade guidance
+    //    (c) Gen 6 (retired) host negotiation cleanly rejects guest embedded batch with upgrade guidance
     guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
-        sheetcore::sync::negotiate_with_current(5, 4),
+        sheetcore::sync::negotiate_with_current(6, 5),
     ));
     let gen5_err = stage(&guest, &mounts, 1)
         .into_patch()

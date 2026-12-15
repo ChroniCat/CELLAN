@@ -376,7 +376,14 @@ try {
         "undo::array_edit_tests::review_fix2_multisheet_cow_batch_promotes_surviving_sheet_when_primary_dies",
         "undo::array_edit_tests::review_fix3_duplicate_deltas_returning_to_inherited_style_id_still_unpin_on_undo",
         "undo::array_edit_tests::review_fix5_matches_image_replay_snapshot_batch_with_unchanged_spill",
-        "undo::array_edit_tests::review_fix6_multisheet_batch_notes_dead_sheets_isolation_and_rich_conflict_cas")
+        "undo::array_edit_tests::review_fix6_multisheet_batch_notes_dead_sheets_isolation_and_rich_conflict_cas",
+        "wire_lz4::tests::wire_lz4_roundtrip_vectors_edge_lengths_and_incompressible",
+        "wire_lz4::tests::wire_lz4_rejects_truncated_corrupt_and_oom_length_header",
+        "wire::tests::wire_v3_lz4_flag_roundtrip_tamper_replay_and_dual_flag_rejection",
+        "sync::tests::compact_v8_cell_style_binary_roundtrip_all_fields_parity",
+        "sync::tests::compact_v8_overlay_part_style_palette_def_refs_and_merge_snapshot_roundtrip_and_bounds",
+        "sync::tests::compact_utf16_unpaired_surrogate_v8_single_frame_and_v7_isolated_split_no_batch_downgrade",
+        "pivot_sync::tests::pivot_sync_bounded_size_check_matches_serde_json_exact_len")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -1301,7 +1308,23 @@ try {
         "net::integrity_tests::net_set_wake_ctx_replays_missed_wake_and_pushes_arrival_and_watermark_ack",
         "grid::tests::page_break_visible_range_matches_bruteforce_at_million_rows",
         "grid::headers::tests::outline_visible_binary_search_matches_full_scan_and_dedups_click_hit",
-        "grid::comments::tests::comment_callout_culls_offscreen_before_resolve_and_caches_layout")
+        "grid::comments::tests::comment_callout_culls_offscreen_before_resolve_and_caches_layout",
+        "net_sort::tests::sort_batch_prepared_offer_and_fallback_frames_share_single_encode_without_materializing_styles",
+        "net::integrity_tests::host_sort_reply_timeout_falls_back_without_hanging_writer",
+        "net::net_snapshot_cache::tests::snapshot_cache_coalesces_10_concurrent_joiners_into_single_build_and_invalidates_on_mutation",
+        "net::net_snapshot_cache::tests::snapshot_cache_preserves_style_cache_hit_across_value_only_edits_and_enforces_memory_cap",
+        "net::net_snapshot_cache::tests::snapshot_v8_builders_roundtrip_styles_merges_and_isolated_utf16_cells",
+        "net::integrity_tests::snapshot_v8_shared_style_palette_and_batched_merge_snapshot_converge_with_gen7_fallback",
+        "net::cell_shift::shift_journal_tests::overlay_intro_v8_compact_binary_eliminates_hex_bloat_and_falls_back_for_gen7",
+        "net::cell_shift::shift_journal_tests::pivot_sync_and_cell_shift_preencoded_lines_match_serde_json_byte_for_byte",
+        "net::cell_shift::shift_journal_tests::guest_to_host_room_tx_and_pivot_sync_avoid_redundant_json_serialization",
+        "net::net_cursor::tests::cursor_mailbox_coalesces_burst_per_sender_and_bypasses_bulk_hol_blocking",
+        "net::net_cursor::tests::host_dispatch_queue_prioritizes_lock_control_ahead_of_bulk_paste",
+        "net::net_seeder::tests::seeder_queue_concurrent_workers_and_stall_timeout_do_not_block_healthy_peers",
+        "net::net_seeder::tests::seeder_queue_dedups_active_and_pending_jobs_and_stops_cleanly",
+        "net::net_seeder::tests::host_update_relay_never_blocks_seeding_guest_read_thread_on_slow_target",
+        "net::integrity_tests::gen8_host_and_gen7_guest_full_bidirectional_interop_snapshot_overlay_merges_and_utf16",
+        "net::integrity_tests::host_lock_release_stays_strictly_fifo_before_lock_ok_under_bulk_traffic")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

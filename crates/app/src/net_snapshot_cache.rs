@@ -1,0 +1,1856 @@
+//! Host-side streaming single-flight snapshot cache and protocol-profiled
+//! snapshot frame builders (Cells, Styles, Merges) for Gen 8 / Gen 7 / legacy peers.
+//!
+//! When multiple peers join concurrently at the same `(kind, seed_gen, rev, profile)`,
+//! only one leader runs the snapshot builder; every produced `Arc<PreparedPayload>`
+//! chunk is appended to a shared in-flight buffer and broadcast via `Condvar`, so
+//! followers begin forwarding chunk 0 immediately with zero duplicate iteration,
+//! encoding, or compression.
+
+use crate::net_sort::Grid;
+use sheetcore::style::CellStyle;
+use sheetcore::sync::{BaselineBook, Msg, Op, ProtocolCapabilities};
+use sheetcore::wire::{PreparedPayload, WireCompression};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub(crate) const MAX_SNAPSHOT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const SNAPSHOT_CACHE_IDLE_TTL: Duration = Duration::from_secs(120);
+pub(crate) const SNAPSHOT_V8_STYLE_REFS_CHUNK: usize = 32_768;
+pub(crate) const SNAPSHOT_COMPACT_V7_PALETTE_STYLE_CHUNK: usize = 16_384;
+pub(crate) const SNAPSHOT_V8_MERGE_CHUNK: usize = 4_096;
+
+const MAX_LINE: usize = 64 * 1024 * 1024;
+const MAX_PLAIN_LINE: usize = MAX_LINE / 4 * 3 - 64;
+const SNAPSHOT_STYLE_CHUNK: usize = 1_024;
+const SNAPSHOT_JSON_PALETTE_STYLE_CHUNK: usize = SNAPSHOT_STYLE_CHUNK * 2;
+const SNAPSHOT_COMPACT_OP_CHUNK: usize = 8_192;
+const SNAPSHOT_COMPACT_V7_MAX_PALETTE_PER_CHUNK: usize = 4_096;
+const MAX_PROFILES_PER_KIND: usize = 2;
+
+#[inline]
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SnapshotProfile {
+    CompactV8Lz4,
+    CompactV7Deflate,
+    JsonLz4,
+    JsonDeflate,
+    JsonLegacyDeflate,
+}
+
+impl SnapshotProfile {
+    #[inline]
+    pub(crate) const fn from_caps(caps: &ProtocolCapabilities) -> Self {
+        if caps.supports_compact_perf_v8() {
+            Self::CompactV8Lz4
+        } else if caps.uses_compact_v3() {
+            Self::CompactV7Deflate
+        } else if caps.supports_lz4_v3() && caps.palette_styles {
+            Self::JsonLz4
+        } else if caps.palette_styles {
+            Self::JsonDeflate
+        } else {
+            Self::JsonLegacyDeflate
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn compression(self) -> WireCompression {
+        match self {
+            Self::CompactV8Lz4 | Self::JsonLz4 => WireCompression::Lz4,
+            Self::CompactV7Deflate | Self::JsonDeflate | Self::JsonLegacyDeflate => {
+                WireCompression::Deflate
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_compact(self) -> bool {
+        matches!(self, Self::CompactV8Lz4 | Self::CompactV7Deflate)
+    }
+
+    #[inline]
+    pub(crate) const fn supports_merge_snapshot(self) -> bool {
+        matches!(self, Self::CompactV8Lz4 | Self::JsonLz4)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SnapshotKind {
+    Cells,
+    Styles,
+    Merges,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SnapshotCacheKey {
+    pub kind: SnapshotKind,
+    pub seed_gen: u64,
+    pub rev: u64,
+    pub profile: SnapshotProfile,
+}
+
+struct InFlightState {
+    chunks: Vec<Arc<PreparedPayload>>,
+    bytes: usize,
+    followers: usize,
+    finished: bool,
+    aborted: bool,
+}
+
+struct InFlightChunks {
+    state: Mutex<InFlightState>,
+    cvar: Condvar,
+}
+
+impl InFlightChunks {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InFlightState {
+                chunks: Vec::new(),
+                bytes: 0,
+                followers: 0,
+                finished: false,
+                aborted: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
+struct CachedSnapshotEntry {
+    key: SnapshotCacheKey,
+    chunks: Arc<[Arc<PreparedPayload>]>,
+    bytes: usize,
+    last_used: Instant,
+}
+
+struct SnapshotCacheState {
+    max_bytes: usize,
+    idle_ttl: Duration,
+    entries: HashMap<SnapshotCacheKey, CachedSnapshotEntry>,
+    in_flight: HashMap<SnapshotCacheKey, Arc<InFlightChunks>>,
+    total_bytes: usize,
+}
+
+impl Default for SnapshotCacheState {
+    fn default() -> Self {
+        Self::with_limits(MAX_SNAPSHOT_CACHE_BYTES, SNAPSHOT_CACHE_IDLE_TTL)
+    }
+}
+
+impl SnapshotCacheState {
+    fn with_limits(max_bytes: usize, idle_ttl: Duration) -> Self {
+        Self {
+            max_bytes,
+            idle_ttl,
+            entries: HashMap::new(),
+            in_flight: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn remove_entry_locked(&mut self, key: &SnapshotCacheKey) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    fn evict_expired_locked(&mut self, now: Instant) {
+        let ttl = self.idle_ttl;
+        let expired_keys: Vec<SnapshotCacheKey> = self
+            .entries
+            .iter()
+            .filter_map(|(&k, entry)| {
+                (now.saturating_duration_since(entry.last_used) >= ttl).then_some(k)
+            })
+            .collect();
+        for k in expired_keys {
+            self.remove_entry_locked(&k);
+        }
+    }
+
+    fn insert_completed_locked(
+        &mut self,
+        key: SnapshotCacheKey,
+        chunks: Arc<[Arc<PreparedPayload>]>,
+        bytes: usize,
+        now: Instant,
+    ) {
+        self.evict_expired_locked(now);
+
+        // If a newer seed_gen or rev for this kind is already cached, do not replace it
+        // with an older completed build.
+        let superseded = self.entries.values().any(|entry| {
+            entry.key.seed_gen > key.seed_gen
+                || (entry.key.kind == key.kind
+                    && entry.key.seed_gen == key.seed_gen
+                    && entry.key.rev > key.rev)
+        });
+        if superseded {
+            return;
+        }
+
+        // Evict entries from older seed generations and older revisions of the same kind.
+        let stale_keys: Vec<SnapshotCacheKey> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|existing| {
+                existing.seed_gen < key.seed_gen
+                    || (existing.kind == key.kind
+                        && existing.seed_gen == key.seed_gen
+                        && existing.rev < key.rev)
+            })
+            .collect();
+        for stale in stale_keys {
+            self.remove_entry_locked(&stale);
+        }
+
+        // Remove any prior copy of the exact key before checking caps.
+        self.remove_entry_locked(&key);
+
+        // Oversized entries still shared across in-flight followers, but are not pinned in cache.
+        if bytes > self.max_bytes {
+            return;
+        }
+
+        // Keep at most `MAX_PROFILES_PER_KIND` active profiles per `SnapshotKind`.
+        loop {
+            let same_kind_count = self
+                .entries
+                .keys()
+                .filter(|existing| existing.kind == key.kind)
+                .count();
+            if same_kind_count < MAX_PROFILES_PER_KIND {
+                break;
+            }
+            let oldest_same_kind = self
+                .entries
+                .values()
+                .filter(|entry| entry.key.kind == key.kind)
+                .min_by_key(|entry| entry.last_used)
+                .map(|entry| entry.key);
+            if let Some(evict_key) = oldest_same_kind {
+                self.remove_entry_locked(&evict_key);
+            } else {
+                break;
+            }
+        }
+
+        // Enforce the global hard memory ceiling via global LRU eviction.
+        while self.total_bytes.saturating_add(bytes) > self.max_bytes {
+            let oldest = self
+                .entries
+                .values()
+                .min_by_key(|entry| entry.last_used)
+                .map(|entry| entry.key);
+            if let Some(evict_key) = oldest {
+                self.remove_entry_locked(&evict_key);
+            } else {
+                break;
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            CachedSnapshotEntry {
+                key,
+                chunks,
+                bytes,
+                last_used: now,
+            },
+        );
+    }
+}
+
+/// Lock ordering invariant (strict, deadlock-free):
+/// Always acquire `HostSnapshotCache::inner` BEFORE `InFlightChunks::state`,
+/// and NEVER acquire either lock while invoking `build_fn` or `on_chunk`.
+#[derive(Clone)]
+pub(crate) struct HostSnapshotCache {
+    inner: Arc<Mutex<SnapshotCacheState>>,
+}
+
+impl Default for HostSnapshotCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct FollowerGuard {
+    flight: Arc<InFlightChunks>,
+}
+
+impl Drop for FollowerGuard {
+    fn drop(&mut self) {
+        let mut st = lock_unpoison(&self.flight.state);
+        st.followers = st.followers.saturating_sub(1);
+    }
+}
+
+struct LeaderGuard<'a> {
+    cache: &'a HostSnapshotCache,
+    key: SnapshotCacheKey,
+    flight: Arc<InFlightChunks>,
+    completed: bool,
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut cache_state = lock_unpoison(&self.cache.inner);
+        if cache_state
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+        {
+            cache_state.in_flight.remove(&self.key);
+        }
+        let mut st = lock_unpoison(&self.flight.state);
+        st.aborted = true;
+        self.flight.cvar.notify_all();
+    }
+}
+
+enum LookupOutcome {
+    Hit(Arc<[Arc<PreparedPayload>]>),
+    Follow(Arc<InFlightChunks>),
+    Lead(Arc<InFlightChunks>),
+}
+
+impl HostSnapshotCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SnapshotCacheState::default())),
+        }
+    }
+
+    pub(crate) fn with_limits(max_bytes: usize, idle_ttl: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SnapshotCacheState::with_limits(
+                max_bytes, idle_ttl,
+            ))),
+        }
+    }
+
+    /// Stream cached chunks for `key`, join an in-flight leader's stream, or lead a new build.
+    ///
+    /// Returns `false` if `on_chunk` aborted early (or if an in-flight leader panicked).
+    /// If the leader's own `on_chunk` returns `false`, the leader still completes `build_fn`
+    /// and notifies all waiting followers via RAII so followers never hang.
+    pub(crate) fn stream_or_build<F, S>(
+        &self,
+        key: SnapshotCacheKey,
+        build_fn: F,
+        mut on_chunk: S,
+    ) -> bool
+    where
+        F: FnOnce(&mut dyn FnMut(Arc<PreparedPayload>)),
+        S: FnMut(Arc<PreparedPayload>) -> bool,
+    {
+        let now = Instant::now();
+        let outcome = {
+            let mut state = lock_unpoison(&self.inner);
+            state.evict_expired_locked(now);
+            if let Some(entry) = state.entries.get_mut(&key) {
+                entry.last_used = now;
+                LookupOutcome::Hit(Arc::clone(&entry.chunks))
+            } else if let Some(flight) = state.in_flight.get(&key) {
+                let flight = Arc::clone(flight);
+                {
+                    let mut st = lock_unpoison(&flight.state);
+                    st.followers = st.followers.saturating_add(1);
+                }
+                LookupOutcome::Follow(flight)
+            } else {
+                let flight = Arc::new(InFlightChunks::new());
+                state.in_flight.insert(key, Arc::clone(&flight));
+                LookupOutcome::Lead(flight)
+            }
+        };
+
+        match outcome {
+            LookupOutcome::Hit(chunks) => {
+                for chunk in chunks.iter() {
+                    if !on_chunk(Arc::clone(chunk)) {
+                        return false;
+                    }
+                }
+                true
+            }
+            LookupOutcome::Follow(flight) => {
+                let _follower_guard = FollowerGuard {
+                    flight: Arc::clone(&flight),
+                };
+                let mut next_idx = 0usize;
+                loop {
+                    let (batch, done, aborted) = {
+                        let mut st = lock_unpoison(&flight.state);
+                        while next_idx >= st.chunks.len() && !st.finished && !st.aborted {
+                            st = flight.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let batch = st.chunks[next_idx..].to_vec();
+                        next_idx += batch.len();
+                        (batch, st.finished, st.aborted)
+                    };
+                    for chunk in batch {
+                        if !on_chunk(chunk) {
+                            return false;
+                        }
+                    }
+                    if done {
+                        return true;
+                    }
+                    if aborted {
+                        return false;
+                    }
+                }
+            }
+            LookupOutcome::Lead(flight) => {
+                let mut leader_guard = LeaderGuard {
+                    cache: self,
+                    key,
+                    flight: Arc::clone(&flight),
+                    completed: false,
+                };
+                let mut leader_alive = true;
+                {
+                    let mut emit = |chunk: Arc<PreparedPayload>| {
+                        let chunk_bytes = chunk.payload_len();
+                        {
+                            let mut st = lock_unpoison(&flight.state);
+                            st.chunks.push(Arc::clone(&chunk));
+                            st.bytes = st.bytes.saturating_add(chunk_bytes);
+                            flight.cvar.notify_all();
+                        }
+                        if leader_alive && !on_chunk(chunk) {
+                            leader_alive = false;
+                        }
+                    };
+                    build_fn(&mut emit);
+                }
+                {
+                    let mut cache_state = lock_unpoison(&self.inner);
+                    let still_current = cache_state
+                        .in_flight
+                        .get(&key)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &flight));
+                    if still_current {
+                        cache_state.in_flight.remove(&key);
+                    }
+                    let cacheable = {
+                        let mut st = lock_unpoison(&flight.state);
+                        st.finished = true;
+                        flight.cvar.notify_all();
+                        leader_guard.completed = true;
+                        if still_current && st.bytes <= cache_state.max_bytes {
+                            Some((Arc::from(st.chunks.as_slice()), st.bytes))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((chunks, bytes)) = cacheable {
+                        cache_state.insert_completed_locked(key, chunks, bytes, Instant::now());
+                    }
+                }
+                leader_alive
+            }
+        }
+    }
+
+    /// Clear all cached snapshot entries and detach active flights from future lookups.
+    pub(crate) fn clear(&self) {
+        let mut state = lock_unpoison(&self.inner);
+        state.entries.clear();
+        state.in_flight.clear();
+        state.total_bytes = 0;
+    }
+
+    /// Evict entries whose idle age has reached or exceeded the configured TTL.
+    pub(crate) fn evict_expired(&self) {
+        let mut state = lock_unpoison(&self.inner);
+        state.evict_expired_locked(Instant::now());
+    }
+
+    /// Total prepared payload bytes currently retained in the cache.
+    pub(crate) fn cached_bytes(&self) -> usize {
+        lock_unpoison(&self.inner).total_bytes
+    }
+}
+
+fn emit_cells_refs(
+    refs: &[&Op],
+    last: bool,
+    profile: SnapshotProfile,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    if refs.is_empty() && !last {
+        return;
+    }
+    let codec = profile.compression();
+    if profile.is_compact() {
+        let allow_utf16_tag = matches!(profile, SnapshotProfile::CompactV8Lz4);
+        for raw in
+            sheetcore::sync::encode_snapshot_chunk_ref_compact_frames(refs, last, allow_utf16_tag)
+        {
+            emit(sheetcore::wire::prepare_compact_payload_with_codec(raw, codec));
+        }
+    } else {
+        let frame = sheetcore::sync::SnapshotChunkRef {
+            t: "SnapshotChunk",
+            ops: refs,
+            last,
+        };
+        if let Ok(line) = serde_json::to_string(&frame) {
+            emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+        }
+    }
+}
+
+/// Build cell snapshot chunks from read-only `BaselineBook` + sparse `Grid<Op>` overlay.
+///
+/// When `mark_last == true`, the exact final emitted frame carries `last = true` (even if
+/// Gen 7 UTF-16 isolation splits the final chunk into multiple frames, or if the snapshot is
+/// empty). When `mark_last == false`, every chunk carries `last = false` so callers that send
+/// trailing overlay/terminal frames (e.g. `shift_intro` + empty `Msg::Snapshot`) preserve exact
+/// snapshot boundary ordering.
+pub(crate) fn build_snapshot_cells_chunks(
+    baseline: Option<&BaselineBook>,
+    overlay: &Grid<Op>,
+    profile: SnapshotProfile,
+    mark_last: bool,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    let is_compact = profile.is_compact();
+    let chunk_cap = if is_compact {
+        SNAPSHOT_COMPACT_OP_CHUNK
+    } else {
+        sheetcore::sync::SNAPSHOT_CHUNK_OPS
+    };
+    let byte_cap = if is_compact {
+        1024 * 1024
+    } else {
+        512 * 1024
+    };
+    let overlay_nonempty = overlay.range(..).next().is_some();
+    let mut emitted_any = false;
+
+    if let Some(base) = baseline {
+        let mut chunk: Vec<Op> = Vec::with_capacity(chunk_cap.min(4096));
+        let mut bytes = 0usize;
+        for si in 0..base.sheet_count() {
+            let sheet_has_overlay = overlay_nonempty
+                && overlay
+                    .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
+                    .next()
+                    .is_some();
+            base.for_each_sheet_cell_try(si, |row, col, cell| {
+                if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                    return true;
+                }
+                let op = Op {
+                    sheet: si,
+                    row,
+                    col,
+                    value: (&cell.value).into(),
+                    formula: cell.formula.clone(),
+                    ts: 1,
+                    site: base.site,
+                };
+                let text_len = op.value.text_payload_len();
+                let size = text_len + op.formula.as_deref().map_or(0, str::len) + 64;
+                if !chunk.is_empty() && (chunk.len() >= chunk_cap || bytes + size > byte_cap) {
+                    let refs: Vec<&Op> = chunk.iter().collect();
+                    emit_cells_refs(&refs, false, profile, emit);
+                    emitted_any = true;
+                    chunk.clear();
+                    bytes = 0;
+                }
+                bytes += size;
+                chunk.push(op);
+                true
+            });
+        }
+        if !chunk.is_empty() {
+            let refs: Vec<&Op> = chunk.iter().collect();
+            let is_final = mark_last && !overlay_nonempty;
+            emit_cells_refs(&refs, is_final, profile, emit);
+            emitted_any = true;
+        }
+    }
+
+    if overlay_nonempty {
+        let mut refs: Vec<&Op> = Vec::with_capacity(chunk_cap.min(4096));
+        let mut bytes = 0usize;
+        for (_, op_arc) in overlay.range(..) {
+            let op = op_arc.as_ref();
+            let text_len = op.value.text_payload_len();
+            let size = text_len + op.formula.as_deref().map_or(0, str::len) + 64;
+            if !refs.is_empty() && (refs.len() >= chunk_cap || bytes + size > byte_cap) {
+                emit_cells_refs(&refs, false, profile, emit);
+                emitted_any = true;
+                refs.clear();
+                bytes = 0;
+            }
+            bytes += size;
+            refs.push(op);
+        }
+        if !refs.is_empty() {
+            emit_cells_refs(&refs, mark_last, profile, emit);
+            emitted_any = true;
+        }
+    }
+
+    if mark_last && !emitted_any {
+        emit_cells_refs(&[], true, profile, emit);
+    }
+}
+
+fn emit_style_snapshot_json_split(
+    items: &[(usize, u32, u32, CellStyle)],
+    codec: WireCompression,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    let mut from = 0usize;
+    while from < items.len() {
+        let mut count = (items.len() - from).min(256);
+        loop {
+            let msg = Msg::StyleSnapshot {
+                items: items[from..from + count].to_vec(),
+            };
+            if let Ok(line) = serde_json::to_string(&msg)
+                && line.len() <= MAX_PLAIN_LINE
+            {
+                emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+                from += count;
+                break;
+            }
+            if count == 1 {
+                from += 1;
+                break;
+            }
+            count /= 2;
+        }
+    }
+}
+
+fn emit_style_palette_snapshot_prepared(
+    palette: &mut Vec<CellStyle>,
+    items: &mut Vec<(usize, u32, u32, u16)>,
+    profile: SnapshotProfile,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    if items.is_empty() {
+        palette.clear();
+        return;
+    }
+    let pal = std::mem::take(palette);
+    let it = std::mem::take(items);
+    let codec = profile.compression();
+    if profile.is_compact() {
+        let msg = Msg::StylePaletteSnapshot {
+            palette: pal,
+            items: it,
+        };
+        let raw = sheetcore::sync::encode_msg_compact(&msg);
+        emit(sheetcore::wire::prepare_compact_payload_with_codec(raw, codec));
+        return;
+    }
+    if let Ok(line) = serde_json::to_string(&Msg::StylePaletteSnapshot {
+        palette: pal.clone(),
+        items: it.clone(),
+    }) && line.len() <= MAX_PLAIN_LINE
+    {
+        emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+        return;
+    }
+    let expanded: Vec<(usize, u32, u32, CellStyle)> = it
+        .into_iter()
+        .filter_map(|(s, r, c, idx)| pal.get(idx as usize).map(|st| (s, r, c, st.clone())))
+        .collect();
+    emit_style_snapshot_json_split(&expanded, codec, emit);
+}
+
+fn flush_v8_style_palette_chunk(
+    palette: &[CellStyle],
+    sent_palette_len: &mut usize,
+    items: &mut Vec<(usize, u32, u32, u16)>,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    if items.is_empty() {
+        return;
+    }
+    if *sent_palette_len < palette.len() {
+        let new_styles = &palette[*sent_palette_len..];
+        let raw_def = sheetcore::sync::encode_style_palette_def_compact(new_styles);
+        emit(sheetcore::wire::prepare_compact_payload_with_codec(
+            raw_def,
+            WireCompression::Lz4,
+        ));
+        *sent_palette_len = palette.len();
+    }
+    let raw_refs = sheetcore::sync::encode_style_palette_refs_compact(items);
+    emit(sheetcore::wire::prepare_compact_payload_with_codec(
+        raw_refs,
+        WireCompression::Lz4,
+    ));
+    items.clear();
+}
+
+struct ChunkedOverlayStyleEmitter {
+    palette: Vec<CellStyle>,
+    ptr_to_pal: HashMap<usize, u16>,
+    hash_buckets: HashMap<u64, Vec<u16>>,
+    items: Vec<(usize, u32, u32, u16)>,
+    chunk_limit: usize,
+    max_palette: usize,
+    profile: SnapshotProfile,
+}
+
+impl ChunkedOverlayStyleEmitter {
+    fn new(chunk_limit: usize, max_palette: usize, profile: SnapshotProfile) -> Self {
+        Self {
+            palette: Vec::new(),
+            ptr_to_pal: HashMap::new(),
+            hash_buckets: HashMap::new(),
+            items: Vec::with_capacity(chunk_limit.min(4096)),
+            chunk_limit,
+            max_palette,
+            profile,
+        }
+    }
+
+    fn push(
+        &mut self,
+        si: usize,
+        row: u32,
+        col: u32,
+        style: &Arc<CellStyle>,
+        emit: &mut dyn FnMut(Arc<PreparedPayload>),
+    ) {
+        let ptr = Arc::as_ptr(style) as usize;
+        let idx = if let Some(&id) = self.ptr_to_pal.get(&ptr) {
+            id
+        } else {
+            let h = sheetcore::sync::cell_style_hash(style);
+            let mut found = None;
+            if let Some(cands) = self.hash_buckets.get(&h) {
+                for &id in cands {
+                    if &self.palette[id as usize] == style.as_ref() {
+                        found = Some(id);
+                        break;
+                    }
+                }
+            }
+            let id = match found {
+                Some(id) => id,
+                None => {
+                    if self.palette.len() >= self.max_palette && !self.items.is_empty() {
+                        self.flush(emit);
+                    }
+                    let id = u16::try_from(self.palette.len()).unwrap_or(u16::MAX);
+                    if (id as usize) == self.palette.len() {
+                        self.palette.push(style.as_ref().clone());
+                        self.hash_buckets.entry(h).or_default().push(id);
+                    }
+                    id
+                }
+            };
+            self.ptr_to_pal.insert(ptr, id);
+            id
+        };
+        self.items.push((si, row, col, idx));
+        if self.items.len() >= self.chunk_limit {
+            self.flush(emit);
+        }
+    }
+
+    fn flush(&mut self, emit: &mut dyn FnMut(Arc<PreparedPayload>)) {
+        self.ptr_to_pal.clear();
+        self.hash_buckets.clear();
+        emit_style_palette_snapshot_prepared(&mut self.palette, &mut self.items, self.profile, emit);
+    }
+}
+
+/// Build style snapshot chunks from read-only `BaselineBook` + sparse `Grid<CellStyle>` overlay.
+///
+/// - `CompactV8Lz4`: single streaming pass emitting incremental `StylePaletteDef` (`0x0B`) for
+///   newly seen styles followed by `StylePaletteRefs` (`0x0C`, 32,768 items/chunk) with LZ4.
+/// - `CompactV7Deflate`: Gen 7 compatible `StylePaletteSnapshot` (`0x06`, 16,384 items/chunk)
+///   with Deflate.
+/// - `JsonLz4` / `JsonDeflate`: JSON `StylePaletteSnapshot` (2,048 items/chunk).
+/// - `JsonLegacyDeflate`: legacy JSON `StyleSnapshot` (1,024 items/chunk).
+pub(crate) fn build_snapshot_styles_chunks(
+    baseline: Option<&BaselineBook>,
+    overlay: &Grid<CellStyle>,
+    profile: SnapshotProfile,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    let overlay_nonempty = overlay.range(..).next().is_some();
+
+    match profile {
+        SnapshotProfile::CompactV8Lz4 => {
+            const MAX_SHARED_PALETTE: usize = u16::MAX as usize + 1;
+            let mut palette: Vec<CellStyle> = Vec::new();
+            let mut sent_palette_len = 0usize;
+            let mut items: Vec<(usize, u32, u32, u16)> = Vec::with_capacity(4096);
+
+            if let Some(base) = baseline {
+                let mut base_id_to_pal: Vec<u32> = vec![u32::MAX; base.styles.len()];
+                for si in 0..base.sheet_count() {
+                    let sheet_has_overlay = overlay_nonempty
+                        && overlay
+                            .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
+                            .next()
+                            .is_some();
+                    // Preserve explicit `sid == 0` entries (they mask row/column default styles).
+                    base.for_each_sheet_style_try(si, |row, col, id| {
+                        if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                            return true;
+                        }
+                        let id_idx = id as usize;
+                        if id_idx >= base_id_to_pal.len() {
+                            base_id_to_pal.resize(id_idx + 1, u32::MAX);
+                        }
+                        let pal_idx = if base_id_to_pal[id_idx] != u32::MAX {
+                            base_id_to_pal[id_idx] as u16
+                        } else {
+                            let idx = u16::try_from(palette.len())
+                                .expect("StyleTable IDs fit within u16");
+                            palette.push(base.styles.get(id).clone());
+                            base_id_to_pal[id_idx] = u32::from(idx);
+                            idx
+                        };
+                        items.push((si, row, col, pal_idx));
+                        if items.len() >= SNAPSHOT_V8_STYLE_REFS_CHUNK {
+                            flush_v8_style_palette_chunk(
+                                &palette,
+                                &mut sent_palette_len,
+                                &mut items,
+                                emit,
+                            );
+                        }
+                        true
+                    });
+                }
+            }
+
+            if overlay_nonempty {
+                let mut ptr_to_pal: HashMap<usize, u16> = HashMap::new();
+                let mut hash_buckets: HashMap<u64, Vec<u16>> =
+                    HashMap::with_capacity(palette.len());
+                for (idx, st) in palette.iter().enumerate() {
+                    let h = sheetcore::sync::cell_style_hash(st);
+                    hash_buckets.entry(h).or_default().push(idx as u16);
+                }
+                let mut overflow_emitter: Option<ChunkedOverlayStyleEmitter> = None;
+
+                for (&(si, row, col), style) in overlay.range(..) {
+                    let ptr = Arc::as_ptr(style) as usize;
+                    let resolved = if let Some(&id) = ptr_to_pal.get(&ptr) {
+                        Some(id)
+                    } else {
+                        let h = sheetcore::sync::cell_style_hash(style);
+                        let mut found = None;
+                        if let Some(cands) = hash_buckets.get(&h) {
+                            for &id in cands {
+                                if &palette[id as usize] == style.as_ref() {
+                                    found = Some(id);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(id) = found {
+                            ptr_to_pal.insert(ptr, id);
+                            Some(id)
+                        } else if palette.len() < MAX_SHARED_PALETTE {
+                            let id = palette.len() as u16;
+                            palette.push(style.as_ref().clone());
+                            hash_buckets.entry(h).or_default().push(id);
+                            ptr_to_pal.insert(ptr, id);
+                            Some(id)
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some(pal_idx) = resolved {
+                        items.push((si, row, col, pal_idx));
+                        if items.len() >= SNAPSHOT_V8_STYLE_REFS_CHUNK {
+                            flush_v8_style_palette_chunk(
+                                &palette,
+                                &mut sent_palette_len,
+                                &mut items,
+                                emit,
+                            );
+                        }
+                    } else {
+                        flush_v8_style_palette_chunk(
+                            &palette,
+                            &mut sent_palette_len,
+                            &mut items,
+                            emit,
+                        );
+                        overflow_emitter
+                            .get_or_insert_with(|| {
+                                ChunkedOverlayStyleEmitter::new(
+                                    SNAPSHOT_COMPACT_V7_PALETTE_STYLE_CHUNK,
+                                    SNAPSHOT_COMPACT_V7_MAX_PALETTE_PER_CHUNK,
+                                    SnapshotProfile::CompactV8Lz4,
+                                )
+                            })
+                            .push(si, row, col, style, emit);
+                    }
+                }
+                flush_v8_style_palette_chunk(&palette, &mut sent_palette_len, &mut items, emit);
+                if let Some(mut extra) = overflow_emitter {
+                    extra.flush(emit);
+                }
+            } else {
+                flush_v8_style_palette_chunk(&palette, &mut sent_palette_len, &mut items, emit);
+            }
+        }
+        SnapshotProfile::CompactV7Deflate
+        | SnapshotProfile::JsonLz4
+        | SnapshotProfile::JsonDeflate => {
+            let chunk_limit = if profile == SnapshotProfile::CompactV7Deflate {
+                SNAPSHOT_COMPACT_V7_PALETTE_STYLE_CHUNK
+            } else {
+                SNAPSHOT_JSON_PALETTE_STYLE_CHUNK
+            };
+            let max_palette = if profile == SnapshotProfile::CompactV7Deflate {
+                SNAPSHOT_COMPACT_V7_MAX_PALETTE_PER_CHUNK
+            } else {
+                chunk_limit
+            };
+
+            if let Some(base) = baseline {
+                let mut palette: Vec<CellStyle> = Vec::new();
+                let mut id_to_pal: Vec<u32> = vec![u32::MAX; base.styles.len()];
+                let mut used_ids: Vec<usize> = Vec::new();
+                let mut items: Vec<(usize, u32, u32, u16)> =
+                    Vec::with_capacity(chunk_limit.min(4096));
+
+                for si in 0..base.sheet_count() {
+                    let sheet_has_overlay = overlay_nonempty
+                        && overlay
+                            .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
+                            .next()
+                            .is_some();
+                    base.for_each_sheet_style_try(si, |row, col, id| {
+                        if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                            return true;
+                        }
+                        let id_idx = id as usize;
+                        if id_idx >= id_to_pal.len() {
+                            id_to_pal.resize(id_idx + 1, u32::MAX);
+                        }
+                        if id_to_pal[id_idx] == u32::MAX
+                            && palette.len() >= max_palette
+                            && !items.is_empty()
+                        {
+                            for used in used_ids.drain(..) {
+                                id_to_pal[used] = u32::MAX;
+                            }
+                            emit_style_palette_snapshot_prepared(
+                                &mut palette,
+                                &mut items,
+                                profile,
+                                emit,
+                            );
+                        }
+                        let pal_idx = if id_to_pal[id_idx] != u32::MAX {
+                            id_to_pal[id_idx] as u16
+                        } else {
+                            let idx = palette.len() as u16;
+                            palette.push(base.styles.get(id).clone());
+                            id_to_pal[id_idx] = u32::from(idx);
+                            used_ids.push(id_idx);
+                            idx
+                        };
+                        items.push((si, row, col, pal_idx));
+                        if items.len() >= chunk_limit {
+                            for used in used_ids.drain(..) {
+                                id_to_pal[used] = u32::MAX;
+                            }
+                            emit_style_palette_snapshot_prepared(
+                                &mut palette,
+                                &mut items,
+                                profile,
+                                emit,
+                            );
+                        }
+                        true
+                    });
+                }
+                emit_style_palette_snapshot_prepared(&mut palette, &mut items, profile, emit);
+            }
+
+            if overlay_nonempty {
+                let mut emitter = ChunkedOverlayStyleEmitter::new(chunk_limit, max_palette, profile);
+                for (&(si, row, col), style) in overlay.range(..) {
+                    emitter.push(si, row, col, style, emit);
+                }
+                emitter.flush(emit);
+            }
+        }
+        SnapshotProfile::JsonLegacyDeflate => {
+            let mut buf: Vec<(usize, u32, u32, CellStyle)> =
+                Vec::with_capacity(SNAPSHOT_STYLE_CHUNK);
+            if let Some(base) = baseline {
+                for si in 0..base.sheet_count() {
+                    let sheet_has_overlay = overlay_nonempty
+                        && overlay
+                            .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
+                            .next()
+                            .is_some();
+                    base.for_each_sheet_style_try(si, |row, col, id| {
+                        if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                            return true;
+                        }
+                        buf.push((si, row, col, base.styles.get(id).clone()));
+                        if buf.len() >= SNAPSHOT_STYLE_CHUNK {
+                            emit_style_snapshot_json_split(&buf, WireCompression::Deflate, emit);
+                            buf.clear();
+                        }
+                        true
+                    });
+                }
+            }
+            if overlay_nonempty {
+                for (&(si, row, col), style) in overlay.range(..) {
+                    buf.push((si, row, col, style.as_ref().clone()));
+                    if buf.len() >= SNAPSHOT_STYLE_CHUNK {
+                        emit_style_snapshot_json_split(&buf, WireCompression::Deflate, emit);
+                        buf.clear();
+                    }
+                }
+            }
+            if !buf.is_empty() {
+                emit_style_snapshot_json_split(&buf, WireCompression::Deflate, emit);
+            }
+        }
+    }
+}
+
+/// Build merge snapshot chunks from a merge slice (`delta_merges`).
+///
+/// - `CompactV8Lz4`: batches up to 4,096 merges into `COMPACT_TAG_MERGE_SNAPSHOT` (`0x0D`) + LZ4.
+/// - `JsonLz4`: batches up to 4,096 merges into JSON `Msg::MergeSnapshot` + LZ4.
+/// - Gen 7 / legacy profiles: emits individual JSON `Msg::MergeOp` frames (`prepare_payload`).
+pub(crate) fn build_snapshot_merges_chunks(
+    merges: &[(usize, u32, u32, u32, u32, bool)],
+    profile: SnapshotProfile,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    if merges.is_empty() {
+        return;
+    }
+    if profile.supports_merge_snapshot() {
+        let codec = profile.compression();
+        for chunk in merges.chunks(SNAPSHOT_V8_MERGE_CHUNK) {
+            if profile.is_compact() {
+                let raw = sheetcore::sync::encode_merge_snapshot_compact(chunk);
+                emit(sheetcore::wire::prepare_compact_payload_with_codec(raw, codec));
+            } else if let Ok(line) = serde_json::to_string(&Msg::MergeSnapshot {
+                items: chunk.to_vec(),
+            }) {
+                emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+            }
+        }
+        return;
+    }
+    for &(sheet, r1, c1, r2, c2, on) in merges {
+        let msg = Msg::MergeOp {
+            site: 0,
+            sheet,
+            ts: 0,
+            r1,
+            c1,
+            r2,
+            c2,
+            on,
+        };
+        if let Ok(line) = serde_json::to_string(&msg) {
+            emit(sheetcore::wire::prepare_payload(&line, true));
+        }
+    }
+}
+
+/// Build merge snapshot chunks directly from an iterator (e.g. watermark delta merge log slice)
+/// without collecting the full merge list first.
+pub(crate) fn build_snapshot_merges_iter<I>(
+    merges: I,
+    profile: SnapshotProfile,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) where
+    I: IntoIterator<Item = (usize, u32, u32, u32, u32, bool)>,
+{
+    if profile.supports_merge_snapshot() {
+        let mut batch: Vec<(usize, u32, u32, u32, u32, bool)> = Vec::new();
+        for item in merges {
+            batch.push(item);
+            if batch.len() >= SNAPSHOT_V8_MERGE_CHUNK {
+                build_snapshot_merges_chunks(&batch, profile, emit);
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            build_snapshot_merges_chunks(&batch, profile, emit);
+        }
+    } else {
+        for (sheet, r1, c1, r2, c2, on) in merges {
+            let msg = Msg::MergeOp {
+                site: 0,
+                sheet,
+                ts: 0,
+                r1,
+                c1,
+                r2,
+                c2,
+                on,
+            };
+            if let Ok(line) = serde_json::to_string(&msg) {
+                emit(sheetcore::wire::prepare_payload(&line, true));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetcore::model::CellText;
+    use sheetcore::sync::{
+        COMPACT_TAG_JSON, COMPACT_TAG_MERGE_SNAPSHOT, COMPACT_TAG_SNAPSHOT_CHUNK,
+        COMPACT_TAG_STYLE_PALETTE_DEF, COMPACT_TAG_STYLE_PALETTE_REFS,
+        COMPACT_TAG_STYLE_PALETTE_SNAP, ValueWire, decode_msg_compact,
+    };
+    use sheetcore::{Cell, Sheet, Value, Workbook};
+    use std::collections::BTreeMap;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_payload(tag: &str, repeat: usize) -> Arc<PreparedPayload> {
+        let s = format!("{tag}:{}", "x".repeat(repeat));
+        sheetcore::wire::prepare_payload_with_codec(&s, WireCompression::None)
+    }
+
+    fn decode_prepared_msg(payload: &PreparedPayload) -> Msg {
+        if payload.is_compact_bin() {
+            let raw = payload.decode_compact_bytes().expect("decode compact bytes");
+            decode_msg_compact(&raw).expect("decode compact Msg")
+        } else {
+            let plain = payload.decode_plain_bytes().expect("decode plain bytes");
+            serde_json::from_slice(&plain).expect("decode JSON Msg")
+        }
+    }
+
+    #[test]
+    fn snapshot_cache_coalesces_10_concurrent_joiners_into_single_build_and_invalidates_on_mutation()
+    {
+        let cache = HostSnapshotCache::new();
+        let key_v1 = SnapshotCacheKey {
+            kind: SnapshotKind::Cells,
+            seed_gen: 1,
+            rev: 1,
+            profile: SnapshotProfile::CompactV8Lz4,
+        };
+        let builds = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(10));
+
+        let mut handles = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let c = cache.clone();
+            let b = Arc::clone(&builds);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut got = Vec::new();
+                let ok = c.stream_or_build(
+                    key_v1,
+                    |emit| {
+                        b.fetch_add(1, Ordering::SeqCst);
+                        for idx in 0..5 {
+                            emit(make_payload(&format!("chunk-{idx}"), 128));
+                            if idx == 0 {
+                                // Keep the flight open briefly so concurrent followers stream live.
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    },
+                    |chunk| {
+                        got.push(chunk);
+                        true
+                    },
+                );
+                assert!(ok);
+                got
+            }));
+        }
+
+        let results: Vec<Vec<Arc<PreparedPayload>>> = handles
+            .into_iter()
+            .map(|h| h.join().expect("joiner thread"))
+            .collect();
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "10 concurrent joiners must coalesce into exactly 1 snapshot build"
+        );
+        assert_eq!(results[0].len(), 5);
+        for peer_chunks in &results[1..] {
+            assert_eq!(peer_chunks.len(), results[0].len());
+            for (a, b) in peer_chunks.iter().zip(results[0].iter()) {
+                assert!(Arc::ptr_eq(a, b), "all joiners must share identical Arc chunks");
+            }
+        }
+        let bytes_v1 = cache.cached_bytes();
+        assert!(bytes_v1 > 0);
+
+        // Sequential joiner #11 hits warm cache with 0 builds.
+        let mut seq_chunks = Vec::new();
+        let hit_ok = cache.stream_or_build(
+            key_v1,
+            |_| {
+                builds.fetch_add(1, Ordering::SeqCst);
+            },
+            |chunk| {
+                seq_chunks.push(chunk);
+                true
+            },
+        );
+        assert!(hit_ok);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(seq_chunks.len(), 5);
+        assert!(Arc::ptr_eq(&seq_chunks[0], &results[0][0]));
+
+        // Mutation bumps `rev` -> invalidates v1 and builds v2 once.
+        let key_v2 = SnapshotCacheKey { rev: 2, ..key_v1 };
+        let mut v2_chunks = Vec::new();
+        let v2_ok = cache.stream_or_build(
+            key_v2,
+            |emit| {
+                builds.fetch_add(1, Ordering::SeqCst);
+                emit(make_payload("v2-only", 64));
+            },
+            |chunk| {
+                v2_chunks.push(chunk);
+                true
+            },
+        );
+        assert!(v2_ok);
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        assert_eq!(v2_chunks.len(), 1);
+        assert_eq!(
+            cache.cached_bytes(),
+            v2_chunks[0].payload_len(),
+            "stale rev=1 entry must be evicted when rev=2 is inserted"
+        );
+
+        // Leader early abort must NOT hang waiting followers (100% barrier-synchronized).
+        let key_v3 = SnapshotCacheKey { rev: 3, ..key_v1 };
+        let leader_aborted = Arc::new(Barrier::new(2));
+        let follower_got_chunk0 = Arc::new(Barrier::new(2));
+        let c_leader = cache.clone();
+        let b_aborted = Arc::clone(&leader_aborted);
+        let b_got0 = Arc::clone(&follower_got_chunk0);
+        let leader_h = std::thread::spawn(move || {
+            let mut seen = 0usize;
+            let ok = c_leader.stream_or_build(
+                key_v3,
+                |emit| {
+                    emit(make_payload("abort-0", 64));
+                    b_aborted.wait();
+                    b_got0.wait();
+                    emit(make_payload("abort-1", 64));
+                },
+                |_| {
+                    seen += 1;
+                    false // Leader's own peer disconnects after chunk 0.
+                },
+            );
+            (ok, seen)
+        });
+        leader_aborted.wait();
+        let mut follower_chunks = Vec::new();
+        let follower_ok = cache.stream_or_build(
+            key_v3,
+            |_| panic!("follower must attach to leader's active flight"),
+            |chunk| {
+                follower_chunks.push(chunk);
+                if follower_chunks.len() == 1 {
+                    follower_got_chunk0.wait();
+                }
+                true
+            },
+        );
+        let (leader_ok, leader_seen) = leader_h.join().expect("leader thread");
+        assert!(!leader_ok, "aborted leader must report false");
+        assert_eq!(leader_seen, 1, "aborted leader callback must not be invoked again");
+        assert!(follower_ok, "waiting follower must complete cleanly");
+        assert_eq!(follower_chunks.len(), 2);
+    }
+
+    #[test]
+    fn snapshot_cache_preserves_style_cache_hit_across_value_only_edits_and_enforces_memory_cap() {
+        let cap = 2_048usize;
+        let cache = HostSnapshotCache::with_limits(cap, Duration::from_secs(120));
+
+        let cells_r1 = SnapshotCacheKey {
+            kind: SnapshotKind::Cells,
+            seed_gen: 1,
+            rev: 1,
+            profile: SnapshotProfile::CompactV8Lz4,
+        };
+        let styles_r1 = SnapshotCacheKey {
+            kind: SnapshotKind::Styles,
+            seed_gen: 1,
+            rev: 1,
+            profile: SnapshotProfile::CompactV8Lz4,
+        };
+
+        let mut cells_builds = 0usize;
+        let mut styles_builds = 0usize;
+        let mut style_chunks_1 = Vec::new();
+
+        assert!(cache.stream_or_build(
+            cells_r1,
+            |emit| {
+                cells_builds += 1;
+                emit(make_payload("cells-r1", 256));
+            },
+            |_| true,
+        ));
+        assert!(cache.stream_or_build(
+            styles_r1,
+            |emit| {
+                styles_builds += 1;
+                emit(make_payload("styles-r1", 256));
+            },
+            |chunk| {
+                style_chunks_1.push(chunk);
+                true
+            },
+        ));
+        assert_eq!((cells_builds, styles_builds), (1, 1));
+
+        // Value-only edit advances `cells_rev` (1 -> 2) while `styles_rev` stays at 1.
+        let cells_r2 = SnapshotCacheKey { rev: 2, ..cells_r1 };
+        assert!(cache.stream_or_build(
+            cells_r2,
+            |emit| {
+                cells_builds += 1;
+                emit(make_payload("cells-r2", 256));
+            },
+            |_| true,
+        ));
+        let mut style_chunks_2 = Vec::new();
+        assert!(cache.stream_or_build(
+            styles_r1,
+            |_| {
+                styles_builds += 1;
+            },
+            |chunk| {
+                style_chunks_2.push(chunk);
+                true
+            },
+        ));
+        assert_eq!(cells_builds, 2);
+        assert_eq!(
+            styles_builds, 1,
+            "Styles cache must remain hot across value-only edits"
+        );
+        assert!(Arc::ptr_eq(&style_chunks_1[0], &style_chunks_2[0]));
+
+        // Max 2 active profiles per kind: adding a 3rd profile evicts the LRU profile.
+        std::thread::sleep(Duration::from_millis(5));
+        let styles_v7 = SnapshotCacheKey {
+            profile: SnapshotProfile::CompactV7Deflate,
+            ..styles_r1
+        };
+        assert!(cache.stream_or_build(
+            styles_v7,
+            |emit| {
+                styles_builds += 1;
+                emit(make_payload("styles-v7", 256));
+            },
+            |_| true,
+        ));
+        std::thread::sleep(Duration::from_millis(5));
+        let styles_json = SnapshotCacheKey {
+            profile: SnapshotProfile::JsonDeflate,
+            ..styles_r1
+        };
+        assert!(cache.stream_or_build(
+            styles_json,
+            |emit| {
+                styles_builds += 1;
+                emit(make_payload("styles-json", 256));
+            },
+            |_| true,
+        ));
+        // `styles_r1` (oldest of 3 profiles for Styles) should have been evicted.
+        assert!(cache.stream_or_build(
+            styles_r1,
+            |emit| {
+                styles_builds += 1;
+                emit(make_payload("styles-r1-rebuilt", 256));
+            },
+            |_| true,
+        ));
+        assert_eq!(styles_builds, 4);
+
+        // Global memory cap enforcement: adding large entries evicts LRU to stay <= cap.
+        for i in 0..6u64 {
+            let k = SnapshotCacheKey {
+                kind: SnapshotKind::Merges,
+                seed_gen: 1,
+                rev: i + 1,
+                profile: if i % 2 == 0 {
+                    SnapshotProfile::CompactV8Lz4
+                } else {
+                    SnapshotProfile::JsonLz4
+                },
+            };
+            assert!(cache.stream_or_build(
+                k,
+                |emit| {
+                    emit(make_payload(&format!("merge-{i}"), 900));
+                },
+                |_| true,
+            ));
+            assert!(
+                cache.cached_bytes() <= cap,
+                "cached_bytes {} exceeded hard cap {}",
+                cache.cached_bytes(),
+                cap
+            );
+        }
+
+        // Oversized entry (> cap) still coalesces concurrent followers without pinning in cache.
+        let oversized_key = SnapshotCacheKey {
+            kind: SnapshotKind::Cells,
+            seed_gen: 2,
+            rev: 1,
+            profile: SnapshotProfile::CompactV8Lz4,
+        };
+        let oversized_builds = Arc::new(AtomicUsize::new(0));
+        let bar = Arc::new(Barrier::new(2));
+        let mut hs = Vec::new();
+        for _ in 0..2 {
+            let c = cache.clone();
+            let ob = Arc::clone(&oversized_builds);
+            let b = Arc::clone(&bar);
+            hs.push(std::thread::spawn(move || {
+                b.wait();
+                let mut got = Vec::new();
+                let ok = c.stream_or_build(
+                    oversized_key,
+                    |emit| {
+                        ob.fetch_add(1, Ordering::SeqCst);
+                        emit(make_payload("big-0", 1_500));
+                        std::thread::sleep(Duration::from_millis(15));
+                        emit(make_payload("big-1", 1_500));
+                    },
+                    |chunk| {
+                        got.push(chunk);
+                        true
+                    },
+                );
+                assert!(ok);
+                got.len()
+            }));
+        }
+        for h in hs {
+            assert_eq!(h.join().expect("oversized joiner"), 2);
+        }
+        assert_eq!(oversized_builds.load(Ordering::SeqCst), 1);
+        assert!(cache.cached_bytes() <= cap);
+        // Oversized entry was not pinned in cache, so next call rebuilds.
+        assert!(cache.stream_or_build(
+            oversized_key,
+            |emit| {
+                oversized_builds.fetch_add(1, Ordering::SeqCst);
+                emit(make_payload("big-again", 3_000));
+            },
+            |_| true,
+        ));
+        assert_eq!(oversized_builds.load(Ordering::SeqCst), 2);
+        assert!(cache.cached_bytes() <= cap);
+
+        // clear() drops everything to 0 bytes.
+        cache.clear();
+        assert_eq!(cache.cached_bytes(), 0);
+
+        // TTL eviction drops idle entries.
+        let ttl_cache = HostSnapshotCache::with_limits(cap, Duration::from_millis(15));
+        assert!(ttl_cache.stream_or_build(
+            styles_r1,
+            |emit| emit(make_payload("ttl", 128)),
+            |_| true,
+        ));
+        assert!(ttl_cache.cached_bytes() > 0);
+        std::thread::sleep(Duration::from_millis(30));
+        ttl_cache.evict_expired();
+        assert_eq!(ttl_cache.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn snapshot_v8_builders_roundtrip_styles_merges_and_isolated_utf16_cells() {
+        let unpaired_units_a = vec![0x0041u16, 0xD800, 0x0042, 0x4E2D];
+        let unpaired_units_b = vec![0x0058u16, 0xDC00, 0x0059];
+        let unpaired_a = CellText::from_utf16(unpaired_units_a.clone());
+        let unpaired_b = CellText::from_utf16(unpaired_units_b.clone());
+
+        let mut book = Workbook::new_blank();
+        book.sheets.push(Sheet::new("Second"));
+
+        let st_bold = CellStyle { bold: true, ..Default::default() };
+        let st_fill = CellStyle {
+            fill: Some([0xDD, 0xEE, 0xFF]),
+            format: "#,##0.00".into(),
+            ..Default::default()
+        };
+        let st_italic = CellStyle { italic: true, underline: true, ..Default::default() };
+        let st_overlay_new = CellStyle {
+            color: [0xB9, 0x1C, 0x1C],
+            strikethrough: true,
+            ..Default::default()
+        };
+
+        let sid_bold = book.styles.intern(st_bold.clone());
+        let sid_fill = book.styles.intern(st_fill.clone());
+        let sid_italic = book.styles.intern(st_italic.clone());
+
+        // Set column 0 default style so explicit `sid = 0` cells are preserved in `sh.styles`.
+        book.sheet_mut(0).set_col_style(0, sid_bold);
+
+        // Populate baseline cells (including 1 unpaired UTF-16 cell and explicit sid=0 style).
+        for r in 0..120u32 {
+            let val = if r == 50 {
+                Value::Text(unpaired_a.clone())
+            } else if r % 2 == 0 {
+                Value::Number(f64::from(r) * 1.5)
+            } else {
+                Value::Text(format!("baseline-cell-value-{r:04}").into())
+            };
+            let formula = (r % 15 == 0).then(|| Arc::<str>::from(format!("=A{}", r + 1)));
+            book.sheet_mut(0).set(r, 0, Cell { value: val, formula });
+            let sid = match r % 4 {
+                0 => sid_bold,
+                1 => sid_fill,
+                2 => sid_italic,
+                _ => 0, // explicit default style masking column style
+            };
+            book.sheet_mut(0).set_style(r, 0, sid);
+        }
+        book.sheet_mut(1).set(
+            2,
+            3,
+            Cell {
+                value: Value::Text("sheet-two-val".into()),
+                formula: None,
+            },
+        );
+        book.sheet_mut(1).set_style(2, 3, sid_fill);
+
+        let baseline = BaselineBook::from_workbook(1, &book);
+
+        // Sparse overlays: override baseline (0, 10, 0) and add new cells/styles on both sheets.
+        let mut ops_overlay: Grid<Op> = Grid::new();
+        ops_overlay.insert_cow(
+            (0, 10, 0),
+            Arc::new(Op {
+                sheet: 0,
+                row: 10,
+                col: 0,
+                value: ValueWire::Text("overlay-override".into()),
+                formula: None,
+                ts: 99,
+                site: 2,
+            }),
+        );
+        ops_overlay.insert_cow(
+            (1, 5, 5),
+            Arc::new(Op {
+                sheet: 1,
+                row: 5,
+                col: 5,
+                value: ValueWire::Text(unpaired_b.clone()),
+                formula: None,
+                ts: 100,
+                site: 2,
+            }),
+        );
+
+        let mut styles_overlay: Grid<CellStyle> = Grid::new();
+        // Overrides (0, 10, 0) with a style ALREADY in baseline (`st_italic`) -> must dedup!
+        styles_overlay.insert_cow((0, 10, 0), Arc::new(st_italic.clone()));
+        // Adds a brand-new style at (1, 5, 5).
+        styles_overlay.insert_cow((1, 5, 5), Arc::new(st_overlay_new.clone()));
+
+        // Expected authoritative cells and styles maps.
+        let mut expected_cells: BTreeMap<(usize, u32, u32), Op> = BTreeMap::new();
+        for si in 0..baseline.sheet_count() {
+            baseline.for_each_sheet_cell_try(si, |r, c, cell| {
+                expected_cells.insert(
+                    (si, r, c),
+                    Op {
+                        sheet: si,
+                        row: r,
+                        col: c,
+                        value: (&cell.value).into(),
+                        formula: cell.formula.clone(),
+                        ts: 1,
+                        site: baseline.site,
+                    },
+                );
+                true
+            });
+        }
+        for (&k, op) in ops_overlay.range(..) {
+            expected_cells.insert(k, (**op).clone());
+        }
+
+        let mut expected_styles: BTreeMap<(usize, u32, u32), CellStyle> = BTreeMap::new();
+        for si in 0..baseline.sheet_count() {
+            baseline.for_each_sheet_style_try(si, |r, c, sid| {
+                expected_styles.insert((si, r, c), baseline.styles.get(sid).clone());
+                true
+            });
+        }
+        for (&k, st) in styles_overlay.range(..) {
+            expected_styles.insert(k, (**st).clone());
+        }
+
+        // 1. Cells across all profiles: verify exact parity, `last` flag, LZ4/Deflate, UTF-16 isolation.
+        for profile in [
+            SnapshotProfile::CompactV8Lz4,
+            SnapshotProfile::CompactV7Deflate,
+            SnapshotProfile::JsonLz4,
+            SnapshotProfile::JsonDeflate,
+            SnapshotProfile::JsonLegacyDeflate,
+        ] {
+            let mut chunks = Vec::new();
+            build_snapshot_cells_chunks(
+                Some(&baseline),
+                &ops_overlay,
+                profile,
+                true,
+                &mut |p| chunks.push(p),
+            );
+            assert!(!chunks.is_empty(), "profile {profile:?} emitted no cell chunks");
+
+            if profile == SnapshotProfile::CompactV8Lz4 {
+                // Baseline + overlay = 2 compact chunks, NO JSON fallback for unpaired UTF-16!
+                assert_eq!(chunks.len(), 2);
+                for ch in &chunks {
+                    let raw = ch.decode_compact_bytes().expect("v8 compact bytes");
+                    assert_eq!(raw[0], COMPACT_TAG_SNAPSHOT_CHUNK);
+                }
+                assert_eq!(chunks[0].compression(), WireCompression::Lz4);
+            } else if profile == SnapshotProfile::CompactV7Deflate {
+                // Baseline splits around unpaired UTF-16 at row 50 -> [0..50] bin, [50] JSON, [51..120+sheet1] bin
+                // Overlay splits -> [overlay (0,10,0)] bin, [overlay (1,5,5)] JSON.
+                let tags: Vec<u8> = chunks
+                    .iter()
+                    .map(|p| p.decode_compact_bytes().expect("v7 compact bytes")[0])
+                    .collect();
+                assert_eq!(
+                    tags.iter().filter(|&&t| t == COMPACT_TAG_SNAPSHOT_CHUNK).count(),
+                    3
+                );
+                assert_eq!(
+                    tags.iter().filter(|&&t| t == COMPACT_TAG_JSON).count(),
+                    2
+                );
+                assert_eq!(chunks[0].compression(), WireCompression::Deflate);
+            }
+
+            let mut decoded_cells: BTreeMap<(usize, u32, u32), Op> = BTreeMap::new();
+            for (idx, ch) in chunks.iter().enumerate() {
+                let is_final = idx + 1 == chunks.len();
+                match decode_prepared_msg(ch) {
+                    Msg::SnapshotChunk { ops, last } => {
+                        assert_eq!(
+                            last, is_final,
+                            "exact `last` flag mismatch at frame {idx}/{} for {profile:?}",
+                            chunks.len()
+                        );
+                        for op in ops {
+                            decoded_cells.insert((op.sheet, op.row, op.col), op);
+                        }
+                    }
+                    other => panic!("unexpected cell msg for {profile:?}: {other:?}"),
+                }
+            }
+            assert_eq!(decoded_cells, expected_cells, "cells mismatch for {profile:?}");
+            match &decoded_cells[&(0, 50, 0)].value {
+                ValueWire::Text(t) => assert_eq!(t.unpaired_units(), Some(unpaired_units_a.as_slice())),
+                other => panic!("expected unpaired UTF-16 at (0,50,0), got {other:?}"),
+            }
+            match &decoded_cells[&(1, 5, 5)].value {
+                ValueWire::Text(t) => assert_eq!(t.unpaired_units(), Some(unpaired_units_b.as_slice())),
+                other => panic!("expected unpaired UTF-16 at (1,5,5), got {other:?}"),
+            }
+        }
+
+        // 2. Styles across all profiles: Gen 8 shared palette dedups baseline+overlay into 5 unique styles!
+        for profile in [
+            SnapshotProfile::CompactV8Lz4,
+            SnapshotProfile::CompactV7Deflate,
+            SnapshotProfile::JsonLz4,
+            SnapshotProfile::JsonDeflate,
+            SnapshotProfile::JsonLegacyDeflate,
+        ] {
+            let mut chunks = Vec::new();
+            build_snapshot_styles_chunks(Some(&baseline), &styles_overlay, profile, &mut |p| {
+                chunks.push(p)
+            });
+            assert!(!chunks.is_empty(), "profile {profile:?} emitted no style chunks");
+
+            let mut shared_palette: Vec<CellStyle> = Vec::new();
+            let mut decoded_styles: BTreeMap<(usize, u32, u32), CellStyle> = BTreeMap::new();
+            let mut saw_v8_def = false;
+            let mut saw_v8_refs = false;
+            let mut saw_v7_snap = false;
+            let mut saw_legacy_snap = false;
+
+            for ch in &chunks {
+                if ch.is_compact_bin() {
+                    let tag = ch.decode_compact_bytes().expect("compact style bytes")[0];
+                    if profile == SnapshotProfile::CompactV8Lz4 {
+                        assert!(
+                            tag == COMPACT_TAG_STYLE_PALETTE_DEF
+                                || tag == COMPACT_TAG_STYLE_PALETTE_REFS
+                        );
+                    } else if profile == SnapshotProfile::CompactV7Deflate {
+                        assert_eq!(tag, COMPACT_TAG_STYLE_PALETTE_SNAP);
+                    }
+                }
+                match decode_prepared_msg(ch) {
+                    Msg::StylePaletteDef { styles } => {
+                        saw_v8_def = true;
+                        shared_palette.extend(styles);
+                    }
+                    Msg::StylePaletteRefs { items } => {
+                        saw_v8_refs = true;
+                        for (sh, r, c, idx) in items {
+                            let st = shared_palette
+                                .get(idx as usize)
+                                .expect("valid shared palette index")
+                                .clone();
+                            decoded_styles.insert((sh, r, c), st);
+                        }
+                    }
+                    Msg::StylePaletteSnapshot { palette, items } => {
+                        saw_v7_snap = true;
+                        for (sh, r, c, idx) in items {
+                            let st = palette.get(idx as usize).expect("valid palette idx").clone();
+                            decoded_styles.insert((sh, r, c), st);
+                        }
+                    }
+                    Msg::StyleSnapshot { items } => {
+                        saw_legacy_snap = true;
+                        for (sh, r, c, st) in items {
+                            decoded_styles.insert((sh, r, c), st);
+                        }
+                    }
+                    other => panic!("unexpected style msg for {profile:?}: {other:?}"),
+                }
+            }
+            assert_eq!(decoded_styles, expected_styles, "styles mismatch for {profile:?}");
+            match profile {
+                SnapshotProfile::CompactV8Lz4 => {
+                    assert!(saw_v8_def && saw_v8_refs && !saw_v7_snap && !saw_legacy_snap);
+                    // 4 baseline unique styles (default, bold, fill, italic) + 1 new overlay style = 5!
+                    // Overlay reuse of `st_italic` must deduplicate against baseline palette.
+                    assert_eq!(shared_palette.len(), 5);
+                }
+                SnapshotProfile::CompactV7Deflate
+                | SnapshotProfile::JsonLz4
+                | SnapshotProfile::JsonDeflate => {
+                    assert!(saw_v7_snap && !saw_v8_def && !saw_v8_refs && !saw_legacy_snap);
+                }
+                SnapshotProfile::JsonLegacyDeflate => {
+                    assert!(saw_legacy_snap && !saw_v8_def && !saw_v8_refs && !saw_v7_snap);
+                }
+            }
+        }
+
+        // 3. Merges: 5,000 merges -> 2 batched MergeSnapshot chunks on Gen 8, individual MergeOp on Gen 7.
+        let merges: Vec<(usize, u32, u32, u32, u32, bool)> = (0..5_000u32)
+            .map(|i| (0usize, i * 2, 0, i * 2 + 1, 2, i % 3 != 0))
+            .collect();
+
+        for profile in [SnapshotProfile::CompactV8Lz4, SnapshotProfile::JsonLz4] {
+            let mut chunks = Vec::new();
+            build_snapshot_merges_chunks(&merges, profile, &mut |p| chunks.push(p));
+            assert_eq!(
+                chunks.len(),
+                2,
+                "5,000 merges with 4,096 chunk size must emit 2 frames for {profile:?}"
+            );
+            assert_eq!(chunks[0].compression(), WireCompression::Lz4);
+            if profile == SnapshotProfile::CompactV8Lz4 {
+                assert_eq!(
+                    chunks[0].decode_compact_bytes().expect("v8 merges")[0],
+                    COMPACT_TAG_MERGE_SNAPSHOT
+                );
+            }
+            let mut decoded = Vec::new();
+            for ch in &chunks {
+                match decode_prepared_msg(ch) {
+                    Msg::MergeSnapshot { items } => decoded.extend(items),
+                    other => panic!("expected MergeSnapshot for {profile:?}, got {other:?}"),
+                }
+            }
+            assert_eq!(decoded, merges);
+        }
+
+        // Gen 7 / legacy merge fallback (test on a small slice via both slice & iter builders).
+        let small_merges = &merges[..12];
+        for profile in [
+            SnapshotProfile::CompactV7Deflate,
+            SnapshotProfile::JsonDeflate,
+            SnapshotProfile::JsonLegacyDeflate,
+        ] {
+            let mut chunks = Vec::new();
+            build_snapshot_merges_iter(small_merges.iter().copied(), profile, &mut |p| {
+                chunks.push(p)
+            });
+            assert_eq!(chunks.len(), small_merges.len());
+            let mut decoded = Vec::new();
+            for ch in &chunks {
+                assert!(!ch.is_compact_bin(), "Gen 7/legacy merges must be JSON MergeOp");
+                match decode_prepared_msg(ch) {
+                    Msg::MergeOp {
+                        site,
+                        sheet,
+                        ts,
+                        r1,
+                        c1,
+                        r2,
+                        c2,
+                        on,
+                    } => {
+                        assert_eq!((site, ts), (0, 0));
+                        decoded.push((sheet, r1, c1, r2, c2, on));
+                    }
+                    other => panic!("expected MergeOp for {profile:?}, got {other:?}"),
+                }
+            }
+            assert_eq!(decoded.as_slice(), small_merges);
+        }
+    }
+}

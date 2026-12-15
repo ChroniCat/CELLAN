@@ -1641,8 +1641,7 @@ impl PivotSyncPatch {
         // Oversize fallback: replace large pivot cell payloads with deterministic recompute targets.
         let total_cells = patch.cell_op_count();
         let too_large = total_cells > MAX_PIVOT_SYNC_CELLS
-            || (total_cells > 4_096
-                && serde_json::to_vec(&patch).is_ok_and(|b| b.len() > MAX_PIVOT_SYNC_PAYLOAD_BYTES));
+            || (total_cells > 4_096 && json_exceeds_limit(&patch, MAX_PIVOT_SYNC_PAYLOAD_BYTES));
         if too_large {
             let old_reports = if forward {
                 &edit.pivots_before
@@ -1708,6 +1707,12 @@ impl PivotSyncPatch {
             }
         }
         patch
+    }
+
+    /// Zero-allocation wire payload size check (early-aborts as soon as serialized bytes exceed
+    /// `MAX_PIVOT_SYNC_PAYLOAD_BYTES`).
+    pub fn fits_wire_limit(&self) -> bool {
+        !json_exceeds_limit(self, MAX_PIVOT_SYNC_PAYLOAD_BYTES)
     }
 
     pub fn wire_valid(&self) -> bool {
@@ -3164,5 +3169,115 @@ mod tests {
             undo_patch.recompute_targets.is_empty(),
             "deleted pivot on a removed sheet must not emit a bogus recompute target onto surviving sheet 0"
         );
+    }
+
+    #[test]
+    fn pivot_sync_bounded_size_check_matches_serde_json_exact_len() {
+        // Build a representative non-trivial PivotSyncPatch.
+        let mut wb = sample_source_workbook();
+        let placed = build_rendered_pivot(&mut wb, 0, (0, 5));
+        let rect = placed.rect;
+        wb.pivots = vec![placed.clone()];
+
+        let mut deltas = Vec::new();
+        for r in rect.0..=rect.2 {
+            for c in rect.1..=rect.3 {
+                let after = wb.sheets[0].get(r, c).map(|c| c.into_owned()).unwrap_or_default();
+                let after_style = wb.sheets[0].style_of(r, c);
+                deltas.push(crate::undo::CellDelta {
+                    dynamic: None,
+                    sheet: 0,
+                    row: r,
+                    col: c,
+                    before: Cell::default(),
+                    after,
+                    before_style: 0,
+                    after_style,
+                });
+            }
+        }
+        let edit = crate::undo::PivotUndoEdit {
+            relocation: None,
+            target_sheet: 0,
+            inserted_sheets: Vec::new(),
+            linked_charts: Vec::new(),
+            deltas,
+            col_widths: Vec::new(),
+            pivots_before: Vec::new(),
+            pivots_after: vec![placed],
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+        let patch = PivotSyncPatch::from_undo_edit("透视表长度核验", &edit, &wb, true);
+        let exact_bytes = serde_json::to_vec(&patch).expect("serialize PivotSyncPatch");
+        let exact_len = exact_bytes.len();
+        assert!(exact_len > 128);
+
+        // Exact boundary checks: limit == exact_len passes; limit == exact_len - 1 exceeds.
+        assert!(!json_exceeds_limit(&patch, exact_len));
+        assert!(!json_exceeds_limit(&patch, exact_len + 1));
+        assert!(json_exceeds_limit(&patch, exact_len - 1));
+        assert!(json_exceeds_limit(&patch, 0));
+        assert!(json_exceeds_limit(&patch, 1));
+        assert_eq!(patch.fits_wire_limit(), exact_len <= MAX_PIVOT_SYNC_PAYLOAD_BYTES);
+
+        // Verify BoundedCountWriter records exact_len when within limit and aborts early when exceeded.
+        let mut w_ok = BoundedCountWriter::new(exact_len);
+        serde_json::to_writer(&mut w_ok, &patch).expect("within exact limit");
+        assert_eq!(w_ok.count, exact_len);
+        assert!(!w_ok.exceeded);
+
+        let small_limit = 64usize;
+        let mut w_early = BoundedCountWriter::new(small_limit);
+        let err = serde_json::to_writer(&mut w_early, &patch);
+        assert!(err.is_err());
+        assert!(w_early.exceeded);
+        assert!(w_early.count > small_limit);
+        assert!(
+            w_early.count < exact_len,
+            "BoundedCountWriter must abort early instead of serializing entire payload: count={} vs exact={}",
+            w_early.count,
+            exact_len
+        );
+    }
+}
+
+struct BoundedCountWriter {
+    count: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedCountWriter {
+    #[inline]
+    fn new(limit: usize) -> Self {
+        Self { count: 0, limit, exceeded: false }
+    }
+}
+
+impl std::io::Write for BoundedCountWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.count.saturating_add(buf.len());
+        self.count = next;
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("pivot sync payload size limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[inline]
+fn json_exceeds_limit<T: Serialize>(value: &T, limit: usize) -> bool {
+    let mut writer = BoundedCountWriter::new(limit);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => writer.count > limit,
+        Err(_) => writer.exceeded,
     }
 }

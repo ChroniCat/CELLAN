@@ -23,13 +23,23 @@ const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 pub const BINARY_V3_MAGIC: u8 = 0x02;
 /// v3 二进制帧体最小长度：`1B flags + 8B counter + 32B HMAC-SHA256`
 pub const BINARY_V3_MIN_BODY_LEN: usize = 1 + 8 + 32;
-/// v3 flags 标志位：`bit0 = compressed`，`bits 1..=2 = dir`，`bit3 = compact_bin`，`bit6 = v3 域分离标记`
-const V3_FLAG_COMPRESSED: u8 = 0x01;
+/// v3 flags 标志位：`bit0 = deflate`，`bits 1..=2 = dir`，`bit3 = compact_bin`，`bit4 = lz4`，`bit6 = v3 域分离标记`
+/// 注意：`V3_FLAG_COMPRESSED` 与 `V3_FLAG_LZ4` 严格互斥，同时置位将被接收端拒绝。
+pub const V3_FLAG_COMPRESSED: u8 = 0x01;
 const V3_FLAG_DIR_MASK: u8 = 0x06;
 pub const V3_FLAG_COMPACT_BIN: u8 = 0x08;
+pub const V3_FLAG_LZ4: u8 = 0x10;
 const V3_FLAG_MARKER: u8 = 0x40;
 const V3_FLAG_ALLOWED_MASK: u8 =
-    V3_FLAG_MARKER | V3_FLAG_COMPACT_BIN | V3_FLAG_DIR_MASK | V3_FLAG_COMPRESSED;
+    V3_FLAG_MARKER | V3_FLAG_LZ4 | V3_FLAG_COMPACT_BIN | V3_FLAG_DIR_MASK | V3_FLAG_COMPRESSED;
+
+/// v3 线缆帧压缩编码算法。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireCompression {
+    None,
+    Deflate,
+    Lz4,
+}
 
 #[inline(always)]
 fn init_chacha_state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
@@ -493,19 +503,43 @@ pub enum DecodedWireFrame {
     Compact(Vec<u8>),
 }
 
-/// 预处理的帧负载：供宿主广播给多个 peer 时仅做一次可选 deflate 压缩，
+fn decompress_payload_bytes(data: &[u8], compression: WireCompression) -> Option<Vec<u8>> {
+    match compression {
+        WireCompression::None => Some(data.to_vec()),
+        WireCompression::Deflate => {
+            let mut dec = flate2::read::DeflateDecoder::new(data)
+                .take(MAX_DECOMPRESSED_BYTES + 1);
+            let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(4 * 1024 * 1024));
+            dec.read_to_end(&mut out).ok()?;
+            if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
+                return None;
+            }
+            Some(out)
+        }
+        WireCompression::Lz4 => {
+            crate::wire_lz4::decompress_framed(data, MAX_DECOMPRESSED_BYTES as usize)
+        }
+    }
+}
+
+/// 预处理的帧负载：供宿主广播给多个 peer 时仅做一次可选压缩（Deflate 或 LZ4），
 /// 各 peer 只需按自身会话密钥执行 ChaCha20 加密 + HMAC-SHA256 认证。
 #[derive(Clone, Debug)]
 pub struct PreparedPayload {
     payload: Vec<u8>,
-    compressed: bool,
+    compression: WireCompression,
     compact_bin: bool,
 }
 
 impl PreparedPayload {
-    /// 该预处理负载是否启用了 deflate 压缩
+    /// 该预处理负载是否启用了压缩（Deflate 或 LZ4）
     pub fn is_compressed(&self) -> bool {
-        self.compressed
+        self.compression != WireCompression::None
+    }
+
+    /// 该预处理负载使用的压缩算法
+    pub fn compression(&self) -> WireCompression {
+        self.compression
     }
 
     /// 该预处理负载是否为 v3 紧凑二进制内层格式
@@ -518,78 +552,128 @@ impl PreparedPayload {
         self.payload.len()
     }
 
+    /// 解码预处理负载为未压缩原始字节（未压缩时零拷贝借用；已压缩时按上限安全解压）。
+    pub fn decode_plain_bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match self.compression {
+            WireCompression::None => Some(std::borrow::Cow::Borrowed(&self.payload)),
+            codec => decompress_payload_bytes(&self.payload, codec).map(std::borrow::Cow::Owned),
+        }
+    }
+
     /// 提取紧凑二进制内层原始字节（若已预压缩则按上限安全解压），供降级回退到 v2/JSON 通道时转码使用。
     pub fn decode_compact_bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
         if !self.compact_bin {
             return None;
         }
-        if !self.compressed {
-            return Some(std::borrow::Cow::Borrowed(&self.payload));
-        }
-        let mut dec = flate2::read::DeflateDecoder::new(self.payload.as_slice())
-            .take(MAX_DECOMPRESSED_BYTES + 1);
-        let mut out = Vec::with_capacity(self.payload.len().saturating_mul(4).min(4 * 1024 * 1024));
-        dec.read_to_end(&mut out).ok()?;
-        if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
-            return None;
-        }
-        Some(std::borrow::Cow::Owned(out))
+        self.decode_plain_bytes()
     }
 }
 
-/// 预处理待发送的紧凑二进制内层帧（仅压缩一次，供多客户端零重复序列化广播）
-pub fn prepare_compact_payload(raw_bytes: Vec<u8>, compress: bool) -> std::sync::Arc<PreparedPayload> {
-    if compress && raw_bytes.len() >= COMPRESS_MIN_BYTES {
-        let mut compressed_buf = Vec::with_capacity(raw_bytes.len().min(65_536));
-        let ok = {
-            let mut enc = flate2::write::DeflateEncoder::new(
-                &mut compressed_buf,
-                flate2::Compression::fast(),
-            );
-            enc.write_all(&raw_bytes).is_ok() && enc.finish().is_ok()
-        };
-        if ok && compressed_buf.len() < raw_bytes.len() {
-            return std::sync::Arc::new(PreparedPayload {
-                payload: compressed_buf,
-                compressed: true,
-                compact_bin: true,
-            });
+/// 使用指定压缩编码预处理待发送的紧凑二进制内层帧（仅压缩一次，供多客户端零重复序列化广播）。
+pub fn prepare_compact_payload_with_codec(
+    raw_bytes: Vec<u8>,
+    codec: WireCompression,
+) -> std::sync::Arc<PreparedPayload> {
+    if raw_bytes.len() >= COMPRESS_MIN_BYTES {
+        match codec {
+            WireCompression::None => {}
+            WireCompression::Deflate => {
+                let mut compressed_buf = Vec::with_capacity(raw_bytes.len().min(65_536));
+                let ok = {
+                    let mut enc = flate2::write::DeflateEncoder::new(
+                        &mut compressed_buf,
+                        flate2::Compression::fast(),
+                    );
+                    enc.write_all(&raw_bytes).is_ok() && enc.finish().is_ok()
+                };
+                if ok && compressed_buf.len() < raw_bytes.len() {
+                    return std::sync::Arc::new(PreparedPayload {
+                        payload: compressed_buf,
+                        compression: WireCompression::Deflate,
+                        compact_bin: true,
+                    });
+                }
+            }
+            WireCompression::Lz4 => {
+                if let Some(compressed_buf) = crate::wire_lz4::try_compress_framed(&raw_bytes) {
+                    return std::sync::Arc::new(PreparedPayload {
+                        payload: compressed_buf,
+                        compression: WireCompression::Lz4,
+                        compact_bin: true,
+                    });
+                }
+            }
         }
     }
     std::sync::Arc::new(PreparedPayload {
         payload: raw_bytes,
-        compressed: false,
+        compression: WireCompression::None,
         compact_bin: true,
     })
 }
 
-/// 预处理待发送的明文 JSON 帧：
-/// - `compress == true` 且长度不小于 `COMPRESS_MIN_BYTES` 时仅压缩一次；若压缩后反而变大则回退原始明文。
-/// - `compress == false` 时跳过 deflate（适用于 `UpdateSlice` 等高熵 Base64 帧）。
-pub fn prepare_payload(plain: &str, compress: bool) -> std::sync::Arc<PreparedPayload> {
+/// 预处理待发送的紧凑二进制内层帧（默认 `compress == true` 时使用 Deflate；仅压缩一次）
+pub fn prepare_compact_payload(raw_bytes: Vec<u8>, compress: bool) -> std::sync::Arc<PreparedPayload> {
+    prepare_compact_payload_with_codec(
+        raw_bytes,
+        if compress { WireCompression::Deflate } else { WireCompression::None },
+    )
+}
+
+/// 使用指定压缩编码预处理待发送的明文 JSON 帧：
+/// - `codec != None` 且长度不小于 `COMPRESS_MIN_BYTES` 时仅压缩一次；若压缩后未缩小或触发高熵早退则回退原始明文。
+/// - `codec == None` 时跳过压缩（适用于 `UpdateSlice` 等高熵帧）。
+pub fn prepare_payload_with_codec(
+    plain: &str,
+    codec: WireCompression,
+) -> std::sync::Arc<PreparedPayload> {
     let raw_bytes = plain.as_bytes();
-    if compress && raw_bytes.len() >= COMPRESS_MIN_BYTES {
-        let mut compressed_buf = Vec::with_capacity(raw_bytes.len().min(65_536));
-        let ok = {
-            let mut enc = flate2::write::DeflateEncoder::new(
-                &mut compressed_buf,
-                flate2::Compression::fast(),
-            );
-            enc.write_all(raw_bytes).is_ok() && enc.finish().is_ok()
-        };
-        if ok && compressed_buf.len() < raw_bytes.len() {
-            return std::sync::Arc::new(PreparedPayload {
-                payload: compressed_buf,
-                compressed: true,
-                compact_bin: false,
-            });
+    if raw_bytes.len() >= COMPRESS_MIN_BYTES {
+        match codec {
+            WireCompression::None => {}
+            WireCompression::Deflate => {
+                let mut compressed_buf = Vec::with_capacity(raw_bytes.len().min(65_536));
+                let ok = {
+                    let mut enc = flate2::write::DeflateEncoder::new(
+                        &mut compressed_buf,
+                        flate2::Compression::fast(),
+                    );
+                    enc.write_all(raw_bytes).is_ok() && enc.finish().is_ok()
+                };
+                if ok && compressed_buf.len() < raw_bytes.len() {
+                    return std::sync::Arc::new(PreparedPayload {
+                        payload: compressed_buf,
+                        compression: WireCompression::Deflate,
+                        compact_bin: false,
+                    });
+                }
+            }
+            WireCompression::Lz4 => {
+                if let Some(compressed_buf) = crate::wire_lz4::try_compress_framed(raw_bytes) {
+                    return std::sync::Arc::new(PreparedPayload {
+                        payload: compressed_buf,
+                        compression: WireCompression::Lz4,
+                        compact_bin: false,
+                    });
+                }
+            }
         }
     }
     std::sync::Arc::new(PreparedPayload {
         payload: raw_bytes.to_vec(),
-        compressed: false,
+        compression: WireCompression::None,
         compact_bin: false,
     })
+}
+
+/// 预处理待发送的明文 JSON 帧：
+/// - `compress == true` 且长度不小于 `COMPRESS_MIN_BYTES` 时仅压缩一次（Deflate）；若压缩后反而变大则回退原始明文。
+/// - `compress == false` 时跳过 deflate（适用于 `UpdateSlice` 等高熵 Base64 帧）。
+pub fn prepare_payload(plain: &str, compress: bool) -> std::sync::Arc<PreparedPayload> {
+    prepare_payload_with_codec(
+        plain,
+        if compress { WireCompression::Deflate } else { WireCompression::None },
+    )
 }
 
 /// 一个会话的加解密状态
@@ -702,11 +786,16 @@ impl Session {
     }
 
     #[inline]
-    fn v3_flags(&self, compressed: bool, compact_bin: bool) -> u8 {
+    fn v3_flags(&self, compression: WireCompression, compact_bin: bool) -> u8 {
+        let comp_flag = match compression {
+            WireCompression::None => 0,
+            WireCompression::Deflate => V3_FLAG_COMPRESSED,
+            WireCompression::Lz4 => V3_FLAG_LZ4,
+        };
         V3_FLAG_MARKER
             | (if compact_bin { V3_FLAG_COMPACT_BIN } else { 0 })
             | ((self.send_dir & 0x03) << 1)
-            | u8::from(compressed)
+            | comp_flag
     }
 
     /// 检查本会话是否还能继续安全发送下一帧而不触发 nonce 计数器回绕
@@ -739,11 +828,20 @@ impl Session {
         next
     }
 
-    /// 使用预处理的共享负载加密一帧 v2 文本帧（与 `seal`/`open` 线缆格式 100% 兼容）
+    /// 使用预处理的共享负载加密一帧 v2 文本帧（与 `seal`/`open` 线缆格式 100% 兼容）。
+    /// 若传入 LZ4 预处理负载，自动安全转码为 v2 Deflate 帧避免发送 v2 端不可识别的压缩载荷。
     pub fn seal_prepared(&mut self, prepared: &PreparedPayload) -> String {
         debug_assert!(!prepared.compact_bin, "v2 text frame requires UTF-8 JSON payload");
+        if prepared.compression == WireCompression::Lz4 {
+            let plain = prepared
+                .decode_plain_bytes()
+                .expect("valid LZ4 prepared payload for v2 transcode");
+            let plain_str =
+                std::str::from_utf8(&plain).expect("v2 text frame requires UTF-8 JSON payload");
+            return self.seal_with_compression(plain_str, true);
+        }
         let ctr = self.next_send_ctr_v2();
-        let wire_dir = if prepared.compressed {
+        let wire_dir = if prepared.compression == WireCompression::Deflate {
             self.send_dir | DIR_COMPRESSED_FLAG
         } else {
             self.send_dir
@@ -760,11 +858,11 @@ impl Session {
 
     /// 使用预处理的共享负载封装一帧 v3 二进制帧并直接写入复用缓冲区 `out`（零二次分配、无 Base64 膨胀）。
     ///
-    /// 线缆格式：`[0x02][4B LE body_len][1B flags: bit0=compressed, bit3=compact_bin][8B LE counter][ciphertext][32B HMAC-SHA256]`。
+    /// 线缆格式：`[0x02][4B LE body_len][1B flags: bit0=deflate, bit3=compact_bin, bit4=lz4][8B LE counter][ciphertext][32B HMAC-SHA256]`。
     /// 其中 `HMAC-SHA256` 覆盖 `flags || counter || ciphertext`。
     pub fn seal_prepared_binary_into(&mut self, prepared: &PreparedPayload, out: &mut Vec<u8>) {
         let ctr = self.next_send_ctr_v3();
-        let flags = self.v3_flags(prepared.compressed, prepared.compact_bin);
+        let flags = self.v3_flags(prepared.compression, prepared.compact_bin);
         let body_len = 1 + 8 + prepared.payload.len() + 32;
         let body_len_u32 =
             u32::try_from(body_len).expect("v3 binary frame body length exceeds u32::MAX");
@@ -788,10 +886,10 @@ impl Session {
         out
     }
 
-    fn seal_bytes_v3_into(
+    fn seal_bytes_v3_with_codec_into(
         &mut self,
         raw_bytes: &[u8],
-        compress: bool,
+        codec: WireCompression,
         compact_bin: bool,
         out: &mut Vec<u8>,
     ) {
@@ -802,26 +900,42 @@ impl Session {
         out.extend_from_slice(&[BINARY_V3_MAGIC, 0, 0, 0, 0, 0]);
         out.extend_from_slice(&ctr.to_le_bytes());
         let ct_start = 14usize;
-        let compressed = if compress && raw_bytes.len() >= COMPRESS_MIN_BYTES {
-            let compressed_ok = {
-                let mut enc = flate2::write::DeflateEncoder::new(
-                    &mut *out,
-                    flate2::Compression::fast(),
-                );
-                enc.write_all(raw_bytes).is_ok() && enc.finish().is_ok()
-            };
-            if compressed_ok && out.len() - ct_start < raw_bytes.len() {
-                true
-            } else {
-                out.truncate(ct_start);
-                out.extend_from_slice(raw_bytes);
-                false
+        let actual_compression = if raw_bytes.len() >= COMPRESS_MIN_BYTES {
+            match codec {
+                WireCompression::None => {
+                    out.extend_from_slice(raw_bytes);
+                    WireCompression::None
+                }
+                WireCompression::Deflate => {
+                    let compressed_ok = {
+                        let mut enc = flate2::write::DeflateEncoder::new(
+                            &mut *out,
+                            flate2::Compression::fast(),
+                        );
+                        enc.write_all(raw_bytes).is_ok() && enc.finish().is_ok()
+                    };
+                    if compressed_ok && out.len() - ct_start < raw_bytes.len() {
+                        WireCompression::Deflate
+                    } else {
+                        out.truncate(ct_start);
+                        out.extend_from_slice(raw_bytes);
+                        WireCompression::None
+                    }
+                }
+                WireCompression::Lz4 => {
+                    if crate::wire_lz4::try_compress_framed_into(raw_bytes, out) {
+                        WireCompression::Lz4
+                    } else {
+                        out.extend_from_slice(raw_bytes);
+                        WireCompression::None
+                    }
+                }
             }
         } else {
             out.extend_from_slice(raw_bytes);
-            false
+            WireCompression::None
         };
-        let flags = self.v3_flags(compressed, compact_bin);
+        let flags = self.v3_flags(actual_compression, compact_bin);
         let body_len = (out.len() - 5) + 32;
         let body_len_u32 =
             u32::try_from(body_len).expect("v3 binary frame body length exceeds u32::MAX");
@@ -832,14 +946,44 @@ impl Session {
         out.extend_from_slice(&tag);
     }
 
-    /// 加密一帧明文 JSON 为 v3 二进制帧并直接写入复用缓冲区 `out`
-    pub fn seal_binary_into(&mut self, plain: &str, compress: bool, out: &mut Vec<u8>) {
-        self.seal_bytes_v3_into(plain.as_bytes(), compress, false, out);
+    /// 使用指定压缩算法加密一帧明文 JSON 为 v3 二进制帧并直接写入复用缓冲区 `out`
+    pub fn seal_binary_with_codec_into(
+        &mut self,
+        plain: &str,
+        codec: WireCompression,
+        out: &mut Vec<u8>,
+    ) {
+        self.seal_bytes_v3_with_codec_into(plain.as_bytes(), codec, false, out);
     }
 
-    /// 加密一帧紧凑二进制内层载荷为 v3 二进制帧并直接写入复用缓冲区 `out`
+    /// 使用指定压缩算法加密一帧紧凑二进制内层载荷为 v3 二进制帧并直接写入复用缓冲区 `out`
+    pub fn seal_compact_binary_with_codec_into(
+        &mut self,
+        raw_bytes: &[u8],
+        codec: WireCompression,
+        out: &mut Vec<u8>,
+    ) {
+        self.seal_bytes_v3_with_codec_into(raw_bytes, codec, true, out);
+    }
+
+    /// 加密一帧明文 JSON 为 v3 二进制帧并直接写入复用缓冲区 `out`（`compress == true` 时使用 Deflate）
+    pub fn seal_binary_into(&mut self, plain: &str, compress: bool, out: &mut Vec<u8>) {
+        self.seal_bytes_v3_with_codec_into(
+            plain.as_bytes(),
+            if compress { WireCompression::Deflate } else { WireCompression::None },
+            false,
+            out,
+        );
+    }
+
+    /// 加密一帧紧凑二进制内层载荷为 v3 二进制帧并直接写入复用缓冲区 `out`（`compress == true` 时使用 Deflate）
     pub fn seal_compact_binary_into(&mut self, raw_bytes: &[u8], compress: bool, out: &mut Vec<u8>) {
-        self.seal_bytes_v3_into(raw_bytes, compress, true, out);
+        self.seal_bytes_v3_with_codec_into(
+            raw_bytes,
+            if compress { WireCompression::Deflate } else { WireCompression::None },
+            true,
+            out,
+        );
     }
 
     /// 加密一帧为完整 v3 二进制帧（默认启用 deflate 自适应压缩）
@@ -933,7 +1077,7 @@ impl Session {
         }
     }
 
-    fn verify_binary_body(&self, body: &[u8]) -> Option<(u8, u64, bool, usize)> {
+    fn verify_binary_body(&self, body: &[u8]) -> Option<(u8, u64, WireCompression, usize)> {
         if body.len() < BINARY_V3_MIN_BODY_LEN {
             return None;
         }
@@ -941,11 +1085,22 @@ impl Session {
         if (flags & V3_FLAG_MARKER) == 0 || (flags & !V3_FLAG_ALLOWED_MASK) != 0 {
             return None;
         }
+        let is_deflate = (flags & V3_FLAG_COMPRESSED) != 0;
+        let is_lz4 = (flags & V3_FLAG_LZ4) != 0;
+        if is_deflate && is_lz4 {
+            return None;
+        }
+        let compression = if is_lz4 {
+            WireCompression::Lz4
+        } else if is_deflate {
+            WireCompression::Deflate
+        } else {
+            WireCompression::None
+        };
         let dir = (flags & V3_FLAG_DIR_MASK) >> 1;
         if dir != self.recv_dir {
             return None;
         }
-        let compressed = (flags & V3_FLAG_COMPRESSED) != 0;
         let ctr = u64::from_le_bytes(body[1..9].try_into().ok()?);
         let mac_offset = body.len() - 32;
         let expect = self.mac_tag(&body[..mac_offset]);
@@ -960,30 +1115,23 @@ impl Session {
         if ctr <= self.recv_ctr {
             return None;
         }
-        Some((flags, ctr, compressed, mac_offset))
+        Some((flags, ctr, compression, mac_offset))
     }
 
     /// 解密并验签 v3 二进制帧体（不含 5 字节 `[0x02][4B len]` 外层头，即 `[flags][8B ctr][ciphertext][32B HMAC]`）。
     pub fn open_binary(&mut self, body: &[u8]) -> Option<String> {
-        let (flags, ctr, compressed, mac_offset) = self.verify_binary_body(body)?;
+        let (flags, ctr, compression, mac_offset) = self.verify_binary_body(body)?;
         if (flags & V3_FLAG_COMPACT_BIN) != 0 {
             return None;
         }
         self.recv_ctr = ctr;
         let mut plain = body[9..mac_offset].to_vec();
         apply_keystream(&self.enc, 1, &Self::nonce_v3(flags, ctr), &mut plain);
-        if compressed {
-            let mut dec = flate2::read::DeflateDecoder::new(plain.as_slice())
-                .take(MAX_DECOMPRESSED_BYTES + 1);
-            let mut out = Vec::with_capacity(plain.len().saturating_mul(4).min(4 * 1024 * 1024));
-            dec.read_to_end(&mut out).ok()?;
-            if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
-                return None;
-            }
-            String::from_utf8(out).ok()
-        } else {
-            String::from_utf8(plain).ok()
-        }
+        let raw = match compression {
+            WireCompression::None => plain,
+            codec => decompress_payload_bytes(&plain, codec)?,
+        };
+        String::from_utf8(raw).ok()
     }
 
     /// 零拷贝原地解密并验签已拥有缓冲区的 v3 二进制帧体（避免密文二次复制）。
@@ -996,24 +1144,17 @@ impl Session {
 
     /// 零拷贝原地解密并验签 v3 二进制帧体，自动按 `V3_FLAG_COMPACT_BIN` 区分紧凑二进制内层帧与 UTF-8 JSON 帧。
     pub fn open_binary_frame_owned(&mut self, mut body: Vec<u8>) -> Option<DecodedWireFrame> {
-        let (flags, ctr, compressed, mac_offset) = self.verify_binary_body(&body)?;
+        let (flags, ctr, compression, mac_offset) = self.verify_binary_body(&body)?;
         let compact_bin = (flags & V3_FLAG_COMPACT_BIN) != 0;
         self.recv_ctr = ctr;
         apply_keystream(&self.enc, 1, &Self::nonce_v3(flags, ctr), &mut body[9..mac_offset]);
-        let raw = if compressed {
-            let mut dec = flate2::read::DeflateDecoder::new(&body[9..mac_offset])
-                .take(MAX_DECOMPRESSED_BYTES + 1);
-            let mut out =
-                Vec::with_capacity((mac_offset - 9).saturating_mul(4).min(4 * 1024 * 1024));
-            dec.read_to_end(&mut out).ok()?;
-            if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
-                return None;
+        let raw = match compression {
+            WireCompression::None => {
+                body.truncate(mac_offset);
+                body.drain(..9);
+                body
             }
-            out
-        } else {
-            body.truncate(mac_offset);
-            body.drain(..9);
-            body
+            codec => decompress_payload_bytes(&body[9..mac_offset], codec)?,
         };
         if compact_bin {
             Some(DecodedWireFrame::Compact(raw))
@@ -1422,5 +1563,141 @@ mod tests {
             Some(DecodedWireFrame::Compact(got)) => assert_eq!(got, raw_big),
             other => panic!("expected decompressed Compact frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wire_v3_lz4_flag_roundtrip_tamper_replay_and_dual_flag_rejection() {
+        let room = RoomKey::derive_with_iters("lz4-wire-pw", b"lz4-room-salt", 8);
+        let mut host = Session::host_side(&room, b"conn-lz4");
+        let mut client = Session::client_side(&room, b"conn-lz4");
+
+        // 1. Repetitive JSON payload with WireCompression::Lz4 sets V3_FLAG_LZ4 (and NOT V3_FLAG_COMPRESSED).
+        let mut big = String::from("{\"t\":\"Ops\",\"ops\":[");
+        for i in 0..320 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(&format!(
+                "{{\"sheet\":0,\"row\":{i},\"col\":1,\"value\":{{\"Number\":{i}.5}},\"formula\":null,\"ts\":{},\"site\":1}}",
+                100 + i
+            ));
+        }
+        big.push_str("]}");
+
+        let prep_lz4 = prepare_payload_with_codec(&big, WireCompression::Lz4);
+        assert_eq!(prep_lz4.compression(), WireCompression::Lz4);
+        assert!(prep_lz4.is_compressed());
+        assert!(!prep_lz4.is_compact_bin());
+        assert_eq!(prep_lz4.decode_plain_bytes().as_deref(), Some(big.as_bytes()));
+        assert!(prep_lz4.decode_compact_bytes().is_none());
+
+        let mut frame_prep = Vec::new();
+        host.seal_prepared_binary_into(&prep_lz4, &mut frame_prep);
+        assert_eq!(frame_prep[0], BINARY_V3_MAGIC);
+        assert_ne!(frame_prep[5] & V3_FLAG_LZ4, 0);
+        assert_eq!(frame_prep[5] & V3_FLAG_COMPRESSED, 0);
+        assert_eq!(frame_prep[5] & V3_FLAG_COMPACT_BIN, 0);
+
+        // Byte-identical wire output between seal_binary_with_codec_into and seal_prepared_binary_into.
+        let mut h_a = Session::host_side(&room, b"same-lz4");
+        let mut h_b = Session::host_side(&room, b"same-lz4");
+        let mut b_a = Vec::new();
+        let mut b_b = Vec::new();
+        h_a.seal_binary_with_codec_into(&big, WireCompression::Lz4, &mut b_a);
+        h_b.seal_prepared_binary_into(&prep_lz4, &mut b_b);
+        assert_eq!(b_a, b_b);
+
+        // Tamper on flags, counter, ciphertext, HMAC must all be rejected without advancing recv_ctr.
+        let body = &frame_prep[5..];
+        for &idx in &[0usize, 1, 8, 9, body.len() / 2, body.len() - 1] {
+            let mut bad = body.to_vec();
+            bad[idx] ^= 0x01;
+            assert!(client.open_binary(&bad).is_none(), "tampered byte {idx} must fail");
+        }
+        assert_eq!(client.open_binary(body).as_deref(), Some(big.as_str()));
+        // Replay rejected.
+        assert!(client.open_binary(body).is_none(), "LZ4 replay must be rejected");
+
+        // 2. Compact binary payload with WireCompression::Lz4 roundtrips cleanly via open_binary_frame_owned.
+        let mut compact_raw = Vec::with_capacity(4096);
+        for i in 0..512u32 {
+            compact_raw.extend_from_slice(&i.to_le_bytes());
+            compact_raw.extend_from_slice(&7u32.to_le_bytes());
+        }
+        let prep_compact = prepare_compact_payload_with_codec(compact_raw.clone(), WireCompression::Lz4);
+        assert_eq!(prep_compact.compression(), WireCompression::Lz4);
+        assert!(prep_compact.is_compact_bin());
+        assert_eq!(prep_compact.decode_compact_bytes().as_deref(), Some(compact_raw.as_slice()));
+
+        let mut frame_compact = Vec::new();
+        host.seal_prepared_binary_into(&prep_compact, &mut frame_compact);
+        assert_ne!(frame_compact[5] & V3_FLAG_LZ4, 0);
+        assert_ne!(frame_compact[5] & V3_FLAG_COMPACT_BIN, 0);
+        assert_eq!(frame_compact[5] & V3_FLAG_COMPRESSED, 0);
+        assert_eq!(
+            client.open_binary_frame_owned(frame_compact[5..].to_vec()),
+            Some(DecodedWireFrame::Compact(compact_raw.clone()))
+        );
+
+        let mut direct_compact = Vec::new();
+        host.seal_compact_binary_with_codec_into(&compact_raw, WireCompression::Lz4, &mut direct_compact);
+        assert_eq!(
+            client.open_binary_frame_owned(direct_compact[5..].to_vec()),
+            Some(DecodedWireFrame::Compact(compact_raw))
+        );
+
+        // 3. Defense-in-depth v2 transcode: seal_prepared on an LZ4 JSON PreparedPayload still opens on v2 client.
+        let mut h_v2 = Session::host_side(&room, b"v2-transcode");
+        let mut c_v2 = Session::client_side(&room, b"v2-transcode");
+        let v2_line = h_v2.seal_prepared(&prep_lz4);
+        assert_eq!(c_v2.open(&v2_line).as_deref(), Some(big.as_str()));
+
+        // 4. Small (< 512B) and high-entropy (>= 32 KiB) payloads fall back to WireCompression::None.
+        let small_prep = prepare_payload_with_codec("{\"t\":\"Bye\",\"site\":1}", WireCompression::Lz4);
+        assert_eq!(small_prep.compression(), WireCompression::None);
+        assert!(!small_prep.is_compressed());
+        let mut seed = 0x1122_3344_5566_7788u64;
+        let noisy: Vec<u8> = (0..40 * 1024)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 16) as u8
+            })
+            .collect();
+        let noisy_prep = prepare_compact_payload_with_codec(noisy.clone(), WireCompression::Lz4);
+        assert_eq!(noisy_prep.compression(), WireCompression::None);
+        assert_eq!(noisy_prep.decode_compact_bytes().as_deref(), Some(noisy.as_slice()));
+
+        // 5. Dual-flag rejection (V3_FLAG_COMPRESSED | V3_FLAG_LZ4 BOTH set), even with a VALID HMAC!
+        let dual_flags = V3_FLAG_MARKER | ((host.send_dir & 0x03) << 1) | V3_FLAG_COMPRESSED | V3_FLAG_LZ4;
+        let forged_ctr = host.send_ctr + 1;
+        let mut forged_body = Vec::new();
+        forged_body.push(dual_flags);
+        forged_body.extend_from_slice(&forged_ctr.to_le_bytes());
+        let ct_start = forged_body.len();
+        forged_body.extend_from_slice(b"{\"t\":\"Bye\",\"site\":1}");
+        apply_keystream(
+            &host.enc,
+            1,
+            &Session::nonce_v3(dual_flags, forged_ctr),
+            &mut forged_body[ct_start..],
+        );
+        let forged_tag = host.mac_tag(&forged_body);
+        forged_body.extend_from_slice(&forged_tag);
+        assert!(
+            client.open_binary(&forged_body).is_none(),
+            "dual-flag (Deflate+LZ4) frame with valid HMAC must be rejected by open_binary"
+        );
+        assert!(
+            client.open_binary_frame_owned(forged_body).is_none(),
+            "dual-flag (Deflate+LZ4) frame with valid HMAC must be rejected by open_binary_frame_owned"
+        );
+        // Rejecting the forged frame must NOT have advanced client.recv_ctr: next valid frame succeeds.
+        let valid_after = host.seal_binary("{\"t\":\"Bye\",\"site\":1}");
+        assert_eq!(
+            client.open_binary(&valid_after[5..]).as_deref(),
+            Some("{\"t\":\"Bye\",\"site\":1}")
+        );
     }
 }
