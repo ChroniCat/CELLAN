@@ -6333,6 +6333,11 @@ impl SharedFormulaSlab {
     }
 
     #[inline]
+    pub(crate) fn materialized_formula_cache(&self) -> Option<&[OnceLock<Arc<str>>]> {
+        self.formula_cache.get().map(Box::as_ref)
+    }
+
+    #[inline]
     pub(crate) fn run_index_for(&self, ro: usize) -> Option<usize> {
         let w = ro / 64;
         let bit = 1u64 << (ro % 64);

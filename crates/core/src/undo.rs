@@ -514,14 +514,271 @@ pub(crate) fn cell_heap_bytes(cell: &Cell) -> usize {
     }
 }
 
-/// Pointer-deduplicated heap-byte accumulator for shared `Arc<str>` formulas and `CellText`
-/// strings inside an undo entry, preventing `N×` / `2×` overbilling on repeated or unchanged
-/// shared strings and deduplicating `DictText` slabs by unique dictionary entries.
+/// Shared sink abstraction so `ArcHeapCounter` and `LocalArcSet` share identical
+/// zero-materialization `ColSlab` / `ValueSlab` / `MixedSlab` / `SharedFormulaSlab` accounting.
+trait ArcSink {
+    fn add_ptr_len(&mut self, ptr: usize, len: usize);
+
+    #[inline]
+    fn add_arc_impl(&mut self, s: &std::sync::Arc<str>) {
+        let len = s.len();
+        if len == 0 {
+            return;
+        }
+        self.add_ptr_len(std::sync::Arc::as_ptr(s) as *const u8 as usize, len);
+    }
+
+    #[inline]
+    fn add_text_impl(&mut self, text: &crate::model::CellText) {
+        self.add_arc_impl(text);
+        if let Some(units) = text.unpaired_units()
+            && !units.is_empty()
+        {
+            self.add_ptr_len(units.as_ptr() as usize, std::mem::size_of_val(units));
+        }
+    }
+
+    #[inline]
+    fn add_value_impl(&mut self, value: &crate::model::Value) {
+        if let crate::model::Value::Text(text) = value {
+            self.add_text_impl(text);
+        }
+    }
+
+    #[inline]
+    fn add_cell_impl(&mut self, cell: &Cell) {
+        if let Some(ref f) = cell.formula {
+            self.add_arc_impl(f);
+        }
+        self.add_value_impl(&cell.value);
+    }
+
+    #[inline]
+    fn add_template_impl(&mut self, tpl: &std::sync::Arc<crate::refs::SharedFormulaTemplate>) {
+        let ptr = std::sync::Arc::as_ptr(tpl) as usize;
+        self.add_ptr_len(ptr, tpl.payload_bytes());
+    }
+
+    fn add_value_slab_impl(&mut self, vs: &crate::store::ValueSlab) {
+        match &vs.repr {
+            crate::store::ValueSlabRepr::Dict { dict, .. } => {
+                for v in dict.iter().skip(1) {
+                    self.add_value_impl(v);
+                }
+            }
+            crate::store::ValueSlabRepr::NumericWithExceptions(ex) => {
+                for (_, v) in &ex.exceptions {
+                    self.add_value_impl(v);
+                }
+            }
+            crate::store::ValueSlabRepr::Sparse(vals)
+            | crate::store::ValueSlabRepr::Dense(vals) => {
+                for v in vals {
+                    self.add_value_impl(v);
+                }
+            }
+        }
+    }
+
+    fn add_value_slab_masked_impl(&mut self, vs: &crate::store::ValueSlab, mask: &[u64; 4]) {
+        match &vs.repr {
+            crate::store::ValueSlabRepr::Dict { codes, dict } => {
+                let mut used = [0u64; 4];
+                for w in 0..4usize {
+                    let mut bits = mask[w] & vs.present[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let ro = w * 64 + tz;
+                        if let Some(&code) = codes.get(ro)
+                            && code != 0
+                        {
+                            used[(code as usize) / 64] |= 1u64 << ((code as usize) % 64);
+                        }
+                    }
+                }
+                for w in 0..4usize {
+                    let mut bits = used[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if let Some(v) = dict.get(w * 64 + tz) {
+                            self.add_value_impl(v);
+                        }
+                    }
+                }
+            }
+            crate::store::ValueSlabRepr::NumericWithExceptions(ex) => {
+                for &(ro, ref v) in &ex.exceptions {
+                    let r = ro as usize;
+                    if (mask[r / 64] & (1u64 << (r % 64))) != 0 {
+                        self.add_value_impl(v);
+                    }
+                }
+            }
+            crate::store::ValueSlabRepr::Sparse(_) => {
+                for w in 0..4usize {
+                    let mut bits = mask[w] & vs.present[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if let Some(crate::store::CellView::Value(v)) = vs.get_view(w * 64 + tz) {
+                            self.add_value_impl(v);
+                        }
+                    }
+                }
+            }
+            crate::store::ValueSlabRepr::Dense(vals) => {
+                for w in 0..4usize {
+                    let mut bits = mask[w] & vs.present[w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if let Some(v) = vals.get(w * 64 + tz) {
+                            self.add_value_impl(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_shared_slab_impl(&mut self, sh: &crate::store::SharedFormulaSlab) {
+        for run in &sh.runs {
+            self.add_template_impl(&run.template);
+        }
+        if let crate::store::SharedCachedValues::Values(vs) = &sh.values {
+            self.add_value_slab_impl(vs);
+        }
+        for (_, cell) in &sh.overrides {
+            self.add_cell_impl(cell);
+        }
+        if let Some(cache) = sh.materialized_formula_cache() {
+            for slot in cache {
+                if let Some(arc) = slot.get() {
+                    self.add_arc_impl(arc);
+                }
+            }
+        }
+    }
+
+    fn add_shared_slab_masked_impl(
+        &mut self,
+        sh: &crate::store::SharedFormulaSlab,
+        mask: &[u64; 4],
+    ) {
+        for run in &sh.runs {
+            if (0..4).any(|w| (run.mask[w] & mask[w]) != 0) {
+                self.add_template_impl(&run.template);
+            }
+        }
+        if let crate::store::SharedCachedValues::Values(vs) = &sh.values {
+            self.add_value_slab_masked_impl(vs, mask);
+        }
+        for &(ro, ref cell) in &sh.overrides {
+            let r = ro as usize;
+            if (mask[r / 64] & (1u64 << (r % 64))) != 0 {
+                self.add_cell_impl(cell);
+            }
+        }
+        if let Some(cache) = sh.materialized_formula_cache() {
+            for w in 0..4usize {
+                let mut bits = mask[w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if let Some(arc) = cache.get(w * 64 + tz).and_then(|s| s.get()) {
+                        self.add_arc_impl(arc);
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_slab_impl(&mut self, slab: &crate::store::ColSlab) {
+        match slab {
+            crate::store::ColSlab::Numbers(_) => {}
+            crate::store::ColSlab::Values(vs) => self.add_value_slab_impl(vs),
+            crate::store::ColSlab::Mixed(ms) => match &ms.repr {
+                crate::store::MixedSlabRepr::Sparse(cells)
+                | crate::store::MixedSlabRepr::Dense(cells) => {
+                    for c in cells {
+                        self.add_cell_impl(c);
+                    }
+                }
+                crate::store::MixedSlabRepr::NumericWithExceptions(ex) => {
+                    for (_, c) in &ex.exceptions {
+                        self.add_cell_impl(c);
+                    }
+                }
+                crate::store::MixedSlabRepr::Shared(sh) => self.add_shared_slab_impl(sh),
+            },
+        }
+    }
+
+    fn add_slab_masked_impl(&mut self, slab: &crate::store::ColSlab, mask: &[u64; 4]) {
+        match slab {
+            crate::store::ColSlab::Numbers(_) => {}
+            crate::store::ColSlab::Values(vs) => self.add_value_slab_masked_impl(vs, mask),
+            crate::store::ColSlab::Mixed(ms) => match &ms.repr {
+                crate::store::MixedSlabRepr::Sparse(_) => {
+                    for w in 0..4usize {
+                        let mut bits = mask[w] & ms.present[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if let Some(crate::store::CellView::Cell(c)) = ms.get_view(w * 64 + tz)
+                            {
+                                self.add_cell_impl(c);
+                            }
+                        }
+                    }
+                }
+                crate::store::MixedSlabRepr::Dense(cells) => {
+                    for w in 0..4usize {
+                        let mut bits = mask[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if let Some(c) = cells.get(w * 64 + tz) {
+                                self.add_cell_impl(c);
+                            }
+                        }
+                    }
+                }
+                crate::store::MixedSlabRepr::NumericWithExceptions(ex) => {
+                    for &(ro, ref c) in &ex.exceptions {
+                        let r = ro as usize;
+                        if (mask[r / 64] & (1u64 << (r % 64))) != 0 {
+                            self.add_cell_impl(c);
+                        }
+                    }
+                }
+                crate::store::MixedSlabRepr::Shared(sh) => {
+                    self.add_shared_slab_masked_impl(sh, mask)
+                }
+            },
+        }
+    }
+}
+
+/// Pointer-deduplicated heap-byte accumulator for shared `Arc<str>` formulas,
+/// `Arc<SharedFormulaTemplate>` templates, and `CellText` strings inside an undo entry,
+/// preventing `N×` / `2×` overbilling on repeated or unchanged shared strings,
+/// deduplicating `DictText` slabs by unique dictionary entries, and accounting
+/// `SharedFormulaSlab` with zero `formula_cache` materialization.
 #[derive(Default)]
 pub(crate) struct ArcHeapCounter {
     seen: crate::sort_filter::FxHashSet<usize>,
     last_ptr: usize,
     bytes: usize,
+}
+
+impl ArcSink for ArcHeapCounter {
+    #[inline]
+    fn add_ptr_len(&mut self, ptr: usize, len: usize) {
+        ArcHeapCounter::add_ptr_len(self, ptr, len);
+    }
 }
 
 impl ArcHeapCounter {
@@ -543,37 +800,22 @@ impl ArcHeapCounter {
 
     #[inline]
     pub(crate) fn add_arc(&mut self, s: &std::sync::Arc<str>) {
-        let len = s.len();
-        if len == 0 {
-            return;
-        }
-        let ptr = std::sync::Arc::as_ptr(s) as *const u8 as usize;
-        self.add_ptr_len(ptr, len);
+        self.add_arc_impl(s);
     }
 
     #[inline]
     pub(crate) fn add_text(&mut self, text: &crate::model::CellText) {
-        self.add_arc(text);
-        if let Some(units) = text.unpaired_units()
-            && !units.is_empty()
-        {
-            self.add_ptr_len(units.as_ptr() as usize, std::mem::size_of_val(units));
-        }
+        self.add_text_impl(text);
     }
 
     #[inline]
     pub(crate) fn add_value(&mut self, value: &crate::model::Value) {
-        if let crate::model::Value::Text(text) = value {
-            self.add_text(text);
-        }
+        self.add_value_impl(value);
     }
 
     #[inline]
     pub(crate) fn add_cell(&mut self, cell: &Cell) {
-        if let Some(ref f) = cell.formula {
-            self.add_arc(f);
-        }
-        self.add_value(&cell.value);
+        self.add_cell_impl(cell);
     }
 
     #[inline]
@@ -604,96 +846,20 @@ impl ArcHeapCounter {
         }
     }
 
-    #[inline]
-    fn add_view(&mut self, view: crate::store::CellView<'_>) {
-        if let Some(f) = view.formula_arc() {
-            self.add_arc(f);
-        }
-        self.add_value(view.value().as_ref());
-    }
-
-    /// Account unique heap strings in a single `ColSlab` (O(1) skip for `Numbers`,
-    /// O(unique dict entries) for `DictText`, masked occupancy scan otherwise).
+    /// Account unique heap strings/templates in a single `ColSlab` (O(1) skip for `Numbers`,
+    /// O(unique dict entries) for `DictText`, O(exceptions) for `NumericWithExceptions`,
+    /// and zero-materialization template-deduped accounting for `SharedFormulaSlab`).
     fn add_slab(&mut self, slab: &crate::store::ColSlab) {
-        match slab {
-            crate::store::ColSlab::Numbers(_) => {}
-            crate::store::ColSlab::Values(vs) => {
-                if let Some((_, dict)) = vs.dict_text() {
-                    for v in &dict[1..] {
-                        self.add_value(v);
-                    }
-                } else {
-                    vs.for_each_occupied(|_, v| self.add_value(v));
-                }
-            }
-            _ => {
-                let mask = slab.row_mask();
-                self.add_slab_masked(slab, &mask);
-            }
-        }
+        self.add_slab_impl(slab);
     }
 
-    /// Account unique heap strings for rows selected by `mask` in `slab`.
+    /// Account unique heap strings/templates for rows selected by `mask` in `slab`
+    /// without materializing `SharedFormulaSlab::formula_cache` or `dense_cache`.
     fn add_slab_masked(&mut self, slab: &crate::store::ColSlab, mask: &[u64; 4]) {
-        match slab {
-            crate::store::ColSlab::Numbers(_) => {}
-            crate::store::ColSlab::Values(vs) => {
-                if let Some((codes, dict)) = vs.dict_text() {
-                    let mut used = [0u64; 4];
-                    for w in 0..4usize {
-                        let mut bits = mask[w];
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            let ro = w * 64 + tz;
-                            if let Some(&code) = codes.get(ro)
-                                && code != 0
-                            {
-                                used[(code as usize) / 64] |= 1u64 << ((code as usize) % 64);
-                            }
-                        }
-                    }
-                    for w in 0..4usize {
-                        let mut bits = used[w];
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            if let Some(v) = dict.get(w * 64 + tz) {
-                                self.add_value(v);
-                            }
-                        }
-                    }
-                } else {
-                    for w in 0..4usize {
-                        let mut bits = mask[w];
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros();
-                            bits &= bits - 1;
-                            let ro = (w as u32) * 64 + tz;
-                            if let Some(view) = slab.get_view(ro) {
-                                self.add_view(view);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                for w in 0..4usize {
-                    let mut bits = mask[w];
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros();
-                        bits &= bits - 1;
-                        let ro = (w as u32) * 64 + tz;
-                        if let Some(view) = slab.get_view(ro) {
-                            self.add_view(view);
-                        }
-                    }
-                }
-            }
-        }
+        self.add_slab_masked_impl(slab, mask);
     }
 
-    /// Account unique heap strings across changed cells in `before` and `after` stores.
+    /// Account unique heap strings/templates across changed cells in `before` and `after` stores.
     fn add_store_diff(
         &mut self,
         before: &crate::store::Store,
@@ -727,6 +893,13 @@ struct LocalArcSet {
     entries: Vec<(usize, usize)>,
 }
 
+impl ArcSink for LocalArcSet {
+    #[inline]
+    fn add_ptr_len(&mut self, ptr: usize, len: usize) {
+        LocalArcSet::add_ptr_len(self, ptr, len);
+    }
+}
+
 impl LocalArcSet {
     #[inline]
     fn add_ptr_len(&mut self, ptr: usize, len: usize) {
@@ -739,62 +912,8 @@ impl LocalArcSet {
         }
     }
 
-    #[inline]
-    fn add_arc(&mut self, s: &std::sync::Arc<str>) {
-        let len = s.len();
-        if len == 0 {
-            return;
-        }
-        self.add_ptr_len(std::sync::Arc::as_ptr(s) as *const u8 as usize, len);
-    }
-
-    #[inline]
-    fn add_text(&mut self, text: &crate::model::CellText) {
-        self.add_arc(text);
-        if let Some(units) = text.unpaired_units()
-            && !units.is_empty()
-        {
-            self.add_ptr_len(units.as_ptr() as usize, std::mem::size_of_val(units));
-        }
-    }
-
-    #[inline]
-    fn add_value(&mut self, value: &crate::model::Value) {
-        if let crate::model::Value::Text(text) = value {
-            self.add_text(text);
-        }
-    }
-
     fn add_slab(&mut self, slab: &crate::store::ColSlab) {
-        match slab {
-            crate::store::ColSlab::Numbers(_) => {}
-            crate::store::ColSlab::Values(vs) => {
-                if let Some((_, dict)) = vs.dict_text() {
-                    for v in &dict[1..] {
-                        self.add_value(v);
-                    }
-                } else {
-                    vs.for_each_occupied(|_, v| self.add_value(v));
-                }
-            }
-            _ => {
-                let mask = slab.row_mask();
-                for w in 0..4usize {
-                    let mut bits = mask[w];
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros();
-                        bits &= bits - 1;
-                        let ro = (w as u32) * 64 + tz;
-                        if let Some(view) = slab.get_view(ro) {
-                            if let Some(f) = view.formula_arc() {
-                                self.add_arc(f);
-                            }
-                            self.add_value(view.value().as_ref());
-                        }
-                    }
-                }
-            }
-        }
+        self.add_slab_impl(slab);
     }
 }
 
@@ -12299,6 +12418,113 @@ mod array_edit_tests {
         assert!(undo.redo(&mut wb.sheets, |_, _, _, _| true).is_some());
         assert_eq!(wb.sheet(0).row_styles.get(&0), Some(&italic));
         assert_eq!(wb.sheet(0).row_styles.get(&499_999), Some(&bold));
+    }
+
+    #[test]
+    fn arc_heap_counter_shared_formula_slab_zero_materialization_and_single_template_billing() {
+        let mut wb = Workbook::new_blank();
+        let tpl = std::sync::Arc::new(crate::refs::SharedFormulaTemplate::compile("A1*2+B1"));
+        let shared_text = crate::model::CellText::from("repeated-cached-text-payload-".repeat(32));
+        let override_text = crate::model::CellText::from("single-override-value-payload");
+        let override_formula: std::sync::Arc<str> = std::sync::Arc::from("=SUM($A$1:$A$10)");
+        let rows = 2_048u32; // 8 pages of 256 rows each
+
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..rows {
+                sh.set_loaded_shared_formula(
+                    r,
+                    1,
+                    Value::Number(f64::from(r) * 2.0),
+                    std::sync::Arc::clone(&tpl),
+                    r as i32,
+                    0,
+                );
+                sh.set_loaded_shared_formula(
+                    r,
+                    2,
+                    Value::Text(shared_text.clone()),
+                    std::sync::Arc::clone(&tpl),
+                    r as i32,
+                    0,
+                );
+            }
+            sh.set(
+                10,
+                1,
+                Cell {
+                    value: Value::Text(override_text.clone()),
+                    formula: Some(std::sync::Arc::clone(&override_formula)),
+                },
+            );
+        }
+
+        let assert_no_materialized_shared = |sheet: &Sheet, context: &str| {
+            let mut saw_shared = false;
+            for (_, page) in sheet.cells().iter_pages() {
+                for (_, slab) in page.cols.iter_entries() {
+                    if let crate::store::ColSlab::Mixed(ms) = slab.as_ref()
+                        && let crate::store::MixedSlabRepr::Shared(sh) = &ms.repr
+                    {
+                        saw_shared = true;
+                        assert!(
+                            !sh.has_materialized_formulas(),
+                            "{context}: SharedFormulaSlab::formula_cache must stay unmaterialized"
+                        );
+                    }
+                }
+            }
+            assert!(saw_shared, "{context}: expected SharedFormulaSlab pages");
+        };
+        assert_no_materialized_shared(wb.sheet(0), "initial load");
+
+        // 1) Direct ArcHeapCounter & LocalArcSet accounting across all 16 Shared slabs (4,096 rows):
+        //    must bill `tpl` ONCE, `shared_text` ONCE, and `override` ONCE with zero materialization.
+        let expected_bytes =
+            tpl.payload_bytes() + shared_text.len() + override_text.len() + override_formula.len();
+        let mut arcs = ArcHeapCounter::default();
+        let mut local = LocalArcSet::default();
+        for (_, page) in wb.sheet(0).cells().iter_pages() {
+            for (_, slab) in page.cols.iter_entries() {
+                arcs.add_slab(slab);
+                local.add_slab(slab);
+            }
+        }
+        let mut merged_local = ArcHeapCounter::default();
+        for (ptr, len) in local.entries {
+            merged_local.add_ptr_len(ptr, len);
+        }
+        assert_eq!(arcs.bytes(), expected_bytes);
+        assert_eq!(merged_local.bytes(), expected_bytes);
+        assert_no_materialized_shared(wb.sheet(0), "after ArcHeapCounter + LocalArcSet");
+
+        // 2) Full CowBatchAction diff over all 2,048 shared-formula rows (clearing col 1):
+        //    must stay zero-materialization on `before` and bill `tpl` once, not 2,048×.
+        let before = wb.sheet(0).clone();
+        for r in 0..rows {
+            wb.sheet_mut(0).set(r, 1, Cell::default());
+        }
+        let prepared =
+            PreparedCowBatch::from_sheets("清除", 0, &before, wb.sheet(0), (0, 0, 1), 0)
+                .expect("clearing 2048 shared rows");
+        assert_no_materialized_shared(&before, "after CowBatchAction::from_sheets_with");
+        assert!(
+            prepared.payload_bytes() < 64 * 1024,
+            "clearing 2,048 shared rows must not bill 2,048× rendered formulas (got {} bytes)",
+            prepared.payload_bytes()
+        );
+
+        let mut undo = UndoStack::new();
+        undo.push_prepared_cow_batch(prepared);
+        assert!(undo.undo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert_no_materialized_shared(wb.sheet(0), "after undo restore");
+        assert!(
+            wb.sheet(0)
+                .formula_ref_of(1_000, 1)
+                .is_some_and(|fr| fr.matches_str("=A1001*2+B1001"))
+        );
+        assert!(undo.redo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert!(!wb.sheet(0).contains(1_000, 1));
     }
 
     #[test]
