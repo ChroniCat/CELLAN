@@ -1075,6 +1075,38 @@ impl SheetApp {
         std::thread::spawn(move || drop((update.result, update.before, update.keys)));
     }
 
+    fn handle_png_export_result(
+        &mut self,
+        target_doc_uid: u64,
+        res: Result<(PathBuf, u32), String>,
+    ) {
+        let en = crate::i18n::is_en();
+        match res {
+            Ok((path, dpi)) => {
+                self.status = if en {
+                    format!("Exported {dpi} DPI PNG: {}", path.display())
+                } else {
+                    format!("已导出 {dpi} DPI 高清 PNG：{}", path.display())
+                };
+            }
+            Err(err) => {
+                self.status = if en {
+                    format!("PNG export failed: {err}")
+                } else {
+                    format!("PNG 导出失败：{err}")
+                };
+                self.set_notice(crate::NoticeBanner {
+                    level: crate::NoticeLevel::Error,
+                    title: crate::i18n::pick("PNG 导出失败", "PNG Export Failed").into(),
+                    detail: err,
+                    actions: Vec::new(),
+                    tag: Some("png_export_err"),
+                    target_doc_uid: Some(target_doc_uid),
+                });
+            }
+        }
+    }
+
     pub(super) fn csv_job_ui(&mut self, ctx: &egui::Context) {
         if let Some(hash) = self.tasks.poll_base_hash(&self.wb, &mut self.doc.collab.wb_base_hash) {
             if let Some(n) = &self.net {
@@ -1085,31 +1117,18 @@ impl SheetApp {
         }
         self.tasks.poll_pdf_export(&mut self.status, ctx);
         if let Some(res) = self.tasks.poll_png_export(ctx) {
-            let en = crate::i18n::is_en();
-            match res {
-                Ok((path, dpi)) => {
-                    self.status = if en {
-                        format!("Exported {dpi} DPI PNG: {}", path.display())
-                    } else {
-                        format!("已导出 {dpi} DPI 高清 PNG：{}", path.display())
-                    };
-                }
-                Err(err) => {
-                    self.status = if en {
-                        format!("PNG export failed: {err}")
-                    } else {
-                        format!("PNG 导出失败：{err}")
-                    };
-                    self.set_notice(crate::NoticeBanner {
-                        level: crate::NoticeLevel::Error,
-                        title: crate::i18n::pick("PNG 导出失败", "PNG Export Failed").into(),
-                        detail: err,
-                        actions: Vec::new(),
-                        tag: Some("png_export_err"),
-                        target_doc_uid: Some(self.doc_uid),
-                    });
-                }
+            self.handle_png_export_result(self.doc_uid, res);
+        }
+        let mut parked_png_results: Vec<(u64, Result<(PathBuf, u32), String>)> = Vec::new();
+        for tab in &mut self.workspace.tabs {
+            if let crate::doc_session::TabSlot::Parked(doc) = tab
+                && let Some(res) = doc.core.tasks.poll_png_export(ctx)
+            {
+                parked_png_results.push((doc.core.doc_uid, res));
             }
+        }
+        for (doc_uid, res) in parked_png_results {
+            self.handle_png_export_result(doc_uid, res);
         }
         self.poll_excel_multiselect_copy(ctx);
         if self.app.csv_job.is_none() {

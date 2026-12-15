@@ -72,6 +72,10 @@ pub(crate) struct PrintStudioState {
     pub last_paper_rect: Option<Rect>,
     #[cfg(test)]
     pub last_wm_size_slider_rect: Option<(Rect, Rect)>,
+    #[cfg(test)]
+    pub last_wm_header_rect: Option<(Rect, Rect)>,
+    #[cfg(test)]
+    pub last_page_setup_btn_rect: Option<(Rect, Rect)>,
 }
 
 impl Default for PrintStudioState {
@@ -96,6 +100,10 @@ impl Default for PrintStudioState {
             last_paper_rect: None,
             #[cfg(test)]
             last_wm_size_slider_rect: None,
+            #[cfg(test)]
+            last_wm_header_rect: None,
+            #[cfg(test)]
+            last_page_setup_btn_rect: None,
         }
     }
 }
@@ -814,6 +822,36 @@ fn build_native_print_plan(
     })
 }
 
+/// 计算工作表浮动对象与辅助集合的轻量指纹（纳入图表 `anchor`、图片 `rect`/`off`、
+/// 文本框 `(from, to)` 锚点坐标及批注/迷你图/条件格式/行列样式计数），供页面设置分页缓存与打印预览缓存共用。
+#[inline]
+pub(crate) fn sheet_print_objects_fingerprint(sheet: &sheetcore::Sheet) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sheet.pictures.len().hash(&mut h);
+    for pic in &sheet.pictures {
+        pic.rect.hash(&mut h);
+        pic.off.hash(&mut h);
+    }
+    sheet.charts.len().hash(&mut h);
+    for ch in &sheet.charts {
+        ch.anchor.hash(&mut h);
+    }
+    sheet.textboxes.len().hash(&mut h);
+    for tb in &sheet.textboxes {
+        tb.from.hash(&mut h);
+        tb.to.hash(&mut h);
+    }
+    sheet.notes.len().hash(&mut h);
+    sheet.threads.len().hash(&mut h);
+    sheet.sparklines.len().hash(&mut h);
+    sheet.cf.blocks.len().hash(&mut h);
+    sheet.rich.len().hash(&mut h);
+    sheet.row_styles.len().hash(&mut h);
+    sheet.col_styles.len().hash(&mut h);
+    h.finish()
+}
+
 impl SheetApp {
     /// 计算打印工作室当前作用域下的 `(base_setup, effective_setup)`，
     /// 供实时预览与后台单页 PNG 导出共享完全一致的缓存键。
@@ -841,17 +879,7 @@ impl SheetApp {
 
     fn preview_cache_key(&self, setup: &PageSetup) -> crate::grid_render_cache::PrintPreviewCacheKey {
         let sheet = self.wb.sheet(self.sheet_idx);
-        let extra_fp = (sheet.pictures.len() as u64)
-            .wrapping_mul(131)
-            .wrapping_add((sheet.charts.len() as u64).wrapping_mul(17))
-            .wrapping_add((sheet.textboxes.len() as u64).wrapping_mul(53))
-            .wrapping_add((sheet.notes.len() as u64).wrapping_mul(257))
-            .wrapping_add((sheet.threads.len() as u64).wrapping_mul(521))
-            .wrapping_add((sheet.sparklines.len() as u64).wrapping_mul(1021))
-            .wrapping_add((sheet.cf.blocks.len() as u64).wrapping_mul(2053))
-            .wrapping_add((sheet.rich.len() as u64).wrapping_mul(4099))
-            .wrapping_add((sheet.row_styles.len() as u64).wrapping_mul(8191))
-            .wrapping_add((sheet.col_styles.len() as u64).wrapping_mul(16381))
+        let extra_fp = sheet_print_objects_fingerprint(sheet)
             .wrapping_add(self.doc_gen.wrapping_mul(31));
         (
             self.doc_uid,
@@ -2081,17 +2109,24 @@ impl SheetApp {
                                             tr("水印工作室（未启用）", "Watermark Studio (Off)")
                                                 .into()
                                         };
-                                        if ui_kit::dialog_nav_row(
+                                        let wm_hdr_resp = ui_kit::dialog_nav_row(
                                             ui,
                                             ui.available_width(),
                                             26.0,
                                             self.print_studio.watermark_open,
                                             &hdr,
-                                        )
-                                        .clicked()
+                                        );
+                                        #[cfg(test)]
                                         {
+                                            self.print_studio.last_wm_header_rect =
+                                                Some((wm_hdr_resp.rect, ui.clip_rect()));
+                                        }
+                                        if wm_hdr_resp.clicked() {
                                             self.print_studio.watermark_open =
                                                 !self.print_studio.watermark_open;
+                                            if !self.print_studio.watermark_open {
+                                                self.flush_watermark_draft();
+                                            }
                                         }
                                         if self.print_studio.watermark_open {
                                             let mut wm = self
@@ -2321,12 +2356,16 @@ impl SheetApp {
                                                 self.dialogs.page_setup.hf_dlg = true;
                                                 self.print_studio.hf_draft = None;
                                             }
-                                            if ui_kit::secondary_button(
+                                            let ps_btn_resp = ui_kit::secondary_button(
                                                 ui,
                                                 tr("高级页面设置…", "Page Setup…"),
-                                            )
-                                            .clicked()
+                                            );
+                                            #[cfg(test)]
                                             {
+                                                self.print_studio.last_page_setup_btn_rect =
+                                                    Some((ps_btn_resp.rect, ui.clip_rect()));
+                                            }
+                                            if ps_btn_resp.clicked() {
                                                 do_page_setup = true;
                                             }
                                         });
@@ -2367,6 +2406,17 @@ impl SheetApp {
                         .filter(|(sid, _)| *sid == sheet_id)
                         .map(|(_, wm)| {
                             sheetcore::print::watermark_ops(wm, eff_setup.black_and_white, pw, ph)
+                        })
+                        .or_else(|| {
+                            let live_wm = &self.wb.sheet(self.sheet_idx).page.watermark;
+                            (live_wm != &eff_setup.watermark).then(|| {
+                                sheetcore::print::watermark_ops(
+                                    live_wm,
+                                    eff_setup.black_and_white,
+                                    pw,
+                                    ph,
+                                )
+                            })
                         });
                     ui.vertical(|ui| {
                         let avail_w = ui.available_width().max(360.0);
@@ -3075,7 +3125,13 @@ impl SheetApp {
             self.dialogs.page_setup.page_setup_printers.clear();
             self.refresh_printers();
         }
-        if do_print || do_export_pdf || do_export_png || !open {
+        if do_print
+            || do_system_print
+            || do_export_pdf
+            || do_export_png
+            || do_page_setup
+            || !open
+        {
             self.flush_watermark_draft();
         }
         if do_system_print {
@@ -4001,6 +4057,121 @@ mod tests {
             undo_before_wm + 1,
             "releasing dragged watermark slider must record exactly 1 undo entry"
         );
+
+        // 4) 折叠水印面板时必须立即提交未落地的 watermark_draft，防止悬空残留。
+        let sheet_id = app.wb.sheets[0].identity;
+        let undo_before_collapse = app.undo.depth().0;
+        let mut collapse_draft = app.wb.sheets[0].page.watermark.clone();
+        collapse_draft.text = "折叠前草稿".into();
+        app.print_studio.watermark_draft = Some((sheet_id, collapse_draft));
+        let (wm_hdr_rect, wm_hdr_clip) = app
+            .print_studio
+            .last_wm_header_rect
+            .expect("watermark header rect recorded");
+        assert!(wm_hdr_clip.contains(wm_hdr_rect.center()));
+        let hdr_pos = wm_hdr_rect.center();
+        let _ = ctx.run(
+            make_input(
+                1.3,
+                vec![
+                    egui::Event::PointerMoved(hdr_pos),
+                    egui::Event::PointerButton {
+                        pos: hdr_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        let _ = ctx.run(
+            make_input(
+                1.35,
+                vec![egui::Event::PointerButton {
+                    pos: hdr_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        assert!(!app.print_studio.watermark_open, "watermark section should collapse");
+        assert!(
+            app.print_studio.watermark_draft.is_none(),
+            "collapsing watermark section must clear watermark_draft"
+        );
+        assert_eq!(
+            app.wb.sheets[0].page.watermark.text, "折叠前草稿",
+            "collapsing watermark section must flush watermark_draft to sheet.page"
+        );
+        assert_eq!(app.undo.depth().0, undo_before_collapse + 1);
+
+        // 5) 点击「高级页面设置…」前必须先提交 watermark_draft，使页面设置草稿拿到最新水印。
+        let mut ps_wm_draft = app.wb.sheets[0].page.watermark.clone();
+        ps_wm_draft.text = "进页面设置前草稿".into();
+        app.print_studio.watermark_draft = Some((sheet_id, ps_wm_draft));
+        for k in 0..4 {
+            let (btn_r, btn_clip) = app.print_studio.last_page_setup_btn_rect.unwrap();
+            if btn_clip.contains(btn_r.center()) {
+                break;
+            }
+            let _ = ctx.run(
+                make_input(
+                    1.4 + k as f64 * 0.03,
+                    vec![
+                        egui::Event::PointerMoved(left_hover),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, -260.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                ),
+                |c| app.draw_print_studio(c),
+            );
+        }
+        let (ps_btn_rect, ps_btn_clip) = app
+            .print_studio
+            .last_page_setup_btn_rect
+            .expect("page setup button rect recorded");
+        assert!(ps_btn_clip.contains(ps_btn_rect.center()));
+        let ps_pos = ps_btn_rect.center();
+        let _ = ctx.run(
+            make_input(
+                1.6,
+                vec![
+                    egui::Event::PointerMoved(ps_pos),
+                    egui::Event::PointerButton {
+                        pos: ps_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        let _ = ctx.run(
+            make_input(
+                1.65,
+                vec![egui::Event::PointerButton {
+                    pos: ps_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            |c| app.draw_print_studio(c),
+        );
+        assert!(app.dialogs.page_setup.page_setup_open);
+        assert!(app.print_studio.watermark_draft.is_none());
+        assert_eq!(
+            app.dialogs.page_setup.page_setup_draft.watermark.text,
+            "进页面设置前草稿",
+            "opening Page Setup must flush watermark_draft before snapshotting sheet.page"
+        );
     }
 
     #[test]
@@ -4077,6 +4248,39 @@ mod tests {
         assert!(bytes2.starts_with(b"\x89PNG\r\n\x1a\n"));
         let img2 = image::load_from_memory(&bytes2).expect("decode uncached PNG").to_rgb8();
         assert_eq!(img1.dimensions(), img2.dimensions());
+
+        // 3) M7/M9：在标签 A 启动后台 PNG 导出后立即切至标签 B（标签 A 变为 Parked），
+        //    停泊标签的 png_export 必须在标签 B 下被轮询完成并清为 None，避免 busy_ui 永久空转。
+        let parked_png = env.path("page1_parked.png");
+        app.export_current_page_png_to(&parked_png);
+        assert!(app.tasks.png_export.is_some());
+        crate::doc_io::tabs::open_detached_workbook_in_new_tab(
+            &mut app,
+            sheetcore::Workbook::new_blank(),
+            String::new(),
+            None,
+        );
+        assert!(app.tasks.png_export.is_none(), "active tab B has no PNG export");
+        let has_parked_png = |app: &SheetApp| {
+            app.workspace.tabs.iter().any(|t| {
+                matches!(
+                    t,
+                    crate::doc_session::TabSlot::Parked(d) if d.core.tasks.png_export.is_some()
+                )
+            })
+        };
+        assert!(has_parked_png(&app), "parked tab A should own the in-flight PNG export");
+        let started = std::time::Instant::now();
+        while has_parked_png(&app) {
+            assert!(
+                started.elapsed().as_secs() < 30,
+                "parked tab PNG export must be polled and cleared without switching back"
+            );
+            app.csv_job_ui(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let bytes3 = std::fs::read(&parked_png).expect("parked tab PNG written");
+        assert!(bytes3.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
     #[test]

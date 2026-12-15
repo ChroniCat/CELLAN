@@ -9,16 +9,7 @@ impl SheetApp {
         setup: &sheetcore::page::PageSetup,
     ) -> crate::app_state::PageSetupPaginationKey {
         let sheet = self.wb.sheet(self.sheet_idx);
-        let objects_fp = (sheet.pictures.len() as u64)
-            .wrapping_mul(131)
-            .wrapping_add((sheet.charts.len() as u64).wrapping_mul(17))
-            .wrapping_add((sheet.textboxes.len() as u64).wrapping_mul(53))
-            .wrapping_add((sheet.notes.len() as u64).wrapping_mul(257))
-            .wrapping_add((sheet.threads.len() as u64).wrapping_mul(521))
-            .wrapping_add((sheet.sparklines.len() as u64).wrapping_mul(1021))
-            .wrapping_add((sheet.cf.blocks.len() as u64).wrapping_mul(2053))
-            .wrapping_add((sheet.row_styles.len() as u64).wrapping_mul(4099))
-            .wrapping_add((sheet.col_styles.len() as u64).wrapping_mul(8191));
+        let objects_fp = crate::print_studio::sheet_print_objects_fingerprint(sheet);
         crate::app_state::PageSetupPaginationKey {
             doc_uid: self.doc_uid,
             sheet_idx: self.sheet_idx,
@@ -1035,6 +1026,25 @@ mod tests {
         assert_eq!(
             app.dialogs.page_setup.pagination_recompute_count, 4,
             "row height revision change must invalidate page_setup pagination cache once"
+        );
+
+        // 浮动对象（图表/图片）数量不变但锚点坐标变化时，即使未递增 doc_gen 也必须失效并重算。
+        let mut ch = sheetcore::charts::Chart::default();
+        ch.anchor = (0, 0, 10, 3);
+        app.wb.sheets[0].charts.push(ch);
+        let _ = ctx.run(input(), |c| {
+            app.page_setup_dialog(c);
+        });
+        assert_eq!(app.dialogs.page_setup.pagination_recompute_count, 5);
+        app.wb.sheets[0].charts[0].anchor = (0, 0, 10, 18);
+        for _ in 0..2 {
+            let _ = ctx.run(input(), |c| {
+                app.page_setup_dialog(c);
+            });
+        }
+        assert_eq!(
+            app.dialogs.page_setup.pagination_recompute_count, 6,
+            "moving chart anchor without changing count or doc_gen must invalidate pagination cache once"
         );
 
         // 取消对话框时清理分页缓存。
