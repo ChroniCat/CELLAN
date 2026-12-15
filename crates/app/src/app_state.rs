@@ -541,6 +541,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) recent_metadata: recent::MetadataWorker,
     /// 启动期后台清理失效最近文件列表的回传通道
     pub(crate) recent_prune_rx: Option<Receiver<Vec<PathBuf>>>,
+    /// 用户主动触发后台清理失效本地最近文件的回传通道 `(removed, latest_paths)`
+    pub(crate) recent_manual_prune_rx: Option<Receiver<(usize, Vec<PathBuf>)>>,
     /// 独立影子自动恢复后台线程
     pub(crate) recovery_worker: Option<recovery::RecoveryWorker>,
     pub(crate) recovery_last_tick: Instant,
@@ -1426,6 +1428,7 @@ pub(crate) struct RenderCacheState {
     pub(crate) invalid_job: Option<validation::InvalidJob>,
     pub(crate) validation_cells: Vec<(u64, u64)>,
     pub(crate) validation_doc_gen: u64,
+    pub(crate) validation_scope_fp: u64,
     pub(crate) validation_gen: u64,
     pub(crate) invalid_gen: u64,
     pub(crate) stats_job: Option<StatsJob>,
@@ -1463,6 +1466,7 @@ impl RenderCacheState {
         self.invalid_job = None;
         self.validation_cells.clear();
         self.validation_doc_gen = 0;
+        self.validation_scope_fp = 0;
         self.validation_gen = 0;
         self.invalid_gen = u64::MAX;
         self.stats_job = None;

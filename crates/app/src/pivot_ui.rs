@@ -22,7 +22,9 @@ mod wps_interact;
 mod refresh_tests;
 pub(crate) use calc_dialogs::{PivotCalcFieldDialog, PivotCalcItemDialog, PivotSolveOrderDialog};
 pub(crate) use output::validate_output;
-pub(crate) use slicer_ui::{PivotReportConnectionsDialog, PivotSlicerSettingsDialog};
+pub(crate) use slicer_ui::{
+    PivotReportConnectionsDialog, PivotSlicerSettingsDialog, TimelineCacheEntry,
+};
 pub(crate) use wps_interact::{PivotGroupDialog, PivotMoreSortDialog};
 use fields::{
     ChipAct, apply_field_drop, draw_values_virtual_chip, draw_zone_chip, field_placement_menu,
@@ -755,6 +757,12 @@ pub(crate) struct PivotUiState {
     >,
     /// 最近一帧现代切片器实际虚拟化渲染的按钮行数（用于回归校验）
     pub(crate) last_slicer_rendered_rows: usize,
+    /// 日程表切片器分桶缓存：`(pivot_id, slicer_id) -> TimelineCacheEntry`（保活 `items` `Arc` 防 ABA）
+    pub(crate) timeline_cache: std::collections::HashMap<(u64, u64), TimelineCacheEntry>,
+    /// 累计实际调用 `build_timeline_buckets` 的次数（用于缓存命中回归校验）
+    pub(crate) timeline_bucket_builds: usize,
+    /// 最近一帧日程表切片器实际虚拟化渲染的横向瓦片数量（用于虚拟化回归校验）
+    pub(crate) last_timeline_rendered_tiles: usize,
     /// 本帧表内透视表交互覆盖层（[+]/[-]、▾、刷新浮标）命中矩形，用于阻止网格点击穿透与公式取引用
     pub overlay_hit_rects: Vec<Rect>,
     /// 记录网格筛选弹窗因点击外部关闭时的帧号，防止同一点击松手时立即重新打开
@@ -817,6 +825,7 @@ impl PivotUiState {
         self.profiles_cache = None;
         self.source_expand_cache.clear();
         self.distinct_items_cache.clear();
+        self.timeline_cache.clear();
         self.overlay_hit_rects.clear();
         self.timeline_drag_draft.clear();
         self.slicer_drag_before = None;
@@ -2191,6 +2200,7 @@ impl SheetApp {
 
         self.pivot_ui.profiles_cache = None;
         self.pivot_ui.distinct_items_cache.clear();
+        self.pivot_ui.timeline_cache.clear();
         // 透视表刷新后若尺寸收缩，把原本停在透视表内的光标夹紧到新矩形内，
         // 避免误判离开透视表导致字段面板关闭与上下文页签消失。
         if self.sheet_idx == target_sheet
@@ -2427,6 +2437,7 @@ impl SheetApp {
         self.pivot_ui.drag = None;
         self.pivot_ui.profiles_cache = None;
         self.pivot_ui.distinct_items_cache.clear();
+        self.pivot_ui.timeline_cache.clear();
         self.status = format!("已删除透视表「{name}」（可 Ctrl+Z 撤销）");
     }
 

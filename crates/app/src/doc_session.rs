@@ -291,7 +291,57 @@ impl DocViewState {
     }
 }
 
-/// 单文档依赖图、后台重算与公式求值通道状态（16 字段）。
+/// 异步单变量求解回传载荷（携带文档与工作表版本校验令牌防过期写回）。
+pub(crate) struct BgGoalSeekDone {
+    pub(crate) doc_uid: u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) doc_gen: u64,
+    pub(crate) sheet_identity: u64,
+    pub(crate) si: usize,
+    pub(crate) tr: u32,
+    pub(crate) tc: u32,
+    pub(crate) vr: u32,
+    pub(crate) vc: u32,
+    pub(crate) res: Result<f64, String>,
+}
+
+/// 异步合并计算回传载荷（外部工作簿读取与计划计算均在后台线程完成）。
+pub(crate) struct BgConsolidateDone {
+    pub(crate) doc_uid: u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) doc_gen: u64,
+    pub(crate) sheet_identity: u64,
+    pub(crate) at: (u32, u32),
+    pub(crate) func: sheetcore::consolidate::ConsFn,
+    pub(crate) result: Result<sheetcore::consolidate::ConsPlan, String>,
+}
+
+/// 异步方案摘要回传载荷（大工作簿下在后台完成依赖图与多方案试算）。
+pub(crate) struct BgScenarioSummaryDone {
+    pub(crate) doc_uid: u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) doc_gen: u64,
+    pub(crate) sheet_identity: u64,
+    pub(crate) focus: (usize, u32, u32),
+    pub(crate) keys: Vec<(u32, u32)>,
+    pub(crate) result_cells: Vec<(u32, u32)>,
+    pub(crate) scenarios: Vec<sheetcore::scenarios::Scenario>,
+    pub(crate) rows: Vec<Vec<sheetcore::model::Value>>,
+}
+
+/// 异步模拟运算表回传载荷（大工作簿下在后台完成 `eval_data_tables_in_workbook` 求值）。
+pub(crate) struct BgDataTableDone {
+    pub(crate) doc_uid: u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) doc_gen: u64,
+    pub(crate) sheet_identity: u64,
+    pub(crate) si: usize,
+    pub(crate) mode: &'static str,
+    pub(crate) out_rect: (u32, u32, u32, u32),
+    pub(crate) cells: Vec<((u32, u32), sheetcore::model::Cell)>,
+}
+
+/// 单文档依赖图、后台重算与公式求值通道状态（19 字段）。
 pub(crate) struct DocCalcState {
     pub(crate) parked_pivot: Option<Box<crate::pivot_ui::ParkedPivotRefresh>>,
     /// 手动计算模式
@@ -338,7 +388,13 @@ pub(crate) struct DocCalcState {
     /// update synchronously within the frame budget even when thousands of off-screen cells are dirty.
     pub(crate) last_viewport: Option<(usize, u32, u32, u32, u32)>,
     /// 异步单变量求解结果回传通道
-    pub(crate) bg_goal_seek_rx: Option<Receiver<(u64, usize, u32, u32, u32, u32, Result<f64, String>)>>,
+    pub(crate) bg_goal_seek_rx: Option<Receiver<BgGoalSeekDone>>,
+    /// 异步合并计算结果回传通道
+    pub(crate) bg_consolidate_rx: Option<Receiver<BgConsolidateDone>>,
+    /// 异步方案摘要结果回传通道
+    pub(crate) bg_scenario_summary_rx: Option<Receiver<BgScenarioSummaryDone>>,
+    /// 异步模拟运算表结果回传通道
+    pub(crate) bg_data_table_rx: Option<Receiver<BgDataTableDone>>,
 }
 
 impl DocCalcState {
@@ -363,11 +419,23 @@ impl DocCalcState {
             bg_recalc_today_serial: None,
             last_viewport: None,
             bg_goal_seek_rx: None,
+            bg_consolidate_rx: None,
+            bg_scenario_summary_rx: None,
+            bg_data_table_rx: None,
         }
+    }
+
+    /// 释放已绑定到当前文档会话的临时交互后台通道（切离/停泊标签时调用，防止大结果滞留内存或切回误报过期）。
+    pub(crate) fn clear_transient_interactive_jobs(&mut self) {
+        self.bg_goal_seek_rx = None;
+        self.bg_consolidate_rx = None;
+        self.bg_scenario_summary_rx = None;
+        self.bg_data_table_rx = None;
     }
 
     /// 无损压缩已清空的计算期瞬态缓冲，保留活动依赖图 `deps` 以免切回标签时重建卡顿。
     pub(crate) fn compact_transient_buffers(&mut self) {
+        self.clear_transient_interactive_jobs();
         if self.bg_recalc_concurrent_edits.is_empty()
             && self.bg_recalc_concurrent_edits.capacity() > 64
         {
