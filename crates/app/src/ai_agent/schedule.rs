@@ -192,6 +192,7 @@ impl Progress {
 
 enum IoOp {
     Save {
+        path_epoch: u64,
         generation: u64,
         path: PathBuf,
         journal: Box<Journal>,
@@ -203,7 +204,7 @@ enum IoOp {
         wake: Option<egui::Context>,
     },
     Remove {
-        generation: u64,
+        path_epoch: u64,
         path: PathBuf,
         wake: Option<egui::Context>,
     },
@@ -216,11 +217,12 @@ enum IoResult {
         result: Result<Option<Journal>, String>,
     },
     Saved {
+        path_epoch: u64,
         generation: u64,
         result: Result<(), String>,
     },
     Removed {
-        generation: u64,
+        path_epoch: u64,
         result: Result<(), String>,
     },
 }
@@ -230,6 +232,8 @@ struct IoQueueState {
     ops: VecDeque<IoOp>,
     active: bool,
     closed: bool,
+    #[cfg(test)]
+    paused: bool,
 }
 
 /// Dedicated single-thread ordered I/O worker for checkpoint persistence.
@@ -261,8 +265,17 @@ impl CheckpointIoWorker {
                     let op = {
                         let (lock, cvar) = &*worker_shared;
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while state.ops.is_empty() && !state.closed {
-                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            #[cfg(test)]
+                            if state.paused && !state.closed {
+                                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            if state.ops.is_empty() && !state.closed {
+                                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            break;
                         }
                         match state.ops.pop_front() {
                             Some(op) => {
@@ -280,6 +293,7 @@ impl CheckpointIoWorker {
                     };
                     match op {
                         IoOp::Save {
+                            path_epoch,
                             generation,
                             path,
                             journal,
@@ -288,7 +302,11 @@ impl CheckpointIoWorker {
                             let result = checkpoint::save(&path, journal.as_ref());
                             #[cfg(test)]
                             worker_saves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let _ = tx.send(IoResult::Saved { generation, result });
+                            let _ = tx.send(IoResult::Saved {
+                                path_epoch,
+                                generation,
+                                result,
+                            });
                             if let Some(ctx) = wake {
                                 ctx.request_repaint();
                             }
@@ -309,12 +327,12 @@ impl CheckpointIoWorker {
                             }
                         }
                         IoOp::Remove {
-                            generation,
+                            path_epoch,
                             path,
                             wake,
                         } => {
                             let result = checkpoint::remove(&path);
-                            let _ = tx.send(IoResult::Removed { generation, result });
+                            let _ = tx.send(IoResult::Removed { path_epoch, result });
                             if let Some(ctx) = wake {
                                 ctx.request_repaint();
                             }
@@ -340,9 +358,10 @@ impl CheckpointIoWorker {
     }
 
     /// Returns `true` if a new op was enqueued, or `false` if coalesced into a queued save
-    /// for the same path.
+    /// for the same path and path epoch.
     fn enqueue_save(
         &self,
+        path_epoch: u64,
         generation: u64,
         path: PathBuf,
         journal: Box<Journal>,
@@ -353,7 +372,11 @@ impl CheckpointIoWorker {
             #[cfg(test)]
             self.executed_saves
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = self.tx_fallback.send(IoResult::Saved { generation, result });
+            let _ = self.tx_fallback.send(IoResult::Saved {
+                path_epoch,
+                generation,
+                result,
+            });
             if let Some(ctx) = wake {
                 ctx.request_repaint();
             }
@@ -362,12 +385,14 @@ impl CheckpointIoWorker {
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(IoOp::Save {
+            path_epoch: prev_epoch,
             generation: prev_gen,
             path: prev_path,
             journal: prev_journal,
             wake: prev_wake,
         }) = state.ops.back_mut()
             && *prev_path == path
+            && *prev_epoch == path_epoch
         {
             *prev_gen = generation;
             *prev_journal = journal;
@@ -377,6 +402,7 @@ impl CheckpointIoWorker {
             return false;
         }
         state.ops.push_back(IoOp::Save {
+            path_epoch,
             generation,
             path,
             journal,
@@ -390,7 +416,7 @@ impl CheckpointIoWorker {
     /// for the same path.
     fn enqueue_remove(
         &self,
-        generation: u64,
+        path_epoch: u64,
         path: PathBuf,
         wake: Option<egui::Context>,
     ) -> bool {
@@ -398,7 +424,7 @@ impl CheckpointIoWorker {
             let result = checkpoint::remove(&path);
             let _ = self
                 .tx_fallback
-                .send(IoResult::Removed { generation, result });
+                .send(IoResult::Removed { path_epoch, result });
             if let Some(ctx) = wake {
                 ctx.request_repaint();
             }
@@ -414,7 +440,7 @@ impl CheckpointIoWorker {
             state.ops.pop_back();
         }
         state.ops.push_back(IoOp::Remove {
-            generation,
+            path_epoch,
             path,
             wake,
         });
@@ -459,6 +485,14 @@ impl CheckpointIoWorker {
     }
 
     #[cfg(test)]
+    fn set_paused(&self, paused: bool) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.paused = paused;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
     fn wait_idle(&self) {
         if self.handle.is_none() {
             return;
@@ -476,6 +510,10 @@ impl Drop for CheckpointIoWorker {
         {
             let (lock, cvar) = &*self.shared;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                state.paused = false;
+            }
             state.closed = true;
             cvar.notify_all();
         }
@@ -494,7 +532,10 @@ pub(crate) struct Board {
     digest: Option<mpsc::Receiver<Result<String, String>>>,
     pub(super) notice: String,
     pub(super) discard: bool,
+    path_epoch: u64,
     generation: u64,
+    last_completed_save_gen: u64,
+    last_write_error: Option<String>,
     loading_gen: Option<u64>,
     pending_write_ops: usize,
     wake: Option<egui::Context>,
@@ -531,13 +572,32 @@ impl Board {
                         }
                     }
                 }
-                IoResult::Saved { generation, result }
-                | IoResult::Removed { generation, result } => {
+                IoResult::Saved {
+                    path_epoch,
+                    generation,
+                    result,
+                } => {
                     self.pending_write_ops = self.pending_write_ops.saturating_sub(1);
-                    if generation == self.generation
+                    if path_epoch == self.path_epoch {
+                        match result {
+                            Ok(()) => {
+                                self.last_completed_save_gen =
+                                    self.last_completed_save_gen.max(generation);
+                            }
+                            Err(e) => {
+                                self.notice = e.clone();
+                                self.last_write_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                IoResult::Removed { path_epoch, result } => {
+                    self.pending_write_ops = self.pending_write_ops.saturating_sub(1);
+                    if path_epoch == self.path_epoch
                         && let Err(e) = result
                     {
-                        self.notice = e;
+                        self.notice = e.clone();
+                        self.last_write_error = Some(e);
                     }
                 }
             }
@@ -549,12 +609,31 @@ impl Board {
         self.poll_results();
     }
 
+    pub(super) fn take_write_error(&mut self) -> Option<String> {
+        self.poll_results();
+        self.last_write_error.take()
+    }
+
+    pub(super) fn write_pending(&self) -> bool {
+        self.pending_write_ops > 0
+    }
+
+    fn is_save_durable(&self, save_gen: u64) -> bool {
+        self.last_completed_save_gen >= save_gen
+            && self.pending_write_ops == 0
+            && self.digest.is_none()
+            && self.last_write_error.is_none()
+    }
+
     pub(crate) fn reload(&mut self, path: Option<&Path>) {
         self.poll_results();
         if self.path.as_deref() == path {
             return;
         }
+        self.path_epoch = self.path_epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
+        self.last_completed_save_gen = 0;
+        self.last_write_error = None;
         self.progress = None;
         self.resume = None;
         self.saved_at = None;
@@ -583,6 +662,11 @@ impl Board {
     }
 
     #[cfg(test)]
+    pub(super) fn set_io_paused(&mut self, paused: bool) {
+        self.io_worker().set_paused(paused);
+    }
+
+    #[cfg(test)]
     pub(super) fn flush_io(&mut self) {
         if let Some(io) = &self.io {
             io.wait_idle();
@@ -591,8 +675,11 @@ impl Board {
     }
 
     pub(super) fn forget(&mut self) {
+        self.path_epoch = self.path_epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+        self.last_completed_save_gen = 0;
+        self.last_write_error = None;
+        let path_epoch = self.path_epoch;
         self.loading_gen = None;
         self.resume = None;
         self.saved_at = None;
@@ -601,7 +688,7 @@ impl Board {
         self.notice.clear();
         if let Some(path) = self.path.clone() {
             let wake = self.wake.clone();
-            let added = self.io_worker().enqueue_remove(generation, path, wake);
+            let added = self.io_worker().enqueue_remove(path_epoch, path, wake);
             if added {
                 self.pending_write_ops += 1;
             }
@@ -613,8 +700,17 @@ impl Board {
         path: &Path,
         journal: &Journal,
         rev: (u64, u64, u64),
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
+        self.poll_results();
+        if self.path.as_deref() != Some(path) {
+            self.path_epoch = self.path_epoch.wrapping_add(1);
+            self.last_completed_save_gen = 0;
+            self.last_write_error = None;
+        } else if let Some(err) = self.last_write_error.take() {
+            return Err(err);
+        }
         self.generation = self.generation.wrapping_add(1);
+        let path_epoch = self.path_epoch;
         let generation = self.generation;
         self.loading_gen = None;
         self.path = Some(path.to_owned());
@@ -625,6 +721,7 @@ impl Board {
         self.notice.clear();
         let wake = self.wake.clone();
         let added = self.io_worker().enqueue_save(
+            path_epoch,
             generation,
             path.to_owned(),
             Box::new(journal.clone()),
@@ -633,7 +730,7 @@ impl Board {
         if added {
             self.pending_write_ops += 1;
         }
-        Ok(())
+        Ok(generation)
     }
 
     // Only the same unmodified live version going from dirty to saved can
@@ -700,11 +797,16 @@ impl Board {
                     task.durable = task.done.clone();
                     let next = task.clone();
                     self.generation = self.generation.wrapping_add(1);
+                    let path_epoch = self.path_epoch;
                     let generation = self.generation;
                     let wake = self.wake.clone();
-                    let added =
-                        self.io_worker()
-                            .enqueue_save(generation, path, Box::new(next), wake);
+                    let added = self.io_worker().enqueue_save(
+                        path_epoch,
+                        generation,
+                        path,
+                        Box::new(next),
+                        wake,
+                    );
                     if added {
                         self.pending_write_ops += 1;
                     }
@@ -735,6 +837,7 @@ pub(super) struct Plan {
     pub(super) end: usize,
     pub(super) running: bool,
     checking: Option<mpsc::Receiver<Result<Proof, String>>>,
+    staged_launch: Option<(u64, WireToolCall)>,
     cancel: crate::ai_sandbox::SandboxCancel,
     source_meta: Option<String>,
     elapsed: u64,
@@ -917,6 +1020,7 @@ impl Plan {
             end: 0,
             running: false,
             checking: None,
+            staged_launch: None,
             cancel: Default::default(),
             source_meta: None,
             elapsed: 0,
@@ -1026,9 +1130,31 @@ impl Plan {
         });
     }
     pub(super) fn checking(&self) -> bool {
-        self.checking.is_some()
+        self.checking.is_some() || self.staged_launch.is_some()
+    }
+    pub(super) fn waiting_prelaunch_checkpoint(&self) -> bool {
+        self.staged_launch.is_some()
     }
     pub(super) fn poll_check(&mut self, board: &mut Board) -> Result<Option<WireToolCall>, String> {
+        board.poll_results();
+        if let Some((save_gen, _)) = self.staged_launch.as_ref() {
+            if let Some(err) = board.take_write_error() {
+                self.staged_launch = None;
+                return Err(err);
+            }
+            if board.is_save_durable(*save_gen) {
+                let (_, call) = self.staged_launch.take().unwrap();
+                self.running = true;
+                return Ok(Some(call));
+            }
+            return Ok(None);
+        }
+        if self.path.is_some()
+            && let Some(err) = board.take_write_error()
+        {
+            self.checking = None;
+            return Err(err);
+        }
         let Some(rx) = &self.checking else {
             return Ok(None);
         };
@@ -1057,10 +1183,6 @@ impl Plan {
             return Err("实际执行达到 5000 批，请核对已完成区间并拆分任务".into());
         }
         self.end = (t.done.items + t.next).min(t.spec.total);
-        if let Some(path) = &self.path {
-            t.uncertain_export = t.spec.mode == Mode::Export;
-            board.store(path, t, self.rev)?;
-        }
         let code = format!(
             "batch_start = {}\nbatch_end = {}\n{}",
             t.done.items, self.end, t.code
@@ -1073,14 +1195,31 @@ impl Plan {
             t.spec.unit(),
             t.summary
         );
-        self.running = true;
-        Ok(Some(WireToolCall {
+        let call = WireToolCall {
             id: self.id.clone(),
             spec: ToolCallSpec {
                 name: "run_python".into(),
                 arguments: json!({"code":code,"summary":summary}),
             },
-        }))
+        };
+        if let Some(path) = &self.path {
+            // M10 pre-launch durability barrier: persist `uncertain_export` (and cursor)
+            // on the background I/O worker before returning `Some(call)` to launch the sandbox.
+            t.uncertain_export = t.spec.mode == Mode::Export;
+            let save_gen = board.store(path, t, self.rev)?;
+            board.poll_results();
+            if let Some(err) = board.take_write_error() {
+                return Err(err);
+            }
+            if board.is_save_durable(save_gen) {
+                self.running = true;
+                return Ok(Some(call));
+            }
+            self.staged_launch = Some((save_gen, call));
+            return Ok(None);
+        }
+        self.running = true;
+        Ok(Some(call))
     }
 
     pub(super) fn record(
@@ -1159,7 +1298,12 @@ impl Plan {
         }
         let mut more = (ok || retry) && t.done.items < t.spec.total;
         if let Some(path) = &self.path {
-            if ok && !more && (t.spec.mode == Mode::Export || !dirty) {
+            board.poll_results();
+            if let Some(err) = board.take_write_error() {
+                result["ok"] = json!(false);
+                result["error"] = json!(err);
+                more = false;
+            } else if ok && !more && (t.spec.mode == Mode::Export || !dirty) {
                 board.forget();
             } else if let Err(e) = board.store(path, t, rev) {
                 result["ok"] = json!(false);
@@ -1510,5 +1654,194 @@ mod tests {
             checkpoint::load::<Journal>(&book_b).unwrap().is_none(),
             "ordered remove after store must delete the checkpoint on disk"
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn plan_poll_check_gates_export_launch_on_prelaunch_checkpoint_durability() {
+        let env = crate::test_env::TestEnv::new("schedule-prelaunch-barrier");
+        let book = env.path("book.xlsx");
+        let out = env.path("out");
+        std::fs::write(&book, b"book-content").unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        let call = WireToolCall {
+            id: "export-job".into(),
+            spec: ToolCallSpec {
+                name: "run_python".into(),
+                arguments: json!({
+                    "code": "for i in range(batch_start, batch_end): pass",
+                    "repeat": {"mode": "export", "total": 4, "batch_size": 2, "unit": "files"}
+                }),
+            },
+        };
+        let mut plan = Plan::new(
+            &call,
+            Location {
+                path: Some(book.clone()),
+                rev: (1, 1, 0),
+                sheet: 1,
+                target: "Sheet1".into(),
+                mounts: vec![],
+                output: Some(out),
+            },
+            None,
+        )
+        .unwrap();
+
+        let mut board = Board::default();
+        board.set_io_paused(true);
+
+        // Inject a completed source-verification proof into plan.checking.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Proof {
+            disk: "disk-hash".into(),
+            source: "src-hash".into(),
+            meta: "meta-hash".into(),
+        }))
+        .unwrap();
+        plan.checking = Some(rx);
+
+        // First poll_check consumes Proof and stages the pre-launch uncertain_export save,
+        // but MUST NOT launch the sandbox while the checkpoint write is still pending.
+        let first = plan.poll_check(&mut board).unwrap();
+        assert!(first.is_none(), "must gate launch until pre-launch checkpoint is durable");
+        assert!(!plan.running);
+        assert!(plan.waiting_prelaunch_checkpoint());
+        assert!(plan.checking());
+        assert!(board.saving());
+        assert!(
+            checkpoint::load::<Journal>(&book).unwrap().is_none(),
+            "checkpoint is still paused in worker queue, not yet on disk"
+        );
+
+        // Polling again while I/O is still in-flight still must not launch.
+        assert!(plan.poll_check(&mut board).unwrap().is_none());
+        assert!(!plan.running);
+
+        // Release the worker and wait for the pre-launch checkpoint save to finish.
+        board.set_io_paused(false);
+        board.flush_io();
+
+        let persisted = checkpoint::load::<Journal>(&book)
+            .unwrap()
+            .expect("pre-launch checkpoint must now exist on disk");
+        assert!(
+            persisted.uncertain_export,
+            "Mode::Export must durably record uncertain_export=true before launch"
+        );
+
+        // Now poll_check releases the staged sandbox call.
+        let launched = plan
+            .poll_check(&mut board)
+            .unwrap()
+            .expect("launch should proceed once pre-launch save is durable");
+        assert_eq!(launched.id, "export-job");
+        assert!(plan.running);
+        assert!(!plan.waiting_prelaunch_checkpoint());
+        assert!(!plan.checking());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn board_retains_checkpoint_write_error_across_generation_bumps_and_halts_schedule() {
+        let env = crate::test_env::TestEnv::new("schedule-write-err");
+        let book = env.path("book.xlsx");
+        let out = env.path("out");
+        std::fs::write(&book, b"book-content").unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        // Force checkpoint::save to fail cleanly inside TestEnv by placing a file where
+        // %LOCALAPPDATA%\CELLAN\ai_checkpoints directory would be created.
+        let local_app = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        let cellan_dir = local_app.join("CELLAN");
+        std::fs::create_dir_all(&cellan_dir).unwrap();
+        let blocker = cellan_dir.join("ai_checkpoints");
+        std::fs::write(&blocker, b"not-a-directory").unwrap();
+
+        let make_plan = || {
+            let call = WireToolCall {
+                id: "export-err".into(),
+                spec: ToolCallSpec {
+                    name: "run_python".into(),
+                    arguments: json!({
+                        "code": "for i in range(batch_start, batch_end): pass",
+                        "repeat": {"mode": "export", "total": 4, "batch_size": 2, "unit": "files"}
+                    }),
+                },
+            };
+            Plan::new(
+                &call,
+                Location {
+                    path: Some(book.clone()),
+                    rev: (1, 1, 0),
+                    sheet: 1,
+                    target: "Sheet1".into(),
+                    mounts: vec![],
+                    output: Some(out.clone()),
+                },
+                None,
+            )
+            .unwrap()
+        };
+
+        // 1) Pre-launch save failure must abort poll_check with Err and never launch sandbox.
+        let mut board = Board::default();
+        board.set_io_paused(true);
+        let mut plan = make_plan();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Proof {
+            disk: "disk-hash".into(),
+            source: "src-hash".into(),
+            meta: "meta-hash".into(),
+        }))
+        .unwrap();
+        plan.checking = Some(rx);
+        assert!(plan.poll_check(&mut board).unwrap().is_none());
+        assert!(plan.waiting_prelaunch_checkpoint());
+
+        board.set_io_paused(false);
+        board.flush_io();
+        let err = plan
+            .poll_check(&mut board)
+            .expect_err("failed pre-launch checkpoint write must abort launch");
+        assert!(!err.is_empty());
+        assert!(!plan.running);
+        assert!(!plan.waiting_prelaunch_checkpoint());
+        assert!(!board.notice.is_empty());
+
+        // 2) A failed write on an earlier generation in the same path_epoch must NOT be
+        //    silently dropped when a later generation bumps self.generation, and must halt
+        //    Plan::record (setting ok=false and more=false).
+        let mut board = Board::default();
+        let mut plan = make_plan();
+        plan.end = 2;
+        let gen1 = board.store(&book, &plan.task, (1, 1, 0)).unwrap();
+        // Wait for gen1 to fail on the worker WITHOUT polling results yet.
+        board.io.as_ref().unwrap().wait_idle();
+        // Simulate a subsequent generation bump (e.g. another save/observe_save on same book)
+        // after removing the blocker so the second save would succeed.
+        std::fs::remove_file(&blocker).unwrap();
+        board.generation = gen1.wrapping_add(1);
+        board.poll_results();
+        assert!(
+            board.last_write_error.is_some(),
+            "write error must be retained even after self.generation advances on the same path_epoch"
+        );
+
+        let mut res = json!({"ok": true});
+        let more = plan.record(&mut board, &mut res, (1, 2, 0), true);
+        assert!(
+            !more,
+            "Plan::record must halt schedule when a prior checkpoint write failed"
+        );
+        assert_eq!(res["ok"], json!(false));
+        assert!(res["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Once consumed by halting the schedule, a fresh save on the now-healthy disk succeeds.
+        assert!(board.store(&book, &plan.task, (1, 3, 0)).is_ok());
+        board.flush_io();
+        assert!(board.take_write_error().is_none());
+        assert!(checkpoint::load::<Journal>(&book).unwrap().is_some());
     }
 }

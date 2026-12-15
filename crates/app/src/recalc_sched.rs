@@ -1601,7 +1601,7 @@ pub(crate) fn fast_recalc_cells_with_deadline(
                             });
                             let half = total / 2;
                             if dep_update_keys.len() >= half
-                                || dep_update_keys.len() >= BULK_DEP_REBUILD_MIN_UPDATES.max(half)
+                                || dep_update_keys.len() >= BULK_DEP_REBUILD_MIN_UPDATES
                             {
                                 too_many_dep_updates = true;
                                 break;
@@ -4132,6 +4132,83 @@ mod tests {
         assert!(
             host.tasks.needs_full,
             "exact 50,000 formula fill must schedule background full recalc + deps build"
+        );
+        assert!(host.calc.pending_dep_updates.is_empty());
+    }
+
+    #[test]
+    fn bulk_50k_formula_fill_in_large_120k_formula_workbook_hits_50k_threshold_without_off_by_one() {
+        // Pre-populate 120,000 existing formulas so `total = 170,000` and `half = 85,000 > 50,000`.
+        // - 49,999 new formulas (< 50,000 and < half) stay incremental with deferred bg dep batch.
+        // - Exact 50,000 new formulas (== BULK_DEP_REBUILD_MIN_UPDATES) trigger adaptive full bg rebuild.
+        let mut host = MockRecalcHost::new();
+        {
+            let sh = host.wb.sheet_mut(0);
+            for r in 0..120_000u32 {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Number(1.0),
+                        formula: Some("1".into()),
+                    },
+                );
+            }
+        }
+        host.calc.deps = Arc::new(Deps::build(&host.wb));
+        host.calc.deps_built = true;
+
+        let keys_below: Vec<CellKey> = (0..(BULK_DEP_REBUILD_MIN_UPDATES - 1) as u32)
+            .map(|r| (0, r, 1))
+            .collect();
+        {
+            let sh = host.wb.sheet_mut(0);
+            for &(_, r, c) in &keys_below {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=A{}+1", r + 1).as_str().into()),
+                    },
+                );
+            }
+        }
+        fast_recalc_cells(&mut host, &keys_below);
+        assert!(
+            host.calc.deps_built && !host.tasks.needs_full,
+            "49,999 formulas (< BULK_DEP_REBUILD_MIN_UPDATES and < half) must stay incremental"
+        );
+        assert_eq!(
+            host.calc.pending_dep_updates.len(),
+            BULK_DEP_REBUILD_MIN_UPDATES - 1,
+            "49,999 dep updates must defer off the UI thread"
+        );
+
+        // Now test exact 50,000 formulas on the same 120k-formula workbook (half = 85,000 > 50,000).
+        host.calc.pending_dep_updates.clear();
+        host.tasks.dirty_recalc_seeds.clear();
+        let last_row = (BULK_DEP_REBUILD_MIN_UPDATES - 1) as u32;
+        host.wb.sheet_mut(0).set(
+            last_row,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("=A{}+1", last_row + 1).as_str().into()),
+            },
+        );
+        let mut keys_exact = keys_below;
+        keys_exact.push((0, last_row, 1));
+        assert_eq!(keys_exact.len(), BULK_DEP_REBUILD_MIN_UPDATES);
+
+        fast_recalc_cells(&mut host, &keys_exact);
+        assert!(
+            !host.calc.deps_built,
+            "exact 50,000 formula fill must hit BULK_DEP_REBUILD_MIN_UPDATES even when half > 50,000"
+        );
+        assert!(
+            host.tasks.needs_full,
+            "exact 50,000 formula fill must schedule adaptive background rebuild"
         );
         assert!(host.calc.pending_dep_updates.is_empty());
     }

@@ -145,21 +145,9 @@ impl Write for Payload {
 
 // Defense against accidentally passing a provider/config object as the task.
 // User text is opaque and must already be sanitized by the task builder.
-fn is_credential_field(name: &str) -> bool {
-    let mut buf = [0u8; 20];
-    let mut len = 0usize;
-    for b in name.bytes() {
-        if b == b'_' || b == b'-' {
-            continue;
-        }
-        if !b.is_ascii() || len >= buf.len() {
-            return false;
-        }
-        buf[len] = b.to_ascii_lowercase();
-        len += 1;
-    }
+fn is_normalized_credential_bytes(bytes: &[u8]) -> bool {
     matches!(
-        &buf[..len],
+        bytes,
         b"apikey"
             | b"authorization"
             | b"password"
@@ -174,6 +162,12 @@ fn is_credential_field(name: &str) -> bool {
             | b"privatekey"
             | b"bearertoken"
     )
+}
+
+fn is_credential_field(name: &str) -> bool {
+    let mut buf = StackKeyBuf::new();
+    let _ = fmt::Write::write_str(&mut buf, name);
+    buf.matches_credential()
 }
 
 #[derive(Debug)]
@@ -193,30 +187,45 @@ impl ser::Error for KeyCheckError {
     }
 }
 
+/// Normalizing stack buffer that strips `_`/`-` and lowercases ASCII on the fly,
+/// matching `is_credential_field` even for `Display`/`collect_str` keys padded with
+/// arbitrary numbers of underscores or hyphens.
 struct StackKeyBuf {
-    buf: [u8; 64],
+    buf: [u8; 20],
     len: usize,
-    overflow: bool,
+    invalid: bool,
 }
 
 impl StackKeyBuf {
     fn new() -> Self {
         Self {
-            buf: [0u8; 64],
+            buf: [0u8; 20],
             len: 0,
-            overflow: false,
+            invalid: false,
         }
+    }
+
+    fn matches_credential(&self) -> bool {
+        !self.invalid && is_normalized_credential_bytes(&self.buf[..self.len])
     }
 }
 
 impl fmt::Write for StackKeyBuf {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self.overflow || s.len() > self.buf.len() - self.len {
-            self.overflow = true;
+        if self.invalid {
             return Ok(());
         }
-        self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
-        self.len += s.len();
+        for b in s.bytes() {
+            if b == b'_' || b == b'-' {
+                continue;
+            }
+            if !b.is_ascii() || self.len >= self.buf.len() {
+                self.invalid = true;
+                return Ok(());
+            }
+            self.buf[self.len] = b.to_ascii_lowercase();
+            self.len += 1;
+        }
         Ok(())
     }
 }
@@ -421,10 +430,7 @@ impl Serializer for KeyChecker<'_> {
         use fmt::Write as _;
         let mut buf = StackKeyBuf::new();
         let _ = write!(&mut buf, "{value}");
-        if !buf.overflow
-            && let Ok(text) = std::str::from_utf8(&buf.buf[..buf.len])
-            && is_credential_field(text)
-        {
+        if buf.matches_credential() {
             self.0.set(true);
         }
         Ok(())
@@ -1056,6 +1062,31 @@ mod tests {
                 }
             )
             .is_err()
+        );
+        // `Display` / `collect_str` map keys padded with >50 leading underscores/hyphens must
+        // still be caught without overflowing `StackKeyBuf`.
+        struct PaddedDisplayKey;
+        impl Serialize for PaddedDisplayKey {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(&format_args!(
+                    "{}__API---KEY{}",
+                    "_".repeat(72),
+                    "-".repeat(16)
+                ))
+            }
+        }
+        struct PaddedDisplayMap;
+        impl Serialize for PaddedDisplayMap {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry(&PaddedDisplayKey, "redacted")?;
+                m.end()
+            }
+        }
+        let padded_err = save(&book, &PaddedDisplayMap).unwrap_err();
+        assert!(
+            padded_err.contains("凭据"),
+            "padded collect_str key must be rejected as credential, got {padded_err}"
         );
         for key in [
             "api_key",

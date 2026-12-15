@@ -2061,6 +2061,8 @@ impl SheetApp {
                         turn.calculation = Some(PendingCalculation::ScheduleIo);
                     }
                     ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else if let Some(err) = self.ai.schedule_board.take_write_error() {
+                    self.fail_ai_round(format!("保存任务进度失败：{err}"), false);
                 } else {
                     self.continue_ai_tools(ctx, false);
                 }
@@ -2908,10 +2910,22 @@ impl SheetApp {
                     ctx.request_repaint_after(std::time::Duration::from_millis(16));
                     return;
                 }
+                if let Some(err) = self.ai.schedule_board.take_write_error() {
+                    self.fail_ai_round(format!("保存任务进度失败：{err}"), false);
+                    return;
+                }
                 let summary = self.ai.schedule_board.progress.as_ref()
                     .map(|p| format!("{}，已执行 {} / {} {}。请核对工作簿和输出文件。",p.stage,p.done,p.total,p.unit))
                     .unwrap_or_else(|| "未恢复，请核对任务记录。".to_owned());
                 self.apply_ai_round(summary, None, Ok(Vec::new()), ctx);
+                return;
+            }
+            if checked.is_none()
+                && turn.pending_calls.is_empty()
+                && self.ai.schedule_board.write_pending()
+            {
+                turn.calculation = Some(PendingCalculation::ScheduleIo);
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
                 return;
             }
             let preflighted = checked.is_some();
@@ -4483,12 +4497,28 @@ impl SheetApp {
             return true;
         }
         if plan.path.is_some() && (self.tasks.saving.is_some() || self.ai.schedule_board.saving()) {
-            self.ai.status_hint = "正在核对已保存批次…".into();
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            let waiting_prelaunch = plan.waiting_prelaunch_checkpoint();
+            self.ai.status_hint = if waiting_prelaunch {
+                "正在写入本批任务进度…"
+            } else {
+                "正在核对已保存批次…"
+            }
+            .into();
+            ctx.request_repaint_after(std::time::Duration::from_millis(if waiting_prelaunch {
+                16
+            } else {
+                60
+            }));
             return true;
         }
         if plan.running || self.ai.active_round.as_ref().is_some_and(|turn| turn.calculation.is_some()) {
             return false;
+        }
+        if plan.path.is_some()
+            && let Some(err) = self.ai.schedule_board.take_write_error()
+        {
+            self.fail_ai_round(format!("无法继续执行：{err}"), false);
+            return true;
         }
         if !self.wb.calc_manual && self.ai_calculated_workbook().is_none()
             && let AiToolOutput::Calculating(job) = self.with_calculated_ai_view(
@@ -4507,7 +4537,14 @@ impl SheetApp {
             .as_mut()
             .unwrap();
         match plan.poll_check(&mut self.ai.schedule_board) {
-            Ok(None) => ctx.request_repaint_after(std::time::Duration::from_millis(80)),
+            Ok(None) => {
+                if plan.waiting_prelaunch_checkpoint() {
+                    self.ai.status_hint = "正在写入本批任务进度…".into();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                }
+            }
             Ok(Some(call)) => {
                 self.ai.schedule_board.progress = Some(plan.progress("执行中"));
                 self.start_ai_python_sandbox(call, ctx);
@@ -4531,6 +4568,12 @@ impl SheetApp {
                 {
                     if self.tasks.saving.is_some() || self.ai.schedule_board.saving() {
                         self.ai.status_hint = "请等待工作簿保存和进度核对完成".into();
+                        return;
+                    }
+                    if plan.path.is_some()
+                        && let Some(err) = self.ai.schedule_board.take_write_error()
+                    {
+                        self.fail_ai_round(format!("无法继续执行：{err}"), false);
                         return;
                     }
                     plan.resume_after_pause(&self.ai.schedule_board);
