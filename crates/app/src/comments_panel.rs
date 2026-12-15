@@ -1874,7 +1874,9 @@ impl SheetApp {
         }
         let opts = self.search_opts();
         let replace = self.find.replace.clone();
-        let replace_one = |src: &str| sheetcore::search::replace_with_opts(src, &needle, &replace, &opts);
+        let replacer = sheetcore::search::CompiledReplace::new(&needle, &replace, &opts);
+        let mut scratch = sheetcore::search::ReplaceScratch::default();
+        let mut replace_one = |src: &str| replacer.replace_with_scratch(src, &mut scratch);
         let mut by_sheet = std::collections::BTreeMap::<usize, Vec<_>>::new();
         for hit in self.find_hits() {
             let (si, r, c) = (hit.sheet, hit.row, hit.col);
