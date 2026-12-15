@@ -161,7 +161,7 @@ impl SnapshotCacheState {
         }
     }
 
-    fn evict_expired_locked(&mut self, now: Instant) {
+    fn take_expired_locked(&mut self, now: Instant) -> Vec<CachedSnapshotEntry> {
         let ttl = self.idle_ttl;
         let expired_keys: Vec<SnapshotCacheKey> = self
             .entries
@@ -170,9 +170,18 @@ impl SnapshotCacheState {
                 (now.saturating_duration_since(entry.last_used) >= ttl).then_some(k)
             })
             .collect();
+        let mut evicted = Vec::with_capacity(expired_keys.len());
         for k in expired_keys {
-            self.remove_entry_locked(&k);
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                evicted.push(removed);
+            }
         }
+        evicted
+    }
+
+    fn evict_expired_locked(&mut self, now: Instant) {
+        let _ = self.take_expired_locked(now);
     }
 
     fn insert_completed_locked(
@@ -475,10 +484,24 @@ impl HostSnapshotCache {
         state.total_bytes = 0;
     }
 
-    /// Evict entries whose idle age has reached or exceeded the configured TTL.
-    pub(crate) fn evict_expired(&self) {
-        let mut state = lock_unpoison(&self.inner);
-        state.evict_expired_locked(Instant::now());
+    /// Evict entries whose idle age has reached or exceeded the configured TTL,
+    /// dropping evicted payload buffers outside the cache mutex.
+    pub(crate) fn evict_expired(&self) -> usize {
+        let evicted = {
+            let mut state = lock_unpoison(&self.inner);
+            if state.entries.is_empty() {
+                return 0;
+            }
+            state.take_expired_locked(Instant::now())
+        };
+        let count = evicted.len();
+        drop(evicted);
+        count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ttl_for_test(&self, idle_ttl: Duration) {
+        lock_unpoison(&self.inner).idle_ttl = idle_ttl;
     }
 
     /// Total prepared payload bytes currently retained in the cache.

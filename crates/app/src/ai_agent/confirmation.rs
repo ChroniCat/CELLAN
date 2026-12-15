@@ -571,9 +571,14 @@ impl SheetApp {
                 let (r1, c1, r2, c2) = match args.get("range") {
                     Some(value) => {
                         let range = value.as_str().ok_or("区域格式无效")?;
-                        checked_ai_range(range).ok_or("区域地址无效")?
+                        if name == "style_range" {
+                            checked_ai_style_range(range).ok_or("区域地址无效")?
+                        } else {
+                            checked_ai_range(range).ok_or("区域地址无效")?
+                        }
                     }
                     None if name == "data_operation" => self.sel_rect(),
+                    None if name == "style_range" => return Err("设置样式需要指定区域".into()),
                     None => return Err("填充公式需要指定区域".into()),
                 };
                 let (r1, c1, r2, c2) = if name == "data_operation" {
@@ -646,7 +651,7 @@ impl SheetApp {
         };
         match call.name.as_str() {
             "style_range" => {
-                let rect = checked_ai_range(args["range"].as_str()?)?;
+                let rect = checked_ai_style_range(args["range"].as_str()?)?;
                 let (r1, c1, r2, c2) = rect;
                 let modify = ai_style_modifier(args, rect).ok()?;
                 let mut sampled = 0;

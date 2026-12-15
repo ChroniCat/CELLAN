@@ -674,6 +674,36 @@ impl Board {
         self.poll_results();
     }
 
+    #[cfg(test)]
+    pub(super) fn enqueue_dummy_save_for_test(
+        &mut self,
+        path: &Path,
+        rev: (u64, u64, u64),
+    ) -> Result<u64, String> {
+        let journal = Journal {
+            spec: Spec {
+                total: 2,
+                batch_size: 1,
+                mode: Mode::Workbook,
+                unit: Some("rows".into()),
+                bytes_per_item: 0,
+            },
+            code: "for i in range(batch_start, batch_end): pass".into(),
+            summary: "test".into(),
+            target: "Sheet1".into(),
+            mounts: Vec::new(),
+            output: None,
+            disk_hash: "disk".into(),
+            source_hash: "src".into(),
+            exports: Vec::new(),
+            done: Cursor::default(),
+            durable: Cursor::default(),
+            uncertain_export: false,
+            next: 1,
+        };
+        self.store(path, &journal, rev)
+    }
+
     pub(super) fn forget(&mut self) {
         self.path_epoch = self.path_epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);

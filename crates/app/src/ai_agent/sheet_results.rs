@@ -823,6 +823,154 @@ pub(super) fn build_fill_formula_writes(
     })
 }
 
+pub(super) const STYLE_RANGE_ASYNC_THRESHOLD: u64 = 2_000;
+
+pub(super) struct StyleRangeSpec {
+    pub si: usize,
+    pub sheet_id: u64,
+    pub rect: (u32, u32, u32, u32),
+    pub visible_rects: Vec<(u32, u32, u32, u32)>,
+    pub style: super::style::AiStyleSpec,
+}
+
+pub(super) enum PreparedStylePayload {
+    OfflineSheet {
+        sheet: sheetcore::Sheet,
+        styles: sheetcore::style::StyleTable,
+        changed: bool,
+    },
+    LanBatch {
+        cells: Vec<(u32, u32, u16, u8)>,
+        unique_keys: Vec<(u16, u8)>,
+    },
+}
+
+pub(super) struct PreparedStyleRange {
+    pub sheet_id: u64,
+    pub rect: (u32, u32, u32, u32),
+    pub visible_rects: Vec<(u32, u32, u32, u32)>,
+    pub style: super::style::AiStyleSpec,
+    pub payload: PreparedStylePayload,
+}
+
+pub(super) fn build_style_range_prep_offline(
+    spec: StyleRangeSpec,
+    mut sheet: sheetcore::Sheet,
+    mut styles: sheetcore::style::StyleTable,
+    cancel: Option<&AtomicBool>,
+) -> Option<PreparedStyleRange> {
+    let mut changed = false;
+    if !spec.style.is_edge_dependent() {
+        let mut cache = sheetcore::model::StyleRemapCache::new(&styles);
+        for &(r1, c1, r2, c2) in &spec.visible_rects {
+            let mut row = r1;
+            while row <= r2 {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                let strip_end = row.saturating_add(255).min(r2);
+                changed |= sheet.remap_style_rect(row, c1, strip_end, c2, |old_id| {
+                    cache.map(&mut styles, old_id, &mut |st| spec.style.apply_uniform(st))
+                });
+                let Some(next) = strip_end.checked_add(1) else {
+                    break;
+                };
+                row = next;
+            }
+        }
+    } else {
+        let mut caches: [Option<sheetcore::model::StyleRemapCache>; 16] =
+            std::array::from_fn(|_| None);
+        for &vis in &spec.visible_rects {
+            for ((sr1, sc1, sr2, sc2), edges) in
+                crate::cell_edit_ops::decompose_rect_edge_bands(spec.rect, vis)
+            {
+                let mask_idx = (edges[0] as usize)
+                    | ((edges[1] as usize) << 1)
+                    | ((edges[2] as usize) << 2)
+                    | ((edges[3] as usize) << 3);
+                let cache = caches[mask_idx]
+                    .get_or_insert_with(|| sheetcore::model::StyleRemapCache::new(&styles));
+                let mut row = sr1;
+                while row <= sr2 {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return None;
+                    }
+                    let strip_end = row.saturating_add(255).min(sr2);
+                    changed |= sheet.remap_style_rect(row, sc1, strip_end, sc2, |old_id| {
+                        cache.map(&mut styles, old_id, &mut |st| {
+                            spec.style.apply_with_edges(st, edges)
+                        })
+                    });
+                    let Some(next) = strip_end.checked_add(1) else {
+                        break;
+                    };
+                    row = next;
+                }
+            }
+        }
+    }
+    Some(PreparedStyleRange {
+        sheet_id: spec.sheet_id,
+        rect: spec.rect,
+        visible_rects: spec.visible_rects,
+        style: spec.style,
+        payload: PreparedStylePayload::OfflineSheet {
+            sheet,
+            styles,
+            changed,
+        },
+    })
+}
+
+pub(super) fn build_style_range_prep_lan(
+    spec: StyleRangeSpec,
+    sheet_snap: sheetcore::Sheet,
+    cancel: Option<&AtomicBool>,
+) -> Option<PreparedStyleRange> {
+    let total: usize = spec
+        .visible_rects
+        .iter()
+        .map(|&(r1, c1, r2, c2)| ((r2 - r1 + 1) as usize).saturating_mul((c2 - c1 + 1) as usize))
+        .sum();
+    let (or1, oc1, or2, oc2) = spec.rect;
+    let edge_dep = spec.style.is_edge_dependent();
+    let mut cells = Vec::with_capacity(total);
+    let mut unique_keys = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut idx = 0usize;
+    for &(r1, c1, r2, c2) in &spec.visible_rects {
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                if (idx & 511) == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                idx += 1;
+                let old_sid = sheet_snap.style_of(r, c);
+                let mask = if edge_dep {
+                    (u8::from(c == oc1))
+                        | (u8::from(c == oc2) << 1)
+                        | (u8::from(r == or1) << 2)
+                        | (u8::from(r == or2) << 3)
+                } else {
+                    0
+                };
+                if seen.insert((old_sid, mask)) {
+                    unique_keys.push((old_sid, mask));
+                }
+                cells.push((r, c, old_sid, mask));
+            }
+        }
+    }
+    Some(PreparedStyleRange {
+        sheet_id: spec.sheet_id,
+        rect: spec.rect,
+        visible_rects: spec.visible_rects,
+        style: spec.style,
+        payload: PreparedStylePayload::LanBatch { cells, unique_keys },
+    })
+}
+
 pub(super) struct WrittenCells {
     pub sheet_id: u64,
     pub label: String,

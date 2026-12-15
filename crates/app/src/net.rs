@@ -2120,6 +2120,13 @@ fn permute_seq_map(
 
 const MAX_SAVE_CHECKPOINTS: usize = 8;
 
+#[cfg(test)]
+pub(crate) static PREPARED_PEER_FAST_INSTALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static SNAPSHOT_PRIOR_OFFLOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// 后台在加入者监督线程中直接组装完成的列式工作簿快照，
 /// 随 `PreparedSnapshotDone` 原子移交给 UI 线程。
 #[derive(Clone)]
@@ -2129,21 +2136,47 @@ pub struct PreparedGuestSnapshot {
     pub has_seed_styles: bool,
     pub merge_ops: Vec<(usize, u32, u32, u32, u32, bool)>,
     pub overlay_ops: Vec<Op>,
+    /// 后台读线程预构建的 `Peer::cells`（含 `BaselineBook` 与全部 post-seed `overlay_ops`）。
+    /// 当安装后的工作簿元数据与预构建基线一致时，UI 线程 O(1) 移交，避免在 UI 线程重放 10 万+ op。
+    pub prepared_cells: Option<sheetcore::sync::CellOps>,
     pub max_ts: u64,
     pub host_site: u32,
 }
 
 impl std::fmt::Debug for PreparedGuestSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let overlay_len = self
+            .prepared_cells
+            .as_ref()
+            .map_or(self.overlay_ops.len(), |c| c.iter().count());
         f.debug_struct("PreparedGuestSnapshot")
             .field("sheets", &self.sheets.len())
-            .field("overlay_ops", &self.overlay_ops.len())
+            .field("overlay_ops", &overlay_len)
+            .field("prepared_cells", &self.prepared_cells.is_some())
             .finish()
     }
 }
 
 impl PreparedGuestSnapshot {
     pub fn install(self, wb: &mut sheetcore::Workbook, peer: Option<&mut sheetcore::sync::Peer>) {
+        // 先保留原工作簿 CoW 细胞页与样式页的 Arc 引用，使 `install_guest_snapshot_into_workbook`
+        // 在 UI 线程仅递减引用计数，真正的大网格释放交由后台释放队列完成。
+        let old_wb_pages: Vec<sheetcore::Sheet> = wb
+            .sheets
+            .iter()
+            .filter(|sh| !sh.is_empty() || !sh.styles.is_empty())
+            .map(sheetcore::Sheet::search_snapshot)
+            .collect();
+
+        let trivial_base_styles = wb.styles.is_empty()
+            || (wb.styles.len() == 1
+                && !self.styles.is_empty()
+                && wb.styles.get(0) == self.styles.get(0)
+                && wb.styles.theme_of(0) == Default::default()
+                && wb.styles.pattern_of(0).is_none()
+                && !wb.styles.quote_of(0));
+        let used_direct_styles = self.has_seed_styles || trivial_base_styles;
+
         sheetcore::sync::install_guest_snapshot_into_workbook(
             wb,
             self.sheets,
@@ -2151,14 +2184,58 @@ impl PreparedGuestSnapshot {
             self.has_seed_styles,
             &self.merge_ops,
         );
+
+        let mut old_peer_cells: Option<sheetcore::sync::CellOps> = None;
+        let mut discarded_prepared: Option<sheetcore::sync::CellOps> = None;
         if let Some(p) = peer {
             p.clock = p.clock.max(self.max_ts).max(1);
-            p.cells.clear();
-            let base = BaselineBook::from_workbook(self.host_site.max(1), wb);
-            p.cells.set_baseline(base);
-            for op in self.overlay_ops {
-                p.apply(op);
+            let prev = std::mem::take(&mut p.cells);
+            if !prev.is_empty() || prev.baseline().is_some() {
+                old_peer_cells = Some(prev);
             }
+            if let Some(prepared) = self.prepared_cells {
+                let baseline_matches = prepared.baseline().is_some_and(|base| {
+                    used_direct_styles
+                        && base.biff8 == wb.biff8_source.is_some()
+                        && base.sheets.len() == wb.sheets.len()
+                        && base.sheets.iter().zip(&wb.sheets).all(|(b, w)| {
+                            b.name == w.name
+                                && b.dynamic_formula_declarations()
+                                    == w.dynamic_formula_declarations()
+                        })
+                });
+                if baseline_matches {
+                    p.cells = prepared;
+                    #[cfg(test)]
+                    PREPARED_PEER_FAST_INSTALLS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let base = BaselineBook::from_workbook(self.host_site.max(1), wb);
+                    p.cells.set_baseline(base);
+                    let sorted_ops: Vec<Arc<Op>> = prepared.values().cloned().collect();
+                    if !sorted_ops.is_empty() {
+                        p.apply_shared_batch(sorted_ops);
+                    }
+                    discarded_prepared = Some(prepared);
+                }
+            } else {
+                let base = BaselineBook::from_workbook(self.host_site.max(1), wb);
+                p.cells.set_baseline(base);
+                if !self.overlay_ops.is_empty() {
+                    p.apply_batch(self.overlay_ops);
+                }
+            }
+        } else {
+            discarded_prepared = self.prepared_cells;
+        }
+
+        if !old_wb_pages.is_empty() || old_peer_cells.is_some() || discarded_prepared.is_some() {
+            #[cfg(test)]
+            SNAPSHOT_PRIOR_OFFLOADS.fetch_add(1, Ordering::Relaxed);
+            crate::recalc_sched::dispose_large_value((
+                old_wb_pages,
+                old_peer_cells,
+                discarded_prepared,
+            ));
         }
     }
 }
@@ -3490,6 +3567,10 @@ pub struct Net {
     pub(crate) before_sort_commit: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg(test)]
     host_sort_reply_timeout_ms: Arc<AtomicU64>,
+    #[cfg(test)]
+    host_lease_sweep_ms: Arc<AtomicU64>,
+    #[cfg(test)]
+    host_lease_sweep_epoch: Arc<AtomicU64>,
     /// 宿主自己也是参与者：本地租约表 + 光标表 + 事件入口
     host_locks: Option<Arc<Mutex<sheetcore::sync::LockTable>>>,
     host_cursors: Option<Arc<Mutex<HashMap<u32, Cursor>>>>,
@@ -4130,6 +4211,32 @@ fn wait_or_stopped(sig: &StopSignal, alive: &AtomicBool, dur: Duration) -> bool 
     }
     let (g2, _) = cvar
         .wait_timeout_while(g, dur, |stopped| !*stopped && alive.load(Ordering::SeqCst))
+        .unwrap_or_else(|e| e.into_inner());
+    *g2 || !alive.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn wait_or_stopped_lease(
+    sig: &StopSignal,
+    alive: &AtomicBool,
+    dur: Duration,
+    sweep_epoch: &AtomicU64,
+) -> bool {
+    if !alive.load(Ordering::SeqCst) {
+        return true;
+    }
+    let target = sweep_epoch.load(Ordering::Acquire);
+    let (lock, cvar) = &**sig;
+    let g = lock_unpoison(lock);
+    if *g || !alive.load(Ordering::SeqCst) {
+        return true;
+    }
+    let (g2, _) = cvar
+        .wait_timeout_while(g, dur, |stopped| {
+            !*stopped
+                && alive.load(Ordering::SeqCst)
+                && sweep_epoch.load(Ordering::Acquire) == target
+        })
         .unwrap_or_else(|e| e.into_inner());
     *g2 || !alive.load(Ordering::SeqCst)
 }
@@ -7565,6 +7672,16 @@ impl Net {
         self.fast_snapshot_handoff.store(true, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_lease_sweep_interval_for_test(&self, interval: Duration) {
+        self.host_lease_sweep_ms
+            .store(interval.as_millis().max(1) as u64, Ordering::Release);
+        self.host_lease_sweep_epoch.fetch_add(1, Ordering::AcqRel);
+        let (lock, cvar) = &*self.stop_signal;
+        let _g = lock_unpoison(lock);
+        cvar.notify_all();
+    }
+
     fn host_now_ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
     }
@@ -10172,6 +10289,14 @@ fn host_initialized(
         Arc::new(AtomicU64::new(HOST_SORT_REPLY_TIMEOUT.as_millis() as u64));
     #[cfg(test)]
     let host_sort_reply_timeout_for_self = host_sort_reply_timeout_ms.clone();
+    #[cfg(test)]
+    let host_lease_sweep_ms = Arc::new(AtomicU64::new(5_000));
+    #[cfg(test)]
+    let host_lease_sweep_ms_for_self = host_lease_sweep_ms.clone();
+    #[cfg(test)]
+    let host_lease_sweep_epoch = Arc::new(AtomicU64::new(0));
+    #[cfg(test)]
+    let host_lease_sweep_epoch_for_self = host_lease_sweep_epoch.clone();
     let (evt_raw_tx, evt_rx) = channel::<NetEvent>();
     let (evt_tx, wake_ctx) = EvtTx::new(evt_raw_tx, true);
     let alive = Arc::new(AtomicBool::new(true));
@@ -10486,20 +10611,35 @@ fn host_initialized(
         move || t0.elapsed().as_millis() as u64
     };
 
-    // 租约巡检：断线/崩溃的人 20 秒后自动放锁（可被 shutdown 立即唤醒退出）
+    // 租约巡检 + 宿主快照缓存过期清理：断线/崩溃的人 20 秒后自动放锁，空闲超 TTL 的快照分片自动回收（可被 shutdown 立即唤醒退出）
     {
         let room_order = room_order.clone();
         let locks = locks.clone();
         let roster = roster.clone();
         let host_dispatch = host_dispatch.clone();
+        let host_snapshot_cache = host_snapshot_cache.clone();
         let alive = alive.clone();
         let stop_signal = stop_signal.clone();
         let evt_tx = evt_tx.clone();
         let now_ms = now_ms;
+        #[cfg(test)]
+        let sweep_ms = host_lease_sweep_ms.clone();
+        #[cfg(test)]
+        let sweep_epoch = host_lease_sweep_epoch.clone();
         spawn_collecting_thread(move || loop {
-            if wait_or_stopped(&stop_signal, &alive, Duration::from_secs(5)) {
+            #[cfg(test)]
+            let stopped = wait_or_stopped_lease(
+                &stop_signal,
+                &alive,
+                Duration::from_millis(sweep_ms.load(Ordering::Acquire).max(1)),
+                &sweep_epoch,
+            );
+            #[cfg(not(test))]
+            let stopped = wait_or_stopped(&stop_signal, &alive, Duration::from_secs(5));
+            if stopped {
                 break;
             }
+            let _ = host_snapshot_cache.evict_expired();
             if lock_unpoison(&locks).is_empty() {
                 continue;
             }
@@ -13413,6 +13553,10 @@ fn host_initialized(
         before_sort_commit,
         #[cfg(test)]
         host_sort_reply_timeout_ms: host_sort_reply_timeout_for_self,
+        #[cfg(test)]
+        host_lease_sweep_ms: host_lease_sweep_ms_for_self,
+        #[cfg(test)]
+        host_lease_sweep_epoch: host_lease_sweep_epoch_for_self,
         host_locks: Some(locks_for_self),
         host_cursors: Some(cursors_for_self),
         host_styles: Some(styles_for_self),
@@ -13697,6 +13841,8 @@ struct PreparedGuestSnapshotBuilder {
     has_seed_styles: bool,
     merge_ops: Vec<(usize, u32, u32, u32, u32, bool)>,
     overlay_ops: Vec<Op>,
+    overlay_sheet_names: Vec<String>,
+    overlay_biff8: bool,
     pal_ids: Vec<u16>,
     snapshot_pal_ids: Vec<u16>,
     max_ts: u64,
@@ -13712,11 +13858,18 @@ impl PreparedGuestSnapshotBuilder {
             has_seed_styles,
             merge_ops: Vec::new(),
             overlay_ops: Vec::new(),
+            overlay_sheet_names: Vec::new(),
+            overlay_biff8: false,
             pal_ids: Vec::new(),
             snapshot_pal_ids: Vec::new(),
             max_ts: 1,
             host_site: 1,
         }
+    }
+
+    fn set_overlay_hints(&mut self, sheet_names: Vec<String>, biff8: bool) {
+        self.overlay_sheet_names = sheet_names;
+        self.overlay_biff8 = biff8;
     }
 
     fn ensure_sheet(&mut self, si: usize) -> &mut sheetcore::Sheet {
@@ -13829,15 +13982,61 @@ impl PreparedGuestSnapshotBuilder {
     }
 
     fn finish(mut self) -> PreparedGuestSnapshot {
+        if !self.overlay_sheet_names.is_empty() {
+            let _ = self.ensure_sheet(self.overlay_sheet_names.len() - 1);
+            for (sh, name) in self.sheets.iter_mut().zip(&self.overlay_sheet_names) {
+                sh.name = name.clone();
+            }
+        }
         for sh in &mut self.sheets {
             sh.loading = false;
+        }
+        // 在读线程离线构造 `BaselineBook` 并按精确 LWW 语义重放全部 post-seed `overlay_ops`，
+        // 使 UI 线程 `PreparedGuestSnapshot::install` 在元数据匹配时可 O(1) 移交 `Peer::cells`。
+        let mut tmp_wb = sheetcore::Workbook::new_blank();
+        tmp_wb.sheets = self
+            .sheets
+            .iter()
+            .map(sheetcore::Sheet::search_snapshot)
+            .collect();
+        tmp_wb.styles = self.styles.clone();
+        let mut base = BaselineBook::from_workbook(self.host_site.max(1), &tmp_wb);
+        base.biff8 = self.overlay_biff8;
+        tmp_wb.sheets.clear();
+        let mut tmp_peer = sheetcore::sync::Peer::new(0);
+        tmp_peer.clock = self.max_ts.max(1);
+        tmp_peer.cells.set_baseline(base);
+        let mut overlay_ops = std::mem::take(&mut self.overlay_ops);
+        overlay_ops.retain(|op| op.is_valid());
+        if !overlay_ops.is_empty() {
+            // 按坐标升序、(ts, site) 降序、原始序号升序排序并按坐标去重，
+            // 严格保持与 `for op in overlay_ops { p.apply(op); }` 一致的 LWW 胜出规则，
+            // 同时命中 `apply_shared_batch` 的自底向上线性建树快路径。
+            let mut indexed: Vec<(usize, Op)> = overlay_ops.into_iter().enumerate().collect();
+            indexed.sort_unstable_by(|(ia, a), (ib, b)| {
+                (a.sheet, a.row, a.col)
+                    .cmp(&(b.sheet, b.row, b.col))
+                    .then_with(|| (b.ts, b.site).cmp(&(a.ts, a.site)))
+                    .then_with(|| ia.cmp(ib))
+            });
+            let mut deduped: Vec<Arc<Op>> = Vec::with_capacity(indexed.len());
+            let mut last_key: Option<(usize, u32, u32)> = None;
+            for (_, op) in indexed {
+                let key = (op.sheet, op.row, op.col);
+                if last_key != Some(key) {
+                    last_key = Some(key);
+                    deduped.push(Arc::new(op));
+                }
+            }
+            tmp_peer.apply_shared_batch(deduped);
         }
         PreparedGuestSnapshot {
             sheets: self.sheets,
             styles: self.styles,
             has_seed_styles: self.has_seed_styles,
             merge_ops: self.merge_ops,
-            overlay_ops: self.overlay_ops,
+            overlay_ops: Vec::new(),
+            prepared_cells: Some(tmp_peer.cells),
             max_ts: self.max_ts,
             host_site: self.host_site,
         }
@@ -14959,6 +15158,12 @@ fn join_session(
                                 }
                                 shift_overlay=Vec::new();
                                 overlay_complete = true;
+                                if let Some(b) = snap_builder.as_mut() {
+                                    b.set_overlay_hints(
+                                        overlay.sheet_names().into_iter().map(str::to_owned).collect(),
+                                        overlay.biff8_source().is_some(),
+                                    );
+                                }
                                 let _ = evt_tx.send(NetEvent::CellShiftOverlay {overlay:Arc::new(overlay),seq});
                             }
                         }
@@ -15540,6 +15745,10 @@ fn join_session(
         host_sort_reply_timeout_ms: Arc::new(AtomicU64::new(
             HOST_SORT_REPLY_TIMEOUT.as_millis() as u64,
         )),
+        #[cfg(test)]
+        host_lease_sweep_ms: Arc::new(AtomicU64::new(5_000)),
+        #[cfg(test)]
+        host_lease_sweep_epoch: Arc::new(AtomicU64::new(0)),
         host_locks: None,
         host_cursors: None,
         host_styles: None,
@@ -22546,6 +22755,90 @@ mod integrity_tests {
         );
 
         drop((peer_a, peer_b));
+        host.shutdown();
+    }
+
+    #[test]
+    fn host_periodic_lease_loop_evicts_expired_snapshot_cache_entries() {
+        let _env = crate::test_env::TestEnv::new("host-snap-cache-periodic-evict");
+        let (host, port) = host_for_test(1, "Host", "cache-evict-doc", "pw-evict");
+        let addr = format!("127.0.0.1:{port}");
+
+        let mut wb = sheetcore::Workbook::new_blank();
+        for r in 0..120u32 {
+            wb.sheet_mut(0).set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::text(format!("cached-chunk-row-{r:04}")),
+                    formula: None,
+                },
+            );
+        }
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+
+        // 1) First Gen 8 guest populates HostSnapshotCache (with ZERO edit locks held).
+        let g1 = join(2, "G1".into(), "cache-evict-doc".into(), &addr, "pw-evict".into()).unwrap();
+        g1.enable_fast_snapshot_handoff();
+        let Some(NetEvent::PreparedSnapshotDone(snap1)) =
+            wait_event(&g1, 6000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
+        else {
+            panic!("first guest must receive PreparedSnapshotDone");
+        };
+        assert_eq!(snap1.sheets[0].len(), 120);
+        let cache = host.host_snapshot_cache.as_ref().expect("host snapshot cache");
+        assert!(
+            cache.cached_bytes() > 0,
+            "HostSnapshotCache must hold cached snapshot chunks after guest join"
+        );
+        assert!(
+            lock_unpoison(host.host_locks.as_ref().unwrap()).is_empty(),
+            "test verifies periodic cache eviction runs even when no edit locks are held"
+        );
+        g1.shutdown();
+
+        // 2) Configure short TTL + short periodic lease sweep interval; the background 5s lease
+        //    loop must invoke `evict_expired()` and reclaim cached snapshot bytes to 0.
+        cache.set_ttl_for_test(Duration::from_millis(40));
+        host.set_lease_sweep_interval_for_test(Duration::from_millis(15));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cache.cached_bytes() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            cache.cached_bytes(),
+            0,
+            "host periodic lease loop must call HostSnapshotCache::evict_expired() and reclaim expired entries"
+        );
+
+        // 3) A subsequent guest still joins cleanly and rebuilds fresh cached chunks.
+        cache.set_ttl_for_test(Duration::from_secs(120));
+        let g2 = join(3, "G2".into(), "cache-evict-doc".into(), &addr, "pw-evict".into()).unwrap();
+        g2.enable_fast_snapshot_handoff();
+        let Some(NetEvent::PreparedSnapshotDone(snap2)) =
+            wait_event(&g2, 6000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
+        else {
+            panic!("second guest after cache eviction must receive PreparedSnapshotDone");
+        };
+        assert_eq!(snap2.sheets[0].len(), 120);
+        assert!(cache.cached_bytes() > 0);
+
+        g2.shutdown();
         host.shutdown();
     }
 }

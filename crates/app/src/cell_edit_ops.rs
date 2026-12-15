@@ -988,7 +988,7 @@ pub(crate) fn current_style(
 }
 
 #[inline]
-fn is_axis_rect((r1, c1, r2, c2): (u32, u32, u32, u32)) -> bool {
+pub(crate) fn is_axis_rect((r1, c1, r2, c2): (u32, u32, u32, u32)) -> bool {
     (r1 == 0 && r2 >= 1_000_000) || (c1 == 0 && c2 >= 16_000)
 }
 
@@ -1264,6 +1264,98 @@ pub(crate) fn apply_style<F: Fn(&mut sheetcore::style::CellStyle)>(
     let _ = apply_style_cached(host, f);
 }
 
+/// 坐标无关批量样式入口并返回是否通过预检（供 AI `style_range` 复用统一轴/块级路径）。
+pub(crate) fn apply_style_uniform<F: Fn(&mut sheetcore::style::CellStyle)>(
+    host: &mut impl CellStyleHost,
+    f: F,
+) -> bool {
+    apply_style_cached(host, f)
+}
+
+/// 对非整行/整列可见选区执行与 `apply_style_cached` / `apply_style_rect_edges` 一致的
+/// 权限、依赖图、保护锁定与协作租约预检（零坐标展开）。
+pub(crate) fn preflight_style_non_axis_rects(
+    host: &mut impl CellStyleHost,
+    rects: &[(u32, u32, u32, u32)],
+) -> bool {
+    if rects.is_empty() {
+        *host.ctx_mut().status = "选区内没有可见单元格，未设置样式".into();
+        return false;
+    }
+    let (si, deps_pending, prot_denied) = {
+        let ctx = host.ctx_mut();
+        let si = ctx.sheet_idx;
+        let prot_denied = ctx
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells));
+        (si, ctx.deps_pending, prot_denied)
+    };
+    if deps_pending {
+        *host.ctx_mut().status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
+        return false;
+    }
+    if prot_denied && host.rects_have_locked(rects) {
+        *host.ctx_mut().status =
+            "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
+        return false;
+    }
+    if !host.write_preflight_on_op(si, &[], "设置格式", None) {
+        return false;
+    }
+    for &rect in rects {
+        if let Some((holder, row, col)) = host.lock_conflict_rect(si, rect) {
+            *host.ctx_mut().status = format!(
+                "{holder} 正在编辑 {}，不能设置格式",
+                sheetcore::cell_name(row, col)
+            );
+            return false;
+        }
+    }
+    true
+}
+
+/// 提交后台已重映射完成的单人/离线样式工作表与样式表：复核预检，走统一 `commit_cow_batch_tx`
+/// 事务入口（自动处理撤销、脏标记、版本、按显示精度重算与审计），并将旧页交由后台释放队列。
+pub(crate) fn commit_prepared_offline_style_sheet(
+    host: &mut impl CellStyleHost,
+    si: usize,
+    prepared_sheet: sheetcore::Sheet,
+    prepared_styles: sheetcore::style::StyleTable,
+    rects: &[(u32, u32, u32, u32)],
+    focus: (usize, u32, u32),
+    label: &str,
+) -> bool {
+    if host.has_net() || !preflight_style_non_axis_rects(host, rects) {
+        crate::recalc_sched::dispose_large_value((prepared_sheet, prepared_styles));
+        return false;
+    }
+    let (before_sheet, old_styles, recalc) = {
+        let ctx = host.ctx_mut();
+        if si >= ctx.wb.sheets.len() {
+            crate::recalc_sched::dispose_large_value((prepared_sheet, prepared_styles));
+            return false;
+        }
+        let before_sheet = ctx.wb.sheet(si).clone();
+        ctx.wb.sheets[si] = prepared_sheet;
+        let old_styles = std::mem::replace(&mut ctx.wb.styles, prepared_styles);
+        let recalc = if ctx.wb.precision_as_displayed {
+            sheetcore::tx::RecalcScope::Full
+        } else {
+            sheetcore::tx::RecalcScope::None
+        };
+        (before_sheet, old_styles, recalc)
+    };
+    let committed = host.commit_cow_batch_tx(label, si, &before_sheet, focus, recalc, false);
+    if let Some(undo_id) = committed {
+        host.audit_note_style_rects(label, si, rects, Some(undo_id));
+    }
+    crate::recalc_sched::dispose_large_value((before_sheet, old_styles));
+    true
+}
+
 /// Compact read-only two-tier row-interval index over selection rects for O(log K) overlap queries.
 /// Splits short (`<= 64` rows) and tall (`> 64` rows) rects so combining a whole-column selection
 /// with thousands of single-row selections never saturates the short tier's `prefix_max_r2`.
@@ -1434,7 +1526,7 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
 /// Decompose a visible rect `(vr1, vc1, vr2, vc2)` against its owning selection rect
 /// `(t, l, b, right)` into at most 9 disjoint sub-rectangles, each carrying a constant
 /// `[at_left, at_right, at_top, at_bottom]` edge mask for O(pages) slab-level style remapping.
-fn decompose_rect_edge_bands(
+pub(crate) fn decompose_rect_edge_bands(
     outer: (u32, u32, u32, u32),
     vis: (u32, u32, u32, u32),
 ) -> Vec<((u32, u32, u32, u32), [bool; 4])> {
