@@ -4291,12 +4291,13 @@ impl TxAction {
                 None,
             ));
         };
-        let arrays_changed = arrays.before != arrays.after;
+        let before_canonical = crate::peer_meta::canonical_legacy_arrays(&arrays.before);
+        let after_canonical = crate::peer_meta::canonical_legacy_arrays(&arrays.after);
+        let arrays_changed = before_canonical != after_canonical;
         if arrays_changed {
-            let expected_arrays = if redo { &arrays.before } else { &arrays.after };
+            let expected_arrays = if redo { &before_canonical } else { &after_canonical };
             let cur_canonical = crate::peer_meta::canonical_legacy_arrays(&target_sh.arrays);
-            let exp_canonical = crate::peer_meta::canonical_legacy_arrays(expected_arrays);
-            if cur_canonical != exp_canonical {
+            if cur_canonical != *expected_arrays {
                 // Another peer modified sheet.arrays (e.g., added/changed a CSE array).
                 // Refuse atomically before mutating cells so we never clobber peer CSE arrays.
                 return Some((
@@ -4319,11 +4320,68 @@ impl TxAction {
                     None,
                 ));
             }
+            // Pre-check all cell deltas in a single guard pass before mutating any cell so a
+            // partial cell conflict cannot leave a zombie sheet.arrays entry or a poisoned redo.
+            let mut precheck_skipped = 0usize;
+            if redo {
+                for d in deltas.iter() {
+                    let ok = sheets
+                        .get(d.sheet)
+                        .is_some_and(|sh| sh.identity == expected_id && d.can_replay(sh, true, guard));
+                    if !ok {
+                        precheck_skipped += 1;
+                    }
+                }
+            } else {
+                for d in deltas.iter().rev() {
+                    let ok = sheets
+                        .get(d.sheet)
+                        .is_some_and(|sh| sh.identity == expected_id && d.can_replay(sh, false, guard));
+                    if !ok {
+                        precheck_skipped += 1;
+                    }
+                }
+            }
+            if precheck_skipped > 0 {
+                return Some((
+                    Applied {
+                        touched: Vec::new(),
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: precheck_skipped,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        style_changes: Vec::new(),
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched: 0,
+                        recalc_journal: None,
+                        style_only: false,
+                    },
+                    false,
+                    None,
+                ));
+            }
         }
         let mut touched = Vec::with_capacity(deltas.len());
         let mut style_changes = Vec::new();
         let mut excluded = std::collections::HashSet::new();
-        if redo {
+        if arrays_changed {
+            if redo {
+                for d in deltas.iter() {
+                    let sh = &mut sheets[d.sheet];
+                    d.replay(sh, true, &mut style_changes);
+                    touched.push((d.sheet, d.row, d.col));
+                }
+            } else {
+                for d in deltas.iter().rev() {
+                    let sh = &mut sheets[d.sheet];
+                    d.replay(sh, false, &mut style_changes);
+                    touched.push((d.sheet, d.row, d.col));
+                }
+            }
+        } else if redo {
             for (i, d) in deltas.iter().enumerate() {
                 let Some(sh) = sheets.get_mut(d.sheet) else {
                     excluded.insert(i);
@@ -16043,6 +16101,86 @@ mod array_edit_tests {
             assert_eq!(undone.skipped, 1);
             assert!(undone.touched.is_empty());
             assert_eq!(undo.depth(), (0, 0));
+        }
+
+        // 4) Partial cell conflict when sheet.arrays changed: peer edits ONLY (2,2); undo MUST
+        //    refuse atomically so (1,1) is untouched, no zombie sheet.arrays entry is left, and
+        //    no poisoned redo entry is pushed.
+        {
+            let mut wb = Workbook::new_blank();
+            let commit = crate::tx::WorkbookTx::execute(
+                &mut wb,
+                crate::tx::TxIntent::DataTable {
+                    sheet: 0,
+                    out_rect: (1, 1, 2, 2),
+                    cells: vec![
+                        ((1, 1), Cell { value: Value::Number(10.0), formula: Some("=TABLE(A1,)".into()) }),
+                        ((2, 2), Cell { value: Value::Number(20.0), formula: Some("=TABLE(A1,)".into()) }),
+                    ],
+                },
+                (0, 1, 1),
+            )
+            .expect("execute DataTable tx");
+            let mut undo = UndoStack::new();
+            undo.push_tx(commit);
+
+            wb.sheets[0].set(2, 2, Cell { value: Value::Number(777.0), formula: None });
+            let arrays_before_undo = wb.sheets[0].arrays.clone();
+
+            let undone = undo
+                .undo_workbook(&mut wb, |_, _, _, _| true)
+                .expect("partial conflict must return Applied");
+            assert_eq!(undone.skipped, 1);
+            assert!(undone.touched.is_empty(), "zero cells must mutate on partial conflict when arrays changed");
+            assert_eq!(wb.sheets[0].value(1, 1), Value::Number(10.0), "anchor cell must stay intact");
+            assert_eq!(wb.sheets[0].value(2, 2), Value::Number(777.0), "peer cell must stay intact");
+            assert_eq!(wb.sheets[0].arrays, arrays_before_undo, "sheet.arrays must stay intact");
+            assert_eq!(undo.depth(), (0, 0), "no poisoned redo entry may be pushed");
+        }
+
+        // 5) Canonical-equal sheet.arrays (only reordered by retain+push): partial cell conflict
+        //    reverts unconflicted (1,1) cleanly and preserves valid Redo.
+        {
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].arrays.push((CellRef::new(1, 1), (1, 1, 2, 2)));
+            wb.sheets[0].arrays.push((CellRef::new(5, 5), (5, 5, 6, 6)));
+            wb.sheets[0].set(1, 1, Cell { value: Value::Number(1.0), formula: Some("=TABLE(,B1)".into()) });
+            wb.sheets[0].set(2, 2, Cell { value: Value::Number(2.0), formula: Some("=TABLE(,B1)".into()) });
+            let commit = crate::tx::WorkbookTx::execute(
+                &mut wb,
+                crate::tx::TxIntent::DataTable {
+                    sheet: 0,
+                    out_rect: (1, 1, 2, 2),
+                    cells: vec![
+                        ((1, 1), Cell { value: Value::Number(10.0), formula: Some("=TABLE(A1,)".into()) }),
+                        ((2, 2), Cell { value: Value::Number(20.0), formula: Some("=TABLE(A1,)".into()) }),
+                    ],
+                },
+                (0, 1, 1),
+            )
+            .expect("execute DataTable tx over existing out_rect");
+            let mut undo = UndoStack::new();
+            undo.push_tx(commit);
+
+            // Peer edits only (2,2); canonical arrays did not change despite Vec reorder.
+            wb.sheets[0].set(2, 2, Cell { value: Value::Number(999.0), formula: None });
+            let undone = undo
+                .undo_workbook(&mut wb, |_, _, _, _| true)
+                .expect("partial undo succeeds when canonical arrays unchanged");
+            assert_eq!(undone.skipped, 1);
+            assert_eq!(undone.touched, vec![(0, 1, 1)]);
+            assert_eq!(wb.sheets[0].value(1, 1), Value::Number(1.0));
+            assert_eq!(wb.sheets[0].value(2, 2), Value::Number(999.0));
+            assert_eq!(undo.depth(), (0, 1));
+
+            let redone = undo
+                .redo_workbook(&mut wb, |_, _, _, _| true)
+                .expect("redo of surviving (1,1) delta succeeds");
+            assert_eq!(redone.skipped, 0);
+            assert_eq!(redone.touched, vec![(0, 1, 1)]);
+            assert_eq!(wb.sheets[0].value(1, 1), Value::Number(10.0));
+            assert_eq!(wb.sheets[0].value(2, 2), Value::Number(999.0));
+            assert_eq!(undo.depth(), (1, 0));
         }
     }
 
