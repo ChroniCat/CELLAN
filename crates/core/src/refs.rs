@@ -1328,7 +1328,9 @@ impl SharedFormulaTemplate {
                 literals.push_str(&norm[start..i]);
                 continue;
             }
-            if c.is_ascii_alphabetic() || c >= 0x80 {
+            if (c.is_ascii_alphabetic() || c == b'_' || c >= 0x80)
+                && (i == 0 || !is_ident_byte(b[i - 1]))
+            {
                 let start = i;
                 let mut j = i;
                 while j < b.len()
@@ -3508,7 +3510,9 @@ fn relocate_cut_references(
             qual = None;
             continue;
         }
-        if c.is_ascii_alphabetic() || c >= 0x80 {
+        if (c.is_ascii_alphabetic() || c == b'_' || c >= 0x80)
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+        {
             let start = i;
             let mut j = i;
             while j < b.len()
@@ -3904,8 +3908,10 @@ fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool 
             }
             continue;
         }
-        // 裸表名：Sheet2!A1 / 数据!A1（表名可以是中文）
-        if c.is_ascii_alphabetic() || c >= 0x80 {
+        // 裸表名：Sheet2!A1 / _Data!A1 / 数据!A1（表名可含下划线与中文）
+        if (c.is_ascii_alphabetic() || c == b'_' || c >= 0x80)
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+        {
             let start = i;
             let mut j = i;
             while j < b.len()
@@ -4755,5 +4761,185 @@ mod cell_shift_tests {
         let mut scratch_noop = Vec::new();
         assert!(!permute_axis_with_shift_into("=A1+B2", &p_sh, 2, 2, 6, &mut scratch_noop));
         assert_eq!(scratch_noop.capacity(), 0);
+    }
+
+    #[test]
+    fn unquoted_underscore_sheet_qualifiers_shift_and_permute_accurately() {
+        let render_shared = |res: &TemplateRewriteResult,
+                             tpl: &std::sync::Arc<SharedFormulaTemplate>,
+                             row_offset: u8|
+         -> String {
+            let mut buf = String::new();
+            match res {
+                TemplateRewriteResult::Unchanged => {
+                    tpl.render_into(i64::from(row_offset), 0, &mut buf);
+                    buf
+                }
+                TemplateRewriteResult::Uniform { template, dr0, dc } => {
+                    template.render_into(
+                        i64::from(*dr0) + i64::from(row_offset),
+                        i64::from(*dc),
+                        &mut buf,
+                    );
+                    buf
+                }
+                TemplateRewriteResult::Split { runs, overrides } => {
+                    if let Some((_, s)) = overrides.iter().find(|(r, _)| *r == row_offset) {
+                        return s.to_string();
+                    }
+                    let bit = 1u64 << (row_offset % 64);
+                    let w = (row_offset / 64) as usize;
+                    for run in runs {
+                        if (run.mask[w] & bit) != 0 {
+                            run.template.render_into(
+                                i64::from(run.dr0) + i64::from(row_offset),
+                                i64::from(run.dc),
+                                &mut buf,
+                            );
+                            return buf;
+                        }
+                    }
+                    panic!("row {row_offset} missing from split rewrite result");
+                }
+            }
+        };
+
+        // 1) SharedFormulaTemplate::compile_normalized must capture full `_`-prefixed qualifiers.
+        let formula = "=_Data!B2+_1!B2+_!B2+Data!B2+B2";
+        let tpl = std::sync::Arc::new(SharedFormulaTemplate::compile_normalized(formula));
+        assert_eq!(tpl.slots.len(), 5);
+        assert_eq!(tpl.slots[0].qual, SlotQual::Sheet(std::sync::Arc::from("_Data")));
+        assert_eq!(tpl.slots[1].qual, SlotQual::Sheet(std::sync::Arc::from("_1")));
+        assert_eq!(tpl.slots[2].qual, SlotQual::Sheet(std::sync::Arc::from("_")));
+        assert_eq!(tpl.slots[3].qual, SlotQual::Sheet(std::sync::Arc::from("Data")));
+        assert_eq!(tpl.slots[4].qual, SlotQual::Own);
+
+        let mask = [0b11u64, 0, 0, 0]; // rows 0 and 1 (dr=0 -> B2, dr=1 -> B3)
+        let targets = ["_Data", "_1", "_", "Data", "Own"];
+        let own = "Own";
+
+        // 2) Row/Col insert & delete: both legacy `rewrite` and `rewrite_shared_run_mapped_shift`
+        //    must agree across every target sheet (no cross-contamination between `_Data`, `Data`,
+        //    `_1`, `_`, and `Own`).
+        let shift_cases: &[(Axis, u32, u32, bool)] = &[
+            (Axis::Row, 0, 2, false), // insert 2 rows before row 1: B2->B4, B3->B5
+            (Axis::Row, 1, 1, true),  // delete row 2: B2->#REF!, B3->B2
+            (Axis::Col, 0, 2, false), // insert 2 cols before col A: B2->D2, B3->D3
+            (Axis::Col, 1, 1, true),  // delete col B: B2->#REF!, B3->#REF!
+        ];
+        for &target in &targets {
+            for &(axis, at, n, delete) in shift_cases {
+                let sh = Shift {
+                    axis,
+                    at,
+                    n,
+                    delete,
+                    target_sheet: target.into(),
+                    own_sheet: own.into(),
+                    ..Default::default()
+                };
+                let ms = MappedShift { shift: &sh, insertions: &[] };
+                let mut cache = TemplateRewriteCache::default();
+                let shared_res = rewrite_shared_run_mapped_shift(&tpl, 0, 0, mask, &ms, false, &mut cache);
+
+                let expected_cell = |row_off: u8, matches_target: bool| -> &'static str {
+                    if !matches_target {
+                        return if row_off == 0 { "B2" } else { "B3" };
+                    }
+                    match (axis, delete, row_off) {
+                        (Axis::Row, false, 0) => "B4",
+                        (Axis::Row, false, 1) => "B5",
+                        (Axis::Row, true, 0) => "#REF!",
+                        (Axis::Row, true, 1) => "B2",
+                        (Axis::Col, false, 0) => "D2",
+                        (Axis::Col, false, 1) => "D3",
+                        (Axis::Col, true, _) => "#REF!",
+                        _ => unreachable!(),
+                    }
+                };
+
+                for row_off in 0..=1u8 {
+                    let row_formula = if row_off == 0 {
+                        "=_Data!B2+_1!B2+_!B2+Data!B2+B2"
+                    } else {
+                        "=_Data!B3+_1!B3+_!B3+Data!B3+B3"
+                    };
+                    let want = format!(
+                        "=_Data!{}+_1!{}+_!{}+Data!{}+{}",
+                        expected_cell(row_off, target == "_Data"),
+                        expected_cell(row_off, target == "_1"),
+                        expected_cell(row_off, target == "_"),
+                        expected_cell(row_off, target == "Data"),
+                        expected_cell(row_off, target == "Own"),
+                    );
+                    assert_eq!(
+                        rewrite(row_formula, &sh),
+                        want,
+                        "rewrite mismatch target={target} axis={axis:?} delete={delete} row_off={row_off}"
+                    );
+                    assert_eq!(
+                        render_shared(&shared_res, &tpl, row_off),
+                        want,
+                        "shared rewrite mismatch target={target} axis={axis:?} delete={delete} row_off={row_off}"
+                    );
+                }
+            }
+        }
+
+        // 3) Row & Col permute across `_Data`, `_1`, `_`, `Data`, and `Own`.
+        for &target in &targets {
+            for axis in [Axis::Row, Axis::Col] {
+                let (from, n, at) = (1u32, 1u32, 3u32); // move row/col 2 (idx 1) to idx 3 (4th)
+                let sh = Shift {
+                    axis,
+                    at: from.min(at),
+                    n: (from + n).max(at + n) - from.min(at),
+                    delete: false,
+                    target_sheet: target.into(),
+                    own_sheet: own.into(),
+                    ..Default::default()
+                };
+                let mut cache = TemplateRewriteCache::default();
+                let shared_res = rewrite_shared_run_permute(&tpl, 0, 0, [1, 0, 0, 0], &sh, from, n, at, &mut cache);
+                let moved = match axis {
+                    Axis::Row => "B4",
+                    Axis::Col => "D2",
+                };
+                let pick = |matches_target: bool| if matches_target { moved } else { "B2" };
+                let want = format!(
+                    "=_Data!{}+_1!{}+_!{}+Data!{}+{}",
+                    pick(target == "_Data"),
+                    pick(target == "_1"),
+                    pick(target == "_"),
+                    pick(target == "Data"),
+                    pick(target == "Own"),
+                );
+                assert_eq!(
+                    permute_axis(formula, axis, from, n, at, target, own),
+                    want,
+                    "permute_axis mismatch target={target} axis={axis:?}"
+                );
+                assert_eq!(
+                    render_shared(&shared_res, &tpl, 0),
+                    want,
+                    "shared permute mismatch target={target} axis={axis:?}"
+                );
+            }
+        }
+
+        // 4) Cut/move relocation (`relocate_moved_rect`) on `_Data`, `_1`, `_`, `Data`, `Own`.
+        for &target in &targets {
+            let got = relocate_moved_rect(formula, own, target, (1, 1, 1, 1), target, 3, 2);
+            let pick = |matches_target: bool| if matches_target { "D5" } else { "B2" };
+            let want = format!(
+                "=_Data!{}+_1!{}+_!{}+Data!{}+{}",
+                pick(target == "_Data"),
+                pick(target == "_1"),
+                pick(target == "_"),
+                pick(target == "Data"),
+                pick(target == "Own"),
+            );
+            assert_eq!(got, want, "relocate_moved_rect mismatch target={target}");
+        }
     }
 }

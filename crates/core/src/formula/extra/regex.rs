@@ -14,6 +14,12 @@ type Compiled = Result<Arc<Pattern>, ErrKind>;
 type CacheKey = (String, bool);
 
 const MATCH_LIMIT: u32 = 250_000;
+const MULTI_MATCH_FREE_CALLS: u32 = 8;
+const MULTI_MATCH_LIMIT: u32 = 50_000;
+const SLOW_MULTI_MATCH_LIMIT: u32 = 8_000;
+const MULTI_MATCH_SLOW_MS: u64 = 15;
+const MULTI_MATCH_TIME_BUDGET_MS: u64 = 100;
+const MAX_MULTI_MATCH_CALLS: u32 = 140_000;
 const DEPTH_LIMIT: u32 = 1_000;
 const HEAP_LIMIT_KIB: u32 = 8 * 1024;
 const JIT_STACK_START: usize = 32 * 1024;
@@ -38,10 +44,21 @@ struct CalloutEnumerateBlock {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct SubstituteCalloutBlock {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
     fn pcre2_set_callout_8(
         context: *mut pcre2_match_context_8,
         callback: Option<unsafe extern "C" fn(*mut CalloutBlock, *mut c_void) -> i32>,
+        data: *mut c_void,
+    ) -> i32;
+
+    fn pcre2_set_substitute_callout_8(
+        context: *mut pcre2_match_context_8,
+        callback: Option<unsafe extern "C" fn(*mut SubstituteCalloutBlock, *mut c_void) -> i32>,
         data: *mut c_void,
     ) -> i32;
 
@@ -65,6 +82,83 @@ unsafe extern "C" fn count_step(_: *mut CalloutBlock, data: *mut c_void) -> i32 
     }
     *budget -= 1;
     0
+}
+
+#[derive(Default)]
+struct MultiMatchBudget {
+    calls: u32,
+    started_at: Option<std::time::Instant>,
+    slow: bool,
+    limit_modified: bool,
+    aborted: bool,
+}
+
+impl MultiMatchBudget {
+    #[inline]
+    fn set_limit(&mut self, context: *mut pcre2_match_context_8, limit: u32) {
+        unsafe {
+            pcre2_set_match_limit_8(context, limit);
+        }
+        self.limit_modified = true;
+    }
+
+    #[inline]
+    fn record_step(&mut self, context: *mut pcre2_match_context_8) -> bool {
+        self.calls = self.calls.saturating_add(1);
+        if self.calls < MULTI_MATCH_FREE_CALLS {
+            return true;
+        }
+        if self.calls == MULTI_MATCH_FREE_CALLS {
+            self.started_at = Some(std::time::Instant::now());
+            self.set_limit(context, MULTI_MATCH_LIMIT);
+            return true;
+        }
+        if self.calls > MAX_MULTI_MATCH_CALLS {
+            self.aborted = true;
+            return false;
+        }
+        if self.slow || (self.calls & 15) == 0 {
+            let elapsed = self
+                .started_at
+                .expect("multi-match timer initialized at free-call threshold")
+                .elapsed();
+            if elapsed >= std::time::Duration::from_millis(MULTI_MATCH_TIME_BUDGET_MS) {
+                self.aborted = true;
+                return false;
+            }
+            if !self.slow && elapsed >= std::time::Duration::from_millis(MULTI_MATCH_SLOW_MS) {
+                self.slow = true;
+                self.set_limit(context, SLOW_MULTI_MATCH_LIMIT);
+            }
+        }
+        true
+    }
+}
+
+struct SubCalloutState<'a> {
+    budget: &'a mut MultiMatchBudget,
+    context: *mut pcre2_match_context_8,
+}
+
+struct SubCalloutGuard {
+    context: *mut pcre2_match_context_8,
+}
+
+impl Drop for SubCalloutGuard {
+    fn drop(&mut self) {
+        unsafe {
+            pcre2_set_substitute_callout_8(self.context, None, ptr::null_mut());
+        }
+    }
+}
+
+unsafe extern "C" fn count_substitute(_: *mut SubstituteCalloutBlock, data: *mut c_void) -> i32 {
+    let state = unsafe { &mut *data.cast::<SubCalloutState<'_>>() };
+    if state.budget.record_step(state.context) {
+        0
+    } else {
+        -1
+    }
 }
 
 static CACHE: LazyLock<RwLock<std::collections::HashMap<CacheKey, Compiled>>> =
@@ -323,6 +417,7 @@ impl Pattern {
             populated: 0,
             last_empty: None,
             budget: CALLOUT_STEP_BUDGET,
+            multi_budget: MultiMatchBudget::default(),
         })
     }
 }
@@ -339,14 +434,22 @@ pub(super) struct Matches<'a> {
     populated: usize,
     last_empty: Option<usize>,
     budget: u32,
+    multi_budget: MultiMatchBudget,
 }
 
 impl Drop for Matches<'_> {
     fn drop(&mut self) {
+        let ctx = self.scratch.context.as_ptr();
         if self.pattern.has_callout {
             // Never leave a stack-local budget pointer inside the pooled match_context.
             unsafe {
-                pcre2_set_callout_8(self.scratch.context.as_ptr(), None, ptr::null_mut());
+                pcre2_set_callout_8(ctx, None, ptr::null_mut());
+            }
+        }
+        if self.multi_budget.limit_modified {
+            // Always restore the default per-match limit before returning scratch to TLS.
+            unsafe {
+                pcre2_set_match_limit_8(ctx, MATCH_LIMIT);
             }
         }
     }
@@ -370,7 +473,11 @@ impl<'a> Matches<'a> {
 
     pub(super) fn next(&mut self) -> Result<bool, ErrKind> {
         self.attach_budget();
+        let ctx_ptr = self.scratch.context.as_ptr();
         loop {
+            if !self.multi_budget.record_step(ctx_ptr) {
+                return Err(ErrKind::Value);
+            }
             self.start = self.next_offset;
             self.options = if self.retry_empty {
                 PCRE2_ANCHORED | PCRE2_NOTEMPTY_ATSTART
@@ -509,6 +616,23 @@ impl<'a> Matches<'a> {
             .min(MAX_BUFFER);
         let ctx_ptr = self.scratch.context.as_ptr();
         let data_ptr = self.scratch.data.as_ptr();
+        let is_global = (options & PCRE2_SUBSTITUTE_GLOBAL) != 0;
+        let mut sub_state = SubCalloutState {
+            budget: &mut self.multi_budget,
+            context: ctx_ptr,
+        };
+        let _sub_guard = if is_global {
+            unsafe {
+                pcre2_set_substitute_callout_8(
+                    ctx_ptr,
+                    Some(count_substitute),
+                    (&raw mut sub_state).cast(),
+                );
+            }
+            Some(SubCalloutGuard { context: ctx_ptr })
+        } else {
+            None
+        };
         loop {
             if self.scratch.out_buf.len() < capacity {
                 self.scratch.out_buf.resize(capacity, 0);
@@ -530,6 +654,9 @@ impl<'a> Matches<'a> {
                     &mut length,
                 )
             };
+            if sub_state.budget.aborted {
+                return Err(ErrKind::Value);
+            }
             if rc == PCRE2_ERROR_NOMEMORY && buf_cap < MAX_BUFFER {
                 capacity = MAX_BUFFER;
                 continue;
@@ -651,5 +778,135 @@ mod tests {
         );
         // Subsequent normal pattern on the same pooled TLS context still works cleanly.
         assert!(pat.matches("INV-2026-999").unwrap().next().unwrap());
+    }
+
+    #[test]
+    fn multi_match_and_global_substitute_enforce_cumulative_redos_budget_without_hurting_jit() {
+        // 1) Adversarial 32k-char global REGEXREPLACE (occurrence = 0) with per-match backtracking
+        //    STRICTLY BELOW single-match MATCH_LIMIT (250k): `(?:a|aa){16}b` takes ~131k steps,
+        //    so a single match SUCCEEDS, whereas 32k matches without cumulative budgeting would
+        //    burn ~4.2 BILLION steps!
+        let long_a = "a".repeat(32_000);
+        let evil_near_limit =
+            compile(r"(*NO_START_OPT)(*NO_AUTO_POSSESS)(?:a|aa){16}b|a", false).unwrap();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert!(evil_near_limit.jit_size() > 0);
+        assert_eq!(
+            evil_near_limit.matches(&"a".repeat(40)).unwrap().next(),
+            Ok(true),
+            "single match of evil_near_limit (~131k steps) must be strictly below 250k MATCH_LIMIT"
+        );
+
+        let t0 = std::time::Instant::now();
+        let rep_res = evil_near_limit.matches(&long_a).unwrap().replace("x", 0);
+        let rep_elapsed = t0.elapsed();
+        assert_eq!(
+            rep_res,
+            Err(ErrKind::Value),
+            "adversarial global replace must abort with #VALUE!"
+        );
+        assert!(
+            rep_elapsed < std::time::Duration::from_secs(2),
+            "adversarial global replace must terminate rapidly, took {rep_elapsed:?}"
+        );
+
+        // 2) Same adversarial pattern under REGEXEXTRACT(..., 1) multi-match loop (`next()`).
+        let t1 = std::time::Instant::now();
+        let mut ext_m = evil_near_limit.matches(&long_a).unwrap();
+        let mut ext_res = Ok(());
+        while match ext_m.next() {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(e) => {
+                ext_res = Err(e);
+                false
+            }
+        } {}
+        let ext_elapsed = t1.elapsed();
+        assert_eq!(
+            ext_res,
+            Err(ErrKind::Value),
+            "adversarial multi-match extract must abort with #VALUE!"
+        );
+        assert!(
+            ext_elapsed < std::time::Duration::from_secs(2),
+            "adversarial multi-match extract must terminate rapidly, took {ext_elapsed:?}"
+        );
+
+        // 3) Same adversarial pattern under REGEXREPLACE(..., -1) negative occurrence loop.
+        let t2 = std::time::Instant::now();
+        let neg_res = evil_near_limit.matches(&long_a).unwrap().replace("x", -1);
+        let neg_elapsed = t2.elapsed();
+        assert_eq!(
+            neg_res,
+            Err(ErrKind::Value),
+            "adversarial negative-occurrence replace must abort with #VALUE!"
+        );
+        assert!(
+            neg_elapsed < std::time::Duration::from_secs(2),
+            "adversarial negative-occurrence replace must terminate rapidly, took {neg_elapsed:?}"
+        );
+
+        // 4) Moderate per-match backtracking (~32k steps per match, below MULTI_MATCH_LIMIT=50k!)
+        //    must still be bounded by the cumulative slow-mode & wall-clock budget.
+        let evil_moderate =
+            compile(r"(*NO_START_OPT)(*NO_AUTO_POSSESS)(?:a|aa){14}b|a", false).unwrap();
+        assert_eq!(
+            evil_moderate.matches(&"a".repeat(40)).unwrap().next(),
+            Ok(true),
+            "single match of evil_moderate (~32k steps) must succeed"
+        );
+        let t3 = std::time::Instant::now();
+        let mod_res = evil_moderate.matches(&long_a).unwrap().replace("x", 0);
+        let mod_elapsed = t3.elapsed();
+        assert_eq!(
+            mod_res,
+            Err(ErrKind::Value),
+            "moderate per-match ReDoS over 32k chars must hit cumulative budget"
+        );
+        assert!(
+            mod_elapsed < std::time::Duration::from_secs(2),
+            "moderate per-match ReDoS must terminate rapidly, took {mod_elapsed:?}"
+        );
+
+        // 5) Pooled TLS scratch must restore full MATCH_LIMIT (250k) and detach substitute_callout
+        //    after an aborted call! Verify a single match needing ~131k (>50k, <250k) steps still succeeds.
+        let single_ok = evil_near_limit.matches(&"a".repeat(40)).unwrap().next();
+        assert_eq!(
+            single_ok,
+            Ok(true),
+            "TLS match_limit must be restored to 250k after multi-match budget abort"
+        );
+
+        // 6) Legitimate 32k-char global REGEXREPLACE and REGEXEXTRACT must still succeed cleanly
+        //    and fast under JIT (no false positives from cumulative budgeting).
+        let legit_a = "a".repeat(32_767);
+        let simple_a = compile("a", false).unwrap();
+        let replaced = simple_a
+            .matches(&legit_a)
+            .unwrap()
+            .replace("b", 0)
+            .unwrap()
+            .expect("32,767 legitimate replacements must succeed");
+        assert_eq!(replaced.len(), 32_767);
+        assert!(replaced.bytes().all(|b| b == b'b'));
+
+        let pairs = "12-34,".repeat(5_000);
+        let pair_pat = compile(r"(\d+)-(\d+)", false).unwrap();
+        let swapped = pair_pat
+            .matches(&pairs)
+            .unwrap()
+            .replace("$2-$1", 0)
+            .unwrap()
+            .expect("5,000 backreference replacements must succeed");
+        assert!(swapped.starts_with("34-12,34-12,"));
+        assert_eq!(swapped.len(), pairs.len());
+
+        let mut pair_m = pair_pat.matches(&pairs).unwrap();
+        let mut count = 0usize;
+        while pair_m.next().unwrap() {
+            count += 1;
+        }
+        assert_eq!(count, 5_000);
     }
 }

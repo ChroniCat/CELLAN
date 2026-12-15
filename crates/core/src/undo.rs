@@ -5482,32 +5482,36 @@ impl CowBatchAction {
         spill_styles: &mut std::collections::HashMap<CellRef, u16>,
         arcs: &mut ArcHeapCounter,
     ) {
-        // Replay in forward order so duplicate coordinates in `deltas` keep first `before` and last `after`.
-        let mut seen = crate::model::CellJournal::default();
+        // Replay in forward order so duplicate coordinates in `deltas` keep first `before` and last `after`
+        // independently for content, style, dynamic declarations, and overwritten spills.
+        let mut seen_dynamic = crate::model::CellJournal::default();
         let has_spills = !overwritten_spills.is_empty();
         for d in deltas {
             let key = CellRef::new(d.row, d.col);
-            let first_visit = seen.insert(key);
-            let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
-            if first_visit && old_dynamic {
-                before_dynamic.insert(key);
+            let mut dynamic_changed = false;
+            if let Some((old_dynamic, new_dynamic)) = d.dynamic {
+                let first_dynamic = seen_dynamic.insert(key);
+                if first_dynamic && old_dynamic {
+                    before_dynamic.insert(key);
+                }
+                if new_dynamic {
+                    after_dynamic.insert(key);
+                } else {
+                    after_dynamic.remove_if_present(&key);
+                }
+                dynamic_changed = old_dynamic != new_dynamic;
             }
-            if new_dynamic {
-                after_dynamic.insert(key);
-            } else {
-                after_dynamic.remove_if_present(&key);
-            }
-            let was_spill = first_visit && has_spills && overwritten_spills.contains(&key);
+            let was_spill =
+                has_spills && overwritten_spills.contains(&key) && before_spilled.insert(key);
             if was_spill {
-                before_spilled.insert(key);
                 spill_styles.insert(key, d.before_style);
             }
-            let cell_changed = was_spill
-                || old_dynamic != new_dynamic
-                || !d.before.same_input(&d.after)
-                || cell_mask.contains(&key);
+            let had_cell = cell_mask.contains(&key);
+            let cell_changed =
+                was_spill || dynamic_changed || !d.before.same_input(&d.after) || had_cell;
             if cell_changed {
-                if first_visit && !d.before.is_blank() {
+                let first_cell = !had_cell;
+                if first_cell && !d.before.is_blank() {
                     before_cells.set(d.row, d.col, d.before.clone());
                 }
                 if d.after.is_blank() {
@@ -5517,23 +5521,28 @@ impl CowBatchAction {
                 } else {
                     after_cells.set(d.row, d.col, d.after.clone());
                 }
-                cell_mask.insert(key);
+                if first_cell {
+                    cell_mask.insert(key);
+                }
                 blank_style_mask.remove(&key);
-                if d.before_style == d.after_style && d.before_style != 0 && !style_mask.contains(&key) {
-                    if first_visit && d.before.is_blank() {
+                if d.before_style == d.after_style && !style_mask.contains(&key) {
+                    if first_cell && d.before.is_blank() && d.before_style != 0 {
                         before_styles.insert(key, d.before_style);
                     }
-                    if d.after.is_blank() {
+                    if d.after.is_blank() && d.after_style != 0 {
                         after_styles.insert(key, d.after_style);
+                    } else if !d.after.is_blank() {
+                        after_styles.remove(&key);
                     }
                 }
             }
-            if d.before_style != d.after_style || style_mask.contains(&key) {
-                if first_visit {
+            let had_style = style_mask.contains(&key);
+            if d.before_style != d.after_style || had_style {
+                if !had_style {
                     before_styles.insert(key, d.before_style);
+                    style_mask.insert(key);
                 }
                 after_styles.insert(key, d.after_style);
-                style_mask.insert(key);
                 if !cell_changed && d.before.is_blank() && d.after.is_blank() {
                     blank_style_mask.insert(key);
                 } else {
@@ -14982,5 +14991,218 @@ mod array_edit_tests {
             Value::Text("old-0".into()),
             "non-conflicting sheet 0 cell must still undo cleanly"
         );
+    }
+
+    #[test]
+    fn cow_batch_ingest_general_deltas_preserves_duplicate_coord_content_style_dynamic_and_spill() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].identity = 777;
+
+        let c_num = |n: f64| Cell { value: Value::Number(n), formula: None };
+        let c_dyn = |f: &str| Cell { value: Value::Empty, formula: Some(f.into()) };
+
+        // Row 0: style-only (1 -> 2), then content-only (10 -> 20).
+        // Row 1: content-only (30 -> 40), then style-only (3 -> 4).
+        // Row 2: style-only (dynamic: None, 5 -> 6), then dynamic formula overwritten (Some((true, false)), "=SEQUENCE(2)" -> 99).
+        // Row 3: dynamic formula set (Some((false, true)), 11 -> "=SEQUENCE(3)"), then style-only (dynamic: None, 7 -> 8).
+        // Row 4: style-only on overwritten spill tail (9 -> 10), then overwrite spill tail (200 -> 55).
+        // Row 5: overwrite spill tail (300 -> 66, style 11 -> 11), then style-only (11 -> 12).
+        // Row 6: no-op delta, then content (70 -> 80) + style (13 -> 14), then second content (80 -> 90).
+        // Plus padding rows (10..10 + COW_BATCH_THRESHOLD) to trigger Entry::CowBatch via push_tx.
+        let mut deltas = Vec::with_capacity(COW_BATCH_THRESHOLD + 16);
+
+        // Row 0 (final state on sheet: Num(20), style 2)
+        wb.sheets[0].set(0, 0, c_num(20.0));
+        wb.sheets[0].set_style(0, 0, 2);
+        deltas.push(CellDelta {
+            sheet: 0, row: 0, col: 0,
+            before: c_num(10.0), after: c_num(10.0),
+            before_style: 1, after_style: 2, dynamic: None,
+        });
+        deltas.push(CellDelta {
+            sheet: 0, row: 0, col: 0,
+            before: c_num(10.0), after: c_num(20.0),
+            before_style: 2, after_style: 2, dynamic: None,
+        });
+
+        // Row 1 (final state on sheet: Num(40), style 4)
+        wb.sheets[0].set(1, 0, c_num(40.0));
+        wb.sheets[0].set_style(1, 0, 4);
+        deltas.push(CellDelta {
+            sheet: 0, row: 1, col: 0,
+            before: c_num(30.0), after: c_num(40.0),
+            before_style: 3, after_style: 3, dynamic: None,
+        });
+        deltas.push(CellDelta {
+            sheet: 0, row: 1, col: 0,
+            before: c_num(40.0), after: c_num(40.0),
+            before_style: 3, after_style: 4, dynamic: None,
+        });
+
+        // Row 2 (final state on sheet: Num(99), style 6, dynamic = false)
+        wb.sheets[0].set(2, 0, c_num(99.0));
+        wb.sheets[0].set_style(2, 0, 6);
+        wb.sheets[0].set_dynamic_formula_declaration(2, 0, false);
+        deltas.push(CellDelta {
+            sheet: 0, row: 2, col: 0,
+            before: c_dyn("=SEQUENCE(2)"), after: c_dyn("=SEQUENCE(2)"),
+            before_style: 5, after_style: 6, dynamic: None,
+        });
+        deltas.push(CellDelta {
+            sheet: 0, row: 2, col: 0,
+            before: c_dyn("=SEQUENCE(2)"), after: c_num(99.0),
+            before_style: 6, after_style: 6, dynamic: Some((true, false)),
+        });
+
+        // Row 3 (final state on sheet: "=SEQUENCE(3)", style 8, dynamic = true)
+        wb.sheets[0].set(3, 0, c_dyn("=SEQUENCE(3)"));
+        wb.sheets[0].set_style(3, 0, 8);
+        wb.sheets[0].set_dynamic_formula_declaration(3, 0, true);
+        deltas.push(CellDelta {
+            sheet: 0, row: 3, col: 0,
+            before: c_num(11.0), after: c_dyn("=SEQUENCE(3)"),
+            before_style: 7, after_style: 7, dynamic: Some((false, true)),
+        });
+        deltas.push(CellDelta {
+            sheet: 0, row: 3, col: 0,
+            before: c_dyn("=SEQUENCE(3)"), after: c_dyn("=SEQUENCE(3)"),
+            before_style: 7, after_style: 8, dynamic: None,
+        });
+
+        // Row 4 (final state on sheet: Num(55), style 10, not spilled)
+        wb.sheets[0].set(4, 0, c_num(55.0));
+        wb.sheets[0].set_style(4, 0, 10);
+        deltas.push(CellDelta {
+            sheet: 0, row: 4, col: 0,
+            before: c_num(200.0), after: c_num(200.0),
+            before_style: 9, after_style: 10, dynamic: None,
+        });
+        deltas.push(CellDelta {
+            sheet: 0, row: 4, col: 0,
+            before: c_num(200.0), after: c_num(55.0),
+            before_style: 10, after_style: 10, dynamic: None,
+        });
+
+        // Row 5 (final state on sheet: Num(66), style 12, not spilled)
+        wb.sheets[0].set(5, 0, c_num(66.0));
+        wb.sheets[0].set_style(5, 0, 12);
+        deltas.push(CellDelta {
+            sheet: 0, row: 5, col: 0,
+            before: c_num(300.0), after: c_num(66.0),
+            before_style: 11, after_style: 11, dynamic: None,
+        });
+        deltas.push(CellDelta {
+            sheet: 0, row: 5, col: 0,
+            before: c_num(66.0), after: c_num(66.0),
+            before_style: 11, after_style: 12, dynamic: None,
+        });
+
+        // Row 6 (final state on sheet: Num(90), style 14)
+        wb.sheets[0].set(6, 0, c_num(90.0));
+        wb.sheets[0].set_style(6, 0, 14);
+        deltas.push(CellDelta {
+            sheet: 0, row: 6, col: 0,
+            before: c_num(70.0), after: c_num(70.0),
+            before_style: 13, after_style: 13, dynamic: None,
+        });
+        deltas.push(CellDelta {
+            sheet: 0, row: 6, col: 0,
+            before: c_num(70.0), after: c_num(80.0),
+            before_style: 13, after_style: 14, dynamic: None,
+        });
+        deltas.push(CellDelta {
+            sheet: 0, row: 6, col: 0,
+            before: c_num(80.0), after: c_num(90.0),
+            before_style: 14, after_style: 14, dynamic: None,
+        });
+
+        // Padding to exceed COW_BATCH_THRESHOLD (and duplicate coords ensure ingest_general_deltas runs).
+        for i in 0..COW_BATCH_THRESHOLD as u32 {
+            let r = 10 + i;
+            wb.sheets[0].set(r, 0, c_num(f64::from(r)));
+            deltas.push(CellDelta {
+                sheet: 0, row: r, col: 0,
+                before: Cell::default(), after: c_num(f64::from(r)),
+                before_style: 0, after_style: 0, dynamic: None,
+            });
+        }
+
+        let mut stack = UndoStack::new();
+        stack.push_tx(crate::tx::TxCommit::from_delta(
+            "dup-coord-cow",
+            (0, 0, 0),
+            crate::tx::TxDelta::CellBatch {
+                deltas: std::sync::Arc::new(deltas),
+                sheet_ids: vec![(0, 777)],
+                overwritten_spills: vec![(0, 4, 0), (0, 5, 0)],
+                inherited_before: Vec::new(),
+                rich: Vec::new(),
+            },
+            crate::tx::TxEffects::default(),
+            0,
+        ));
+        assert!(
+            matches!(stack.done.last(), Some(Entry::CowBatch(_, _))),
+            "batch above COW_BATCH_THRESHOLD must compress via CowBatchAction::ingest_general_deltas"
+        );
+
+        // Undo must restore ALL original values, styles, dynamic flags, and spill markers without skipping.
+        let undone = stack.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo ok");
+        assert_eq!(undone.skipped, 0, "undo must not skip any duplicate-coord cell");
+
+        assert_eq!(wb.sheets[0].get(0, 0).expect("row 0 restored").value, Value::Number(10.0));
+        assert_eq!(wb.sheets[0].style_of(0, 0), 1);
+
+        assert_eq!(wb.sheets[0].get(1, 0).expect("row 1 restored").value, Value::Number(30.0));
+        assert_eq!(wb.sheets[0].style_of(1, 0), 3);
+
+        assert_eq!(wb.sheets[0].formula_of(2, 0), Some("=SEQUENCE(2)"));
+        assert_eq!(wb.sheets[0].style_of(2, 0), 5);
+        assert!(wb.sheets[0].is_declared_dynamic_formula(2, 0), "row 2 dynamic must restore to true");
+
+        assert_eq!(wb.sheets[0].get(3, 0).expect("row 3 restored").value, Value::Number(11.0));
+        assert_eq!(wb.sheets[0].formula_of(3, 0), None);
+        assert_eq!(wb.sheets[0].style_of(3, 0), 7);
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(3, 0), "row 3 dynamic must restore to false");
+
+        assert_eq!(wb.sheets[0].get(4, 0).expect("row 4 restored").value, Value::Number(200.0));
+        assert_eq!(wb.sheets[0].style_of(4, 0), 9);
+        assert!(wb.sheets[0].spilled.contains(&CellRef::new(4, 0)), "row 4 must restore spill marker");
+
+        assert_eq!(wb.sheets[0].get(5, 0).expect("row 5 restored").value, Value::Number(300.0));
+        assert_eq!(wb.sheets[0].style_of(5, 0), 11);
+        assert!(wb.sheets[0].spilled.contains(&CellRef::new(5, 0)), "row 5 must restore spill marker");
+
+        assert_eq!(wb.sheets[0].get(6, 0).expect("row 6 restored").value, Value::Number(70.0));
+        assert_eq!(wb.sheets[0].style_of(6, 0), 13);
+
+        // Redo must restore ALL final values, styles, dynamic flags, and clear overwritten spills.
+        let redone = stack.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo ok");
+        assert_eq!(redone.skipped, 0, "redo must not skip any duplicate-coord cell");
+
+        assert_eq!(wb.sheets[0].get(0, 0).expect("row 0 redone").value, Value::Number(20.0));
+        assert_eq!(wb.sheets[0].style_of(0, 0), 2);
+
+        assert_eq!(wb.sheets[0].get(1, 0).expect("row 1 redone").value, Value::Number(40.0));
+        assert_eq!(wb.sheets[0].style_of(1, 0), 4);
+
+        assert_eq!(wb.sheets[0].get(2, 0).expect("row 2 redone").value, Value::Number(99.0));
+        assert_eq!(wb.sheets[0].style_of(2, 0), 6);
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(2, 0));
+
+        assert_eq!(wb.sheets[0].formula_of(3, 0), Some("=SEQUENCE(3)"));
+        assert_eq!(wb.sheets[0].style_of(3, 0), 8);
+        assert!(wb.sheets[0].is_declared_dynamic_formula(3, 0), "row 3 dynamic must redo to true");
+
+        assert_eq!(wb.sheets[0].get(4, 0).expect("row 4 redone").value, Value::Number(55.0));
+        assert_eq!(wb.sheets[0].style_of(4, 0), 10);
+        assert!(!wb.sheets[0].spilled.contains(&CellRef::new(4, 0)));
+
+        assert_eq!(wb.sheets[0].get(5, 0).expect("row 5 redone").value, Value::Number(66.0));
+        assert_eq!(wb.sheets[0].style_of(5, 0), 12);
+        assert!(!wb.sheets[0].spilled.contains(&CellRef::new(5, 0)));
+
+        assert_eq!(wb.sheets[0].get(6, 0).expect("row 6 redone").value, Value::Number(90.0));
+        assert_eq!(wb.sheets[0].style_of(6, 0), 14);
     }
 }
