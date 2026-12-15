@@ -779,7 +779,11 @@ impl SheetApp {
         let mut chart_ui_consumed = false;
         let mut pending_chart_interaction: Option<(usize, chart_view::ChartInteractionOut)> = None;
         let mut pending_pivot_chart_filter: Option<(u64, sheetcore::pivot_engine::PivotFilterTarget, egui::Pos2)> = None;
-        if !self.wb.sheet(self.sheet_idx).charts.is_empty() {
+        if self.wb.sheet(self.sheet_idx).charts.is_empty() {
+            if self.caches.cf_inputs.has_charts_cache() {
+                self.caches.cf_inputs.clear_charts_cache();
+            }
+        } else {
             let clip = egui::Rect::from_min_max(
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 egui::pos2(origin.x + avail.x, origin.y + avail.y),
@@ -829,7 +833,7 @@ impl SheetApp {
                     } else {
                         let sh = &self.wb.sheets[self.sheet_idx];
                         let ch = &sh.charts[ci];
-                        let shapes = self.caches.cf_inputs.chart_shapes_for_surface(
+                        let shapes = self.caches.cf_inputs.chart_screen_shapes_for_surface(
                             &p2,
                             sh,
                             self.doc_gen,
@@ -841,7 +845,9 @@ impl SheetApp {
                             date_sys,
                             dark_canvas,
                         );
-                        grid_render_cache::paint_translated_shapes(&p2, &shapes, rect.min.to_vec2());
+                        if !shapes.is_empty() {
+                            p2.extend(shapes.iter().cloned());
+                        }
                     }
                     if self.interaction.selected_chart() == Some(ci) {
                         let canvas_pal = grid_pal.canvas_ui_palette();

@@ -1544,7 +1544,25 @@ const SHEET_RENDER_LRU_CAP: usize = 16;
 const SHEET_STASH_MAX_CELLS: usize = 4_096;
 const CELL_GALLEY_CACHE_CAP: usize = 2_048;
 
-type ChartsEpochKey = (u64, u64, DateSystem, FontAtlasId, crate::theme::AppTheme, bool);
+type ChartsEpochKey = (
+    u64,
+    u64,
+    DateSystem,
+    FontAtlasId,
+    crate::theme::AppTheme,
+    bool,
+    u32,
+    u32,
+    bool,
+);
+
+#[derive(Clone)]
+pub(crate) struct CachedChartShapes {
+    pub(crate) fp: u64,
+    pub(crate) verified_source_gen: u64,
+    pub(crate) local: Arc<[Shape]>,
+    pub(crate) screen: Option<([u32; 2], Arc<[Shape]>)>,
+}
 
 struct CellGalleyEntry {
     text: Box<str>,
@@ -1613,7 +1631,7 @@ struct SheetRenderStash {
     cf_cache: Option<CfViewportCache>,
     merges: MergeCache,
     grid: RetainedGridCache,
-    charts: HashMap<(usize, [u32; 2]), (u64, Arc<[Shape]>)>,
+    charts: HashMap<(usize, [u32; 2]), CachedChartShapes>,
     charts_epoch: Option<ChartsEpochKey>,
 }
 
@@ -1680,9 +1698,21 @@ pub(super) struct Rules {
     pub(crate) merges: MergeCache,
     pub(crate) sparks: SparkCache,
     pub(crate) grid: RetainedGridCache,
-    /// 图表局部坐标系 `(0, 0, w, h)` 形状缓存，键为 `(chart_idx, [w_bits, h_bits])`，存 `(single_chart_fp, Arc<[Shape]>)`。
-    pub(crate) charts: HashMap<(usize, [u32; 2]), (u64, Arc<[Shape]>)>,
+    /// 图表局部坐标系 `(0, 0, w, h)` 与最近一次屏幕原点 `rect.min` 形状缓存，键为 `(chart_idx, [w_bits, h_bits])`。
+    pub(crate) charts: HashMap<(usize, [u32; 2]), CachedChartShapes>,
     pub(crate) charts_epoch: Option<ChartsEpochKey>,
+    /// Strong CoW pin to the active sheet's `SharedList<Chart>` (`Arc<Vec<Chart>>`) so steady-state
+    /// hover/blink/scroll/unrelated-edit frames verify immutability in O(1) via `ptr_eq` without
+    /// recomputing `single_chart_fingerprint`. Unpinned during continuous `doc_gen`-bumping chart
+    /// edits so `SharedList::deref_mut` stays in-place (`strong_count == 1`).
+    charts_source: Option<sheetcore::model::SharedList<sheetcore::charts::Chart>>,
+    charts_source_gen: u64,
+    charts_last_doc_sig: Option<(u64, u64)>,
+    charts_unpinned_pass: Option<u64>,
+    #[cfg(test)]
+    pub(crate) chart_fp_computations: u64,
+    #[cfg(test)]
+    pub(crate) chart_screen_translations: u64,
     /// Bounded per-sheet render LRU keyed by globally unique `sheet.identity` so switching sheets
     /// and workbook tabs reuses `RuleIndex`, `CfStats`, `cf_cache`, `MergeCache`, `RetainedGridCache`,
     /// and `charts` in O(1) while strictly rejecting any mutation via `(doc_uid, coord_epoch, doc_gen, CellVersion)`.
@@ -1741,10 +1771,23 @@ impl Rules {
     }
 
     #[inline]
-    pub fn clear_sheet_lru(&mut self) {
-        self.sheet_lru.clear();
+    pub(crate) fn clear_charts_cache(&mut self) {
         self.charts.clear();
         self.charts_epoch = None;
+        self.charts_source = None;
+        self.charts_last_doc_sig = None;
+        self.charts_unpinned_pass = None;
+    }
+
+    #[inline]
+    pub(crate) fn has_charts_cache(&self) -> bool {
+        !self.charts.is_empty() || self.charts_source.is_some()
+    }
+
+    #[inline]
+    pub fn clear_sheet_lru(&mut self) {
+        self.sheet_lru.clear();
+        self.clear_charts_cache();
         self.cell_galleys.clear();
         self.cell_galley_epoch = None;
         if let Some(w) = self.cf_worker.as_mut() {
@@ -1774,6 +1817,13 @@ impl Rules {
             .cf_worker
             .as_ref()
             .is_some_and(|w| w.in_flight.as_ref().is_some_and(|(id, _)| *id == old_id));
+        let mut stashed_charts = std::mem::take(&mut self.charts);
+        for entry in stashed_charts.values_mut() {
+            entry.screen = None;
+        }
+        self.charts_source = None;
+        self.charts_last_doc_sig = None;
+        self.charts_unpinned_pass = None;
         let stash = SheetRenderStash {
             sheet_id: old_id,
             doc_uid: self.active_doc_uid,
@@ -1793,7 +1843,7 @@ impl Rules {
             cf_cache: cf_cache.take(),
             merges: std::mem::take(&mut self.merges),
             grid: old_grid,
-            charts: std::mem::take(&mut self.charts),
+            charts: stashed_charts,
             charts_epoch: self.charts_epoch.take(),
         };
         if let Some(pos) = self.sheet_lru.iter().position(|s| s.sheet_id == old_id) {
@@ -1823,8 +1873,7 @@ impl Rules {
         *cf_cache = None;
         self.merges = MergeCache::default();
         self.grid = RetainedGridCache::default();
-        self.charts.clear();
-        self.charts_epoch = None;
+        self.clear_charts_cache();
     }
 
     /// Stash outgoing sheet render state into the cross-tab bounded LRU while keeping the
@@ -1953,6 +2002,9 @@ impl Rules {
             self.grid = restored.grid;
             self.charts = restored.charts;
             self.charts_epoch = restored.charts_epoch;
+            self.charts_source = None;
+            self.charts_last_doc_sig = None;
+            self.charts_unpinned_pass = None;
             if restored.cf_stats_valid
                 && (*cf_stats_gen != u64::MAX || (can_restore_forced && doc_meta_exact))
             {
@@ -2341,13 +2393,131 @@ impl Rules {
         )
     }
 
+    fn sync_charts_source(
+        &mut self,
+        sh: &Sheet,
+        doc_gen: u64,
+        wb_epoch: u64,
+        pass_nr: u64,
+    ) -> bool {
+        let doc_sig = (doc_gen, wb_epoch);
+        if self
+            .charts_source
+            .as_ref()
+            .is_some_and(|src| src.ptr_eq(&sh.charts))
+        {
+            self.charts_last_doc_sig = Some(doc_sig);
+            return true;
+        }
+        let doc_changed = self.charts_last_doc_sig.is_some_and(|prev| prev != doc_sig);
+        self.charts_last_doc_sig = Some(doc_sig);
+        if doc_changed || self.charts_unpinned_pass == Some(pass_nr) {
+            self.charts_source = None;
+            self.charts_unpinned_pass = Some(pass_nr);
+            return false;
+        }
+        self.charts_unpinned_pass = None;
+        self.charts_source = Some(sh.charts.clone());
+        self.charts_source_gen = self.charts_source_gen.wrapping_add(1);
+        if self.charts_source_gen == 0 {
+            self.charts.clear();
+            self.charts_source_gen = 1;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_chart_entry(
+        &mut self,
+        painter: &egui::Painter,
+        sh: &Sheet,
+        doc_gen: u64,
+        wb_epoch: u64,
+        fonts_gen: u64,
+        ci: usize,
+        rect: Rect,
+        ch: &sheetcore::charts::Chart,
+        date_system: DateSystem,
+        dark_canvas: bool,
+    ) -> &mut CachedChartShapes {
+        let ctx = painter.ctx();
+        let epoch = (
+            sh.identity,
+            fonts_gen,
+            date_system,
+            FontAtlasId::current(ctx),
+            crate::theme::current_theme(),
+            dark_canvas,
+            ctx.pixels_per_point().to_bits(),
+            chart_path_feathering_bits(ctx),
+            crate::i18n::is_en(),
+        );
+        if self.charts_epoch.as_ref() != Some(&epoch) {
+            self.charts.clear();
+            self.charts_epoch = Some(epoch);
+            self.charts_source = None;
+            self.charts_last_doc_sig = None;
+            self.charts_unpinned_pass = None;
+        }
+
+        let pass_nr = ctx.cumulative_pass_nr();
+        let source_pinned = self.sync_charts_source(sh, doc_gen, wb_epoch, pass_nr);
+        let ch_in_sheet =
+            source_pinned && sh.charts.get(ci).is_some_and(|s_ch| std::ptr::eq(s_ch, ch));
+        let rkey = [rect.width().to_bits(), rect.height().to_bits()];
+
+        if ch_in_sheet
+            && self
+                .charts
+                .get(&(ci, rkey))
+                .is_some_and(|e| e.verified_source_gen == self.charts_source_gen)
+        {
+            return self.charts.get_mut(&(ci, rkey)).unwrap();
+        }
+
+        #[cfg(test)]
+        {
+            self.chart_fp_computations = self.chart_fp_computations.wrapping_add(1);
+        }
+        let ch_fp = single_chart_fingerprint(ch);
+        let verified_gen = if ch_in_sheet { self.charts_source_gen } else { 0 };
+        if self.charts.get(&(ci, rkey)).is_some_and(|e| e.fp == ch_fp) {
+            let entry = self.charts.get_mut(&(ci, rkey)).unwrap();
+            entry.verified_source_gen = verified_gen;
+            return entry;
+        }
+
+        let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
+        let raw_shapes = crate::chart_view::build_chart_shapes_for_surface(
+            painter,
+            local_rect,
+            ch,
+            date_system,
+            dark_canvas,
+        );
+        let built: Arc<[Shape]> = pre_tessellate_chart_paths(ctx, raw_shapes).into();
+        if self.charts.len() > 256 {
+            self.charts.clear();
+        }
+        self.charts.insert(
+            (ci, rkey),
+            CachedChartShapes {
+                fp: ch_fp,
+                verified_source_gen: verified_gen,
+                local: built,
+                screen: None,
+            },
+        );
+        self.charts.get_mut(&(ci, rkey)).unwrap()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chart_shapes_for_surface(
         &mut self,
         painter: &egui::Painter,
         sh: &Sheet,
-        _doc_gen: u64,
-        _wb_epoch: u64,
+        doc_gen: u64,
+        wb_epoch: u64,
         fonts_gen: u64,
         ci: usize,
         rect: Rect,
@@ -2355,39 +2525,83 @@ impl Rules {
         date_system: DateSystem,
         dark_canvas: bool,
     ) -> Arc<[Shape]> {
-        let epoch = (
-            sh.identity,
-            fonts_gen,
-            date_system,
-            FontAtlasId::current(painter.ctx()),
-            crate::theme::current_theme(),
-            dark_canvas,
-        );
-        if self.charts_epoch.as_ref() != Some(&epoch) {
-            self.charts.clear();
-            self.charts_epoch = Some(epoch);
-        }
-        let ch_fp = single_chart_fingerprint(ch);
-        let rkey = [rect.width().to_bits(), rect.height().to_bits()];
-        if let Some((cached_fp, cached)) = self.charts.get(&(ci, rkey)) {
-            if *cached_fp == ch_fp {
-                return cached.clone();
-            }
-        }
-        let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
-        let built: Arc<[Shape]> = crate::chart_view::build_chart_shapes_for_surface(
+        self.ensure_chart_entry(
             painter,
-            local_rect,
+            sh,
+            doc_gen,
+            wb_epoch,
+            fonts_gen,
+            ci,
+            rect,
             ch,
             date_system,
             dark_canvas,
         )
-        .into();
-        if self.charts.len() > 256 {
-            self.charts.clear();
+        .local
+        .clone()
+    }
+
+    /// 返回按最近一次屏幕原点 `rect.min` 缓存的已平移图表图元：
+    /// 悬停、光标闪烁、选区变动等非滚动帧 `rect.min` 不变时直接 O(1) `Arc::clone` 复用，
+    /// 零 `Mesh` 顶点/索引深拷贝、零 `Galley` 深拷贝、零 `Shape::Path` 重跑三角化、零指纹重算。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chart_screen_shapes_for_surface(
+        &mut self,
+        painter: &egui::Painter,
+        sh: &Sheet,
+        doc_gen: u64,
+        wb_epoch: u64,
+        fonts_gen: u64,
+        ci: usize,
+        rect: Rect,
+        ch: &sheetcore::charts::Chart,
+        date_system: DateSystem,
+        dark_canvas: bool,
+    ) -> Arc<[Shape]> {
+        let delta = rect.min.to_vec2();
+        let origin = [rect.min.x.to_bits(), rect.min.y.to_bits()];
+        let mut translated_now = false;
+        let result = {
+            let entry = self.ensure_chart_entry(
+                painter,
+                sh,
+                doc_gen,
+                wb_epoch,
+                fonts_gen,
+                ci,
+                rect,
+                ch,
+                date_system,
+                dark_canvas,
+            );
+            if entry.local.is_empty() || delta == Vec2::ZERO {
+                entry.local.clone()
+            } else if let Some((cached_origin, cached_screen)) = &entry.screen
+                && *cached_origin == origin
+            {
+                cached_screen.clone()
+            } else {
+                let translated: Arc<[Shape]> = entry
+                    .local
+                    .iter()
+                    .map(|s| {
+                        let mut s = s.clone();
+                        s.translate(delta);
+                        s
+                    })
+                    .collect();
+                entry.screen = Some((origin, translated.clone()));
+                translated_now = true;
+                translated
+            }
+        };
+        #[cfg(test)]
+        if translated_now {
+            self.chart_screen_translations = self.chart_screen_translations.wrapping_add(1);
         }
-        self.charts.insert((ci, rkey), (ch_fp, built.clone()));
-        built
+        #[cfg(not(test))]
+        let _ = translated_now;
+        result
     }
 
     /// O(number of pivots on sheet) fast fingerprint avoiding O(total pivot rows) hashing every frame.
@@ -2437,8 +2651,82 @@ impl Rules {
     }
 }
 
+#[inline]
+fn chart_path_feathering_bits(ctx: &egui::Context) -> u32 {
+    let ppp = ctx.pixels_per_point();
+    let feathering = ctx.tessellation_options(|o| {
+        if o.feathering && ppp > 0.0 {
+            o.feathering_size_in_pixels / ppp
+        } else {
+            0.0
+        }
+    });
+    feathering.to_bits()
+}
+
+/// 将静态图表局部缓存中的 `Shape::Path`（`ColorMode::Solid`）按当前 DPI 与抗锯齿羽化参数预三角化为
+/// `Shape::Mesh(Arc<Mesh>)`，按绘制顺序合并相邻路径并保持与非路径图元的精确 Z 序，避免帧末 `Tessellator`
+/// 每帧重跑路径三角化。
+fn pre_tessellate_chart_paths(ctx: &egui::Context, shapes: Vec<Shape>) -> Vec<Shape> {
+    fn has_tessellatable_path(shape: &Shape) -> bool {
+        match shape {
+            Shape::Path(p) => matches!(p.stroke.color, egui::epaint::ColorMode::Solid(_)),
+            Shape::Vec(v) => v.iter().any(has_tessellatable_path),
+            _ => false,
+        }
+    }
+    if !shapes.iter().any(has_tessellatable_path) {
+        return shapes;
+    }
+    let ppp = ctx.pixels_per_point();
+    let mut opts = ctx.tessellation_options(|o| *o);
+    opts.coarse_tessellation_culling = false;
+    let mut tess = egui::epaint::Tessellator::new(ppp, opts, [1, 1], Vec::new());
+
+    let mut out: Vec<Shape> = Vec::with_capacity(shapes.len());
+    let mut pending_mesh: Option<Mesh> = None;
+
+    fn flush_mesh(pending: &mut Option<Mesh>, out: &mut Vec<Shape>) {
+        if let Some(m) = pending.take()
+            && !m.is_empty()
+        {
+            out.push(Shape::Mesh(Arc::new(m)));
+        }
+    }
+
+    fn visit(
+        shape: Shape,
+        tess: &mut egui::epaint::Tessellator,
+        pending: &mut Option<Mesh>,
+        out: &mut Vec<Shape>,
+    ) {
+        match shape {
+            Shape::Path(p) if matches!(p.stroke.color, egui::epaint::ColorMode::Solid(_)) => {
+                let mesh = pending.get_or_insert_with(Mesh::default);
+                tess.tessellate_path(&p, mesh);
+            }
+            Shape::Vec(children) => {
+                for child in children {
+                    visit(child, tess, pending, out);
+                }
+            }
+            other => {
+                flush_mesh(pending, out);
+                out.push(other);
+            }
+        }
+    }
+
+    for s in shapes {
+        visit(s, &mut tess, &mut pending_mesh, &mut out);
+    }
+    flush_mesh(&mut pending_mesh, &mut out);
+    out
+}
+
 /// 把局部坐标系 `(0, 0, w, h)` 缓存的图表 `Shape` 平移到屏幕位置 `delta = rect.min.to_vec2()` 绘制。
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn paint_translated_shapes(painter: &egui::Painter, shapes: &[Shape], delta: Vec2) {
     if shapes.is_empty() {
         return;
@@ -2579,10 +2867,16 @@ pub(crate) fn charts_fingerprint(charts: &[sheetcore::charts::Chart]) -> u64 {
         ax.show_major_grid.hash(h);
         ax.show_minor_grid.hash(h);
         ax.hidden.hash(h);
+        ax.is_date_axis.hash(h);
+        ax.base_time_unit.hash(h);
+        ax.major_time_unit.hash(h);
+        ax.minor_time_unit.hash(h);
     };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     charts.len().hash(&mut h);
     for ch in charts {
+        ch.rotation.hash(&mut h);
+        ch.is_chartex.hash(&mut h);
         std::mem::discriminant(&ch.kind).hash(&mut h);
         ch.title.hash(&mut h);
         ch.subtitle.hash(&mut h);
@@ -3342,23 +3636,53 @@ mod tests {
             });
         };
         run_frame(&mut app);
-        let ptr1 = app
+        let (ptr1, screen_ptr1) = app
             .caches.cf_inputs
             .charts
             .values()
             .next()
-            .map(|(_, a)| Arc::as_ptr(a) as *const Shape as usize)
+            .map(|entry| {
+                (
+                    Arc::as_ptr(&entry.local) as *const Shape as usize,
+                    entry
+                        .screen
+                        .as_ref()
+                        .map(|(_, s)| Arc::as_ptr(s) as *const Shape as usize),
+                )
+            })
             .expect("chart shapes cached");
+        let fp_before = app.caches.cf_inputs.chart_fp_computations;
+        let trans_before = app.caches.cf_inputs.chart_screen_translations;
         app.sel = (4, 4);
         run_frame(&mut app);
-        let ptr2 = app
+        let (ptr2, screen_ptr2) = app
             .caches.cf_inputs
             .charts
             .values()
             .next()
-            .map(|(_, a)| Arc::as_ptr(a) as *const Shape as usize)
+            .map(|entry| {
+                (
+                    Arc::as_ptr(&entry.local) as *const Shape as usize,
+                    entry
+                        .screen
+                        .as_ref()
+                        .map(|(_, s)| Arc::as_ptr(s) as *const Shape as usize),
+                )
+            })
             .expect("chart shapes still cached");
         assert_eq!(ptr1, ptr2, "chart shape Arc must be reused on hover/selection frames");
+        assert_eq!(
+            screen_ptr1, screen_ptr2,
+            "screen-space chart shape Arc must be reused on hover/selection frames"
+        );
+        assert_eq!(
+            app.caches.cf_inputs.chart_fp_computations, fp_before,
+            "hover/selection frame must skip single_chart_fingerprint"
+        );
+        assert_eq!(
+            app.caches.cf_inputs.chart_screen_translations, trans_before,
+            "hover/selection frame must skip screen re-translation"
+        );
 
         app.doc.compare.compare = Some((Workbook::new_blank(), 0, egui::Vec2::ZERO));
         let run_compare = |app: &mut SheetApp| {
@@ -4940,5 +5264,484 @@ mod tests {
         // Explicit full layout invalidation clears the scan LRU too.
         pb.invalidate_layout_and_pivot_caches();
         assert!(pb.font_scan_lru.is_empty());
+    }
+
+    #[test]
+    fn chart_screen_cache_reuses_arc_skips_fingerprint_and_pretessellates_paths() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut sh = Sheet::new("ChartPerfCache");
+        let ch = sheetcore::charts::Chart {
+            kind: sheetcore::charts::ChartKind::Area,
+            title: "Revenue Trend".into(),
+            series: vec![sheetcore::charts::Series {
+                name: "Rev".into(),
+                cats: vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()],
+                vals: vec![12.0, 28.0, 22.0, 39.0],
+                marker: sheetcore::charts::MarkerStyle::Diamond,
+                ..Default::default()
+            }],
+            legend: true,
+            anchor: (1, 1, 12, 7),
+            legend_pos: "r".into(),
+            axis_x: "Quarter".into(),
+            axis_y: "USD".into(),
+            ..Default::default()
+        };
+        sh.charts.push(ch);
+
+        let mut rules = Rules::default();
+        let fonts_gen = crate::system_fonts::generation();
+        let r1 = egui::Rect::from_min_size(egui::pos2(80.0, 60.0), egui::vec2(360.0, 220.0));
+        let r2 = egui::Rect::from_min_size(egui::pos2(140.0, 190.0), egui::vec2(360.0, 220.0));
+        let r3 = egui::Rect::from_min_size(egui::pos2(140.0, 190.0), egui::vec2(420.0, 220.0));
+
+        let run_pass = |ctx: &egui::Context, ppp: f32, f: &mut dyn FnMut(&egui::Painter)| {
+            ctx.set_pixels_per_point(ppp);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| f(ui.painter()));
+            });
+        };
+
+        // 1) Cold build: raw chart has Shape::Path, cached shapes pre-tessellate all solid paths into Mesh.
+        let mut screen1: Option<Arc<[Shape]>> = None;
+        let mut local1: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            let raw_shapes = crate::chart_view::build_chart_shapes_for_surface(
+                painter,
+                egui::Rect::from_min_size(Pos2::ZERO, r1.size()),
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            );
+            assert!(
+                raw_shapes.iter().any(|s| matches!(s, Shape::Path(_))),
+                "Area+Diamond chart must emit raw Shape::Path before cache pre-tessellation"
+            );
+            let s1 = rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                1,
+                0,
+                fonts_gen,
+                0,
+                r1,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            );
+            let l1 = rules.chart_shapes_for_surface(
+                painter,
+                &sh,
+                1,
+                0,
+                fonts_gen,
+                0,
+                r1,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            );
+            assert!(
+                !l1.iter().any(|s| matches!(s, Shape::Path(_))),
+                "cached local chart shapes must pre-tessellate Shape::Path into Shape::Mesh"
+            );
+            assert!(
+                !s1.iter().any(|s| matches!(s, Shape::Path(_))),
+                "cached screen chart shapes must contain no Shape::Path"
+            );
+            assert!(l1.iter().any(|s| matches!(s, Shape::Text(_))));
+            assert!(l1.iter().any(|s| matches!(s, Shape::Mesh(_))));
+            // Validate pre-tessellated meshes and check tessellated triangle count matches direct path tessellation.
+            let mut tess_raw = egui::epaint::Tessellator::new(
+                1.0,
+                ctx.tessellation_options(|o| *o),
+                [1024, 1024],
+                Vec::new(),
+            );
+            let mut raw_tris = 0usize;
+            for shape in raw_shapes {
+                if let Shape::Path(p) = shape {
+                    let mut m = Mesh::default();
+                    tess_raw.tessellate_path(&p, &mut m);
+                    raw_tris += m.indices.len() / 3;
+                }
+            }
+            let mut cached_mesh_tris = 0usize;
+            for shape in l1.iter() {
+                if let Shape::Mesh(m) = shape {
+                    assert!(m.is_valid(), "pre-tessellated chart Mesh must be valid");
+                    cached_mesh_tris += m.indices.len() / 3;
+                }
+            }
+            assert!(
+                cached_mesh_tris >= raw_tris && raw_tris > 0,
+                "pre-tessellated Mesh must preserve all path triangles (raw={raw_tris}, cached={cached_mesh_tris})"
+            );
+            screen1 = Some(s1);
+            local1 = Some(l1);
+        });
+        let screen1 = screen1.unwrap();
+        let local1 = local1.unwrap();
+        let fp_after_cold = rules.chart_fp_computations;
+        let trans_after_cold = rules.chart_screen_translations;
+        assert_eq!(fp_after_cold, 1, "cold build computes fingerprint once");
+        assert_eq!(trans_after_cold, 1, "cold build translates screen shapes once");
+
+        // 2) Steady-state hover/blink/unrelated-cell-edit frame (same rect.min):
+        //    ZERO fingerprint, ZERO screen translation, ZERO Galley/Mesh deep copy!
+        let mut screen2: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            screen2 = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                42, // unrelated cell edit bumped doc_gen without touching sh.charts
+                0,
+                fonts_gen,
+                0,
+                r1,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            ));
+        });
+        let screen2 = screen2.unwrap();
+        assert!(Arc::ptr_eq(&screen1, &screen2), "steady frame must reuse screen Arc<[Shape]>");
+        assert_eq!(
+            rules.chart_fp_computations, fp_after_cold,
+            "steady frame (even after unrelated doc_gen bump) must not recompute single_chart_fingerprint"
+        );
+        assert_eq!(
+            rules.chart_screen_translations, trans_after_cold,
+            "steady frame must not re-translate shapes"
+        );
+        for (a, b) in screen1.iter().zip(screen2.iter()) {
+            match (a, b) {
+                (Shape::Text(ta), Shape::Text(tb)) => {
+                    assert!(Arc::ptr_eq(&ta.galley, &tb.galley), "Text Galley Arc must stay shared");
+                }
+                (Shape::Mesh(ma), Shape::Mesh(mb)) => {
+                    assert!(Arc::ptr_eq(ma, mb), "Mesh Arc must stay shared on steady frames");
+                }
+                _ => {}
+            }
+        }
+
+        // 3) Scroll frame (rect.min changes, size unchanged):
+        //    ZERO fingerprint, local Arc reused, Text Galley Arc STILL preserved (no deep copy!),
+        //    only 1 screen translation, Mesh bounds shifted by exact delta.
+        let mut screen3: Option<Arc<[Shape]>> = None;
+        let mut local3: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            screen3 = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                42,
+                0,
+                fonts_gen,
+                0,
+                r2,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            ));
+            local3 = Some(rules.chart_shapes_for_surface(
+                painter,
+                &sh,
+                42,
+                0,
+                fonts_gen,
+                0,
+                r2,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            ));
+        });
+        let screen3 = screen3.unwrap();
+        let local3 = local3.unwrap();
+        assert!(Arc::ptr_eq(&local1, &local3), "scroll must reuse local Arc<[Shape]>");
+        assert!(!Arc::ptr_eq(&screen1, &screen3), "scroll must produce shifted screen Arc<[Shape]>");
+        assert_eq!(
+            rules.chart_fp_computations, fp_after_cold,
+            "scroll frame must skip single_chart_fingerprint"
+        );
+        assert_eq!(rules.chart_screen_translations, trans_after_cold + 1);
+        let delta2 = r2.min.to_vec2();
+        for (l, s) in local3.iter().zip(screen3.iter()) {
+            match (l, s) {
+                (Shape::Text(tl), Shape::Text(ts)) => {
+                    assert!(
+                        Arc::ptr_eq(&tl.galley, &ts.galley),
+                        "scroll translation must preserve Arc<Galley> via epaint scaling==1.0 fast path"
+                    );
+                    assert_eq!(ts.pos, tl.pos + delta2);
+                }
+                (Shape::Mesh(ml), Shape::Mesh(ms)) => {
+                    assert_eq!(ms.calc_bounds(), ml.calc_bounds().translate(delta2));
+                }
+                _ => {}
+            }
+        }
+
+        // 4) In-place chart mutation WITHOUT doc_gen bump (e.g. title or rotation) MUST invalidate!
+        sh.charts[0].rotation = 15 * 60_000;
+        let mut screen4: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            screen4 = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                42,
+                0,
+                fonts_gen,
+                0,
+                r2,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            ));
+        });
+        assert!(!Arc::ptr_eq(&screen3, screen4.as_ref().unwrap()), "rotation change must invalidate cache");
+
+        // 5) Continuous live slider edit WITH doc_gen bump: must invalidate every tick AND unpin
+        //    charts_source so sh.charts stays uniquely owned, then re-pin on next steady pass.
+        sh.charts[0].rotation = 0;
+        sh.charts[0].title = "Drag1".into();
+        let mut screen_d1: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            screen_d1 = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                43,
+                0,
+                fonts_gen,
+                0,
+                r2,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            ));
+        });
+        assert!(rules.charts_source.is_none(), "active doc_gen chart edit should unpin charts_source");
+        sh.charts[0].title = "Drag2".into();
+        let mut screen_d2: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            screen_d2 = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                44,
+                0,
+                fonts_gen,
+                0,
+                r2,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            ));
+        });
+        assert!(!Arc::ptr_eq(screen_d1.as_ref().unwrap(), screen_d2.as_ref().unwrap()));
+        // Next steady pass re-pins, and the following pass hits 0 fingerprints.
+        let mut screen_settled: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            screen_settled = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                44,
+                0,
+                fonts_gen,
+                0,
+                r2,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            ));
+        });
+        assert!(Arc::ptr_eq(screen_d2.as_ref().unwrap(), screen_settled.as_ref().unwrap()));
+        assert!(rules.charts_source.is_some(), "settled pass must re-pin charts_source");
+        let fp_settled = rules.chart_fp_computations;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            let s = rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                44,
+                0,
+                fonts_gen,
+                0,
+                r2,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            );
+            assert!(Arc::ptr_eq(screen_settled.as_ref().unwrap(), &s));
+        });
+        assert_eq!(rules.chart_fp_computations, fp_settled);
+
+        // 6) Resize / dark_canvas / DPI / fonts_gen changes must all invalidate!
+        let mut screen_resized: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            screen_resized = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                44,
+                0,
+                fonts_gen,
+                0,
+                r3,
+                &sh.charts[0],
+                DateSystem::D1900,
+                false,
+            ));
+        });
+        assert!(!Arc::ptr_eq(screen_settled.as_ref().unwrap(), screen_resized.as_ref().unwrap()));
+
+        let mut screen_dark: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 1.0, &mut |painter| {
+            screen_dark = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                44,
+                0,
+                fonts_gen,
+                0,
+                r3,
+                &sh.charts[0],
+                DateSystem::D1900,
+                true,
+            ));
+        });
+        assert!(!Arc::ptr_eq(screen_resized.as_ref().unwrap(), screen_dark.as_ref().unwrap()));
+
+        let mut screen_hidpi: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 2.0, &mut |painter| {
+            screen_hidpi = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                44,
+                0,
+                fonts_gen,
+                0,
+                r3,
+                &sh.charts[0],
+                DateSystem::D1900,
+                true,
+            ));
+        });
+        assert!(!Arc::ptr_eq(screen_dark.as_ref().unwrap(), screen_hidpi.as_ref().unwrap()));
+
+        let mut screen_fonts: Option<Arc<[Shape]>> = None;
+        run_pass(&ctx, 2.0, &mut |painter| {
+            screen_fonts = Some(rules.chart_screen_shapes_for_surface(
+                painter,
+                &sh,
+                44,
+                0,
+                fonts_gen + 1,
+                0,
+                r3,
+                &sh.charts[0],
+                DateSystem::D1900,
+                true,
+            ));
+        });
+        assert!(!Arc::ptr_eq(screen_hidpi.as_ref().unwrap(), screen_fonts.as_ref().unwrap()));
+
+        // 7) Clearing charts cache releases both map entries and SharedList source pin.
+        rules.clear_charts_cache();
+        assert!(!rules.has_charts_cache());
+        assert!(rules.charts.is_empty());
+    }
+
+    #[test]
+    fn chart_cache_stash_restore_drops_parked_screen_and_empty_sheet_clears_cache() {
+        let _env = crate::test_env::TestEnv::new("chart-cache-stash-and-empty-cleanup");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::install_fonts(&ctx);
+        app.wb.sheets.push(Sheet::new("Sheet2"));
+        app.wb.sheet_mut(0).charts.push(sheetcore::charts::Chart {
+            kind: sheetcore::charts::ChartKind::Line,
+            title: "Chart0".into(),
+            series: vec![sheetcore::charts::Series {
+                name: "S1".into(),
+                cats: vec!["A".into(), "B".into(), "C".into()],
+                vals: vec![3.0, 9.0, 6.0],
+                ..Default::default()
+            }],
+            legend: true,
+            anchor: (1, 1, 12, 6),
+            legend_pos: "r".into(),
+            ..Default::default()
+        });
+        let run_frame = |app: &mut SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+
+        run_frame(&mut app);
+        let local_ptr1 = app
+            .caches
+            .cf_inputs
+            .charts
+            .values()
+            .next()
+            .map(|e| {
+                assert!(e.screen.is_some(), "active sheet must populate screen cache");
+                Arc::as_ptr(&e.local) as *const Shape as usize
+            })
+            .expect("chart cached on Sheet 0");
+
+        // Switch to Sheet 1: Sheet 0's stashed entry must drop screen shapes and SharedList pin.
+        app.sheet_idx = 1;
+        run_frame(&mut app);
+        assert!(app.caches.cf_inputs.charts.is_empty());
+        assert!(app.caches.cf_inputs.charts_source.is_none());
+        let stashed = app
+            .caches
+            .cf_inputs
+            .sheet_lru
+            .iter()
+            .find(|s| s.sheet_id == app.wb.sheets[0].identity)
+            .expect("Sheet 0 stashed in sheet_lru");
+        assert!(
+            stashed.charts.values().all(|e| e.screen.is_none()),
+            "parked sheet stash must release screen-space shapes to bound memory"
+        );
+
+        // Switch back to Sheet 0: local Arc<[Shape]> must be reused after one verification.
+        app.sheet_idx = 0;
+        run_frame(&mut app);
+        let local_ptr2 = app
+            .caches
+            .cf_inputs
+            .charts
+            .values()
+            .next()
+            .map(|e| Arc::as_ptr(&e.local) as *const Shape as usize)
+            .expect("chart restored on Sheet 0");
+        assert_eq!(local_ptr1, local_ptr2, "restored sheet must reuse local Arc<[Shape]>");
+
+        // Deleting all charts on active sheet must immediately clear chart cache + source pin (M9).
+        app.wb.sheet_mut(0).charts.clear();
+        run_frame(&mut app);
+        assert!(
+            !app.caches.cf_inputs.has_charts_cache(),
+            "empty chart list must clear charts cache and release SharedList pin"
+        );
     }
 }
