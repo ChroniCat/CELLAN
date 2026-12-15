@@ -89,7 +89,8 @@ try {
         '--test', 'm5_input_semantics',
         '--test', 'pivot_filter_conditions',
         '--test', 'perf_pivot_budget_tests',
-        '--test', 'perf_core_io_budget_tests'
+        '--test', 'perf_core_io_budget_tests',
+        '--test', 'perf_text_regex_regressions'
     )
     & $cargo @corePrebuildArgs
     if ($LASTEXITCODE -ne 0) { throw "Failed to pre-compile sheetcore data integrity targets ($LASTEXITCODE)" }
@@ -316,7 +317,27 @@ try {
         "sync::tests::peer_apply_restores_and_lazy_baseline_lww_semantics",
         "tx::tests::apply_remote_sort_batch_matches_cell_by_cell_replay_bit_for_bit",
         "axis_structural_sync::tests::stage25_portable_undo_delta_batch_apply_bit_for_bit_parity",
-        "sync::tests::stage25_peer_and_baseline_batch_restore_and_split_off_shift_parity")
+        "sync::tests::stage25_peer_and_baseline_batch_restore_and_split_off_shift_parity",
+        "formula::scalar_batch::tests::scalar_batch_skips_small_array_formulas_while_keeping_scalar_aggregates",
+        "formula::dependency_batch::tests::evaluated_levels_match_serial_with_ranges_across_sheets_and_stale_inputs",
+        "formula::dependency_batch::tests::parallel_dynamic_arrays_adopt_worker_results_without_serial_recomputation",
+        "formula::dependency_batch::tests::parallel_dynamic_arrays_incremental_dirty_and_cancel_preserve_semantics",
+        "formula::dependency_batch::tests::mixed_large_scalar_and_pending_array_handoff_runs_parallel_once",
+        "formula::calc_sheet_tests::spill_col_index_coalescing_and_exact_overlap_semantics",
+        "formula::calc_sheet_tests::large_spill_10000x5_writeback_collisions_and_incremental_update",
+        "formula::deps::batch_and_lookup_tests::wide_area_routing_avoids_column_explosion_and_preserves_exact_closure",
+        "formula::deps::batch_and_lookup_tests::centered_interval_tree_expanding_ranges_exact_and_sublinear",
+        "formula::deps::batch_and_lookup_tests::dynamic_watch_shared_rect_batch_remove_and_recalc_is_linear",
+        "formula::deps::batch_and_lookup_tests::plan_cached_open_stays_dirty_when_disjoint_from_dynamic_arrays_and_falls_back_when_connected",
+        "formula::deps::batch_and_lookup_tests::refmap_overlay_compaction_structural_sheets_csr_and_area_slot_recycling",
+        "formula::text_positions::tests::windows_bmp_case_table_matches_compare_string_ex_exhaustively",
+        "formula::extra::regex::tests::jit_compiles_active_and_reuses_thread_local_scratch_with_reentrancy_and_redos_limits",
+        "formula::performance_tests::subtotal_aggregate_same_sheet_formula_slabs_skip_only_real_nested_summaries",
+        "formula::performance_tests::sumproduct_chunked_scalar_lifted_funcs_2d_ranges_and_date_systems_match_fallback",
+        "formula::performance_tests::xlookup_multi_condition_shared_composite_cache_parity_and_edge_cases",
+        "formula::performance_tests::filter_chunked_streaming_dense_ne_lifted_errors_and_if_empty_parity",
+        "formula::performance_tests::byrow_map_zero_alloc_nested_let_refs_escaping_closures_and_parallel_parity",
+        "formula::performance_tests::cross_track_parallel_arrays_byrow_filter_xlookup_chinese_search_subtotal_and_open_plan")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "room_cell_shift") @(
         "room_shift_replays_all_metadata_styles_and_foreign_references_atomically",
         "room_shift_reconnect_uses_current_metadata_local_source_path_and_local_values")
@@ -408,6 +429,11 @@ try {
         "crypto_agile_and_standard_parallel_hmac_kdf_and_async_retain_roundtrip",
         "sort_order_specialized_paths_and_prefix_tiebreak_parity",
         "undo_dense_cow_batch_and_chain_d_87_op_session_roundtrip")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "perf_text_regex_regressions") @(
+        "search_and_find_ascii_unicode_wildcards_and_compat_versions",
+        "search_chinese_20k_rows_batch_recalc_correctness",
+        "mid_replace_and_byte_text_ascii_unicode_and_surrogate_parity",
+        "regex_jit_multithreaded_concurrent_matching_redos_and_edge_cases")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "cell_edit::ctrl_enter_tests::cse_full_rect_preflight_and_undo_cover_sparse_tail_across_dense_limit",
         "cell_edit::ctrl_enter_tests::cse_room_broadcast_is_unique_and_preserves_active_anchor_and_row_order",

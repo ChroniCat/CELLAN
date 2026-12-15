@@ -5523,6 +5523,353 @@ fn first_blank_offset(pages: &[PageKeyRecord]) -> Option<(u32, u32)> {
     first.zip(last)
 }
 
+pub(crate) type CompositeIndex = Arc<CompositeLookupMap>;
+
+#[derive(Clone, Copy)]
+enum CompositeProbePart<'a> {
+    Empty,
+    Bool(bool),
+    Num(u64),
+    Text(&'a str),
+}
+
+#[inline]
+fn write_composite_probe_part(
+    part: CompositeProbePart<'_>,
+    buf: &mut [u8; 256],
+    pos: &mut usize,
+    heap: &mut Option<Vec<u8>>,
+) {
+    #[inline]
+    fn push_bytes(
+        bytes: &[u8],
+        buf: &mut [u8; 256],
+        pos: &mut usize,
+        heap: &mut Option<Vec<u8>>,
+    ) {
+        if let Some(v) = heap.as_mut() {
+            v.extend_from_slice(bytes);
+        } else if *pos + bytes.len() <= buf.len() {
+            buf[*pos..*pos + bytes.len()].copy_from_slice(bytes);
+            *pos += bytes.len();
+        } else {
+            let mut v = Vec::with_capacity(*pos + bytes.len() + 32);
+            v.extend_from_slice(&buf[..*pos]);
+            v.extend_from_slice(bytes);
+            *heap = Some(v);
+        }
+    }
+
+    match part {
+        CompositeProbePart::Empty => push_bytes(&[0], buf, pos, heap),
+        CompositeProbePart::Bool(b) => push_bytes(&[if b { 2 } else { 1 }], buf, pos, heap),
+        CompositeProbePart::Num(bits) => {
+            let mut tmp = [0u8; 9];
+            tmp[0] = 3;
+            tmp[1..9].copy_from_slice(&bits.to_le_bytes());
+            push_bytes(&tmp, buf, pos, heap);
+        }
+        CompositeProbePart::Text(raw) => {
+            with_lowercased_str(raw, |low| {
+                let mut hdr = [0u8; 5];
+                hdr[0] = 4;
+                hdr[1..5].copy_from_slice(&(low.len() as u32).to_le_bytes());
+                push_bytes(&hdr, buf, pos, heap);
+                push_bytes(low.as_bytes(), buf, pos, heap);
+            });
+        }
+    }
+}
+
+/// Shared multi-column composite-key exact lookup index for boolean-multiplication lookups
+/// (`XLOOKUP(1, (A=x)*(B=y), C)`, `XMATCH`, `MATCH(..., 0)`, `LOOKUP(1, 0/(...), C)`).
+///
+/// Each row's normalized key tuple is encoded into a compact, collision-free, length-prefixed
+/// type-tagged byte key (`Box<[u8]>` implementing `Borrow<[u8]>`) so query probes run in O(1)
+/// with zero heap allocation on stack buffers (`<= 256` bytes).
+#[derive(Clone, Debug)]
+pub(crate) struct CompositeLookupMap {
+    arity: usize,
+    map: FxHashMap<Box<[u8]>, Positions>,
+    col_has_empty: Vec<bool>,
+    col_has_fractional: Vec<bool>,
+    col_has_modern_special: Vec<bool>,
+    col_has_ascii_foldable_wide: Vec<bool>,
+    col_has_unpaired_utf16: Vec<bool>,
+    pub(crate) first_error_row: Option<u32>,
+    pub(crate) last_error_row: Option<u32>,
+}
+
+impl CompositeLookupMap {
+    pub(crate) fn with_capacity(arity: usize, est_rows: usize) -> Self {
+        Self {
+            arity,
+            map: FxHashMap::with_capacity_and_hasher(est_rows.min(65_536), FxBuildHasher),
+            col_has_empty: vec![false; arity],
+            col_has_fractional: vec![false; arity],
+            col_has_modern_special: vec![false; arity],
+            col_has_ascii_foldable_wide: vec![false; arity],
+            col_has_unpaired_utf16: vec![false; arity],
+            first_error_row: None,
+            last_error_row: None,
+        }
+    }
+
+    /// Insert a single row offset `row_off` with scalar values `vals` (len == `self.arity`).
+    /// Rows where any column holds an Error / Lambda / non-finite float cannot satisfy
+    /// `(Col1=x1)*(Col2=x2) == 1` and are excluded from `map` (while recording error bounds).
+    pub(crate) fn insert_row(&mut self, row_off: u32, vals: &[FValue], key_buf: &mut Vec<u8>) {
+        debug_assert_eq!(vals.len(), self.arity);
+        for v in vals {
+            match v {
+                FValue::Error(_) => {
+                    if self.first_error_row.is_none() {
+                        self.first_error_row = Some(row_off);
+                    }
+                    self.last_error_row = Some(row_off);
+                    return;
+                }
+                FValue::Lambda(_) => return,
+                FValue::Number(n) if !n.is_finite() => return,
+                _ => {}
+            }
+        }
+        key_buf.clear();
+        for (j, v) in vals.iter().enumerate() {
+            match v {
+                FValue::Empty => {
+                    self.col_has_empty[j] = true;
+                    key_buf.push(0);
+                }
+                FValue::Bool(b) => {
+                    key_buf.push(if *b { 2 } else { 1 });
+                }
+                FValue::Number(n) => {
+                    if n.fract() != 0.0 {
+                        self.col_has_fractional[j] = true;
+                    }
+                    key_buf.push(3);
+                    key_buf.extend_from_slice(&canonical_number_bits(*n).to_le_bytes());
+                }
+                FValue::Text(s) => {
+                    if s.unpaired_units().is_some() {
+                        self.col_has_unpaired_utf16[j] = true;
+                    }
+                    let (spec, wide_ascii) = classify_text_for_modern(s.as_ref());
+                    self.col_has_modern_special[j] |= spec;
+                    self.col_has_ascii_foldable_wide[j] |= wide_ascii;
+                    with_lowercased_str(s.as_ref(), |low| {
+                        key_buf.push(4);
+                        key_buf.extend_from_slice(&(low.len() as u32).to_le_bytes());
+                        key_buf.extend_from_slice(low.as_bytes());
+                    });
+                }
+                FValue::Array(a) => {
+                    let s = a.get(0, 0);
+                    match s {
+                        FValue::Empty => {
+                            self.col_has_empty[j] = true;
+                            key_buf.push(0);
+                        }
+                        FValue::Bool(b) => key_buf.push(if b { 2 } else { 1 }),
+                        FValue::Number(n) if n.is_finite() => {
+                            if n.fract() != 0.0 {
+                                self.col_has_fractional[j] = true;
+                            }
+                            key_buf.push(3);
+                            key_buf.extend_from_slice(&canonical_number_bits(n).to_le_bytes());
+                        }
+                        FValue::Text(t) => {
+                            if t.unpaired_units().is_some() {
+                                self.col_has_unpaired_utf16[j] = true;
+                            }
+                            let (spec, wide_ascii) = classify_text_for_modern(t.as_ref());
+                            self.col_has_modern_special[j] |= spec;
+                            self.col_has_ascii_foldable_wide[j] |= wide_ascii;
+                            with_lowercased_str(t.as_ref(), |low| {
+                                key_buf.push(4);
+                                key_buf.extend_from_slice(&(low.len() as u32).to_le_bytes());
+                                key_buf.extend_from_slice(low.as_bytes());
+                            });
+                        }
+                        FValue::Error(_) => {
+                            if self.first_error_row.is_none() {
+                                self.first_error_row = Some(row_off);
+                            }
+                            self.last_error_row = Some(row_off);
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+                FValue::Error(_) | FValue::Lambda(_) => unreachable!(),
+            }
+        }
+        if let Some(pos) = self.map.get_mut(key_buf.as_slice()) {
+            pos.push_sorted(row_off);
+        } else {
+            self.map
+                .insert(key_buf.as_slice().into(), Positions::One(row_off));
+        }
+    }
+
+    /// Probe all `Positions` buckets matching `vals` under exact Excel `BinOp::Eq`
+    /// (`FValue::compare == Equal`) semantics, including `Empty == 0 / "" / FALSE` and
+    /// `±4 ULP` float tolerance. Returns `false` if collation/surrogate/combinatorial
+    /// fallback is required.
+    pub(crate) fn probe_positions<'a>(
+        &'a self,
+        vals: &[&FValue],
+        out: &mut Vec<&'a Positions>,
+    ) -> bool {
+        use std::cmp::Ordering;
+        if vals.len() != self.arity || self.arity == 0 || self.arity > 8 {
+            return false;
+        }
+        let mut cands = [[CompositeProbePart::Empty; 9]; 8];
+        let mut lens = [0usize; 8];
+        let mut total_combos = 1usize;
+
+        for (j, &v) in vals.iter().enumerate() {
+            let mut cnt = 0usize;
+            match v {
+                FValue::Error(_) => return true,
+                FValue::Lambda(_) | FValue::Array(_) => return false,
+                FValue::Empty => {
+                    cands[j][cnt] = CompositeProbePart::Num(0);
+                    cnt += 1;
+                    cands[j][cnt] = CompositeProbePart::Text("");
+                    cnt += 1;
+                    cands[j][cnt] = CompositeProbePart::Bool(false);
+                    cnt += 1;
+                    if self.col_has_empty[j] {
+                        cands[j][cnt] = CompositeProbePart::Empty;
+                        cnt += 1;
+                    }
+                }
+                FValue::Bool(b) => {
+                    cands[j][cnt] = CompositeProbePart::Bool(*b);
+                    cnt += 1;
+                    if !*b && self.col_has_empty[j] {
+                        cands[j][cnt] = CompositeProbePart::Empty;
+                        cnt += 1;
+                    }
+                }
+                FValue::Number(n) => {
+                    if !n.is_finite() {
+                        return false;
+                    }
+                    if *n == 0.0 {
+                        cands[j][cnt] = CompositeProbePart::Num(0);
+                        cnt += 1;
+                        if self.col_has_empty[j] {
+                            cands[j][cnt] = CompositeProbePart::Empty;
+                            cnt += 1;
+                        }
+                    } else {
+                        cands[j][cnt] = CompositeProbePart::Num(n.to_bits());
+                        cnt += 1;
+                        if n.fract() != 0.0 || self.col_has_fractional[j] {
+                            let mut up = *n;
+                            for _ in 0..4 {
+                                up = up.next_up();
+                                if !up.is_finite() {
+                                    break;
+                                }
+                                if matches!(FValue::Number(up).compare(v), Ok(Ordering::Equal)) {
+                                    cands[j][cnt] =
+                                        CompositeProbePart::Num(canonical_number_bits(up));
+                                    cnt += 1;
+                                }
+                            }
+                            let mut dn = *n;
+                            for _ in 0..4 {
+                                dn = dn.next_down();
+                                if !dn.is_finite() {
+                                    break;
+                                }
+                                if matches!(FValue::Number(dn).compare(v), Ok(Ordering::Equal)) {
+                                    cands[j][cnt] =
+                                        CompositeProbePart::Num(canonical_number_bits(dn));
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                FValue::Text(s) => {
+                    if s.unpaired_units().is_some() || self.col_has_unpaired_utf16[j] {
+                        return false;
+                    }
+                    let raw = s.as_ref();
+                    let safe = if raw.is_ascii() {
+                        !self.col_has_ascii_foldable_wide[j]
+                    } else {
+                        !self.col_has_modern_special[j] && !raw.chars().any(is_modern_special_char)
+                    };
+                    if !safe {
+                        return false;
+                    }
+                    cands[j][cnt] = CompositeProbePart::Text(raw);
+                    cnt += 1;
+                    if raw.is_empty() && self.col_has_empty[j] {
+                        cands[j][cnt] = CompositeProbePart::Empty;
+                        cnt += 1;
+                    }
+                }
+            }
+            lens[j] = cnt;
+            total_combos = total_combos.saturating_mul(cnt);
+            if total_combos > 32 {
+                return false;
+            }
+        }
+
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf: Option<Vec<u8>> = None;
+
+        if total_combos == 1 {
+            let mut pos = 0usize;
+            for j in 0..self.arity {
+                write_composite_probe_part(cands[j][0], &mut stack_buf, &mut pos, &mut heap_buf);
+            }
+            let slice = heap_buf.as_deref().unwrap_or(&stack_buf[..pos]);
+            if let Some(p) = self.map.get(slice) {
+                out.push(p);
+            }
+            return true;
+        }
+
+        let mut idx = [0usize; 8];
+        for _ in 0..total_combos {
+            let mut pos = 0usize;
+            if let Some(v) = heap_buf.as_mut() {
+                v.clear();
+            }
+            for j in 0..self.arity {
+                write_composite_probe_part(
+                    cands[j][idx[j]],
+                    &mut stack_buf,
+                    &mut pos,
+                    &mut heap_buf,
+                );
+            }
+            let slice = heap_buf.as_deref().unwrap_or(&stack_buf[..pos]);
+            if let Some(p) = self.map.get(slice) {
+                out.push(p);
+            }
+            for j in (0..self.arity).rev() {
+                idx[j] += 1;
+                if idx[j] < lens[j] {
+                    break;
+                }
+                idx[j] = 0;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

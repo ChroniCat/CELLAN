@@ -144,9 +144,7 @@ fn contains_summary(wb: &Workbook, sheet: usize, src: &str, row: u32, col: u32) 
             _ => false,
         }
     }
-    if ![b"SUBTOTAL".as_slice(), b"AGGREGATE"].iter().any(|name| {
-        src.as_bytes().windows(name.len()).any(|w| w.eq_ignore_ascii_case(name))
-    }) {
+    if !crate::store::formula_has_summary_hint(src) {
         return false;
     }
     let raw = src.strip_prefix('=').unwrap_or(src);
@@ -1936,6 +1934,7 @@ impl ExprColTerm {
 }
 
 type ExprLookupKey = Vec<ExprColTerm>;
+type CompositeLookupKey = Vec<RangeKey>;
 
 #[derive(Clone, Debug)]
 struct StaticNameRange {
@@ -1956,6 +1955,7 @@ struct SharedCacheShard {
     xlookup_sorted: FxHashMap<(RangeKey, usize), lookup_cache::XLookupSortedIndex>,
     wildcard_hits: FxHashMap<(RangeKey, bool, String), Option<usize>>,
     expr_lookups: FxHashMap<ExprLookupKey, lookup_cache::Index>,
+    composite_lookups: FxHashMap<CompositeLookupKey, lookup_cache::CompositeIndex>,
     grouped: FxHashMap<(Option<RangeKey>, Vec<RangeKey>, Vec<bool>), std::sync::Arc<functions::BuiltGroups>>,
     ordered: FxHashMap<(Option<RangeKey>, RangeKey, bool), std::sync::Arc<conditional_index::BuiltOrdered>>,
     cond_cols: FxHashMap<RangeKey, conditional_index::ColumnIndex>,
@@ -1965,6 +1965,11 @@ struct SharedCacheShard {
     /// Pass-local cache of sorted finite numbers per `RangeKey` (including negative `None` for
     /// error/non-finite ranges) for `RANK`/`LARGE`/`SMALL`/`PERCENTILE.*`/`QUARTILE.*`/`PERCENTRANK.*`/`MEDIAN`/`FREQUENCY`/`AGGREGATE`.
     sorted_nums: FxHashMap<RangeKey, Option<std::sync::Arc<Vec<f64>>>>,
+    /// Per-`(sheet, col)` sorted row indices of cells that contain a nested `SUBTOTAL`/`AGGREGATE`
+    /// formula (or belong to a CSE/dynamic-array footprint whose anchor calls `SUBTOTAL`/`AGGREGATE`).
+    summary_cols: FxHashMap<(usize, u32), std::sync::Arc<Vec<u32>>>,
+    /// Per-sheet cached multi-cell CSE/dynamic-spill rects whose anchor calls `SUBTOTAL`/`AGGREGATE`.
+    summary_spill_rects: FxHashMap<usize, std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
     criteria: FxHashMap<CriteriaKey, FValue>,
     ext_lookups: FxHashMap<(usize, usize, i64, i64, i64, i64, bool), lookup_cache::Index>,
     ext_ranges: FxHashMap<(usize, usize, u32, u32, u32, u32), std::sync::Arc<Vec<FValue>>>,
@@ -2071,6 +2076,34 @@ impl SharedCalcCaches {
         }
     }
 
+    fn get_summary_col(&self, key: (usize, u32)) -> Option<std::sync::Arc<Vec<u32>>> {
+        self.shard_of(&key).read().ok()?.summary_cols.get(&key).cloned()
+    }
+
+    fn put_summary_col(&self, key: (usize, u32), rows: std::sync::Arc<Vec<u32>>) {
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.summary_cols.len() >= 256 && !g.summary_cols.contains_key(&key) {
+                g.summary_cols.clear();
+            }
+            g.summary_cols.entry(key).or_insert(rows);
+        }
+    }
+
+    fn get_summary_spill_rects(&self, si: usize) -> Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> {
+        self.shard_of(&si)
+            .read()
+            .ok()?
+            .summary_spill_rects
+            .get(&si)
+            .cloned()
+    }
+
+    fn put_summary_spill_rects(&self, si: usize, rects: std::sync::Arc<Vec<(u32, u32, u32, u32)>>) {
+        if let Ok(mut g) = self.shard_of(&si).write() {
+            g.summary_spill_rects.entry(si).or_insert(rects);
+        }
+    }
+
     fn get_range(&self, key: RangeKey) -> Option<std::sync::Arc<Vec<FValue>>> {
         self.shard_of(&key).read().ok()?.ranges.get(&key).cloned()
     }
@@ -2169,6 +2202,31 @@ impl SharedCalcCaches {
                 g.expr_lookups.clear();
             }
             g.expr_lookups.entry(key).or_insert_with(|| ix.clone());
+        }
+    }
+
+    fn get_composite_lookup(
+        &self,
+        key: &CompositeLookupKey,
+    ) -> Option<lookup_cache::CompositeIndex> {
+        self.shard_of(key)
+            .read()
+            .ok()?
+            .composite_lookups
+            .get(key)
+            .cloned()
+    }
+
+    fn put_composite_lookup(
+        &self,
+        key: CompositeLookupKey,
+        ix: &lookup_cache::CompositeIndex,
+    ) {
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.composite_lookups.len() >= 64 {
+                g.composite_lookups.clear();
+            }
+            g.composite_lookups.entry(key).or_insert_with(|| ix.clone());
         }
     }
 
@@ -2367,8 +2425,12 @@ impl SharedCalcCaches {
                         ExprColTerm::Lit(_) => false,
                     })
                 });
+                g.composite_lookups
+                    .retain(|rks, _| !rks.iter().any(&touches_range));
                 g.shared_cond_cols.retain(|rk, _| !touches_range(rk));
                 g.sorted_nums.retain(|rk, _| !touches_range(rk));
+                g.summary_cols.retain(|&(si, _), _| !dirty_sheets.contains(&si));
+                g.summary_spill_rects.retain(|&si, _| !dirty_sheets.contains(&si));
                 g.cond_cols.retain(|rk, _| !touches_range(rk));
                 g.grouped.retain(|(vr, crs, _), _| {
                     !vr.as_ref().is_some_and(&touches_range) && !crs.iter().any(&touches_range)
@@ -2409,14 +2471,29 @@ impl SharedCalcCaches {
                 }
             }
         }
+        let mut spilled_cols_cache: Vec<Option<FxHashSet<u32>>> =
+            if to_commit.is_empty() {
+                Vec::new()
+            } else {
+                vec![None; wb.sheets.len()]
+            };
         for (rk, ix) in to_commit {
             let Some(sheet) = wb.sheets.get(rk.0) else {
                 continue;
             };
             let col = rk.2 as u32;
             // Skip columns containing spill targets so we never persist a pre-spill snapshot.
-            if !sheet.spilled.is_empty() && sheet.spilled.iter().any(|cr| cr.col == col) {
-                continue;
+            if !sheet.spilled.is_empty() {
+                let cols = spilled_cols_cache[rk.0].get_or_insert_with(|| {
+                    let mut set = FxHashSet::default();
+                    for cr in sheet.spilled.iter() {
+                        set.insert(cr.col);
+                    }
+                    set
+                });
+                if cols.contains(&col) {
+                    continue;
+                }
             }
             sheet
                 .shared_lookup
@@ -2751,8 +2828,10 @@ pub struct Calc<'a> {
     visiting_overflow: FxHashSet<deps::CellKey>,
     /// LET / LAMBDA 词法环境帧栈（`<= 4` 绑定内联零堆分配）
     env_stack: EvalEnvironment,
-    /// 与 `env_stack` 对齐的轻量元数据栈（记录 LET 引用绑定身份与 LAMBDA 省略参数，无数据时零分配）
-    env_extra: Vec<EnvExtra>,
+    /// 与 `env_stack` 对齐的轻量元数据栈（记录 LET 引用绑定身份与 LAMBDA 省略参数，无数据时 `None` 零分配）
+    env_extra: Vec<Option<std::sync::Arc<EnvExtra>>>,
+    /// 可复用 `EnvFrame` 空闲列表：非逃逸 `LET`/`LAMBDA` 调用退出时回收唯一所有权帧，消除热循环堆分配
+    recycled_env_frames: Vec<std::sync::Arc<value::EnvFrame>>,
     /// 跨表整列/大区域对齐裁剪下界（`CA-12`：如 `FILTER(Sheet1!A:A, Sheet2!A:A>0)`）
     crop_floor: Option<(u32, u32)>,
     /// 整列 GROUPBY/PIVOTBY 精确末行裁剪（仅按输入列 `col_max_row` 裁剪，排除公式自身溢出区，`P0-6`）
@@ -2798,6 +2877,7 @@ pub struct Calc<'a> {
     position_count: usize,
     lookup_index: FxHashMap<(RangeKey, bool), lookup_cache::Index>,
     expr_lookup_index: FxHashMap<ExprLookupKey, lookup_cache::Index>,
+    composite_lookup_index: FxHashMap<CompositeLookupKey, lookup_cache::CompositeIndex>,
     /// 增量重算的范围：不在其中的公式单元格一律用缓存值
     scope: Option<&'a std::collections::HashSet<self::deps::CellKey>>,
     pub(super) fast_scope: Option<&'a FastScope>,
@@ -2822,6 +2902,8 @@ pub struct Calc<'a> {
     cond_col_cache: FxHashMap<RangeKey, Option<std::sync::Arc<lookup_cache::SharedCondColumn>>>,
     sorted_nums_cache: FxHashMap<RangeKey, Option<std::sync::Arc<Vec<f64>>>>,
     sorted_nums_depth: u32,
+    summary_cols_cache: FxHashMap<(usize, u32), std::sync::Arc<Vec<u32>>>,
+    summary_spill_rects_cache: FxHashMap<usize, std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
     sum_prefixes: FxHashMap<PrefixKey, SumPrefixes>,
     sum_ends: FxHashMap<PrefixKey, i64>,
     prefix_values: usize,
@@ -2943,6 +3025,284 @@ enum Callback {
     Label(FValue),
 }
 
+#[inline]
+fn unbox_callback_result(v: FValue) -> Result<FValue, ErrKind> {
+    let mut cur = v;
+    while let FValue::Array(a) = cur {
+        if a.rows == 1 && a.cols == 1 {
+            cur = a.get(0, 0);
+        } else {
+            return Err(ErrKind::Calc);
+        }
+    }
+    Ok(cur)
+}
+
+/// Reusable zero-allocation callback invocation state for `MAP`, `BYROW`, `BYCOL`,
+/// `MAKEARRAY`, `SCAN`, and `REDUCE`.
+///
+/// Reuses `work_env`, `work_extra`, and `Arc<EnvFrame>` in-place whenever `Arc::get_mut`
+/// confirms no escaping closure captured the frame; if a lambda returns a closure capturing
+/// the frame (`strong_count > 1`), safely allocates a fresh frame on the next iteration.
+enum CallbackRunner {
+    Label,
+    Builtin {
+        name: FuncName,
+        args_buf: Vec<Arg>,
+    },
+    Lambda {
+        lam: std::sync::Arc<value::LambdaVal>,
+        needed: usize,
+        work_env: EvalEnvironment,
+        work_extra: Vec<Option<std::sync::Arc<EnvExtra>>>,
+    },
+}
+
+impl CallbackRunner {
+    fn new(callback: &Callback, expected_params: usize) -> Self {
+        match callback {
+            Callback::Label(_) => Self::Label,
+            Callback::Builtin(name) => Self::Builtin {
+                name: name.clone(),
+                args_buf: Vec::with_capacity(expected_params),
+            },
+            Callback::Lambda(lam) => {
+                let mut work_env = Vec::with_capacity(lam.env.len() + 1);
+                work_env.extend(lam.env.iter().cloned());
+                work_env.push(std::sync::Arc::new(value::EnvFrame::init_params(
+                    &lam.params,
+                )));
+                let mut work_extra = Vec::with_capacity(lam.env_extra.len() + 1);
+                work_extra.extend(lam.env_extra.iter().cloned());
+                work_extra.push(None);
+                Self::Lambda {
+                    lam: lam.clone(),
+                    needed: lam.params.len().saturating_add(2),
+                    work_env,
+                    work_extra,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn call_slice(&mut self, calc: &mut Calc<'_>, vals: &mut [FValue], si: usize) -> FValue {
+        match self {
+            Self::Label => FValue::Error(ErrKind::Value),
+            Self::Builtin { name, args_buf } => {
+                args_buf.clear();
+                for v in vals.iter_mut() {
+                    match std::mem::replace(v, FValue::Empty) {
+                        FValue::Array(a) => args_buf.push(Arg::Range {
+                            rows: a.rows,
+                            cols: a.cols,
+                            values: a.data.clone(),
+                        }),
+                        scalar => args_buf.push(Arg::Val(scalar)),
+                    }
+                }
+                let out = functions::call_id_in(calc.ctx, name.id(), name.as_str(), args_buf);
+                args_buf.clear();
+                out
+            }
+            Self::Lambda {
+                lam,
+                needed,
+                work_env,
+                work_extra,
+            } => {
+                if vals.len() != lam.params.len() {
+                    return FValue::Error(ErrKind::Value);
+                }
+                if calc.lambda_slots.saturating_add(*needed) > MAX_LAMBDA_SLOTS {
+                    return FValue::Error(ErrKind::Num);
+                }
+                let last = work_env.last_mut().unwrap();
+                if let Some(frame) = std::sync::Arc::get_mut(last) {
+                    frame.set_params_in_place(&lam.params, vals);
+                } else {
+                    let mut fresh = value::EnvFrame::init_params(&lam.params);
+                    fresh.set_params_in_place(&lam.params, vals);
+                    *last = std::sync::Arc::new(fresh);
+                }
+                *work_extra.last_mut().unwrap() = None;
+                std::mem::swap(&mut calc.env_stack, work_env);
+                std::mem::swap(&mut calc.env_extra, work_extra);
+                let prev_off = calc.ref_offset;
+                calc.ref_offset = (0, 0);
+                calc.lambda_slots += *needed;
+                let out = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
+                    calc.eval_node(&lam.body, si)
+                });
+                calc.lambda_slots -= *needed;
+                calc.ref_offset = prev_off;
+                std::mem::swap(&mut calc.env_stack, work_env);
+                std::mem::swap(&mut calc.env_extra, work_extra);
+                if let Some(frame) = std::sync::Arc::get_mut(work_env.last_mut().unwrap()) {
+                    frame.clear_values_keep_keys();
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Conservatively verify that a `Callback` is 100% pure & self-contained (reads ONLY its
+/// parameters, constants, and non-reference lexical captures; never reads worksheet cells,
+/// defined names, volatile/position functions, or constructs closures) so large `MAP`/`BYROW`/
+/// `BYCOL`/`MAKEARRAY` calls can safely run across `pool::run_parallel` workers.
+fn is_pure_parallel_callback(callback: &Callback) -> bool {
+    match callback {
+        Callback::Label(_) => false,
+        Callback::Builtin(name) => {
+            let id = name.id();
+            !id.is_nondeterministic_volatile()
+                && !id.is_position_or_layout()
+                && !id.is_volatile_ref()
+                && !matches!(name.as_str(), "IMAGE" | "DISPIMG")
+        }
+        Callback::Lambda(lam) => is_pure_parallel_lambda(lam),
+    }
+}
+
+fn is_pure_parallel_lambda(lam: &value::LambdaVal) -> bool {
+    if lam.env.iter().any(|f| f.has_lambda()) {
+        return false;
+    }
+    if lam
+        .env_extra
+        .iter()
+        .any(|ex| ex.as_ref().is_some_and(|e| !e.refs.is_empty()))
+    {
+        return false;
+    }
+    let mut bound: Vec<String> = Vec::with_capacity(lam.params.len() + 4);
+    for f in &lam.env {
+        f.for_each_key(|k| bound.push(k.to_owned()));
+    }
+    for p in &lam.params {
+        bound.push(p.as_ref().to_owned());
+    }
+
+    fn node_is_pure(node: &Node, bound: &mut Vec<String>) -> bool {
+        match node {
+            Node::Empty
+            | Node::Number(_)
+            | Node::Text(_)
+            | Node::Bool(_)
+            | Node::Err(_)
+            | Node::Array(..) => true,
+            Node::Name(n) => bound.iter().any(|b| b.eq_ignore_ascii_case(n)),
+            Node::Unary(_, inner) | Node::Percent(inner) => node_is_pure(inner, bound),
+            Node::Binary(_, l, r) => node_is_pure(l, bound) && node_is_pure(r, bound),
+            Node::Func(fname, args) => {
+                let id = fname.id();
+                if id == FuncId::Let {
+                    if args.len() < 3 || args.len() % 2 == 0 {
+                        return false;
+                    }
+                    let saved_len = bound.len();
+                    let mut i = 0usize;
+                    let mut ok = true;
+                    while i + 2 < args.len() {
+                        let Node::Name(nm) = &args[i] else {
+                            ok = false;
+                            break;
+                        };
+                        if !node_is_pure(&args[i + 1], bound) {
+                            ok = false;
+                            break;
+                        }
+                        bound.push(nm.clone());
+                        i += 2;
+                    }
+                    if ok {
+                        ok = node_is_pure(args.last().unwrap(), bound);
+                    }
+                    bound.truncate(saved_len);
+                    return ok;
+                }
+                if id == FuncId::IsOmitted {
+                    return args.len() == 1
+                        && matches!(args.first(), Some(Node::Name(n)) if bound.iter().any(|b| b.eq_ignore_ascii_case(n)));
+                }
+                if id.is_nondeterministic_volatile()
+                    || id.is_position_or_layout()
+                    || id.is_volatile_ref()
+                {
+                    return false;
+                }
+                let allowed = supports_scalar_array_lift(id)
+                    || supports_extra_scalar_array_lift(fname.as_str())
+                    || matches!(
+                        id,
+                        FuncId::If
+                            | FuncId::IfError
+                            | FuncId::IfNa
+                            | FuncId::Ifs
+                            | FuncId::Switch
+                            | FuncId::Choose
+                            | FuncId::Index
+                            | FuncId::And
+                            | FuncId::Or
+                            | FuncId::Xor
+                            | FuncId::Sum
+                            | FuncId::Average
+                            | FuncId::Count
+                            | FuncId::CountA
+                            | FuncId::Min
+                            | FuncId::Max
+                            | FuncId::Product
+                            | FuncId::SumProduct
+                            | FuncId::Median
+                            | FuncId::Large
+                            | FuncId::Small
+                            | FuncId::Concat
+                            | FuncId::TextJoin
+                            | FuncId::InternalBinChain
+                    );
+                allowed && args.iter().all(|a| node_is_pure(a, bound))
+            }
+            Node::Ref(_)
+            | Node::Spill(_)
+            | Node::Implicit(_)
+            | Node::Range(..)
+            | Node::DynRange(..)
+            | Node::Intersect(..)
+            | Node::Union(_)
+            | Node::ScopedName { .. } => false,
+        }
+    }
+
+    node_is_pure(&lam.body, &mut bound)
+}
+
+struct TlsCtxGuard {
+    prev_system: crate::model::DateSystem,
+    prev_now: Option<f64>,
+}
+
+impl TlsCtxGuard {
+    #[inline]
+    fn enter(ctx: functions::EvalCtx) -> Self {
+        let prev_system = functions::current_date_system();
+        let prev_now = functions::now_snapshot();
+        functions::set_current_date_system(ctx.date_system);
+        functions::set_now_snapshot(ctx.now_snapshot);
+        Self {
+            prev_system,
+            prev_now,
+        }
+    }
+}
+
+impl Drop for TlsCtxGuard {
+    fn drop(&mut self) {
+        functions::set_current_date_system(self.prev_system);
+        functions::set_now_snapshot(self.prev_now);
+    }
+}
+
 fn callback_builtin(raw: &str, group: bool) -> Option<&str> {
     let stripped = raw.strip_prefix("_XLETA.").unwrap_or(raw);
     let stripped = stripped.strip_prefix("_XLFN.").unwrap_or(stripped);
@@ -3038,6 +3398,7 @@ impl<'a> Calc<'a> {
             visiting_overflow: FxHashSet::default(),
             env_stack: Vec::new(),
             env_extra: Vec::new(),
+            recycled_env_frames: Vec::new(),
             crop_floor: None,
             crop_exact_rows: None,
             traced_image_ids: None,
@@ -3057,6 +3418,7 @@ impl<'a> Calc<'a> {
             ext_lookup_index: FxHashMap::default(),
             lookup_index: FxHashMap::default(),
             expr_lookup_index: FxHashMap::default(),
+            composite_lookup_index: FxHashMap::default(),
             approx_positions: FxHashMap::default(),
             approx_col_cache: FxHashMap::default(),
             xlookup_sorted_cache: FxHashMap::default(),
@@ -3087,6 +3449,8 @@ impl<'a> Calc<'a> {
             cond_col_cache: FxHashMap::default(),
             sorted_nums_cache: FxHashMap::default(),
             sorted_nums_depth: 0,
+            summary_cols_cache: FxHashMap::default(),
+            summary_spill_rects_cache: FxHashMap::default(),
             sum_prefixes: FxHashMap::default(),
             sum_ends: FxHashMap::default(),
             prefix_values: 0,
@@ -3159,6 +3523,16 @@ impl<'a> Calc<'a> {
             self.memo.remove(&pk);
         } else {
             self.memo_overflow.remove(&key);
+        }
+    }
+
+    #[inline]
+    pub(super) fn trim_memo_if_large(&mut self) {
+        if self.memo.len() >= 4096 {
+            self.memo.clear();
+            if !self.memo_overflow.is_empty() {
+                self.memo_overflow.clear();
+            }
         }
     }
 
@@ -3784,7 +4158,7 @@ impl<'a> Calc<'a> {
             }
             self.remove_visiting(*key);
             self.env_stack = std::mem::take(env);
-            self.env_extra = vec![EnvExtra::default(); self.env_stack.len()];
+            self.env_extra = vec![None; self.env_stack.len()];
             let (si, r, c) = *key;
             let value = self.cell_value_inner(si, r, c, true);
             *env = std::mem::take(&mut self.env_stack);
@@ -4500,6 +4874,16 @@ impl<'a> Calc<'a> {
                 })
             }
             Node::Func(f, args)
+                if matches!(f.id(), FuncId::IfError | FuncId::IfNa) && args.len() == 2 =>
+            {
+                let v = self.node_uncropped_dims(&args[0], si)?;
+                let fb = self.node_uncropped_dims(&args[1], si)?;
+                if v == (1, 1) && fb != (1, 1) {
+                    return None;
+                }
+                broadcast_dims(v, fb)
+            }
+            Node::Func(f, args)
                 if supports_scalar_array_lift(f.id())
                     || supports_extra_scalar_array_lift(f.as_str()) =>
             {
@@ -4857,7 +5241,11 @@ impl<'a> Calc<'a> {
                     .find_map(|(i, env)| env.get(n).map(|value| (i, value)))
                 {
                     if let Some(marker) = reference {
-                        *marker = self.env_extra.get(frame).map_or(ReturnedRef::Value, |env| env.reference(n));
+                        *marker = self
+                            .env_extra
+                            .get(frame)
+                            .and_then(|ex| ex.as_ref())
+                            .map_or(ReturnedRef::Value, |env| env.reference(n));
                     }
                     return value.clone();
                 }
@@ -5069,6 +5457,28 @@ impl<'a> Calc<'a> {
         }
     }
 
+    #[inline]
+    fn push_let_frame(&mut self) {
+        let frame = self
+            .recycled_env_frames
+            .pop()
+            .unwrap_or_else(|| std::sync::Arc::new(value::EnvFrame::new_small()));
+        self.env_stack.push(frame);
+        self.env_extra.push(None);
+    }
+
+    #[inline]
+    fn pop_let_frame(&mut self) {
+        self.env_extra.pop();
+        if let Some(mut arc) = self.env_stack.pop()
+            && self.recycled_env_frames.len() < 8
+            && let Some(frame) = std::sync::Arc::get_mut(&mut arc)
+        {
+            frame.clear();
+            self.recycled_env_frames.push(arc);
+        }
+    }
+
     fn bind_let_value(&mut self, name: &str, input: &Node, si: usize) {
         let mut reference = ReturnedRef::Value;
         let value = self.eval_return_node(input, si, Some(&mut reference));
@@ -5077,7 +5487,17 @@ impl<'a> Calc<'a> {
             FValue::Array(std::sync::Arc::new(value::Array::new(1, 1, vec![value])))
         } else { value };
         std::sync::Arc::make_mut(self.env_stack.last_mut().unwrap()).insert(name, value);
-        self.env_extra.last_mut().unwrap().set_ref(name, reference);
+        if reference != ReturnedRef::Value {
+            let slot = self.env_extra.last_mut().unwrap();
+            let ex = std::sync::Arc::make_mut(
+                slot.get_or_insert_with(|| std::sync::Arc::new(EnvExtra::default())),
+            );
+            ex.set_ref(name, reference);
+        } else if let Some(Some(arc)) = self.env_extra.last_mut()
+            && arc.reference(name) != ReturnedRef::Value
+        {
+            std::sync::Arc::make_mut(arc).set_ref(name, ReturnedRef::Value);
+        }
     }
 
     fn eval_func(&mut self, name: &FuncName, nodes: &[Node], si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
@@ -5321,8 +5741,7 @@ impl<'a> Calc<'a> {
                 if nodes.len() < 3 || nodes.len().is_multiple_of(2) {
                     return FValue::Error(ErrKind::Value);
                 }
-                self.env_stack.push(std::sync::Arc::new(value::EnvFrame::new_small()));
-                self.env_extra.push(EnvExtra::default());
+                self.push_let_frame();
                 let mut i = 0;
                 let mut valid = true;
                 while i + 2 < nodes.len() {
@@ -5339,8 +5758,7 @@ impl<'a> Calc<'a> {
                 } else {
                     FValue::Error(ErrKind::Value)
                 };
-                self.env_stack.pop();
-                self.env_extra.pop();
+                self.pop_let_frame();
                 out
             }
             FuncId::IsRef => match nodes.first() {
@@ -5673,17 +6091,10 @@ impl<'a> Calc<'a> {
                     return FValue::Error(ErrKind::Value);
                 }
 
-                let unbox_nested = |v: FValue| -> Result<FValue, ErrKind> {
-                    let mut cur = v;
-                    while let FValue::Array(a) = cur {
-                        if a.rows == 1 && a.cols == 1 {
-                            cur = a.get(0, 0);
-                        } else {
-                            return Err(ErrKind::Calc);
-                        }
-                    }
-                    Ok(cur)
-                };
+                let can_parallel = self.traced_image_ids.is_none()
+                    && !self.scheduling
+                    && self.requested.is_none()
+                    && is_pure_parallel_callback(&callback);
 
                 match id {
                     FuncId::Map => {
@@ -5702,18 +6113,141 @@ impl<'a> Calc<'a> {
                             shape = next;
                         }
                         let (rows, cols) = shape;
-                        if rows == 0 || cols == 0 || rows.saturating_mul(cols) > 1_000_000 {
+                        let total = rows.saturating_mul(cols);
+                        if rows == 0 || cols == 0 || total > 1_000_000 {
                             return FValue::Error(ErrKind::Value);
                         }
-                        let mut out = Vec::with_capacity(rows * cols);
+                        let workers = if can_parallel && total >= 1_024 {
+                            pool::max_workers().min(total / 512).clamp(1, 8)
+                        } else {
+                            1
+                        };
+                        if workers >= 2 {
+                            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                            const CHUNK: usize = 256;
+                            let num_chunks = total.div_ceil(CHUNK);
+                            let next_chunk = AtomicUsize::new(0);
+                            let stop_err = AtomicBool::new(false);
+                            let aborted = AtomicBool::new(false);
+                            let outputs: Vec<std::sync::Mutex<Option<Result<Vec<FValue>, ErrKind>>>> =
+                                (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+                            let wb = self.wb;
+                            let ctx = self.ctx;
+                            let shared = self.shared;
+                            let cancel = self.cancel;
+                            let deadline = self.deadline;
+                            let base_slots = self.lambda_slots;
+                            let cur = self.cur;
+                            let cur_sheet = self.cur_sheet;
+                            let blocks_ref = &blocks;
+                            let dims_ref = &dims;
+                            let cb_ref = &callback;
+
+                            pool::run_parallel(workers, |_| {
+                                let _tls = TlsCtxGuard::enter(ctx);
+                                let mut wcalc = if matches!(cb_ref, Callback::Lambda(_)) {
+                                    let mut c = Calc::with_ctx(wb, ctx, false, ctx.date_system, ctx.now_snapshot, None, shared);
+                                    c.cancel = cancel;
+                                    c.deadline = deadline;
+                                    c.lambda_slots = base_slots;
+                                    c.cur = cur;
+                                    c.cur_sheet = cur_sheet;
+                                    Some(c)
+                                } else {
+                                    None
+                                };
+                                let mut runner = CallbackRunner::new(cb_ref, blocks_ref.len());
+                                let mut call_vals = vec![FValue::Empty; blocks_ref.len()];
+                                let mut args_buf: Vec<Arg> = Vec::with_capacity(blocks_ref.len());
+
+                                loop {
+                                    if stop_err.load(Ordering::Relaxed) || aborted.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                                        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                                    {
+                                        aborted.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                                    if ci >= num_chunks {
+                                        break;
+                                    }
+                                    let start = ci * CHUNK;
+                                    let end = (start + CHUNK).min(total);
+                                    let mut chunk_out = Vec::with_capacity(end - start);
+                                    let mut chunk_res: Result<(), ErrKind> = Ok(());
+                                    for idx in start..end {
+                                        let r = idx / cols;
+                                        let c = idx % cols;
+                                        let v = if let Callback::Builtin(name) = cb_ref {
+                                            args_buf.clear();
+                                            for (blk, &(br, bc)) in blocks_ref.iter().zip(dims_ref) {
+                                                let item = broadcast_get(blk.slice(), br, bc, r, c);
+                                                match item {
+                                                    FValue::Array(a) => args_buf.push(Arg::Range {
+                                                        rows: a.rows,
+                                                        cols: a.cols,
+                                                        values: a.data.clone(),
+                                                    }),
+                                                    scalar => args_buf.push(Arg::Val(scalar)),
+                                                }
+                                            }
+                                            let res = functions::call_id_in(ctx, name.id(), name.as_str(), &args_buf);
+                                            args_buf.clear();
+                                            res
+                                        } else {
+                                            for (slot, (blk, &(br, bc))) in call_vals.iter_mut().zip(blocks_ref.iter().zip(dims_ref)) {
+                                                *slot = broadcast_get(blk.slice(), br, bc, r, c);
+                                            }
+                                            runner.call_slice(wcalc.as_mut().unwrap(), &mut call_vals, si)
+                                        };
+                                        match unbox_callback_result(v) {
+                                            Ok(cell) => chunk_out.push(cell),
+                                            Err(e) => {
+                                                chunk_res = Err(e);
+                                                stop_err.store(true, Ordering::Relaxed);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    *outputs[ci].lock().unwrap_or_else(|e| e.into_inner()) = Some(match chunk_res {
+                                        Ok(()) => Ok(chunk_out),
+                                        Err(e) => Err(e),
+                                    });
+                                }
+                            });
+                            if aborted.load(Ordering::Relaxed) {
+                                self.aborted = true;
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            let mut out = Vec::with_capacity(total);
+                            for slot in outputs {
+                                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                                    Some(Ok(part)) => out.extend(part),
+                                    Some(Err(e)) => return FValue::Error(e),
+                                    None => return FValue::Error(ErrKind::Calc),
+                                }
+                            }
+                            return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
+                        }
+
+                        let mut runner = CallbackRunner::new(&callback, blocks.len());
+                        let mut call_vals = vec![FValue::Empty; blocks.len()];
+                        let mut out = Vec::with_capacity(total);
+                        let mut step_idx = 0usize;
                         for r in 0..rows {
                             for c in 0..cols {
-                                let mut call_vals = Vec::with_capacity(blocks.len());
-                                for (blk, &(br, bc)) in blocks.iter().zip(&dims) {
-                                    call_vals.push(broadcast_get(blk.slice(), br, bc, r, c));
+                                if (step_idx & 4095) == 4095 && self.check_abort() {
+                                    return FValue::Error(ErrKind::Ref);
                                 }
-                                let v = self.apply_callback(&callback, call_vals, si);
-                                match unbox_nested(v) {
+                                step_idx += 1;
+                                for (slot, (blk, &(br, bc))) in call_vals.iter_mut().zip(blocks.iter().zip(&dims)) {
+                                    *slot = broadcast_get(blk.slice(), br, bc, r, c);
+                                }
+                                let v = runner.call_slice(self, &mut call_vals, si);
+                                match unbox_callback_result(v) {
                                     Ok(cell) => out.push(cell),
                                     Err(e) => return FValue::Error(e),
                                 }
@@ -5725,8 +6259,15 @@ impl<'a> Calc<'a> {
                         let mut acc = self.eval_node(&nodes[0], si);
                         let input = self.operand_block(&nodes[1], si);
                         let vals = input.slice();
-                        for v in vals {
-                            acc = self.apply_callback(&callback, vec![acc, v.clone()], si);
+                        let mut runner = CallbackRunner::new(&callback, 2);
+                        let mut call_vals = [FValue::Empty, FValue::Empty];
+                        for (idx, v) in vals.iter().enumerate() {
+                            if (idx & 4095) == 4095 && self.check_abort() {
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            call_vals[0] = acc;
+                            call_vals[1] = v.clone();
+                            acc = runner.call_slice(self, &mut call_vals, si);
                         }
                         acc
                     }
@@ -5737,9 +6278,16 @@ impl<'a> Calc<'a> {
                         let vals = input.slice();
                         let mut acc = init;
                         let mut out = Vec::with_capacity(vals.len());
-                        for v in vals {
-                            let step = self.apply_callback(&callback, vec![acc, v.clone()], si);
-                            match unbox_nested(step) {
+                        let mut runner = CallbackRunner::new(&callback, 2);
+                        let mut call_vals = [FValue::Empty, FValue::Empty];
+                        for (idx, v) in vals.iter().enumerate() {
+                            if (idx & 4095) == 4095 && self.check_abort() {
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            call_vals[0] = acc;
+                            call_vals[1] = v.clone();
+                            let step = runner.call_slice(self, &mut call_vals, si);
+                            match unbox_callback_result(step) {
                                 Ok(cell) => {
                                     acc = cell.clone();
                                     out.push(cell);
@@ -5776,15 +6324,121 @@ impl<'a> Calc<'a> {
                         let Some(total) = rows.checked_mul(cols).filter(|&n| n > 0 && n <= 1_000_000) else {
                             return FValue::Error(ErrKind::Value);
                         };
+                        let workers = if can_parallel && total >= 1_024 {
+                            pool::max_workers().min(total / 512).clamp(1, 8)
+                        } else {
+                            1
+                        };
+                        if workers >= 2 {
+                            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                            const CHUNK: usize = 256;
+                            let num_chunks = total.div_ceil(CHUNK);
+                            let next_chunk = AtomicUsize::new(0);
+                            let stop_err = AtomicBool::new(false);
+                            let aborted = AtomicBool::new(false);
+                            let outputs: Vec<std::sync::Mutex<Option<Result<Vec<FValue>, ErrKind>>>> =
+                                (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+                            let wb = self.wb;
+                            let ctx = self.ctx;
+                            let shared = self.shared;
+                            let cancel = self.cancel;
+                            let deadline = self.deadline;
+                            let base_slots = self.lambda_slots;
+                            let cur = self.cur;
+                            let cur_sheet = self.cur_sheet;
+                            let cb_ref = &callback;
+
+                            pool::run_parallel(workers, |_| {
+                                let _tls = TlsCtxGuard::enter(ctx);
+                                let mut wcalc = if matches!(cb_ref, Callback::Lambda(_)) {
+                                    let mut c = Calc::with_ctx(wb, ctx, false, ctx.date_system, ctx.now_snapshot, None, shared);
+                                    c.cancel = cancel;
+                                    c.deadline = deadline;
+                                    c.lambda_slots = base_slots;
+                                    c.cur = cur;
+                                    c.cur_sheet = cur_sheet;
+                                    Some(c)
+                                } else {
+                                    None
+                                };
+                                let mut runner = CallbackRunner::new(cb_ref, 2);
+                                let mut call_vals = [FValue::Empty, FValue::Empty];
+                                loop {
+                                    if stop_err.load(Ordering::Relaxed) || aborted.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                                        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                                    {
+                                        aborted.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                                    if ci >= num_chunks {
+                                        break;
+                                    }
+                                    let start = ci * CHUNK;
+                                    let end = (start + CHUNK).min(total);
+                                    let mut chunk_out = Vec::with_capacity(end - start);
+                                    let mut chunk_res: Result<(), ErrKind> = Ok(());
+                                    for idx in start..end {
+                                        let r = idx / cols;
+                                        let c = idx % cols;
+                                        let step = if let Callback::Builtin(name) = cb_ref {
+                                            let args = [
+                                                Arg::Val(FValue::number((r + 1) as f64)),
+                                                Arg::Val(FValue::number((c + 1) as f64)),
+                                            ];
+                                            functions::call_id_in(ctx, name.id(), name.as_str(), &args)
+                                        } else {
+                                            call_vals[0] = FValue::number((r + 1) as f64);
+                                            call_vals[1] = FValue::number((c + 1) as f64);
+                                            runner.call_slice(wcalc.as_mut().unwrap(), &mut call_vals, si)
+                                        };
+                                        match unbox_callback_result(step) {
+                                            Ok(cell) => chunk_out.push(cell),
+                                            Err(e) => {
+                                                chunk_res = Err(e);
+                                                stop_err.store(true, Ordering::Relaxed);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    *outputs[ci].lock().unwrap_or_else(|e| e.into_inner()) = Some(match chunk_res {
+                                        Ok(()) => Ok(chunk_out),
+                                        Err(e) => Err(e),
+                                    });
+                                }
+                            });
+                            if aborted.load(Ordering::Relaxed) {
+                                self.aborted = true;
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            let mut data = Vec::with_capacity(total);
+                            for slot in outputs {
+                                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                                    Some(Ok(part)) => data.extend(part),
+                                    Some(Err(e)) => return FValue::Error(e),
+                                    None => return FValue::Error(ErrKind::Calc),
+                                }
+                            }
+                            return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, data)));
+                        }
+
+                        let mut runner = CallbackRunner::new(&callback, 2);
+                        let mut call_vals = [FValue::Empty, FValue::Empty];
                         let mut data = Vec::with_capacity(total);
+                        let mut step_idx = 0usize;
                         for r in 0..rows {
                             for c in 0..cols {
-                                let cv = vec![
-                                    FValue::number((r + 1) as f64),
-                                    FValue::number((c + 1) as f64),
-                                ];
-                                let step = self.apply_callback(&callback, cv, si);
-                                match unbox_nested(step) {
+                                if (step_idx & 4095) == 4095 && self.check_abort() {
+                                    return FValue::Error(ErrKind::Ref);
+                                }
+                                step_idx += 1;
+                                call_vals[0] = FValue::number((r + 1) as f64);
+                                call_vals[1] = FValue::number((c + 1) as f64);
+                                let step = runner.call_slice(self, &mut call_vals, si);
+                                match unbox_callback_result(step) {
                                     Ok(cell) => data.push(cell),
                                     Err(e) => return FValue::Error(e),
                                 }
@@ -5802,12 +6456,146 @@ impl<'a> Calc<'a> {
                                 return FValue::Error(e);
                             }
                         }
+                        let workers = if can_parallel && rows >= 1_024 {
+                            pool::max_workers().min(rows / 512).clamp(1, 8)
+                        } else {
+                            1
+                        };
+                        if workers >= 2 {
+                            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                            const CHUNK: usize = 256;
+                            let num_chunks = rows.div_ceil(CHUNK);
+                            let next_chunk = AtomicUsize::new(0);
+                            let stop_err = AtomicBool::new(false);
+                            let aborted = AtomicBool::new(false);
+                            let outputs: Vec<std::sync::Mutex<Option<Result<Vec<FValue>, ErrKind>>>> =
+                                (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+                            let wb = self.wb;
+                            let ctx = self.ctx;
+                            let shared = self.shared;
+                            let cancel = self.cancel;
+                            let deadline = self.deadline;
+                            let base_slots = self.lambda_slots;
+                            let cur = self.cur;
+                            let cur_sheet = self.cur_sheet;
+                            let data_slice: &[FValue] = data.as_slice();
+                            let cb_ref = &callback;
+
+                            pool::run_parallel(workers, |_| {
+                                let _tls = TlsCtxGuard::enter(ctx);
+                                let mut wcalc = if matches!(cb_ref, Callback::Lambda(_)) {
+                                    let mut c = Calc::with_ctx(wb, ctx, false, ctx.date_system, ctx.now_snapshot, None, shared);
+                                    c.cancel = cancel;
+                                    c.deadline = deadline;
+                                    c.lambda_slots = base_slots;
+                                    c.cur = cur;
+                                    c.cur_sheet = cur_sheet;
+                                    Some(c)
+                                } else {
+                                    None
+                                };
+                                let mut runner = CallbackRunner::new(cb_ref, 1);
+                                let mut row_arr = std::sync::Arc::new(value::Array::new(
+                                    1,
+                                    cols,
+                                    vec![FValue::Empty; cols],
+                                ));
+                                let mut call_vals = [FValue::Empty];
+                                loop {
+                                    if stop_err.load(Ordering::Relaxed) || aborted.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                                        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                                    {
+                                        aborted.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                                    if ci >= num_chunks {
+                                        break;
+                                    }
+                                    let r_start = ci * CHUNK;
+                                    let r_end = (r_start + CHUNK).min(rows);
+                                    let mut chunk_out = Vec::with_capacity(r_end - r_start);
+                                    let mut chunk_res: Result<(), ErrKind> = Ok(());
+                                    for r in r_start..r_end {
+                                        let slice = &data_slice[r * cols..(r + 1) * cols];
+                                        if let Some(arr_mut) = std::sync::Arc::get_mut(&mut row_arr)
+                                            && let Some(vec_mut) = std::sync::Arc::get_mut(&mut arr_mut.data)
+                                        {
+                                            vec_mut.clone_from_slice(slice);
+                                        } else {
+                                            row_arr = std::sync::Arc::new(value::Array::new(1, cols, slice.to_vec()));
+                                        }
+                                        let step = if let Callback::Builtin(name) = cb_ref {
+                                            let args = [Arg::Range {
+                                                rows: 1,
+                                                cols,
+                                                values: std::sync::Arc::clone(&row_arr.data),
+                                            }];
+                                            functions::call_id_in(ctx, name.id(), name.as_str(), &args)
+                                        } else {
+                                            call_vals[0] = FValue::Array(std::sync::Arc::clone(&row_arr));
+                                            runner.call_slice(wcalc.as_mut().unwrap(), &mut call_vals, si)
+                                        };
+                                        match unbox_callback_result(step) {
+                                            Ok(cell) => chunk_out.push(cell),
+                                            Err(e) => {
+                                                chunk_res = Err(e);
+                                                stop_err.store(true, Ordering::Relaxed);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    *outputs[ci].lock().unwrap_or_else(|e| e.into_inner()) = Some(match chunk_res {
+                                        Ok(()) => Ok(chunk_out),
+                                        Err(e) => Err(e),
+                                    });
+                                }
+                            });
+                            if aborted.load(Ordering::Relaxed) {
+                                self.aborted = true;
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            let mut out = Vec::with_capacity(rows);
+                            for slot in outputs {
+                                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                                    Some(Ok(part)) => out.extend(part),
+                                    Some(Err(e)) => return FValue::Error(e),
+                                    None => return FValue::Error(ErrKind::Calc),
+                                }
+                            }
+                            return FValue::Array(std::sync::Arc::new(value::Array::new(rows.max(1), 1, out)));
+                        }
+
+                        let mut runner = CallbackRunner::new(&callback, 1);
+                        let mut row_arr = std::sync::Arc::new(value::Array::new(
+                            1,
+                            cols,
+                            vec![FValue::Empty; cols],
+                        ));
+                        let mut call_vals = [FValue::Empty];
                         let mut out = Vec::with_capacity(rows);
                         for r in 0..rows {
-                            let row: Vec<FValue> = (0..cols).map(|c| data[r * cols + c].clone()).collect();
-                            let arg = FValue::Array(std::sync::Arc::new(value::Array::new(1, cols, row)));
-                            let step = self.apply_callback(&callback, vec![arg], si);
-                            match unbox_nested(step) {
+                            if (r & 4095) == 4095 && self.check_abort() {
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            let slice = &data[r * cols..(r + 1) * cols];
+                            if let Some(arr_mut) = std::sync::Arc::get_mut(&mut row_arr)
+                                && let Some(vec_mut) = std::sync::Arc::get_mut(&mut arr_mut.data)
+                            {
+                                vec_mut.clone_from_slice(slice);
+                            } else {
+                                row_arr = std::sync::Arc::new(value::Array::new(
+                                    1,
+                                    cols,
+                                    slice.to_vec(),
+                                ));
+                            }
+                            call_vals[0] = FValue::Array(std::sync::Arc::clone(&row_arr));
+                            let step = runner.call_slice(self, &mut call_vals, si);
+                            match unbox_callback_result(step) {
                                 Ok(cell) => out.push(cell),
                                 Err(e) => return FValue::Error(e),
                             }
@@ -5824,12 +6612,32 @@ impl<'a> Calc<'a> {
                                 return FValue::Error(e);
                             }
                         }
+                        let mut runner = CallbackRunner::new(&callback, 1);
+                        let mut col_arr = std::sync::Arc::new(value::Array::new(
+                            rows,
+                            1,
+                            vec![FValue::Empty; rows],
+                        ));
+                        let mut call_vals = [FValue::Empty];
                         let mut out = Vec::with_capacity(cols);
                         for c in 0..cols {
-                            let col: Vec<FValue> = (0..rows).map(|r| data[r * cols + c].clone()).collect();
-                            let arg = FValue::Array(std::sync::Arc::new(value::Array::new(rows, 1, col)));
-                            let step = self.apply_callback(&callback, vec![arg], si);
-                            match unbox_nested(step) {
+                            if (c & 4095) == 4095 && self.check_abort() {
+                                return FValue::Error(ErrKind::Ref);
+                            }
+                            if let Some(arr_mut) = std::sync::Arc::get_mut(&mut col_arr)
+                                && let Some(vec_mut) = std::sync::Arc::get_mut(&mut arr_mut.data)
+                            {
+                                for (r, dst) in vec_mut.iter_mut().enumerate() {
+                                    *dst = data[r * cols + c].clone();
+                                }
+                            } else {
+                                let col_vec: Vec<FValue> =
+                                    (0..rows).map(|r| data[r * cols + c].clone()).collect();
+                                col_arr = std::sync::Arc::new(value::Array::new(rows, 1, col_vec));
+                            }
+                            call_vals[0] = FValue::Array(std::sync::Arc::clone(&col_arr));
+                            let step = runner.call_slice(self, &mut call_vals, si);
+                            match unbox_callback_result(step) {
                                 Ok(cell) => out.push(cell),
                                 Err(e) => return FValue::Error(e),
                             }
@@ -5940,7 +6748,7 @@ impl<'a> Calc<'a> {
                             .env_stack
                             .iter()
                             .rposition(|m| m.contains_key(n))
-                            .and_then(|fi| self.env_extra.get(fi))
+                            .and_then(|fi| self.env_extra.get(fi).and_then(|o| o.as_ref()))
                             .is_some_and(|ex| ex.is_omitted(n));
                         FValue::Bool(is_om)
                     }
@@ -6170,7 +6978,7 @@ impl<'a> Calc<'a> {
                             Err(ErrKind::Ref) if matches!(n, Node::Name(name)
                                 if self.env_stack.iter().rposition(|env| env.contains_key(name))
                                     .and_then(|i| self.env_extra.get(i))
-                                    .is_some_and(|env| env.reference(name) == ReturnedRef::Value)) => {
+                                    .is_some_and(|ex| ex.as_ref().map_or(ReturnedRef::Value, |env| env.reference(name)) == ReturnedRef::Value)) => {
                                 FValue::Error(ErrKind::Value)
                             }
                             Err(e) => FValue::Error(e),
@@ -10764,6 +11572,170 @@ impl<'a> Calc<'a> {
         Some(FValue::number(total))
     }
 
+    #[inline]
+    fn sorted_rows_intersect(sorted_rows: &[u32], r1: u32, r2: u32) -> bool {
+        if sorted_rows.is_empty() || r1 > r2 {
+            return false;
+        }
+        let idx = sorted_rows.partition_point(|&r| r < r1);
+        sorted_rows.get(idx).is_some_and(|&r| r <= r2)
+    }
+
+    fn summary_spill_rects_for_sheet(&mut self, si: usize) -> std::sync::Arc<Vec<(u32, u32, u32, u32)>> {
+        static EMPTY_RECTS: std::sync::OnceLock<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> =
+            std::sync::OnceLock::new();
+        let empty = || EMPTY_RECTS.get_or_init(|| std::sync::Arc::new(Vec::new())).clone();
+        let Some(sheet) = self.wb.sheets.get(si) else {
+            return empty();
+        };
+        if !sheet.cells().has_formulas()
+            || (sheet.arrays.is_empty() && sheet.spill_shapes.is_empty())
+        {
+            return empty();
+        }
+        if let Some(cached) = self.summary_spill_rects_cache.get(&si) {
+            return cached.clone();
+        }
+        if let Some(shared) = self.shared
+            && let Some(cached) = shared.get_summary_spill_rects(si)
+        {
+            self.summary_spill_rects_cache.insert(si, cached.clone());
+            return cached;
+        }
+        let mut rects = Vec::new();
+        for &(anchor, (r1, c1, r2, c2)) in &sheet.arrays {
+            if (r2 > r1 || c2 > c1)
+                && sheet
+                    .formula_of(anchor.row, anchor.col)
+                    .is_some_and(|src| contains_summary(self.wb, si, src, anchor.row, anchor.col))
+            {
+                rects.push((r1, c1, r2, c2));
+            }
+        }
+        for (&anchor, &(sr, sc)) in &sheet.spill_shapes {
+            if (sr > 1 || sc > 1)
+                && sheet
+                    .formula_of(anchor.row, anchor.col)
+                    .is_some_and(|src| contains_summary(self.wb, si, src, anchor.row, anchor.col))
+            {
+                let r2 = anchor.row.saturating_add(sr - 1);
+                let c2 = anchor.col.saturating_add(sc - 1);
+                rects.push((anchor.row, anchor.col, r2, c2));
+            }
+        }
+        let arc = if rects.is_empty() {
+            empty()
+        } else {
+            std::sync::Arc::new(rects)
+        };
+        if let Some(shared) = self.shared {
+            shared.put_summary_spill_rects(si, arc.clone());
+        }
+        self.summary_spill_rects_cache.insert(si, arc.clone());
+        arc
+    }
+
+    /// Cached per-`(sheet, col)` sorted row list of cells containing nested `SUBTOTAL`/`AGGREGATE`
+    /// formulas (including CSE / dynamic-array footprints). Uses `SlabAgg::has_summary_formula_hint`
+    /// to skip ordinary formula slabs (like `=A2*B2` or `=VLOOKUP(...)`) in O(1).
+    fn summary_rows_in_col(&mut self, si: usize, col: u32) -> std::sync::Arc<Vec<u32>> {
+        static EMPTY_ROWS: std::sync::OnceLock<std::sync::Arc<Vec<u32>>> =
+            std::sync::OnceLock::new();
+        let empty = || EMPTY_ROWS.get_or_init(|| std::sync::Arc::new(Vec::new())).clone();
+        let Some(sheet) = self.wb.sheets.get(si) else {
+            return empty();
+        };
+        if !sheet.cells().has_formulas() {
+            return empty();
+        }
+        let key = (si, col);
+        if let Some(cached) = self.summary_cols_cache.get(&key) {
+            return cached.clone();
+        }
+        if let Some(shared) = self.shared
+            && let Some(cached) = shared.get_summary_col(key)
+        {
+            if self.summary_cols_cache.len() < 256 {
+                self.summary_cols_cache.insert(key, cached.clone());
+            }
+            return cached;
+        }
+        let spill_rects = self.summary_spill_rects_for_sheet(si);
+        let sheet = &self.wb.sheets[si];
+        let mut rows: Vec<u32> = Vec::new();
+        if let Some((_, _, max_r, max_c)) = sheet.used_bounds()
+            && col <= max_c
+        {
+            for p in sheet.cf_pages((0, col, max_r, col)) {
+                let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
+                    continue;
+                };
+                if !cs.has_formulas() {
+                    continue;
+                }
+                if let Some(agg) = cs.agg_summary()
+                    && !agg.has_summary_formula_hint
+                {
+                    continue;
+                }
+                let page_base = p.page * crate::store::PAGE_ROWS;
+                cs.for_each_occupied(|ro, cell| {
+                    if let Some(src) = cell.formula.as_deref() {
+                        let abs_row = page_base + ro as u32;
+                        if contains_summary(self.wb, si, src, abs_row, col) {
+                            rows.push(abs_row);
+                        }
+                    }
+                });
+            }
+        }
+        for &(r1, c1, r2, c2) in spill_rects.iter() {
+            if col >= c1 && col <= c2 {
+                rows.extend(r1..=r2);
+            }
+        }
+        if rows.len() > 1 {
+            rows.sort_unstable();
+            rows.dedup();
+        }
+        let arc = if rows.is_empty() {
+            empty()
+        } else {
+            std::sync::Arc::new(rows)
+        };
+        if let Some(shared) = self.shared {
+            shared.put_summary_col(key, arc.clone());
+        }
+        if self.summary_cols_cache.len() < 256 {
+            self.summary_cols_cache.insert(key, arc.clone());
+        }
+        arc
+    }
+
+    fn has_summary_formula_in_rect(&mut self, si: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        let Some(sheet) = self.wb.sheets.get(si) else {
+            return false;
+        };
+        if !sheet.cells().has_formulas() || r1 > r2 || c1 > c2 {
+            return false;
+        }
+        let Some((_, _, max_r, max_c)) = sheet.used_bounds() else {
+            return false;
+        };
+        if r1 > max_r || c1 > max_c {
+            return false;
+        }
+        let end_r = r2.min(max_r);
+        let end_c = c2.min(max_c);
+        for col in c1..=end_c {
+            let rows = self.summary_rows_in_col(si, col);
+            if Self::sorted_rows_intersect(&rows, r1, end_r) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn visible_row_intervals(
         sheet: &crate::model::Sheet,
         r1: u32,
@@ -10942,7 +11914,8 @@ impl<'a> Calc<'a> {
             if intervals.is_empty() {
                 continue;
             }
-            let check_nested = skip_nested && self.wb.sheets[src_si].cells().has_formulas();
+            let check_nested =
+                skip_nested && self.has_summary_formula_in_rect(src_si, r1, c1, scan_r2, scan_c2);
 
             // Fast delegation to `stream_rect_into_agg` when no nested-subtotal filter, no error
             // ignoring, and not PRODUCT (gets full O(1) `agg_summary` + dirty-row pre-eval).
@@ -10977,53 +11950,56 @@ impl<'a> Calc<'a> {
                 continue;
             }
 
-            // Multi-column SUM/AVERAGE/PRODUCT must preserve row-major order.
+            // Multi-column SUM/AVERAGE/PRODUCT must preserve row-major order (streamed with O(1) memory).
             if c1 != scan_c2 && (need_sum || is_product) {
+                let col_summaries: Vec<std::sync::Arc<Vec<u32>>> = if check_nested {
+                    (c1..=scan_c2)
+                        .map(|col| self.summary_rows_in_col(src_si, col))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 for (va, vb) in intervals {
-                    let mut row_items: Vec<(u32, u32, FValue)> = Vec::new();
-                    {
-                        let sheet = &self.wb.sheets[src_si];
-                        for (i, (pos, view)) in sheet.iter_rect_views((va, c1, vb, scan_c2)).enumerate() {
-                            if (i & 8191) == 8191 && self.check_abort() {
-                                return None;
-                            }
-                            let val = match view {
-                                crate::store::CellView::Number(n) => FValue::Number(n),
-                                crate::store::CellView::Value(v) => to_fvalue(v),
-                                crate::store::CellView::Cell(cell) => {
-                                    if let Some(src) = cell.formula.as_deref() {
-                                        if check_nested
-                                            && contains_summary(self.wb, src_si, src, pos.row, pos.col)
-                                        {
-                                            continue;
-                                        }
-                                        let k = (src_si, pos.row, pos.col);
-                                        if let Some(m) = self.get_memo(k) {
-                                            m.scalar()
-                                        } else if let Some(pv) = self.parallel_values
-                                            && let Some(v) = pv.get(k)
-                                        {
-                                            v.scalar()
-                                        } else if let Some(br) = self.batch_results
-                                            && let Some(v) = br.get(k)
-                                        {
-                                            v.scalar()
-                                        } else if self.outside_scope(k)
-                                            && !callable_cache_candidate(&cell.value)
-                                        {
-                                            to_fvalue(&cell.value)
-                                        } else {
-                                            return None;
-                                        }
-                                    } else {
-                                        to_fvalue(&cell.value)
-                                    }
-                                }
-                            };
-                            row_items.push((pos.row, pos.col, val));
+                    let sheet = &self.wb.sheets[src_si];
+                    for (i, (pos, view)) in sheet.iter_rect_views((va, c1, vb, scan_c2)).enumerate() {
+                        if (i & 8191) == 8191 && self.check_abort() {
+                            return None;
                         }
-                    }
-                    for (_, _, val) in row_items {
+                        if check_nested
+                            && col_summaries[(pos.col - c1) as usize]
+                                .binary_search(&pos.row)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        let val = match view {
+                            crate::store::CellView::Number(n) => FValue::Number(n),
+                            crate::store::CellView::Value(v) => to_fvalue(v),
+                            crate::store::CellView::Cell(cell) => {
+                                if cell.formula.is_some() {
+                                    let k = (src_si, pos.row, pos.col);
+                                    if let Some(m) = self.get_memo(k) {
+                                        m.scalar()
+                                    } else if let Some(pv) = self.parallel_values
+                                        && let Some(v) = pv.get(k)
+                                    {
+                                        v.scalar()
+                                    } else if let Some(br) = self.batch_results
+                                        && let Some(v) = br.get(k)
+                                    {
+                                        v.scalar()
+                                    } else if self.outside_scope(k)
+                                        && !callable_cache_candidate(&cell.value)
+                                    {
+                                        to_fvalue(&cell.value)
+                                    } else {
+                                        return None;
+                                    }
+                                } else {
+                                    to_fvalue(&cell.value)
+                                }
+                            }
+                        };
                         match val {
                             FValue::Number(n) => {
                                 num_count += 1;
@@ -11057,6 +12033,11 @@ impl<'a> Calc<'a> {
             let mut arg_earliest_err: Option<((u32, u32), ErrKind)> = None;
 
             for col in c1..=scan_c2 {
+                let col_summary = if check_nested {
+                    Some(self.summary_rows_in_col(src_si, col))
+                } else {
+                    None
+                };
                 let mut owned_dirty_rows: Vec<u32> = Vec::new();
                 let dirty_rows: &[u32] = if self.use_cached_cells {
                     &[]
@@ -11077,10 +12058,13 @@ impl<'a> Calc<'a> {
                 if has_scope && !dirty_rows.is_empty() {
                     for &abs_row in dirty_rows {
                         let k = (src_si, abs_row, col);
-                        let Some(src) = self.wb.sheets[src_si].formula_arc_of(abs_row, col) else {
+                        if self.wb.sheets[src_si].formula_arc_of(abs_row, col).is_none() {
                             continue;
-                        };
-                        if check_nested && contains_summary(self.wb, src_si, &src, abs_row, col) {
+                        }
+                        if col_summary
+                            .as_ref()
+                            .is_some_and(|s| s.binary_search(&abs_row).is_ok())
+                        {
                             continue;
                         }
                         if self.has_memo(k)
@@ -11143,12 +12127,16 @@ impl<'a> Calc<'a> {
                             dirty_idx < dirty_rows.len() && dirty_rows[dirty_idx] < hi_abs;
                         let slab_uses_cached_only =
                             !is_mixed_with_formulas || (has_scope && !page_has_dirty);
+                        let slab_has_nested = col_summary.as_ref().is_some_and(|s| {
+                            Self::sorted_rows_intersect(s, lo_abs, hi_abs - 1)
+                        });
 
-                        // O(1) `agg_summary()` fast path on full clean non-formula slabs (Numbers/Values,
-                        // or formula-free Mixed), even when `check_nested == true`!
+                        // O(1) `agg_summary()` fast path on full clean slabs without nested summary
+                        // formulas (including clean `ColSlab::Mixed` formula slabs!).
                         if full_slab
                             && !is_product
-                            && !is_mixed_with_formulas
+                            && slab_uses_cached_only
+                            && !slab_has_nested
                             && let Some(agg) = slab.agg_summary()
                             && !agg.has_callable_cache
                             && (!ignore_errors || agg.first_err.is_none())
@@ -11183,23 +12171,25 @@ impl<'a> Calc<'a> {
 
                         match slab {
                             crate::store::ColSlab::Numbers(ns) => {
-                                if mapped_id == FuncId::CountA {
+                                if !slab_has_nested && mapped_id == FuncId::CountA {
                                     non_empty += crate::store::NumberSlab::present_count_in(
                                         &ns.present,
                                         s_off,
                                         span,
                                     );
-                                } else if mapped_id == FuncId::Count {
+                                } else if !slab_has_nested && mapped_id == FuncId::Count {
                                     num_count += crate::store::NumberSlab::present_count_in(
                                         &ns.present,
                                         s_off,
                                         span,
                                     );
-                                } else if crate::store::NumberSlab::all_present_in(
-                                    &ns.present,
-                                    s_off,
-                                    span,
-                                ) {
+                                } else if !slab_has_nested
+                                    && crate::store::NumberSlab::all_present_in(
+                                        &ns.present,
+                                        s_off,
+                                        span,
+                                    )
+                                {
                                     non_empty += span;
                                     num_count += span;
                                     let slice = &ns.values[s_off..e_off];
@@ -11240,7 +12230,15 @@ impl<'a> Calc<'a> {
                                         while bits != 0 {
                                             let tz = bits.trailing_zeros() as usize;
                                             bits &= bits - 1;
-                                            let n = ns.values[(w << 6) + tz];
+                                            let ro = (w << 6) + tz;
+                                            if slab_has_nested
+                                                && col_summary.as_ref().is_some_and(|s| {
+                                                    s.binary_search(&(page_base + ro as u32)).is_ok()
+                                                })
+                                            {
+                                                continue;
+                                            }
+                                            let n = ns.values[ro];
                                             non_empty += 1;
                                             num_count += 1;
                                             if need_sum {
@@ -11256,7 +12254,7 @@ impl<'a> Calc<'a> {
                                 }
                             }
                             crate::store::ColSlab::Values(vs) => {
-                                if vs.dict_text().is_some() {
+                                if !slab_has_nested && vs.dict_text().is_some() {
                                     if mapped_id == FuncId::CountA {
                                         non_empty += crate::store::NumberSlab::present_count_in(
                                             &vs.present,
@@ -11265,32 +12263,41 @@ impl<'a> Calc<'a> {
                                         );
                                     }
                                 } else {
-                                    vs.for_each_occupied_in(s_off, e_off, |ro, val| match val {
-                                        crate::Value::Empty => {}
-                                        crate::Value::Number(n) => {
-                                            non_empty += 1;
-                                            num_count += 1;
-                                            if need_sum {
-                                                sum.push(*n);
-                                            } else if is_product {
-                                                prod *= *n;
-                                            } else {
-                                                min_v = min_v.min(*n);
-                                                max_v = max_v.max(*n);
-                                            }
+                                    vs.for_each_occupied_in(s_off, e_off, |ro, val| {
+                                        if slab_has_nested
+                                            && col_summary.as_ref().is_some_and(|s| {
+                                                s.binary_search(&(page_base + ro as u32)).is_ok()
+                                            })
+                                        {
+                                            return;
                                         }
-                                        crate::Value::Error(e) => {
-                                            if count_errors_in_counta {
+                                        match val {
+                                            crate::Value::Empty => {}
+                                            crate::Value::Number(n) => {
                                                 non_empty += 1;
-                                            } else if !skip_err_in_agg {
-                                                let pos = (page_base + ro as u32, col);
-                                                if arg_earliest_err.is_none_or(|(prev, _)| pos < prev) {
-                                                    arg_earliest_err = Some((pos, *e));
+                                                num_count += 1;
+                                                if need_sum {
+                                                    sum.push(*n);
+                                                } else if is_product {
+                                                    prod *= *n;
+                                                } else {
+                                                    min_v = min_v.min(*n);
+                                                    max_v = max_v.max(*n);
                                                 }
                                             }
-                                        }
-                                        _ => {
-                                            non_empty += 1;
+                                            crate::Value::Error(e) => {
+                                                if count_errors_in_counta {
+                                                    non_empty += 1;
+                                                } else if !skip_err_in_agg {
+                                                    let pos = (page_base + ro as u32, col);
+                                                    if arg_earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                        arg_earliest_err = Some((pos, *e));
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                non_empty += 1;
+                                            }
                                         }
                                     });
                                 }
@@ -11299,12 +12306,14 @@ impl<'a> Calc<'a> {
                                 if cs
                                     .try_for_each_occupied_in(s_off, e_off, |ro, cell| {
                                         let abs_row = page_base + ro as u32;
-                                        let fv = if let Some(src) = cell.formula.as_deref() {
-                                            if check_nested
-                                                && contains_summary(self.wb, src_si, src, abs_row, col)
-                                            {
-                                                return Ok(());
-                                            }
+                                        if slab_has_nested
+                                            && col_summary
+                                                .as_ref()
+                                                .is_some_and(|s| s.binary_search(&abs_row).is_ok())
+                                        {
+                                            return Ok(());
+                                        }
+                                        let fv = if cell.formula.is_some() {
                                             if slab_uses_cached_only {
                                                 if callable_cache_candidate(&cell.value) {
                                                     return Err(());
@@ -11983,6 +12992,10 @@ impl<'a> Calc<'a> {
             numeric_01: &mut bool,
         ) -> bool {
             match node {
+                Node::Unary(false, inner) => {
+                    *numeric_01 = true;
+                    collect_raw(calc, inner, si, out, numeric_01)
+                }
                 Node::Unary(true, inner) => {
                     if let Node::Unary(true, inner2) = inner.as_ref() {
                         *numeric_01 = true;
@@ -12114,10 +13127,320 @@ impl<'a> Calc<'a> {
         })
     }
 
+    fn get_cached_composite_lookup(
+        &mut self,
+        ckey: &CompositeLookupKey,
+    ) -> Option<lookup_cache::CompositeIndex> {
+        if let Some(ix) = self.composite_lookup_index.get(ckey) {
+            return Some(ix.clone());
+        }
+        if let Some(shared) = self.shared
+            && let Some(ix) = shared.get_composite_lookup(ckey)
+        {
+            if self.composite_lookup_index.len() < 64 {
+                self.composite_lookup_index.insert(ckey.clone(), ix.clone());
+            }
+            return Some(ix);
+        }
+        None
+    }
+
+    /// Build (with sharded single-flight deduplication and zero full-column `Vec<FValue>`
+    /// materialization) a shared composite-key hash index over `ckey` (2..=8 vertical columns).
+    fn build_composite_lookup_index(
+        &mut self,
+        ckey: &CompositeLookupKey,
+    ) -> Option<lookup_cache::CompositeIndex> {
+        if let Some(ix) = self.get_cached_composite_lookup(ckey) {
+            return Some(ix);
+        }
+        if ckey.len() < 2 || ckey.len() > 8 {
+            return None;
+        }
+        let eff_len = (ckey[0].3 - ckey[0].1 + 1).max(0) as usize;
+        if eff_len == 0 || eff_len > 1_048_576 {
+            return None;
+        }
+        // Pre-evaluate any unready formula cells BEFORE taking `lookup_build_mu` so the lock
+        // DAG stays strictly acyclic even if a formula cell itself runs a nested lookup.
+        for &(si, r1, col, r2, _) in ckey {
+            let (r1_u, r2_u, col_u) = (r1 as u32, r2 as u32, col as u32);
+            let pages = self.wb.sheets[si].cf_pages((r1_u, col_u, r2_u, col_u));
+            let mut to_eval: Vec<u32> = Vec::new();
+            for p in &pages {
+                let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
+                    continue;
+                };
+                if !cs.has_formula_in(p.start, p.end) {
+                    continue;
+                }
+                let page_base = p.page * crate::store::PAGE_ROWS;
+                cs.for_each_occupied_in(p.start, p.end, |ro, cell| {
+                    if cell.formula.is_some() {
+                        let abs_row = page_base + ro as u32;
+                        let k = (si, abs_row, col_u);
+                        if !self.has_memo(k)
+                            && !self.parallel_values.is_some_and(|pv| pv.get(k).is_some())
+                            && !self.batch_results.is_some_and(|br| br.get(k).is_some())
+                            && !(self.outside_scope(k) && !callable_cache_candidate(&cell.value))
+                        {
+                            to_eval.push(abs_row);
+                        }
+                    }
+                });
+            }
+            for abs_row in to_eval {
+                let _ = self.cell_value(si, abs_row, col_u);
+                if self.requested.is_some() || self.aborted {
+                    return None;
+                }
+            }
+        }
+
+        let _sf = self.shared.map(|s| {
+            s.lookup_build_mu[SharedCalcCaches::shard_idx(ckey)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if let Some(shared) = self.shared
+            && let Some(ix) = shared.get_composite_lookup(ckey)
+        {
+            if self.composite_lookup_index.len() < 64 {
+                self.composite_lookup_index.insert(ckey.clone(), ix.clone());
+            }
+            return Some(ix);
+        }
+
+        let arity = ckey.len();
+        let mut cmap = lookup_cache::CompositeLookupMap::with_capacity(arity, eff_len);
+        let mut row_vals: Vec<FValue> = vec![FValue::Empty; arity];
+        let mut key_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut cursors: Vec<Option<dependency_batch::ParallelColCursor<'_>>> = ckey
+            .iter()
+            .map(|&(si, r1, col, _, _)| {
+                self.parallel_values
+                    .map(|pv| pv.col_cursor(si, col as u32, r1 as u32))
+            })
+            .collect();
+
+        let lead_r1 = ckey[0].1 as u32;
+        let mut off = 0usize;
+        let mut slabs: Vec<Option<&crate::store::ColSlab>> = vec![None; arity];
+        let mut slab_pages: Vec<u32> = vec![u32::MAX; arity];
+
+        while off < eff_len {
+            if (off & 4095) == 0 && off > 0 && self.check_abort() {
+                return None;
+            }
+            let page_rem =
+                (crate::store::PAGE_ROWS as usize) - ((lead_r1 as usize + off) & (crate::store::PAGE_ROWS as usize - 1));
+            let n = page_rem.min(eff_len - off);
+
+            for di in 0..n {
+                let cur_off = off + di;
+                for j in 0..arity {
+                    let (si, r1, col, _, _) = ckey[j];
+                    let abs_row = r1 as u32 + cur_off as u32;
+                    let pi = abs_row / crate::store::PAGE_ROWS;
+                    let ro = (abs_row & (crate::store::PAGE_ROWS - 1)) as usize;
+                    if slab_pages[j] != pi {
+                        slab_pages[j] = pi;
+                        slabs[j] = self.wb.sheets[si]
+                            .cells()
+                            .page(pi)
+                            .and_then(|p| p.cols.get(col as u32))
+                            .map(std::sync::Arc::as_ref);
+                    }
+                    let fv = match slabs[j] {
+                        None => FValue::Empty,
+                        Some(crate::store::ColSlab::Numbers(ns)) => {
+                            if (ns.present[ro >> 6] & (1u64 << (ro & 63))) != 0 {
+                                FValue::Number(ns.values[ro])
+                            } else {
+                                FValue::Empty
+                            }
+                        }
+                        Some(crate::store::ColSlab::Values(vs)) => {
+                            if (vs.present[ro >> 6] & (1u64 << (ro & 63))) != 0 {
+                                vs.get_val(ro).map_or(FValue::Empty, to_fvalue)
+                            } else {
+                                FValue::Empty
+                            }
+                        }
+                        Some(crate::store::ColSlab::Mixed(cs)) => match cs.get_cell(ro) {
+                            None => FValue::Empty,
+                            Some(cell) if cell.formula.is_none() => to_fvalue(&cell.value),
+                            Some(cell) => {
+                                let k = (si, abs_row, col as u32);
+                                if let Some(m) = self.get_memo(k) {
+                                    m.scalar()
+                                } else if let Some(val) = cursors[j]
+                                    .as_mut()
+                                    .and_then(|cur| cur.get(abs_row))
+                                {
+                                    val.scalar()
+                                } else if let Some(br) = self.batch_results
+                                    && let Some(val) = br.get(k)
+                                {
+                                    val.scalar()
+                                } else if self.outside_scope(k)
+                                    && !callable_cache_candidate(&cell.value)
+                                {
+                                    to_fvalue(&cell.value)
+                                } else {
+                                    // Unready (e.g. cycle/deferred) — abort composite build cleanly.
+                                    return None;
+                                }
+                            }
+                        },
+                    };
+                    row_vals[j] = fv;
+                }
+                cmap.insert_row(cur_off as u32, &row_vals, &mut key_buf);
+            }
+            off += n;
+        }
+
+        self.range_reads += eff_len.saturating_mul(arity);
+        let ix = std::sync::Arc::new(cmap);
+        if self.requested.is_none() && !self.aborted {
+            if let Some(shared) = self.shared {
+                shared.put_composite_lookup(ckey.clone(), &ix);
+            }
+            if self.composite_lookup_index.len() >= 64 {
+                self.composite_lookup_index.clear();
+            }
+            self.composite_lookup_index.insert(ckey.clone(), ix.clone());
+        }
+        Some(ix)
+    }
+
+    fn probe_composite_bool_mul(
+        &mut self,
+        cmap: &lookup_cache::CompositeLookupMap,
+        key_rects: &[(RangeKey, usize)],
+        bm: &XLookupBoolMulSource,
+        reverse: bool,
+    ) -> Option<Result<Option<usize>, ErrKind>> {
+        let qvals: Vec<&FValue> = key_rects
+            .iter()
+            .map(|&(_, idx)| &bm.preds[idx].val)
+            .collect();
+        let mut buckets = Vec::new();
+        if !cmap.probe_positions(&qvals, &mut buckets) {
+            return None;
+        }
+        if buckets.is_empty() {
+            if !reverse && bm.eff_len < bm.orig_len && bm.blank_tail_matches {
+                return Some(Ok(Some(bm.eff_len)));
+            }
+            return Some(Ok(None));
+        }
+        let pure_eq = key_rects.len() == bm.preds.len();
+        if pure_eq {
+            let hit = if reverse {
+                buckets.iter().map(|b| b.last()).max()
+            } else {
+                buckets.iter().map(|b| b.first()).min()
+            };
+            return Some(Ok(hit));
+        }
+
+        // Mixed `Eq` (handled by composite index) + extra inequality predicates:
+        // verify only the non-`Eq` predicates on the composite-matched rows.
+        let verify_extra = |this: &mut Self, off: usize| -> Result<bool, ErrKind> {
+            for p in &bm.preds {
+                if p.op == BoolPredOp::Eq {
+                    continue;
+                }
+                let cv = this
+                    .cell_value(p.si, (p.r1 + off as i64) as u32, p.col as u32)
+                    .scalar();
+                if this.requested.is_some() {
+                    return Err(ErrKind::Ref);
+                }
+                if !matches!(p.op.eval_cell(&cv, &p.val), Ok(true)) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+
+        if buckets.len() == 1 {
+            let mut one = [0u32; 1];
+            let slice = buckets[0].as_slice_or_one(&mut one);
+            if reverse {
+                for (step, &off_u32) in slice.iter().rev().enumerate() {
+                    if (step & 4095) == 4095 && self.check_abort() {
+                        return Some(Err(ErrKind::Ref));
+                    }
+                    let off = off_u32 as usize;
+                    match verify_extra(self, off) {
+                        Ok(true) => return Some(Ok(Some(off))),
+                        Ok(false) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            } else {
+                for (step, &off_u32) in slice.iter().enumerate() {
+                    if (step & 4095) == 4095 && self.check_abort() {
+                        return Some(Err(ErrKind::Ref));
+                    }
+                    let off = off_u32 as usize;
+                    match verify_extra(self, off) {
+                        Ok(true) => return Some(Ok(Some(off))),
+                        Ok(false) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            }
+        } else {
+            let total: usize = buckets.iter().map(|b| b.len()).sum();
+            let mut cands = Vec::with_capacity(total);
+            let mut one = [0u32; 1];
+            for b in buckets {
+                cands.extend_from_slice(b.as_slice_or_one(&mut one));
+            }
+            cands.sort_unstable();
+            if reverse {
+                for (step, &off_u32) in cands.iter().rev().enumerate() {
+                    if (step & 4095) == 4095 && self.check_abort() {
+                        return Some(Err(ErrKind::Ref));
+                    }
+                    let off = off_u32 as usize;
+                    match verify_extra(self, off) {
+                        Ok(true) => return Some(Ok(Some(off))),
+                        Ok(false) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            } else {
+                for (step, &off_u32) in cands.iter().enumerate() {
+                    if (step & 4095) == 4095 && self.check_abort() {
+                        return Some(Err(ErrKind::Ref));
+                    }
+                    let off = off_u32 as usize;
+                    match verify_extra(self, off) {
+                        Ok(true) => return Some(Ok(Some(off))),
+                        Ok(false) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            }
+        }
+        if !reverse && bm.eff_len < bm.orig_len && bm.blank_tail_matches {
+            return Some(Ok(Some(bm.eff_len)));
+        }
+        Some(Ok(None))
+    }
+
     /// Execute indexed multi-criteria boolean-multiplication lookup (`XLOOKUP`/`XMATCH`/`MATCH`/`LOOKUP`):
-    /// selects the most selective non-empty `Eq` predicate as the hash-index driver, verifies remaining
-    /// predicates directly on candidate rows, and falls back to a zero-alloc short-circuit row scan
-    /// when no non-empty `Eq` driver is available.
+    /// 0. Reuses a shared `CompositeLookupMap` in `SharedCalcCaches` when 2..=8 `Eq` predicates exist
+    ///    and the composite index is already cached (O(1) zero-alloc probe per query row!).
+    /// 1. Otherwise selects the most selective non-empty `Eq` predicate as driver; if selectivity is
+    ///    poor (`cnt > 16`) or no non-empty driver exists (`0`/`""`/`FALSE`/`Empty`), builds and caches
+    ///    the shared `CompositeLookupMap` once for all subsequent rows.
+    /// 2. Falls back to single-column driver verification (`cnt <= 16`) or streaming scan.
     fn eval_bool_mul_find(
         &mut self,
         bm: &XLookupBoolMulSource,
@@ -12128,6 +13451,27 @@ impl<'a> Calc<'a> {
         }
         if reverse && bm.eff_len < bm.orig_len && bm.blank_tail_matches {
             return Ok(Some(bm.orig_len - 1));
+        }
+
+        // 0. Check for an already-cached shared composite-key index across 2..=8 `Eq` predicates.
+        let mut composite_spec: Option<(Vec<(RangeKey, usize)>, CompositeLookupKey)> = None;
+        let eq_count = bm.preds.iter().filter(|p| p.op == BoolPredOp::Eq).count();
+        if (2..=8).contains(&eq_count) && bm.eff_len <= 1_048_576 {
+            let mut key_rects: Vec<(RangeKey, usize)> = Vec::with_capacity(eq_count);
+            for (idx, p) in bm.preds.iter().enumerate() {
+                if p.op == BoolPredOp::Eq {
+                    let eff_r2 = p.r1 + bm.eff_len as i64 - 1;
+                    key_rects.push(((p.si, p.r1, p.col, eff_r2, p.col), idx));
+                }
+            }
+            key_rects.sort_by_key(|&(rk, _)| rk);
+            let ckey: CompositeLookupKey = key_rects.iter().map(|&(rk, _)| rk).collect();
+            if let Some(cmap) = self.get_cached_composite_lookup(&ckey)
+                && let Some(res) = self.probe_composite_bool_mul(&cmap, &key_rects, bm, reverse)
+            {
+                return res;
+            }
+            composite_spec = Some((key_rects, ckey));
         }
 
         // 1. Choose the most selective non-empty `Eq` predicate as candidate driver.
@@ -12160,6 +13504,20 @@ impl<'a> Calc<'a> {
                 if cnt <= 4 {
                     break;
                 }
+            }
+        }
+
+        // 1b. If 2..=8 `Eq` predicates exist and single-column selectivity is poor (`> 16` candidates)
+        // or no non-empty single-col driver was available, build and cache the shared composite index!
+        if let Some((ref key_rects, ref ckey)) = composite_spec
+            && best_driver.as_ref().is_none_or(|&(_, _, cnt)| cnt > 16)
+        {
+            if let Some(cmap) = self.build_composite_lookup_index(ckey) {
+                if let Some(res) = self.probe_composite_bool_mul(&cmap, key_rects, bm, reverse) {
+                    return res;
+                }
+            } else if self.requested.is_some() {
+                return Err(ErrKind::Ref);
             }
         }
 
@@ -13129,29 +14487,8 @@ impl<'a> Calc<'a> {
             {
                 return None;
             }
-            if skip_nested && sheet.cells().has_formulas() {
-                let has_formula_in_rect = (c1_u..=c2_u).any(|col| {
-                    let p_lo = r1_u / crate::store::PAGE_ROWS;
-                    let p_hi = r2_u / crate::store::PAGE_ROWS;
-                    (p_lo..=p_hi).any(|pi| {
-                        sheet
-                            .cells()
-                            .page(pi)
-                            .and_then(|p| p.cols.get(col))
-                            .is_some_and(|slab| match slab.as_ref() {
-                                crate::store::ColSlab::Mixed(cs) => {
-                                    let base = pi * crate::store::PAGE_ROWS;
-                                    let s_off = r1_u.saturating_sub(base) as usize;
-                                    let e_off = ((r2_u - base) as usize + 1).min(cs.len());
-                                    s_off < e_off && cs.has_formula_in(s_off, e_off)
-                                }
-                                _ => false,
-                            })
-                    })
-                });
-                if has_formula_in_rect {
-                    return None;
-                }
+            if skip_nested && self.has_summary_formula_in_rect(target_si, r1_u, c1_u, r2_u, c2_u) {
+                return None;
             }
             if !matches!(&nodes[2], Node::Ref(_) | Node::Range(_, _))
                 && let Some(watch) = self.deps_watch
@@ -16535,11 +17872,13 @@ impl<'a> Calc<'a> {
         let sheet = &self.wb.sheets[source];
         let has_hidden = (skip_filtered && sheet.hidden_rows.intersects_range(r1_u, r2_u))
             || (skip_manual && sheet.hidden_rows_user.intersects_range(r1_u, r2_u));
-        let check_nested = skip_nested && sheet.cells().has_formulas();
+        let check_nested =
+            skip_nested && self.has_summary_formula_in_rect(source, r1_u, c1_u, r2_u, c2_u);
         if !has_hidden && !check_nested {
             return self.range_values_coords(source, r1, c1, r2, c2);
         }
         if has_hidden {
+            let sheet = &self.wb.sheets[source];
             let Some((_, _, ur2, uc2)) = sheet.used_bounds() else {
                 return Ok(Arg::Range { rows: 0, cols: 1, values: Vec::new().into() });
             };
@@ -16553,11 +17892,19 @@ impl<'a> Calc<'a> {
             if intervals.is_empty() {
                 return Ok(Arg::Range { rows: 0, cols: 1, values: Vec::new().into() });
             }
+            let col_summaries: Vec<std::sync::Arc<Vec<u32>>> = if check_nested {
+                (c1_u..=scan_c2)
+                    .map(|col| self.summary_rows_in_col(source, col))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let est_rows: usize = intervals.iter().map(|&(a, b)| (b - a) as usize + 1).sum();
             let cols = (scan_c2 - c1_u) as usize + 1;
             let mut out = Vec::with_capacity(est_rows.saturating_mul(cols).min(65_536));
             for (va, vb) in intervals {
                 if c1_u == scan_c2 {
+                    let col_sum_opt = col_summaries.first();
                     let p_lo = va / crate::store::PAGE_ROWS;
                     let p_hi = vb / crate::store::PAGE_ROWS;
                     for pi in p_lo..=p_hi {
@@ -16573,6 +17920,13 @@ impl<'a> Calc<'a> {
                         if s_off >= e_off {
                             continue;
                         }
+                        let slab_has_nested = col_sum_opt.is_some_and(|s| {
+                            Self::sorted_rows_intersect(
+                                s,
+                                page_base + s_off as u32,
+                                page_base + e_off as u32 - 1,
+                            )
+                        });
                         match slab.as_ref() {
                             crate::store::ColSlab::Numbers(ns) => {
                                 let start_w = s_off >> 6;
@@ -16588,12 +17942,27 @@ impl<'a> Calc<'a> {
                                     while bits != 0 {
                                         let tz = bits.trailing_zeros() as usize;
                                         bits &= bits - 1;
-                                        out.push(FValue::Number(ns.values[(w << 6) + tz]));
+                                        let ro = (w << 6) + tz;
+                                        if slab_has_nested
+                                            && col_sum_opt.is_some_and(|s| {
+                                                s.binary_search(&(page_base + ro as u32)).is_ok()
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        out.push(FValue::Number(ns.values[ro]));
                                     }
                                 }
                             }
                             crate::store::ColSlab::Values(vs) => {
-                                vs.for_each_occupied_in(s_off, e_off, |_, v| {
+                                vs.for_each_occupied_in(s_off, e_off, |ro, v| {
+                                    if slab_has_nested
+                                        && col_sum_opt.is_some_and(|s| {
+                                            s.binary_search(&(page_base + ro as u32)).is_ok()
+                                        })
+                                    {
+                                        return;
+                                    }
                                     out.push(to_fvalue(v));
                                 });
                             }
@@ -16602,16 +17971,13 @@ impl<'a> Calc<'a> {
                                 let mut pending_rows: Vec<(u32, bool)> = Vec::new();
                                 cs.for_each_occupied_in(s_off, e_off, |ro, cell| {
                                     let abs_row = page_base + ro as u32;
-                                    if let Some(src) = cell.formula.as_deref() {
-                                        if check_nested
-                                            && contains_summary(self.wb, source, src, abs_row, c1_u)
-                                        {
-                                            return;
-                                        }
-                                        pending_rows.push((abs_row, true));
-                                    } else {
-                                        pending_rows.push((abs_row, false));
+                                    if slab_has_nested
+                                        && col_sum_opt
+                                            .is_some_and(|s| s.binary_search(&abs_row).is_ok())
+                                    {
+                                        return;
                                     }
+                                    pending_rows.push((abs_row, cell.formula.is_some()));
                                 });
                                 if !has_f {
                                     for (abs_row, _) in pending_rows {
@@ -16638,14 +18004,16 @@ impl<'a> Calc<'a> {
                 } else {
                     let mut coords: Vec<(u32, u32, bool)> = Vec::new();
                     for (pos, view) in self.wb.sheets[source].iter_rect_views((va, c1_u, vb, scan_c2)) {
-                        if let crate::store::CellView::Cell(cell) = view
-                            && let Some(src) = cell.formula.as_deref()
+                        if check_nested
+                            && col_summaries[(pos.col - c1_u) as usize]
+                                .binary_search(&pos.row)
+                                .is_ok()
                         {
-                            if check_nested
-                                && contains_summary(self.wb, source, src, pos.row, pos.col)
-                            {
-                                continue;
-                            }
+                            continue;
+                        }
+                        if let crate::store::CellView::Cell(cell) = view
+                            && cell.formula.is_some()
+                        {
                             coords.push((pos.row, pos.col, true));
                         } else {
                             coords.push((pos.row, pos.col, false));
@@ -16669,43 +18037,18 @@ impl<'a> Calc<'a> {
             return Ok(Arg::Range { rows: out.len(), cols: 1, values: out.into() });
         }
 
-        // No hidden rows in range, but `check_nested == true` (sheet has formulas).
+        // No hidden rows in range, and `check_nested == true` (rect has at least one nested summary).
         let arg = self.range_values_coords(source, r1, c1, r2, c2)?;
         let Arg::Range { ref values, rows, cols } = arg else { return Ok(arg) };
-        let sheet = &self.wb.sheets[source];
-        // Fast pre-check: if no Mixed slab in this rect has formulas at all, skip per-cell scan!
-        let has_any_formula_in_rect = (c1_u..=c1_u + (cols as u32).saturating_sub(1)).any(|col| {
-            let p_lo = r1_u / crate::store::PAGE_ROWS;
-            let p_hi = (r1_u + (rows as u32).saturating_sub(1)) / crate::store::PAGE_ROWS;
-            (p_lo..=p_hi).any(|pi| {
-                sheet
-                    .cells()
-                    .page(pi)
-                    .and_then(|p| p.cols.get(col))
-                    .is_some_and(|slab| match slab.as_ref() {
-                        crate::store::ColSlab::Mixed(cs) => {
-                            let base = pi * crate::store::PAGE_ROWS;
-                            let s_off = r1_u.saturating_sub(base) as usize;
-                            let e_off = ((r1_u + rows as u32).saturating_sub(base) as usize).min(cs.len());
-                            s_off < e_off && cs.has_formula_in(s_off, e_off)
-                        }
-                        _ => false,
-                    })
-            })
-        });
-        if !has_any_formula_in_rect {
-            return Ok(arg);
-        }
+        let col_summaries: Vec<std::sync::Arc<Vec<u32>>> = (0..cols)
+            .map(|j| self.summary_rows_in_col(source, c1_u + j as u32))
+            .collect();
         let mut out: Option<Vec<FValue>> = None;
         for i in 0..rows {
             let row = r1_u + i as u32;
             for j in 0..cols {
-                let col = c1_u + j as u32;
                 let index = i * cols + j;
-                if sheet
-                    .formula_of(row, col)
-                    .is_some_and(|src| contains_summary(self.wb, source, src, row, col))
-                {
+                if col_summaries[j].binary_search(&row).is_ok() {
                     out.get_or_insert_with(|| values[..index].to_vec());
                 } else if let Some(out) = &mut out {
                     out.push(values[index].clone());
@@ -16952,23 +18295,38 @@ impl<'a> Calc<'a> {
         if self.lambda_slots.saturating_add(needed) > MAX_LAMBDA_SLOTS {
             return FValue::Error(ErrKind::Num);
         }
-        let mut frame = value::EnvFrame::with_capacity(lam.params.len());
-        let mut extra = EnvExtra::default();
+        let mut frame_arc = if lam.params.len() <= 4 {
+            self.recycled_env_frames
+                .pop()
+                .unwrap_or_else(|| std::sync::Arc::new(value::EnvFrame::new_small()))
+        } else {
+            std::sync::Arc::new(value::EnvFrame::with_capacity(lam.params.len()))
+        };
+        let frame = std::sync::Arc::make_mut(&mut frame_arc);
+        let mut extra_opt: Option<EnvExtra> = None;
         let passed = vals.len();
         let mut vals = vals.into_iter();
         for (i, p) in lam.params.iter().enumerate() {
             frame.insert_arc(p.clone(), vals.next().unwrap_or(FValue::Empty));
             if i >= passed || omitted_flags.get(i).copied().unwrap_or(false) {
-                extra.omitted.push(p.to_ascii_uppercase());
-            } else if let Some(reference) = arg_refs.get(i) {
-                extra.set_ref(p, *reference);
+                extra_opt
+                    .get_or_insert_with(EnvExtra::default)
+                    .omitted
+                    .push(p.to_ascii_uppercase());
+            } else if let Some(&reference) = arg_refs.get(i)
+                && reference != ReturnedRef::Value
+            {
+                extra_opt
+                    .get_or_insert_with(EnvExtra::default)
+                    .set_ref(p, reference);
             }
         }
         let mut next_env = Vec::with_capacity(lam.env.len() + 1);
         next_env.extend(lam.env.iter().cloned());
-        next_env.push(std::sync::Arc::new(frame));
-        let mut next_extra = lam.env_extra.clone();
-        next_extra.push(extra);
+        next_env.push(frame_arc);
+        let mut next_extra = Vec::with_capacity(lam.env_extra.len() + 1);
+        next_extra.extend(lam.env_extra.iter().cloned());
+        next_extra.push(extra_opt.map(std::sync::Arc::new));
         let saved_env = std::mem::replace(&mut self.env_stack, next_env);
         let saved_extra = std::mem::replace(&mut self.env_extra, next_extra);
         let prev_off = self.ref_offset;
@@ -16979,8 +18337,16 @@ impl<'a> Calc<'a> {
         });
         self.lambda_slots -= needed;
         self.ref_offset = prev_off;
-        self.env_stack = saved_env;
+        let mut used_env = std::mem::replace(&mut self.env_stack, saved_env);
         self.env_extra = saved_extra;
+        if let Some(mut arc) = used_env.pop()
+            && lam.params.len() <= 4
+            && self.recycled_env_frames.len() < 8
+            && let Some(frame) = std::sync::Arc::get_mut(&mut arc)
+        {
+            frame.clear();
+            self.recycled_env_frames.push(arc);
+        }
         out
     }
 
@@ -17009,20 +18375,6 @@ impl<'a> Calc<'a> {
             FValue::Lambda(lambda) => Ok(Callback::Lambda(lambda)),
             FValue::Error(e) => Err(e),
             scalar => Ok(Callback::Label(scalar)),
-        }
-    }
-
-    fn apply_callback(&mut self, callback: &Callback, vals: Vec<FValue>, si: usize) -> FValue {
-        match callback {
-            Callback::Label(_) => FValue::Error(ErrKind::Value),
-            Callback::Lambda(lambda) => self.apply_lambda_val(lambda, vals, si),
-            Callback::Builtin(name) => {
-                let args: Vec<Arg> = vals.into_iter().map(|v| match v {
-                    FValue::Array(a) => Arg::Range { rows: a.rows, cols: a.cols, values: a.data.clone() },
-                    scalar => Arg::Val(scalar),
-                }).collect();
-                functions::call_id_in(self.ctx, name.id(), name.as_str(), &args)
-            }
         }
     }
 
@@ -17415,6 +18767,7 @@ impl<'a> Calc<'a> {
                     return self
                         .env_extra
                         .get(fi)
+                        .and_then(|ex| ex.as_ref())
                         .and_then(|ex| ex.get_ref(n))
                         .ok_or(ErrKind::Ref);
                 }
@@ -17702,8 +19055,7 @@ impl<'a> Calc<'a> {
                     }
                 }
                 FuncId::Let if fargs.len() >= 3 && fargs.len() % 2 == 1 => {
-                    self.env_stack.push(std::sync::Arc::new(value::EnvFrame::new_small()));
-                    self.env_extra.push(EnvExtra::default());
+                    self.push_let_frame();
                     let mut i = 0;
                     let mut ok = true;
                     while i + 2 < fargs.len() {
@@ -17720,8 +19072,7 @@ impl<'a> Calc<'a> {
                     } else {
                         Err(ErrKind::Value)
                     };
-                    self.env_stack.pop();
-                    self.env_extra.pop();
+                    self.pop_let_frame();
                     out
                 }
                 FuncId::XLookup => self.resolve_xlookup_rect(fargs, si),
@@ -19013,7 +20364,141 @@ pub(crate) fn probe_blocked_spill_shape(wb: &Workbook, key: deps::CellKey) -> Sp
     }
 }
 
-fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ignore_old_spills: bool) -> bool {
+/// Disjoint coalesced per-column row intervals `[start, end]` indexing `sheet.spilled`.
+/// Answers rect-overlap queries in `O(min(cols, active_cols) * log I)` and rect inserts in
+/// `O(cols * log I)`, eliminating `O(A * S)` full-sheet `sheet.spilled` scans and `O(area)`
+/// per-cell `HashSet` probes for large spills (e.g. `100,000 × 5`).
+#[derive(Default)]
+struct SpillColIndex {
+    /// `col -> (start_row -> end_row)` where intervals per column are disjoint and non-adjacent.
+    cols: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, u32>>,
+}
+
+impl SpillColIndex {
+    fn from_spilled(spilled: &crate::model::CellSet<CellRef>) -> Self {
+        if spilled.is_empty() {
+            return Self::default();
+        }
+        let mut by_col: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for &cr in spilled.iter() {
+            by_col.entry(cr.col).or_default().push(cr.row);
+        }
+        let mut cols = std::collections::BTreeMap::new();
+        for (col, mut rows) in by_col {
+            rows.sort_unstable();
+            let mut intervals = std::collections::BTreeMap::new();
+            let mut iter = rows.into_iter();
+            if let Some(mut start) = iter.next() {
+                let mut end = start;
+                for r in iter {
+                    if r <= end.saturating_add(1) {
+                        end = end.max(r);
+                    } else {
+                        intervals.insert(start, end);
+                        start = r;
+                        end = r;
+                    }
+                }
+                intervals.insert(start, end);
+            }
+            cols.insert(col, intervals);
+        }
+        Self { cols }
+    }
+
+    fn insert_col_interval(&mut self, col: u32, mut lo: u32, mut hi: u32) {
+        if lo > hi {
+            return;
+        }
+        let map = self.cols.entry(col).or_default();
+        if let Some((&ps, &pe)) = map.range(..=lo).next_back()
+            && pe.saturating_add(1) >= lo
+        {
+            if pe >= hi {
+                return;
+            }
+            lo = ps;
+            hi = hi.max(pe);
+            map.remove(&ps);
+        }
+        let mut merge_hi = hi.saturating_add(1);
+        loop {
+            let Some((&ns, &ne)) = map.range(lo..=merge_hi).next() else {
+                break;
+            };
+            map.remove(&ns);
+            if ne > hi {
+                hi = ne;
+                merge_hi = hi.saturating_add(1);
+            }
+        }
+        map.insert(lo, hi);
+    }
+
+    fn insert_rect_excluding_anchor(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) {
+        if r1 > r2 || c1 > c2 {
+            return;
+        }
+        if r1 < r2 {
+            self.insert_col_interval(c1, r1 + 1, r2);
+        }
+        if c1 < c2 {
+            for col in (c1 + 1)..=c2 {
+                self.insert_col_interval(col, r1, r2);
+            }
+        }
+    }
+
+    #[inline]
+    fn col_overlaps(intervals: &std::collections::BTreeMap<u32, u32>, lo: u32, hi: u32) -> bool {
+        lo <= hi
+            && intervals
+                .range(..=hi)
+                .next_back()
+                .is_some_and(|(_, &end)| end >= lo)
+    }
+
+    fn overlaps_rect_excluding_anchor(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if self.cols.is_empty() || r1 > r2 || c1 > c2 {
+            return false;
+        }
+        for (&col, intervals) in self.cols.range(c1..=c2) {
+            let lo = if col == c1 {
+                match r1.checked_add(1) {
+                    Some(next) if next <= r2 => next,
+                    _ => continue,
+                }
+            } else {
+                r1
+            };
+            if Self::col_overlaps(intervals, lo, r2) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn array_blocked(
+    wb: &Workbook,
+    si: usize,
+    r: u32,
+    c: u32,
+    a: &value::Array,
+    ignore_old_spills: bool,
+) -> bool {
+    array_blocked_with_index(wb, si, r, c, a, ignore_old_spills, None)
+}
+
+fn array_blocked_with_index(
+    wb: &Workbook,
+    si: usize,
+    r: u32,
+    c: u32,
+    a: &value::Array,
+    ignore_old_spills: bool,
+    spill_index: Option<&SpillColIndex>,
+) -> bool {
     if a.rows == 0 || a.cols == 0 {
         return false;
     }
@@ -19043,18 +20528,28 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
     // `iter_rect` vectors or scanning the entire `sheet.spilled` set (avoids O(A^2) on batch spills).
     if area <= 64 {
         let has_spilled = !sheet.spilled.is_empty();
+        if !ignore_old_spills
+            && has_spilled
+            && let Some(idx) = spill_index
+            && idx.overlaps_rect_excluding_anchor(r, c, r2, c2)
+        {
+            return true;
+        }
+        let check_spilled_per_cell = has_spilled && (ignore_old_spills || spill_index.is_none());
         for rr in r..=r2 {
             for cc in c..=c2 {
                 let key = CellRef::new(rr, cc);
                 if key == anchor {
                     continue;
                 }
-                let is_spilled = has_spilled && sheet.spilled.contains(&key);
-                if !ignore_old_spills && is_spilled {
-                    return true;
-                }
-                if ignore_old_spills && is_spilled {
-                    continue;
+                if check_spilled_per_cell {
+                    let is_spilled = sheet.spilled.contains(&key);
+                    if !ignore_old_spills && is_spilled {
+                        return true;
+                    }
+                    if ignore_old_spills && is_spilled {
+                        continue;
+                    }
                 }
                 if let Some(cv) = sheet.get_view(rr, cc)
                     && (cv.has_formula() || !cv.value().as_ref().is_empty())
@@ -19066,7 +20561,11 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
         return false;
     }
     if !ignore_old_spills && !sheet.spilled.is_empty() {
-        if area <= sheet.spilled.len() {
+        if let Some(idx) = spill_index {
+            if idx.overlaps_rect_excluding_anchor(r, c, r2, c2) {
+                return true;
+            }
+        } else if area <= sheet.spilled.len() {
             for rr in r..=r2 {
                 for cc in c..=c2 {
                     let key = CellRef::new(rr, cc);
@@ -19083,15 +20582,17 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
             return true;
         }
     }
+    // When `!ignore_old_spills`, all spilled cells overlapping `(r..=r2, c..=c2) \ {anchor}`
+    // were already ruled out above, so we skip per-cell `sheet.spilled.contains` probes here.
+    let check_spilled_in_views = ignore_old_spills && !sheet.spilled.is_empty();
     sheet.iter_rect_views((r, c, r2, c2)).any(|(key, cv)| {
         if key == anchor {
             return false;
         }
-        let is_spilled = !sheet.spilled.is_empty() && sheet.spilled.contains(&key);
-        if ignore_old_spills && is_spilled {
+        if check_spilled_in_views && sheet.spilled.contains(&key) {
             return false;
         }
-        is_spilled || cv.has_formula() || !cv.value().as_ref().is_empty()
+        cv.has_formula() || !cv.value().as_ref().is_empty()
     })
 }
 
@@ -19185,6 +20686,16 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
             })
         })
         .collect();
+    // Spatial per-column coalesced-interval spill index per sheet for O(cols * log I) overlap checks.
+    // Sheets starting with empty `spilled` (e.g. `recalc_selected` after `clear_spills`) enable the
+    // index immediately at O(1) cost; sheets with pre-existing spills (e.g. incremental dirty
+    // `apply_dirty_results_local`) build lazily only when a large spill or repeated probes warrant it.
+    let mut spill_indices: Vec<Option<SpillColIndex>> = wb
+        .sheets
+        .iter()
+        .map(|sh| sh.spilled.is_empty().then(SpillColIndex::default))
+        .collect();
+    let mut small_probe_budget: Vec<usize> = vec![0; wb.sheets.len()];
     for (si, r, c, v) in results {
         let anchor = CellRef::new(r, c);
         // 旧式 CSE 数组公式（`sheet.arrays`，非 `=TABLE(...)`）：严格裁剪/按 Excel 规则重复或 `#N/A` 填充到固定矩形（`DA-26`）
@@ -19238,13 +20749,28 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                         }
                     }
                 }
+                if (target_rows > 1 || target_cols > 1)
+                    && let Some(idx) = &mut spill_indices[si]
+                {
+                    idx.insert_rect_excluding_anchor(ar1, ac1, ar2, ac2);
+                }
                 continue;
             }
         }
         match v {
             FValue::Array(a) => {
+                let multi_cell = a.rows > 1 || a.cols > 1;
+                let area = a.rows.saturating_mul(a.cols);
+                if multi_cell && spill_indices[si].is_none() {
+                    if area > 64 || small_probe_budget[si].saturating_add(area) > 256 {
+                        spill_indices[si] =
+                            Some(SpillColIndex::from_spilled(&wb.sheets[si].spilled));
+                    } else {
+                        small_probe_budget[si] += area;
+                    }
+                }
                 // 检查溢出区域是否被别的数据/合并格/表格占着
-                if array_blocked(wb, si, r, c, &a, false) {
+                if array_blocked_with_index(wb, si, r, c, &a, false, spill_indices[si].as_ref()) {
                     // Track the blocked anchor even when no tail cells exist.
                     // A later edit may clear the obstruction anywhere in its footprint.
                     if wb.sheets[si].spill_shapes.get(&anchor) != Some(&(0, 0)) {
@@ -19257,6 +20783,11 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                 if wb.sheets[si].spill_shapes.get(&anchor) != Some(&shape) {
                     wb.sheets[si].spill_shapes.insert(anchor, shape);
                 }
+                if multi_cell && area > 64 {
+                    // `array_blocked_with_index(..., false)` proved none of the `area - 1` tails
+                    // are in `sheet.spilled` yet, so every tail will insert; reserve once up front.
+                    wb.sheets[si].spilled.reserve(area - 1);
+                }
                 for i in 0..a.rows {
                     for j in 0..a.cols {
                         let key = CellRef::new(r + i as u32, c + j as u32);
@@ -19267,6 +20798,16 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                             set_spill_tail_if_changed(&mut wb.sheets[si], key, &elem);
                         }
                     }
+                }
+                if multi_cell
+                    && let Some(idx) = &mut spill_indices[si]
+                {
+                    idx.insert_rect_excluding_anchor(
+                        r,
+                        c,
+                        r + a.rows as u32 - 1,
+                        c + a.cols as u32 - 1,
+                    );
                 }
             }
             other => {
@@ -19944,6 +21485,8 @@ fn recalc_dirty_impl(
             return None;
         }
         let results = if let Some(mut batch) = parallel {
+            #[cfg(test)]
+            record_test_parallel_arrays(&batch.values, &batch.pending);
             if !batch.pending.is_empty() {
                 let fast_scope = (!dirty.is_empty()).then(|| FastScope::from_std(&dirty));
                 let mut pending_updates = Vec::with_capacity(batch.pending.len());
@@ -19972,6 +21515,8 @@ fn recalc_dirty_impl(
                             functions::set_now_snapshot(prev_now);
                             return None;
                         }
+                        #[cfg(test)]
+                        record_test_pending_serial_eval(&v);
                         pending_updates.push((slot, v));
                     }
                     volatile_values = std::mem::take(&mut calc.volatile_values);
@@ -21138,7 +22683,11 @@ fn recalc_selected(
             return mark_cancelled(wb);
         }
         let (mut results, pending) = match parallel {
-            Some(batch) => (batch.values, Some(batch.pending)),
+            Some(batch) => {
+                #[cfg(test)]
+                record_test_parallel_arrays(&batch.values, &batch.pending);
+                (batch.values, Some(batch.pending))
+            }
             None => (Vec::with_capacity(formulas.len()), None),
         };
         let remaining = pending.as_ref().map_or(formulas.len(), Vec::len);
@@ -21202,6 +22751,8 @@ fn recalc_selected(
                         ));
                     }
                     if pending.is_some() {
+                        #[cfg(test)]
+                        record_test_pending_serial_eval(&v);
                         pending_updates.push((slot, v));
                     } else {
                         seq_results.push((si, r, c, v));
@@ -21335,6 +22886,8 @@ fn recalc_selected(
                     }
                     let fast_scope = (!affected.is_empty()).then(|| FastScope::from_std(&affected));
                     let sub_results = if let Some(mut batch) = sub_parallel {
+                        #[cfg(test)]
+                        record_test_parallel_arrays(&batch.values, &batch.pending);
                         if !batch.pending.is_empty() {
                             let mut pending_updates = Vec::with_capacity(batch.pending.len());
                             {
@@ -21359,6 +22912,8 @@ fn recalc_selected(
                                         drop(calc);
                                         return mark_cancelled(wb);
                                     }
+                                    #[cfg(test)]
+                                    record_test_pending_serial_eval(&v);
                                     pending_updates.push((slot, v));
                                 }
                                 volatile_values = std::mem::take(&mut calc.volatile_values);
@@ -21423,16 +22978,30 @@ fn recalc_selected(
                             && (r as u64 + rows as u64) <= 1_048_576
                             && (c as u64 + cols as u64) <= 16_384
                         {
-                            'scan: for dy in 0..rows {
-                                for dx in 0..cols {
-                                    if (dy != 0 || dx != 0)
-                                        && wb.sheets[si]
-                                            .spilled
-                                            .contains(&CellRef::new(r + dy, c + dx))
-                                    {
-                                        spill_conflict = true;
-                                        break 'scan;
+                            let r2 = r + rows - 1;
+                            let c2 = c + cols - 1;
+                            let anchor = CellRef::new(r, c);
+                            let sh_spilled = &wb.sheets[si].spilled;
+                            if !sh_spilled.is_empty() {
+                                let area = (rows as usize).saturating_mul(cols as usize);
+                                if area <= sh_spilled.len() {
+                                    'scan: for rr in r..=r2 {
+                                        for cc in c..=c2 {
+                                            let key = CellRef::new(rr, cc);
+                                            if key != anchor && sh_spilled.contains(&key) {
+                                                spill_conflict = true;
+                                                break 'scan;
+                                            }
+                                        }
                                     }
+                                } else if sh_spilled.iter().any(|k| {
+                                    *k != anchor
+                                        && k.row >= r
+                                        && k.row <= r2
+                                        && k.col >= c
+                                        && k.col <= c2
+                                }) {
+                                    spill_conflict = true;
                                 }
                             }
                             if spill_conflict {
@@ -21916,6 +23485,54 @@ pub fn recalc_sheet_with_progress(
     wb.calc_pending_sheets = pending_sheets;
     wb.calc_pending = !wb.calc_pending_sheets.is_empty();
     completed.then(|| eff_progress.unwrap().1.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PARALLEL_ARRAYS_ADOPTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PENDING_SERIAL_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PENDING_SERIAL_ARRAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_test_parallel_arrays(values: &[(usize, u32, u32, FValue)], pending: &[usize]) {
+    let mut adopted = 0usize;
+    let mut pend_it = pending.iter().copied().peekable();
+    for (slot, (_, _, _, v)) in values.iter().enumerate() {
+        if pend_it.next_if_eq(&slot).is_some() {
+            continue;
+        }
+        if matches!(v, FValue::Array(_)) {
+            adopted += 1;
+        }
+    }
+    if adopted > 0 {
+        TEST_PARALLEL_ARRAYS_ADOPTED.with(|c| c.set(c.get() + adopted));
+    }
+}
+
+#[cfg(test)]
+fn record_test_pending_serial_eval(v: &FValue) {
+    TEST_PENDING_SERIAL_EVALS.with(|c| c.set(c.get() + 1));
+    if matches!(v, FValue::Array(_)) {
+        TEST_PENDING_SERIAL_ARRAYS.with(|c| c.set(c.get() + 1));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn reset_test_sched_array_stats() {
+    TEST_PARALLEL_ARRAYS_ADOPTED.with(|c| c.set(0));
+    TEST_PENDING_SERIAL_EVALS.with(|c| c.set(0));
+    TEST_PENDING_SERIAL_ARRAYS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn test_sched_array_stats() -> (usize, usize, usize) {
+    (
+        TEST_PARALLEL_ARRAYS_ADOPTED.with(|c| c.get()),
+        TEST_PENDING_SERIAL_EVALS.with(|c| c.get()),
+        TEST_PENDING_SERIAL_ARRAYS.with(|c| c.get()),
+    )
 }
 
 #[cfg(test)]
@@ -22906,5 +24523,187 @@ mod calc_sheet_tests {
         recalc_all_force(&mut wb);
         assert_eq!(wb.sheet(0).value(5, 1), crate::Value::Number(200.0));
         assert_ne!(wb.sheet(0).cell_version(), &ver_before);
+    }
+
+    #[test]
+    fn spill_col_index_coalescing_and_exact_overlap_semantics() {
+        let mut idx = SpillColIndex::default();
+        assert!(!idx.overlaps_rect_excluding_anchor(0, 0, 10, 5));
+
+        // 10,000 consecutive 1x5 row spills coalesce to 1 interval per spilled column.
+        for r in 0..10_000u32 {
+            idx.insert_rect_excluding_anchor(r, 0, r, 4);
+        }
+        assert!(!idx.cols.contains_key(&0), "anchor-only col 0 must have no spill tails");
+        for col in 1..=4u32 {
+            assert_eq!(idx.cols[&col].len(), 1, "col {col} should coalesce into 1 interval");
+            assert_eq!(idx.cols[&col].get(&0), Some(&9_999));
+        }
+        assert!(idx.overlaps_rect_excluding_anchor(0, 0, 9_999, 4));
+        // (9999, 4) is the sole overlapping cell and is the excluded anchor -> false;
+        // shifting anchor one row up or one col left exposes (9999, 4) as a non-anchor collision -> true.
+        assert!(!idx.overlaps_rect_excluding_anchor(9_999, 4, 10_005, 6));
+        assert!(idx.overlaps_rect_excluding_anchor(9_998, 4, 10_005, 6));
+        assert!(idx.overlaps_rect_excluding_anchor(9_999, 3, 10_005, 6));
+        assert!(!idx.overlaps_rect_excluding_anchor(10_000, 0, 10_010, 4));
+        assert!(!idx.overlaps_rect_excluding_anchor(0, 5, 9_999, 9));
+
+        // Anchor exclusion: if (r, c) itself is marked spilled but no other cell in the rect is,
+        // `overlaps_rect_excluding_anchor` must return false.
+        let mut anchor_only = SpillColIndex::default();
+        anchor_only.insert_col_interval(3, 10, 10);
+        assert!(!anchor_only.overlaps_rect_excluding_anchor(10, 3, 10, 8));
+        assert!(!anchor_only.overlaps_rect_excluding_anchor(10, 3, 20, 3));
+        assert!(anchor_only.overlaps_rect_excluding_anchor(9, 3, 20, 3));
+        assert!(anchor_only.overlaps_rect_excluding_anchor(10, 2, 10, 5));
+
+        // `from_spilled` merges out-of-order scattered cells into minimal disjoint intervals.
+        let mut set = crate::model::CellSet::default();
+        for r in [5u32, 3, 4, 10, 12, 11, 0] {
+            set.insert(CellRef::new(r, 7));
+        }
+        set.insert(CellRef::new(2, 9));
+        let built = SpillColIndex::from_spilled(&set);
+        let col7: Vec<(u32, u32)> = built.cols[&7].iter().map(|(&s, &e)| (s, e)).collect();
+        assert_eq!(col7, vec![(0, 0), (3, 5), (10, 12)]);
+        assert!(!built.overlaps_rect_excluding_anchor(0, 7, 2, 7));
+        assert!(built.overlaps_rect_excluding_anchor(0, 7, 3, 7));
+        assert!(!built.overlaps_rect_excluding_anchor(6, 7, 9, 7));
+        assert!(built.overlaps_rect_excluding_anchor(6, 7, 10, 7));
+        assert!(built.overlaps_rect_excluding_anchor(0, 0, 2, 16_383));
+    }
+
+    #[test]
+    fn large_spill_10000x5_writeback_collisions_and_incremental_update() {
+        let mut wb = Workbook::new_blank();
+        let rows = 10_000usize;
+        let cols = 5usize;
+
+        // 1. Multiple large 10,000x5 dynamic arrays written in a single `write_back` batch
+        //    (4 non-overlapping blocks = 200,000 cells + 1 colliding block at bottom-right corner).
+        let make_block = |base: f64| -> FValue {
+            let data: Vec<FValue> = (0..rows * cols)
+                .map(|i| FValue::Number(base + i as f64))
+                .collect();
+            FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, data)))
+        };
+        for b in 0..4u32 {
+            wb.sheet_mut(0).set(0, b * 6, f("=SEQUENCE(10000,5)"));
+        }
+        // Colliding anchor placed at row 9999, col 3 -> overlaps block 0's tail at (9999, 4)!
+        // (Actually put anchor at row 9998, col 5 so anchor is empty and tail (9999, 5) doesn't hit;
+        //  to hit block 0's (9999, 4), place anchor at (9999, 5)? Wait: spills go down & right!
+        //  Put a colliding anchor at (9999, 5) colliding with block 1 at (9999, 6)!)
+        wb.sheet_mut(0).set(9_999, 5, f("=SEQUENCE(1,3)"));
+
+        let mut results = Vec::new();
+        for b in 0..4u32 {
+            results.push((0, 0, b * 6, make_block((b * 100_000) as f64)));
+        }
+        // Row-major order: (9999, 5) comes after (0, 6), so (9999, 5) spilling to (9999, 5..=7)
+        // must collide with block 1's already-written tail at (9999, 6) and become #SPILL!.
+        results.push((
+            0,
+            9_999,
+            5,
+            FValue::Array(std::sync::Arc::new(value::Array::new(
+                1,
+                3,
+                vec![FValue::Number(1.0), FValue::Number(2.0), FValue::Number(3.0)],
+            ))),
+        ));
+
+        let t0 = std::time::Instant::now();
+        write_back(&mut wb, results);
+        let wb_elapsed = t0.elapsed();
+        assert!(
+            wb_elapsed.as_secs() < 15,
+            "4x(10,000x5) write_back should avoid O(A*S) blowup, took {wb_elapsed:?}"
+        );
+        for b in 0..4u32 {
+            assert_eq!(
+                wb.sheet(0).spill_shapes.get(&CellRef::new(0, b * 6)),
+                Some(&(10_000, 5))
+            );
+            assert_eq!(
+                wb.sheet(0).value(9_999, b * 6 + 4),
+                crate::Value::Number((b * 100_000) as f64 + (rows * cols - 1) as f64)
+            );
+            assert!(wb.sheet(0).spilled.contains(&CellRef::new(9_999, b * 6 + 4)));
+        }
+        assert_eq!(
+            wb.sheet(0).value(9_999, 5),
+            crate::Value::Error(ErrKind::Spill),
+            "colliding spill must turn into #SPILL!"
+        );
+        assert_eq!(
+            wb.sheet(0).spill_shapes.get(&CellRef::new(9_999, 5)),
+            Some(&(0, 0))
+        );
+        // Block 1's corner tail (9999, 6) must remain intact.
+        assert_eq!(
+            wb.sheet(0).value(9_999, 6),
+            crate::Value::Number(100_000.0 + (9_999 * 5) as f64)
+        );
+
+        // 2. Empty spilled marker (present in `sheet.spilled` with NO cell in `sheet.cells`)
+        //    must still block an overlapping dynamic array when `ignore_old_spills == false`.
+        let mut wb_empty_spill = Workbook::new_blank();
+        wb_empty_spill.sheet_mut(0).set(0, 0, f("=SEQUENCE(200,5)"));
+        wb_empty_spill.sheet_mut(0).spilled.insert(CellRef::new(150, 3));
+        assert!(wb_empty_spill.sheet(0).get(150, 3).is_none());
+        let arr_200x5 = FValue::Array(std::sync::Arc::new(value::Array::new(
+            200,
+            5,
+            vec![FValue::Number(1.0); 1_000],
+        )));
+        write_back(&mut wb_empty_spill, vec![(0, 0, 0, arr_200x5)]);
+        assert_eq!(
+            wb_empty_spill.sheet(0).value(0, 0),
+            crate::Value::Error(ErrKind::Spill),
+            "empty cell present in sheet.spilled must still block dynamic spill"
+        );
+
+        // 3. Real end-to-end 10,000x5 dynamic array recalc + obstruction + incremental unblock/resize.
+        let mut wb_dyn = Workbook::new_blank();
+        wb_dyn.sheet_mut(0).set(0, 0, Cell { value: crate::Value::Number(10_000.0), formula: None });
+        wb_dyn.sheet_mut(0).set(0, 1, Cell { value: crate::Value::Number(1.0), formula: None });
+        wb_dyn.sheet_mut(0).set(0, 2, f("=SEQUENCE(A1,5,B1)"));
+        wb_dyn.sheet_mut(0).set(0, 8, f("=SUM(C1#)"));
+        recalc_all_force(&mut wb_dyn);
+        assert_eq!(wb_dyn.sheet(0).spill_shapes.get(&CellRef::new(0, 2)), Some(&(10_000, 5)));
+        assert_eq!(wb_dyn.sheet(0).value(9_999, 6), crate::Value::Number(50_000.0));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), crate::Value::Number(1_250_025_000.0));
+
+        let deps = deps::Deps::build_after_recalc(&wb_dyn);
+        // Same-shape incremental update: B1 = 2 -> every element +1
+        wb_dyn.sheet_mut(0).set(0, 1, Cell { value: crate::Value::Number(2.0), formula: None });
+        recalc_dirty(&mut wb_dyn, &deps, &[(0, 0, 1)]);
+        assert_eq!(wb_dyn.sheet(0).value(9_999, 6), crate::Value::Number(50_001.0));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), crate::Value::Number(1_250_075_000.0));
+
+        // Obstruction inside the 10,000x5 footprint blocks with #SPILL!, then clearing restores it.
+        wb_dyn.sheet_mut(0).set(5_000, 4, Cell { value: crate::Value::Number(999.0), formula: None });
+        recalc_dirty(&mut wb_dyn, &deps, &[(0, 5_000, 4)]);
+        assert_eq!(wb_dyn.sheet(0).value(0, 2), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), crate::Value::Error(ErrKind::Spill));
+        assert!(wb_dyn.sheet(0).get(9_999, 6).is_none());
+
+        wb_dyn.sheet_mut(0).set(5_000, 4, Cell::default());
+        recalc_dirty(&mut wb_dyn, &deps, &[(0, 5_000, 4)]);
+        assert_eq!(wb_dyn.sheet(0).spill_shapes.get(&CellRef::new(0, 2)), Some(&(10_000, 5)));
+        assert_eq!(wb_dyn.sheet(0).value(9_999, 6), crate::Value::Number(50_001.0));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), crate::Value::Number(1_250_075_000.0));
+
+        // Shrink 10,000x5 -> 500x5 incrementally and compare against fresh recalc_all_force oracle.
+        wb_dyn.sheet_mut(0).set(0, 0, Cell { value: crate::Value::Number(500.0), formula: None });
+        let mut oracle = wb_dyn.clone();
+        recalc_all_force(&mut oracle);
+        recalc_dirty(&mut wb_dyn, &deps, &[(0, 0, 0)]);
+        assert_eq!(wb_dyn.sheet(0).spill_shapes, oracle.sheet(0).spill_shapes);
+        assert_eq!(wb_dyn.sheet(0).spilled, oracle.sheet(0).spilled);
+        assert_eq!(wb_dyn.sheet(0).value(499, 6), oracle.sheet(0).value(499, 6));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), oracle.sheet(0).value(0, 8));
+        assert!(wb_dyn.sheet(0).get(500, 2).is_none());
     }
 }
