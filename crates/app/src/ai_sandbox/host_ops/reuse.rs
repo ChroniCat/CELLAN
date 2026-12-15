@@ -290,6 +290,7 @@ mod tests {
             kwargs: Default::default(),
         }) {
             HostResponse::Ok { value } => Ok(value),
+            HostResponse::RangeData(data) => Ok(data.into_json()),
             HostResponse::Err { message, .. } => Err(message),
         }
     }

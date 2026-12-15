@@ -72,6 +72,10 @@ fn default_turn_timeout_ms() -> u64 {
     DEFAULT_TURN_TIMEOUT_MS
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Lock-free point-in-time snapshot of live sandbox execution progress.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxProgressSnapshot {
@@ -271,6 +275,12 @@ pub struct ExecRequest {
     pub limits: SandboxLimits,
     #[serde(default)]
     pub host_functions: Vec<String>,
+    /// Whether the worker should retain a pre-exec checkpoint for rollback on
+    /// `ScriptError` or `SandboxSession::reject_last_exec`. Single-shot executions
+    /// whose worker is immediately torn down set this to `false` to avoid any
+    /// `monty::dump` allocation.
+    #[serde(default = "default_true")]
+    pub capture_checkpoint: bool,
 }
 
 /// Single-shot execution request sent from parent CELLAN process to `--sandbox-worker`.
@@ -362,13 +372,197 @@ impl HostRequest {
     }
 }
 
+/// Compact typed cell value for `wb_read_range` IPC frames.
+///
+/// Serializes as native JSON primitives (`null`, `bool`, `i64`, `f64`, `string`)
+/// and uses a direct serde `Visitor` on deserialize so 50,000-cell ranges avoid
+/// intermediate `serde_json::Value` or `serde::Content` trees.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RangeCellValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+impl RangeCellValue {
+    /// Converts a spreadsheet cell `Value` with exact parity to `io_helpers::cell_value_to_json`.
+    #[must_use]
+    pub fn from_sheet_value(val: &sheetcore::model::Value) -> Self {
+        match val {
+            sheetcore::model::Value::Empty => Self::Null,
+            sheetcore::model::Value::Bool(b) => Self::Bool(*b),
+            sheetcore::model::Value::Number(n) => {
+                if !n.is_finite() {
+                    Self::Str("#NUM!".into())
+                } else if n.fract() == 0.0
+                    && *n >= -(1i64 << 53) as f64
+                    && *n <= (1i64 << 53) as f64
+                {
+                    Self::Int(*n as i64)
+                } else {
+                    Self::Float(*n)
+                }
+            }
+            sheetcore::model::Value::Text(s) => Self::Str(s.to_string()),
+            sheetcore::model::Value::Error(e) => Self::Str(e.text().to_owned()),
+        }
+    }
+
+    #[must_use]
+    pub fn into_json(self) -> JsonValue {
+        match self {
+            Self::Null => JsonValue::Null,
+            Self::Bool(b) => JsonValue::Bool(b),
+            Self::Int(i) => JsonValue::Number(serde_json::Number::from(i)),
+            Self::Float(f) => serde_json::Number::from_f64(f)
+                .map_or(JsonValue::Null, JsonValue::Number),
+            Self::Str(s) => JsonValue::String(s),
+        }
+    }
+}
+
+impl Serialize for RangeCellValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Int(i) => serializer.serialize_i64(*i),
+            Self::Float(f) => {
+                if f.is_finite() {
+                    serializer.serialize_f64(*f)
+                } else {
+                    serializer.serialize_str("#NUM!")
+                }
+            }
+            Self::Str(s) => serializer.serialize_str(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RangeCellValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RangeCellVisitor;
+
+        impl serde::de::Visitor<'_> for RangeCellVisitor {
+            type Value = RangeCellValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON null, bool, number, or string cell value")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RangeCellValue::Null)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RangeCellValue::Null)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(RangeCellValue::Bool(v))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(RangeCellValue::Int(v))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                if let Ok(i) = i64::try_from(v) {
+                    Ok(RangeCellValue::Int(i))
+                } else {
+                    Ok(RangeCellValue::Float(v as f64))
+                }
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(RangeCellValue::Float(v))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RangeCellValue::Str(v.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RangeCellValue::Str(v))
+            }
+        }
+
+        deserializer.deserialize_any(RangeCellVisitor)
+    }
+}
+
+/// Compact wire representation for `wb_read_range` replies.
+///
+/// Non-formula cells are NEVER serialized as dense `null` formula entries on the
+/// wire: `sparse_formulas` carries only `(row_offset, col_offset, "=...")` tuples,
+/// which is empty for pure-data ranges (0 formula `null`s serialized or parsed).
+/// On the worker side, `runtime::values` decodes this directly into a single
+/// `MontyGraph` without intermediate `serde_json::Value` trees.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RangeData {
+    pub sheet: String,
+    pub range: String,
+    pub start_row: u32,
+    pub start_col: u32,
+    pub rows: usize,
+    pub cols: usize,
+    pub values: Vec<Vec<RangeCellValue>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sparse_formulas: Vec<(usize, usize, String)>,
+    #[serde(default = "default_true")]
+    pub include_formulas: bool,
+}
+
+impl RangeData {
+    /// Expands this compact wire payload into the legacy JSON dict representation
+    /// for in-process Rust callers (such as `business_source` and unit tests).
+    #[must_use]
+    pub fn into_json(self) -> JsonValue {
+        let mut map = serde_json::Map::with_capacity(if self.include_formulas { 8 } else { 7 });
+        map.insert("sheet".into(), JsonValue::String(self.sheet));
+        map.insert("range".into(), JsonValue::String(self.range));
+        map.insert("start_row".into(), JsonValue::from(self.start_row));
+        map.insert("start_col".into(), JsonValue::from(self.start_col));
+        map.insert("rows".into(), JsonValue::from(self.rows));
+        map.insert("cols".into(), JsonValue::from(self.cols));
+        let values = self
+            .values
+            .into_iter()
+            .map(|row| JsonValue::Array(row.into_iter().map(RangeCellValue::into_json).collect()))
+            .collect();
+        map.insert("values".into(), JsonValue::Array(values));
+        if self.include_formulas {
+            let mut formula_rows: Vec<Vec<JsonValue>> = (0..self.rows)
+                .map(|_| vec![JsonValue::Null; self.cols])
+                .collect();
+            for (r, c, formula) in self.sparse_formulas {
+                if let Some(slot) = formula_rows.get_mut(r).and_then(|row| row.get_mut(c)) {
+                    *slot = JsonValue::String(formula);
+                }
+            }
+            map.insert(
+                "formulas".into(),
+                JsonValue::Array(formula_rows.into_iter().map(JsonValue::Array).collect()),
+            );
+        }
+        JsonValue::Object(map)
+    }
+}
+
 /// Host reply returned by `SandboxHost::handle_call` and sent back to the worker.
+///
+/// Uses adjacent tagging (`tag` + `content`) so `serde_json` dispatches directly
+/// to the variant's streaming deserializer without buffering large `RangeData`
+/// payloads through `serde::Content`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", content = "payload", rename_all = "snake_case")]
 pub enum HostResponse {
     Ok {
         value: JsonValue,
     },
+    RangeData(Box<RangeData>),
     Err {
         exc_type: HostExcType,
         message: String,
@@ -383,10 +577,20 @@ impl HostResponse {
     }
 
     #[must_use]
+    pub fn range_data(data: RangeData) -> Self {
+        Self::RangeData(Box::new(data))
+    }
+
+    #[must_use]
     pub fn ok_none() -> Self {
         Self::Ok {
             value: JsonValue::Null,
         }
+    }
+
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok { .. } | Self::RangeData(_))
     }
 
     #[must_use]
@@ -446,6 +650,9 @@ pub struct SandboxStats {
     pub os_calls: usize,
     pub worker_pid: Option<u32>,
     pub peak_process_memory_bytes: Option<usize>,
+    /// Number of full CBOR `monty::dump` heap checkpoints captured during this exec.
+    #[serde(default)]
+    pub checkpoint_dumps: usize,
 }
 
 /// Serializable wire representation of `monty_types::ExtFunctionResult` for
@@ -484,8 +691,11 @@ impl OsWireResult {
 }
 
 /// Messages sent from parent CELLAN process to worker (`child.stdin`).
+///
+/// Adjacent tagging lets `serde_json` stream large `HostReply` payloads directly
+/// into `RangeData` without buffering through `serde::Content`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ParentMsg {
     /// Initializes a warm persistent `MontyRepl` worker session.
     StartSession,
@@ -508,7 +718,7 @@ pub enum ParentMsg {
 
 /// Messages sent from worker subprocess to parent (`child.stdout`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum WorkerMsg {
     Ready {
         pid: u32,
@@ -533,20 +743,56 @@ pub enum WorkerMsg {
     },
 }
 
+struct BoundedFrameBuf {
+    buf: Vec<u8>,
+    max_payload_end: usize,
+    overflowed: bool,
+}
+
+impl Write for BoundedFrameBuf {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next = self.buf.len().saturating_add(data.len());
+        if next > self.max_payload_end {
+            self.overflowed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "IPC frame too large: {} bytes > {MAX_IPC_LINE_BYTES} bytes",
+                    next.saturating_add(1)
+                ),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Writes a single bounded framed JSON-line message and flushes immediately.
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Result<()> {
-    let payload = serde_json::to_string(msg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("IPC encode failed: {e}")))?;
-    let total_len = FRAME_PREFIX.len() + payload.len() + 1;
-    if total_len > MAX_IPC_LINE_BYTES {
+    let mut frame = BoundedFrameBuf {
+        buf: Vec::with_capacity(FRAME_PREFIX.len() + 256),
+        max_payload_end: MAX_IPC_LINE_BYTES.saturating_sub(1),
+        overflowed: false,
+    };
+    frame.buf.extend_from_slice(FRAME_PREFIX.as_bytes());
+    if let Err(e) = serde_json::to_writer(&mut frame, msg) {
+        if frame.overflowed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("IPC frame too large: > {MAX_IPC_LINE_BYTES} bytes"),
+            ));
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("IPC frame too large: {total_len} bytes > {MAX_IPC_LINE_BYTES} bytes"),
+            format!("IPC encode failed: {e}"),
         ));
     }
-    writer.write_all(FRAME_PREFIX.as_bytes())?;
-    writer.write_all(payload.as_bytes())?;
-    writer.write_all(b"\n")?;
+    frame.buf.push(b'\n');
+    writer.write_all(&frame.buf)?;
     writer.flush()
 }
 

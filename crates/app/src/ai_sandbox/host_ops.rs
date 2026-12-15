@@ -37,11 +37,13 @@ use super::fs_guard::{
 };
 use super::io_helpers::{
     self, DEFAULT_MAX_DIM_PX, DEFAULT_READ_TEXT_MAX_BYTES, DEFAULT_TABLE_MAX_COLS,
-    DEFAULT_TABLE_MAX_ROWS, HARD_MAX_DIM_PX, MIN_MAX_DIM_PX, PreparedImage, cell_value_to_json,
+    DEFAULT_TABLE_MAX_ROWS, HARD_MAX_DIM_PX, MIN_MAX_DIM_PX, PreparedImage,
     compute_contain_picture_off, json_to_cell_value, parse_a1_checked, parse_col_0based,
     parse_hex_rgb, valid_sheet_name,
 };
-use super::protocol::{HostExcType, HostRequest, HostResponse, MountSpec, SandboxProgress};
+use super::protocol::{
+    HostExcType, HostRequest, HostResponse, MountSpec, RangeCellValue, RangeData, SandboxProgress,
+};
 use super::{SandboxCancel, SandboxHost};
 
 pub const MAX_TOTAL_CELL_WRITES: usize = 20_000;
@@ -1565,9 +1567,13 @@ impl WorkbookBridge {
             Ok(s) => s,
             Err(e) => return e,
         };
+        let values_only = match Self::parse_optional_bool_param(req, 2, "values_only") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return e,
+        };
         // Ergonomic shortcut: `:` is illegal in Excel sheet names, so if the caller passed
-        // a single positional arg like `wb_read_range("A1:D10")`, treat it as the range on
-        // the active sheet.
+        // a single positional arg like `wb_read_range("A1:D10")` (with or without
+        // `values_only=...`), treat it as the range on the active sheet.
         if req.args.len() == 1
             && !req.kwargs.contains_key("sheet")
             && !req.kwargs.contains_key("range")
@@ -1592,22 +1598,25 @@ impl WorkbookBridge {
         // including the first insertion into an initially empty sheet.
         let used = range_str.eq_ignore_ascii_case("used");
         let whole_sheet = (0, 0, 1_048_575, 16_383);
+        let include_formulas = !values_only;
         let (r1, c1, r2, c2) = if used {
             match sh.used_bounds() {
                 Some(bounds) => bounds,
                 None => {
-                    self.range_reads.entry((si, whole_sheet)).or_insert_with(||
-                        crate::ai_agent::python_range_hash(&self.working_wb, si, whole_sheet));
-                    return HostResponse::ok(json!({
-                        "sheet": sh.name,
-                        "range": "",
-                        "start_row": 1,
-                        "start_col": 1,
-                        "rows": 0,
-                        "cols": 0,
-                        "values": [],
-                        "formulas": [],
-                    }));
+                    self.range_reads.entry((si, whole_sheet)).or_insert_with(|| {
+                        crate::ai_agent::python_range_hash(&self.working_wb, si, whole_sheet)
+                    });
+                    return HostResponse::range_data(RangeData {
+                        sheet: sh.name.clone(),
+                        range: String::new(),
+                        start_row: 1,
+                        start_col: 1,
+                        rows: 0,
+                        cols: 0,
+                        values: Vec::new(),
+                        sparse_formulas: Vec::new(),
+                        include_formulas,
+                    });
                 }
             }
         } else {
@@ -1628,41 +1637,46 @@ impl WorkbookBridge {
         }
 
         let observed = if used { whole_sheet } else { (r1, c1, r2, c2) };
-        self.range_reads.entry((si, observed)).or_insert_with(||
-            crate::ai_agent::python_range_hash(&self.working_wb, si, observed));
-        let mut values = Vec::with_capacity(row_count as usize);
-        let mut formulas = Vec::with_capacity(row_count as usize);
-        for r in r1..=r2 {
-            let mut vrow = Vec::with_capacity(col_count as usize);
-            let mut frow = Vec::with_capacity(col_count as usize);
-            for c in c1..=c2 {
+        self.range_reads.entry((si, observed)).or_insert_with(|| {
+            crate::ai_agent::python_range_hash(&self.working_wb, si, observed)
+        });
+        let rows = row_count as usize;
+        let cols = col_count as usize;
+        let mut values = Vec::with_capacity(rows);
+        let mut sparse_formulas = Vec::new();
+        for (r_off, r) in (r1..=r2).enumerate() {
+            let mut vrow = Vec::with_capacity(cols);
+            for (c_off, c) in (c1..=c2).enumerate() {
                 if let Some(cell) = sh.get(r, c) {
-                    vrow.push(cell_value_to_json(&cell.value));
-                    frow.push(match cell.formula.as_deref() {
-                        Some(f) if !f.is_empty() => {
-                            JsonValue::String(format!("={}", f.trim_start_matches('=')))
-                        }
-                        _ => JsonValue::Null,
-                    });
+                    vrow.push(RangeCellValue::from_sheet_value(&cell.value));
+                    if include_formulas
+                        && let Some(f) = cell.formula.as_deref()
+                        && !f.is_empty()
+                    {
+                        sparse_formulas.push((
+                            r_off,
+                            c_off,
+                            format!("={}", f.trim_start_matches('=')),
+                        ));
+                    }
                 } else {
-                    vrow.push(JsonValue::Null);
-                    frow.push(JsonValue::Null);
+                    vrow.push(RangeCellValue::Null);
                 }
             }
-            values.push(JsonValue::Array(vrow));
-            formulas.push(JsonValue::Array(frow));
+            values.push(vrow);
         }
 
-        HostResponse::ok(json!({
-            "sheet": sh.name,
-            "range": crate::range_label((r1, c1), (r2, c2)),
-            "start_row": r1 + 1,
-            "start_col": c1 + 1,
-            "rows": row_count,
-            "cols": col_count,
-            "values": values,
-            "formulas": formulas,
-        }))
+        HostResponse::range_data(RangeData {
+            sheet: sh.name.clone(),
+            range: crate::range_label((r1, c1), (r2, c2)),
+            start_row: r1 + 1,
+            start_col: c1 + 1,
+            rows,
+            cols,
+            values,
+            sparse_formulas,
+            include_formulas,
+        })
     }
 
     fn op_wb_set_cell(&mut self, req: &HostRequest) -> HostResponse {
@@ -2788,6 +2802,7 @@ mod unit_tests {
     fn unwrap_ok(resp: HostResponse) -> JsonValue {
         match resp {
             HostResponse::Ok { value } => value,
+            HostResponse::RangeData(data) => data.into_json(),
             HostResponse::Err { exc_type, message } => {
                 panic!("expected Ok, got {exc_type:?}: {message}");
             }
@@ -2798,6 +2813,7 @@ mod unit_tests {
         match resp {
             HostResponse::Err { exc_type, message } => (exc_type, message),
             HostResponse::Ok { value } => panic!("expected Err, got Ok({value})"),
+            HostResponse::RangeData(data) => panic!("expected Err, got RangeData({data:?})"),
         }
     }
 
@@ -4404,5 +4420,183 @@ export_new_xlsx("extra.xlsx", {"S1": [["ok"]]})
             .list_files_with_progress("/input", true, None, 100, false, Some(&progress), Some(&cancel))
             .unwrap_err();
         assert_eq!(err.exc_type, HostExcType::RuntimeError);
+    }
+
+    #[test]
+    fn wb_read_range_50k_pure_data_wire_has_zero_formula_nulls_and_full_python_compat() {
+        use crate::ai_sandbox::protocol::{ParentMsg, read_frame, write_frame};
+        use crate::ai_sandbox::{SandboxConfig, run_sandbox_in_process};
+
+        let _env = crate::test_env::TestEnv::new("sbx-read-range-50k");
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        let rows = 5_000u32;
+        let cols = 10u32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let value = match c % 4 {
+                    0 => Value::Number(f64::from(r * cols + c)),
+                    1 => Value::Number(f64::from(r) + 0.5),
+                    2 => Value::Bool(r % 2 == 0),
+                    _ => Value::Text(format!("v{r}_{c}").into()),
+                };
+                sh.set(r, c, Cell { value, formula: None });
+            }
+        }
+
+        let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &[], None).unwrap();
+        let resp = bridge.handle_call(req(
+            "wb_read_range",
+            vec![json!("Sheet1"), json!("A1:J5000")],
+            vec![],
+        ));
+        let HostResponse::RangeData(ref data) = resp else {
+            panic!("expected compact HostResponse::RangeData, got {resp:?}");
+        };
+        assert_eq!(data.rows, 5_000);
+        assert_eq!(data.cols, 10);
+        assert!(data.include_formulas);
+        assert!(
+            data.sparse_formulas.is_empty(),
+            "pure-data sheet must carry 0 sparse_formulas"
+        );
+
+        // Serialize the exact IPC wire frame and prove 0 formula `null`s are sent.
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &ParentMsg::HostReply {
+                id: 1,
+                result: resp.clone(),
+            },
+        )
+        .unwrap();
+        let wire_text = String::from_utf8(wire.clone()).unwrap();
+        assert_eq!(
+            wire_text.matches("null").count(),
+            0,
+            "50k pure-data RangeData IPC frame must contain 0 `null` entries"
+        );
+        assert!(
+            !wire_text.contains("\"sparse_formulas\""),
+            "empty sparse_formulas must be omitted on the wire"
+        );
+        assert!(
+            !wire_text.contains("\"formulas\""),
+            "dense formulas matrix must never appear on the wire"
+        );
+        // Compare against legacy dense JSON with 50,000 `"null,"` formula entries.
+        let legacy_json = serde_json::to_string(&data.clone().into_json()).unwrap();
+        assert!(
+            wire.len() + 240_000 < legacy_json.len(),
+            "compact wire frame ({} B) should be >240 KiB smaller than legacy dense JSON ({} B)",
+            wire.len(),
+            legacy_json.len()
+        );
+
+        // Wire round-trip must recover exact RangeData.
+        let mut cursor = Cursor::new(wire);
+        let decoded = read_frame::<_, ParentMsg>(&mut cursor, false)
+            .unwrap()
+            .unwrap();
+        match decoded {
+            ParentMsg::HostReply {
+                id: 1,
+                result: HostResponse::RangeData(roundtripped),
+            } => assert_eq!(*roundtripped, **data),
+            other => panic!("unexpected decoded frame: {other:?}"),
+        }
+
+        // End-to-end Python execution verifies backwards-compatible `values` + `formulas`
+        // AND `values_only=True` omitting `formulas`.
+        let script = r#"
+d = wb_read_range("Sheet1", "A1:J5000")
+assert d["rows"] == 5000 and d["cols"] == 10
+assert len(d["values"]) == 5000 and len(d["values"][0]) == 10
+assert len(d["formulas"]) == 5000 and len(d["formulas"][0]) == 10
+assert d["formulas"][0][0] is None and d["formulas"][4999][9] is None
+# Mutating one formula row must never alias another row.
+d["formulas"][0][0] = "=MUTATED"
+assert d["formulas"][1][0] is None
+
+d_vo = wb_read_range("Sheet1", "A1:J5000", values_only=True)
+assert "formulas" not in d_vo
+assert d_vo["rows"] == 5000 and d_vo["cols"] == 10
+assert d_vo["values"][0][0] == 0
+assert d_vo["values"][4999][7] == "v4999_7"
+assert d_vo["values"][4999][9] == 4999.5
+{"last_str": d["values"][4999][7], "last_float": d["values"][4999][9], "vo_has_formulas": "formulas" in d_vo}
+"#;
+        let out = run_sandbox_in_process(&SandboxConfig::new(script), &mut bridge, &SandboxCancel::new())
+            .expect("50k wb_read_range Python script should succeed");
+        assert_eq!(
+            out.value,
+            json!({"last_str": "v4999_7", "last_float": 4999.5, "vo_has_formulas": false})
+        );
+    }
+
+    #[test]
+    fn wb_read_range_mixed_formulas_values_only_and_host_path_sanitization() {
+        use crate::ai_sandbox::{SandboxConfig, run_sandbox_subprocess};
+
+        let env = crate::test_env::TestEnv::new("sbx-read-range-mixed");
+        let mounted = env.path("mounted_secret_dir");
+        std::fs::create_dir_all(&mounted).unwrap();
+        let mounts = mount_specs_from_paths(&[mounted.clone()]);
+        let host_path_str = mounted.to_string_lossy().to_string();
+
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(20.0), formula: Some("A1*2".into()) });
+            sh.set(1, 0, Cell { value: Value::Text(format!("src:{host_path_str}\\a.xlsx").into()), formula: None });
+            sh.set(1, 2, Cell { value: Value::Number(30.0), formula: Some(format!("=SUM(A1:B1) /* {host_path_str} */").into()) });
+        }
+        wb.sheets.push(Sheet::new("EmptyTab"));
+
+        let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, None).unwrap();
+        let script = r#"
+# Default call preserves exact formulas[r][c] positions and scrubs host paths.
+d = wb_read_range("A1:C2")
+assert d["values"][0] == [10, 20, None]
+assert d["formulas"][0] == [None, "=A1*2", None]
+assert d["formulas"][1][0] is None
+assert d["formulas"][1][1] is None
+assert d["formulas"][1][2].startswith("=SUM(A1:B1)")
+assert "<redacted>" in d["values"][1][0]
+assert "<redacted>" in d["formulas"][1][2]
+
+# Shortcut 1-arg + values_only kwarg, positional 3rd arg, and empty `used` sheet.
+d_short = wb_read_range("A1:C2", values_only=True)
+assert "formulas" not in d_short and d_short["values"][0] == [10, 20, None]
+
+d_pos = wb_read_range("Sheet1", "A1:C2", True)
+assert "formulas" not in d_pos and d_pos["values"][0] == [10, 20, None]
+
+d_empty_def = wb_read_range("EmptyTab", "used")
+assert d_empty_def["values"] == [] and d_empty_def["formulas"] == []
+
+d_empty_vo = wb_read_range("EmptyTab", "used", values_only=True)
+assert d_empty_vo["values"] == [] and "formulas" not in d_empty_vo
+
+# Invalid values_only type raises TypeError.
+bad_type = False
+try:
+    wb_read_range("Sheet1", "A1:B2", values_only="yes")
+except TypeError:
+    bad_type = True
+assert bad_type
+{"ok": True, "val": d["values"][1][0], "formula": d["formulas"][1][2]}
+"#;
+        let mut cfg = SandboxConfig::new(script);
+        cfg.input_mounts = mounts;
+        let out = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new())
+            .expect("mixed formulas & values_only subprocess should succeed");
+        assert_eq!(out.value["ok"], json!(true));
+        let leaked_needle = host_path_str.to_lowercase();
+        assert!(!out.value["val"].as_str().unwrap().to_lowercase().contains(&leaked_needle));
+        assert!(!out.value["formula"].as_str().unwrap().to_lowercase().contains(&leaked_needle));
+        assert_eq!(out.stats.checkpoint_dumps, 0);
     }
 }

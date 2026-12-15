@@ -17,6 +17,7 @@ fn call(
     });
     match response {
         HostResponse::Ok { value } => value,
+        HostResponse::RangeData(data) => data.into_json(),
         HostResponse::Err { message, .. } => panic!("{name} failed: {message}"),
     }
 }
