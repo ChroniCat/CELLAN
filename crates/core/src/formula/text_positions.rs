@@ -44,6 +44,11 @@ impl TextPositions {
     }
 
     pub fn mid(&self, text: &CellText, offset: usize, count: usize) -> CellText {
+        if text.is_ascii() {
+            let start = offset.min(text.len());
+            let end = start.saturating_add(count).min(text.len());
+            return CellText::from_interned(&text[start..end]);
+        }
         let units = self.units(text);
         let start = offset.min(units.len());
         let end = start.saturating_add(count).min(units.len());

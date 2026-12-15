@@ -372,9 +372,19 @@ pub(super) fn evaluate_in<'a>(
         .map(|_| std::sync::Mutex::new(Vec::new()))
         .collect();
 
+    let local_text_interner;
+    let shared_text = match shared {
+        Some(s) => &s.text_interner,
+        None => {
+            local_text_interner = crate::cell_text::SharedTextInterner::new();
+            &local_text_interner
+        }
+    };
+
     pool::run_parallel(workers, |_| {
         super::functions::with_date_system(ctx.date_system, || {
             let mut worker = None;
+            let mut text_interner = crate::cell_text::LocalTextInterner::new_formula(shared_text);
             loop {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     aborted.store(true, Ordering::Relaxed);
@@ -393,7 +403,12 @@ pub(super) fn evaluate_in<'a>(
                         aborted.store(true, Ordering::Relaxed);
                         return;
                     }
-                    let v = evaluate_cell(wb, sheet_ix, scope, shared, ctx, key, &mut worker);
+                    let v = evaluate_cell(wb, sheet_ix, scope, shared, ctx, key, &mut worker).map(
+                        |fv| match fv {
+                            FValue::Text(ct) => FValue::Text(text_interner.intern_cell_text(ct)),
+                            other => other,
+                        },
+                    );
                     completed += usize::from(v.is_some());
                     vals.push(v);
                 }

@@ -1686,7 +1686,7 @@ fn office_cell_text(s: &str) -> crate::model::CellText {
         }
     }
     out.extend(rest.encode_utf16());
-    crate::model::CellText::from_utf16(out)
+    crate::model::CellText::from_utf16_uninterned(out)
 }
 
 fn content<'a>(r: &mut Reader<&'a [u8]>) -> Result<Cow<'a, str>> {
@@ -1715,6 +1715,13 @@ fn content<'a>(r: &mut Reader<&'a [u8]>) -> Result<Cow<'a, str>> {
 }
 
 fn string_item(r: &mut Reader<&[u8]>) -> Result<(crate::model::CellText, Vec<RichRun>)> {
+    string_item_with(r, None)
+}
+
+fn string_item_with(
+    r: &mut Reader<&[u8]>,
+    mut text_interner: Option<&mut stream::FastTextInterner<'_>>,
+) -> Result<(crate::model::CellText, Vec<RichRun>)> {
     let mut first: Option<crate::model::CellText> = None;
     let mut text: Option<crate::cell_text::CellTextBuffer> = None;
     let mut runs = Vec::new();
@@ -1735,11 +1742,19 @@ fn string_item(r: &mut Reader<&[u8]>) -> Result<(crate::model::CellText, Vec<Ric
                     "t" if !empty => {
                         let value = content(r)?;
                         let preserve = attr(e, "xml:space").as_deref() == Some("preserve");
-                        let value = office_cell_text(if preserve {
+                        let slice = if preserve {
                             &value
                         } else {
                             value.trim_matches([' ', '\t', '\r', '\n'])
-                        });
+                        };
+                        let value = if text.is_none() && first.is_none() {
+                            match text_interner.as_deref_mut() {
+                                Some(ti) => ti.intern_office(slice),
+                                None => office_cell_text(slice),
+                            }
+                        } else {
+                            office_cell_text(slice)
+                        };
                         if let Some(run) = &mut run {
                             run.text.push_str(&value);
                         }
@@ -1795,7 +1810,11 @@ fn string_item(r: &mut Reader<&[u8]>) -> Result<(crate::model::CellText, Vec<Ric
                         runs.clear();
                     }
                     let out = if let Some(buf) = text {
-                        buf.finish()
+                        let combined = buf.finish_uninterned();
+                        match text_interner {
+                            Some(ti) => ti.intern_cell_text(combined),
+                            None => combined,
+                        }
                     } else if let Some(one) = first {
                         one
                     } else {
@@ -1999,10 +2018,23 @@ fn translate_shared_child(
     })
 }
 
-fn typed_scalar(typ: &str, raw: &str, table: &Strings, sheet: &mut Sheet, pos: (u32, u32)) -> Result<Value> {
+fn typed_scalar(
+    typ: &str,
+    raw: &str,
+    table: &Strings,
+    sheet: &mut Sheet,
+    pos: (u32, u32),
+    text_interner: Option<&mut stream::FastTextInterner<'_>>,
+) -> Result<Value> {
     match typ {
         "n" => Ok(Value::Number(fast_parse_f64(raw)?)),
-        "d" => Ok(super::iso_date_value(raw, table.date_system)),
+        "d" => Ok(match super::iso_date_value(raw, table.date_system) {
+            Value::Text(ct) => Value::Text(match text_interner {
+                Some(ti) => ti.intern_cell_text(ct),
+                None => ct,
+            }),
+            other => other,
+        }),
         "s" => {
             let id = raw.trim().parse().context("无效共享字符串序号")?;
             let value = table.text.value(id).context("缺少共享字符串")?;
@@ -2026,6 +2058,7 @@ fn typed_scalar(typ: &str, raw: &str, table: &Strings, sheet: &mut Sheet, pos: (
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cell(
     r: &mut Reader<&[u8]>,
     dst: &mut Loaded,
@@ -2035,6 +2068,7 @@ fn cell(
     pos: (u32, u32),
     typ: &str,
     dynamic: bool,
+    mut text_interner: Option<&mut stream::FastTextInterner<'_>>,
 ) -> Result<Cell> {
     let mut value = Value::Empty;
     let mut formula = None;
@@ -2058,16 +2092,30 @@ fn cell(
                         saw_cached_value = typ == "str" || !v.trim().is_empty();
                         value = match typ {
                             "inlineStr" | "is" => continue,
-                            "str" => Value::Text(office_cell_text(&v)),
+                            "str" => Value::Text(match text_interner.as_deref_mut() {
+                                Some(ti) => ti.intern_office(&v),
+                                None => office_cell_text(&v),
+                            }),
                             _ if v.is_empty() => Value::Empty,
-                            "b" | "d" | "e" | "n" | "s" => typed_scalar(typ, &v, table, &mut dst.sheet, pos)
-                                .unwrap_or_else(|error| {
-                                    invalid_scalar = Some(error);
-                                    Value::Empty
-                                }),
+                            "b" | "d" | "e" | "n" | "s" => {
+                                typed_scalar(typ, &v, table, &mut dst.sheet, pos, text_interner.as_deref_mut())
+                                    .unwrap_or_else(|error| {
+                                        invalid_scalar = Some(error);
+                                        Value::Empty
+                                    })
+                            }
                             "" => fast_parse_f64(&v)
                                 .map(Value::Number)
-                                .unwrap_or_else(|_| Value::Text(v.as_ref().into())),
+                                .unwrap_or_else(|_| {
+                                    if saw_formula {
+                                        Value::Text(crate::model::CellText::default())
+                                    } else {
+                                        Value::Text(match text_interner.as_deref_mut() {
+                                            Some(ti) => ti.intern_raw(&v),
+                                            None => v.as_ref().into(),
+                                        })
+                                    }
+                                }),
                             _ => anyhow::bail!("无法识别的单元格类型 {typ}"),
                         };
                     }
@@ -2075,7 +2123,7 @@ fn cell(
                         let (text, runs) = if empty {
                             Default::default()
                         } else {
-                            string_item(r)?
+                            string_item_with(r, text_interner.as_deref_mut())?
                         };
                         value = Value::Text(text);
                         if !runs.is_empty() {
@@ -2226,6 +2274,7 @@ fn cell(
     Ok(Cell { value, formula })
 }
 
+#[cfg(test)]
 fn parse(
     xml: &str,
     table: &Strings,
@@ -2233,8 +2282,31 @@ fn parse(
     dst: &mut Loaded,
     typ: calamine::SheetType,
 ) -> Result<String> {
+    parse_with_interner(xml, table, style_lookup, dst, typ, None)
+}
+
+fn parse_with_interner(
+    xml: &str,
+    table: &Strings,
+    style_lookup: Option<&StyleLookup<'_>>,
+    dst: &mut Loaded,
+    typ: calamine::SheetType,
+    text_interner: Option<&mut stream::FastTextInterner<'_>>,
+) -> Result<String> {
     let mut f = Formulas::default();
-    let shell = parse_section(xml, table, style_lookup, &[], None, dst, typ, &mut f, None, 0)?;
+    let shell = parse_section(
+        xml,
+        table,
+        style_lookup,
+        &[],
+        None,
+        dst,
+        typ,
+        &mut f,
+        None,
+        0,
+        text_interner,
+    )?;
     expand_shared(dst, f)?;
     Ok(shell)
 }
@@ -2254,6 +2326,7 @@ fn parse_section(
     f: &mut Formulas,
     mut batch_out: Option<(&mut RowCells, &mut RowStyles)>,
     first_row: u32,
+    mut text_interner: Option<&mut stream::FastTextInterner<'_>>,
 ) -> Result<String> {
     let mut r = Reader::from_str(xml);
     let mut pos = (first_row, 0u32);
@@ -2442,6 +2515,7 @@ fn parse_section(
                                 here,
                                 &typ,
                                 dynamic,
+                                text_interner.as_deref_mut(),
                             )?;
                             if typ == "e" && let Some(kind) = vm.and_then(|v| table.rich_errors.get(&v)) {
                                 cell.value = Value::Error(*kind);
@@ -2668,8 +2742,11 @@ pub(super) fn worksheets<'a>(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let dispatch_ref = dispatch_order.as_slice();
     let remaining_large_ref = &remaining_large;
+    let shared_text = stream::SharedTextInterner::new();
+    let shared_text_ref = &shared_text;
     let run = |zip: &mut zip::ZipArchive<Cursor<&'a [u8]>>| -> Result<Vec<(usize, Loaded)>> {
         let mut sheets = Vec::new();
+        let mut buffered_text_interner = stream::FastTextInterner::new(Some(shared_text_ref));
         loop {
             if ctrl.is_some_and(|c| c.is_cancelled()) {
                 anyhow::bail!(super::LOAD_CANCELLED_ERR);
@@ -2708,30 +2785,40 @@ pub(super) fn worksheets<'a>(
                         ctrl: c,
                     };
                     super::delta::stream::xml_input(tracked, part, |input| {
-                        stream::worksheet_with_styles(
+                        stream::worksheet_with_styles_shared(
                             input,
                             &shared,
                             Some(style_lookup),
                             &mut loaded,
                             stream_workers,
                             128 * 1024,
+                            Some(shared_text_ref),
                         )
                     })
                 } else {
                     super::delta::stream::xml_input(entry, part, |input| {
-                        stream::worksheet_with_styles(
+                        stream::worksheet_with_styles_shared(
                             input,
                             &shared,
                             Some(style_lookup),
                             &mut loaded,
                             stream_workers,
                             128 * 1024,
+                            Some(shared_text_ref),
                         )
                     })
                 }
             } else {
-                let res = xml_part(zip, part)
-                    .and_then(|xml| parse(&xml, &shared, Some(style_lookup), &mut loaded, typ));
+                let res = xml_part(zip, part).and_then(|xml| {
+                    parse_with_interner(
+                        &xml,
+                        &shared,
+                        Some(style_lookup),
+                        &mut loaded,
+                        typ,
+                        Some(&mut buffered_text_interner),
+                    )
+                });
                 if let Some(c) = ctrl {
                     c.done.fetch_add(sheet_size, Ordering::Relaxed);
                 }
@@ -3308,6 +3395,103 @@ mod tests {
             assert_eq!(got_theme, xfs_theme[i], "xf {i} XfTheme mismatch");
             assert_eq!(got_pat, expected_pat, "xf {i} FillPattern mismatch");
             assert_eq!(got_quote, expected_quote, "xf {i} quotePrefix mismatch");
+        }
+    }
+
+    #[test]
+    fn multi_sheet_workbook_load_shares_non_sst_text_arcs_across_streamed_and_buffered_sheets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi_sheet_intern.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets.clear();
+        wb.sheets.push(Sheet::new("Stream1"));
+        wb.sheets.push(Sheet::new("SmallBuf"));
+        wb.sheets.push(Sheet::new("Stream2"));
+        super::super::save(&path, &wb).unwrap();
+        let targets = crate::patch::sheet_targets(&path).unwrap();
+
+        // Build >= 1 MiB worksheet XML so `worksheets()` routes Stream1 & Stream2 through
+        // `xlsx_read_stream::worksheet_with_styles_shared`, while SmallBuf (< 1 MiB) goes through `parse_section`.
+        let build_large = |rows: u32| -> Vec<u8> {
+            let mut xml = String::with_capacity(1_300_000);
+            xml.push_str(
+                r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+            );
+            for r in 1..=rows {
+                let tag = if r % 2 == 1 { "Shared-Tag-Alpha" } else { "Shared-Tag-Beta" };
+                xml.push_str(&format!(
+                    r#"<row r="{r}"><c r="A{r}" t="str"><f>"x"</f><v>{tag}</v></c><c r="B{r}" t="inlineStr"><is><t>{tag}</t></is></c><c r="C{r}"><v>{tag}</v></c></row>"#,
+                ));
+            }
+            xml.push_str("</sheetData></worksheet>");
+            xml.into_bytes()
+        };
+        let stream1 = build_large(7_500);
+        let stream2 = build_large(7_500);
+        assert!(stream1.len() >= 1024 * 1024, "Stream1 must exceed 1 MiB streaming threshold");
+        let small_buf = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+            r#"<row r="1"><c r="A1" t="str"><f>"x"</f><v>Shared-Tag-Alpha</v></c><c r="B1" t="inlineStr"><is><t>Shared-Tag-Alpha</t></is></c><c r="C1"><v>Shared-Tag-Alpha</v></c></row>"#,
+            r#"<row r="2"><c r="A2" t="str"><f>"x"</f><v>Shared-Tag-Beta</v></c><c r="B2" t="inlineStr"><is><r><rPr><b/></rPr><t>Shared-Tag-Beta</t></r></is></c><c r="C2"><v>Shared-Tag-Beta</v></c></row>"#,
+            r#"</sheetData></worksheet>"#,
+        )
+        .as_bytes()
+        .to_vec();
+
+        crate::fixups::write_parts(
+            &path,
+            &[
+                (targets["Stream1"].clone(), stream1),
+                (targets["SmallBuf"].clone(), small_buf),
+                (targets["Stream2"].clone(), stream2),
+            ],
+        )
+        .unwrap();
+
+        let (loaded, diag) = super::super::load_diag(&path).unwrap();
+        assert!(!diag.has_fatal(), "{:?}", diag.problems);
+        let arc_of = |si: usize, r: u32, c: u32| -> Arc<str> {
+            match loaded.sheet(si).value(r, c) {
+                Value::Text(ct) => Arc::clone(&ct),
+                other => panic!("expected Text at ({si},{r},{c}), got {other:?}"),
+            }
+        };
+
+        // Alpha: shared across early/late rows in Stream1, buffered SmallBuf, and Stream2
+        let alpha = arc_of(0, 0, 0);
+        assert_eq!(alpha.as_ref(), "Shared-Tag-Alpha");
+        for &(si, r, c) in &[
+            (0, 0, 1),
+            (0, 0, 2),
+            (0, 7_498, 0),
+            (0, 7_498, 1),
+            (0, 7_498, 2),
+            (1, 0, 0),
+            (1, 0, 1),
+            (1, 0, 2),
+            (2, 0, 0),
+            (2, 7_498, 1),
+        ] {
+            assert!(
+                Arc::ptr_eq(&alpha, &arc_of(si, r, c)),
+                "cell ({si},{r},{c}) must share Alpha Arc<str> across all sheets and workers"
+            );
+        }
+
+        // Beta: shared across Stream1, rich-inlineStr SmallBuf, and Stream2
+        let beta = arc_of(0, 1, 0);
+        assert_eq!(beta.as_ref(), "Shared-Tag-Beta");
+        for &(si, r, c) in &[
+            (0, 7_499, 0),
+            (1, 1, 0),
+            (1, 1, 1),
+            (1, 1, 2),
+            (2, 7_499, 2),
+        ] {
+            assert!(
+                Arc::ptr_eq(&beta, &arc_of(si, r, c)),
+                "cell ({si},{r},{c}) must share Beta Arc<str> across all sheets and workers"
+            );
         }
     }
 }

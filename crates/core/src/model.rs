@@ -167,36 +167,121 @@ pub fn format_number(n: f64) -> String {
     with_formatted_number(n, str::to_owned)
 }
 
-/// 线程局部短字符串直接映射驻留池（2048 槽，仅驻留 `<= 128 B` 文本），
-/// 让运行期 `parse_input`、查找替换、分列等高频路径自动共享同一 `Arc<str>` 分配。
+/// 线程局部短字符串驻留最大字节数（`<= 128 B`）。
+pub(crate) const SHORT_STR_INTERN_MAX_BYTES: usize = 128;
+
+const SHORT_STR_INTERN_SETS: usize = 1024; // 1024 sets × 2 ways = 2048 slots (~32 KB table)
+
+/// 快速 64 位短字节切片哈希（8 字节字宽 FxHash + splitmix64 尾混洗，
+/// 确保高位与低位均有完整雪崩分布，供 L1 集合 / L2 分片与集合无重叠切分）。
+#[inline]
+pub(crate) fn hash_short_bytes(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let mut h = (bytes.len() as u64).wrapping_mul(K);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_ne_bytes(c.try_into().unwrap());
+        h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for &b in rem {
+            tail = (tail << 8) | u64::from(b);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h
+}
+
+thread_local! {
+    /// 2 路组相联线程局部短字符串驻留池（1024 组 × 2 路 = 2048 槽，惰性分配，满表 32 KB）。
+    static SHORT_STR_CACHE: std::cell::RefCell<Vec<[Option<std::sync::Arc<str>>; 2]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 清空当前线程的短字符串驻留缓存（供持久化工作池空闲回收时释放已关闭工作簿的 `Arc<str>` 引用）。
+pub(crate) fn clear_short_str_tls() {
+    let _ = SHORT_STR_CACHE.try_with(|cell| {
+        if let Ok(mut sets) = cell.try_borrow_mut() {
+            sets.clear();
+            sets.shrink_to_fit();
+        }
+    });
+}
+
+/// 线程局部短字符串 2 路组相联驻留池（2048 槽，仅驻留 `<= 128 B` 文本），
+/// 让运行期 `parse_input`、查找替换、分列、公式文本求值等高频路径自动共享同一 `Arc<str>` 分配。
 #[inline]
 pub fn intern_short_str(s: &str) -> std::sync::Arc<str> {
     if s.is_empty() {
         return StringPool::empty_arc();
     }
-    if s.len() > 128 {
+    if s.len() > SHORT_STR_INTERN_MAX_BYTES {
         return s.into();
     }
-    const SLOTS: usize = 2048;
-    thread_local! {
-        static CACHE: std::cell::RefCell<Box<[Option<std::sync::Arc<str>>]>> =
-            std::cell::RefCell::new(vec![None; SLOTS].into_boxed_slice());
-    }
-    let mut h = 0xcbf29ce484222325u64 ^ (s.len() as u64);
-    for &b in s.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    let idx = ((h ^ (h >> 32)) as usize) & (SLOTS - 1);
-    CACHE.with(|cell| {
-        let mut slots = cell.borrow_mut();
-        if let Some(existing) = &slots[idx]
-            && existing.as_ref() == s
+    let h = hash_short_bytes(s.as_bytes());
+    let set_idx = (h as usize) & (SHORT_STR_INTERN_SETS - 1);
+    SHORT_STR_CACHE.with(|cell| {
+        let mut sets = cell.borrow_mut();
+        if sets.is_empty() {
+            sets.resize_with(SHORT_STR_INTERN_SETS, || [None, None]);
+        }
+        let set = &mut sets[set_idx];
+        if let Some(a) = &set[0]
+            && a.len() == s.len()
+            && a.as_ref() == s
         {
-            return existing.clone();
+            return std::sync::Arc::clone(a);
+        }
+        if let Some(b) = &set[1]
+            && b.len() == s.len()
+            && b.as_ref() == s
+        {
+            let out = std::sync::Arc::clone(b);
+            set.swap(0, 1);
+            return out;
         }
         let arc: std::sync::Arc<str> = s.into();
-        slots[idx] = Some(arc.clone());
+        set[1] = set[0].replace(std::sync::Arc::clone(&arc));
+        arc
+    })
+}
+
+/// 将已有的短 `Arc<str>` 经当前线程 2 路驻留池归一化（命中时复用同一 `Arc<str>`，未命中时零堆分配直接登记返回），
+/// 让并行工作线程产出的重复短文本在写回主线程时收敛为同一共享指针。
+#[inline]
+pub fn intern_short_arc(arc: std::sync::Arc<str>) -> std::sync::Arc<str> {
+    if arc.is_empty() {
+        return StringPool::empty_arc();
+    }
+    if arc.len() > SHORT_STR_INTERN_MAX_BYTES {
+        return arc;
+    }
+    let h = hash_short_bytes(arc.as_bytes());
+    let set_idx = (h as usize) & (SHORT_STR_INTERN_SETS - 1);
+    SHORT_STR_CACHE.with(|cell| {
+        let mut sets = cell.borrow_mut();
+        if sets.is_empty() {
+            sets.resize_with(SHORT_STR_INTERN_SETS, || [None, None]);
+        }
+        let set = &mut sets[set_idx];
+        if let Some(a) = &set[0]
+            && (std::sync::Arc::ptr_eq(a, &arc) || (a.len() == arc.len() && a.as_ref() == arc.as_ref()))
+        {
+            return std::sync::Arc::clone(a);
+        }
+        if let Some(b) = &set[1]
+            && (std::sync::Arc::ptr_eq(b, &arc) || (b.len() == arc.len() && b.as_ref() == arc.as_ref()))
+        {
+            let out = std::sync::Arc::clone(b);
+            set.swap(0, 1);
+            return out;
+        }
+        set[1] = set[0].replace(std::sync::Arc::clone(&arc));
         arc
     })
 }

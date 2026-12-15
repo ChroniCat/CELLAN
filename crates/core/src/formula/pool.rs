@@ -69,6 +69,7 @@ pub(crate) fn worker_idle_hook() -> Option<fn()> {
 
 #[inline]
 pub(crate) fn invoke_worker_idle_hook() {
+    crate::model::clear_short_str_tls();
     if let Some(hook) = worker_idle_hook() {
         hook();
     }
@@ -153,6 +154,7 @@ fn worker_loop(shared: Arc<PoolShared>) {
                 if ever_ran_work && seen_epoch != cur_epoch {
                     if let Some(hook) = worker_idle_hook() {
                         drop(q);
+                        crate::model::clear_short_str_tls();
                         hook();
                         seen_epoch = cur_epoch;
                         ran_work = false;
@@ -175,6 +177,7 @@ fn worker_loop(shared: Arc<PoolShared>) {
                         if !has_claimable {
                             let epoch_now = collect_epoch();
                             drop(q);
+                            crate::model::clear_short_str_tls();
                             hook();
                             seen_epoch = epoch_now;
                             ran_work = false;
