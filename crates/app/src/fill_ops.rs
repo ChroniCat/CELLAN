@@ -1291,7 +1291,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     *host.ctx_mut().status = format!("不能只修改数组公式的一部分，不能{label}");
                     return;
                 }
-                let (has_hidden, vis_rows, styles_change) = {
+                let (has_hidden, vis_rows, whole_col_copy, src_col_st, dst_col_st) = {
                     let ctx = host.ctx_mut();
                     let sh = ctx.wb.sheet(si);
                     let mapped =
@@ -1300,14 +1300,34 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     let vis_rows = mapped.intervals();
                     let whole_col_copy =
                         !has_hidden && r1 == 0 && r2 == sheetcore::sync::MAX_ROWS - 1;
-                    let styles_change = fill_runs_change(sh, &vis_rows, c1, c1, src_col, false)
-                        || policy.writes_styles() && col_fill_right_styles_change(sh, src_col, c1, &vis_rows, whole_col_copy);
-                    (has_hidden, vis_rows, styles_change)
+                    let src_col_st = sh.col_styles.get(&src_col).copied().unwrap_or(0);
+                    let dst_col_st = sh.col_styles.get(&c1).copied().unwrap_or(0);
+                    (has_hidden, vis_rows, whole_col_copy, src_col_st, dst_col_st)
                 };
                 if vis_rows.is_empty() {
                     *host.ctx_mut().status = "选区内没有可填充的可见单元格（筛选隐藏行已保留）".into();
                     return;
                 }
+                // 非整列或列样式不一致时需要逐行稠密写入，在克隆整表与进入稠密循环前按面积上限拦截。
+                if !(whole_col_copy || src_col_st == dst_col_st)
+                    && visible_row_count(&vis_rows) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
+                {
+                    *host.ctx_mut().status = "填充范围过大（单次最多支持 50 万个单元格）".into();
+                    return;
+                }
+                let styles_change = {
+                    let ctx = host.ctx_mut();
+                    let sh = ctx.wb.sheet(si);
+                    fill_runs_change(sh, &vis_rows, c1, c1, src_col, false)
+                        || policy.writes_styles()
+                            && col_fill_right_styles_change(
+                                sh,
+                                src_col,
+                                c1,
+                                &vis_rows,
+                                whole_col_copy,
+                            )
+                };
                 let req = fill_access_requirements(
                     si,
                     &vis_rows,
@@ -1643,9 +1663,9 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
         return;
     }
 
-    let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
+    let area = (u64::from(r2 - r1) + 1) * (u64::from(c2 - c1) + 1);
     let in_room = host.in_room();
-    if in_room && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
+    if area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
         *host.ctx_mut().status = "填充范围过大（单次最多支持 50 万个单元格）".into();
         return;
     }
@@ -6352,5 +6372,78 @@ mod tests {
                 && h.wb.sheet(0).dv == g.wb.sheet(0).dv
                 && g.wb.sheet(0).value(4, 14) == Value::Text("待清除".into())
         });
+    }
+
+    #[test]
+    fn offline_fill_cmd_rejects_whole_column_ctrl_a_and_dense_partial_col_without_side_effects() {
+        use crate::SheetApp;
+        use crate::test_env::TestEnv;
+        use sheetcore::style::CellStyle;
+        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+
+        let _env = TestEnv::new("offline-fill-cmd-area-cap");
+        let ctx = eframe::egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let bold_sid = app.wb.styles.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+            sh.set(5, 0, Cell { value: Value::Text("from-a".into()), formula: None });
+            sh.col_styles.insert(0, bold_sid);
+        }
+        app.wb.dirty = false;
+        let undo0 = app.undo.depth();
+        let gen0 = app.doc_gen;
+
+        let cases: &[(&str, (u32, u32), (u32, u32), bool)] = &[
+            ("whole_col_ctrl_d", (0, 0), (MAX_ROWS - 1, 0), true),
+            ("ctrl_a_ctrl_d", (0, 0), (MAX_ROWS - 1, MAX_COLS - 1), true),
+            ("ctrl_a_ctrl_r", (0, 0), (MAX_ROWS - 1, MAX_COLS - 1), false),
+            ("multi_col_whole_ctrl_r", (0, 0), (MAX_ROWS - 1, 1), false),
+            (
+                "exact_cap_plus_one_ctrl_d",
+                (0, 0),
+                (sheetcore::undo::MAX_DENSE_RECT_KEYS as u32, 0),
+                true,
+            ),
+            // Partial single-col Ctrl+R with col_styles[0] != col_styles[1] would need >500k dense writes.
+            ("dense_partial_single_col_ctrl_r", (1, 1), (MAX_ROWS - 1, 1), false),
+        ];
+
+        for &(name, sel, sel_end, down) in cases {
+            app.status.clear();
+            app.sel = sel;
+            app.sel_end = sel_end;
+            let started = std::time::Instant::now();
+            fill_cmd(&mut app, down);
+            let elapsed = started.elapsed();
+            assert!(
+                app.status.contains("填充范围过大"),
+                "{name}: expected range-limit status, got {:?}",
+                app.status
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "{name}: range rejection must not stall, took {elapsed:?}"
+            );
+            assert_eq!(app.undo.depth(), undo0, "{name}: undo mutated");
+            assert!(!app.wb.dirty, "{name}: dirty mutated");
+            assert_eq!(app.doc_gen, gen0, "{name}: doc_gen mutated");
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty, "{name}: A2 mutated");
+            assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty, "{name}: B1 mutated");
+            assert_eq!(app.wb.sheet(0).value(5, 1), Value::Empty, "{name}: B6 mutated");
+            assert!(!app.wb.sheet(0).col_styles.contains_key(&1), "{name}: col B style mutated");
+        }
+
+        // Whole-column single-col Ctrl+R (B:B) still uses the O(sparse) fast path cleanly.
+        app.sel = (0, 1);
+        app.sel_end = (MAX_ROWS - 1, 1);
+        fill_cmd(&mut app, false);
+        assert_eq!(app.wb.sheet(0).value(5, 1), Value::Text("from-a".into()));
+        assert_eq!(app.wb.sheet(0).col_styles.get(&1).copied(), Some(bold_sid));
+        assert_eq!(app.undo.depth().0, undo0.0 + 1);
     }
 }

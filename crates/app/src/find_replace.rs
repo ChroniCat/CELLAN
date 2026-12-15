@@ -620,7 +620,9 @@ pub(crate) fn replace_comment_text_at_opts(
     if old_note.is_none() && old_thread.is_none() {
         return Ok(false);
     }
-    let replace_one = |src: &str| sheetcore::search::replace_with_opts(src, needle, replace, opts);
+    let replacer = sheetcore::search::CompiledReplace::new(needle, replace, opts);
+    let mut scratch = sheetcore::search::ReplaceScratch::default();
+    let mut replace_one = |src: &str| replacer.replace_with_scratch(src, &mut scratch);
     let mut new_thread = old_thread.clone();
     let mut thread_changed = false;
     if let Some(ref mut tc) = new_thread {
@@ -2754,10 +2756,14 @@ fn render_find_results_list(
         egui::Frame::NONE
     };
 
+    let other_order = match search_order {
+        SearchOrder::RowMajor => SearchOrder::ColumnMajor,
+        SearchOrder::ColumnMajor => SearchOrder::RowMajor,
+    };
     let scroll_offset_key = egui::Id::new(("find_results_scroll_y", inline));
     let target_offset = find.scroll_to_hit.take().and_then(|target| {
         let idx = sheetcore::search::position(all, target, search_order)
-            .or_else(|| all.iter().position(|h| *h == target))?;
+            .or_else(|| sheetcore::search::position(all, target, other_order))?;
         let stride = row_h + 1.0;
         let top = idx as f32 * stride;
         let cur_off = ctx

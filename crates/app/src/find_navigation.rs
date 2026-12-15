@@ -222,13 +222,21 @@ pub(super) enum SingleReplacePlan {
     Ready(Cell),
 }
 
-pub(super) fn replacement(wb: &Workbook, si: usize, r: u32, c: u32, cell: &Cell, needle: &str,
-    opts: &SearchOpts, replace: &str, replace_results: bool) -> Option<Cell> {
-    if needle.is_empty() { return None; }
+#[allow(clippy::too_many_arguments)]
+fn replacement_with_compiled(
+    wb: &Workbook,
+    si: usize,
+    r: u32,
+    c: u32,
+    cell: &Cell,
+    opts: &SearchOpts,
+    replacer: &search::CompiledReplace,
+    scratch: &mut search::ReplaceScratch,
+    replace_results: bool,
+) -> Option<Cell> {
     if !opts.in_formula && cell.formula.is_some() && !replace_results { return None; }
     let text = search::cell_text_at(wb, si, r, c, cell, opts.in_formula)?;
-    let next = search::replace_with_opts(&text, needle, replace, opts);
-    if text == next { return None; }
+    let next = replacer.replace_if_changed(&text, scratch)?;
     if opts.in_formula {
         Some(Cell { formula: Some(next.into()), value: cell.value.clone() })
     } else {
@@ -236,6 +244,14 @@ pub(super) fn replacement(wb: &Workbook, si: usize, r: u32, c: u32, cell: &Cell,
         let value = sheetcore::input_parse::parse_cell_input(&next, "", wb.date_system).value;
         Some(Cell { value, formula: None })
     }
+}
+
+pub(super) fn replacement(wb: &Workbook, si: usize, r: u32, c: u32, cell: &Cell, needle: &str,
+    opts: &SearchOpts, replace: &str, replace_results: bool) -> Option<Cell> {
+    if needle.is_empty() { return None; }
+    let replacer = search::CompiledReplace::new(needle, replace, opts);
+    let mut scratch = search::ReplaceScratch::default();
+    replacement_with_compiled(wb, si, r, c, cell, opts, &replacer, &mut scratch, replace_results)
 }
 
 struct ReplacementPlan {
@@ -264,6 +280,8 @@ impl ReplacementPlan {
         let format_query = opts.has_format_filter().then(|| {
             CompiledSearch::without_style_cache(None, &[], &search::normalize_needle(needle, opts), opts)
         });
+        let replacer = search::CompiledReplace::new(needle, replace, opts);
+        let mut replace_scratch = search::ReplaceScratch::default();
         let mut deltas = Vec::new();
         for (n, &Hit { sheet: si, row, col }) in hits.iter().enumerate() {
             if n % 128 == 0 && cancelled.load(Ordering::Relaxed) { return None; }
@@ -285,7 +303,9 @@ impl ReplacementPlan {
                 continue;
             }
             if !opts.in_formula && !replace_results && cell.formula.is_some() { result.formulas += 1; continue; }
-            let Some(after) = replacement(&result.before,si,row,col,cell.as_ref(),needle,opts,replace,replace_results) else { continue };
+            let Some(after) = replacement_with_compiled(
+                &result.before, si, row, col, cell.as_ref(), opts, &replacer, &mut replace_scratch, replace_results,
+            ) else { continue };
             // Match the displayed value, but undo the input. A generated tail has
             // no literal to restore, and clearing an absent input is a no-op.
             let before = input.input.map(|v| v.into_owned()).unwrap_or_default();
@@ -321,11 +341,13 @@ impl ReplacementPlan {
                 deltas, merges: None, pictures: None, shapes: None, snap_before: None, snap_after: None,
                 refresh_sizes: None, by_site: 0 }.prepare());
             if result.changes > sheetcore::undo::COW_BATCH_THRESHOLD
-                && result.sheets.len() == 1
-                && result.sheets.keys().all(|&si| result.before.sheet(si).spilled.is_empty())
                 && !cancelled.load(Ordering::Relaxed)
             {
-                result.history.as_mut().unwrap().precompress_replacement();
+                result
+                    .history
+                    .as_mut()
+                    .unwrap()
+                    .precompress_replacement_with_before(&result.before);
             }
         }
         Some(result)
@@ -619,7 +641,7 @@ impl SheetApp {
         }
         if !conflicts.is_empty() {
             if plan.overwrite.is_some()
-                || (plan.changes > sheetcore::undo::COW_BATCH_THRESHOLD && plan.sheets.len() == 1)
+                || plan.changes > sheetcore::undo::COW_BATCH_THRESHOLD
             {
                 // Rebuild compressed history or the exact formula preview off-thread.
                 // The original hit set and command-time values remain authoritative.
@@ -776,9 +798,17 @@ impl SheetApp {
             return;
         }
         let total = hits.len();
-        let cur_idx = hits
-            .iter()
-            .position(|h| h.sheet == self.sheet_idx && h.row == self.sel.0 && h.col == self.sel.1);
+        let cur = Hit {
+            sheet: self.sheet_idx,
+            row: self.sel.0,
+            col: self.sel.1,
+        };
+        let order = self
+            .find_jobs
+            .find_navigation
+            .as_ref()
+            .map_or_else(|| self.search_order(), |nav| nav.query.order);
+        let cur_idx = search::position(hits, cur, order);
         let next_idx = match cur_idx {
             Some(i) if backwards => (i + total - 1) % total,
             Some(i) => (i + 1) % total,
@@ -815,28 +845,35 @@ impl SheetApp {
             self.status = "没有可全选的命中单元格".into();
             return 0;
         }
+        // `nav.hits` is strictly sorted by `SearchOrder` (with `sheet` as primary key) and unique
+        // per `(sheet, row, col)`. Locate the target sheet slice in O(log H) without allocating a HashSet.
+        fn sheet_slice(all: &[Hit], sheet: usize) -> &[Hit] {
+            let start = all.partition_point(|h| h.sheet < sheet);
+            let end = start + all[start..].partition_point(|h| h.sheet == sheet);
+            &all[start..end]
+        }
         let mut target_sheet = self.sheet_idx;
-        if !hits.iter().any(|h| h.sheet == target_sheet) {
+        if sheet_slice(&hits, target_sheet).is_empty() {
             let first_sheet = hits[0].sheet.min(self.wb.sheets.len().saturating_sub(1));
             if first_sheet != self.sheet_idx && !self.switch_sheet_view(first_sheet) {
                 return 0;
             }
             target_sheet = self.sheet_idx;
         }
-        let mut coords: Vec<(u32, u32)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut sheet_total = 0usize;
-        let mut other_sheets = 0usize;
-        for h in hits.iter() {
-            if h.sheet != target_sheet {
-                other_sheets += 1;
+        let target_hits = sheet_slice(&hits, target_sheet);
+        let sheet_total = target_hits.len();
+        let other_sheets = hits.len().saturating_sub(sheet_total);
+        let mut coords: Vec<(u32, u32)> = Vec::with_capacity(sheet_total.min(MAX_SELECT_ALL_HITS));
+        let mut prev: Option<(u32, u32)> = None;
+        for h in target_hits.iter() {
+            let pos = (h.row, h.col);
+            if prev == Some(pos) {
                 continue;
             }
-            if seen.insert((h.row, h.col)) {
-                sheet_total += 1;
-                if coords.len() < MAX_SELECT_ALL_HITS {
-                    coords.push((h.row, h.col));
-                }
+            prev = Some(pos);
+            coords.push(pos);
+            if coords.len() >= MAX_SELECT_ALL_HITS {
+                break;
             }
         }
         if coords.is_empty() {
@@ -3945,5 +3982,284 @@ mod tests {
         assert_eq!(app.sheet_idx, 1);
         assert_eq!(app.sel, (13, 4));
         assert_sel_unobstructed(&mut app, &mut step, "cross-sheet large frozen hit");
+    }
+
+    #[test]
+    fn spill_and_multi_sheet_large_replace_precompresses_off_thread_and_roundtrips_undo() {
+        let _env = crate::test_env::TestEnv::new("precompress-spill-and-multisheet");
+
+        // Scenario A: Single-sheet replacement > COW_BATCH_THRESHOLD with dynamic array spills
+        // must still precompress off-thread into CowBatch (preserving spill_styles).
+        {
+            let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+            app.wb.sheets[0].set_with_dynamic_declaration(
+                0,
+                0,
+                Cell {
+                    formula: Some("=SEQUENCE(3)".into()),
+                    ..Cell::default()
+                },
+                true,
+            );
+            let extra = sheetcore::undo::COW_BATCH_THRESHOLD as u32 + 2;
+            for r in 0..extra {
+                app.wb.sheets[0].set(r, 1, Cell { value: Value::Number(2.0), formula: None });
+            }
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+            assert!(!app.wb.sheet(0).spilled.is_empty());
+
+            let opts = SearchOpts::default();
+            let hits = CompiledSearch::new(&app.wb, Some(0), &[], "2", &opts)
+                .all_hits(&app.wb, SearchOrder::RowMajor);
+            assert!(hits.len() > sheetcore::undo::COW_BATCH_THRESHOLD);
+            let before = Arc::new(app.wb.clone());
+            let plan = ReplacementPlan::build(
+                &app.wb,
+                Arc::clone(&before),
+                &hits,
+                "2",
+                &opts,
+                "77",
+                false,
+                &AtomicBool::new(false),
+            )
+            .expect("plan built");
+            assert!(
+                plan.history.as_ref().is_some_and(|h| h.has_precompressed()),
+                "single-sheet spill replacement > COW_BATCH_THRESHOLD must precompress off-thread"
+            );
+
+            app.doc.calc.manual_calc = true;
+            app.wb.calc_manual = true;
+            app.find.find = "2".into();
+            app.find.replace = "77".into();
+            app.replace_all();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while app.find_jobs.find_scan.is_some() {
+                app.poll_find_scan();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(77.0));
+            assert_eq!(app.wb.sheet(0).value(extra - 1, 1), Value::Number(77.0));
+            assert!(app.apply_undo(false));
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(2.0));
+            assert!(app.wb.sheet(0).authored_input(1, 0).is_none());
+            assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(3.0));
+            assert_eq!(app.wb.sheet(0).value(extra - 1, 1), Value::Number(2.0));
+            assert!(app.apply_undo(true));
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(77.0));
+            assert_eq!(app.wb.sheet(0).value(extra - 1, 1), Value::Number(77.0));
+        }
+
+        // Scenario B: Multi-sheet replacement > COW_BATCH_THRESHOLD (Sheet 0 + Sheet 1,
+        // with dynamic spill + rich text + late concurrent edit conflict) precompresses off-thread
+        // into MultiCowBatch and roundtrips undo/redo across both sheets atomically.
+        for inject_conflict in [false, true] {
+            let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+            app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+            app.wb.sheets[0].set_with_dynamic_declaration(
+                0,
+                2,
+                Cell {
+                    formula: Some("=SEQUENCE(3)".into()),
+                    ..Cell::default()
+                },
+                true,
+            );
+            let s0_rows = 10_000u32;
+            let s1_rows = 8_000u32;
+            for r in 0..s0_rows {
+                app.wb.sheets[0].set(r, 0, text("old_tok"));
+            }
+            app.wb.sheets[0].rich.insert(
+                (3, 0),
+                vec![sheetcore::richtext::RichRun {
+                    bold: true,
+                    ..sheetcore::richtext::RichRun::plain("old_tok")
+                }],
+            );
+            for r in 0..s1_rows {
+                app.wb.sheets[1].set(r, 0, text("old_tok"));
+            }
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+
+            if !inject_conflict {
+                let opts = SearchOpts::default();
+                let hits = CompiledSearch::new(&app.wb, None, &[], "old_tok", &opts)
+                    .all_hits(&app.wb, SearchOrder::RowMajor);
+                assert_eq!(hits.len(), (s0_rows + s1_rows) as usize);
+                let plan = ReplacementPlan::build(
+                    &app.wb,
+                    Arc::new(app.wb.clone()),
+                    &hits,
+                    "old_tok",
+                    &opts,
+                    "new_tok",
+                    false,
+                    &AtomicBool::new(false),
+                )
+                .expect("multi-sheet plan built");
+                assert!(
+                    plan.history.as_ref().is_some_and(|h| h.has_precompressed()),
+                    "multi-sheet replacement > COW_BATCH_THRESHOLD must precompress off-thread"
+                );
+            }
+
+            app.find.scope = 1; // whole workbook
+            app.find.find = "old_tok".into();
+            app.find.replace = "new_tok".into();
+            app.replace_all();
+            wait_for_index(&mut app);
+            app.poll_find_scan();
+            assert!(app.find_jobs.find_scan.as_ref().unwrap().is_worker_started());
+            if inject_conflict {
+                app.wb.sheets[1].set(5, 0, text("late_edit"));
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while app.find_jobs.find_scan.is_some() {
+                app.poll_find_scan();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(app.undo.depth(), (1, 0));
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("new_tok".into()));
+            assert_eq!(app.wb.sheet(0).value(s0_rows - 1, 0), Value::Text("new_tok".into()));
+            assert!(app.wb.sheet(0).rich.get(&(3, 0)).is_none());
+            assert_eq!(app.wb.sheet(1).value(0, 0), Value::Text("new_tok".into()));
+            assert_eq!(app.wb.sheet(1).value(s1_rows - 1, 0), Value::Text("new_tok".into()));
+            if inject_conflict {
+                assert_eq!(app.wb.sheet(1).value(5, 0), Value::Text("late_edit".into()));
+            } else {
+                assert_eq!(app.wb.sheet(1).value(5, 0), Value::Text("new_tok".into()));
+            }
+
+            // Undo must restore both sheets + rich runs while preserving late concurrent edit.
+            assert!(app.apply_undo(false), "{}", app.status);
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("old_tok".into()));
+            assert_eq!(app.wb.sheet(0).value(s0_rows - 1, 0), Value::Text("old_tok".into()));
+            assert!(app.wb.sheet(0).rich.contains_key(&(3, 0)));
+            assert_eq!(app.wb.sheet(1).value(0, 0), Value::Text("old_tok".into()));
+            assert_eq!(app.wb.sheet(1).value(s1_rows - 1, 0), Value::Text("old_tok".into()));
+            if inject_conflict {
+                assert_eq!(app.wb.sheet(1).value(5, 0), Value::Text("late_edit".into()));
+            }
+
+            // Redo must re-apply across both sheets.
+            assert!(app.apply_undo(true), "{}", app.status);
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("new_tok".into()));
+            assert_eq!(app.wb.sheet(0).value(s0_rows - 1, 0), Value::Text("new_tok".into()));
+            assert!(app.wb.sheet(0).rich.get(&(3, 0)).is_none());
+            assert_eq!(app.wb.sheet(1).value(0, 0), Value::Text("new_tok".into()));
+            assert_eq!(app.wb.sheet(1).value(s1_rows - 1, 0), Value::Text("new_tok".into()));
+            if inject_conflict {
+                assert_eq!(app.wb.sheet(1).value(5, 0), Value::Text("late_edit".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn select_all_find_hits_truncates_over_2000_with_exact_sheet_and_other_counts() {
+        let _env = crate::test_env::TestEnv::new("select-all-hits-trunc");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet3"));
+        for r in 0..1_250u32 {
+            app.wb.sheets[0].set(r, 0, text("HIT_VAL"));
+            app.wb.sheets[0].set(r, 2, text("HIT_VAL"));
+        }
+        for r in 0..123u32 {
+            app.wb.sheets[1].set(r, 1, text("HIT_VAL"));
+        }
+
+        for order_column in [false, true] {
+            app.sheet_idx = 0;
+            app.find.scope = 1; // whole workbook
+            app.find.order_column = order_column;
+            app.find.find = "HIT_VAL".into();
+            app.ensure_navigation(true);
+            wait_for_index(&mut app);
+
+            let selected = app.select_all_find_hits();
+            assert_eq!(selected, 2_000);
+            assert_eq!(app.doc.view.extra_sel.len(), 1_999);
+            assert!(
+                app.status.contains("本表共 2500 处，上限 2000；另有 123 处位于其他工作表"),
+                "order_column={order_column}, status={}",
+                app.status
+            );
+            if order_column {
+                // ColumnMajor: all 1,250 hits in col 0 first, then first 750 hits in col 2.
+                assert_eq!(app.sel, (0, 0));
+                assert_eq!(app.doc.view.extra_sel[1_248], (1_249, 0, 1_249, 0));
+                assert_eq!(app.doc.view.extra_sel[1_249], (0, 2, 0, 2));
+                assert_eq!(app.doc.view.extra_sel[1_998], (749, 2, 749, 2));
+            } else {
+                // RowMajor: rows 0..1000 alternating col 0 and col 2.
+                assert_eq!(app.sel, (0, 0));
+                assert_eq!(app.doc.view.extra_sel[0], (0, 2, 0, 2));
+                assert_eq!(app.doc.view.extra_sel[1_998], (999, 2, 999, 2));
+            }
+        }
+
+        // Starting on Sheet3 (0 hits) switches to Sheet1 and selects 2,000 hits accurately.
+        app.sheet_idx = 2;
+        app.find.order_column = false;
+        assert_eq!(app.select_all_find_hits(), 2_000);
+        assert_eq!(app.sheet_idx, 0);
+        assert!(app.status.contains("本表共 2500 处"));
+        assert!(app.status.contains("另有 123 处位于其他工作表"));
+    }
+
+    #[test]
+    fn step_find_result_list_binary_search_row_and_column_major() {
+        let _env = crate::test_env::TestEnv::new("step-result-list-bsearch");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        for r in 0..500u32 {
+            app.wb.sheets[0].set(r, 0, text("STEP_HIT"));
+            app.wb.sheets[0].set(r, 1, text("STEP_HIT"));
+        }
+
+        for order_column in [false, true] {
+            app.find.scope = 0;
+            app.find.order_column = order_column;
+            app.find.find = "STEP_HIT".into();
+            app.ensure_navigation(true);
+            wait_for_index(&mut app);
+            let hits = app.current_find_hits().expect("hits ready");
+            assert_eq!(hits.len(), 1_000);
+
+            // Non-hit cursor: forward lands on index 0, backward lands on last index.
+            app.sel = (999, 9);
+            app.step_find_result_list(&hits, false);
+            assert_eq!(app.sel, (hits[0].row, hits[0].col));
+            assert_eq!(app.find.scroll_to_hit, Some(hits[0]));
+            assert!(app.status.contains("第 1/1000 处"), "{}", app.status);
+
+            // Backward from index 0 wraps to last index (999).
+            app.step_find_result_list(&hits, true);
+            assert_eq!(app.sel, (hits[999].row, hits[999].col));
+            assert!(app.status.contains("第 1000/1000 处"), "{}", app.status);
+
+            // Forward from last index wraps back to index 0.
+            app.step_find_result_list(&hits, false);
+            assert_eq!(app.sel, (hits[0].row, hits[0].col));
+            assert!(app.status.contains("第 1/1000 处"), "{}", app.status);
+
+            // Middle hit step forward & backward matches exact SearchOrder adjacency.
+            let mid = 500usize;
+            app.sel = (hits[mid].row, hits[mid].col);
+            app.step_find_result_list(&hits, false);
+            assert_eq!(app.sel, (hits[mid + 1].row, hits[mid + 1].col));
+            assert!(app.status.contains("第 502/1000 处"), "{}", app.status);
+            app.step_find_result_list(&hits, true);
+            assert_eq!(app.sel, (hits[mid].row, hits[mid].col));
+            assert!(app.status.contains("第 501/1000 处"), "{}", app.status);
+            app.step_find_result_list(&hits, true);
+            assert_eq!(app.sel, (hits[mid - 1].row, hits[mid - 1].col));
+            assert!(app.status.contains("第 500/1000 处"), "{}", app.status);
+        }
     }
 }

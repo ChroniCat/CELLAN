@@ -428,7 +428,7 @@ pub struct Applied {
 #[derive(Default)]
 pub struct ReplayStyles {
     styles: std::collections::HashMap<usize, crate::model::CellJournal>,
-    inputs: crate::model::CellJournal,
+    inputs: std::collections::HashMap<usize, crate::model::CellJournal>,
 }
 
 impl ReplayStyles {
@@ -438,7 +438,8 @@ impl ReplayStyles {
 
     pub fn contains(&self, &(si, row, col): &(usize, u32, u32)) -> bool {
         let key = CellRef::new(row, col);
-        self.styles.get(&si).is_some_and(|mask| mask.contains(&key)) && !self.inputs.contains(&key)
+        self.styles.get(&si).is_some_and(|mask| mask.contains(&key))
+            && !self.inputs.get(&si).is_some_and(|mask| mask.contains(&key))
     }
 }
 
@@ -507,15 +508,83 @@ pub(crate) fn cell_heap_bytes(cell: &Cell) -> usize {
     }
 }
 
+enum PrecompressedReplacement {
+    Single {
+        cow: Box<CowBatchAction>,
+        bytes: usize,
+        captured_spilled: Option<crate::model::CellSet<CellRef>>,
+    },
+    Multi {
+        batch: Box<MultiCowBatchAction>,
+        bytes: usize,
+        captured_spilled: Vec<(usize, crate::model::CellSet<CellRef>)>,
+    },
+}
+
 /// Includes the retained heap size, which can be measured on a worker.
-pub struct PreparedAction(Action, usize, Option<(Box<CowBatchAction>, usize)>);
+pub struct PreparedAction(Action, usize, Option<PrecompressedReplacement>);
 
 impl PreparedAction {
-    /// Build the large single-sheet undo journal alongside the staged replacement.
+    /// Build the large undo journal alongside the staged replacement without a `before` snapshot.
     /// Retain deltas until commit so late conflicts can still be removed exactly.
     pub fn precompress_replacement(&mut self) {
-        self.2 = CowBatchAction::from_action_with_notes(&self.0, None)
-            .map(|(cow, bytes)| (Box::new(cow), bytes));
+        self.precompress_replacement_inner(None);
+    }
+
+    /// Build the large single-sheet or multi-sheet undo journal (including spill tail style
+    /// guards) off-thread alongside the staged replacement.
+    pub fn precompress_replacement_with_before(&mut self, before: &Workbook) {
+        self.precompress_replacement_inner(Some(before));
+    }
+
+    /// Whether a background CoW undo snapshot has already been prepared for fast commit.
+    pub fn has_precompressed(&self) -> bool {
+        self.2.is_some()
+    }
+
+    fn precompress_replacement_inner(&mut self, before: Option<&Workbook>) {
+        if self.0.deltas.len() <= COW_BATCH_THRESHOLD
+            || self.0.snap_before.is_some()
+            || self.0.snap_after.is_some()
+            || self.0.merges.is_some()
+            || self.0.shapes.is_some()
+            || self.0.pictures.is_some()
+            || self.0.refresh_sizes.is_some()
+        {
+            self.2 = None;
+            return;
+        }
+        let Some(first_sheet) = self.0.deltas.first().map(|d| d.sheet) else {
+            self.2 = None;
+            return;
+        };
+        if self.0.deltas.iter().all(|d| d.sheet == first_sheet) {
+            self.2 = CowBatchAction::from_cell_deltas_min(
+                &self.0.deltas,
+                self.0.label.clone(),
+                self.0.focus,
+                self.0.by_site,
+                0,
+                None,
+                COW_BATCH_THRESHOLD + 1,
+            )
+            .map(|(mut cow, mut bytes)| {
+                let sheet_idx = cow.sheet;
+                let captured_spilled = populate_cow_spill_styles(
+                    &mut cow,
+                    &mut bytes,
+                    &self.0.deltas,
+                    before.and_then(|wb| wb.sheets.get(sheet_idx)),
+                );
+                PrecompressedReplacement::Single {
+                    cow: Box::new(cow),
+                    bytes,
+                    captured_spilled,
+                }
+            });
+            return;
+        }
+        self.2 = MultiCowBatchAction::precompress_from_action(&self.0, before);
     }
 
     /// Remove late replacement conflicts from a coordinate-sorted journal.
@@ -2350,6 +2419,7 @@ enum Entry {
     ShapeDiff(EntryStamp, Box<ShapeDiffAction>),
     ChartDiff(EntryStamp, Box<ChartDiffAction>),
     CowBatch(EntryStamp, Box<CowBatchAction>),
+    MultiCowBatch(EntryStamp, Box<MultiCowBatchAction>),
     NumericSort(EntryStamp, NumericSortAction),
 }
 
@@ -2364,6 +2434,7 @@ impl Entry {
             | Self::ShapeDiff(s, _)
             | Self::ChartDiff(s, _)
             | Self::CowBatch(s, _)
+            | Self::MultiCowBatch(s, _)
             | Self::NumericSort(s, _) => s,
         }
     }
@@ -2376,6 +2447,7 @@ impl Entry {
             | Self::ShapeDiff(s, _)
             | Self::ChartDiff(s, _)
             | Self::CowBatch(s, _)
+            | Self::MultiCowBatch(s, _)
             | Self::NumericSort(s, _) => s,
         }
     }
@@ -2445,6 +2517,26 @@ impl Entry {
                         .map(move |k| (sheet, k.row, k.col)),
                 ))
             }
+            Self::MultiCowBatch(_, a)
+                if a.extra_notes.is_none()
+                    && a.batches.iter().all(|b| {
+                        b.row_style_deltas.is_empty()
+                            && b.col_style_deltas.is_empty()
+                            && b.merges.is_none()
+                            && b.dv.is_none()
+                            && b.paste_widths.is_none()
+                            && b.notes.is_none()
+                            && b.refresh_sizes.is_none()
+                    }) =>
+            {
+                Some(Box::new(a.batches.iter().flat_map(|b| {
+                    let sheet = b.sheet;
+                    b.all_mask
+                        .iter()
+                        .filter(|k| !b.excluded.contains(k))
+                        .map(move |k| (sheet, k.row, k.col))
+                })))
+            }
             Self::NumericSort(_, a) if a.notes.is_none() => Some(Box::new(a.sort.deltas().map(|d| (d.sheet, d.row, d.col)))),
             _ => None,
         }
@@ -2458,6 +2550,7 @@ impl Entry {
             Self::ChartDiff(_, a) => &a.label,
             Self::Cells(_, a, _, _, _) => &a.label,
             Self::CowBatch(_, a) => &a.label,
+            Self::MultiCowBatch(_, a) => &a.label,
             Self::NumericSort(_, a) => &a.label,
         }
     }
@@ -2469,6 +2562,7 @@ impl Entry {
             Self::ChartDiff(_, a) => a.by_site,
             Self::Cells(_, a, _, _, _) => a.by_site,
             Self::CowBatch(_, a) => a.by_site,
+            Self::MultiCowBatch(_, a) => a.by_site,
             Self::NumericSort(_, a) => a.by_site,
         }
     }
@@ -3333,6 +3427,26 @@ fn slab_has_biff_text(slab: &crate::store::ColSlab) -> bool {
     }
 }
 
+fn populate_cow_spill_styles(
+    cow: &mut CowBatchAction,
+    cow_bytes: &mut usize,
+    deltas: &[CellDelta],
+    before_sheet: Option<&Sheet>,
+) -> Option<crate::model::CellSet<CellRef>> {
+    let sheet = before_sheet?;
+    if sheet.spilled.is_empty() {
+        return None;
+    }
+    for d in deltas {
+        let k = CellRef::new(d.row, d.col);
+        if d.before.is_blank() && sheet.input_state(d.row, d.col).is_spill_tail() {
+            cow.spill_styles.insert(k, d.before_style);
+        }
+    }
+    *cow_bytes += cow.spill_styles.capacity() * std::mem::size_of::<(CellRef, u16)>();
+    Some(sheet.spilled.clone())
+}
+
 impl CowBatchAction {
     fn from_action_with_notes(action: &Action, notes: Option<NoteUndoEdit>) -> Option<(Self, usize)> {
         if action.deltas.len() <= COW_BATCH_THRESHOLD
@@ -3363,7 +3477,27 @@ impl CowBatchAction {
         snapshot_identity: u64,
         notes: Option<NoteUndoEdit>,
     ) -> Option<(Self, usize)> {
-        if deltas.len() <= COW_BATCH_THRESHOLD {
+        Self::from_cell_deltas_min(
+            deltas,
+            label,
+            focus,
+            by_site,
+            snapshot_identity,
+            notes,
+            COW_BATCH_THRESHOLD + 1,
+        )
+    }
+
+    fn from_cell_deltas_min(
+        deltas: &[CellDelta],
+        label: String,
+        focus: (usize, u32, u32),
+        by_site: u32,
+        snapshot_identity: u64,
+        notes: Option<NoteUndoEdit>,
+        min_len: usize,
+    ) -> Option<(Self, usize)> {
+        if deltas.len() < min_len {
             return None;
         }
         let sheet = deltas.first()?.sheet;
@@ -5159,6 +5293,208 @@ impl CowBatchAction {
             || self.paste_widths.is_some()
             || self.notes.as_ref().is_some_and(|notes| !notes.is_empty())
             || self.refresh_sizes.is_some();
+        Some((applied, keep, meta_sync, touched_spilled))
+    }
+}
+
+/// Multi-sheet CoW compressed batch for large workbook-wide replacements.
+/// Each touched sheet stores an independent [`CowBatchAction`] (including its own
+/// `spill_styles` and per-sheet `notes`) so background precompression and off-thread
+/// delta disposal work uniformly across single-sheet and cross-sheet replacements.
+struct MultiCowBatchAction {
+    batches: Vec<CowBatchAction>,
+    extra_notes: Option<NoteUndoEdit>,
+    label: String,
+    focus: (usize, u32, u32),
+    by_site: u32,
+}
+
+impl MultiCowBatchAction {
+    fn precompress_from_action(
+        action: &Action,
+        before: Option<&Workbook>,
+    ) -> Option<PrecompressedReplacement> {
+        if action.deltas.len() <= COW_BATCH_THRESHOLD
+            || action.snap_before.is_some()
+            || action.snap_after.is_some()
+            || action.merges.is_some()
+            || action.shapes.is_some()
+            || action.pictures.is_some()
+            || action.refresh_sizes.is_some()
+        {
+            return None;
+        }
+        let mut batches = Vec::new();
+        let mut captured_spilled = Vec::new();
+        let mut total_bytes = 0usize;
+
+        let mut push_slice = |si: usize, slice: &[CellDelta]| {
+            if let Some((mut cow, mut cow_bytes)) = CowBatchAction::from_cell_deltas_min(
+                slice,
+                action.label.clone(),
+                action.focus,
+                action.by_site,
+                0,
+                None,
+                1,
+            ) {
+                if let Some(spilled) = populate_cow_spill_styles(
+                    &mut cow,
+                    &mut cow_bytes,
+                    slice,
+                    before.and_then(|wb| wb.sheets.get(si)),
+                ) {
+                    captured_spilled.push((si, spilled));
+                }
+                total_bytes += cow_bytes;
+                batches.push(cow);
+            }
+        };
+
+        if action.deltas.windows(2).all(|w| w[0].sheet <= w[1].sheet) {
+            let mut start = 0usize;
+            while start < action.deltas.len() {
+                let si = action.deltas[start].sheet;
+                let end = start + action.deltas[start..].partition_point(|d| d.sheet == si);
+                push_slice(si, &action.deltas[start..end]);
+                start = end;
+            }
+        } else {
+            let mut grouped: std::collections::BTreeMap<usize, Vec<CellDelta>> =
+                std::collections::BTreeMap::new();
+            for d in &action.deltas {
+                grouped.entry(d.sheet).or_default().push(d.clone());
+            }
+            for (si, slice) in grouped {
+                push_slice(si, &slice);
+            }
+        }
+
+        if batches.is_empty() {
+            return None;
+        }
+        if batches.len() == 1 {
+            let cow = batches.pop().unwrap();
+            let spilled = captured_spilled.into_iter().next().map(|(_, s)| s);
+            return Some(PrecompressedReplacement::Single {
+                cow: Box::new(cow),
+                bytes: total_bytes,
+                captured_spilled: spilled,
+            });
+        }
+        Some(PrecompressedReplacement::Multi {
+            batch: Box::new(Self {
+                batches,
+                extra_notes: None,
+                label: action.label.clone(),
+                focus: action.focus,
+                by_site: action.by_site,
+            }),
+            bytes: total_bytes,
+            captured_spilled,
+        })
+    }
+
+    fn set_site_if_zero(&mut self, site: u32) {
+        if self.by_site == 0 {
+            self.by_site = site;
+        }
+        for b in &mut self.batches {
+            if b.by_site == 0 {
+                b.by_site = site;
+            }
+        }
+    }
+
+    fn attach_notes(&mut self, edit: NoteUndoEdit) -> usize {
+        if edit.is_empty() {
+            return 0;
+        }
+        let add_bytes = edit.payload_bytes();
+        let mut by_sheet: std::collections::HashMap<usize, NoteUndoEdit> =
+            std::collections::HashMap::new();
+        for item in edit.rich {
+            by_sheet.entry(item.0).or_default().rich.push(item);
+        }
+        for item in edit.links {
+            by_sheet.entry(item.0).or_default().links.push(item);
+        }
+        for item in edit.notes {
+            by_sheet.entry(item.0).or_default().notes.push(item);
+        }
+        for item in edit.threads {
+            by_sheet.entry(item.0).or_default().threads.push(item);
+        }
+        for b in &mut self.batches {
+            if let Some(sub) = by_sheet.remove(&b.sheet)
+                && !sub.is_empty()
+            {
+                match &mut b.notes {
+                    Some(existing) => existing.extend(sub),
+                    None => b.notes = Some(sub),
+                }
+            }
+        }
+        for (_, leftover) in by_sheet {
+            if !leftover.is_empty() {
+                match &mut self.extra_notes {
+                    Some(existing) => existing.extend(leftover),
+                    None => self.extra_notes = Some(leftover),
+                }
+            }
+        }
+        add_bytes
+    }
+
+    fn apply(
+        &mut self,
+        site: u32,
+        stamp: &mut EntryStamp,
+        sheets: &mut [Sheet],
+        redo: bool,
+        mut guard: impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> Option<(Applied, bool, Vec<(usize, crate::sync::SheetMetaKind)>, bool)> {
+        let mut applied = Applied {
+            touched: Vec::new(),
+            style_changes: Vec::new(),
+            label: self.label.clone(),
+            focus: self.focus,
+            skipped: 0,
+            structural: false,
+            coord_changed: false,
+            refresh_sizes: None,
+            merge_changes: Vec::new(),
+            merge_conflict: false,
+            total_touched: 0,
+            recalc_journal: None,
+            style_only: false,
+        };
+        let mut keep = false;
+        let mut meta_sync = Vec::new();
+        let mut touched_spilled = false;
+        let mut style_only = self.extra_notes.is_none();
+
+        let n = self.batches.len();
+        for step in 0..n {
+            let idx = if redo { step } else { n - 1 - step };
+            let (sub, sub_keep, sub_meta, sub_spilled) =
+                self.batches[idx].apply(site, stamp, sheets, redo, &mut guard)?;
+            applied.touched.extend(sub.touched);
+            applied.style_changes.extend(sub.style_changes);
+            applied.skipped += sub.skipped;
+            applied.total_touched += sub.total_touched;
+            meta_sync.extend(sub_meta);
+            touched_spilled |= sub_spilled;
+            keep |= sub_keep;
+            style_only &= sub.style_only;
+        }
+        if let Some(ref mut extra) = self.extra_notes {
+            if applied.skipped == 0 || !applied.touched.is_empty() {
+                meta_sync.extend(extra.apply_history(sheets, redo, &mut applied.skipped));
+            }
+            keep |= !extra.is_empty();
+        }
+        applied.style_only = style_only;
         Some((applied, keep, meta_sync, touched_spilled))
     }
 }
@@ -7313,6 +7649,9 @@ impl UndoStack {
                     None => action.notes = Some(edit),
                 }
             }
+            Some(Entry::MultiCowBatch(stamp, action)) => {
+                stamp.payload_bytes += action.attach_notes(edit);
+            }
             Some(Entry::NumericSort(stamp, action)) => {
                 stamp.payload_bytes += add_bytes;
                 match &mut action.notes {
@@ -7355,26 +7694,61 @@ impl UndoStack {
         before: &Workbook,
         notes: Option<NoteUndoEdit>,
     ) {
-        if let Some((mut cow, bytes)) = prepared.2.take()
-            && before.sheets.get(cow.sheet).is_some_and(|sh| sh.spilled.is_empty())
-            && notes.as_ref().is_none_or(|n| {
+        let notes = notes.filter(|n| !n.is_empty());
+        match prepared.2.take() {
+            Some(PrecompressedReplacement::Single {
+                mut cow,
+                bytes,
+                captured_spilled,
+            }) if before.sheets.get(cow.sheet).is_some_and(|sh| {
+                sh.spilled.is_empty()
+                    || captured_spilled
+                        .as_ref()
+                        .is_some_and(|cap| cap.ptr_eq(&sh.spilled))
+            }) && notes.as_ref().is_none_or(|n| {
                 n.notes.iter().all(|&(si, ..)| si == cow.sheet)
                     && n.threads.iter().all(|&(si, ..)| si == cow.sheet)
-            })
-        {
-            // Site and rich text are authoritative only after live access checks.
-            if cow.by_site == 0 {
-                cow.by_site = self.site;
+            }) =>
+            {
+                // Site and rich text are authoritative only after live access checks.
+                if cow.by_site == 0 {
+                    cow.by_site = self.site;
+                }
+                cow.notes = notes;
+                let total = bytes + cow.notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
+                self.push_done(Entry::CowBatch(next_entry(total), cow));
+                self.trim_history(HISTORY_PAYLOAD_BUDGET);
+                // Releasing hundreds of thousands of text references can stall a frame.
+                // If spawning fails the closure simply drops its buffer on this thread.
+                let _ = std::thread::Builder::new()
+                    .name("replace-history-drop".into())
+                    .spawn(move || drop(prepared));
+                return;
             }
-            cow.notes = notes.filter(|n| !n.is_empty());
-            let total = bytes + cow.notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-            self.push_done(Entry::CowBatch(next_entry(total), cow));
-            self.trim_history(HISTORY_PAYLOAD_BUDGET);
-            // Releasing hundreds of thousands of text references can stall a frame.
-            // If spawning fails the closure simply drops its buffer on this thread.
-            let _ = std::thread::Builder::new().name("replace-history-drop".into())
-                .spawn(move || drop(prepared));
-            return;
+            Some(PrecompressedReplacement::Multi {
+                mut batch,
+                bytes,
+                captured_spilled,
+            }) if batch.batches.iter().all(|b| {
+                before.sheets.get(b.sheet).is_some_and(|sh| {
+                    sh.spilled.is_empty()
+                        || captured_spilled
+                            .iter()
+                            .any(|(si, cap)| *si == b.sheet && cap.ptr_eq(&sh.spilled))
+                })
+            }) =>
+            {
+                batch.set_site_if_zero(self.site);
+                let notes_bytes = notes.map_or(0, |n| batch.attach_notes(n));
+                let total = bytes + notes_bytes;
+                self.push_done(Entry::MultiCowBatch(next_entry(total), batch));
+                self.trim_history(HISTORY_PAYLOAD_BUDGET);
+                let _ = std::thread::Builder::new()
+                    .name("replace-history-drop".into())
+                    .spawn(move || drop(prepared));
+                return;
+            }
+            _ => {}
         }
         self.push_prepared_inner(prepared, Some(before), notes);
     }
@@ -7394,29 +7768,72 @@ impl UndoStack {
         if action.by_site == 0 {
             action.by_site = self.site;
         }
+        let mut offload_action = false;
         if let Some((mut cow, mut cow_bytes)) =
             CowBatchAction::from_action_with_notes(&action, notes.clone())
         {
-            if let Some(sheet) = before.and_then(|wb| wb.sheets.get(cow.sheet))
-                && !sheet.spilled.is_empty()
-            {
-                for d in &action.deltas {
-                    let k = CellRef::new(d.row, d.col);
-                    if d.before.is_blank() && sheet.input_state(d.row, d.col).is_spill_tail() {
-                        cow.spill_styles.insert(k, d.before_style);
+            let sheet_idx = cow.sheet;
+            let _ = populate_cow_spill_styles(
+                &mut cow,
+                &mut cow_bytes,
+                &action.deltas,
+                before.and_then(|wb| wb.sheets.get(sheet_idx)),
+            );
+            self.push_done(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
+            offload_action = true;
+        } else if let Some(pre) = MultiCowBatchAction::precompress_from_action(&action, before) {
+            match pre {
+                PrecompressedReplacement::Single { mut cow, bytes: cow_bytes, .. } => {
+                    let single_sheet_notes = notes.as_ref().is_none_or(|n| {
+                        n.notes.iter().all(|&(si, ..)| si == cow.sheet)
+                            && n.threads.iter().all(|&(si, ..)| si == cow.sheet)
+                    });
+                    if single_sheet_notes {
+                        cow.notes = notes;
+                        let total = cow_bytes + cow.notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
+                        self.push_done(Entry::CowBatch(next_entry(total), cow));
+                    } else {
+                        let label = cow.label.clone();
+                        let focus = cow.focus;
+                        let by_site = cow.by_site;
+                        let mut batch = Box::new(MultiCowBatchAction {
+                            batches: vec![*cow],
+                            extra_notes: None,
+                            label,
+                            focus,
+                            by_site,
+                        });
+                        let notes_bytes = notes.map_or(0, |n| batch.attach_notes(n));
+                        self.push_done(Entry::MultiCowBatch(
+                            next_entry(cow_bytes + notes_bytes),
+                            batch,
+                        ));
                     }
                 }
-                cow_bytes += cow.spill_styles.capacity() * size_of::<(CellRef, u16)>();
+                PrecompressedReplacement::Multi { mut batch, bytes: multi_bytes, .. } => {
+                    let notes_bytes = notes.map_or(0, |n| batch.attach_notes(n));
+                    self.push_done(Entry::MultiCowBatch(
+                        next_entry(multi_bytes + notes_bytes),
+                        batch,
+                    ));
+                }
             }
-            self.push_done(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
+            offload_action = true;
         } else if notes.is_none() && let Some((diff, diff_bytes)) = ShapeDiffAction::from_action(&action) {
             self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
         } else {
             let total_bytes = bytes + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
             self.push_done(Entry::Cells(next_entry(total_bytes), action, None, None, notes));
+            self.trim_history(HISTORY_PAYLOAD_BUDGET);
+            return;
         }
         // 新动作让「重做」失效
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
+        if offload_action && bytes >= Self::ASYNC_DROP_BYTES {
+            let _ = std::thread::Builder::new()
+                .name("replace-history-drop".into())
+                .spawn(move || drop(action));
+        }
     }
 
     /// Record a large single-sheet batch directly from `before` and `after` CoW `Sheet` snapshots
@@ -7463,9 +7880,29 @@ impl UndoStack {
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
+    const ASYNC_DROP_BYTES: usize = 512 * 1024;
+
+    fn offload_drop_entries(entries: Vec<Entry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let bytes: usize = entries
+            .iter()
+            .map(|e| e.stamp().payload_bytes)
+            .fold(0usize, usize::saturating_add);
+        if bytes >= Self::ASYNC_DROP_BYTES {
+            let _ = std::thread::Builder::new()
+                .name("undo-history-drop".into())
+                .spawn(move || drop(entries));
+        }
+    }
+
     /// Keep the newest operation undoable even when one very large edit exceeds the budget.
     fn trim_history(&mut self, budget: usize) {
-        self.undone.clear();
+        if !self.undone.is_empty() {
+            let dropped = std::mem::take(&mut self.undone);
+            Self::offload_drop_entries(dropped);
+        }
         self.settle_compaction(false);
         self.trim_done(budget);
     }
@@ -7509,7 +7946,11 @@ impl UndoStack {
             if keep > 0 && bytes > budget { break; }
             keep += 1;
         }
-        self.done.drain(..self.done.len() - keep);
+        let drop_count = self.done.len() - keep;
+        if drop_count > 0 {
+            let dropped: Vec<Entry> = self.done.drain(..drop_count).collect();
+            Self::offload_drop_entries(dropped);
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -7611,7 +8052,25 @@ impl UndoStack {
                 && a.notes.is_none() && a.dv.is_none() && a.cf.is_none() => {
                 // Keep page bitmaps shared even for a million-cell format action.
                 result.styles.insert(a.sheet, a.style_mask.clone());
-                result.inputs = a.cell_mask.clone();
+                result.inputs.insert(a.sheet, a.cell_mask.clone());
+                return result;
+            }
+            Entry::MultiCowBatch(_, a)
+                if a.extra_notes.is_none()
+                    && a.batches.iter().all(|b| {
+                        b.permutation.is_none()
+                            && b.merges.is_none()
+                            && b.notes.is_none()
+                            && b.dv.is_none()
+                            && b.cf.is_none()
+                    }) =>
+            {
+                for b in &a.batches {
+                    if !b.style_mask.is_empty() {
+                        result.styles.insert(b.sheet, b.style_mask.clone());
+                        result.inputs.insert(b.sheet, b.cell_mask.clone());
+                    }
+                }
                 return result;
             }
             _ => return result,
@@ -7996,6 +8455,15 @@ impl UndoStack {
         let notes = match entry {
             Entry::Cells(_, _, _, _, notes) => notes,
             Entry::CowBatch(_, action) => &action.notes,
+            Entry::MultiCowBatch(_, action) => {
+                return action
+                    .batches
+                    .iter()
+                    .filter_map(|b| b.notes.as_ref())
+                    .chain(action.extra_notes.as_ref())
+                    .flat_map(|n| n.threads.iter())
+                    .find_map(|(_, _, before, after)| check(before, after));
+            }
             Entry::NumericSort(_, action) => &action.notes,
             Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. }) => {
                 return edit.threads.iter().find_map(|(_, before, after)| check(before, after));
@@ -8605,6 +9073,16 @@ impl UndoStack {
             if keep { self.push_undone(entry); }
             return Some(applied);
         }
+        if let Some(Entry::MultiCowBatch(stamp, action)) = self.done.last_mut() {
+            let (applied, keep, meta_sync, touched_spilled) = action.apply(site, stamp, sheets, false, guard)?;
+            if touched_spilled && !applied.touched.is_empty() {
+                self.last_needs_recalc = true;
+            }
+            self.last_meta_sync = meta_sync;
+            let entry = self.pop_done()?;
+            if keep { self.push_undone(entry); }
+            return Some(applied);
+        }
         let Entry::Cells(id, mut action, mut permutation, arrays, mut notes) = self.pop_done()? else { unreachable!() };
         let mut touched = Vec::new();
         let mut skipped = 0;
@@ -8885,6 +9363,16 @@ impl UndoStack {
             if applied.merge_conflict {
                 return Some(applied);
             }
+            if touched_spilled && !applied.touched.is_empty() {
+                self.last_needs_recalc = true;
+            }
+            self.last_meta_sync = meta_sync;
+            let entry = self.pop_undone()?;
+            if keep { self.push_done(entry); }
+            return Some(applied);
+        }
+        if let Some(Entry::MultiCowBatch(stamp, action)) = self.undone.last_mut() {
+            let (applied, keep, meta_sync, touched_spilled) = action.apply(site, stamp, sheets, true, guard)?;
             if touched_spilled && !applied.touched.is_empty() {
                 self.last_needs_recalc = true;
             }
@@ -10675,5 +11163,191 @@ mod array_edit_tests {
         // Stationary formula row 0 keeps its post-sort updated cached value (250.0, NOT stale 100.0):
         assert_eq!(wb.sheets[0].formula_of(0, 1), Some("=E1*10"));
         assert_eq!(wb.sheets[0].value(0, 1), Value::Number(250.0));
+    }
+
+    #[test]
+    fn precompressed_spill_and_multi_sheet_cow_batch_roundtrip_and_trim_offload() {
+        use crate::model::Value;
+
+        // 1) Single-sheet > COW_BATCH_THRESHOLD with dynamic spill tails precompresses off-thread
+        //    and commits directly into Entry::CowBatch preserving spill_styles.
+        {
+            let mut wb = Workbook::new_blank();
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(1.0), formula: Some("=SEQUENCE(3)".into()) });
+            sh.set(1, 0, Cell { value: Value::Number(2.0), formula: None });
+            sh.spilled.insert(CellRef::new(1, 0));
+            sh.set_style(1, 0, 3);
+            let total = COW_BATCH_THRESHOLD + 4;
+            for r in 0..total as u32 {
+                sh.set(r, 1, Cell { value: Value::Number(2.0), formula: None });
+            }
+            let before = wb.clone();
+            let mut deltas = Vec::with_capacity(total + 1);
+            deltas.push(CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: 1,
+                col: 0,
+                before: Cell::default(),
+                after: Cell { value: Value::Number(77.0), formula: None },
+                before_style: 3,
+                after_style: 3,
+            });
+            for r in 0..total as u32 {
+                deltas.push(CellDelta {
+                    dynamic: None,
+                    sheet: 0,
+                    row: r,
+                    col: 1,
+                    before: Cell { value: Value::Number(2.0), formula: None },
+                    after: Cell { value: Value::Number(77.0), formula: None },
+                    before_style: 0,
+                    after_style: 0,
+                });
+            }
+            deltas.sort_unstable_by_key(|d| (d.sheet, d.row, d.col));
+
+            // Apply mutations to live sheet.
+            wb.sheet_mut(0).spilled.remove(&CellRef::new(1, 0));
+            wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(77.0), formula: None });
+            for r in 0..total as u32 {
+                wb.sheet_mut(0).set(r, 1, Cell { value: Value::Number(77.0), formula: None });
+            }
+
+            let mut prepared = Action {
+                label: "全部替换".into(),
+                deltas,
+                focus: (0, 0, 1),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                shapes: None,
+                pictures: None,
+                merges: None,
+                refresh_sizes: None,
+            }
+            .prepare();
+            prepared.precompress_replacement_with_before(&before);
+            assert!(prepared.has_precompressed());
+
+            let mut undo = UndoStack::new();
+            undo.push_prepared_replacement_with_notes(prepared, &before, None);
+            assert!(matches!(undo.done.last(), Some(Entry::CowBatch(_, _))));
+
+            let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo");
+            assert_eq!(undone.skipped, 0);
+            assert!(wb.sheet(0).authored_input(1, 0).is_none());
+            assert_eq!(wb.sheet(0).value((total - 1) as u32, 1), Value::Number(2.0));
+
+            let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo");
+            assert_eq!(redone.skipped, 0);
+            assert_eq!(wb.sheet(0).value(1, 0), Value::Number(77.0));
+            assert_eq!(wb.sheet(0).value((total - 1) as u32, 1), Value::Number(77.0));
+        }
+
+        // 2) Multi-sheet > COW_BATCH_THRESHOLD precompresses into Entry::MultiCowBatch,
+        //    handles per-sheet rich notes, partial conflict skip, and trim_done / undone offload.
+        {
+            let mut wb = Workbook::new_blank();
+            wb.sheets.push(Sheet::new("Sheet2"));
+            let s0_n = 10_000u32;
+            let s1_n = 8_000u32;
+            for r in 0..s0_n {
+                wb.sheets[0].set(r, 0, Cell { value: Value::Text("old".into()), formula: None });
+            }
+            for r in 0..s1_n {
+                wb.sheets[1].set(r, 0, Cell { value: Value::Text("old".into()), formula: None });
+            }
+            let before = wb.clone();
+            let mut deltas = Vec::with_capacity((s0_n + s1_n) as usize);
+            for r in 0..s0_n {
+                deltas.push(CellDelta {
+                    dynamic: None,
+                    sheet: 0,
+                    row: r,
+                    col: 0,
+                    before: Cell { value: Value::Text("old".into()), formula: None },
+                    after: Cell { value: Value::Text("new".into()), formula: None },
+                    before_style: 0,
+                    after_style: 0,
+                });
+                wb.sheets[0].set(r, 0, Cell { value: Value::Text("new".into()), formula: None });
+            }
+            for r in 0..s1_n {
+                deltas.push(CellDelta {
+                    dynamic: None,
+                    sheet: 1,
+                    row: r,
+                    col: 0,
+                    before: Cell { value: Value::Text("old".into()), formula: None },
+                    after: Cell { value: Value::Text("new".into()), formula: None },
+                    before_style: 0,
+                    after_style: 0,
+                });
+                wb.sheets[1].set(r, 0, Cell { value: Value::Text("new".into()), formula: None });
+            }
+
+            let mut prepared = Action {
+                label: "全部替换".into(),
+                deltas,
+                focus: (0, 0, 0),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                shapes: None,
+                pictures: None,
+                merges: None,
+                refresh_sizes: None,
+            }
+            .prepare();
+            prepared.precompress_replacement_with_before(&before);
+            assert!(prepared.has_precompressed());
+
+            let mut undo = UndoStack::new();
+            undo.limit = 1; // force trim_done eviction when a second action is pushed
+            undo.push_prepared_replacement_with_notes(prepared, &before, None);
+            assert!(matches!(undo.done.last(), Some(Entry::MultiCowBatch(_, _))));
+
+            // Externally edit one cell on Sheet2 -> partial conflict must skip only that cell.
+            wb.sheets[1].set(5, 0, Cell { value: Value::Text("peer".into()), formula: None });
+            let undone = undo.undo_workbook(&mut wb, |_, _, _, _| true).expect("undo");
+            assert_eq!(undone.skipped, 1);
+            assert_eq!(wb.sheets[0].value(0, 0), Value::Text("old".into()));
+            assert_eq!(wb.sheets[0].value(s0_n - 1, 0), Value::Text("old".into()));
+            assert_eq!(wb.sheets[1].value(5, 0), Value::Text("peer".into()));
+            assert_eq!(wb.sheets[1].value(s1_n - 1, 0), Value::Text("old".into()));
+
+            // Redo restores all non-conflicting cells across both sheets.
+            let redone = undo.redo_workbook(&mut wb, |_, _, _, _| true).expect("redo");
+            assert_eq!(redone.skipped, 0);
+            assert_eq!(wb.sheets[0].value(s0_n - 1, 0), Value::Text("new".into()));
+            assert_eq!(wb.sheets[1].value(5, 0), Value::Text("peer".into()));
+            assert_eq!(wb.sheets[1].value(s1_n - 1, 0), Value::Text("new".into()));
+
+            // Pushing a tiny action with limit=1 evicts the large MultiCowBatch cleanly via trim_done.
+            undo.push(Action {
+                label: "小改动".into(),
+                deltas: vec![CellDelta {
+                    dynamic: None,
+                    sheet: 0,
+                    row: 0,
+                    col: 1,
+                    before: Cell::default(),
+                    after: Cell { value: Value::Number(1.0), formula: None },
+                    before_style: 0,
+                    after_style: 0,
+                }],
+                focus: (0, 0, 1),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                shapes: None,
+                pictures: None,
+                merges: None,
+                refresh_sizes: None,
+            });
+            assert_eq!(undo.depth(), (1, 0));
+        }
     }
 }
