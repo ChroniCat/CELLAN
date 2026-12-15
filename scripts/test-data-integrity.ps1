@@ -1215,7 +1215,34 @@ try {
         "cell_shift::track_d_tests::host_conditional_paste_reorder_cache_skips_matches_and_preserves_cas",
         "document_tasks::partial_calc_tests::structural_calculation_prefers_full_rebuild_only_for_broad_huge_lightweight_shifts",
         "net_sort::tests::sort_batch_chunked_digest_direct_from_sheet_parallel_grids_and_single_pass_apply_match_reference",
-        "net_sort::tests::from_sheet_matches_expand_when_swapping_circular_and_ref_errors")
+        "net_sort::tests::from_sheet_matches_expand_when_swapping_circular_and_ref_errors",
+        "grid_render_cache::tests::chart_screen_cache_reuses_arc_skips_fingerprint_and_pretessellates_paths",
+        "grid_render_cache::tests::chart_cache_stash_restore_drops_parked_screen_and_empty_sheet_clears_cache",
+        "chart_view::tests::transform_layer_shape_and_focused_overlay_cache_avoid_redundant_copies",
+        "system_fonts::tests::ui_cjk_sync_override_only_for_dump_or_shot",
+        "system_fonts::tests::async_ui_cjk_request_populates_cache_and_notifies_waiters",
+        "system_fonts::tests::async_ui_cjk_two_stage_hotswap_preserves_atlas_and_updates_families",
+        "recent::tests::thumbnail_extension_allowlist_and_cloud_placeholder_attrs_filter",
+        "recent::tests::thumbnail_worker_decodes_synthetic_xlsx_async_respects_budget_and_drops_cleanly",
+        "home_page::tests::home_page_recent_thumbnails_load_asynchronously_without_blocking_ui",
+        "doc_io::xlinks::idle_watch_tests::xlinks_idle_sleeps_zero_hz_zero_clones_single_thread_and_wakes_on_disk_change",
+        "doc_io::xlinks::idle_watch_tests::xlinks_missing_or_untrusted_links_sleep_at_zero_hz_and_drop_stops_thread",
+        "frame_pipeline::tests::idle_collab_room_sleeps_zero_hz_and_schedules_exact_time_sensitive_deadlines",
+        "collaboration::session::collab_outbox_session_tests::new_net_sessions_bind_wake_ctx_immediately_on_host_join_lock_and_join_room",
+        "net::integrity_tests::net_set_wake_ctx_replays_missed_wake_and_pushes_arrival_and_watermark_ack",
+        "grid::tests::page_break_visible_range_matches_bruteforce_at_million_rows",
+        "grid::headers::tests::outline_visible_binary_search_matches_full_scan_and_dedups_click_hit",
+        "grid::comments::tests::comment_callout_culls_offscreen_before_resolve_and_caches_layout")
+    Invoke-RequiredTests @("-p", "epaint", "--lib") @(
+        "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
+        "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",
+        "image::cleartype_image_tests::cleartype_font_image_uses_3b_subpixel_only_and_zero_copy_clone_with_cow",
+        "image::cleartype_image_tests::cleartype_and_grayscale_write_srgba_rows_match_srgba_pixels_byte_for_byte",
+        "image::cleartype_image_tests::cleartype_font_image_index_reads_luma_without_allocating_pixels",
+        "texture_atlas::atlas_limits_and_growth_tests::fonts_clamps_atlas_width_to_4096_and_decouples_max_height_up_to_8192",
+        "texture_atlas::atlas_limits_and_growth_tests::atlas_height_doubles_until_1024_then_steps_by_512_capped_at_max_height",
+        "texture_atlas::atlas_limits_and_growth_tests::cleartype_atlas_take_delta_is_zero_copy_on_growth_and_mutates_in_place_after_drop",
+        "texture_atlas::atlas_limits_and_growth_tests::fonts_begin_pass_rebuilds_only_above_90_percent_fill_ratio_or_overflow")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
