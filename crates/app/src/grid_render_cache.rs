@@ -2476,7 +2476,16 @@ impl Rules {
         let source_pinned = self.sync_charts_source(sh, doc_gen, wb_epoch, pass_nr);
         let ch_in_sheet =
             source_pinned && sh.charts.get(ci).is_some_and(|s_ch| std::ptr::eq(s_ch, ch));
-        let rkey = [rect.width().to_bits(), rect.height().to_bits()];
+        // Quantize to 0.25pt buckets (matching `chart_view::quantize_size`) so ±1 ULP float
+        // jitter from `rect.max - rect.min` during smooth scrolling never thrashes the cache.
+        let qdim = |v: f32| -> u32 {
+            if !v.is_finite() || v <= 0.0 {
+                0
+            } else {
+                (v * 4.0).round().clamp(0.0, u32::MAX as f32) as u32
+            }
+        };
+        let rkey = [qdim(rect.width()), qdim(rect.height())];
 
         if ch_in_sheet
             && self
@@ -3832,6 +3841,88 @@ mod tests {
         let a2 = keep_a2.unwrap();
         let a4 = a4_out.unwrap();
         assert!(!Arc::ptr_eq(&a2, &a4), "chart title change must invalidate cached chart shapes");
+    }
+
+    #[test]
+    fn chart_shapes_quantizes_rkey_so_scroll_float_jitter_never_thrashes_cache() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut sh = Sheet::new("ChartJitter");
+        sh.charts.push(sheetcore::charts::Chart {
+            kind: sheetcore::charts::ChartKind::Line,
+            title: "Jitter".into(),
+            series: vec![sheetcore::charts::Series {
+                name: "S1".into(),
+                cats: vec!["A".into(), "B".into()],
+                vals: vec![1.0, 2.0],
+                ..Default::default()
+            }],
+            anchor: (1, 1, 8, 5),
+            ..Default::default()
+        });
+
+        let mut rules = Rules::default();
+        let fonts_gen = crate::system_fonts::generation();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let r_base =
+                    egui::Rect::from_min_size(egui::pos2(40.0, 50.0), egui::vec2(320.0, 200.0));
+                let a_base =
+                    rules.chart_shapes(painter, &sh, 1, 0, fonts_gen, 0, r_base, &sh.charts[0]);
+
+                // ±1 ULP and sub-quarter-point float jitter produced by `max - min` across scroll
+                // offsets must hit the exact same quantized `rkey` without rebuilding.
+                let w_ulp_plus = f32::from_bits(320.0_f32.to_bits() + 1);
+                let h_ulp_minus = f32::from_bits(200.0_f32.to_bits() - 1);
+                let r_ulp = egui::Rect::from_min_size(
+                    egui::pos2(12_345.3, 67_890.7),
+                    egui::vec2(w_ulp_plus, h_ulp_minus),
+                );
+                let r_scroll_subpx = egui::Rect::from_min_max(
+                    egui::pos2(10_000.3, 20_000.7),
+                    egui::pos2(10_320.305, 20_200.695),
+                );
+                let a_ulp =
+                    rules.chart_shapes(painter, &sh, 1, 0, fonts_gen, 0, r_ulp, &sh.charts[0]);
+                let a_subpx = rules.chart_shapes(
+                    painter,
+                    &sh,
+                    1,
+                    0,
+                    fonts_gen,
+                    0,
+                    r_scroll_subpx,
+                    &sh.charts[0],
+                );
+                assert!(
+                    Arc::ptr_eq(&a_base, &a_ulp),
+                    "±1 ULP width/height jitter must hit the cached chart Arc"
+                );
+                assert!(
+                    Arc::ptr_eq(&a_base, &a_subpx),
+                    "sub-0.25pt scroll jitter must hit the cached chart Arc"
+                );
+                assert_eq!(rules.charts.len(), 1, "scroll jitter must not thrash cache entries");
+
+                // Real resize (>= 0.25pt) still gets a fresh cache key and rebuilds.
+                let r_resized =
+                    egui::Rect::from_min_size(egui::pos2(40.0, 50.0), egui::vec2(321.0, 200.0));
+                let a_resized =
+                    rules.chart_shapes(painter, &sh, 1, 0, fonts_gen, 0, r_resized, &sh.charts[0]);
+                assert!(
+                    !Arc::ptr_eq(&a_base, &a_resized),
+                    "real chart resize must rebuild cached chart shapes"
+                );
+            });
+        });
     }
 
     #[test]

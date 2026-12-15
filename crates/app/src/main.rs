@@ -3817,7 +3817,9 @@ impl SheetApp {
                     pre_restore_snap_id: _,
                     password,
                 } => {
-                    recovery::remove_for_doc(doc_uid);
+                    recovery::retire(self.app.recovery_worker.as_ref(), doc_uid);
+                    self.app.recovery_inflight_gen.remove(&doc_uid);
+                    self.app.recovery_saved_gen.remove(&doc_uid);
                     if self.doc_uid == doc_uid {
                         if let Some(pw) = password {
                             self.detach_session_for_navigation();
@@ -3850,7 +3852,9 @@ impl SheetApp {
                     book,
                     pre_restore_snap_id: _,
                 } => {
-                    recovery::remove_for_doc(doc_uid);
+                    recovery::retire(self.app.recovery_worker.as_ref(), doc_uid);
+                    self.app.recovery_inflight_gen.remove(&doc_uid);
+                    self.app.recovery_saved_gen.remove(&doc_uid);
                     if self.doc_uid == doc_uid {
                         let banner = NoticeBanner {
                             level: NoticeLevel::Info,

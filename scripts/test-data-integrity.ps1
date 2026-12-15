@@ -413,7 +413,9 @@ try {
         "undo::array_edit_tests::cow_batch_ingest_general_deltas_preserves_duplicate_coord_content_style_dynamic_and_spill",
         "formula::calc_sheet_tests::dynamic_vs_dynamic_spill_collision_propagates_to_downstream_readers_and_unblocks",
         "formula::extra::regex::tests::multi_match_and_global_substitute_enforce_cumulative_redos_budget_without_hurting_jit",
-        "sync::tests::gen7_compact_encoding_never_emits_v8_overlay_tag_0x0a")
+        "sync::tests::gen7_compact_encoding_never_emits_v8_overlay_tag_0x0a",
+        "backup::recovery_wal::tests::encode_wal_frame_rejects_non_finite_style_instead_of_writing_empty_json",
+        "backup::recovery_wal::tests::append_wal_frame_truncates_partial_write_so_subsequent_frames_remain_replayable")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "sheet_cow_axis_styles") @(
         "workbook_clone_shares_arc_ptrs_for_last_meta_levels_threads_and_axis_styles",
         "row_styles_500k_structural_insert_delete_and_permute_accuracy",
@@ -1411,13 +1413,21 @@ try {
         "validation::tests::local_validation_ignores_unrelated_sheet_edits_and_uses_lightweight_snapshot",
         "pivot_ui::slicer_ui::tests::timeline_slicer_caches_buckets_and_virtualizes_horizontal_tiles",
         "recent::tests::same_path_pure_memory_normalization_handles_case_slashes_and_verbatim_prefixes",
-        "recent::tests::prune_missing_manual_does_not_hold_io_lock_during_probe_and_async_updates_app")
+        "recent::tests::prune_missing_manual_does_not_hold_io_lock_during_probe_and_async_updates_app",
+        "recovery::tests::wal_append_failure_evicts_journal_and_next_tick_writes_replayable_full_snapshot",
+        "recovery::tests::backup_center_retire_orders_behind_inflight_save_and_clears_journal_with_sync_fallback",
+        "recent::tests::thumbnail_worker_never_resubmits_decoded_items_waiting_in_ready_queue",
+        "collab_session::tests::guest_waiting_for_welcome_does_not_busy_spin_active_or_parked_outbox_repaint",
+        "grid_render_cache::tests::chart_shapes_quantizes_rkey_so_scroll_float_jitter_never_thrashes_cache",
+        "chart_view::tests::plot_layers_cache_invalidates_when_dark_canvas_toggles_in_dark_theme",
+        "clipboard::sparse::tests::background_paste_cancels_cleanly_when_user_enters_cell_edit_mode")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",
         "image::cleartype_image_tests::cleartype_font_image_uses_3b_subpixel_only_and_zero_copy_clone_with_cow",
         "image::cleartype_image_tests::cleartype_and_grayscale_write_srgba_rows_match_srgba_pixels_byte_for_byte",
         "image::cleartype_image_tests::cleartype_font_image_index_reads_luma_without_allocating_pixels",
+        "image::cleartype_image_tests::cleartype_font_image_index_mut_demotes_cleanly_for_gpu_uploads_without_dual_buffer_bloat",
         "texture_atlas::atlas_limits_and_growth_tests::fonts_clamps_atlas_width_to_4096_and_decouples_max_height_up_to_8192",
         "texture_atlas::atlas_limits_and_growth_tests::atlas_height_doubles_until_1024_then_steps_by_512_capped_at_max_height",
         "texture_atlas::atlas_limits_and_growth_tests::cleartype_atlas_take_delta_is_zero_copy_on_growth_and_mutates_in_place_after_drop",

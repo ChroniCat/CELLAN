@@ -244,6 +244,10 @@ impl SheetApp {
         // Consume queued coordinate changes before validating the saved anchor.
         let paste = self.clipboard.bg_paste.take().unwrap();
         if self.net.is_some() { self.poll_net(); }
+        if self.editing.is_some() {
+            self.status = "正在编辑单元格，已取消后台粘贴".into();
+            return;
+        }
         let valid = !self.workspace.show_start
             && paste.gate.matches_sheet(self.doc_uid, &self.wb) == Some(self.sheet_idx)
             && self.sheet_idx == paste.target.sheet
@@ -1929,5 +1933,66 @@ mod tests {
         assert!(too_many_bytes.is_err());
         let too_many_cells = SheetApp::parse_tsv_checked("1\t2\t3\n4\t5\t6\n", 1024, 4);
         assert!(too_many_cells.is_err());
+    }
+
+    #[test]
+    fn background_paste_cancels_cleanly_when_user_enters_cell_edit_mode() {
+        let _env = TestEnv::new("bg-paste-active-editor-guard");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+
+        // 1. XMLSS background paste arrives while user is actively editing another cell:
+        //    must discard cleanly without mutating cells, `sel`/`sel_end`, `undo`, or `editing`.
+        app.sel = (1, 1);
+        app.sel_end = (1, 1);
+        let xmlss_tx = app.begin_background_paste(false);
+        app.sel = (3, 2);
+        app.sel_end = (3, 2);
+        app.begin_edit(Some("typing-in-progress".into()));
+        assert!(app.editing.is_some());
+        let history_before = app.undo.depth();
+
+        xmlss_tx.send(parsed_cell()).unwrap();
+        app.poll_background_paste();
+        assert!(app.clipboard.bg_paste.is_none());
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(3, 2), Value::Empty);
+        assert_eq!(app.sel, (3, 2));
+        assert_eq!(app.sel_end, (3, 2));
+        assert_eq!(app.undo.depth(), history_before);
+        assert_eq!(
+            app.editing.as_ref().map(|e| e.buf.as_str()),
+            Some("typing-in-progress"),
+            "active cell editor buffer must remain intact"
+        );
+        assert!(app.status.contains("已取消后台粘贴"), "{}", app.status);
+
+        // 2. Async external TSV payload also cancels cleanly underneath active editor.
+        app.editing = None;
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        let tsv_tx = app.begin_background_paste_payload(false, None);
+        app.sel = (2, 4);
+        app.sel_end = (2, 4);
+        app.begin_edit(Some("=SUM(A1:A3".into()));
+        tsv_tx
+            .send(Ok(BackgroundPastePayload::Tsv(vec![vec![(
+                Cell {
+                    value: Value::Number(999.0),
+                    formula: None,
+                },
+                0,
+            )]])))
+            .unwrap();
+        app.poll_background_paste();
+        assert!(app.clipboard.bg_paste.is_none());
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.sel, (2, 4));
+        assert_eq!(app.sel_end, (2, 4));
+        assert_eq!(app.undo.depth(), history_before);
+        assert_eq!(
+            app.editing.as_ref().map(|e| e.buf.as_str()),
+            Some("=SUM(A1:A3")
+        );
+        assert!(app.status.contains("已取消后台粘贴"), "{}", app.status);
     }
 }

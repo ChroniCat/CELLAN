@@ -90,6 +90,7 @@ fn draw_home_page(
         ctx.home_thumbs,
         recent::THUMB_UPLOAD_BUDGET_PER_FRAME,
     );
+    crate::app_state::prune_home_thumbs(ctx.home_thumbs, ctx.recent_entries);
     let p = ui.painter().clone();
     let pal = theme::palette();
     let mica_active = crate::wps_chrome::title_bar_mica_active_opt(ui.ctx())
@@ -2438,5 +2439,24 @@ mod tests {
             .and_then(|v| v.as_ref())
             .expect("后台解码完成后首页应显示 160x120 缩略图纹理");
         assert_eq!(tex.size(), [160, 120]);
+
+        // 当某个最近文件从 recent_entries 轮出或被移除后，home_thumbs 必须立即释放其 GPU 纹理。
+        let stale_path = env.path("rotated_out.xlsx");
+        let stale_tex = probe.ctx.load_texture(
+            "home-thumb:stale",
+            egui::ColorImage::new([4, 4], egui::Color32::RED),
+            egui::TextureOptions::LINEAR,
+        );
+        probe.thumbs.insert(stale_path.clone(), Some(stale_tex));
+        assert!(probe.thumbs.contains_key(&stale_path));
+        let _ = probe.frame(Vec::new());
+        assert!(
+            !probe.thumbs.contains_key(&stale_path),
+            "已轮出 recent_entries 的路径必须从 home_thumbs 清理以释放 GPU 纹理"
+        );
+        assert!(
+            probe.thumbs.contains_key(&xlsx_path),
+            "仍在 recent_entries 中的条目缩略图应保留"
+        );
     }
 }

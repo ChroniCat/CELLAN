@@ -923,6 +923,7 @@ struct PlotLayersKey {
     size_q: (i32, i32),
     date_sys: DateSystem,
     app_theme: u8,
+    dark_canvas: bool,
     is_en: bool,
     fonts_gen: u64,
     ppp_q: u32,
@@ -6892,6 +6893,7 @@ fn transform_layer_shape(
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_or_build_plot_layers(
     painter: &egui::Painter,
     layout: &ChartLayout,
@@ -6899,6 +6901,7 @@ fn get_or_build_plot_layers(
     th: &ChartThemeSpec,
     sys: DateSystem,
     content_hash: u64,
+    dark_canvas: bool,
 ) -> std::sync::Arc<CachedPlotLayers> {
     let key = PlotLayersKey {
         chart_uid: chart.uid.raw(),
@@ -6906,6 +6909,7 @@ fn get_or_build_plot_layers(
         size_q: quantize_size(layout.card.size()),
         date_sys: sys,
         app_theme: crate::theme::current_theme() as u8,
+        dark_canvas,
         is_en: crate::i18n::is_en(),
         fonts_gen: crate::system_fonts::generation(),
         ppp_q: (painter.ctx().pixels_per_point() * 100.0).round() as u32,
@@ -7018,6 +7022,7 @@ fn get_or_build_plot_layers(
 
 /// 绘制交互式系列聚焦淡化层：柔和淡化非悬停系列、置顶突出聚焦系列，并同步强调对应图例项。
 /// 复用按 `(chart_uid, content_hash, size_q)` 缓存的逐系列图元，悬停与淡出动画全程零重算、零 `vec![0.0; n]` 分配。
+#[allow(clippy::too_many_arguments)]
 fn paint_focused_plot_overlay(
     painter: &egui::Painter,
     layout: &ChartLayout,
@@ -7025,6 +7030,7 @@ fn paint_focused_plot_overlay(
     th: &ChartThemeSpec,
     sys: DateSystem,
     content_hash: u64,
+    dark_canvas: bool,
     focus: SeriesFocus,
 ) {
     // 1. 图例同步聚焦/淡化
@@ -7078,7 +7084,7 @@ fn paint_focused_plot_overlay(
         }
     }
 
-    let layers = get_or_build_plot_layers(painter, layout, chart, th, sys, content_hash);
+    let layers = get_or_build_plot_layers(painter, layout, chart, th, sys, content_hash, dark_canvas);
     let delta = layout.card.min.to_vec2();
     let dim = focus.dim_factor();
     let trans_focus_only = chart.style.transparent_bg;
@@ -7378,6 +7384,7 @@ fn paint_chart_overlay_local(
                 &th,
                 sys,
                 content_hash,
+                dark_canvas,
                 SeriesFocus { target, t: focus_t },
             );
         }
@@ -9077,6 +9084,7 @@ mod tests {
             let h0 = chart.content_hash();
 
             let c0 = read_counters();
+            let dark_canvas = crate::theme::palette().is_dark_canvas();
             paint_focused_plot_overlay(
                 &painter,
                 &layout,
@@ -9084,6 +9092,7 @@ mod tests {
                 &th,
                 DateSystem::D1900,
                 h0,
+                dark_canvas,
                 SeriesFocus {
                     target: HoverFocusTarget::Series(0),
                     t: 1.0,
@@ -9106,6 +9115,7 @@ mod tests {
                     &th,
                     DateSystem::D1900,
                     h0,
+                    dark_canvas,
                     SeriesFocus { target, t },
                 );
             }
@@ -9126,6 +9136,7 @@ mod tests {
                 &th,
                 DateSystem::D1900,
                 h1,
+                dark_canvas,
                 SeriesFocus {
                     target: HoverFocusTarget::Series(1),
                     t: 1.0,
@@ -9657,13 +9668,13 @@ mod tests {
                 target: HoverFocusTarget::PieSlice(1),
                 t: 1.0,
             };
-            paint_focused_plot_overlay(&painter, &layout, &chart, &th, DateSystem::D1900, h, focus);
+            paint_focused_plot_overlay(&painter, &layout, &chart, &th, DateSystem::D1900, h, false, focus);
             let ptr1 = FOCUSED_OVERLAY_CACHE.with(|cell| {
                 cell.borrow()
                     .as_ref()
                     .map(|e| std::sync::Arc::as_ptr(&e.shapes) as *const egui::Shape as usize)
             });
-            paint_focused_plot_overlay(&painter, &layout, &chart, &th, DateSystem::D1900, h, focus);
+            paint_focused_plot_overlay(&painter, &layout, &chart, &th, DateSystem::D1900, h, false, focus);
             let ptr2 = FOCUSED_OVERLAY_CACHE.with(|cell| {
                 cell.borrow()
                     .as_ref()
@@ -9676,7 +9687,7 @@ mod tests {
                 target: HoverFocusTarget::PieSlice(0),
                 t: 1.0,
             };
-            paint_focused_plot_overlay(&painter, &layout, &chart, &th, DateSystem::D1900, h, focus2);
+            paint_focused_plot_overlay(&painter, &layout, &chart, &th, DateSystem::D1900, h, false, focus2);
             let ptr3 = FOCUSED_OVERLAY_CACHE.with(|cell| {
                 cell.borrow()
                     .as_ref()
@@ -9684,5 +9695,155 @@ mod tests {
             });
             assert!(ptr3.is_some() && ptr3 != ptr2, "changing focused target must update overlay cache");
         });
+    }
+
+    #[test]
+    fn plot_layers_cache_invalidates_when_dark_canvas_toggles_in_dark_theme() {
+        let _env = crate::test_env::TestEnv::new("chart-plot-layers-dark-canvas");
+        let prev_theme = crate::theme::current_theme();
+        crate::theme::set_current_theme(crate::theme::AppTheme::Dark);
+
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 260.0));
+        let mut chart = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            kind: ChartKind::Column,
+            title: "Transparent Dark Paper".into(),
+            series: vec![
+                Series {
+                    name: "Alpha".into(),
+                    cats: vec!["Q1".into(), "Q2".into()],
+                    vals: vec![120.0, 160.0],
+                    ..Default::default()
+                },
+                Series {
+                    name: "Beta".into(),
+                    cats: vec!["Q1".into(), "Q2".into()],
+                    vals: vec![90.0, 110.0],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        chart.style.transparent_bg = true;
+        chart.show_labels = true;
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("plot_layers_dark_canvas_test"),
+            ));
+            let h = chart.content_hash();
+            let focus = SeriesFocus {
+                target: HoverFocusTarget::Series(0),
+                t: 1.0,
+            };
+
+            let layout_dark = compute_chart_layout_in_hashed(
+                Some(&painter),
+                rect,
+                &chart,
+                DateSystem::D1900,
+                h,
+                true,
+            );
+            let th_dark = effective_chart_theme_on(&chart, true);
+            let layout_paper = compute_chart_layout_in_hashed(
+                Some(&painter),
+                rect,
+                &chart,
+                DateSystem::D1900,
+                h,
+                false,
+            );
+            let th_paper = effective_chart_theme_on(&chart, false);
+            assert_ne!(
+                th_dark.text_fg, th_paper.text_fg,
+                "precondition: toggling paper_canvas_in_dark must change transparent chart text colors"
+            );
+
+            let c0 = read_counters();
+            let layers_dark = get_or_build_plot_layers(
+                &painter,
+                &layout_dark,
+                &chart,
+                &th_dark,
+                DateSystem::D1900,
+                h,
+                true,
+            );
+            let c1 = read_counters();
+            assert_eq!(c1.plot_layer_builds, c0.plot_layer_builds + 1);
+
+            // Same `dark_canvas = true` hits PLOT_LAYERS_CACHE.
+            let layers_dark2 = get_or_build_plot_layers(
+                &painter,
+                &layout_dark,
+                &chart,
+                &th_dark,
+                DateSystem::D1900,
+                h,
+                true,
+            );
+            assert!(std::sync::Arc::ptr_eq(&layers_dark, &layers_dark2));
+            assert_eq!(read_counters().plot_layer_builds, c1.plot_layer_builds);
+
+            // Toggling `paper_canvas_in_dark` (`dark_canvas: true -> false`) while `AppTheme::Dark`
+            // stays unchanged must invalidate PLOT_LAYERS_CACHE and rebuild with paper colors.
+            let layers_paper = get_or_build_plot_layers(
+                &painter,
+                &layout_paper,
+                &chart,
+                &th_paper,
+                DateSystem::D1900,
+                h,
+                false,
+            );
+            let c2 = read_counters();
+            assert_eq!(
+                c2.plot_layer_builds,
+                c1.plot_layer_builds + 1,
+                "toggling dark_canvas in Dark theme must invalidate PlotLayersKey"
+            );
+            assert!(!std::sync::Arc::ptr_eq(&layers_dark, &layers_paper));
+
+            // Focused overlay must also switch to the rebuilt paper-canvas layers.
+            paint_focused_plot_overlay(
+                &painter,
+                &layout_dark,
+                &chart,
+                &th_dark,
+                DateSystem::D1900,
+                h,
+                true,
+                focus,
+            );
+            let overlay_dark_ptr = FOCUSED_OVERLAY_CACHE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|e| std::sync::Arc::as_ptr(&e.shapes) as *const egui::Shape as usize)
+            });
+            paint_focused_plot_overlay(
+                &painter,
+                &layout_paper,
+                &chart,
+                &th_paper,
+                DateSystem::D1900,
+                h,
+                false,
+                focus,
+            );
+            let overlay_paper_ptr = FOCUSED_OVERLAY_CACHE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|e| std::sync::Arc::as_ptr(&e.shapes) as *const egui::Shape as usize)
+            });
+            assert_ne!(
+                overlay_dark_ptr, overlay_paper_ptr,
+                "focused overlay must rebuild when dark_canvas changes"
+            );
+        });
+
+        crate::theme::set_current_theme(prev_theme);
     }
 }

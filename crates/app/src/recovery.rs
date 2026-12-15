@@ -32,6 +32,41 @@ pub(crate) static RECOVERY_FULL_SNAPSHOT_WRITES: std::sync::atomic::AtomicUsize 
 #[cfg(test)]
 pub(crate) static RECOVERY_WAL_FRAME_WRITES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    static INJECT_NEXT_WAL_APPEND_PARTIAL_ERR: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn append_wal_frame_checked(wal: &Path, frame: &[u8], fresh: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    if INJECT_NEXT_WAL_APPEND_PARTIAL_ERR.with(|f| f.replace(false)) {
+        // Simulate the worst-case mid-write failure where partial corrupt bytes remain on disk.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true);
+        if fresh {
+            opts.truncate(true);
+        } else {
+            opts.append(true);
+        }
+        if let Ok(mut file) = opts.open(wal) {
+            let half = (frame.len() / 2).max(1);
+            let _ = file.write_all(&frame[..half]);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "injected mid-write WAL append failure",
+        ));
+    }
+    recovery_wal::append_wal_frame(wal, frame, fresh)
+}
+
+#[cfg(not(test))]
+#[inline]
+fn append_wal_frame_checked(wal: &Path, frame: &[u8], fresh: bool) -> std::io::Result<()> {
+    recovery_wal::append_wal_frame(wal, frame, fresh)
+}
 
 fn note_written_recovery_doc(dir: PathBuf, pid: u32, doc_uid: u64) {
     if pid != std::process::id() {
@@ -445,23 +480,34 @@ fn write_recovery_checkpoint_owned(
                 return Ok(());
             }
             DeltaOutcome::Delta(ops) => {
-                let frame = recovery_wal::encode_wal_frame(
+                if let Some(frame) = recovery_wal::encode_wal_frame(
                     state.wal_epoch,
                     entry.saved_unix_secs,
                     state.base_sha256,
                     &ops,
-                );
-                if state.wal_bytes.saturating_add(frame.len() as u64) <= MAX_WAL_BYTES {
+                ) && state.wal_bytes.saturating_add(frame.len() as u64) <= MAX_WAL_BYTES
+                {
                     let fresh = state.wal_frames == 0;
-                    recovery_wal::append_wal_frame(&wal, &frame, fresh)?;
-                    #[cfg(test)]
-                    RECOVERY_WAL_FRAME_WRITES.fetch_add(1, Ordering::Relaxed);
-                    *seq_counter = seq_counter.wrapping_add(1);
-                    state.baseline = wb;
-                    state.wal_frames += 1;
-                    state.wal_bytes = state.wal_bytes.saturating_add(frame.len() as u64);
-                    state.last_used_seq = *seq_counter;
-                    return Ok(());
+                    match append_wal_frame_checked(&wal, &frame, fresh) {
+                        Ok(()) => {
+                            #[cfg(test)]
+                            RECOVERY_WAL_FRAME_WRITES.fetch_add(1, Ordering::Relaxed);
+                            *seq_counter = seq_counter.wrapping_add(1);
+                            state.baseline = wb;
+                            state.wal_frames += 1;
+                            state.wal_bytes = state.wal_bytes.saturating_add(frame.len() as u64);
+                            state.last_used_seq = *seq_counter;
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            // Evict the journal state and remove the potentially corrupted `.wal`
+                            // so the next checkpoint writes a fresh full base snapshot instead of
+                            // appending behind corrupt tail bytes and silently dropping later ticks.
+                            journals.remove(&entry.token);
+                            let _ = std::fs::remove_file(&wal);
+                            return Err(err.into());
+                        }
+                    }
                 }
             }
             DeltaOutcome::FullSnapshot => {}
@@ -1482,5 +1528,174 @@ mod tests {
         };
         assert_eq!(leg_loaded.sheet(0).value(0, 0), Value::Text("legacy-ok".into()));
         remove_entry(&legacy_entry);
+    }
+
+    #[test]
+    fn wal_append_failure_evicts_journal_and_next_tick_writes_replayable_full_snapshot() {
+        let _env = TestEnv::new("recovery-wal-midwrite-eviction");
+        let mut journals: HashMap<String, DraftJournalState> = HashMap::new();
+        let mut seq_counter: u64 = 0;
+
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        let entry = build_entry(61_001, "midwrite.xlsx", None, false);
+
+        // Tick 1: base snapshot.
+        write_recovery_checkpoint_owned(&entry, wb.clone(), &mut journals, &mut seq_counter)
+            .unwrap();
+        assert!(journals.contains_key(&entry.token));
+        assert!(entry.snapshot_path().is_file());
+
+        // Tick 2: healthy WAL frame 1.
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+        write_recovery_checkpoint_owned(&entry, wb.clone(), &mut journals, &mut seq_counter)
+            .unwrap();
+        assert!(entry.wal_path().is_file());
+
+        // Tick 3: mid-write WAL append failure leaves partial tail before returning Err.
+        // Checkpoint must evict the journal AND remove the corrupted `.wal`.
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(30.0), formula: None });
+        INJECT_NEXT_WAL_APPEND_PARTIAL_ERR.with(|f| f.set(true));
+        let err = write_recovery_checkpoint_owned(
+            &entry,
+            wb.clone(),
+            &mut journals,
+            &mut seq_counter,
+        );
+        assert!(err.is_err(), "injected WAL append error must propagate");
+        assert!(
+            !journals.contains_key(&entry.token),
+            "failed WAL append must evict stale journal entry"
+        );
+        assert!(
+            !entry.wal_path().exists(),
+            "failed WAL append must remove potentially corrupted .wal file"
+        );
+
+        // Tick 4: subsequent checkpoint must write a fresh full base snapshot (not append behind
+        // corruption), followed by Tick 5 as a fresh WAL frame — all replayable with 0 data loss!
+        let full_before = RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed);
+        wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(40.0), formula: None });
+        write_recovery_checkpoint_owned(&entry, wb.clone(), &mut journals, &mut seq_counter)
+            .unwrap();
+        assert_eq!(
+            RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed),
+            full_before + 1,
+            "next tick after WAL append failure must write a fresh full base snapshot"
+        );
+        assert!(!entry.wal_path().exists());
+
+        wb.sheet_mut(0).set(2, 0, Cell { value: Value::Text("tick5-ok".into()), formula: None });
+        write_recovery_checkpoint_owned(&entry, wb.clone(), &mut journals, &mut seq_counter)
+            .unwrap();
+        assert!(entry.wal_path().is_file());
+
+        // Also verify non-finite CellStyle falls back to full snapshot instead of writing corrupt WAL.
+        let bad_sid = wb.styles.intern(sheetcore::style::CellStyle {
+            size: f32::NAN,
+            ..Default::default()
+        });
+        wb.sheet_mut(0).set_style(2, 0, bad_sid);
+        let full_before_nan = RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed);
+        write_recovery_checkpoint_owned(&entry, wb.clone(), &mut journals, &mut seq_counter)
+            .unwrap();
+        assert_eq!(
+            RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed),
+            full_before_nan + 1,
+            "non-finite CellStyle must fall back to full base snapshot"
+        );
+
+        let LoadRecoveryOutcome::Ready(replayed) =
+            load_recovery_workbook(&entry, None).unwrap()
+        else {
+            panic!("expected replayable recovery workbook");
+        };
+        assert_eq!(replayed.sheet(0).value(0, 0), Value::Number(30.0));
+        assert_eq!(replayed.sheet(0).value(1, 0), Value::Number(40.0));
+        assert_eq!(replayed.sheet(0).value(2, 0), Value::Text("tick5-ok".into()));
+        remove_entry(&entry);
+    }
+
+    #[test]
+    fn backup_center_retire_orders_behind_inflight_save_and_clears_journal_with_sync_fallback() {
+        use std::time::{Duration, Instant};
+
+        let _env = TestEnv::new("recovery-backup-retire-ordering");
+        let worker = RecoveryWorker::new(None);
+        let doc_uid = 61_002u64;
+        let entry = build_entry(doc_uid, "restore-race.xlsx", None, false);
+
+        // Seed a non-trivial workbook so the queued Save runs on the worker thread while the UI
+        // thread immediately issues `retire(Some(&worker), doc_uid)` (Backup Center restore path).
+        let mut stale_wb = Workbook::new_blank();
+        for r in 0..400u32 {
+            stale_wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(r as f64),
+                    formula: None,
+                },
+            );
+        }
+        assert!(worker.enqueue_save(entry.clone(), stale_wb, 1));
+        // Immediately retire on the UI thread BEFORE the worker finishes Save.
+        retire(Some(&worker), doc_uid);
+
+        // Wait for the in-flight Save result, then enqueue a sentinel save for a sibling doc so
+        // receiving the sibling's completion proves our FIFO Remove command has already executed!
+        let sibling_entry = build_entry(61_003, "sentinel.xlsx", None, false);
+        assert!(worker.enqueue_save(sibling_entry.clone(), Workbook::new_blank(), 1));
+
+        let dl = Instant::now() + Duration::from_secs(15);
+        let mut saw_target = false;
+        let mut saw_sibling = false;
+        while !(saw_target && saw_sibling) {
+            for r in worker.poll_results() {
+                if r.doc_uid == doc_uid {
+                    saw_target = true;
+                } else if r.doc_uid == 61_003 {
+                    saw_sibling = true;
+                }
+            }
+            assert!(Instant::now() < dl, "worker queue timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // In-flight Save MUST NOT have resurrected the retired draft on disk!
+        assert!(
+            !entry.snapshot_path().exists()
+                && !entry.wal_path().exists()
+                && !entry.meta_path().exists(),
+            "retire(Some(worker)) must execute strictly after in-flight Save without resurrecting stale draft"
+        );
+
+        // Next save on the restored doc_uid must write a fresh full base snapshot (journal cleared).
+        let mut restored_wb = Workbook::new_blank();
+        restored_wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("restored".into()), formula: None });
+        let full_before = RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed);
+        assert!(worker.enqueue_save(entry.clone(), restored_wb, 2));
+        let dl2 = Instant::now() + Duration::from_secs(15);
+        while !worker.poll_results().iter().any(|r| r.doc_uid == doc_uid) {
+            assert!(Instant::now() < dl2, "post-restore save timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            RECOVERY_FULL_SNAPSHOT_WRITES.load(Ordering::Relaxed),
+            full_before + 1,
+            "retire must evict worker journal so post-restore save writes a fresh full base snapshot"
+        );
+        assert!(entry.snapshot_path().is_file());
+
+        // Sync fallback when `recovery_worker` is `None` still deletes the draft cleanly.
+        drop(worker);
+        retire(None, doc_uid);
+        assert!(
+            !entry.snapshot_path().exists()
+                && !entry.wal_path().exists()
+                && !entry.meta_path().exists(),
+            "retire(None) fallback must delete the draft synchronously"
+        );
+        retire(None, 61_003);
     }
 }

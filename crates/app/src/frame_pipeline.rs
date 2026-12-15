@@ -2272,10 +2272,8 @@ pub(crate) fn update_phase2_floating_dialogs_and_popups(
     host.run_phase2_chart_and_find_scan(ctx);
     let has_pending_outbox = {
         let r = host.ctx();
-        let active_pending = !r.doc.collab.outbox.is_empty()
-            && r.net
-                .as_ref()
-                .is_some_and(|n| n.is_live() && !r.doc.collab.room_lost);
+        let active_pending =
+            crate::collab_session::has_drainable_pending_outbox(r.net.as_ref(), &r.doc.collab);
         active_pending
             || r.workspace.tabs.iter().any(|tab| {
                 matches!(
