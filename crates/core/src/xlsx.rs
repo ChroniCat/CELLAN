@@ -541,8 +541,11 @@ pub fn load_diag_with_control(
     }
     // Single-open OOXML fast path: open + mmap `path` once, inspect ZIP signatures using the
     // same in-memory `ZipArchive`, and pass it straight into `load_rust_inner` with zero
-    // redundant `File::open + ZipArchive::new` calls.
-    if let Some(ab) = sheets::ArchiveBytes::try_open_ooxml(path)?.map(std::sync::Arc::new) {
+    // redundant `File::open + ZipArchive::new` calls. Skip `.xls` here so pseudo-`.xls` files
+    // always go through `load_document_contents` -> `xls_pseudo`.
+    if crate::office_compat::format(path) != Some(56)
+        && let Some(ab) = sheets::ArchiveBytes::try_open_ooxml(path)?.map(std::sync::Arc::new)
+    {
         let (mut shared_zip, package_stamp) = sheets::open_bytes_stamped(ab.as_slice(), true)?;
         let is_signed = ab.as_slice().starts_with(b"PK\x03\x04")
             && crate::document_sign::signed_opc(&mut shared_zip)?;
@@ -12852,6 +12855,28 @@ mod tests {
         assert_eq!(reopened.sheets[0].charts.len(), 1);
         assert_eq!(reopened.sheets[1].pictures.len(), 1);
         assert_eq!(reopened.sources.len(), 1);
+    }
+
+    #[test]
+    fn pseudo_xls_starting_with_pk_opens_without_zip_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pk_export.xls");
+        std::fs::write(&path, "PK_ID\tVal\n1\t2\n").unwrap();
+
+        assert!(
+            sheets::ArchiveBytes::try_open_ooxml(&path).unwrap().is_none(),
+            "text pseudo-.xls starting with PK must not match 4-byte ZIP magic"
+        );
+        let (wb, diag) = load_diag(&path).unwrap();
+        assert!(
+            diag.problems.iter().any(|p| p.what.contains("伪 XLS")),
+            "expected pseudo-XLS import diagnostic, got: {:?}",
+            diag.problems
+        );
+        assert_eq!(wb.sheets[0].value(0, 0).display(), "PK_ID");
+        assert_eq!(wb.sheets[0].value(0, 1).display(), "Val");
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(1.0));
+        assert_eq!(wb.sheets[0].value(1, 1), Value::Number(2.0));
     }
 }
 

@@ -149,15 +149,19 @@ impl<'a> ArchiveBytes<'a> {
         Ok(ArchiveBytes::Owned(std::fs::read(path)?))
     }
 
-    /// Open `path` once, inspect its 2-byte `PK` magic, and map the same file handle read-only.
-    /// Returns `Ok(None)` if the file cannot be opened or does not start with `PK`.
+    /// Open `path` once, inspect its 4-byte ZIP magic (`PK\x03\x04` / `PK\x05\x06` /
+    /// `PK\x07\x08`), and map the same file handle read-only. Returns `Ok(None)` if the
+    /// file cannot be opened or does not begin with a ZIP signature (so text/TSV pseudo-`.xls`
+    /// files like `PK_ID\tVal` are never mistaken for OOXML packages).
     pub(crate) fn try_open_ooxml(path: &Path) -> Result<Option<ArchiveBytes<'static>>> {
         use std::io::SeekFrom;
         let Ok(mut file) = File::open(path) else {
             return Ok(None);
         };
-        let mut head = [0u8; 2];
-        if file.read_exact(&mut head).is_err() || &head != b"PK" {
+        let mut head = [0u8; 4];
+        if file.read_exact(&mut head).is_err()
+            || !matches!(&head, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+        {
             return Ok(None);
         }
         #[cfg(windows)]

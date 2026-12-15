@@ -217,17 +217,11 @@ fn resolve_deferred_digest(path: &Path, expected_snap: &DeferredFileSnapshot) ->
 fn known_workbook_digest_nonblocking(
     wb: &Workbook,
     path: &Path,
-) -> (Option<[u8; 32]>, Option<std::sync::Arc<crate::model::BasePackage>>) {
+) -> Option<crate::model::NonblockingDigest> {
     if let Some(source) = wb.package_revision.snapshot(Some(path)) {
-        if let Some(digest) = source.try_expected_digest() {
-            return (Some(digest), None);
-        }
-        if source.preserved.is_pending() {
-            return (None, Some(std::sync::Arc::clone(&source.preserved)));
-        }
+        return Some(source.try_expected_or_pending());
     }
-    let other = wb
-        .path
+    wb.path
         .as_deref()
         .filter(|source| super::same_file(source, path))
         .and_then(|_| {
@@ -235,8 +229,8 @@ fn known_workbook_digest_nonblocking(
                 .or(wb.biff8_source)
                 .or(wb.xlsb_source)
                 .or_else(|| wb.office_source.as_ref().map(|source| source.original_digest))
-        });
-    (other, None)
+        })
+        .map(crate::model::NonblockingDigest::Ready)
 }
 
 fn known_workbook_digest(wb: &Workbook, path: &Path) -> Option<[u8; 32]> {
@@ -336,19 +330,19 @@ impl SaveTarget {
     /// SHA-256 off the UI thread.
     pub fn prepare_deferred(wb: &Workbook, path: &Path) -> Result<Self> {
         match known_workbook_digest_nonblocking(wb, path) {
-            (Some(digest), _) => Ok(Self {
+            Some(crate::model::NonblockingDigest::Ready(digest)) => Ok(Self {
                 path: path.to_owned(),
                 expected: Some(digest),
                 deferred: None,
                 pending_base: None,
             }),
-            (None, Some(base)) => Ok(Self {
+            Some(crate::model::NonblockingDigest::Pending(base)) => Ok(Self {
                 path: path.to_owned(),
                 expected: None,
                 deferred: None,
                 pending_base: Some(base),
             }),
-            (None, None) => Self::capture_deferred(path),
+            None => Self::capture_deferred(path),
         }
     }
 
@@ -642,5 +636,74 @@ mod tests {
             "missing target created concurrently must fail noclobber, got: {err:#}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"raced-creator");
+    }
+
+    #[test]
+    fn prepare_deferred_never_falls_back_to_disk_when_async_retain_finishes_or_lacks_digest() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case A: completed async retain with missing digest (`done == true && digest == None`)
+        // must never fall through to `capture_deferred(path)` and silently adopt external disk edits.
+        let fail_closed_path = dir.path().join("fail-closed.xlsx");
+        std::fs::write(&fail_closed_path, b"external-writer-modified").unwrap();
+        let (base, blocker) = crate::model::BasePackage::retained_temp_blocked_for_test(
+            dir.path().join("unused-temp.xlsx"),
+        );
+        blocker.finish(false);
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(fail_closed_path.clone());
+        wb.package_revision.set(Some(crate::model::PackageSource::new_async(
+            fail_closed_path.clone(),
+            true,
+            base,
+        )));
+
+        let target = SaveTarget::prepare_deferred(&wb, &fail_closed_path).unwrap();
+        assert!(
+            !target.is_deferred(),
+            "known PackageSource must never fall back to capture_deferred(path)"
+        );
+        assert!(target.has_pending_base());
+        assert!(target.exists_at_selection());
+        assert!(
+            target.clone().resolve().is_err(),
+            "missing async retain digest must fail closed instead of accepting current disk bytes"
+        );
+        let export_err = target
+            .write_export(|tmp| {
+                std::fs::write(tmp, b"should-not-overwrite")?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            export_err.to_string().contains("摘要不可用"),
+            "commit/write_export must fail closed, got: {export_err:#}"
+        );
+        assert_eq!(std::fs::read(&fail_closed_path).unwrap(), b"external-writer-modified");
+
+        // Case B: single-lock atomic handoff across concurrent async retain completion.
+        let race_path = dir.path().join("race-open.xlsx");
+        let mut orig = Workbook::new_blank();
+        orig.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        crate::xlsx::save(&race_path, &orig).unwrap();
+        let opened_digest = SaveTarget::capture(&race_path).unwrap().expected_digest().unwrap();
+
+        let gate = crate::model::OpenRetainPauseGate::new();
+        crate::model::install_open_retain_pause_for_test(&race_path, std::sync::Arc::clone(&gate));
+        let loaded = crate::xlsx::load(&race_path).unwrap();
+        assert!(gate.wait_entered(std::time::Duration::from_secs(5)));
+
+        let gate_rel = std::sync::Arc::clone(&gate);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            gate_rel.release();
+        });
+        for _ in 0..200 {
+            let t = SaveTarget::prepare_deferred(&loaded, &race_path).unwrap();
+            assert!(!t.is_deferred(), "must never race into deferred disk capture");
+            assert!(t.exists_at_selection());
+            assert_eq!(t.resolve().unwrap().expected_digest(), Some(opened_digest));
+        }
+        releaser.join().unwrap();
     }
 }

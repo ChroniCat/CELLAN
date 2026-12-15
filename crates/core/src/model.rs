@@ -3472,6 +3472,7 @@ impl BasePackage {
         (pkg, BlockedRetainWrite { signal })
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_pending(&self) -> bool {
         self.pending_write
@@ -3572,6 +3573,14 @@ fn same_path_lexically(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Non-blocking snapshot of a `PackageSource`'s expected digest, inspected under a single lock
+/// so an async retain finishing concurrently can never race into a disk fallback capture.
+#[derive(Clone, Debug)]
+pub(crate) enum NonblockingDigest {
+    Ready([u8; 32]),
+    Pending(std::sync::Arc<BasePackage>),
+}
+
 impl PackageSource {
     pub(crate) fn new(
         path: PathBuf,
@@ -3612,12 +3621,26 @@ impl PackageSource {
         self.digest.or_else(|| self.preserved.wait_digest())
     }
 
+    /// Atomically inspect the expected digest or return the in-flight `BasePackage` under a
+    /// single lock. Never signals "unknown" when a `PackageSource` exists for the path: if
+    /// `done && digest.is_none()`, returns `Pending` so `SaveTarget::resolve`/`commit` fail closed.
     #[inline]
-    pub(crate) fn try_expected_digest(&self) -> Option<[u8; 32]> {
-        self.delegated
-            .as_ref()
-            .map(|d| d.digest)
-            .or_else(|| self.try_digest())
+    pub(crate) fn try_expected_or_pending(&self) -> NonblockingDigest {
+        if let Some(d) = &self.delegated {
+            return NonblockingDigest::Ready(d.digest);
+        }
+        if let Some(d) = self.digest {
+            return NonblockingDigest::Ready(d);
+        }
+        if let Some(signal) = self.preserved.pending_write.as_ref() {
+            let guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.done
+                && let Some(d) = guard.digest
+            {
+                return NonblockingDigest::Ready(d);
+            }
+        }
+        NonblockingDigest::Pending(std::sync::Arc::clone(&self.preserved))
     }
 
     #[inline]
