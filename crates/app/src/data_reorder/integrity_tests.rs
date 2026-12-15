@@ -314,3 +314,224 @@ fn room_dedup_and_sort_move_invoice_link_and_reject_the_entire_conflicting_undo(
         );
     }
 }
+
+#[test]
+fn async_dedup_uses_prepared_cow_batch_with_undo_redo_styles_formulas_and_concurrent_edit() {
+    let env = TestEnv::new("async-dedup-cow-batch");
+    let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    app.wb.path = Some(env.path("dedup_cow.xlsx"));
+
+    let mut s_a = sheetcore::style::CellStyle::default();
+    s_a.bold = true;
+    let sid_a = app.wb.styles.intern(s_a);
+    let mut s_b = sheetcore::style::CellStyle::default();
+    s_b.italic = true;
+    let sid_b = app.wb.styles.intern(s_b);
+
+    // 7,000 rows x 4 cols = 28,000 > ASYNC_REORDER_CELLS (20,000)
+    let total_rows = 7_000u32;
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("Key".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("Seq".into()), formula: None });
+        sh.set(0, 2, Cell { value: Value::Text("Double".into()), formula: None });
+        sh.set(0, 3, Cell { value: Value::Text("Tag".into()), formula: None });
+        for r in 1..total_rows {
+            // Rows 1..=100 are distinct keys; rows 101..6999 repeat keys 0..100, except
+            // row 5000 introduces one new distinct key "K-NEW" that must move up to row 101!
+            let key = if r == 5_000 {
+                "K-NEW".to_string()
+            } else {
+                format!("K-{:03}", (r - 1) % 100)
+            };
+            sh.set(r, 0, Cell { value: Value::Text(key.into()), formula: None });
+            sh.set(r, 1, number(r as f64));
+            sh.set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number((r * 2) as f64),
+                    formula: Some(format!("=B{}*2", r + 1).into()),
+                },
+            );
+            sh.set(r, 3, number((r % 7) as f64));
+            sh.set_style(r, 0, if r == 5_000 { sid_b } else { sid_a });
+        }
+        // Dynamic formula declaration on the moved row 5000 and on a deleted duplicate row 200
+        sh.set_dynamic_formula_declaration(5_000, 2, true);
+        sh.set_dynamic_formula_declaration(200, 2, true);
+        sh.notes.insert(
+            sheetcore::CellRef::new(5_000, 0),
+            sheetcore::notes::Note {
+                r: 5_000,
+                c: 0,
+                text: "Kept note".into(),
+                author: "QA".into(),
+            },
+        );
+        sh.hyperlinks.insert(
+            (5_000, 1),
+            sheetcore::hyperlinks::Hyperlink {
+                target: "https://example.invalid/5000".into(),
+                external: true,
+                tooltip: "5000".into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    app.apply_dedup((0, 0, total_rows - 1, 3), true, &[0]);
+    assert!(app.tasks.reorder.is_some(), "28,000-cell dedup must run on async CowBatch worker");
+
+    // Concurrent edit outside dedup rect must survive rebase + take_reorder_changes.
+    app.wb.sheet_mut(0).set(total_rows + 5, 0, number(888.0));
+
+    let start = std::time::Instant::now();
+    while app.tasks.reorder.is_some() {
+        app.poll_reorder();
+        assert!(start.elapsed().as_secs() < 30, "status={}", app.status);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    assert!(app.status.contains("已删除了 6898 行重复"), "status={}", app.status);
+    assert_eq!(app.undo.depth(), (1, 0));
+    {
+        let sh = app.wb.sheet(0);
+        // Row 5000 moved up to row 101 (right after the 100 initial distinct keys at rows 1..=100)
+        assert_eq!(sh.value(101, 0), Value::Text("K-NEW".into()));
+        assert_eq!(sh.value(101, 1), Value::Number(5_000.0));
+        assert_eq!(sh.formula_of(101, 2), Some("=B102*2"));
+        assert_eq!(sh.style_of(101, 0), sid_b);
+        assert!(sh.is_declared_dynamic_formula(101, 2));
+        assert!(!sh.is_declared_dynamic_formula(200, 2));
+        assert!(!sh.is_declared_dynamic_formula(5_000, 2));
+        assert_eq!(sh.notes[&sheetcore::CellRef::new(101, 0)].text, "Kept note");
+        assert!(!sh.notes.contains_key(&sheetcore::CellRef::new(5_000, 0)));
+        assert_eq!(sh.hyperlinks[&(101, 1)].target, "https://example.invalid/5000");
+        assert!(!sh.hyperlinks.contains_key(&(5_000, 1)));
+        // Cleared tail cell is blank while retaining its existing style
+        assert_eq!(sh.value(102, 0), Value::Empty);
+        assert_eq!(sh.value(5_000, 0), Value::Empty);
+        assert_eq!(sh.style_of(5_000, 0), sid_b);
+        assert_eq!(sh.style_of(102, 0), sid_a);
+        // Concurrent outside edit survived
+        assert_eq!(sh.value(total_rows + 5, 0), Value::Number(888.0));
+    }
+    let rev = app.doc.audit.rev.last().expect("revision sample recorded");
+    assert_eq!(rev.cells.len(), sheetcore::revision::MAX_CELLS);
+
+    // Undo restores all rows, styles, declarations, notes, hyperlinks without touching outside edit.
+    assert!(app.apply_undo(false), "undo failed: {}", app.status);
+    {
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.value(101, 0), Value::Text("K-000".into()));
+        assert_eq!(sh.style_of(101, 0), sid_a);
+        assert_eq!(sh.value(5_000, 0), Value::Text("K-NEW".into()));
+        assert_eq!(sh.formula_of(5_000, 2), Some("=B5001*2"));
+        assert!(sh.is_declared_dynamic_formula(5_000, 2));
+        assert!(sh.is_declared_dynamic_formula(200, 2));
+        assert!(!sh.is_declared_dynamic_formula(101, 2));
+        assert_eq!(sh.notes[&sheetcore::CellRef::new(5_000, 0)].text, "Kept note");
+        assert_eq!(sh.hyperlinks[&(5_000, 1)].target, "https://example.invalid/5000");
+        assert_eq!(sh.value(total_rows + 5, 0), Value::Number(888.0));
+    }
+
+    // Redo re-applies cleanly.
+    assert!(app.apply_undo(true), "redo failed: {}", app.status);
+    assert_eq!(app.wb.sheet(0).value(101, 0), Value::Text("K-NEW".into()));
+    assert_eq!(app.wb.sheet(0).value(5_000, 0), Value::Empty);
+    assert!(app.wb.sheet(0).is_declared_dynamic_formula(101, 2));
+
+    // Drain any background recalc triggered by redo before verifying merged-cell rejection on async dedup.
+    let ctx = eframe::egui::Context::default();
+    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while (app.tasks.recalc_pending() || app.doc.calc.bg_recalc_rx.is_some())
+        && std::time::Instant::now() < drain_deadline
+    {
+        app.start_silent_recalc(&ctx);
+        app.poll_silent_recalc();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(!app.tasks.recalc_pending() && app.doc.calc.bg_recalc_rx.is_none());
+
+    // Merged cell inside async dedup rect must reject cleanly without changing data or undo.
+    let undo_before = app.undo.depth();
+    app.wb.sheet_mut(0).merges.push((1, 0, 2, 0));
+    app.apply_dedup((0, 0, total_rows - 1, 3), true, &[0]);
+    assert!(app.tasks.reorder.is_some());
+    let start = std::time::Instant::now();
+    while app.tasks.reorder.is_some() {
+        app.poll_reorder();
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(app.undo.depth(), undo_before);
+    assert!(app.status.contains("无法删除重复"), "status={}", app.status);
+}
+
+#[test]
+fn run_split_fast_rejects_oversized_and_allows_sparse_whole_column_and_applies_once() {
+    let _env = TestEnv::new("run-split-fast-fail-and-sparse");
+    let dlg = crate::DataDlg {
+        tab: 1,
+        delim: ",".into(),
+        quote: true,
+        detect_types: true,
+        ..Default::default()
+    };
+
+    // 1. 200,005 full rows in col A -> rejected immediately by O(pages) pre-check without mutating
+    let mut app_big = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    {
+        let sh = app_big.wb.sheet_mut(0);
+        for r in 0..200_005u32 {
+            sh.set(r, 0, number(r as f64));
+        }
+    }
+    app_big.wb.dirty = false;
+    app_big.sel = (0, 0);
+    app_big.sel_end = (1_048_575, 0);
+    app_big.run_split(&dlg);
+    assert!(app_big.status.contains("超过 20 万格"), "status={}", app_big.status);
+    assert!(!app_big.wb.dirty);
+    assert_eq!(app_big.undo.depth(), (0, 0));
+
+    // 2. 80,000 rows x 3 cols = 240,000 > 200,000 -> streaming abort inside plan_text_to_columns
+    let mut app_wide = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    {
+        let sh = app_wide.wb.sheet_mut(0);
+        let txt = sheetcore::Value::Text("a,b,c".into());
+        for r in 0..80_000u32 {
+            sh.set(r, 0, Cell { value: txt.clone(), formula: None });
+        }
+    }
+    app_wide.wb.dirty = false;
+    app_wide.sel = (0, 0);
+    app_wide.sel_end = (79_999, 0);
+    app_wide.run_split(&dlg);
+    assert!(app_wide.status.contains("超过 20 万格"), "status={}", app_wide.status);
+    assert!(!app_wide.wb.dirty);
+    assert_eq!(app_wide.wb.sheet(0).value(0, 1), Value::Empty);
+
+    // 3. Sparse whole-column selection A:A with only A1:A3 populated while Z500000 exists -> MUST succeed!
+    let mut app_sparse = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    {
+        let sh = app_sparse.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("甲,100".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("乙,200".into()), formula: None });
+        sh.set(2, 0, Cell { value: Value::Text("丙,300".into()), formula: None });
+        sh.set(499_999, 25, Cell { value: Value::Text("far".into()), formula: None });
+    }
+    app_sparse.sel = (0, 0);
+    app_sparse.sel_end = (1_048_575, 0);
+    app_sparse.run_split(&dlg);
+    assert!(app_sparse.status.contains("已分成 2 列"), "status={}", app_sparse.status);
+    assert_eq!(app_sparse.wb.sheet(0).value(0, 0), Value::Text("甲".into()));
+    assert_eq!(app_sparse.wb.sheet(0).value(0, 1), Value::Number(100.0));
+    assert_eq!(app_sparse.wb.sheet(0).value(2, 1), Value::Number(300.0));
+    assert_eq!(app_sparse.wb.sheet(0).value(499_999, 25), Value::Text("far".into()));
+    assert_eq!(app_sparse.undo.depth(), (1, 0));
+    app_sparse.do_undo(false);
+    assert_eq!(app_sparse.wb.sheet(0).value(0, 0), Value::Text("甲,100".into()));
+    assert_eq!(app_sparse.wb.sheet(0).value(0, 1), Value::Empty);
+}

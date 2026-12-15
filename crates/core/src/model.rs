@@ -2402,6 +2402,40 @@ impl Sheet {
         snapshot
     }
 
+    /// Lightweight CoW snapshot for background data validation and formula evaluation.
+    /// Reuses `Arc`-backed storage/styles/merges/hidden sets in O(1) while skipping heavy
+    /// non-validation objects (`pictures`, `textboxes`, `charts`, `threads`, `cf`, `notes`,
+    /// `scenarios`, `sparklines`, etc.).
+    pub fn validation_snapshot(&self, include_dv: bool) -> Self {
+        let mut snapshot = Self::new(&self.name);
+        snapshot.identity = self.identity;
+        snapshot.cells = self.cells.clone();
+        snapshot.shared_lookup = self.shared_lookup.clone();
+        snapshot.styles = self.styles.clone();
+        snapshot.row_styles = self.row_styles.clone();
+        snapshot.col_styles = self.col_styles.clone();
+        snapshot.spilled = self.spilled.clone();
+        snapshot.spill_shapes = self.spill_shapes.clone();
+        snapshot.declared_dynamic_formulas = self.declared_dynamic_formulas.clone();
+        snapshot.merges = self.merges.clone();
+        snapshot.hidden_rows = self.hidden_rows.clone();
+        snapshot.hidden_rows_user = self.hidden_rows_user.clone();
+        snapshot.hidden_cols = self.hidden_cols.clone();
+        snapshot.coordinate_revision = self.coordinate_revision;
+        snapshot.display_style_revision = self.display_style_revision;
+        snapshot.formula_revision = self.formula_revision;
+        snapshot.hidden = self.hidden;
+        snapshot.very_hidden = self.very_hidden;
+        snapshot.tables = self.tables.clone();
+        snapshot.arrays = self.arrays.clone();
+        snapshot.removed_spill_requires_recalc = self.removed_spill_requires_recalc;
+        snapshot.spill_tail_overwritten = self.spill_tail_overwritten;
+        if include_dv {
+            snapshot.dv = self.dv.clone();
+        }
+        snapshot
+    }
+
     /// Only copy the fields read by the row/column reorder planner. The
     /// worker journals its own changes separately from concurrent save receipts.
     pub fn reorder_snapshot(&self) -> Self {
@@ -4365,6 +4399,89 @@ impl Workbook {
             coord_epoch: 0,
             styles: crate::style::StyleTable::new(),
         }
+    }
+
+    /// Lightweight snapshot for background data validation (`find_invalid`) on `target_sheet`.
+    ///
+    fn clone_for_eval_scoped(
+        &self,
+        target_sheet: usize,
+        include_other_sheets: bool,
+        include_pivots: bool,
+    ) -> Self {
+        let mut snap = Self::new_blank();
+        snap.styles = self.styles.clone();
+        snap.names = self.names.clone();
+        snap.links = self.links.clone();
+        snap.path = self.path.clone();
+        snap.cell_images = self.cell_images.clone();
+        snap.date_system = self.date_system;
+        snap.compatibility_version = self.compatibility_version;
+        snap.precision_as_displayed = self.precision_as_displayed;
+        snap.calc_manual = self.calc_manual;
+        snap.calc_pending = self.calc_pending;
+        snap.calc_pending_sheets = self.calc_pending_sheets.clone();
+        snap.calc_iterate = self.calc_iterate;
+        snap.calc_max_iterations = self.calc_max_iterations;
+        snap.calc_max_change = self.calc_max_change;
+        snap.coord_epoch = self.coord_epoch;
+        if include_pivots {
+            snap.pivots = self.pivots.clone();
+            snap.external_pivots = self.external_pivots.clone();
+        }
+        snap.sheets = self
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if i == target_sheet {
+                    s.validation_snapshot(true)
+                } else if include_other_sheets {
+                    s.validation_snapshot(false)
+                } else {
+                    let mut stub = Sheet::new(&s.name);
+                    stub.identity = s.identity;
+                    stub
+                }
+            })
+            .collect();
+        snap
+    }
+
+    /// Lightweight snapshot for background data validation on `target_sheet`.
+    /// Shares `Arc` CoW `Store` / `StyleTable` / `Merges` / `HiddenIndices` / `cell_images` in O(1)
+    /// and skips heavy non-validation objects (`pivots` unless requested via
+    /// [`Self::clone_for_validation_with_pivots`], `charts`, `pictures`, `textboxes`, `threads`,
+    /// `cf`, `notes`, `scenarios`). When `include_other_sheets` is `false`, non-target sheets are
+    /// replaced by lightweight empty name-preserving stubs so cross-sheet metadata is not cloned.
+    pub fn clone_for_validation_scoped(&self, target_sheet: usize, include_other_sheets: bool) -> Self {
+        self.clone_for_eval_scoped(target_sheet, include_other_sheets, false)
+    }
+
+    /// Same as [`Self::clone_for_validation_scoped`], optionally retaining `pivots` and
+    /// `external_pivots` when a validation formula may invoke `GETPIVOTDATA`.
+    pub fn clone_for_validation_with_pivots(
+        &self,
+        target_sheet: usize,
+        include_other_sheets: bool,
+        include_pivots: bool,
+    ) -> Self {
+        self.clone_for_eval_scoped(target_sheet, include_other_sheets, include_pivots)
+    }
+
+    /// Lightweight snapshot for background data validation on `target_sheet` (including all
+    /// sheets' CoW cell stores for cross-sheet references, while omitting heavy non-validation objects).
+    pub fn clone_for_validation(&self, target_sheet: usize) -> Self {
+        self.clone_for_validation_scoped(target_sheet, true)
+    }
+
+    /// Lightweight snapshot for background formula / what-if recalculation (Goal Seek, Scenario
+    /// Summary, Data Table): shares all sheets' CoW cell/style/table/image/pivot data needed by
+    /// formula evaluation (`GETPIVOTDATA`, `IMAGE`/`DISPIMG`, spill recalc flags) while skipping
+    /// non-calculation presentation objects (`charts`, `pictures`, `textboxes`, `threads`, `cf`,
+    /// `notes`, `scenarios`, `sparklines`, `dv`).
+    pub fn clone_for_calc(&self) -> Self {
+        self.clone_for_eval_scoped(usize::MAX, true, true)
     }
 
     /// Monotonic coordinate/sheet-layout epoch for cache invalidation and stale-work detection.

@@ -56,6 +56,47 @@ impl Default for NativePrintOptions {
     }
 }
 
+/// 单页物理介质规格（仅纸型、方向与黑白模式，零矢量显示列表驻留内存）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrintPageSpec {
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub paper_code: u16,
+    pub landscape: bool,
+    pub black_and_white: bool,
+}
+
+/// 单页矢量显示列表载荷（支持零拷贝借用或流式拥有，无需 `Out: Clone`）。
+pub enum PageOut<'a> {
+    Borrowed(&'a Out),
+    Owned(Out),
+}
+
+impl std::ops::Deref for PageOut<'_> {
+    type Target = Out;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(out) => out,
+            Self::Owned(out) => out,
+        }
+    }
+}
+
+impl AsRef<Out> for PageOut<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Out {
+        self
+    }
+}
+
+/// 流式单页打印载荷：在 GDI `StartPage`/`EndPage` 循环内按需生成单页 `Out`，绘制完毕立即释放。
+pub struct StreamingPage<'a> {
+    pub spec: PrintPageSpec,
+    pub out: PageOut<'a>,
+}
+
 /// 单页打印载荷（支持整本工作簿跨表混排不同纸张大小与横纵方向）
 pub struct PrintPageJob<'a> {
     pub width_pt: f32,
@@ -883,12 +924,30 @@ impl DriverSettings {
 }
 
 /// 通过 Windows 原生 GDI 硬件矢量管线直接打印多页作业（无临时文件、无 PowerShell、支持 600–1200 DPI）
+#[allow(dead_code)]
 pub fn print_pages_gdi(
     doc_name: &str,
     pages: &[PrintPageJob<'_>],
     opts: &NativePrintOptions,
 ) -> Result<String> {
     print_pages_to_device(doc_name, pages, opts, None)
+}
+
+/// 流式逐页通过 Windows 原生 GDI 硬件矢量管线打印：
+/// - `media_specs` 声明作业涉及的物理介质规格（至少 1 项，首项用于 `CreateDCW`，
+///   全部唯一规格在 `StartDocW` 前一次性预校验）；
+/// - `pages` 按需逐页产出 `Result<StreamingPage<'a>>`，在 `StartPage`/`EndPage` 循环内绘制并立即释放 `Out`，
+///   避免将整份作业的全部 `Out` 收集进 `Vec` 驻留内存。
+pub fn print_pages_gdi_streaming<'a, I>(
+    doc_name: &str,
+    media_specs: &[PrintPageSpec],
+    pages: I,
+    opts: &NativePrintOptions,
+) -> Result<String>
+where
+    I: IntoIterator<Item = Result<StreamingPage<'a>>>,
+{
+    print_pages_streaming_to_device(doc_name, media_specs, pages, opts, None)
 }
 
 fn print_pages_to_device(
@@ -900,10 +959,42 @@ fn print_pages_to_device(
     if pages.is_empty() {
         anyhow::bail!("没有可打印的页面");
     }
+    let specs: Vec<PrintPageSpec> = pages
+        .iter()
+        .map(|p| PrintPageSpec {
+            width_pt: p.width_pt,
+            height_pt: p.height_pt,
+            paper_code: p.paper_code,
+            landscape: p.landscape,
+            black_and_white: p.black_and_white,
+        })
+        .collect();
+    let stream = pages.iter().zip(specs.iter().copied()).map(|(p, spec)| {
+        Ok(StreamingPage {
+            spec,
+            out: PageOut::Borrowed(p.out),
+        })
+    });
+    print_pages_streaming_to_device(doc_name, &specs, stream, opts, output)
+}
+
+fn print_pages_streaming_to_device<'a, I>(
+    doc_name: &str,
+    media_specs: &[PrintPageSpec],
+    pages: I,
+    opts: &NativePrintOptions,
+    output: Option<&std::path::Path>,
+) -> Result<String>
+where
+    I: IntoIterator<Item = Result<StreamingPage<'a>>>,
+{
+    if media_specs.is_empty() {
+        anyhow::bail!("没有可打印的页面");
+    }
     #[cfg(windows)]
     {
-        use std::ptr::null;
         use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null;
         use win_gdi::*;
 
         let target_printer = if opts.printer.trim().is_empty() {
@@ -912,19 +1003,28 @@ fn print_pages_to_device(
             opts.printer.clone()
         };
 
-        let first = &pages[0];
-        let driver_mode = opts.devmode_override.as_ref().filter(|d| d.printer == target_printer)
-            .map(|d| mode_header(&d.bytes)).transpose()?;
-        let force_mono = !opts.color || driver_mode.is_some_and(|d|
-            d.dm_fields & DM_COLOR != 0 && d.dm_color == DMCOLOR_MONOCHROME);
+        let first = &media_specs[0];
+        let driver_mode = opts
+            .devmode_override
+            .as_ref()
+            .filter(|d| d.printer == target_printer)
+            .map(|d| mode_header(&d.bytes))
+            .transpose()?;
+        let force_mono = !opts.color
+            || driver_mode
+                .is_some_and(|d| d.dm_fields & DM_COLOR != 0 && d.dm_color == DMCOLOR_MONOCHROME);
         let mut current_media = (first.paper_code, first.landscape, first.black_and_white);
         let mut modes = std::collections::HashMap::new();
-        for page in pages {
-            let media = (page.paper_code, page.landscape, page.black_and_white);
+        for spec in media_specs {
+            let media = (spec.paper_code, spec.landscape, spec.black_and_white);
             if let std::collections::hash_map::Entry::Vacant(entry) = modes.entry(media) {
                 let mut page_options = opts.clone();
-                page_options.color &= !page.black_and_white;
-                entry.insert(build_devmode(&target_printer, Some((media.0, media.1)), &page_options)?);
+                page_options.color &= !spec.black_and_white;
+                entry.insert(build_devmode(
+                    &target_printer,
+                    Some((media.0, media.1)),
+                    &page_options,
+                )?);
             }
         }
 
@@ -942,18 +1042,27 @@ fn print_pages_to_device(
             anyhow::bail!("无法打开打印机设备上下文：{target_printer}");
         }
 
-        struct PrintDc { handle: HDC, in_job: bool }
+        struct PrintDc {
+            handle: HDC,
+            in_job: bool,
+        }
         impl Drop for PrintDc {
             fn drop(&mut self) {
                 unsafe {
-                    if self.in_job { AbortDoc(self.handle); }
+                    if self.in_job {
+                        AbortDoc(self.handle);
+                    }
                     DeleteDC(self.handle);
                 }
             }
         }
-        let mut dc = PrintDc { handle: hdc, in_job: false };
+        let mut dc = PrintDc {
+            handle: hdc,
+            in_job: false,
+        };
         let doc_w = to_wide(doc_name);
-        let output = output.map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>());
+        let output =
+            output.map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>());
         let di = DocInfoW {
             cb_size: std::mem::size_of::<DocInfoW>() as i32,
             lpsz_doc_name: doc_w.as_ptr(),
@@ -962,13 +1071,32 @@ fn print_pages_to_device(
             fw_type: 0,
         };
         let job_id = unsafe { StartDocW(hdc, &di) };
-        anyhow::ensure!(job_id > 0, "打印机拒绝启动作业（可能未就绪或用户取消了输出对话框）");
+        anyhow::ensure!(
+            job_id > 0,
+            "打印机拒绝启动作业（可能未就绪或用户取消了输出对话框）"
+        );
         dc.in_job = true;
-        for (idx, page) in pages.iter().enumerate() {
-            let media = (page.paper_code, page.landscape, page.black_and_white);
+        let mut printed_pages = 0usize;
+        for (idx, page_res) in pages.into_iter().enumerate() {
+            let page = page_res?;
+            let spec = page.spec;
+            let media = (spec.paper_code, spec.landscape, spec.black_and_white);
             if media != current_media {
+                if let std::collections::hash_map::Entry::Vacant(entry) = modes.entry(media) {
+                    let mut page_options = opts.clone();
+                    page_options.color &= !spec.black_and_white;
+                    entry.insert(build_devmode(
+                        &target_printer,
+                        Some((media.0, media.1)),
+                        &page_options,
+                    )?);
+                }
                 let new_dc = unsafe { ResetDCW(dc.handle, modes[&media].as_ptr()) };
-                anyhow::ensure!(!new_dc.is_null(), "第 {} 页切换纸型或方向失败，已中止打印作业", idx + 1);
+                anyhow::ensure!(
+                    !new_dc.is_null(),
+                    "第 {} 页切换纸型或方向失败，已中止打印作业",
+                    idx + 1
+                );
                 dc.handle = new_dc;
                 current_media = media;
             }
@@ -985,40 +1113,48 @@ fn print_pages_to_device(
             let width = unsafe { GetDeviceCaps(hdc, PHYSICALWIDTH) } as f32 * 72.0 / dpi_x;
             let height = unsafe { GetDeviceCaps(hdc, PHYSICALHEIGHT) } as f32 * 72.0 / dpi_y;
             // Drivers round media dimensions to integer device units or tenths of a millimetre.
-            anyhow::ensure!((width - page.width_pt).abs() <= 4.0 && (height - page.height_pt).abs() <= 4.0,
+            anyhow::ensure!(
+                (width - spec.width_pt).abs() <= 4.0 && (height - spec.height_pt).abs() <= 4.0,
                 "第 {} 页请求 {:.0}×{:.0} pt，但驱动实际使用 {width:.0}×{height:.0} pt，已中止打印",
-                idx + 1, page.width_pt, page.height_pt);
+                idx + 1,
+                spec.width_pt,
+                spec.height_pt
+            );
             let started = unsafe { StartPage(hdc) };
             anyhow::ensure!(started > 0, "打印中途失败（StartPage 返回 {started}）");
             unsafe {
                 render_out_to_hdc(
                     hdc,
-                    page.width_pt,
-                    page.height_pt,
+                    spec.width_pt,
+                    spec.height_pt,
                     dpi_x,
                     dpi_y,
                     off_x,
                     off_y,
-                    page.out,
+                    page.out.as_ref(),
                     false,
-                    force_mono || page.black_and_white,
+                    force_mono || spec.black_and_white,
                 );
             }
+            // 本页绘制完成后立即释放矢量显示列表，避免多页 `Out` 驻留内存。
+            drop(page);
             let ended = unsafe { EndPage(hdc) };
             anyhow::ensure!(ended > 0, "页面提交失败（EndPage 返回 {ended}）");
+            printed_pages += 1;
         }
+        anyhow::ensure!(printed_pages > 0, "没有可打印的页面");
         anyhow::ensure!(unsafe { EndDoc(dc.handle) } > 0, "打印机未确认完成作业");
         dc.in_job = false;
         Ok(format!(
             "已通过原生矢量驱动提交打印（{} 份，共 {} 页）→ {}",
             opts.copies.clamp(1, 999),
-            pages.len(),
+            printed_pages,
             target_printer
         ))
     }
     #[cfg(not(windows))]
     {
-        let _ = (doc_name, opts);
+        let _ = (doc_name, pages, opts, output);
         anyhow::bail!("当前平台暂不支持 Windows GDI 原生硬件打印")
     }
 }
@@ -1254,5 +1390,48 @@ for page, colour in zip(book.pages, [True, False, True], strict=True):
             .filter(|p| p[0] < 250 || p[1] < 250 || p[2] < 250)
             .count();
         assert!(non_white > 10_000, "rendered PNG should contain visible vector elements, got {non_white} pixels");
+    }
+
+    #[test]
+    fn streaming_gdi_print_rejects_empty_and_unavailable_printer_before_pulling_pages() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let opts = NativePrintOptions {
+            printer: "__CELLAN_NONEXISTENT_STREAMING_TEST_PRINTER__".into(),
+            ..Default::default()
+        };
+        let empty: Vec<Result<StreamingPage<'static>>> = Vec::new();
+        assert!(
+            print_pages_gdi_streaming("Empty", &[], empty, &opts).is_err(),
+            "empty media_specs must fail"
+        );
+
+        let (w4, h4) = sheetcore::page::paper_pt(9);
+        let spec = PrintPageSpec {
+            width_pt: w4,
+            height_pt: h4,
+            paper_code: 9,
+            landscape: false,
+            black_and_white: false,
+        };
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let pulled_in_iter = pulled.clone();
+        let lazy_pages = (0..10).map(move |_| {
+            pulled_in_iter.fetch_add(1, Ordering::SeqCst);
+            Ok(StreamingPage {
+                spec,
+                out: PageOut::Owned(Out::default()),
+            })
+        });
+        let err = print_pages_gdi_streaming("LazyCheck", &[spec], lazy_pages, &opts);
+        assert!(err.is_err(), "nonexistent printer must fail before printing");
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            0,
+            "streaming GDI print must validate printer/DEVMODE before pulling any Out page"
+        );
     }
 }

@@ -1711,6 +1711,7 @@ impl SheetApp {
                     row_labels: true,
                     col_labels: true,
                     msg: String::new(),
+                    ext_load: None,
                 });
             }
             "CFManager" => self.dialogs.cell_sheet.cf_mgr = true,

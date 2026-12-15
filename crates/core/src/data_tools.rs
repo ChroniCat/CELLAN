@@ -2895,12 +2895,76 @@ pub fn record_move_bounds(
     Some((r1,c1,r2,c2))
 }
 
+/// Zero-bucket-`Vec` hash index for `distinct_rows`:
+/// - The first row seen for each 64-bit hash `h` is stored inline in `first: FxHashMap<u64, u32>`,
+///   achieving **0** per-row `Vec<u32>` heap allocations in the normal collision-free case.
+/// - Only when an actual 64-bit hash collision occurs (`matches(first_row, row) == false`)
+///   does the hash spill into `overflow: FxHashMap<u64, Vec<u32>>`.
+struct RowHashBuckets {
+    first: FxHashMap<u64, u32>,
+    overflow: FxHashMap<u64, Vec<u32>>,
+}
+
+impl RowHashBuckets {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            first: FxHashMap::default(),
+            overflow: FxHashMap::default(),
+        }
+    }
+
+    /// Insert `row` under hash `h` if no existing row in the bucket satisfies `matches(prev, row)`.
+    /// Returns `true` when `row` is distinct (first occurrence) and should be kept.
+    #[inline]
+    fn insert_if_distinct(
+        &mut self,
+        h: u64,
+        row: u32,
+        mut matches: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.first.entry(h) {
+            Entry::Vacant(slot) => {
+                slot.insert(row);
+                true
+            }
+            Entry::Occupied(slot) => {
+                let first_row = *slot.get();
+                if matches(first_row, row) {
+                    return false;
+                }
+                let extra = self.overflow.entry(h).or_default();
+                if extra.iter().any(|&prev| matches(prev, row)) {
+                    return false;
+                }
+                extra.push(row);
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn overflow_bucket_count(&self) -> usize {
+        self.overflow.len()
+    }
+}
+
 fn distinct_rows(
     sheet: &Sheet,
     region: (u32,u32,u32,u32),
     cols: &[u32],
     header: bool,
 ) -> Option<((u32,u32,u32,u32),Vec<u32>)> {
+    distinct_rows_with_stats(sheet, region, cols, header).map(|(rect, keep, _)| (rect, keep))
+}
+
+fn distinct_rows_with_stats(
+    sheet: &Sheet,
+    region: (u32,u32,u32,u32),
+    cols: &[u32],
+    header: bool,
+) -> Option<((u32,u32,u32,u32),Vec<u32>, usize)> {
     let (mut r1,c1,r2,c2) = record_move_bounds(sheet,region)?;
     if header && r2 > r1 {
         r1 += 1;
@@ -2915,7 +2979,7 @@ fn distinct_rows(
     use_cols.retain(|c| col_seen.insert(*c));
 
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    let mut buckets: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+    let mut buckets = RowHashBuckets::new();
     let mut keep = Vec::new();
     let area = (r2 - r1 + 1) as u64 * use_cols.len() as u64;
     if area > 4096 && area > sheet.len() as u64 * 4 {
@@ -2954,26 +3018,25 @@ fn distinct_rows(
                 && br < row
             {
                 blank_emitted = true;
-                let bucket = buckets.entry(FNV_OFFSET).or_default();
-                if !bucket.iter().any(|&prev| rows_match_on_cols(sheet, prev, br, &sorted_cols)) {
-                    bucket.push(br);
+                if buckets.insert_if_distinct(FNV_OFFSET, br, |prev, cur| {
+                    rows_match_on_cols(sheet, prev, cur, &sorted_cols)
+                }) {
                     keep.push(br);
                 }
             }
-            let bucket = buckets.entry(h).or_default();
-            if !bucket.iter().any(|&prev| rows_match_on_cols(sheet, prev, row, &sorted_cols)) {
-                bucket.push(row);
+            if buckets.insert_if_distinct(h, row, |prev, cur| {
+                rows_match_on_cols(sheet, prev, cur, &sorted_cols)
+            }) {
                 keep.push(row);
             }
         }
         if let Some(br) = first_blank
             && !blank_emitted
+            && buckets.insert_if_distinct(FNV_OFFSET, br, |prev, cur| {
+                rows_match_on_cols(sheet, prev, cur, &sorted_cols)
+            })
         {
-            let bucket = buckets.entry(FNV_OFFSET).or_default();
-            if !bucket.iter().any(|&prev| rows_match_on_cols(sheet, prev, br, &sorted_cols)) {
-                bucket.push(br);
-                keep.push(br);
-            }
+            keep.push(br);
         }
     } else {
         let p_lo = r1 / PAGE_ROWS;
@@ -2993,14 +3056,15 @@ fn distinct_rows(
                     h = hash_display_field(h, c, val.as_ref());
                 }
             }
-            let bucket = buckets.entry(h).or_default();
-            if !bucket.iter().any(|&prev| rows_match_on_slabs(&col_slabs, p_lo, prev, row)) {
-                bucket.push(row);
+            if buckets.insert_if_distinct(h, row, |prev, cur| {
+                rows_match_on_slabs(&col_slabs, p_lo, prev, cur)
+            }) {
                 keep.push(row);
             }
         }
     }
-    Some(((r1, c1, r2, c2), keep))
+    let overflow_buckets = buckets.overflow.len();
+    Some(((r1, c1, r2, c2), keep, overflow_buckets))
 }
 
 pub fn count_duplicates(sheet: &Sheet, region: (u32, u32, u32, u32), cols: &[u32], header: bool) -> usize {
@@ -3021,96 +3085,327 @@ pub fn plan_remove_duplicates(
     reorder_lines(sheet, sheet_idx, region, keep, false, true)
 }
 
-pub fn remove_duplicates(sheet: &mut Sheet, region: (u32, u32, u32, u32), cols: &[u32], header: bool) -> usize {
-    let Some((rect, keep)) = distinct_rows(sheet, region, cols, header) else {
+/// Result summary for columnar in-place duplicate removal (`remove_duplicates_with_sample`).
+#[derive(Debug, Default)]
+pub struct DedupApplyReport {
+    /// Number of duplicate rows removed.
+    pub removed_rows: usize,
+    /// Exact count of cells changed (value, formula, declaration, or style).
+    pub changed_cells: usize,
+    /// Up to `max_sample` leading `CellDelta`s for revision audit logging.
+    pub sample: Vec<CellDelta>,
+    /// True if any notes, threaded comments, hyperlinks, or rich-text runs changed.
+    pub notes_changed: bool,
+}
+
+fn gather_dynamic_declarations_dedup(
+    source: &Sheet,
+    sheet: &mut Sheet,
+    (r1, c1, r2, c2): (u32, u32, u32, u32),
+    keep: &[u32],
+) -> usize {
+    let mut anchors = source
+        .dynamic_formula_declarations()
+        .iter()
+        .filter(|k| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col))
+        .peekable();
+    if anchors.peek().is_none() {
         return 0;
+    }
+    let mut extra = 0usize;
+    let mut update = |(r, c), declared| {
+        if cell_views_eq(source.get_view(r, c), sheet.get_view(r, c))
+            && source.style_of(r, c) == sheet.style_of(r, c)
+        {
+            extra += 1;
+        }
+        sheet.set_dynamic_formula_declaration(r, c, declared);
+    };
+    for k in anchors {
+        let src_into = keep.get((k.row - r1) as usize).copied();
+        if !src_into.is_some_and(|sr| source.is_declared_dynamic_formula(sr, k.col)) {
+            update((k.row, k.col), false);
+        }
+        // `keep` from `distinct_rows` is strictly increasing.
+        if let Ok(dst_idx) = keep.binary_search(&k.row) {
+            let dst_r = r1 + dst_idx as u32;
+            if !source.is_declared_dynamic_formula(dst_r, k.col) {
+                update((dst_r, k.col), true);
+            }
+        }
+    }
+    extra
+}
+
+fn collect_dedup_sample(
+    sheet: &Sheet,
+    sheet_idx: usize,
+    rect: (u32, u32, u32, u32),
+    keep: &[u32],
+    max_sample: usize,
+) -> Vec<CellDelta> {
+    if max_sample == 0 {
+        return Vec::new();
+    }
+    let (r1, c1, r2, c2) = rect;
+    let lines = (r2 - r1 + 1) as usize;
+    let area = lines as u64 * (c2 - c1 + 1) as u64;
+    let mut sample = Vec::with_capacity(max_sample.min(64));
+    let mut fill_cache = crate::refs::FillFormulas::default();
+    if area <= 4096 || area <= (sheet.len() + sheet.styles.len()) as u64 * 4 {
+        let first_moved = keep
+            .iter()
+            .enumerate()
+            .position(|(i, &src)| src != r1 + i as u32)
+            .unwrap_or(keep.len());
+        'dense: for dst in (r1 + first_moved as u32)..=r2 {
+            let src = keep.get((dst - r1) as usize).copied();
+            if src == Some(dst) {
+                continue;
+            }
+            for col in c1..=c2 {
+                if let Some(d) =
+                    reorder_delta_cached(sheet, sheet_idx, dst, src, col, false, true, &mut fill_cache)
+                {
+                    sample.push(d);
+                    if sample.len() >= max_sample {
+                        break 'dense;
+                    }
+                }
+            }
+        }
+        return sample;
+    }
+
+    // Sparse path: gather candidate `(row, col)` coordinates in ascending row-major order.
+    let mut candidates = Vec::new();
+    for k in sheet
+        .cells()
+        .stored_cells_in(rect)
+        .map(|(k, _)| k)
+        .chain(sheet.styles.iter_rect(rect).map(|(k, _)| k))
+    {
+        if keep.get((k.row - r1) as usize) != Some(&k.row) {
+            candidates.push((k.row, k.col));
+        }
+        if let Ok(dst_idx) = keep.binary_search(&k.row) {
+            let dst = r1 + dst_idx as u32;
+            if dst != k.row {
+                candidates.push((dst, k.col));
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let different_row_style = |dst: u32| {
+        keep.get((dst - r1) as usize)
+            .is_some_and(|src| sheet.row_styles.get(src) != sheet.row_styles.get(&dst))
+    };
+    for (dst, col) in candidates {
+        if !different_row_style(dst) {
+            let src = keep.get((dst - r1) as usize).copied();
+            if let Some(d) =
+                reorder_delta_cached(sheet, sheet_idx, dst, src, col, false, true, &mut fill_cache)
+            {
+                sample.push(d);
+                if sample.len() >= max_sample {
+                    return sample;
+                }
+            }
+        }
+    }
+    if !sheet.row_styles.is_empty() {
+        for dst in r1..=r2 {
+            if different_row_style(dst) {
+                let src = keep.get((dst - r1) as usize).copied();
+                for col in c1..=c2 {
+                    if let Some(d) = reorder_delta_cached(
+                        sheet,
+                        sheet_idx,
+                        dst,
+                        src,
+                        col,
+                        false,
+                        true,
+                        &mut fill_cache,
+                    ) {
+                        sample.push(d);
+                        if sample.len() >= max_sample {
+                            return sample;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sample
+}
+
+/// Apply duplicate removal directly to `sheet` using parallel columnar gather (zero full
+/// `CellDelta` materialization) and optionally collect up to `max_sample` leading `CellDelta`s
+/// for revision audit logging.
+pub fn remove_duplicates_with_sample(
+    sheet: &mut Sheet,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+    cols: &[u32],
+    header: bool,
+    max_sample: usize,
+) -> DedupApplyReport {
+    let Some((rect, keep)) = distinct_rows(sheet, region, cols, header) else {
+        return DedupApplyReport::default();
     };
     let (r1, c1, r2, c2) = rect;
     let total_rows = (r2 - r1 + 1) as usize;
     let removed = total_rows - keep.len();
     if removed == 0 {
-        return 0;
+        return DedupApplyReport::default();
     }
+    let sample = collect_dedup_sample(sheet, sheet_idx, rect, &keep, max_sample);
     let p_lo = r1 / PAGE_ROWS;
     let p_hi = r2 / PAGE_ROWS;
-    // `cells.gather_rows` translates relative formulas in parallel and builds typed slabs directly!
-    {
-        let metadata = plan_reorder_notes(sheet, 0, rect, &keep, false);
+    let metadata = plan_reorder_notes(sheet, sheet_idx, rect, &keep, false);
+    let notes_changed = !metadata.is_empty();
+    if notes_changed {
         metadata.apply_on_sheet(sheet, true);
-        let source = sheet.search_snapshot();
-        let (cells, cleared) = sheet.cells_and_cleared_mut();
-        let cell_changed = cells.gather_rows(source.cells(), rect, &keep, &source.name, cleared);
-        let has_styles = !source.styles.is_empty()
-            || !source.row_styles.is_empty()
-            || !source.col_styles.is_empty();
-        let mut style_changed = false;
-        if has_styles {
-            let n_pages = (p_hi - p_lo + 1) as usize;
-            let has_row_styles = !sheet.row_styles.is_empty();
-            for col in c1..=c2 {
-                let has_col_style = sheet.col_styles.contains_key(&col);
-                let mut slabs = Vec::with_capacity(n_pages);
-                let mut edits = Vec::new();
-                let mut col_ch = false;
-                for page_idx in 0..n_pages {
-                    let pi = p_lo + page_idx as u32;
-                    let base = pi * PAGE_ROWS;
-                    let lo = r1.saturating_sub(base) as usize;
-                    let hi = (r2 - base).min(PAGE_ROWS - 1) as usize;
-                    let mut dense = [None::<u16>; PAGE_ROWS as usize];
-                    let old_sc = sheet.styles.page_col(pi, col);
-                    if let Some(osc) = old_sc {
-                        for r in 0..PAGE_ROWS as usize {
-                            dense[r] = osc.get(r as u32).copied();
-                        }
-                    }
-                    let mut edit_mask = [0u64; 4];
-                    for r_off in lo..=hi {
-                        let dst_r = base + r_off as u32;
-                        let ord_idx = (dst_r - r1) as usize;
-                        // Cleared tail retains existing styles; moved surviving rows carry their source style!
-                        let Some(&src_r) = keep.get(ord_idx) else {
-                            continue;
-                        };
-                        if src_r == dst_r {
-                            continue;
-                        }
-                        let before_st = source.style_of(dst_r, col);
-                        let after_st = source.style_of(src_r, col);
-                        if before_st != after_st {
-                            col_ch = true;
-                            edit_mask[r_off / 64] |= 1u64 << (r_off % 64);
-                            dense[r_off] = (after_st != 0
-                                || has_col_style
-                                || (has_row_styles && sheet.row_styles.contains_key(&dst_r)))
-                            .then_some(after_st);
-                        }
-                    }
-                    slabs.push(StyleColumn::from_dense(&dense));
-                    if edit_mask != [0; 4] {
-                        edits.push((pi, edit_mask));
-                    }
-                }
-                if col_ch {
-                    style_changed = true;
-                    sheet.styles.install_col_pages(col, p_lo, slabs);
-                    for (pi, mask) in edits {
-                        sheet.style_edits.or_page_mask(pi, col, mask);
-                    }
-                }
-            }
-            if style_changed {
-                sheet.bump_display_style_revision();
-                if !sheet.loading {
-                    sheet.styles_dirty = true;
-                }
-            }
-        }
-        if (cell_changed > 0 || style_changed) && !sheet.loading {
-            sheet.edited = true;
-        }
-        return removed;
     }
+    let source = sheet.search_snapshot();
+    let (cells, cleared) = sheet.cells_and_cleared_mut();
+    let cell_changed = cells.gather_rows(source.cells(), rect, &keep, &source.name, cleared);
+    let has_styles = !source.styles.is_empty()
+        || !source.row_styles.is_empty()
+        || !source.col_styles.is_empty()
+        || !sheet.styles.is_empty();
+    let mut style_only_changed = 0usize;
+    let mut any_style_changed = false;
+    if has_styles {
+        let n_pages = (p_hi - p_lo + 1) as usize;
+        let col_list: Vec<u32> = (c1..=c2).collect();
+        let build_style_col = |col: u32| -> (
+            u32,
+            Vec<Option<Arc<StyleColumn>>>,
+            Vec<(u32, [u64; 4])>,
+            usize,
+            bool,
+        ) {
+            if uniform_col_style_in_range(&source, col, r1, r2).is_some() {
+                return (col, Vec::new(), Vec::new(), 0, false);
+            }
+            let has_col_style = sheet.col_styles.contains_key(&col);
+            let has_row_styles = !sheet.row_styles.is_empty();
+            let mut slabs = Vec::with_capacity(n_pages);
+            let mut edits = Vec::new();
+            let mut extra_changed = 0usize;
+            let mut col_ch = false;
+            for page_idx in 0..n_pages {
+                let pi = p_lo + page_idx as u32;
+                let base = pi * PAGE_ROWS;
+                let lo = r1.saturating_sub(base) as usize;
+                let hi = (r2 - base).min(PAGE_ROWS - 1) as usize;
+                let mut dense = [None::<u16>; PAGE_ROWS as usize];
+                let old_sc = sheet.styles.page_col(pi, col);
+                if let Some(osc) = old_sc {
+                    for r in 0..PAGE_ROWS as usize {
+                        dense[r] = osc.get(r as u32).copied();
+                    }
+                }
+                let mut edit_mask = [0u64; 4];
+                for r_off in lo..=hi {
+                    let dst_r = base + r_off as u32;
+                    let ord_idx = (dst_r - r1) as usize;
+                    // Cleared tail retains existing styles; moved surviving rows carry their source style.
+                    let Some(&src_r) = keep.get(ord_idx) else {
+                        continue;
+                    };
+                    if src_r == dst_r {
+                        continue;
+                    }
+                    let before_st = source.style_of(dst_r, col);
+                    let after_st = source.style_of(src_r, col);
+                    if before_st != after_st {
+                        col_ch = true;
+                        edit_mask[r_off / 64] |= 1u64 << (r_off % 64);
+                        dense[r_off] = (after_st != 0
+                            || has_col_style
+                            || (has_row_styles && sheet.row_styles.contains_key(&dst_r)))
+                        .then_some(after_st);
+                        if cell_views_eq(source.get_view(dst_r, col), sheet.get_view(dst_r, col)) {
+                            extra_changed += 1;
+                        }
+                    }
+                }
+                slabs.push(StyleColumn::from_dense(&dense));
+                if edit_mask != [0; 4] {
+                    edits.push((pi, edit_mask));
+                }
+            }
+            (col, slabs, edits, extra_changed, col_ch)
+        };
+
+        let area = u64::from(r2 - r1 + 1) * col_list.len() as u64;
+        let results: Vec<_> = if area >= 16_384 && col_list.len() >= 2 {
+            let n_threads = data_pool::max_workers().min(col_list.len());
+            let mut slots: Vec<Option<_>> = (0..col_list.len()).map(|_| None).collect();
+            let slots_ptr = slots.as_mut_ptr() as usize;
+            let next_i = AtomicUsize::new(0);
+            data_pool::run_parallel(n_threads, |_| {
+                loop {
+                    let i = next_i.fetch_add(1, AtomicOrdering::Relaxed);
+                    if i >= col_list.len() {
+                        break;
+                    }
+                    let res = build_style_col(col_list[i]);
+                    // Safety: each index `i` is claimed at most once.
+                    unsafe {
+                        *(slots_ptr
+                            as *mut Option<(
+                                u32,
+                                Vec<Option<Arc<StyleColumn>>>,
+                                Vec<(u32, [u64; 4])>,
+                                usize,
+                                bool,
+                            )>)
+                            .add(i) = Some(res);
+                    }
+                }
+            });
+            slots.into_iter().map(Option::unwrap).collect()
+        } else {
+            col_list.iter().map(|&c| build_style_col(c)).collect()
+        };
+
+        for (col, slabs, edits, extra, col_ch) in results {
+            style_only_changed += extra;
+            if col_ch {
+                any_style_changed = true;
+                sheet.styles.install_col_pages(col, p_lo, slabs);
+                for (pi, mask) in edits {
+                    sheet.style_edits.or_page_mask(pi, col, mask);
+                }
+            }
+        }
+        if any_style_changed {
+            sheet.bump_display_style_revision();
+            if !sheet.loading {
+                sheet.styles_dirty = true;
+            }
+        }
+    }
+    let dyn_extra = gather_dynamic_declarations_dedup(&source, sheet, rect, &keep);
+    let changed_cells = cell_changed + style_only_changed + dyn_extra;
+    if (changed_cells > 0 || any_style_changed) && !sheet.loading {
+        sheet.edited = true;
+    }
+    DedupApplyReport {
+        removed_rows: removed,
+        changed_cells,
+        sample,
+        notes_changed,
+    }
+}
+
+pub fn remove_duplicates(sheet: &mut Sheet, region: (u32, u32, u32, u32), cols: &[u32], header: bool) -> usize {
+    remove_duplicates_with_sample(sheet, 0, region, cols, header, 0).removed_rows
 }
 
 /// 分列：按分隔符把每格拆到右边相邻列（右侧内容整体右移腾位置）
@@ -3252,19 +3547,294 @@ fn detect_value(text: &str, opts: &SplitOpts) -> (Value, bool) {
     (Value::text(crate::model::intern_short_str(text)), false)
 }
 
-/// 分列：把区域每一行按分隔符拆开写回，右边原有的内容整体右移。
-///
-/// `dry_run` 为真时只统计会覆盖多少非空格子，不改表。
-pub fn text_to_columns_ex(
-    sheet: &mut Sheet,
+/// 单次分列展开后的最大单元格上限（与 UI 权限/撤销批量展开上限对齐）。
+pub const MAX_SPLIT_OUTPUT_CELLS: u64 = 200_000;
+
+/// 分列展开矩形超出 `max_output_cells` 上限时由流式规划提前中止返回。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitLimitExceeded {
+    pub estimated_cells: u64,
+    pub limit: u64,
+    /// 流式扫描实际已拆分的行数（前置快检拦截时为 0）。
+    pub rows_split: usize,
+}
+
+/// 预拆分计划：一次扫描拆分整列、流式校验输出规模并统计覆盖格数，
+/// 供调用方确认与预检后直接应用，消除 `dry_run=true` + `dry_run=false` 重复拆两遍的开销。
+#[derive(Clone, Debug)]
+pub struct SplitPlan {
+    region: (u32, u32, u32, u32),
+    opts: SplitOpts,
+    rows: Vec<(u32, Vec<String>)>,
+    /// 源列实际非空行的最小/最大行号（无非空行时为 `None`）。
+    pub non_empty_row_span: Option<(u32, u32)>,
+    /// 预估报告（`width` 与 `overwritten` 已计算，`written == 0`）。
+    pub preview: SplitReport,
+}
+
+#[inline]
+fn split_expanded_rect(
+    region: (u32, u32, u32, u32),
+    row_span: (u32, u32),
+    width: usize,
+    destination: Option<(u32, u32)>,
+) -> (u32, u32, u32, u32) {
+    let (r1, c1, _r2, c2) = region;
+    let (min_row, max_row) = row_span;
+    let (dst_r0, dst_c0) = destination.unwrap_or((r1, c1));
+    let dst_r1 = dst_r0.saturating_add(min_row.saturating_sub(r1)).min(1_048_575);
+    let dst_r2 = dst_r0.saturating_add(max_row.saturating_sub(r1)).min(1_048_575);
+    let expanded_c2 = dst_c0.saturating_add(width.max(1) as u32 - 1);
+    let dst_c2 = if destination.is_none() {
+        expanded_c2.max(c2)
+    } else {
+        expanded_c2
+    }
+    .min(16_383);
+    (dst_r1, dst_c0, dst_r2.max(dst_r1), dst_c2.max(dst_c0))
+}
+
+#[inline]
+fn split_rect_cells(rect: (u32, u32, u32, u32)) -> u64 {
+    let (r1, c1, r2, c2) = rect;
+    (u64::from(r2.saturating_sub(r1)) + 1).saturating_mul(u64::from(c2.saturating_sub(c1)) + 1)
+}
+
+#[inline]
+fn slab_first_non_empty_in(slab: &ColSlab, lo: u32, hi: u32) -> Option<u32> {
+    let mask = slab.row_mask();
+    let start_w = (lo / 64) as usize;
+    let end_w = (hi / 64) as usize;
+    for w in start_w..=end_w {
+        let mut bits = mask[w];
+        if w == start_w && lo % 64 != 0 {
+            bits &= !((1u64 << (lo % 64)) - 1);
+        }
+        if w == end_w && hi % 64 != 63 {
+            bits &= (1u64 << ((hi % 64) + 1)) - 1;
+        }
+        while bits != 0 {
+            let ro = w as u32 * 64 + bits.trailing_zeros();
+            bits &= bits - 1;
+            if matches!(slab, ColSlab::Numbers(_))
+                || slab
+                    .get_view(ro)
+                    .is_some_and(|v| v.value().with_display_str(|s| !s.is_empty()))
+            {
+                return Some(ro);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn slab_last_non_empty_in(slab: &ColSlab, lo: u32, hi: u32) -> Option<u32> {
+    let mask = slab.row_mask();
+    let start_w = (lo / 64) as usize;
+    let end_w = (hi / 64) as usize;
+    for w in (start_w..=end_w).rev() {
+        let mut bits = mask[w];
+        if w == start_w && lo % 64 != 0 {
+            bits &= !((1u64 << (lo % 64)) - 1);
+        }
+        if w == end_w && hi % 64 != 63 {
+            bits &= (1u64 << ((hi % 64) + 1)) - 1;
+        }
+        while bits != 0 {
+            let bit = 63 - bits.leading_zeros();
+            let ro = w as u32 * 64 + bit;
+            bits &= !(1u64 << bit);
+            if matches!(slab, ColSlab::Numbers(_))
+                || slab
+                    .get_view(ro)
+                    .is_some_and(|v| v.value().with_display_str(|s| !s.is_empty()))
+            {
+                return Some(ro);
+            }
+        }
+    }
+    None
+}
+
+/// 快速 O(pages) 从两端探测列 `c1` 在 `r1..=r2` 内的首个与末个非空显示值行号。
+/// 无非空单元格时返回 `None`，避免对整列稀疏选区误拒，也能在微秒级拦截百万满行选区。
+pub fn split_column_non_empty_bounds(
+    sheet: &Sheet,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+) -> Option<(u32, u32)> {
+    if r1 > r2 {
+        return None;
+    }
+    let p_lo = r1 / PAGE_ROWS;
+    let p_hi = r2 / PAGE_ROWS;
+    let mut col_pages: Vec<(u32, &ColSlab)> = Vec::new();
+    for (pi, page) in sheet.cells().iter_pages_in(p_lo, p_hi) {
+        if let Some(slab) = page.cols.get(c1) {
+            col_pages.push((pi, slab.as_ref()));
+        }
+    }
+    if col_pages.is_empty() {
+        return None;
+    }
+    let mut first_row: Option<u32> = None;
+    for &(pi, slab) in &col_pages {
+        let base = pi * PAGE_ROWS;
+        let lo = r1.saturating_sub(base);
+        let hi = (r2 - base).min(PAGE_ROWS - 1);
+        if let Some(ro) = slab_first_non_empty_in(slab, lo, hi) {
+            first_row = Some(base + ro);
+            break;
+        }
+    }
+    let first = first_row?;
+    let mut last = first;
+    for &(pi, slab) in col_pages.iter().rev() {
+        let base = pi * PAGE_ROWS;
+        if base + (PAGE_ROWS - 1) < first {
+            break;
+        }
+        let lo = r1.saturating_sub(base);
+        let hi = (r2 - base).min(PAGE_ROWS - 1);
+        if let Some(ro) = slab_last_non_empty_in(slab, lo, hi) {
+            last = base + ro;
+            break;
+        }
+    }
+    Some((first, last))
+}
+
+impl SplitPlan {
+    /// 返回本次分列实际展开后的目标矩形 `(dst_r1, dst_c1, dst_r2, dst_c2)`。
+    pub fn expanded_rect(&self) -> Option<(u32, u32, u32, u32)> {
+        let span = self.non_empty_row_span?;
+        Some(split_expanded_rect(
+            self.region,
+            span,
+            self.preview.width,
+            self.opts.destination,
+        ))
+    }
+
+    /// 直接把已规划好的拆分结果写回工作表，不再重复拆分源列文本。
+    pub fn apply(self, sheet: &mut Sheet) -> SplitReport {
+        let (r1, c1, _r2, c2) = self.region;
+        let mut report = self.preview;
+        report.written = 0;
+        report.date_cells.clear();
+        let Some((min_row, max_row)) = self.non_empty_row_span else {
+            return report;
+        };
+        let (dst_r0, dst_c0) = self.opts.destination.unwrap_or((r1, c1));
+        let in_place = self.opts.destination.is_none() || self.opts.destination == Some((r1, c1));
+        let shift = report.width.saturating_sub(1) as u32;
+        // 仅原地拆分时把右侧原有列整体右移腾位置；指定了独立目标单元格时直接写目标区域
+        if in_place && shift > 0 {
+            let last = sheet.used_bounds().map(|b| b.3).unwrap_or(c2).max(c2);
+            if c1 + 1 <= last {
+                let mut to_shift: Vec<(u32, u32, Cell, u16)> = sheet
+                    .iter_rect_views((min_row, c1 + 1, max_row, last))
+                    .map(|(k, v)| (k.row, k.col, v.to_cell(), sheet.style_of(k.row, k.col)))
+                    .collect();
+                to_shift.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                for (rr, cc, cell, st) in to_shift {
+                    let dst_c = cc.saturating_add(shift);
+                    if dst_c < 16_384 {
+                        sheet.set(rr, dst_c, cell);
+                        sheet.set_style(rr, dst_c, st);
+                    }
+                }
+            }
+        }
+        for (r, fields) in &self.rows {
+            let dr = dst_r0.saturating_add(*r - r1);
+            if dr >= 1_048_576 {
+                continue;
+            }
+            let mut out_c = dst_c0;
+            for (i, f) in fields.iter().enumerate() {
+                let mode = self
+                    .opts
+                    .col_modes
+                    .as_ref()
+                    .and_then(|m| m.get(i).copied())
+                    .unwrap_or(ColMode::General);
+                if mode == ColMode::Skip {
+                    continue;
+                }
+                if out_c >= 16_384 {
+                    break;
+                }
+                let (v, is_date) = match mode {
+                    ColMode::Text => (Value::text(crate::model::intern_short_str(f)), false),
+                    ColMode::Date => {
+                        let (v, d) = detect_value(f, &self.opts);
+                        if d {
+                            (v, true)
+                        } else {
+                            (Value::text(crate::model::intern_short_str(f)), false)
+                        }
+                    }
+                    _ => detect_value(f, &self.opts),
+                };
+                if is_date {
+                    report.date_cells.push((dr, out_c));
+                }
+                sheet.set(dr, out_c, Cell { value: v, formula: None });
+                report.written += 1;
+                out_c += 1;
+            }
+        }
+        report
+    }
+}
+
+/// 规划分列（只读扫描一次）：
+/// - 若提供 `max_output_cells`：先以 O(pages) 探测源列实际非空行跨度做前置快检，
+///   并在逐行拆分循环中流式维护 `min_row..=max_row` 与 `max_cols`，一旦展开后单元格数超过上限
+///   立即提前中止返回 `Err(SplitLimitExceeded)`，绝不拆完百万行后再拒绝。
+/// - 未超限时同时统计覆盖格数并返回可直接 `apply` 的 [`SplitPlan`]。
+pub fn plan_text_to_columns(
+    sheet: &Sheet,
     region: (u32, u32, u32, u32),
     opts: &SplitOpts,
-    dry_run: bool,
-) -> SplitReport {
+    max_output_cells: Option<u64>,
+) -> Result<SplitPlan, SplitLimitExceeded> {
     let (r1, c1, r2, c2) = region;
+    let Some((first_non_empty, last_non_empty)) = split_column_non_empty_bounds(sheet, r1, c1, r2)
+    else {
+        return Ok(SplitPlan {
+            region,
+            opts: opts.clone(),
+            rows: Vec::new(),
+            non_empty_row_span: None,
+            preview: SplitReport::default(),
+        });
+    };
+    if let Some(limit) = max_output_cells {
+        let min_rect = split_expanded_rect(
+            region,
+            (first_non_empty, last_non_empty),
+            1,
+            opts.destination,
+        );
+        let min_cells = split_rect_cells(min_rect);
+        if min_cells > limit {
+            return Err(SplitLimitExceeded {
+                estimated_cells: min_cells,
+                limit,
+                rows_split: 0,
+            });
+        }
+    }
+
     let mut report = SplitReport::default();
     let mut rows: Vec<(u32, Vec<String>)> = Vec::new();
-    for (k, cell) in sheet.iter_rect_views((r1, c1, r2, c1)) {
+    let mut min_row: Option<u32> = None;
+    let mut max_row: u32 = first_non_empty;
+    for (k, cell) in sheet.iter_rect_views((first_non_empty, c1, last_non_empty, c1)) {
         let fields = cell.value().with_display_str(|text| {
             if text.is_empty() {
                 None
@@ -3283,76 +3853,83 @@ pub fn text_to_columns_ex(
                 .count(),
             None => fields.len(),
         };
+        let cur_min = *min_row.get_or_insert(k.row);
+        max_row = k.row;
         report.width = report.width.max(kept);
         rows.push((k.row, fields));
+
+        if let Some(limit) = max_output_cells {
+            let cur_cells = split_rect_cells(split_expanded_rect(
+                region,
+                (cur_min, max_row),
+                report.width,
+                opts.destination,
+            ));
+            let known_end_cells = split_rect_cells(split_expanded_rect(
+                region,
+                (cur_min, last_non_empty),
+                report.width,
+                opts.destination,
+            ));
+            let est = cur_cells.max(known_end_cells);
+            if est > limit {
+                return Err(SplitLimitExceeded {
+                    estimated_cells: est,
+                    limit,
+                    rows_split: rows.len(),
+                });
+            }
+        }
     }
+
+    let non_empty_row_span = min_row.map(|lo| (lo, max_row));
     let (dst_r0, dst_c0) = opts.destination.unwrap_or((r1, c1));
     let in_place = opts.destination.is_none() || opts.destination == Some((r1, c1));
-    let shift = report.width.saturating_sub(1) as u32;
-    if dry_run {
-        for (r, fields) in &rows {
-            let dr = dst_r0 + (*r - r1);
-            let skip_n = if in_place { 1 } else { 0 };
-            for (i, _) in fields.iter().enumerate().skip(skip_n) {
-                let c = dst_c0 + i as u32;
-                let occupied = sheet
-                    .get_view(dr, c)
-                    .is_some_and(|x| x.value().with_display_str(|s| !s.is_empty()));
-                if occupied {
-                    report.overwritten += 1;
-                }
-            }
-        }
-        return report;
-    }
-    // 仅原地拆分时把右侧原有列整体右移腾位置；指定了独立目标单元格时直接写目标区域
-    if in_place && shift > 0 {
-        let last = sheet.used_bounds().map(|b| b.3).unwrap_or(c2).max(c2);
-        if c1 + 1 <= last {
-            let mut to_shift: Vec<(u32, u32, Cell, u16)> = sheet
-                .iter_rect_views((r1, c1 + 1, r2, last))
-                .map(|(k, v)| (k.row, k.col, v.to_cell(), sheet.style_of(k.row, k.col)))
-                .collect();
-            to_shift.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            for (rr, cc, cell, st) in to_shift {
-                sheet.set(rr, cc + shift, cell);
-                sheet.set_style(rr, cc + shift, st);
-            }
-        }
-    }
+    let skip_n = if in_place { 1 } else { 0 };
     for (r, fields) in &rows {
-        let dr = dst_r0 + (*r - r1);
-        let mut out_c = dst_c0;
-        for (i, f) in fields.iter().enumerate() {
-            let mode = opts
-                .col_modes
-                .as_ref()
-                .and_then(|m| m.get(i).copied())
-                .unwrap_or(ColMode::General);
-            if mode == ColMode::Skip {
-                continue;
+        let dr = dst_r0.saturating_add(*r - r1);
+        if dr >= 1_048_576 {
+            continue;
+        }
+        for (i, _) in fields.iter().enumerate().skip(skip_n) {
+            let c = dst_c0.saturating_add(i as u32);
+            if c >= 16_384 {
+                break;
             }
-            let (v, is_date) = match mode {
-                ColMode::Text => (Value::text(crate::model::intern_short_str(f)), false),
-                ColMode::Date => {
-                    let (v, d) = detect_value(f, opts);
-                    if d {
-                        (v, true)
-                    } else {
-                        (Value::text(crate::model::intern_short_str(f)), false)
-                    }
-                }
-                _ => detect_value(f, opts),
-            };
-            if is_date {
-                report.date_cells.push((dr, out_c));
+            let occupied = sheet
+                .get_view(dr, c)
+                .is_some_and(|x| x.value().with_display_str(|s| !s.is_empty()));
+            if occupied {
+                report.overwritten += 1;
             }
-            sheet.set(dr, out_c, Cell { value: v, formula: None });
-            report.written += 1;
-            out_c += 1;
         }
     }
-    report
+    let _ = c2;
+    Ok(SplitPlan {
+        region,
+        opts: opts.clone(),
+        rows,
+        non_empty_row_span,
+        preview: report,
+    })
+}
+
+/// 分列：把区域每一行按分隔符拆开写回，右边原有的内容整体右移。
+///
+/// `dry_run` 为真时只统计会覆盖多少非空格子，不改表。
+pub fn text_to_columns_ex(
+    sheet: &mut Sheet,
+    region: (u32, u32, u32, u32),
+    opts: &SplitOpts,
+    dry_run: bool,
+) -> SplitReport {
+    let plan = plan_text_to_columns(sheet, region, opts, None)
+        .expect("unbounded text_to_columns_ex cannot exceed limit");
+    if dry_run {
+        plan.preview
+    } else {
+        plan.apply(sheet)
+    }
 }
 
 /// 兼容旧调用：单分隔符、不合并、不识别类型
@@ -4028,5 +4605,209 @@ mod wave5_data_tools_tests {
         // Cleared tail retains existing styles while moved surviving rows keep their source styles
         assert_eq!(pure_sh.style_of(1, 0), 11);
         assert_eq!(pure_sh.style_of(500, 0), ((500 % 4) + 10) as u16);
+    }
+
+    #[test]
+    fn split_plan_early_aborts_on_large_column_and_streaming_width_and_applies_once() {
+        let opts = SplitOpts::default();
+
+        // 1. Pre-check abort: 200,005 full rows -> fails before splitting even 1 row (`rows_split == 0`)
+        let mut full_col = Sheet::new("BigSplit");
+        for r in 0..200_005u32 {
+            full_col.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+        }
+        let err = plan_text_to_columns(
+            &full_col,
+            (0, 0, 200_004, 0),
+            &opts,
+            Some(MAX_SPLIT_OUTPUT_CELLS),
+        )
+        .unwrap_err();
+        assert_eq!(err.rows_split, 0, "must fail in O(pages) pre-check before splitting any row");
+        assert_eq!(err.limit, MAX_SPLIT_OUTPUT_CELLS);
+        assert_eq!(err.estimated_cells, 200_005);
+
+        // 2. Streaming width abort on row 0: 80,000 rows x 3 cols = 240,000 > 200,000
+        let mut wide_first = Sheet::new("WideFirst");
+        let three_col = Value::Text("a,b,c".into());
+        for r in 0..80_000u32 {
+            wide_first.set(r, 0, Cell { value: three_col.clone(), formula: None });
+        }
+        let err_wide = plan_text_to_columns(
+            &wide_first,
+            (0, 0, 79_999, 0),
+            &opts,
+            Some(MAX_SPLIT_OUTPUT_CELLS),
+        )
+        .unwrap_err();
+        assert_eq!(err_wide.rows_split, 1, "must abort immediately once first 3-col row pushes span*width > 200k");
+        assert_eq!(err_wide.estimated_cells, 240_000);
+
+        // 3. Mid-stream width jump abort: rows 0..=99 have 2 cols (160k <= 200k), row 100 jumps to 3 cols (240k > 200k)
+        let mut mid_jump = Sheet::new("MidJump");
+        let two_col = Value::Text("a,b".into());
+        for r in 0..80_000u32 {
+            let v = if r == 100 { three_col.clone() } else { two_col.clone() };
+            mid_jump.set(r, 0, Cell { value: v, formula: None });
+        }
+        let err_mid = plan_text_to_columns(
+            &mid_jump,
+            (0, 0, 79_999, 0),
+            &opts,
+            Some(MAX_SPLIT_OUTPUT_CELLS),
+        )
+        .unwrap_err();
+        assert_eq!(err_mid.rows_split, 101, "must abort immediately at row 100 instead of scanning all 80,000 rows");
+        assert_eq!(err_mid.estimated_cells, 240_000);
+
+        // 4. Sparse whole-column selection where col A only has rows 0..=4 while Z500000 exists -> MUST succeed
+        let mut sparse = Sheet::new("SparseSplit");
+        for r in 0..5u32 {
+            sparse.set(
+                r,
+                0,
+                Cell { value: Value::Text(format!("R{r},2026-03-0{}", r + 1).into()), formula: None },
+            );
+            sparse.set(r, 1, Cell { value: Value::Text(format!("Note{r}").into()), formula: None });
+        }
+        sparse.set(499_999, 25, Cell { value: Value::Text("far".into()), formula: None });
+        let plan = plan_text_to_columns(
+            &sparse,
+            (0, 0, 499_999, 0),
+            &opts,
+            Some(MAX_SPLIT_OUTPUT_CELLS),
+        )
+        .expect("sparse column must not be falsely rejected by far cell in another column");
+        assert_eq!(plan.non_empty_row_span, Some((0, 4)));
+        assert_eq!(plan.expanded_rect(), Some((0, 0, 4, 1)));
+        assert_eq!(plan.preview.width, 2);
+        assert_eq!(plan.preview.overwritten, 5);
+
+        let mut via_ex = sparse.clone();
+        let rep_plan = plan.apply(&mut sparse);
+        let rep_ex = text_to_columns_ex(&mut via_ex, (0, 0, 4, 0), &opts, false);
+        assert_eq!(rep_plan.written, rep_ex.written);
+        assert_eq!(rep_plan.width, rep_ex.width);
+        assert_eq!(rep_plan.date_cells, rep_ex.date_cells);
+        for r in 0..5u32 {
+            for c in 0..=2u32 {
+                assert_eq!(sparse.get(r, c), via_ex.get(r, c), "mismatch at ({r},{c})");
+            }
+        }
+        assert_eq!(sparse.value(499_999, 25), Value::Text("far".into()));
+    }
+
+    #[test]
+    fn distinct_rows_zero_overflow_buckets_and_forced_hash_collision_parity() {
+        // 1. 50,000 distinct rows + 10,000 duplicates -> exact first-occurrence keep with 0 overflow Vec buckets
+        let mut sh = Sheet::new("HighCardDedup");
+        for r in 0..50_000u32 {
+            sh.set(r, 0, Cell { value: Value::Text(format!("ID-{r:06}").into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number((r % 997) as f64), formula: None });
+        }
+        for i in 0..10_000u32 {
+            let r = 50_000 + i;
+            let src = i * 5;
+            sh.set(r, 0, Cell { value: Value::Text(format!("ID-{src:06}").into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number((src % 997) as f64), formula: None });
+        }
+        let (rect, keep, overflow_buckets) =
+            distinct_rows_with_stats(&sh, (0, 0, 59_999, 1), &[0, 1], false).unwrap();
+        assert_eq!(rect, (0, 0, 59_999, 1));
+        assert_eq!(keep.len(), 50_000);
+        assert_eq!(keep[0], 0);
+        assert_eq!(keep[49_999], 49_999);
+        assert_eq!(
+            overflow_buckets, 0,
+            "collision-free high-cardinality dedup must allocate 0 overflow Vec buckets"
+        );
+
+        // 2. Forced 64-bit hash collision test on `RowHashBuckets`:
+        //    5 distinct values sharing identical hash + duplicates of primary & overflow entries.
+        let labels = ["alpha", "beta", "alpha", "gamma", "beta", "delta", "gamma", "epsilon", "epsilon"];
+        let mut buckets = RowHashBuckets::new();
+        let mut kept_rows = Vec::new();
+        for row in 0..labels.len() as u32 {
+            if buckets.insert_if_distinct(0xDEAD_BEEF_CAFE_BABE, row, |a, b| {
+                labels[a as usize] == labels[b as usize]
+            }) {
+                kept_rows.push(row);
+            }
+        }
+        assert_eq!(kept_rows, vec![0, 1, 3, 5, 7]);
+        assert_eq!(buckets.overflow_bucket_count(), 1);
+    }
+
+    #[test]
+    fn remove_duplicates_with_sample_matches_plan_remove_duplicates_with_styles_formulas_dynamic_and_notes() {
+        let mut base = Sheet::new("DedupParity");
+        base.set_row_style(4, 7);
+        let keys = ["A", "B", "A", "C", "B", "D", "A", "E"];
+        for (i, k) in keys.iter().enumerate() {
+            let r = i as u32;
+            base.set(r, 0, Cell { value: Value::Text((*k).into()), formula: None });
+            base.set(r, 1, Cell { value: Value::Number((r + 10) as f64), formula: None });
+            base.set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number(((r + 10) * 2) as f64),
+                    formula: Some(format!("=B{}*2", r + 1).into()),
+                },
+            );
+            base.set_style(r, 0, (r % 3 + 1) as u16);
+        }
+        // Dynamic declaration on surviving moved row 5 ("D") and deleted duplicate row 2 ("A")
+        base.set_dynamic_formula_declaration(5, 2, true);
+        base.set_dynamic_formula_declaration(2, 2, true);
+        base.notes.insert(
+            crate::model::CellRef::new(5, 0),
+            crate::notes::Note { r: 5, c: 0, text: "D-note".into(), author: "T".into() },
+        );
+        base.hyperlinks.insert(
+            (7, 1),
+            crate::hyperlinks::Hyperlink {
+                target: "https://example.invalid/e".into(),
+                external: true,
+                tooltip: "E".into(),
+                ..Default::default()
+            },
+        );
+        base.rich.insert(
+            (7, 0),
+            vec![crate::richtext::RichRun { bold: true, ..crate::richtext::RichRun::plain("E") }],
+        );
+
+        let rect = (0, 0, 7, 2);
+        let expected_plan = plan_remove_duplicates(&base, 0, rect, &[0], false);
+        let mut expected = base.clone();
+        expected_plan.apply(&mut expected);
+
+        let mut actual = base.clone();
+        let rep = remove_duplicates_with_sample(&mut actual, 0, rect, &[0], false, 5);
+        assert_eq!(rep.removed_rows, expected_plan.count);
+        assert_eq!(rep.changed_cells, expected_plan.deltas.len());
+        assert_eq!(rep.notes_changed, !expected_plan.notes.is_empty());
+        assert_eq!(rep.sample.len(), expected_plan.deltas.len().min(5));
+        for (got, want) in rep.sample.iter().zip(expected_plan.deltas.iter()) {
+            assert_eq!(
+                (got.row, got.col, &got.before, &got.after, got.before_style, got.after_style, got.dynamic),
+                (want.row, want.col, &want.before, &want.after, want.before_style, want.after_style, want.dynamic)
+            );
+        }
+        for r in 0..=7u32 {
+            for c in 0..=2u32 {
+                assert_eq!(actual.get(r, c), expected.get(r, c), "cell mismatch at ({r},{c})");
+                assert_eq!(actual.style_of(r, c), expected.style_of(r, c), "style mismatch at ({r},{c})");
+                assert_eq!(
+                    actual.is_declared_dynamic_formula(r, c),
+                    expected.is_declared_dynamic_formula(r, c),
+                    "dynamic decl mismatch at ({r},{c})"
+                );
+            }
+        }
+        assert_eq!(actual.notes, expected.notes);
+        assert_eq!(actual.hyperlinks, expected.hyperlinks);
+        assert_eq!(actual.rich, expected.rich);
     }
 }

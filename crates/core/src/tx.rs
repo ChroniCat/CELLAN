@@ -212,6 +212,13 @@ pub enum TxIntent {
     /// Single-sheet value batch that explicitly strips target character-level rich text runs
     /// (`Sheet::rich`) even when plain text is unchanged (e.g. Paste Values to Visible Cells).
     CellBatchStripRich(CellBatchIntent),
+    /// Atomic data table write: updates the `{=TABLE(...)}` output cells and registers
+    /// `(CellRef::new(r1, c1), out_rect)` in `Sheet::arrays` within one single undoable transaction.
+    DataTable {
+        sheet: usize,
+        out_rect: (u32, u32, u32, u32),
+        cells: Vec<((u32, u32), Cell)>,
+    },
     /// Apply a host-committed or locally prepared collaborative canvas objects patch
     /// through `WorkbookTx` (shapes/textboxes, charts, pictures, picture-to-cell embed).
     CanvasObjects {
@@ -427,6 +434,7 @@ impl TxIntent {
                 DefinedNameIntent::ReplaceAll { .. } => "更新名称".into(),
             },
             Self::CellBatch(_) | Self::CellBatchStripRich(_) => "批量写入".into(),
+            Self::DataTable { .. } => "模拟运算表".into(),
             Self::CanvasObjects { patch, .. } => patch.label().into(),
             Self::Table(table) => table.default_label(),
             Self::DeleteRowIntervals { .. } => "批量删除行".into(),
@@ -949,7 +957,9 @@ impl TxPatch {
                 .ok()
                 .map(Self::Subtotal),
             TxIntent::ApplySubtotalPatch { patch, .. } => Some(Self::Subtotal((**patch).clone())),
-            TxIntent::CellBatch(_) | TxIntent::CellBatchStripRich(_) => None,
+            TxIntent::CellBatch(_)
+            | TxIntent::CellBatchStripRich(_)
+            | TxIntent::DataTable { .. } => None,
         }
     }
 
@@ -1329,6 +1339,13 @@ pub enum TxDelta {
         /// A compound batch may target more than one sheet.
         inherited_before: Vec<(usize, crate::model::CellJournal)>,
     },
+    /// Atomic cell + legacy CSE array registry edit (used by background Data Table commits).
+    DataTable {
+        sheet: usize,
+        sheet_id: u64,
+        deltas: Arc<Vec<CellDelta>>,
+        arrays: crate::undo::ArrayEdit,
+    },
 }
 
 impl TxDelta {
@@ -1338,6 +1355,9 @@ impl TxDelta {
         match self {
             Self::SparseShift { deltas, .. } => deltas.is_empty(),
             Self::CellBatch { deltas, rich, .. } => deltas.is_empty() && rich.is_empty(),
+            Self::DataTable { deltas, arrays, .. } => {
+                deltas.is_empty() && arrays.before == arrays.after
+            }
             Self::Meta(edit) => edit.is_empty(),
             Self::DefinedNames { before, after } => before == after,
             Self::Table { patch, .. } => patch.is_empty(),
@@ -1428,6 +1448,21 @@ impl TxCommit {
                         meta: Vec::new(),
                         rich: rich.clone(),
                         overwritten_spills: overwritten_spills.clone(),
+                    },
+                )
+            }
+            TxDelta::DataTable { deltas, .. } => {
+                let (data, styles, sync_cells, sync_styles) = classify_cell_deltas(deltas, &[]);
+                (
+                    TxChangeSet {
+                        data,
+                        styles,
+                        meta: TxMetaChanges::default(),
+                    },
+                    TxCollabSync {
+                        cells: sync_cells,
+                        styles: sync_styles,
+                        ..TxCollabSync::default()
                     },
                 )
             }
@@ -2867,6 +2902,26 @@ impl WorkbookTx {
                 }
                 Ok(())
             }
+            TxIntent::DataTable {
+                sheet,
+                out_rect: (r1, c1, r2, c2),
+                cells,
+            } => {
+                if wb.sheets.get(*sheet).is_none() {
+                    return Err(TxError::InvalidSheet);
+                }
+                if r1 > r2
+                    || c1 > c2
+                    || *r2 >= crate::sync::MAX_ROWS
+                    || *c2 >= crate::sync::MAX_COLS
+                    || cells.iter().any(|&((r, c), _)| {
+                        r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS
+                    })
+                {
+                    return Err(TxError::InvalidCellCoord);
+                }
+                Ok(())
+            }
             TxIntent::CanvasObjects { patch, .. } => {
                 if !patch.can_install(wb) {
                     return Err(TxError::CollabRejected);
@@ -3094,6 +3149,11 @@ impl WorkbookTx {
             TxIntent::CellBatchStripRich(batch) => {
                 Self::execute_cell_batch_impl(wb, batch, label, focus, true)
             }
+            TxIntent::DataTable {
+                sheet,
+                out_rect,
+                cells,
+            } => Self::execute_data_table(wb, sheet, out_rect, cells, label, focus),
             TxIntent::CanvasObjects { patch, forward } => {
                 Self::execute_canvas_objects(wb, patch, forward, label, focus)
             }
@@ -3117,6 +3177,62 @@ impl WorkbookTx {
                 Self::execute_subtotal_patch(wb, patch, forward, label, focus)
             }
         }
+    }
+
+    fn execute_data_table(
+        wb: &mut Workbook,
+        sheet: usize,
+        out_rect: (u32, u32, u32, u32),
+        cells: Vec<((u32, u32), Cell)>,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let Some(sh_ro) = wb.sheets.get(sheet) else {
+            return Err(TxError::InvalidSheet);
+        };
+        let sheet_id = sh_ro.identity;
+        let keys: Vec<(u32, u32)> = cells.iter().map(|&(pos, _)| pos).collect();
+        let before_cells = crate::undo::capture(sh_ro, sheet, &keys);
+        let before_arrays = sh_ro.arrays.clone();
+        let (or1, oc1, _, _) = out_rect;
+        {
+            let sh = wb.sheet_mut(sheet);
+            for ((r, c), cell) in cells {
+                sh.set(r, c, cell);
+            }
+            let anchor = crate::model::CellRef::new(or1, oc1);
+            sh.arrays.retain(|(a, _)| *a != anchor);
+            sh.arrays.push((anchor, out_rect));
+        }
+        let after_arrays = wb.sheet(sheet).arrays.clone();
+        let deltas = crate::undo::finish(before_cells, wb.sheet(sheet));
+        if deltas.is_empty() && before_arrays == after_arrays {
+            return Err(TxError::NoOp);
+        }
+        wb.dirty = true;
+        let deltas_arc = Arc::new(deltas);
+        let effects = TxEffects {
+            recalc: RecalcScope::Full,
+            invalidate_deps: true,
+            invalidate_render_caches: false,
+            coord_changed: false,
+            structural: false,
+            detached_sources: false,
+            revision_deltas: Arc::clone(&deltas_arc),
+            touched_sheets: vec![sheet],
+            new_focus: None,
+        };
+        let delta = TxDelta::DataTable {
+            sheet,
+            sheet_id,
+            deltas: deltas_arc,
+            arrays: crate::undo::ArrayEdit {
+                sheet,
+                before: before_arrays,
+                after: after_arrays,
+            },
+        };
+        Ok(TxCommit::from_delta(label, focus, delta, effects, 0))
     }
 
     fn execute_axis_structural_patch(
