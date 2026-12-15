@@ -1054,7 +1054,7 @@ enum PreparedChanges {
     Cells(data_tools::RowChanges),
     Room { count: usize },
     CowSort {
-        order_perm: data_tools::LinePermutation,
+        order_perm: Option<data_tools::LinePermutation>,
         moved_lines: usize,
         total: usize,
         sample: Vec<sheetcore::undo::CellDelta>,
@@ -1361,7 +1361,57 @@ impl SheetApp {
                             }
                         }
                     }
-                    Operation::Dedup { .. } => None,
+                    Operation::Dedup { cols, header, .. } => {
+                        sort_filter::validate_sort_region(&snapshot, rect)?;
+                        if shared {
+                            let rep = data_tools::remove_duplicates_with_sample(
+                                &mut prepared,
+                                index,
+                                rect,
+                                cols,
+                                *header,
+                                0,
+                            );
+                            return Ok((
+                                snapshot,
+                                prepared,
+                                PreparedChanges::Room {
+                                    count: rep.removed_rows,
+                                },
+                            ));
+                        }
+                        let rep = data_tools::remove_duplicates_with_sample(
+                            &mut prepared,
+                            index,
+                            rect,
+                            cols,
+                            *header,
+                            sheetcore::revision::MAX_CELLS,
+                        );
+                        let batch = (rep.changed_cells > 0 || rep.notes_changed)
+                            .then(|| {
+                                sheetcore::undo::PreparedCowBatch::from_sheets(
+                                    worker_op.label(),
+                                    index,
+                                    &snapshot,
+                                    &prepared,
+                                    focus,
+                                    0,
+                                )
+                            })
+                            .flatten();
+                        return Ok((
+                            snapshot,
+                            prepared,
+                            PreparedChanges::CowSort {
+                                order_perm: None,
+                                moved_lines: rep.removed_rows,
+                                total: rep.changed_cells,
+                                sample: rep.sample,
+                                batch,
+                            },
+                        ));
+                    }
                 };
                 if let Some(order) = sort {
                     if shared {
@@ -1391,7 +1441,7 @@ impl SheetApp {
                         snapshot,
                         prepared,
                         PreparedChanges::CowSort {
-                            order_perm,
+                            order_perm: Some(order_perm),
                             moved_lines,
                             total,
                             sample,
@@ -1463,6 +1513,12 @@ impl SheetApp {
             }
             match changes {
                 PreparedChanges::Room { count } => {
+                    if count == 0 {
+                        self.clear_notice_tag("reorder_err");
+                        self.status = pending.operation.completed(0);
+                        std::thread::spawn(move || drop((source, prepared)));
+                        return;
+                    }
                     let mut draft = self.wb.clone();
                     draft.take_reorder_changes(pending.sheet, &mut prepared);
                     self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,count);
@@ -1522,10 +1578,14 @@ impl SheetApp {
                         None,
                     );
                     self.recalc_filter_hidden_on(pending.sheet);
-                    self.record_revision_sample(operation.label(), &sample, total);
+                    if total > 0 {
+                        self.record_revision_sample(operation.label(), &sample, total);
+                    }
                     if let Some(batch) = batch {
                         self.undo.push_prepared_cow_batch(batch);
-                        self.undo.tag_sorted_cells(order_perm);
+                        if let Some(order_perm) = order_perm {
+                            self.undo.tag_sorted_cells(order_perm);
+                        }
                     }
                     std::thread::spawn(move || drop((source, prepared)));
                 }

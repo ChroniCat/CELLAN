@@ -29,17 +29,99 @@ impl ConsFn {
             ConsFn::Min => "最小值",
         }
     }
-    fn fold(self, vals: &[f64]) -> f64 {
-        if vals.is_empty() {
+}
+
+/// 紧凑单格在线统计累加器（常数空间 O(1)，零每格 `Vec<f64>` 堆分配）。
+///
+/// 采用 Welford 递推维护均值与二阶中心矩 `m2`，在单次流式扫描中同时支持
+/// 求和、计数、平均值、最大值、最小值、乘积、样本/总体方差与标准差，避免大基数偏移下的灾难性抵消。
+#[derive(Clone, Copy, Debug)]
+pub struct ConsAcc {
+    pub count: u64,
+    pub sum: f64,
+    pub min: f64,
+    pub max: f64,
+    pub product: f64,
+    pub mean: f64,
+    pub m2: f64,
+}
+
+impl Default for ConsAcc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConsAcc {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            sum: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            product: 1.0,
+            mean: 0.0,
+            m2: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, x: f64) {
+        self.count += 1;
+        self.sum += x;
+        if self.count == 1 {
+            self.min = x;
+            self.max = x;
+            self.product = x;
+        } else {
+            self.min = self.min.min(x);
+            self.max = self.max.max(x);
+            self.product *= x;
+        }
+        let delta = x - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = x - self.mean;
+        self.m2 += delta * delta2;
+    }
+
+    #[inline]
+    pub fn finish(&self, f: ConsFn) -> f64 {
+        if self.count == 0 {
             return 0.0;
         }
-        match self {
-            ConsFn::Sum => vals.iter().sum(),
-            ConsFn::Count => vals.len() as f64,
-            ConsFn::Average => vals.iter().sum::<f64>() / vals.len() as f64,
-            ConsFn::Max => vals.iter().cloned().fold(f64::MIN, f64::max),
-            ConsFn::Min => vals.iter().cloned().fold(f64::MAX, f64::min),
+        match f {
+            ConsFn::Sum => self.sum,
+            ConsFn::Count => self.count as f64,
+            ConsFn::Average => self.sum / (self.count as f64),
+            ConsFn::Max => self.max,
+            ConsFn::Min => self.min,
         }
+    }
+
+    #[inline]
+    pub fn product_val(&self) -> f64 {
+        if self.count == 0 { 0.0 } else { self.product }
+    }
+
+    #[inline]
+    pub fn var_sample(&self) -> Option<f64> {
+        (self.count >= 2).then(|| self.m2 / ((self.count - 1) as f64))
+    }
+
+    #[inline]
+    pub fn var_pop(&self) -> Option<f64> {
+        (self.count >= 1).then(|| self.m2 / (self.count as f64))
+    }
+
+    #[inline]
+    pub fn stddev_sample(&self) -> Option<f64> {
+        self.var_sample().map(|v| v.max(0.0).sqrt())
+    }
+
+    #[inline]
+    pub fn stddev_pop(&self) -> Option<f64> {
+        self.var_pop().map(|v| v.max(0.0).sqrt())
     }
 }
 
@@ -166,6 +248,9 @@ pub fn format_external_ref(path: &Path, sheet: &str, range: &str) -> String {
 }
 
 /// 对任意来源工作表集合规划合并计算输出（不直接修改目标工作簿，支持跨工作簿来源）。
+///
+/// 采用单层跨源稀疏在线统计表（`HashMap<u64, ConsAcc>`）配合稀疏矩形迭代器 `iter_rect_views`，
+/// 彻底消除三维 `Vec<Vec<Vec<f64>>>` 槽位与逐格堆分配。
 pub fn plan_consolidate_sheets(
     at: (u32, u32),
     sources: &[SheetSource<'_>],
@@ -176,15 +261,16 @@ pub fn plan_consolidate_sheets(
     if sources.is_empty() {
         return Err("至少给一个引用位置".into());
     }
-    // 收集每个源的数值网格
-    struct Grid {
-        row_map: std::collections::HashMap<String, usize>,
-        col_map: std::collections::HashMap<String, usize>,
-        row_labels: Vec<String>,
-        col_labels: Vec<String>,
-        vals: Vec<Vec<Vec<f64>>>,
-    }
-    let mut grids: Vec<Grid> = Vec::new();
+    let mut rows: Vec<String> = Vec::new();
+    let mut cols: Vec<String> = Vec::new();
+    let mut row_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut col_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut max_pos_rows: usize = 0;
+    let mut max_pos_cols: usize = 0;
+    let mut acc_map: std::collections::HashMap<u64, ConsAcc> = std::collections::HashMap::new();
+    let mut src_row_ids: Vec<usize> = Vec::new();
+    let mut src_col_ids: Vec<usize> = Vec::new();
+
     for s in sources {
         let sh = s.sheet;
         let (r1, c1, mut r2, mut c2) = s.rect;
@@ -199,88 +285,95 @@ pub fn plan_consolidate_sheets(
             if row_labels { r1 + 1 } else { r1 },
             if col_labels { c1 + 1 } else { c1 },
         );
-        let rows = if r2 >= dr { r2 - dr + 1 } else { 0 };
-        let cols = if c2 >= dc { c2 - dc + 1 } else { 0 };
-        if rows == 0 || cols == 0 {
+        let src_rows = if r2 >= dr { r2 - dr + 1 } else { 0 };
+        let src_cols = if c2 >= dc { c2 - dc + 1 } else { 0 };
+        if src_rows == 0 || src_cols == 0 {
             return Err(format!(
                 "区域 {} 太小（勾了标签时至少要有标签行/列）",
                 s.label
             ));
         }
-        if (rows as u64) * (cols as u64) > 500_000 {
+        if (src_rows as u64) * (src_cols as u64) > 500_000 {
             return Err(format!(
                 "区域 {} 过大（超过 50 万单元格），请缩小选区范围",
                 s.label
             ));
         }
-        let mut g = Grid {
-            row_map: std::collections::HashMap::with_capacity(rows as usize),
-            col_map: std::collections::HashMap::with_capacity(cols as usize),
-            row_labels: Vec::with_capacity(rows as usize),
-            col_labels: Vec::with_capacity(cols as usize),
-            vals: vec![vec![Vec::new(); cols as usize]; rows as usize],
-        };
-        for i in 0..rows {
-            let lbl = if col_labels {
-                sh.value(dr + i, c1).display()
-            } else {
-                format!("第{}行", i + 1)
+
+        if col_labels {
+            src_row_ids.clear();
+            src_row_ids.reserve(src_rows as usize);
+            for i in 0..src_rows {
+                let lbl = sh.value(dr + i, c1).display();
+                let gr = if let Some(&existing) = row_map.get(&lbl) {
+                    existing
+                } else {
+                    let next = rows.len();
+                    rows.push(lbl.clone());
+                    row_map.insert(lbl, next);
+                    next
+                };
+                src_row_ids.push(gr);
+            }
+        } else {
+            max_pos_rows = max_pos_rows.max(src_rows as usize);
+        }
+
+        if row_labels {
+            src_col_ids.clear();
+            src_col_ids.reserve(src_cols as usize);
+            for j in 0..src_cols {
+                let lbl = sh.value(r1, dc + j).display();
+                let gc = if let Some(&existing) = col_map.get(&lbl) {
+                    existing
+                } else {
+                    let next = cols.len();
+                    cols.push(lbl.clone());
+                    col_map.insert(lbl, next);
+                    next
+                };
+                src_col_ids.push(gc);
+            }
+        } else {
+            max_pos_cols = max_pos_cols.max(src_cols as usize);
+        }
+
+        for (cell_ref, view) in sh.iter_rect_views((dr, dc, r2, c2)) {
+            let Some(n) = view.as_f64() else {
+                continue;
             };
-            g.row_map.entry(lbl.clone()).or_insert(i as usize);
-            g.row_labels.push(lbl);
-        }
-        for j in 0..cols {
-            let lbl = if row_labels {
-                sh.value(r1, dc + j).display()
+            let local_r = (cell_ref.row - dr) as usize;
+            let local_c = (cell_ref.col - dc) as usize;
+            let gr = if col_labels {
+                src_row_ids[local_r]
             } else {
-                format!("第{}列", j + 1)
+                local_r
             };
-            g.col_map.entry(lbl.clone()).or_insert(j as usize);
-            g.col_labels.push(lbl);
-        }
-        for i in 0..rows {
-            for j in 0..cols {
-                if let Value::Number(n) = sh.value(dr + i, dc + j) {
-                    let ri = *g
-                        .row_map
-                        .get(&g.row_labels[i as usize])
-                        .unwrap_or(&(i as usize));
-                    let cj = *g
-                        .col_map
-                        .get(&g.col_labels[j as usize])
-                        .unwrap_or(&(j as usize));
-                    g.vals[ri][cj].push(n);
-                }
-            }
-        }
-        grids.push(g);
-    }
-    // 汇总标签（保持出现顺序，O(1) 哈希去重替代 O(N^2) Vec::contains）
-    let mut rows: Vec<String> = Vec::new();
-    let mut cols: Vec<String> = Vec::new();
-    let mut seen_rows: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for g in &grids {
-        for r in &g.row_labels {
-            if seen_rows.insert(r.clone()) {
-                rows.push(r.clone());
-            }
-        }
-        for c in &g.col_labels {
-            if seen_cols.insert(c.clone()) {
-                cols.push(c.clone());
-            }
+            let gc = if row_labels {
+                src_col_ids[local_c]
+            } else {
+                local_c
+            };
+            let key = ((gr as u64) << 32) | (gc as u64);
+            acc_map.entry(key).or_default().push(n);
         }
     }
-    if (rows.len() as u64) * (cols.len() as u64) > 500_000 {
+
+    let total_rows = if col_labels { rows.len() } else { max_pos_rows };
+    let total_cols = if row_labels { cols.len() } else { max_pos_cols };
+    if (total_rows as u64) * (total_cols as u64) > 500_000 {
         return Err("合并计算结果矩阵超过 50 万单元格上限".into());
     }
+
     // 写结果：左上角标签 + 表头 + 数据
     // 参数语义（与 UI 复选框一致）：
     // - `row_labels`: 首行作为列标签
     // - `col_labels`: 最左列作为行标签
     let (ar, ac) = at;
-    let mut writes: Vec<((u32, u32), Cell)> = Vec::new();
+    let est_writes = total_rows * total_cols
+        + if row_labels { 1 + total_cols } else { 0 }
+        + if col_labels { total_rows } else { 0 };
+    let mut writes: Vec<((u32, u32), Cell)> = Vec::with_capacity(est_writes);
     if row_labels {
         writes.push((
             (ar, ac),
@@ -299,29 +392,22 @@ pub fn plan_consolidate_sheets(
             ));
         }
     }
-    for (i, r) in rows.iter().enumerate() {
+    for i in 0..total_rows {
         let rr = ar + 1 + i as u32;
         if col_labels {
             writes.push((
                 (rr, ac),
                 Cell {
-                    value: Value::Text(r.clone().into()),
+                    value: Value::Text(rows[i].clone().into()),
                     formula: None,
                 },
             ));
         }
-        for (j, c) in cols.iter().enumerate() {
-            let mut vals: Vec<f64> = Vec::new();
-            for g in &grids {
-                let Some(&ri) = g.row_map.get(r) else {
-                    continue;
-                };
-                let Some(&cj) = g.col_map.get(c) else {
-                    continue;
-                };
-                vals.extend(g.vals[ri][cj].iter().copied());
-            }
-            let v = f.fold(&vals);
+        let row_prefix = (i as u64) << 32;
+        for j in 0..total_cols {
+            let v = acc_map
+                .get(&(row_prefix | (j as u64)))
+                .map_or(0.0, |acc| acc.finish(f));
             writes.push((
                 (rr, ac + 1 + j as u32),
                 Cell {
@@ -333,8 +419,8 @@ pub fn plan_consolidate_sheets(
     }
     Ok(ConsPlan {
         report: ConsReport {
-            rows: rows.len(),
-            cols: cols.len(),
+            rows: total_rows,
+            cols: total_cols,
         },
         writes,
     })
@@ -464,5 +550,114 @@ mod tests {
         assert_eq!((rep.rows, rep.cols), (2, 1));
         assert_eq!(wb.sheets[2].value(1, 1).display(), "170");
         assert_eq!(wb.sheets[2].value(2, 1).display(), "80");
+    }
+
+    #[test]
+    fn all_functions_handle_negatives_duplicates_and_missing_combinations() {
+        let mut wb = Workbook::new_blank();
+        let mut a = Sheet::new("A");
+        a.set(0, 0, Cell { value: Value::Text("区域".into()), formula: None });
+        a.set(0, 1, Cell { value: Value::Text("利润".into()), formula: None });
+        a.set(0, 2, Cell { value: Value::Text("成本".into()), formula: None });
+        // 同一源内重复行标签「华北」应合并统计
+        a.set(1, 0, Cell { value: Value::Text("华北".into()), formula: None });
+        a.set(1, 1, Cell { value: Value::Number(-12.5), formula: None });
+        a.set(1, 2, Cell { value: Value::Number(40.0), formula: None });
+        a.set(2, 0, Cell { value: Value::Text("华北".into()), formula: None });
+        a.set(2, 1, Cell { value: Value::Number(-3.5), formula: None });
+        a.set(2, 2, Cell { value: Value::Text("忽略文本".into()), formula: None });
+
+        let mut b = Sheet::new("B");
+        b.set(0, 0, Cell { value: Value::Text("区域".into()), formula: None });
+        b.set(0, 1, Cell { value: Value::Text("利润".into()), formula: None });
+        b.set(1, 0, Cell { value: Value::Text("华北".into()), formula: None });
+        b.set(1, 1, Cell { value: Value::Number(-20.0), formula: None });
+        b.set(2, 0, Cell { value: Value::Text("华南".into()), formula: None });
+        b.set(2, 1, Cell { value: Value::Number(15.0), formula: None });
+
+        wb.sheets = vec![a, b, Sheet::new("结果")];
+        let src = vec![
+            Source { sheet: "A".into(), rect: (0, 0, 2, 2) },
+            Source { sheet: "B".into(), rect: (0, 0, 2, 1) },
+        ];
+
+        // Max on all-negative set {-12.5, -3.5, -20.0} = -3.5; missing (华南, 成本) = 0
+        let mut wb_max = wb.clone();
+        consolidate(&mut wb_max, 2, (0, 0), &src, ConsFn::Max, true, true).unwrap();
+        assert_eq!(wb_max.sheets[2].value(1, 1), Value::Number(-3.5));
+        assert_eq!(wb_max.sheets[2].value(2, 2), Value::Number(0.0));
+
+        // Min on {-12.5, -3.5, -20.0} = -20.0
+        let mut wb_min = wb.clone();
+        consolidate(&mut wb_min, 2, (0, 0), &src, ConsFn::Min, true, true).unwrap();
+        assert_eq!(wb_min.sheets[2].value(1, 1), Value::Number(-20.0));
+        assert_eq!(wb_min.sheets[2].value(1, 2), Value::Number(40.0));
+
+        // Sum / Count / Average
+        let mut wb_sum = wb.clone();
+        consolidate(&mut wb_sum, 2, (0, 0), &src, ConsFn::Sum, true, true).unwrap();
+        assert_eq!(wb_sum.sheets[2].value(1, 1), Value::Number(-36.0));
+        assert_eq!(wb_sum.sheets[2].value(2, 1), Value::Number(15.0));
+
+        let mut wb_cnt = wb.clone();
+        consolidate(&mut wb_cnt, 2, (0, 0), &src, ConsFn::Count, true, true).unwrap();
+        assert_eq!(wb_cnt.sheets[2].value(1, 1), Value::Number(3.0));
+        assert_eq!(wb_cnt.sheets[2].value(1, 2), Value::Number(1.0));
+        assert_eq!(wb_cnt.sheets[2].value(2, 2), Value::Number(0.0));
+
+        let mut wb_avg = wb.clone();
+        consolidate(&mut wb_avg, 2, (0, 0), &src, ConsFn::Average, true, true).unwrap();
+        assert_eq!(wb_avg.sheets[2].value(1, 1), Value::Number(-12.0));
+    }
+
+    #[test]
+    fn online_accumulator_welford_precision_and_all_stats() {
+        // Large offset tests Welford stability (naive E[X^2]-E[X]^2 loses precision here)
+        let mut acc = ConsAcc::new();
+        for x in [1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0, 1e9 + 4.0] {
+            acc.push(x);
+        }
+        assert_eq!(acc.count, 4);
+        assert!((acc.finish(ConsFn::Sum) - (4e9 + 10.0)).abs() < 1e-6);
+        assert!((acc.finish(ConsFn::Average) - (1e9 + 2.5)).abs() < 1e-9);
+        assert_eq!(acc.finish(ConsFn::Min), 1e9 + 1.0);
+        assert_eq!(acc.finish(ConsFn::Max), 1e9 + 4.0);
+        // Var_p({1,2,3,4}) = 1.25, Var_s({1,2,3,4}) = 5/3
+        assert!((acc.var_pop().unwrap() - 1.25).abs() < 1e-9);
+        assert!((acc.var_sample().unwrap() - (5.0 / 3.0)).abs() < 1e-9);
+        assert!((acc.stddev_pop().unwrap() - 1.25_f64.sqrt()).abs() < 1e-9);
+        assert!((acc.stddev_sample().unwrap() - (5.0_f64 / 3.0).sqrt()).abs() < 1e-9);
+
+        let mut prod = ConsAcc::new();
+        assert_eq!(prod.product_val(), 0.0);
+        assert!(prod.var_sample().is_none());
+        assert!(prod.var_pop().is_none());
+        prod.push(2.0);
+        assert!(prod.var_sample().is_none());
+        assert_eq!(prod.var_pop(), Some(0.0));
+        prod.push(-3.0);
+        prod.push(4.0);
+        assert_eq!(prod.product_val(), -24.0);
+    }
+
+    #[test]
+    fn sparse_large_sources_consolidate_without_dense_3d_allocation() {
+        // 500x400 = 200,000 cells per source (two sources = 400,000 cells) with sparse data
+        let mut a = Sheet::new("S1");
+        let mut b = Sheet::new("S2");
+        a.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        a.set(499, 399, Cell { value: Value::Number(25.0), formula: None });
+        b.set(0, 0, Cell { value: Value::Number(30.0), formula: None });
+        b.set(499, 399, Cell { value: Value::Number(75.0), formula: None });
+        let sources = [
+            SheetSource { label: "S1".into(), sheet: &a, rect: (0, 0, 499, 399) },
+            SheetSource { label: "S2".into(), sheet: &b, rect: (0, 0, 499, 399) },
+        ];
+        let plan = plan_consolidate_sheets((0, 0), &sources, ConsFn::Sum, false, false).unwrap();
+        assert_eq!((plan.report.rows, plan.report.cols), (500, 400));
+        let first = plan.writes.iter().find(|(pos, _)| *pos == (1, 1)).unwrap();
+        let last = plan.writes.iter().find(|(pos, _)| *pos == (500, 400)).unwrap();
+        assert_eq!(first.1.value, Value::Number(40.0));
+        assert_eq!(last.1.value, Value::Number(100.0));
     }
 }

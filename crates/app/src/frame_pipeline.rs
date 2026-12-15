@@ -2151,6 +2151,24 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 }
             }
         }
+        if let Some(rx) = &st.app.recent_manual_prune_rx {
+            match rx.try_recv() {
+                Ok((removed, paths)) => {
+                    st.app.recent_manual_prune_rx = None;
+                    st.app.recent_cache = None;
+                    st.app.tree.set_recent(paths);
+                    *st.status = if removed > 0 {
+                        format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
+                    } else {
+                        "没有可清理的失效本地文件记录".into()
+                    };
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    st.app.recent_manual_prune_rx = None;
+                }
+            }
+        }
     }
     frame_start
 }
@@ -5870,6 +5888,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
             || st.tasks.audit_recovery_rx.is_some()
             || st.tasks.clean_export_rx.is_some()
             || st.tasks.pdf_export.is_some()
+            || st.tasks.png_export.is_some()
             || st.tasks.open_aux_rx.is_some()
             || st.workspace.tabs.iter().any(|t| {
                 matches!(
@@ -5879,6 +5898,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                             || d.core.tasks.audit_sync_rx.is_some()
                             || d.core.tasks.audit_recovery_rx.is_some()
                             || d.core.tasks.clean_export_rx.is_some()
+                            || d.core.tasks.png_export.is_some()
                             || d.core.tasks.open_aux_rx.is_some()
                 )
             })

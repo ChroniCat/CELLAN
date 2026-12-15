@@ -849,13 +849,75 @@ impl SheetApp {
         }
     }
 
+    /// 在后台线程探测外部工作簿的首表名与 `used_bounds()`，避免 UI 线程同步 `xlsx::load` 卡死界面。
+    pub(crate) fn spawn_consolidate_ext_probe(
+        path: PathBuf,
+        en: bool,
+        wake: egui::Context,
+    ) -> std::sync::mpsc::Receiver<Result<String, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+            let outcome = match sheetcore::xlsx::load(&path) {
+                Ok(ext_wb) => {
+                    let sh_name = ext_wb
+                        .sheets
+                        .first()
+                        .map(|s| s.name.as_str())
+                        .unwrap_or("Sheet1");
+                    let rng = ext_wb
+                        .sheets
+                        .first()
+                        .and_then(|s| s.used_bounds())
+                        .map(|(r1, c1, r2, c2)| {
+                            format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                        })
+                        .unwrap_or_else(|| "A1:B10".to_string());
+                    Ok(sheetcore::consolidate::format_external_ref(&path, sh_name, &rng))
+                }
+                Err(e) => Err(if en {
+                    format!("Unable to read external workbook: {e}")
+                } else {
+                    format!("无法读取外部工作簿：{e}")
+                }),
+            };
+            let _ = tx.send(outcome);
+            wake.request_repaint();
+        });
+        rx
+    }
+
     /// 合并计算对话框
     pub(crate) fn consolidate_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.dialogs.data.cs_dlg.clone() else { return };
+        let Some(mut d) = self.dialogs.data.cs_dlg.take() else { return };
+        if let Some((_, rx)) = &d.ext_load {
+            match rx.try_recv() {
+                Ok(Ok(entry)) => {
+                    if !d.sources.trim().is_empty() && !d.sources.ends_with('\n') {
+                        d.sources.push('\n');
+                    }
+                    d.sources.push_str(&entry);
+                    d.msg.clear();
+                    d.ext_load = None;
+                }
+                Ok(Err(e)) => {
+                    d.msg = e;
+                    d.ext_load = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    d.ext_load = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let ext_loading = d.ext_load.as_ref().map(|(name, _)| name.clone());
+        let bg_running = self.doc.calc.bg_consolidate_rx.is_some();
+        let busy = ext_loading.is_some() || bg_running;
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
         let mut open = true;
         let mut ok = false;
+        let mut picked_ext: Option<PathBuf> = None;
         ui_kit::window(
             ctx,
             tr("合并计算", "Consolidate"),
@@ -896,59 +958,21 @@ impl SheetApp {
                             .color(pal.text_weak),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui_kit::compact_button(
-                                ui,
-                                tr("添加外部工作簿…", "Add External Workbook…"),
-                            )
-                            .clicked()
-                            {
-                                if let Some(path) = rfd::FileDialog::new()
+                            let btn = ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    ui_kit::compact_button(
+                                        ui,
+                                        tr("添加外部工作簿…", "Add External Workbook…"),
+                                    )
+                                })
+                                .inner;
+                            if btn.clicked() {
+                                picked_ext = rfd::FileDialog::new()
                                     .add_filter(
                                         tr("Excel 工作簿", "Excel Workbooks"),
                                         &["xlsx", "xlsm", "xls", "xlsb"],
                                     )
-                                    .pick_file()
-                                {
-                                    match sheetcore::xlsx::load(&path) {
-                                        Ok(ext_wb) => {
-                                            let sh_name = ext_wb
-                                                .sheets
-                                                .first()
-                                                .map(|s| s.name.as_str())
-                                                .unwrap_or("Sheet1");
-                                            let rng = ext_wb
-                                                .sheets
-                                                .first()
-                                                .and_then(|s| s.used_bounds())
-                                                .map(|(r1, c1, r2, c2)| {
-                                                    format!(
-                                                        "{}:{}",
-                                                        cell_name(r1, c1),
-                                                        cell_name(r2, c2)
-                                                    )
-                                                })
-                                                .unwrap_or_else(|| "A1:B10".to_string());
-                                            let entry = sheetcore::consolidate::format_external_ref(
-                                                &path,
-                                                sh_name,
-                                                &rng,
-                                            );
-                                            if !d.sources.trim().is_empty() && !d.sources.ends_with('\n')
-                                            {
-                                                d.sources.push('\n');
-                                            }
-                                            d.sources.push_str(&entry);
-                                            d.msg.clear();
-                                        }
-                                        Err(e) => {
-                                            d.msg = if en {
-                                                format!("Unable to read external workbook: {e}")
-                                            } else {
-                                                format!("无法读取外部工作簿：{e}")
-                                            };
-                                        }
-                                    }
-                                }
+                                    .pick_file();
                             }
                         });
                     });
@@ -980,13 +1004,30 @@ impl SheetApp {
                         .color(pal.text_weak),
                     );
                 });
-                if !d.msg.is_empty() {
+                if let Some(name) = &ext_loading {
+                    let msg = if en {
+                        format!("Reading external workbook \"{name}\" in background…")
+                    } else {
+                        format!("正在后台读取外部工作簿「{name}」…")
+                    };
+                    ui_kit::state_banner(ui, ui_kit::StateKind::Info, &msg, "");
+                } else if bg_running {
+                    ui_kit::state_banner(
+                        ui,
+                        ui_kit::StateKind::Info,
+                        tr(
+                            "正在后台加载外部工作簿并执行合并计算…",
+                            "Loading external workbooks and consolidating in background…",
+                        ),
+                        "",
+                    );
+                } else if !d.msg.is_empty() {
                     ui_kit::state_banner(ui, ui_kit::StateKind::Error, &d.msg, "");
                 }
                 let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
                     ui,
                     tr("确定", "OK"),
-                    true,
+                    !busy,
                     tr("取消", "Cancel"),
                 );
                 if ok_clicked {
@@ -996,17 +1037,35 @@ impl SheetApp {
                     open = false;
                 }
             });
-        if ok {
+        if let Some(path) = picked_ext {
+            let label = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let rx = Self::spawn_consolidate_ext_probe(path, en, ctx.clone());
+            d.ext_load = Some((label, rx));
+            d.msg.clear();
+        }
+        if ok && !busy {
             let src = d.sources.clone();
-            match self.consolidate_run(&src, d.funcs, d.row_labels, d.col_labels) {
-                Ok(_) => self.dialogs.data.cs_dlg = None,
+            match self.consolidate_run_with_ctx(Some(ctx), &src, d.funcs, d.row_labels, d.col_labels) {
+                Ok(crate::ConsRunOutcome::Completed(_)) => self.dialogs.data.cs_dlg = None,
+                Ok(crate::ConsRunOutcome::RunningBg) => {
+                    d.msg.clear();
+                    self.dialogs.data.cs_dlg = Some(d);
+                }
                 Err(e) => {
                     d.msg = e;
                     self.dialogs.data.cs_dlg = Some(d);
                 }
             }
+        } else if open {
+            self.dialogs.data.cs_dlg = Some(d);
         } else {
-            self.dialogs.data.cs_dlg = if open { Some(d) } else { None };
+            if self.doc.calc.bg_consolidate_rx.take().is_some() {
+                self.status = tr("已取消合并计算", "Consolidation canceled").into();
+            }
+            self.dialogs.data.cs_dlg = None;
         }
     }
 

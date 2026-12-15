@@ -541,6 +541,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) recent_metadata: recent::MetadataWorker,
     /// 启动期后台清理失效最近文件列表的回传通道
     pub(crate) recent_prune_rx: Option<Receiver<Vec<PathBuf>>>,
+    /// 用户主动触发后台清理失效本地最近文件的回传通道 `(removed, latest_paths)`
+    pub(crate) recent_manual_prune_rx: Option<Receiver<(usize, Vec<PathBuf>)>>,
     /// 独立影子自动恢复后台线程
     pub(crate) recovery_worker: Option<recovery::RecoveryWorker>,
     pub(crate) recovery_last_tick: Instant,
@@ -1071,7 +1073,30 @@ pub(crate) struct FormatDialogState {
     pub(crate) fmt_border_color: [u8; 3],
 }
 
-/// 8b. 页面设置与打印预览对话框状态（13 字段）。
+#[derive(Clone, PartialEq)]
+pub(crate) struct PageSetupPaginationKey {
+    pub(crate) doc_uid: u64,
+    pub(crate) sheet_idx: usize,
+    pub(crate) sheet_id: u64,
+    pub(crate) doc_gen: u64,
+    pub(crate) cells: sheetcore::store::CellVersion,
+    pub(crate) style_rev: u64,
+    pub(crate) rows_rev: u64,
+    pub(crate) cols_rev: u64,
+    pub(crate) hidden_rows_rev: u64,
+    pub(crate) hidden_rows_user_rev: u64,
+    pub(crate) hidden_cols_rev: u64,
+    pub(crate) merges_rev: u64,
+    pub(crate) objects_fp: u64,
+    pub(crate) setup: sheetcore::page::PageSetup,
+}
+
+pub(crate) struct PageSetupPaginationCache {
+    pub(crate) key: PageSetupPaginationKey,
+    pub(crate) layout: Arc<sheetcore::print::Layout>,
+}
+
+/// 8b. 页面设置与打印预览对话框状态（含分页缓存，消除打开期间每帧重复 `paginate()`）。
 pub(crate) struct PageSetupDialogState {
     pub(crate) page_setup_open: bool,
     pub(crate) page_setup_draft: sheetcore::page::PageSetup,
@@ -1086,6 +1111,9 @@ pub(crate) struct PageSetupDialogState {
     pub(crate) preview_page: usize,
     pub(crate) preview_zoom: f32,
     pub(crate) hf_dlg: bool,
+    pub(crate) pagination_cache: Option<PageSetupPaginationCache>,
+    #[cfg(test)]
+    pub(crate) pagination_recompute_count: u64,
 }
 
 /// 8c. 批注便签编辑器状态（6 字段）。
@@ -1306,6 +1334,7 @@ impl DialogsState {
         self.format.fmt_merge_pending = None;
 
         self.page_setup.page_setup_open = false;
+        self.page_setup.pagination_cache = None;
         self.page_setup.hf_dlg = false;
         self.page_setup.print_preview = false;
 
@@ -1400,6 +1429,7 @@ pub(crate) struct RenderCacheState {
     pub(crate) invalid_job: Option<validation::InvalidJob>,
     pub(crate) validation_cells: Vec<(u64, u64)>,
     pub(crate) validation_doc_gen: u64,
+    pub(crate) validation_scope_fp: u64,
     pub(crate) validation_gen: u64,
     pub(crate) invalid_gen: u64,
     pub(crate) stats_job: Option<StatsJob>,
@@ -1437,6 +1467,7 @@ impl RenderCacheState {
         self.invalid_job = None;
         self.validation_cells.clear();
         self.validation_doc_gen = 0;
+        self.validation_scope_fp = 0;
         self.validation_gen = 0;
         self.invalid_gen = u64::MAX;
         self.stats_job = None;

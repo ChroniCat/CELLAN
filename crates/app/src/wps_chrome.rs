@@ -2155,14 +2155,7 @@ impl SheetApp {
                     return;
                 }
                 FileMenuAction::PruneRecent => {
-                    let removed = crate::recent::prune_missing_manual();
-                    self.app.recent_cache = None;
-                    self.app.tree.set_recent(crate::recent::load());
-                    self.status = if removed > 0 {
-                        format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
-                    } else {
-                        "没有可清理的失效本地文件记录".into()
-                    };
+                    self.start_prune_missing_recent(ctx);
                     return;
                 }
                 _ => {}

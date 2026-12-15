@@ -61,23 +61,31 @@ pub(crate) struct FormulaBarKey {
     pub protected: bool,
 }
 
+pub(crate) const PRINT_PREVIEW_PAGE_OPS_CAP: usize = 64;
+
+pub(crate) type PrintPreviewCacheKey = (
+    u64,
+    u64,
+    CellVersion,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    PageSetup,
+    Option<std::path::PathBuf>,
+);
+
 pub(crate) struct PrintPreviewCache {
-    pub key: (
-        u64,
-        u64,
-        CellVersion,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        PageSetup,
-        Option<std::path::PathBuf>,
-    ),
+    pub key: PrintPreviewCacheKey,
     pub layout: Arc<sheetcore::print::Layout>,
-    pub page_ops: HashMap<usize, Arc<sheetcore::print::Out>>,
+    /// 跨页/跨帧复用的工作表打印渲染预计算缓存（共享 `CfStats`/`MergeIndex`/`spark_anchors`/`RuleFormulas`）。
+    pub renderer: sheetcore::print::SheetRenderCache,
+    /// 按访问时钟做 LRU 淘汰的单页显示列表缓存，避免 65 页整表清空抖动。
+    pub page_ops: HashMap<usize, (u64, Arc<sheetcore::print::Out>)>,
+    pub access_clock: u64,
 }
 
 const BASE_AXES_LRU_CAP: usize = 16;
@@ -100,6 +108,8 @@ pub(super) struct PageBreaks {
     pub(crate) formula_bar: Option<(FormulaBarKey, Arc<str>)>,
     /// 打印预览分页与当前页绘制指令缓存（按表修订号与页面设置失效，避免每帧重算 `paginate` / `page_ops`）。
     pub(crate) print_preview: Option<PrintPreviewCache>,
+    #[cfg(test)]
+    pub(crate) print_preview_renderer_builds: u64,
     /// 并排比较副窗格持久复用的 `Rules`（防止每帧 `std::mem::take` 重建与销毁副窗格缓存和后台统计线程）。
     pub(crate) compare_cf_inputs: Option<Box<Rules>>,
     /// 并排比较副窗格持久复用的条件格式统计与视口缓存（消除每帧重置 `cf_stats_gen = u64::MAX`）。
@@ -119,6 +129,8 @@ impl Default for PageBreaks {
             base_axes_lru: std::cell::RefCell::new(Vec::new()),
             formula_bar: None,
             print_preview: None,
+            #[cfg(test)]
+            print_preview_renderer_builds: 0,
             compare_cf_inputs: None,
             compare_cf_stats: cf::CfStats::default(),
             compare_cf_gen: u64::MAX,

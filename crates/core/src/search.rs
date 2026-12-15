@@ -2187,127 +2187,94 @@ fn parse_wild_toks_unanchored(needle: &str, match_case: bool) -> Vec<WildTok> {
     toks
 }
 
-#[inline]
-fn close_wild_stars(states: &mut [bool], toks: &[WildTok]) {
-    for p in 0..toks.len() {
-        if states[p] && matches!(toks[p], WildTok::Star) {
-            states[p + 1] = true;
-        }
-    }
+/// Reusable scratch buffers for [`CompiledReplace`] to avoid per-cell allocations
+/// across bulk replacement loops.
+#[derive(Default)]
+pub struct ReplaceScratch {
+    chars: Vec<char>,
+    orig_spans: Vec<(usize, usize)>,
+    lower: String,
+    byte_map: Vec<usize>,
 }
 
-/// Polynomial-time NFA DP finding the longest (greedy) wildcard match starting at `start`
-/// whose end aligns with an original UTF-8 character boundary.
-fn longest_wild_match(
-    chars: &[char],
-    orig_spans: &[(usize, usize)],
-    start: usize,
-    toks: &[WildTok],
-    cur: &mut [bool],
-    next: &mut [bool],
-) -> Option<usize> {
-    let m = toks.len();
-    cur.fill(false);
-    cur[0] = true;
-    close_wild_stars(cur, toks);
-    let mut best_end: Option<usize> = None;
-    for i in start..chars.len() {
-        next.fill(false);
-        let mut any = false;
-        let ch = chars[i];
-        for p in 0..m {
-            if !cur[p] {
-                continue;
-            }
-            match toks[p] {
-                WildTok::Star => {
-                    next[p] = true;
-                    any = true;
-                }
-                WildTok::Any => {
-                    next[p + 1] = true;
-                    any = true;
-                }
-                WildTok::Lit(c) if c == ch => {
-                    next[p + 1] = true;
-                    any = true;
-                }
-                _ => {}
-            }
-        }
-        if !any {
-            break;
-        }
-        close_wild_stars(next, toks);
-        cur.copy_from_slice(next);
-        if cur[m] {
-            let end = i + 1;
-            if end == chars.len() || orig_spans[end - 1].0 != orig_spans[end].0 {
-                best_end = Some(end);
-            }
-        }
-    }
-    best_end
-}
-
-/// 按完整查找选项执行文本替换（支持 `whole_cell`、`match_case` 与 Excel 通配符 `*` / `?` / `~` 转义）。
+/// Precompiled text / Excel-wildcard replacer matching [`replace_with_opts`] semantics.
 ///
-/// - `opts.whole_cell == true`：整格匹配成功时返回 `with`，否则原样返回 `text`；
-/// - `!opts.whole_cell && !opts.use_wildcards`：直接委托 `replace_in_text`；
-/// - `!opts.whole_cell && opts.use_wildcards`：按 Excel 通配符进行从左到右不重叠贪婪替换，
-///   全链路保证 UTF-8 / CJK / Unicode 字符边界安全且绝不死循环。
-pub fn replace_with_opts(text: &str, needle: &str, with: &str, opts: &SearchOpts) -> String {
-    if needle.is_empty() {
-        return text.to_owned();
-    }
-    let has_wild_syntax = opts.use_wildcards
-        && (needle.contains('*') || needle.contains('?') || needle.contains('~'));
-    if opts.whole_cell {
-        let matched = if has_wild_syntax {
-            CompiledWildcard::compile(needle, opts.match_case, true).matches(text)
-        } else if opts.match_case {
-            text == needle
-        } else if text.is_ascii() && needle.is_ascii() {
-            text.eq_ignore_ascii_case(needle)
-        } else {
-            text.to_lowercase() == needle.to_lowercase()
-        };
-        return if matched {
-            with.to_owned()
-        } else {
-            text.to_owned()
-        };
-    }
-    if !has_wild_syntax {
-        return replace_in_text(text, needle, with, opts.match_case);
-    }
+/// Compiles wildcard tokens, literal anchors, and case-folding metadata once outside the
+/// per-cell loop, and performs non-whole-cell wildcard replacement in `O(L · M)` worst-case
+/// time (eliminating `O(L² · M)` rescanning for patterns containing `*`).
+pub struct CompiledReplace {
+    with: String,
+    mode: CompiledReplaceMode,
+}
 
-    let toks = parse_wild_toks_unanchored(needle, opts.match_case);
-    if toks.is_empty() {
-        return text.to_owned();
-    }
-    // Pattern equivalent to `*`: matches the whole string once (avoids zero-length infinite loop).
-    if toks.len() == 1 && matches!(toks[0], WildTok::Star) {
-        return with.to_owned();
-    }
-    // Escaped literals only (e.g. `~*`, `~?`, `~~`): unescape and delegate to fast `replace_in_text`.
-    if toks.iter().all(|t| matches!(t, WildTok::Lit(_))) {
-        let mut lit = String::with_capacity(needle.len());
-        let mut it = needle.chars();
-        while let Some(ch) = it.next() {
-            if ch == '~' {
-                lit.push(it.next().unwrap_or('~'));
-            } else {
-                lit.push(ch);
-            }
+enum CompiledReplaceMode {
+    EmptyNeedle,
+    WholeCellExact {
+        needle: String,
+        needle_lower: String,
+        match_case: bool,
+        ascii_ci: bool,
+    },
+    WholeCellWildcard(CompiledWildcard),
+    PlainLiteral {
+        needle: String,
+        needle_lower: String,
+        match_case: bool,
+        ascii_ci: bool,
+        uncased_utf8: bool,
+    },
+    WildStarAll,
+    WildNoStar {
+        seg: Vec<WildTok>,
+        ascii_seg: Option<Vec<AsciiWildTok>>,
+        match_case: bool,
+    },
+    WildWithStar {
+        leading_star: bool,
+        trailing_star: bool,
+        seg_toks: Vec<WildTok>,
+        seg_ranges: Vec<(usize, usize)>,
+        ascii_seg_toks: Option<Vec<AsciiWildTok>>,
+        min_chars: usize,
+        match_case: bool,
+    },
+}
+
+#[inline]
+fn is_uncased_utf8_needle(s: &str) -> bool {
+    s.chars().all(|ch| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&ch) || (ch.is_ascii() && !ch.is_ascii_alphabetic())
+    })
+}
+
+#[inline]
+fn lower_with_map_into(s: &str, lower: &mut String, map: &mut Vec<usize>) {
+    lower.clear();
+    map.clear();
+    lower.reserve(s.len());
+    map.reserve(s.len() + 1);
+    for (idx, ch) in s.char_indices() {
+        map.resize(lower.len(), idx);
+        let prev_len = lower.len();
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
         }
-        return replace_in_text(text, &lit, with, opts.match_case);
+        let added = lower.len() - prev_len;
+        map.resize(map.len() + added, idx);
     }
+    map.resize(lower.len() + 1, s.len());
+}
 
-    // Build folded char array + original UTF-8 byte spans `(start_byte, end_byte)`.
-    let mut chars: Vec<char> = Vec::with_capacity(text.len());
-    let mut orig_spans: Vec<(usize, usize)> = Vec::with_capacity(text.len());
-    if opts.match_case {
+fn fill_folded_chars_into(
+    text: &str,
+    match_case: bool,
+    chars: &mut Vec<char>,
+    orig_spans: &mut Vec<(usize, usize)>,
+    lower_buf: &mut String,
+) {
+    chars.clear();
+    orig_spans.clear();
+    if match_case {
         for (byte_idx, ch) in text.char_indices() {
             chars.push(ch);
             orig_spans.push((byte_idx, byte_idx + ch.len_utf8()));
@@ -2321,8 +2288,9 @@ pub fn replace_with_opts(text: &str, needle: &str, with: &str, opts: &SearchOpts
             }
         }
     } else {
-        let lower = text.to_lowercase();
-        let mut l_chars = lower.chars();
+        lower_buf.clear();
+        lower_buf.push_str(&text.to_lowercase());
+        let mut l_chars = lower_buf.chars();
         for (byte_idx, ch) in text.char_indices() {
             let end_byte = byte_idx + ch.len_utf8();
             let cnt = ch.to_lowercase().count();
@@ -2334,41 +2302,605 @@ pub fn replace_with_opts(text: &str, needle: &str, with: &str, opts: &SearchOpts
             }
         }
     }
+}
 
-    let n = chars.len();
-    let m = toks.len();
-    let mut cur = vec![false; m + 1];
-    let mut next = vec![false; m + 1];
+#[inline]
+fn ascii_seg_matches_at(hay: &[u8], pos: usize, seg: &[AsciiWildTok], match_case: bool) -> bool {
+    if pos + seg.len() > hay.len() {
+        return false;
+    }
+    for (j, &tok) in seg.iter().enumerate() {
+        if let AsciiWildTok::Lit(c) = tok {
+            let b = if match_case {
+                hay[pos + j]
+            } else {
+                hay[pos + j].to_ascii_lowercase()
+            };
+            if b != c {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn char_seg_matches_at(chars: &[char], pos: usize, seg: &[WildTok]) -> bool {
+    if pos + seg.len() > chars.len() {
+        return false;
+    }
+    for (j, &tok) in seg.iter().enumerate() {
+        if let WildTok::Lit(c) = tok
+            && chars[pos + j] != c
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_orig_boundary(orig_spans: &[(usize, usize)], pos: usize) -> bool {
+    pos == 0 || pos == orig_spans.len() || orig_spans[pos - 1].0 != orig_spans[pos].0
+}
+
+#[inline]
+fn replace_ascii_ci_if_changed(text: &str, needle: &str, with: &str) -> Option<String> {
+    let tb = text.as_bytes();
+    let nb = needle.as_bytes();
+    if tb.len() < nb.len() {
+        return None;
+    }
+    let b0 = nb[0].to_ascii_lowercase();
+    let limit = tb.len() - nb.len();
     let mut out = String::new();
     let mut copied = 0usize;
-    let mut pos = 0usize;
-    let mut matched_any = false;
-    while pos < n {
-        if pos > 0 && orig_spans[pos].0 == orig_spans[pos - 1].0 {
-            pos += 1;
-            continue;
-        }
-        if let Some(end) = longest_wild_match(&chars, &orig_spans, pos, &toks, &mut cur, &mut next) {
-            debug_assert!(end > pos);
-            if !matched_any {
+    let mut i = 0usize;
+    while i <= limit {
+        if tb[i].to_ascii_lowercase() == b0 && tb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            if out.is_empty() {
                 out.reserve(text.len() + with.len());
-                matched_any = true;
             }
-            let start_byte = orig_spans[pos].0;
-            let end_byte = orig_spans[end - 1].1;
-            out.push_str(&text[copied..start_byte]);
+            out.push_str(&text[copied..i]);
             out.push_str(with);
-            copied = end_byte;
-            pos = end;
+            i += nb.len();
+            copied = i;
         } else {
-            pos += 1;
+            i += 1;
         }
     }
-    if !matched_any {
-        return text.to_owned();
+    if copied == 0 {
+        return None;
     }
     out.push_str(&text[copied..]);
-    out
+    (out != text).then_some(out)
+}
+
+impl CompiledReplace {
+    pub fn new(needle: &str, with: &str, opts: &SearchOpts) -> Self {
+        let with_owned = with.to_owned();
+        if needle.is_empty() {
+            return Self {
+                with: with_owned,
+                mode: CompiledReplaceMode::EmptyNeedle,
+            };
+        }
+        let has_wild_syntax = opts.use_wildcards
+            && (needle.contains('*') || needle.contains('?') || needle.contains('~'));
+        if opts.whole_cell {
+            let mode = if has_wild_syntax {
+                CompiledReplaceMode::WholeCellWildcard(CompiledWildcard::compile(
+                    needle,
+                    opts.match_case,
+                    true,
+                ))
+            } else {
+                let ascii_ci = !opts.match_case && needle.is_ascii();
+                let needle_lower = if opts.match_case {
+                    String::new()
+                } else if ascii_ci {
+                    needle.to_ascii_lowercase()
+                } else {
+                    needle.to_lowercase()
+                };
+                CompiledReplaceMode::WholeCellExact {
+                    needle: needle.to_owned(),
+                    needle_lower,
+                    match_case: opts.match_case,
+                    ascii_ci,
+                }
+            };
+            return Self {
+                with: with_owned,
+                mode,
+            };
+        }
+        if !has_wild_syntax {
+            return Self {
+                with: with_owned,
+                mode: Self::compile_plain_literal(needle.to_owned(), opts.match_case),
+            };
+        }
+
+        let toks = parse_wild_toks_unanchored(needle, opts.match_case);
+        if toks.is_empty() {
+            return Self {
+                with: with_owned,
+                mode: CompiledReplaceMode::EmptyNeedle,
+            };
+        }
+        if toks.len() == 1 && matches!(toks[0], WildTok::Star) {
+            return Self {
+                with: with_owned,
+                mode: CompiledReplaceMode::WildStarAll,
+            };
+        }
+        if toks.iter().all(|t| matches!(t, WildTok::Lit(_))) {
+            let mut lit = String::with_capacity(needle.len());
+            let mut it = needle.chars();
+            while let Some(ch) = it.next() {
+                if ch == '~' {
+                    lit.push(it.next().unwrap_or('~'));
+                } else {
+                    lit.push(ch);
+                }
+            }
+            return Self {
+                with: with_owned,
+                mode: Self::compile_plain_literal(lit, opts.match_case),
+            };
+        }
+
+        let leading_star = matches!(toks.first(), Some(WildTok::Star));
+        let trailing_star = matches!(toks.last(), Some(WildTok::Star));
+        let mut seg_toks: Vec<WildTok> = Vec::with_capacity(toks.len());
+        let mut seg_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut all_ascii = true;
+        let mut i = 0usize;
+        while i < toks.len() {
+            if matches!(toks[i], WildTok::Star) {
+                i += 1;
+                continue;
+            }
+            let start = seg_toks.len();
+            while i < toks.len() && !matches!(toks[i], WildTok::Star) {
+                if let WildTok::Lit(c) = toks[i]
+                    && !c.is_ascii()
+                {
+                    all_ascii = false;
+                }
+                seg_toks.push(toks[i]);
+                i += 1;
+            }
+            seg_ranges.push((start, seg_toks.len()));
+        }
+        let ascii_seg_toks = all_ascii.then(|| {
+            seg_toks
+                .iter()
+                .map(|&t| match t {
+                    WildTok::Star => AsciiWildTok::Star,
+                    WildTok::Any => AsciiWildTok::Any,
+                    WildTok::Lit(c) => AsciiWildTok::Lit(c as u8),
+                })
+                .collect::<Vec<_>>()
+        });
+        let min_chars = seg_toks.len();
+        let mode = if !leading_star && !trailing_star && seg_ranges.len() == 1 {
+            CompiledReplaceMode::WildNoStar {
+                seg: seg_toks,
+                ascii_seg: ascii_seg_toks,
+                match_case: opts.match_case,
+            }
+        } else {
+            CompiledReplaceMode::WildWithStar {
+                leading_star,
+                trailing_star,
+                seg_toks,
+                seg_ranges,
+                ascii_seg_toks,
+                min_chars,
+                match_case: opts.match_case,
+            }
+        };
+        Self {
+            with: with_owned,
+            mode,
+        }
+    }
+
+    fn compile_plain_literal(needle: String, match_case: bool) -> CompiledReplaceMode {
+        let uncased_utf8 = !match_case && is_uncased_utf8_needle(&needle);
+        let ascii_ci = !match_case && !uncased_utf8 && needle.is_ascii();
+        let needle_lower = if match_case || uncased_utf8 {
+            String::new()
+        } else if ascii_ci {
+            needle.to_ascii_lowercase()
+        } else {
+            needle.to_lowercase()
+        };
+        CompiledReplaceMode::PlainLiteral {
+            needle,
+            needle_lower,
+            match_case,
+            ascii_ci,
+            uncased_utf8,
+        }
+    }
+
+    /// Execute replacement, returning `Some(next)` only when the output differs from `text`.
+    pub fn replace_if_changed(&self, text: &str, scratch: &mut ReplaceScratch) -> Option<String> {
+        match &self.mode {
+            CompiledReplaceMode::EmptyNeedle => None,
+            CompiledReplaceMode::WholeCellExact {
+                needle,
+                needle_lower,
+                match_case,
+                ascii_ci,
+            } => {
+                let matched = if *match_case {
+                    text == needle
+                } else if *ascii_ci && text.is_ascii() {
+                    text.eq_ignore_ascii_case(needle)
+                } else {
+                    text.to_lowercase() == *needle_lower
+                };
+                (matched && text != self.with).then(|| self.with.clone())
+            }
+            CompiledReplaceMode::WholeCellWildcard(w) => {
+                (w.matches(text) && text != self.with).then(|| self.with.clone())
+            }
+            CompiledReplaceMode::PlainLiteral {
+                needle,
+                needle_lower,
+                match_case,
+                ascii_ci,
+                uncased_utf8,
+            } => {
+                if *match_case || *uncased_utf8 {
+                    if !text.contains(needle.as_str()) {
+                        return None;
+                    }
+                    let next = text.replace(needle.as_str(), &self.with);
+                    return (next != text).then_some(next);
+                }
+                if *ascii_ci && text.is_ascii() {
+                    return replace_ascii_ci_if_changed(text, needle, &self.with);
+                }
+                if needle_lower.is_empty() {
+                    return None;
+                }
+                lower_with_map_into(text, &mut scratch.lower, &mut scratch.byte_map);
+                let hay = scratch.lower.as_str();
+                let map = scratch.byte_map.as_slice();
+                let Some(first_found) = hay.find(needle_lower.as_str()) else {
+                    return None;
+                };
+                let mut out = String::with_capacity(text.len());
+                let mut pos = 0usize;
+                let mut copied = 0usize;
+                let mut next_rel = Some(first_found);
+                while let Some(found) = next_rel {
+                    let at = pos + found;
+                    let end = at + needle_lower.len();
+                    let (Some(&start_orig), Some(&end_orig)) = (map.get(at), map.get(end)) else {
+                        break;
+                    };
+                    if start_orig < copied || end_orig < start_orig || end_orig > text.len() {
+                        break;
+                    }
+                    out.push_str(&text[copied..start_orig]);
+                    out.push_str(&self.with);
+                    copied = end_orig;
+                    pos = end;
+                    if pos >= hay.len() {
+                        break;
+                    }
+                    next_rel = hay[pos..].find(needle_lower.as_str());
+                }
+                out.push_str(&text[copied..]);
+                (out != text).then_some(out)
+            }
+            CompiledReplaceMode::WildStarAll => (text != self.with).then(|| self.with.clone()),
+            CompiledReplaceMode::WildNoStar {
+                seg,
+                ascii_seg,
+                match_case,
+            } => {
+                let d = seg.len();
+                if text.is_ascii()
+                    && let Some(aseg) = ascii_seg.as_deref()
+                {
+                    let tb = text.as_bytes();
+                    if tb.len() < d {
+                        return None;
+                    }
+                    let mut out = String::new();
+                    let mut copied = 0usize;
+                    let mut pos = 0usize;
+                    let mut matched_any = false;
+                    while pos + d <= tb.len() {
+                        if ascii_seg_matches_at(tb, pos, aseg, *match_case) {
+                            if !matched_any {
+                                out.reserve(text.len() + self.with.len());
+                                matched_any = true;
+                            }
+                            out.push_str(&text[copied..pos]);
+                            out.push_str(&self.with);
+                            pos += d;
+                            copied = pos;
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                    if !matched_any {
+                        return None;
+                    }
+                    out.push_str(&text[copied..]);
+                    return (out != text).then_some(out);
+                }
+
+                if text.is_empty() {
+                    return None;
+                }
+                fill_folded_chars_into(
+                    text,
+                    *match_case,
+                    &mut scratch.chars,
+                    &mut scratch.orig_spans,
+                    &mut scratch.lower,
+                );
+                let chars = scratch.chars.as_slice();
+                let orig_spans = scratch.orig_spans.as_slice();
+                let n = chars.len();
+                if n < d {
+                    return None;
+                }
+                let mut out = String::new();
+                let mut copied = 0usize;
+                let mut pos = 0usize;
+                let mut matched_any = false;
+                while pos + d <= n {
+                    if !is_orig_boundary(orig_spans, pos) {
+                        pos += 1;
+                        continue;
+                    }
+                    if is_orig_boundary(orig_spans, pos + d) && char_seg_matches_at(chars, pos, seg)
+                    {
+                        if !matched_any {
+                            out.reserve(text.len() + self.with.len());
+                            matched_any = true;
+                        }
+                        let start_byte = orig_spans[pos].0;
+                        let end_byte = orig_spans[pos + d - 1].1;
+                        out.push_str(&text[copied..start_byte]);
+                        out.push_str(&self.with);
+                        copied = end_byte;
+                        pos += d;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if !matched_any {
+                    return None;
+                }
+                out.push_str(&text[copied..]);
+                (out != text).then_some(out)
+            }
+            CompiledReplaceMode::WildWithStar {
+                leading_star,
+                trailing_star,
+                seg_toks,
+                seg_ranges,
+                ascii_seg_toks,
+                min_chars,
+                match_case,
+            } => {
+                // Any pattern containing `*` (with at least one non-`*` token) has at most
+                // ONE greedy leftmost-longest match `[start..end]` in the entire string:
+                // - earliest valid `start` matching `seg_0` (or `0` when `leading_star`),
+                // - greedy earliest placement of middle segments in order,
+                // - latest valid `end` matching the final segment (or `n` when `trailing_star`).
+                if text.is_ascii()
+                    && let Some(asegs) = ascii_seg_toks.as_deref()
+                {
+                    let tb = text.as_bytes();
+                    let n = tb.len();
+                    if n < *min_chars {
+                        return None;
+                    }
+                    let s_cnt = seg_ranges.len();
+                    let (start, mut cur, first_mid) = if *leading_star {
+                        (0usize, 0usize, 0usize)
+                    } else {
+                        let (lo, hi) = seg_ranges[0];
+                        let seg0 = &asegs[lo..hi];
+                        let limit = n - *min_chars;
+                        let mut found = None;
+                        for s in 0..=limit {
+                            if ascii_seg_matches_at(tb, s, seg0, *match_case) {
+                                found = Some(s);
+                                break;
+                            }
+                        }
+                        let s = found?;
+                        (s, s + seg0.len(), 1usize)
+                    };
+                    let end = if *trailing_star {
+                        for &(lo, hi) in &seg_ranges[first_mid..s_cnt] {
+                            let seg = &asegs[lo..hi];
+                            if cur + seg.len() > n {
+                                return None;
+                            }
+                            let mut placed = None;
+                            for p in cur..=n - seg.len() {
+                                if ascii_seg_matches_at(tb, p, seg, *match_case) {
+                                    placed = Some(p + seg.len());
+                                    break;
+                                }
+                            }
+                            cur = placed?;
+                        }
+                        n
+                    } else {
+                        let (last_lo, last_hi) = seg_ranges[s_cnt - 1];
+                        let last_seg = &asegs[last_lo..last_hi];
+                        let d_last = last_seg.len();
+                        for &(lo, hi) in &seg_ranges[first_mid..s_cnt - 1] {
+                            let seg = &asegs[lo..hi];
+                            if cur + seg.len() + d_last > n {
+                                return None;
+                            }
+                            let mut placed = None;
+                            for p in cur..=n - d_last - seg.len() {
+                                if ascii_seg_matches_at(tb, p, seg, *match_case) {
+                                    placed = Some(p + seg.len());
+                                    break;
+                                }
+                            }
+                            cur = placed?;
+                        }
+                        let min_end = cur + d_last;
+                        if min_end > n {
+                            return None;
+                        }
+                        let mut found_end = None;
+                        for e in (min_end..=n).rev() {
+                            if ascii_seg_matches_at(tb, e - d_last, last_seg, *match_case) {
+                                found_end = Some(e);
+                                break;
+                            }
+                        }
+                        found_end?
+                    };
+                    if &text[start..end] == self.with {
+                        return None;
+                    }
+                    let mut out = String::with_capacity(text.len() - (end - start) + self.with.len());
+                    out.push_str(&text[..start]);
+                    out.push_str(&self.with);
+                    out.push_str(&text[end..]);
+                    return Some(out);
+                }
+
+                if text.is_empty() {
+                    return None;
+                }
+                fill_folded_chars_into(
+                    text,
+                    *match_case,
+                    &mut scratch.chars,
+                    &mut scratch.orig_spans,
+                    &mut scratch.lower,
+                );
+                let chars = scratch.chars.as_slice();
+                let orig_spans = scratch.orig_spans.as_slice();
+                let n = chars.len();
+                if n < *min_chars {
+                    return None;
+                }
+                let s_cnt = seg_ranges.len();
+                let (start, mut cur, first_mid) = if *leading_star {
+                    (0usize, 0usize, 0usize)
+                } else {
+                    let (lo, hi) = seg_ranges[0];
+                    let seg0 = &seg_toks[lo..hi];
+                    let limit = n - *min_chars;
+                    let mut found = None;
+                    for s in 0..=limit {
+                        if is_orig_boundary(orig_spans, s) && char_seg_matches_at(chars, s, seg0) {
+                            found = Some(s);
+                            break;
+                        }
+                    }
+                    let s = found?;
+                    (s, s + seg0.len(), 1usize)
+                };
+                let end = if *trailing_star {
+                    for &(lo, hi) in &seg_ranges[first_mid..s_cnt] {
+                        let seg = &seg_toks[lo..hi];
+                        if cur + seg.len() > n {
+                            return None;
+                        }
+                        let mut placed = None;
+                        for p in cur..=n - seg.len() {
+                            if char_seg_matches_at(chars, p, seg) {
+                                placed = Some(p + seg.len());
+                                break;
+                            }
+                        }
+                        cur = placed?;
+                    }
+                    n
+                } else {
+                    let (last_lo, last_hi) = seg_ranges[s_cnt - 1];
+                    let last_seg = &seg_toks[last_lo..last_hi];
+                    let d_last = last_seg.len();
+                    for &(lo, hi) in &seg_ranges[first_mid..s_cnt - 1] {
+                        let seg = &seg_toks[lo..hi];
+                        if cur + seg.len() + d_last > n {
+                            return None;
+                        }
+                        let mut placed = None;
+                        for p in cur..=n - d_last - seg.len() {
+                            if char_seg_matches_at(chars, p, seg) {
+                                placed = Some(p + seg.len());
+                                break;
+                            }
+                        }
+                        cur = placed?;
+                    }
+                    let min_end = cur + d_last;
+                    if min_end > n {
+                        return None;
+                    }
+                    let mut found_end = None;
+                    for e in (min_end..=n).rev() {
+                        if is_orig_boundary(orig_spans, e)
+                            && char_seg_matches_at(chars, e - d_last, last_seg)
+                        {
+                            found_end = Some(e);
+                            break;
+                        }
+                    }
+                    found_end?
+                };
+                let start_byte = orig_spans[start].0;
+                let end_byte = orig_spans[end - 1].1;
+                if &text[start_byte..end_byte] == self.with {
+                    return None;
+                }
+                let mut out = String::with_capacity(
+                    text.len() - (end_byte - start_byte) + self.with.len(),
+                );
+                out.push_str(&text[..start_byte]);
+                out.push_str(&self.with);
+                out.push_str(&text[end_byte..]);
+                Some(out)
+            }
+        }
+    }
+
+    /// Execute replacement reusing caller-owned scratch buffers.
+    pub fn replace_with_scratch(&self, text: &str, scratch: &mut ReplaceScratch) -> String {
+        self.replace_if_changed(text, scratch)
+            .unwrap_or_else(|| text.to_owned())
+    }
+
+    /// Execute replacement with a fresh temporary scratch buffer.
+    pub fn replace(&self, text: &str) -> String {
+        let mut scratch = ReplaceScratch::default();
+        self.replace_with_scratch(text, &mut scratch)
+    }
+}
+
+/// 按完整查找选项执行文本替换（支持 `whole_cell`、`match_case` 与 Excel 通配符 `*` / `?` / `~` 转义）。
+///
+/// - `opts.whole_cell == true`：整格匹配成功时返回 `with`，否则原样返回 `text`；
+/// - `!opts.whole_cell && !opts.use_wildcards`：直接委托 `replace_in_text`；
+/// - `!opts.whole_cell && opts.use_wildcards`：按 Excel 通配符进行从左到右不重叠贪婪替换，
+///   全链路保证 UTF-8 / CJK / Unicode 字符边界安全且绝不死循环。
+pub fn replace_with_opts(text: &str, needle: &str, with: &str, opts: &SearchOpts) -> String {
+    CompiledReplace::new(needle, with, opts).replace(text)
 }
 
 #[cfg(test)]
@@ -3092,6 +3624,258 @@ mod wave5_search_tests {
         assert!(
             compiled_elapsed < budget && single_elapsed < budget,
             "3000 样式表查询不应退化: compiled={compiled_elapsed:?}, single={single_elapsed:?}, budget={budget:?}"
+        );
+    }
+
+    /// Reference implementation of the previous O(L²·M) NFA DP wildcard replacer,
+    /// kept solely in tests to prove 100% behavioral equivalence of the O(L·M) `CompiledReplace`.
+    fn reference_replace_with_opts_dp(
+        text: &str,
+        needle: &str,
+        with: &str,
+        opts: &SearchOpts,
+    ) -> String {
+        if needle.is_empty() {
+            return text.to_owned();
+        }
+        let has_wild_syntax = opts.use_wildcards
+            && (needle.contains('*') || needle.contains('?') || needle.contains('~'));
+        if opts.whole_cell {
+            let matched = if has_wild_syntax {
+                CompiledWildcard::compile(needle, opts.match_case, true).matches(text)
+            } else if opts.match_case {
+                text == needle
+            } else if text.is_ascii() && needle.is_ascii() {
+                text.eq_ignore_ascii_case(needle)
+            } else {
+                text.to_lowercase() == needle.to_lowercase()
+            };
+            return if matched {
+                with.to_owned()
+            } else {
+                text.to_owned()
+            };
+        }
+        if !has_wild_syntax {
+            return replace_in_text(text, needle, with, opts.match_case);
+        }
+        let toks = parse_wild_toks_unanchored(needle, opts.match_case);
+        if toks.is_empty() {
+            return text.to_owned();
+        }
+        if toks.len() == 1 && matches!(toks[0], WildTok::Star) {
+            return with.to_owned();
+        }
+        if toks.iter().all(|t| matches!(t, WildTok::Lit(_))) {
+            let mut lit = String::with_capacity(needle.len());
+            let mut it = needle.chars();
+            while let Some(ch) = it.next() {
+                if ch == '~' {
+                    lit.push(it.next().unwrap_or('~'));
+                } else {
+                    lit.push(ch);
+                }
+            }
+            return replace_in_text(text, &lit, with, opts.match_case);
+        }
+
+        let mut chars = Vec::new();
+        let mut orig_spans = Vec::new();
+        let mut lower_buf = String::new();
+        fill_folded_chars_into(text, opts.match_case, &mut chars, &mut orig_spans, &mut lower_buf);
+
+        let close_stars = |states: &mut [bool]| {
+            for p in 0..toks.len() {
+                if states[p] && matches!(toks[p], WildTok::Star) {
+                    states[p + 1] = true;
+                }
+            }
+        };
+        let n = chars.len();
+        let m = toks.len();
+        let mut cur = vec![false; m + 1];
+        let mut next = vec![false; m + 1];
+        let mut out = String::new();
+        let mut copied = 0usize;
+        let mut pos = 0usize;
+        let mut matched_any = false;
+        while pos < n {
+            if pos > 0 && orig_spans[pos].0 == orig_spans[pos - 1].0 {
+                pos += 1;
+                continue;
+            }
+            cur.fill(false);
+            cur[0] = true;
+            close_stars(&mut cur);
+            let mut best_end = None;
+            for i in pos..n {
+                next.fill(false);
+                let mut any = false;
+                let ch = chars[i];
+                for p in 0..m {
+                    if !cur[p] {
+                        continue;
+                    }
+                    match toks[p] {
+                        WildTok::Star => {
+                            next[p] = true;
+                            any = true;
+                        }
+                        WildTok::Any => {
+                            next[p + 1] = true;
+                            any = true;
+                        }
+                        WildTok::Lit(c) if c == ch => {
+                            next[p + 1] = true;
+                            any = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !any {
+                    break;
+                }
+                close_stars(&mut next);
+                cur.copy_from_slice(&next);
+                if cur[m] {
+                    let end = i + 1;
+                    if end == n || orig_spans[end - 1].0 != orig_spans[end].0 {
+                        best_end = Some(end);
+                    }
+                }
+            }
+            if let Some(end) = best_end {
+                if !matched_any {
+                    out.reserve(text.len() + with.len());
+                    matched_any = true;
+                }
+                let start_byte = orig_spans[pos].0;
+                let end_byte = orig_spans[end - 1].1;
+                out.push_str(&text[copied..start_byte]);
+                out.push_str(with);
+                copied = end_byte;
+                pos = end;
+            } else {
+                pos += 1;
+            }
+        }
+        if !matched_any {
+            return text.to_owned();
+        }
+        out.push_str(&text[copied..]);
+        out
+    }
+
+    #[test]
+    fn compiled_wildcard_replace_matches_dp_exhaustively_and_avoids_quadratic_blowup() {
+        let patterns = [
+            "", "*", "**", "***", "?", "??", "*?", "?*", "*a", "a*", "*a*",
+            "a*b", "*a*b*", "a*b*c", "a*a*b", "a?b", "a?*?b", "a?*", "?*a",
+            "~*", "~?", "~~", "~", "a~", "~*?", "~~*", "*~~", "i?", "?i",
+            "a*i", "\u{0307}*a", "*Σ", "*ΕΥΣ", "项目?", "华东*中心", "🚀?",
+            "a*a*a*a*a*b",
+        ];
+        let texts = [
+            "", "a", "aa", "aaa", "aaaa", "ab", "baab", "ab ab", "aAbBaA",
+            "foo_bar_baz", "*a *b", "a~b~c", "价格*100元", "为什么?",
+            "项目甲，项目乙", "华东研发中心", "İSTANBUL", "İabc", "aİb",
+            "aİ", "İ", "İa", "ΟΔΥΣΣΕΥΣ", "🚀A🎯B",
+        ];
+        let mut scratch = ReplaceScratch::default();
+        for &match_case in &[false, true] {
+            for &whole_cell in &[false, true] {
+                for &use_wildcards in &[false, true] {
+                    let opts = SearchOpts {
+                        match_case,
+                        whole_cell,
+                        use_wildcards,
+                        ..Default::default()
+                    };
+                    for &pat in &patterns {
+                        let compiled = CompiledReplace::new(pat, "[R]", &opts);
+                        for &txt in &texts {
+                            let expected = reference_replace_with_opts_dp(txt, pat, "[R]", &opts);
+                            let actual_scratch = compiled.replace_with_scratch(txt, &mut scratch);
+                            let actual_direct = replace_with_opts(txt, pat, "[R]", &opts);
+                            assert_eq!(
+                                actual_scratch, expected,
+                                "mismatch (scratch): pat={pat:?} txt={txt:?} opts={opts:?}"
+                            );
+                            assert_eq!(
+                                actual_direct, expected,
+                                "mismatch (direct): pat={pat:?} txt={txt:?} opts={opts:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deterministic pseudo-random fuzzing across ASCII + tricky Unicode (`İ`, `Σ`) + escapes.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let txt_alpha = ['a', 'A', 'b', 'B', 'c', '*', '?', '~', 'İ', 'Σ', '中'];
+        let pat_alpha = ['a', 'A', 'b', '*', '*', '?', '~', 'i', 'Σ', '中'];
+        for case_i in 0..400usize {
+            let match_case = (case_i & 1) != 0;
+            let whole_cell = (case_i & 2) != 0;
+            let opts = SearchOpts {
+                match_case,
+                whole_cell,
+                use_wildcards: true,
+                ..Default::default()
+            };
+            let plen = (next_u64() % 8) as usize;
+            let mut pat = String::new();
+            for _ in 0..plen {
+                let idx = (next_u64() as usize) % pat_alpha.len();
+                pat.push(pat_alpha[idx]);
+            }
+            let compiled = CompiledReplace::new(&pat, "<X>", &opts);
+            for _ in 0..5 {
+                let tlen = (next_u64() % 18) as usize;
+                let mut txt = String::new();
+                for _ in 0..tlen {
+                    let idx = (next_u64() as usize) % txt_alpha.len();
+                    txt.push(txt_alpha[idx]);
+                }
+                let expected = reference_replace_with_opts_dp(&txt, &pat, "<X>", &opts);
+                let actual = compiled.replace_with_scratch(&txt, &mut scratch);
+                assert_eq!(
+                    actual, expected,
+                    "fuzz case {case_i}: pat={pat:?} txt={txt:?} match_case={match_case} whole_cell={whole_cell}"
+                );
+            }
+        }
+
+        // Anti-O(L²·M) regression on 60,000-char adversarial input (would stall under DP).
+        let long_a = "a".repeat(60_000);
+        let wc_ci = SearchOpts {
+            use_wildcards: true,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        for pat in ["a*a*a*a*a*a*b", "*b", "a*b", "a*a*a*a*a*a*a"] {
+            let compiled = CompiledReplace::new(pat, "X", &wc_ci);
+            let res = compiled.replace_with_scratch(&long_a, &mut scratch);
+            if pat.ends_with('b') {
+                assert_eq!(res.len(), long_a.len());
+            } else {
+                assert_eq!(res, "X");
+            }
+        }
+        let elapsed = started.elapsed();
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(2)
+        } else {
+            std::time::Duration::from_millis(200)
+        };
+        assert!(
+            elapsed < budget,
+            "60k-char wildcard replacement must be O(L·M), took {elapsed:?} (budget {budget:?})"
         );
     }
 }
