@@ -1974,6 +1974,10 @@ fn parse_biff_worksheet_slot(
     // Flush remaining batched styles before expanding deferred PtgExp shared/array formulas.
     flush_biff_styles(sh, &mut pending_styles);
 
+    let mut shared_tpl_cache: HashMap<
+        (u32, u32, usize, usize),
+        Option<std::sync::Arc<crate::refs::SharedFormulaTemplate>>,
+    > = HashMap::new();
     for (r, c, ar, ac) in pending_ptg_exp {
         let resolved_shared = shared_formulas
             .get(&(ar, ac))
@@ -1995,19 +1999,41 @@ fn parse_biff_worksheet_slot(
                     .map(|(_, origin, rgce, rgcb)| (*origin, rgce.as_ref(), rgcb.as_ref()))
             });
         if let Some((origin, rgce, rgcb)) = resolved_shared {
-            match formula_ctx.decode_rgce(
-                rgce,
-                rgcb,
-                (r, c),
-                Some(origin),
-                &mut formula_scratch,
-            ) {
-                Ok(f) => {
-                    sh.load_shared_formula(r, c, f.into());
-                }
-                Err(err) => {
-                    formulas_complete = false;
-                    formula_issues.push((sh.name.clone(), r, c, err.to_string()));
+            let cache_key = (origin.0, origin.1, rgce.as_ptr() as usize, rgce.len());
+            let tpl_opt = shared_tpl_cache
+                .entry(cache_key)
+                .or_insert_with(|| {
+                    formula_ctx
+                        .decode_rgce(rgce, rgcb, origin, Some(origin), &mut formula_scratch)
+                        .ok()
+                        .map(|origin_f| {
+                            std::sync::Arc::new(
+                                crate::refs::SharedFormulaTemplate::compile_normalized(&origin_f),
+                            )
+                        })
+                })
+                .clone();
+            let dr = i64::from(r) - i64::from(origin.0);
+            let dc = i64::from(c) - i64::from(origin.1);
+            if let Some(tpl) = tpl_opt
+                && tpl.in_bounds_biff8(dr, dc)
+            {
+                sh.load_shared_formula_template(r, c, tpl, dr as i32, dc as i32);
+            } else {
+                match formula_ctx.decode_rgce(
+                    rgce,
+                    rgcb,
+                    (r, c),
+                    Some(origin),
+                    &mut formula_scratch,
+                ) {
+                    Ok(f) => {
+                        sh.load_shared_formula(r, c, f.into());
+                    }
+                    Err(err) => {
+                        formulas_complete = false;
+                        formula_issues.push((sh.name.clone(), r, c, err.to_string()));
+                    }
                 }
             }
         } else if let Some((rgce, rgcb)) = array_formulas.get(&(ar, ac)) {

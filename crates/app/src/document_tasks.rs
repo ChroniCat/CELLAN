@@ -721,16 +721,22 @@ fn sheet_calc_is_self_contained(
     if !sheet.has_formulas() {
         return true;
     }
-    for (_, cell) in sheet.formula_cells() {
+    for (_, view) in sheet.formula_cells() {
         if *remaining == 0 {
             return false;
         }
         *remaining -= 1;
-        let Some(f) = cell.formula.as_deref() else { continue };
-        if f.contains('!')
-            || (other_sheets_have_tables && f.contains('['))
-            || contains_ascii_icase(f, b"indirect")
-        {
+        let Some(fref) = view.formula_ref() else { continue };
+        if fref.contains_bang() || (other_sheets_have_tables && fref.has_bracket()) {
+            return false;
+        }
+        let has_indirect = match fref {
+            sheetcore::store::FormulaRef::Arc(a) => contains_ascii_icase(a.as_ref(), b"indirect"),
+            sheetcore::store::FormulaRef::Shared { template, .. } => {
+                contains_ascii_icase(template.literals(), b"indirect")
+            }
+        };
+        if has_indirect {
             return false;
         }
     }
@@ -1012,7 +1018,7 @@ impl CalculatedSnapshot {
                 }
                 let reseeded_set: std::collections::HashSet<(usize, u32, u32)> =
                     reseeded.iter().copied().collect();
-                for (cref, calc_cell) in result.formula_cache_candidates(sheet) {
+                for (cref, calc_view) in result.formula_cache_candidates(sheet) {
                     if remaining == 0 {
                         return ApplyOutcome::NeedsIncrementalRetry;
                     }
@@ -1021,11 +1027,11 @@ impl CalculatedSnapshot {
                     if tainted.contains(&key) || reseeded_set.contains(&key) {
                         continue;
                     }
-                    if let Some(live_cell) = sheet.get(cref.row, cref.col)
-                        && live_cell.formula == calc_cell.formula
-                        && live_cell.value != calc_cell.value
+                    if let Some(live_view) = sheet.get_view(cref.row, cref.col)
+                        && live_view.same_formula(&calc_view)
+                        && !live_view.same_stored_value(&calc_view)
                     {
-                        updates.push((key, calc_cell.value.clone()));
+                        updates.push((key, calc_view.value_owned()));
                     }
                 }
                 total_reseeds.extend(reseeded);
@@ -1841,17 +1847,32 @@ pub(crate) fn workbook_has_env_formula(wb: &Workbook) -> bool {
     }
     for sh in &wb.sheets {
         let mut last_ptr: Option<(*const u8, usize)> = None;
-        for (_, c) in sh.formula_cells() {
-            let Some(f_arc) = c.formula.as_ref() else {
+        let mut last_tpl: Option<*const sheetcore::refs::SharedFormulaTemplate> = None;
+        for (_, view) in sh.formula_cells() {
+            let Some(fref) = view.formula_ref() else {
                 continue;
             };
-            let key = (f_arc.as_ptr(), f_arc.len());
-            if last_ptr == Some(key) {
-                continue;
-            }
-            last_ptr = Some(key);
-            if formula_mentions_env(f_arc.as_ref()) {
-                return true;
+            match fref {
+                sheetcore::store::FormulaRef::Arc(f_arc) => {
+                    let key = (f_arc.as_ptr(), f_arc.len());
+                    if last_ptr == Some(key) {
+                        continue;
+                    }
+                    last_ptr = Some(key);
+                    if formula_mentions_env(f_arc.as_ref()) {
+                        return true;
+                    }
+                }
+                sheetcore::store::FormulaRef::Shared { template, .. } => {
+                    let key = template as *const sheetcore::refs::SharedFormulaTemplate;
+                    if last_tpl == Some(key) {
+                        continue;
+                    }
+                    last_tpl = Some(key);
+                    if formula_mentions_env(template.literals()) {
+                        return true;
+                    }
+                }
             }
         }
     }

@@ -1044,70 +1044,24 @@ impl CoordTransform {
                 n,
                 at,
                 ..
-            } => {
-                let (axis, from, n, at) = (*axis, *from, *n, *at);
-                let min_at = from.min(at);
-                let hi = (from + n).max(at + n);
-                let sh = Shift {
-                    axis,
-                    at: min_at,
-                    n: hi - min_at,
-                    delete: false,
-                    target_sheet: target_sheet.to_string(),
-                    own_sheet: own_name.clone(),
-                    ..Default::default()
-                };
-                sheet
-                    .cells_mut()
-                    .rewrite_formulas_parallel_with(
-                        foreign_sheet,
-                        || Vec::<u8>::with_capacity(128),
-                        |scratch, old| {
-                            if !formula_may_be_affected_from(old, axis, min_at) {
-                                return None;
-                            }
-                            crate::refs::permute_axis_with_shift_into(
-                                old, &sh, from, n, at, scratch,
-                            )
-                            .then(|| {
-                                std::sync::Arc::from(
-                                    std::str::from_utf8(scratch).expect("valid UTF-8"),
-                                )
-                            })
-                        },
-                    )
-            }
+            } => sheet.cells_mut().rewrite_formulas_permute(
+                foreign_sheet,
+                *axis,
+                *from,
+                *n,
+                *at,
+                target_sheet,
+                &own_name,
+            ),
             Self::AxisShift { .. } | Self::MultiInsert { .. } => {
                 let (shift, insertions) = self.make_shift(target_sheet, &own_name);
                 let ms = MappedShift {
                     shift: &shift,
                     insertions,
                 };
-                let min_at = if insertions.is_empty() {
-                    shift.at
-                } else {
-                    insertions[0]
-                };
-                let axis = shift.axis;
                 sheet
                     .cells_mut()
-                    .rewrite_formulas_parallel_with(
-                        foreign_sheet,
-                        || Vec::<u8>::with_capacity(128),
-                        |scratch, old| {
-                            if !formula_may_be_affected_from(old, axis, min_at) {
-                                return None;
-                            }
-                            crate::refs::rewrite_mapped_cell_for_source_into(
-                                old, &ms, biff8, scratch,
-                            )
-                            .then(|| {
-                                std::sync::Arc::from(
-                                    std::str::from_utf8(scratch).expect("valid UTF-8"),
-                                )
-                            })
-                        },
-                    )
+                    .rewrite_formulas_mapped_shift(foreign_sheet, &ms, biff8)
             }
         };
         sheet.edited |= changed;

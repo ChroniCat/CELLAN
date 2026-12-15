@@ -166,13 +166,20 @@ fn scan_foreign_page_cells(
     capture_foreign: bool,
     out: &mut Vec<(CellRef, Arc<str>, Option<crate::Cell>)>,
 ) {
-    for (key, cell) in page.formula_cells(pi) {
-        if let Some(text) = cell.formula.as_ref()
-            && may_mention_foreign_sheet(text, target_name, fast_filter_ok)
+    for (key, view) in page.formula_cells(pi) {
+        let Some(fr) = view.formula_ref() else {
+            continue;
+        };
+        if !fr.contains_bang() {
+            continue;
+        }
+        let text_cow = fr.as_cow();
+        let text = text_cow.as_ref();
+        if may_mention_foreign_sheet(text, target_name, fast_filter_ok)
             && tx.formula_may_be_affected(text)
-            && rewrite_with_hoisted(tx, hoisted_shift, text, target_name, own_name) != text.as_ref()
+            && rewrite_with_hoisted(tx, hoisted_shift, text, target_name, own_name) != text
         {
-            out.push((key, text.clone(), capture_foreign.then(|| cell.clone())));
+            out.push((key, fr.to_arc(), capture_foreign.then(|| view.to_cell())));
         }
     }
 }

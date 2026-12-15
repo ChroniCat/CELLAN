@@ -1231,18 +1231,10 @@ fn diff_sheet_incremental_with_equiv(
                     crate::store::ColSlab::Numbers(an),
                     crate::store::ColSlab::Numbers(bn),
                 ) = (after_slab.as_ref(), bs.as_ref())
-                    && an.present == bn.present
-                    && an.values.len() == bn.values.len()
+                    && an.eq_bits(bn)
                 {
-                    let all_eq = an
-                        .values
-                        .iter()
-                        .zip(&bn.values)
-                        .all(|(a, b)| a.to_bits() == b.to_bits());
-                    if all_eq {
-                        matched_in_before += an.occupied_count();
-                        continue;
-                    }
+                    matched_in_before += an.occupied_count();
+                    continue;
                 }
             }
             let mask = after_slab.row_mask();
@@ -2516,13 +2508,7 @@ fn verify_one_sheet_roundtrip(
                     crate::store::ColSlab::Numbers(wn),
                     crate::store::ColSlab::Numbers(rn),
                 ) = (wb_slab.as_ref(), rs.as_ref())
-                && wn.present == rn.present
-                && wn.values.len() == rn.values.len()
-                && wn
-                    .values
-                    .iter()
-                    .zip(&rn.values)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                && wn.eq_bits(rn)
             {
                 continue;
             }

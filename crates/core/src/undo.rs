@@ -4690,6 +4690,10 @@ impl CowBatchAction {
                                 };
                                 guard(self.sheet, row, col, &tmp)
                             }
+                            Some(view @ crate::store::CellView::Shared { .. }) => {
+                                let tmp = view.to_cell();
+                                guard(self.sheet, row, col, &tmp)
+                            }
                         }
                     };
                     if !guard_ok {
@@ -5177,22 +5181,11 @@ fn cell_views_same_input(
     a: Option<crate::store::CellView<'_>>,
     b: Option<crate::store::CellView<'_>>,
 ) -> bool {
-    use crate::store::CellView;
     match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => {
-            if x.formula().is_some() || y.formula().is_some() {
-                return x.formula() == y.formula();
-            }
-            match (x, y) {
-                (CellView::Number(an), CellView::Number(bn)) => an.to_bits() == bn.to_bits(),
-                (CellView::Value(av), CellView::Value(bv)) => av.same_stored_value(bv),
-                (CellView::Cell(ac), CellView::Cell(bc)) => ac.value.same_stored_value(&bc.value),
-                _ => x.value().as_ref().same_stored_value(y.value().as_ref()),
-            }
-        }
-        (Some(x), None) => x.formula().is_none() && x.value().as_ref().is_empty(),
-        (None, Some(y)) => y.formula().is_none() && y.value().as_ref().is_empty(),
+        (Some(x), Some(y)) => x.same_input(&y),
+        (Some(x), None) => !x.has_formula() && x.value().as_ref().is_empty(),
+        (None, Some(y)) => !y.has_formula() && y.value().as_ref().is_empty(),
     }
 }
 
@@ -5201,20 +5194,11 @@ fn cell_views_exact_eq(
     a: Option<crate::store::CellView<'_>>,
     b: Option<crate::store::CellView<'_>>,
 ) -> bool {
-    use crate::store::CellView;
     match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => {
-            x.formula() == y.formula()
-                && match (x, y) {
-                    (CellView::Number(an), CellView::Number(bn)) => an == bn,
-                    (CellView::Value(av), CellView::Value(bv)) => av == bv,
-                    (CellView::Cell(ac), CellView::Cell(bc)) => ac.value == bc.value,
-                    _ => x.value().as_ref() == y.value().as_ref(),
-                }
-        }
-        (Some(x), None) => x.formula().is_none() && x.value().as_ref().is_empty(),
-        (None, Some(y)) => y.formula().is_none() && y.value().as_ref().is_empty(),
+        (Some(x), Some(y)) => x.same_cell(&y),
+        (Some(x), None) => !x.has_formula() && x.value().as_ref().is_empty(),
+        (None, Some(y)) => !y.has_formula() && y.value().as_ref().is_empty(),
     }
 }
 
@@ -5235,21 +5219,7 @@ fn slab_read_plain_f64(
     row: u32,
 ) -> Option<f64> {
     let page_idx = (row / crate::store::PAGE_ROWS - p_lo) as usize;
-    let r_off = row % crate::store::PAGE_ROWS;
-    match slabs[page_idx]? {
-        crate::store::ColSlab::Numbers(ns) => ns.get(r_off),
-        crate::store::ColSlab::Values(vs) => match vs.get_val(r_off as usize) {
-            Some(crate::model::Value::Number(n)) => Some(*n),
-            _ => None,
-        },
-        crate::store::ColSlab::Mixed(cs) => match cs.get_cell(r_off as usize) {
-            Some(c) if c.formula.is_none() => match c.value {
-                crate::model::Value::Number(n) => Some(n),
-                _ => None,
-            },
-            _ => None,
-        },
-    }
+    slabs[page_idx]?.get_f64_plain(row % crate::store::PAGE_ROWS)
 }
 
 struct StyleColCache<'a> {
@@ -9133,6 +9103,7 @@ pub fn capture(sheet: &Sheet, sheet_idx: usize, keys: &[(u32, u32)]) -> Vec<Cell
                     formula: None,
                 },
                 Some(crate::store::CellView::Cell(cell)) => cell.clone(),
+                Some(view @ crate::store::CellView::Shared { .. }) => view.to_cell(),
             };
             let before_style = if has_styles { sheet.style_of(r, c) } else { 0 };
             out.push(CellDelta {
@@ -9622,6 +9593,7 @@ pub fn finish(mut deltas: Vec<CellDelta>, sheet: &Sheet) -> Vec<CellDelta> {
                     formula: None,
                 },
                 Some(crate::store::CellView::Cell(cell)) => cell.clone(),
+                Some(view @ crate::store::CellView::Shared { .. }) => view.to_cell(),
             };
             d.after_style = if has_styles {
                 sheet.style_of(d.row, d.col)

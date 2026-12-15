@@ -768,14 +768,10 @@ impl SliceSummary {
         let mut count = 0usize;
         let end = slice.end.min(slice.cells.len());
         if slice.start < end {
-            let hi = end - 1;
-            let start_w = slice.start / 64;
-            let end_w = hi / 64;
             match slice.cells.as_ref() {
                 crate::store::ColSlab::Numbers(ns) => {
-                    let len = end - slice.start;
-                    if crate::store::NumberSlab::all_present_in(&ns.present, slice.start, len) {
-                        for &v in &ns.values[slice.start..end] {
+                    if let Some(vals) = ns.contiguous_slice(slice.start, end) {
+                        for &v in vals {
                             if v.is_finite() {
                                 min = min.min(v);
                                 max = max.max(v);
@@ -784,68 +780,20 @@ impl SliceSummary {
                             }
                         }
                     } else {
-                        for w in start_w..=end_w {
-                            let mut bits = ns.present[w];
-                            if w == start_w {
-                                bits &= !0u64 << (slice.start % 64);
+                        ns.for_each_occupied_in(slice.start, end, |_, v| {
+                            if v.is_finite() {
+                                min = min.min(v);
+                                max = max.max(v);
+                                sum += v;
+                                count += 1;
                             }
-                            if w == end_w && (hi % 64) < 63 {
-                                bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                            }
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                let v = ns.values[w * 64 + tz];
-                                if v.is_finite() {
-                                    min = min.min(v);
-                                    max = max.max(v);
-                                    sum += v;
-                                    count += 1;
-                                }
-                            }
-                        }
+                        });
                     }
                 }
                 crate::store::ColSlab::Values(vs) => {
                     if !vs.is_dict_text() {
-                        for w in start_w..=end_w {
-                            let mut bits = vs.present[w];
-                            if w == start_w {
-                                bits &= !0u64 << (slice.start % 64);
-                            }
-                            if w == end_w && (hi % 64) < 63 {
-                                bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                            }
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                if let Some(Value::Number(v)) = vs.get_val(w * 64 + tz)
-                                    && v.is_finite()
-                                {
-                                    min = min.min(*v);
-                                    max = max.max(*v);
-                                    sum += *v;
-                                    count += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                crate::store::ColSlab::Mixed(cs) => {
-                    let pm = cs.row_mask();
-                    for w in start_w..=end_w {
-                        let mut bits = pm[w];
-                        if w == start_w {
-                            bits &= !0u64 << (slice.start % 64);
-                        }
-                        if w == end_w && (hi % 64) < 63 {
-                            bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                        }
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            if let Some(cell) = cs.get_cell(w * 64 + tz)
-                                && let Value::Number(v) = cell.value
+                        vs.for_each_occupied_in(slice.start, end, |_, val| {
+                            if let Value::Number(v) = *val
                                 && v.is_finite()
                             {
                                 min = min.min(v);
@@ -853,8 +801,20 @@ impl SliceSummary {
                                 sum += v;
                                 count += 1;
                             }
-                        }
+                        });
                     }
+                }
+                crate::store::ColSlab::Mixed(cs) => {
+                    cs.for_each_view_in(slice.start, end, |_, view| {
+                        if let Some(v) = view.as_f64()
+                            && v.is_finite()
+                        {
+                            min = min.min(v);
+                            max = max.max(v);
+                            sum += v;
+                            count += 1;
+                        }
+                    });
                 }
             }
         }
@@ -908,31 +868,19 @@ fn dup_slice_counts(slice: &PageSlice) -> std::sync::Arc<DupSliceCounts> {
     };
     match slice.cells.as_ref() {
         crate::store::ColSlab::Numbers(ns) => {
-            for w in start_w..=end_w {
-                let mut bits = ns.present[w];
-                if w == start_w {
-                    bits &= !0u64 << (slice.start % 64);
+            ns.for_each_occupied_in(slice.start, end, |_, n| {
+                if let Some(nb) = canonical_num_bits(n) {
+                    *num_map.entry(nb).or_insert(0) += 1;
+                } else if let Some(cnt) = text_map.get_mut("#NUM!") {
+                    *cnt += 1;
+                } else {
+                    text_map.insert(std::sync::Arc::from("#NUM!"), 1);
                 }
-                if w == end_w && (hi % 64) < 63 {
-                    bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                }
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let n = ns.values[w * 64 + tz];
-                    if let Some(nb) = canonical_num_bits(n) {
-                        *num_map.entry(nb).or_insert(0) += 1;
-                    } else if let Some(cnt) = text_map.get_mut("#NUM!") {
-                        *cnt += 1;
-                    } else {
-                        text_map.insert(std::sync::Arc::from("#NUM!"), 1);
-                    }
-                }
-            }
+            });
         }
         crate::store::ColSlab::Values(vs) => {
             if let Some((codes, dict)) = vs.dict_text() {
-                let mut code_counts = [0u16; 129];
+                let mut code_counts = [0u16; crate::store::DICT_TEXT_TABLE_LEN];
                 for &code in &codes[slice.start..end] {
                     code_counts[code as usize] += 1;
                 }

@@ -1491,14 +1491,16 @@ fn push_cell_view_snap_canonical_buf(
         out.extend_from_slice(b"E;");
         return;
     };
-    if let Some(f) = v.formula() {
-        push_formula_canonical_buf(f, out, scratch);
+    if let Some(fr) = v.formula_ref() {
+        let f = fr.as_cow();
+        push_formula_canonical_buf(f.as_ref(), out, scratch);
         return;
     }
     match v {
         CellView::Number(n) => push_number_canonical_buf(n, out),
         CellView::Value(val) => push_snap_value_canonical_buf(val, out, scratch),
         CellView::Cell(c) => push_snap_value_canonical_buf(&c.value, out, scratch),
+        CellView::Shared { .. } => unreachable!("shared formula handled above"),
     }
 }
 
@@ -1784,11 +1786,13 @@ fn serialize_page_canonical(
             idx: usize,
         },
         ValuesDense(&'a [Value]),
+        ValuesBySlab(&'a crate::store::ValueSlab),
         MixedSparse {
             items: &'a [Cell],
             idx: usize,
         },
         MixedDense(&'a [Cell]),
+        MixedBySlab(&'a crate::store::MixedSlab),
     }
 
     struct ColCursor<'a> {
@@ -1844,6 +1848,13 @@ fn serialize_page_canonical(
                         state: ColState::ValuesDense(vals),
                     });
                 }
+                ValueSlabRepr::NumericWithExceptions(_) => {
+                    cursors.push(ColCursor {
+                        col,
+                        present: vs.present,
+                        state: ColState::ValuesBySlab(vs),
+                    });
+                }
             },
             ColSlab::Mixed(cs) => match &cs.repr {
                 MixedSlabRepr::Sparse(items) => {
@@ -1858,6 +1869,13 @@ fn serialize_page_canonical(
                         col,
                         present: cs.present,
                         state: ColState::MixedDense(cells),
+                    });
+                }
+                MixedSlabRepr::NumericWithExceptions(_) | MixedSlabRepr::Shared(_) => {
+                    cursors.push(ColCursor {
+                        col,
+                        present: cs.present,
+                        state: ColState::MixedBySlab(cs),
                     });
                 }
             },
@@ -1898,7 +1916,7 @@ fn serialize_page_canonical(
                 let col_le = cur.col.to_le_bytes();
                 match &mut cur.state {
                     ColState::Numbers(ns) => {
-                        let n = ns.values[ro];
+                        let n = ns.get_present(ro);
                         if n.is_finite() {
                             let norm = if n == 0.0 { 0.0 } else { n };
                             let mut rec = [0u8; 19];
@@ -1961,6 +1979,21 @@ fn serialize_page_canonical(
                             count += 1;
                         }
                     }
+                    ColState::ValuesBySlab(vs) => {
+                        if let Some(val) = vs.get_val_cow(ro) {
+                            let is_empty = match val.as_ref() {
+                                Value::Empty => true,
+                                Value::Text(s) => s.is_empty(),
+                                _ => false,
+                            };
+                            if !is_empty {
+                                out.extend_from_slice(&row_le);
+                                out.extend_from_slice(&col_le);
+                                push_value_canonical_buf(val.as_ref(), legacy_v1_lossy, out, scratch);
+                                count += 1;
+                            }
+                        }
+                    }
                     ColState::MixedSparse { items, idx } => {
                         let cell = &items[*idx];
                         *idx += 1;
@@ -2001,6 +2034,35 @@ fn serialize_page_canonical(
                                 out.extend_from_slice(&col_le);
                                 push_value_canonical_buf(&cell.value, legacy_v1_lossy, out, scratch);
                                 count += 1;
+                            }
+                        }
+                    }
+                    ColState::MixedBySlab(cs) => {
+                        if let Some(view) = cs.get_view(ro) {
+                            if let Some(fr) = view.formula_ref() {
+                                let f = fr.as_cow();
+                                out.extend_from_slice(&row_le);
+                                out.extend_from_slice(&col_le);
+                                push_formula_canonical_buf(f.as_ref(), out, scratch);
+                                count += 1;
+                            } else {
+                                let val = view.value();
+                                let is_empty = match val.as_ref() {
+                                    Value::Empty => true,
+                                    Value::Text(s) => s.is_empty(),
+                                    _ => false,
+                                };
+                                if !is_empty {
+                                    out.extend_from_slice(&row_le);
+                                    out.extend_from_slice(&col_le);
+                                    push_value_canonical_buf(
+                                        val.as_ref(),
+                                        legacy_v1_lossy,
+                                        out,
+                                        scratch,
+                                    );
+                                    count += 1;
+                                }
                             }
                         }
                     }

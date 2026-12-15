@@ -306,9 +306,9 @@ pub fn run_scan_corpus(opts: ScanOpts) -> Result<ScanSummary> {
             let cse_anchors: BTreeSet<CellRef> = sh.arrays.iter().map(|&(a, _)| a).collect();
             let mut sheet_cells: Vec<(CellRef, String, ValueObj, bool)> = sh
                 .formula_cells()
-                .filter_map(|(cref, cell)| {
-                    let f = cell.formula.as_deref()?.to_string();
-                    let cached = ValueObj::from_cached_formula_value(&cell.value);
+                .filter_map(|(cref, view)| {
+                    let f = view.formula_ref()?.as_cow().into_owned();
+                    let cached = ValueObj::from_cached_formula_value(view.value_cow().as_ref());
                     let is_array = sh.is_declared_dynamic_formula(cref.row, cref.col)
                         || cse_anchors.contains(&cref);
                     Some((cref, f, cached, is_array))

@@ -746,21 +746,13 @@ fn rewrite_qualifiers(
     three_d_order: Option<&[String]>,
     mut journal: Option<&mut RenameReferences>,
 ) {
-    // Route cell-formula rewrites through `Store::rewrite_formulas_parallel` so sheets/pages
-    // without qualified (`!`) formulas skip in O(1) and qualified pages run in parallel.
+    // Route cell-formula rewrites through template-level parallel sheet rewrite so sheets/pages
+    // without qualified (`!`) formulas skip in O(1), `SharedFormulaSlab`s rewrite once per unique
+    // template without materializing per-cell `Arc<str>`, and qualified pages run in parallel.
     let collect_journal = journal.is_some();
     for (si, sheet) in wb.sheets.iter_mut().enumerate() {
-        let changes = sheet.rewrite_qualified_formulas_parallel(old, collect_journal, |text| {
-            let rewritten = match three_d_order {
-                Some(order) => rewrite_sheet(
-                    &crate::refs::retarget_3d_endpoint(text, old, order),
-                    old,
-                    new,
-                ),
-                None => rewrite_sheet(text, old, new),
-            };
-            (rewritten != text).then(|| rewritten.into())
-        });
+        let changes =
+            sheet.rewrite_sheet_name_in_formulas(old, new, three_d_order, collect_journal);
         if let Some(j) = journal.as_deref_mut() {
             for (key, before, after) in changes {
                 j.0.insert(

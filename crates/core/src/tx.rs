@@ -2143,8 +2143,8 @@ impl Workbook {
                                 {
                                     has_formula = true;
                                     if !has_qual_formula {
-                                        m.for_each_occupied(|_, c| {
-                                            if c.formula.as_deref().is_some_and(|f| f.contains('!')) {
+                                        m.for_each_view(|_, v| {
+                                            if v.formula_ref().is_some_and(|fr| fr.contains_bang()) {
                                                 has_qual_formula = true;
                                             }
                                         });

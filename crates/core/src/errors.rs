@@ -382,103 +382,141 @@ fn scan_page_issues(
                         }
                     }
                 }
+                ValueSlabRepr::NumericWithExceptions(ex) => {
+                    if check_text && any_text_fmt {
+                        for w in 0..4 {
+                            let mut bits = ex.nums.present[w];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let row = base_row + (w as u32) * 64 + tz;
+                                if is_text_style(row, col) && !is_ignored(row, col) {
+                                    out.push((row, col, IssueKind::NumberAsText));
+                                }
+                            }
+                        }
+                    }
+                    for &(ro, ref val) in &ex.exceptions {
+                        let row = base_row + u32::from(ro);
+                        let kind = match val {
+                            Value::Error(e) if check_errors => error_kind(e.text()),
+                            Value::Text(t) => {
+                                let ek = if check_errors { error_kind(t) } else { None };
+                                ek.or_else(|| {
+                                    (check_text && looks_numeric(t))
+                                        .then_some(IssueKind::NumberAsText)
+                                })
+                            }
+                            Value::Number(_)
+                                if check_text && any_text_fmt && is_text_style(row, col) =>
+                            {
+                                Some(IssueKind::NumberAsText)
+                            }
+                            _ => None,
+                        };
+                        if let Some(kind) = kind && !is_ignored(row, col) {
+                            out.push((row, col, kind));
+                        }
+                    }
+                }
             },
             ColSlab::Mixed(cs) => {
                 let mut prev_encoded_row: Option<u32> = None;
                 let mut prev_encoded_ok = false;
 
-                let mut process_mixed_cell = |ro: u32, cell: &crate::model::Cell| {
-                    let row = base_row + ro;
-                    if is_ignored(row, col) {
-                        prev_encoded_row = None;
-                        return;
-                    }
-                    let kind = match &cell.value {
-                        Value::Error(e) if check_errors => error_kind(e.text()),
-                        Value::Text(t) => {
-                            let ek = if check_errors { error_kind(t) } else { None };
-                            ek.or_else(|| {
-                                (check_text && cell.formula.is_none() && looks_numeric(t))
-                                    .then_some(IssueKind::NumberAsText)
-                            })
+                let mut process_mixed_val =
+                    |ro: u32, val: &Value, formula_opt: Option<&str>| {
+                        let row = base_row + ro;
+                        if is_ignored(row, col) {
+                            prev_encoded_row = None;
+                            return;
                         }
-                        Value::Number(_)
-                            if check_text
-                                && any_text_fmt
-                                && cell.formula.is_none()
-                                && is_text_style(row, col) =>
-                        {
-                            Some(IssueKind::NumberAsText)
+                        let kind = match val {
+                            Value::Error(e) if check_errors => error_kind(e.text()),
+                            Value::Text(t) => {
+                                let ek = if check_errors { error_kind(t) } else { None };
+                                ek.or_else(|| {
+                                    (check_text && formula_opt.is_none() && looks_numeric(t))
+                                        .then_some(IssueKind::NumberAsText)
+                                })
+                            }
+                            Value::Number(_)
+                                if check_text
+                                    && any_text_fmt
+                                    && formula_opt.is_none()
+                                    && is_text_style(row, col) =>
+                            {
+                                Some(IssueKind::NumberAsText)
+                            }
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            out.push((row, col, kind));
+                            prev_encoded_row = None;
+                            return;
                         }
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        out.push((row, col, kind));
-                        prev_encoded_row = None;
-                        return;
-                    }
-                    if !check_errors {
-                        return;
-                    }
-                    let Some(formula) = cell.formula.as_deref() else {
-                        prev_encoded_row = None;
-                        return;
-                    };
-                    let Some(above_row) = row.checked_sub(1) else {
-                        prev_encoded_row = None;
-                        return;
-                    };
-                    let above = if ro > 0 {
-                        slab.get_view(ro - 1).and_then(|v| v.formula())
-                    } else {
-                        sheet.formula_of(above_row, col)
-                    };
-                    let Some(above) = above else {
-                        prev_encoded_row = None;
-                        return;
-                    };
-                    let below = if ro + 1 < PAGE_ROWS {
-                        slab.get_view(ro + 1).and_then(|v| v.formula())
-                    } else {
-                        sheet.formula_of(row + 1, col)
-                    };
-                    let Some(below) = below else {
-                        prev_encoded_row = None;
-                        return;
-                    };
+                        if !check_errors {
+                            return;
+                        }
+                        let Some(formula) = formula_opt else {
+                            prev_encoded_row = None;
+                            return;
+                        };
+                        let Some(above_row) = row.checked_sub(1) else {
+                            prev_encoded_row = None;
+                            return;
+                        };
+                        let above_cow = if ro > 0 {
+                            slab.get_view(ro - 1).and_then(|v| v.formula_cow())
+                        } else {
+                            sheet.formula_ref_of(above_row, col).map(|fr| fr.as_cow())
+                        };
+                        let Some(above_cow) = above_cow else {
+                            prev_encoded_row = None;
+                            return;
+                        };
+                        let below_cow = if ro + 1 < PAGE_ROWS {
+                            slab.get_view(ro + 1).and_then(|v| v.formula_cow())
+                        } else {
+                            sheet.formula_ref_of(row + 1, col).map(|fr| fr.as_cow())
+                        };
+                        let Some(below_cow) = below_cow else {
+                            prev_encoded_row = None;
+                            return;
+                        };
 
-                    // Ensure `enc_prev` holds `encode(above, row - 1, col)`, reusing from prior row when valid.
-                    let above_ok = if prev_encoded_row == Some(above_row) {
-                        prev_encoded_ok
-                    } else {
-                        enc_prev.clear();
-                        encode(above, above_row, col, &mut enc_prev).is_some()
-                    };
-                    if !above_ok {
+                        // Ensure `enc_prev` holds `encode(above, row - 1, col)`, reusing from prior row when valid.
+                        let above_ok = if prev_encoded_row == Some(above_row) {
+                            prev_encoded_ok
+                        } else {
+                            enc_prev.clear();
+                            encode(above_cow.as_ref(), above_row, col, &mut enc_prev).is_some()
+                        };
+                        if !above_ok {
+                            enc_cur.clear();
+                            prev_encoded_ok = encode(formula, row, col, &mut enc_cur).is_some();
+                            std::mem::swap(&mut enc_prev, &mut enc_cur);
+                            prev_encoded_row = Some(row);
+                            return;
+                        }
                         enc_cur.clear();
-                        prev_encoded_ok = encode(formula, row, col, &mut enc_cur).is_some();
+                        let cur_ok = encode(formula, row, col, &mut enc_cur).is_some();
+                        if cur_ok && enc_cur == enc_prev {
+                            // `enc_prev` already equals `enc_cur`; carry forward for `row + 1`.
+                            prev_encoded_row = Some(row);
+                            prev_encoded_ok = true;
+                            return;
+                        }
+                        enc_below.clear();
+                        if encode(below_cow.as_ref(), row + 1, col, &mut enc_below).is_some()
+                            && enc_below == enc_prev
+                        {
+                            out.push((row, col, IssueKind::InconsistentFormula));
+                        }
                         std::mem::swap(&mut enc_prev, &mut enc_cur);
                         prev_encoded_row = Some(row);
-                        return;
-                    }
-                    enc_cur.clear();
-                    let cur_ok = encode(formula, row, col, &mut enc_cur).is_some();
-                    if cur_ok && enc_cur == enc_prev {
-                        // `enc_prev` already equals `enc_cur`; carry forward for `row + 1`.
-                        prev_encoded_row = Some(row);
-                        prev_encoded_ok = true;
-                        return;
-                    }
-                    enc_below.clear();
-                    if encode(below, row + 1, col, &mut enc_below).is_some()
-                        && enc_below == enc_prev
-                    {
-                        out.push((row, col, IssueKind::InconsistentFormula));
-                    }
-                    std::mem::swap(&mut enc_prev, &mut enc_cur);
-                    prev_encoded_row = Some(row);
-                    prev_encoded_ok = cur_ok;
-                };
+                        prev_encoded_ok = cur_ok;
+                    };
 
                 match &cs.repr {
                     MixedSlabRepr::Sparse(items) => {
@@ -489,7 +527,8 @@ fn scan_page_issues(
                                 let tz = bits.trailing_zeros();
                                 bits &= bits - 1;
                                 let ro = (w as u32) * 64 + tz;
-                                process_mixed_cell(ro, &items[idx]);
+                                let cell = &items[idx];
+                                process_mixed_val(ro, &cell.value, cell.formula.as_deref());
                                 idx += 1;
                             }
                         }
@@ -501,9 +540,17 @@ fn scan_page_issues(
                                 let tz = bits.trailing_zeros();
                                 bits &= bits - 1;
                                 let ro = (w as u32) * 64 + tz;
-                                process_mixed_cell(ro, &cells[ro as usize]);
+                                let cell = &cells[ro as usize];
+                                process_mixed_val(ro, &cell.value, cell.formula.as_deref());
                             }
                         }
+                    }
+                    MixedSlabRepr::NumericWithExceptions(_) | MixedSlabRepr::Shared(_) => {
+                        cs.for_each_view(|ro, view| {
+                            let val = view.value();
+                            let f_cow = view.formula_cow();
+                            process_mixed_val(ro as u32, val.as_ref(), f_cow.as_deref());
+                        });
                     }
                 }
             }
@@ -898,6 +945,32 @@ pub fn find_cycles_cancellable(
                                 }
                             }
                         }
+                    }
+                }
+                MixedSlabRepr::NumericWithExceptions(ex) => {
+                    for &(ro, ref cell) in &ex.exceptions {
+                        if let Some(f) = &cell.formula {
+                            formulas.push((base_row + u32::from(ro), col, f.clone()));
+                            if formulas.len() > 20_000 {
+                                break 'collect;
+                            }
+                        }
+                    }
+                }
+                MixedSlabRepr::Shared(_) => {
+                    let mut hit_cap = false;
+                    let _ = cs.try_for_each_view_in(0, cs.len(), |ro, view| {
+                        if let Some(fr) = view.formula_ref() {
+                            formulas.push((base_row + ro as u32, col, fr.to_arc()));
+                            if formulas.len() > 20_000 {
+                                hit_cap = true;
+                                return Err(());
+                            }
+                        }
+                        Ok(())
+                    });
+                    if hit_cap {
+                        break 'collect;
                     }
                 }
             }

@@ -878,9 +878,11 @@ pub(crate) fn degraded_info(wb: &Workbook) -> DegradedInfo {
     // BIFF8 `xls_formula` does not emit `PtgList (0x18 0x19)` structured references.
     'outer: for (si, sheet) in wb.sheets.iter().enumerate() {
         for (pos, cell) in sheet.formula_cells() {
-            if let Some(formula) = cell.formula.as_deref()
-                && formula.as_bytes().contains(&b'[')
-                && crate::table::expand_structured_at(
+            if let Some(fr) = cell.formula_ref()
+                && fr.has_bracket()
+            {
+                let formula = fr.as_cow();
+                if crate::table::expand_structured_at(
                     wb,
                     si,
                     Some(pos.row),
@@ -888,9 +890,10 @@ pub(crate) fn degraded_info(wb: &Workbook) -> DegradedInfo {
                     formula.trim_start_matches('='),
                 )
                 .is_some()
-            {
-                info.has_structured_refs = true;
-                break 'outer;
+                {
+                    info.has_structured_refs = true;
+                    break 'outer;
+                }
             }
         }
     }

@@ -2054,6 +2054,10 @@ fn shift_value_from_view(view: Option<CellView<'_>>, is_spilled: bool) -> ShiftV
             };
             ShiftValue { value, formula }
         }
+        Some(CellView::Shared { formula, .. }) => ShiftValue {
+            value: ValueWire::Empty,
+            formula: Some(formula.formula_cow().into_owned()),
+        },
     }
 }
 
@@ -2437,10 +2441,15 @@ fn scan_sheet_non_roundtripping_formulas(
                     _ => {}
                 }
             }
-            let Some(old) = cell.formula.as_deref() else {
+            let Some(fr) = cell.formula_ref() else {
                 continue;
             };
-            if foreign_sheet.is_some() && (!old.contains('!') || !matches_foreign(old)) {
+            if foreign_sheet.is_some() && !fr.contains_bang() {
+                continue;
+            }
+            let old_cow = fr.as_cow();
+            let old = old_cow.as_ref();
+            if foreign_sheet.is_some() && !matches_foreign(old) {
                 continue;
             }
             if !formula_may_fail_roundtrip(old, op, biff8) {

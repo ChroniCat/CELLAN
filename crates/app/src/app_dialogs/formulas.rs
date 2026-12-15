@@ -1058,9 +1058,10 @@ impl SheetApp {
                     .filter_map(|(si, sh)| {
                         let coords: Vec<(u32, u32)> = sh
                             .formula_cells()
-                            .filter_map(|(cref, cell)| {
-                                let f = cell.formula.as_deref()?;
-                                (f.contains('[') || f.contains('!')).then_some((cref.row, cref.col))
+                            .filter_map(|(cref, view)| {
+                                let fref = view.formula_ref()?;
+                                (fref.has_bracket() || fref.contains_bang())
+                                    .then_some((cref.row, cref.col))
                             })
                             .collect();
                         (!coords.is_empty()).then_some((si, coords))

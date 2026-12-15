@@ -445,17 +445,31 @@ impl<'a> XlsSst<'a> {
                     match slab.as_ref() {
                         crate::store::ColSlab::Numbers(_) => continue,
                         crate::store::ColSlab::Values(vs) => {
-                            vs.try_for_each_occupied_in(0, vs.len(), |r_off, val| {
-                                if let Value::Text(t) = val {
+                            vs.try_for_each_view_in(0, vs.len(), |r_off, view| {
+                                if let crate::store::CellView::Value(Value::Text(t)) = view {
                                     process_text(base + r_off as u32, col, t, false)?;
                                 }
                                 Ok::<(), anyhow::Error>(())
                             })?;
                         }
                         crate::store::ColSlab::Mixed(cs) => {
-                            cs.try_for_each_occupied_in(0, cs.len(), |r_off, cell| {
-                                if let Value::Text(t) = &cell.value {
-                                    process_text(base + r_off as u32, col, t, cell.formula.is_some())?;
+                            cs.try_for_each_view_in(0, cs.len(), |r_off, view| {
+                                match view {
+                                    crate::store::CellView::Value(Value::Text(t)) => {
+                                        process_text(base + r_off as u32, col, t, false)?;
+                                    }
+                                    crate::store::CellView::Cell(cell) => {
+                                        if let Value::Text(t) = &cell.value {
+                                            process_text(base + r_off as u32, col, t, cell.formula.is_some())?;
+                                        }
+                                    }
+                                    crate::store::CellView::Shared {
+                                        value: crate::store::SharedCellValue::Value(Value::Text(t)),
+                                        ..
+                                    } => {
+                                        process_text(base + r_off as u32, col, t, true)?;
+                                    }
+                                    _ => {}
                                 }
                                 Ok::<(), anyhow::Error>(())
                             })?;
@@ -1440,7 +1454,11 @@ fn sheet_stream_with_xf(
                               xf: u16,
                               view: crate::store::CellView<'_>| {
             match view {
-                crate::store::CellView::Number(n) => {
+                crate::store::CellView::Number(n)
+                | crate::store::CellView::Shared {
+                    value: crate::store::SharedCellValue::Number(n),
+                    ..
+                } => {
                     if let Some(rk) = encode_rk(n) {
                         if !run.is_empty() && (r != *run_row || c != *run_next_col) {
                             flush_mulrk(local, run, *run_row, *run_start_col);
@@ -1461,8 +1479,16 @@ fn sheet_stream_with_xf(
                         end_rec(local, s);
                     }
                 }
+                crate::store::CellView::Shared {
+                    value: crate::store::SharedCellValue::Empty,
+                    ..
+                } => {}
                 crate::store::CellView::Value(val)
-                | crate::store::CellView::Cell(crate::Cell { value: val, .. }) => match val {
+                | crate::store::CellView::Cell(crate::Cell { value: val, .. })
+                | crate::store::CellView::Shared {
+                    value: crate::store::SharedCellValue::Value(val),
+                    ..
+                } => match val {
                     Value::Number(n) => {
                         if let Some(rk) = encode_rk(*n) {
                             if !run.is_empty() && (r != *run_row || c != *run_next_col) {

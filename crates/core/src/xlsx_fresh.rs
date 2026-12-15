@@ -2891,9 +2891,28 @@ impl<'a> FreshSst<'a> {
                                     }
                                 }
                             }
+                        } else if let Some(ex) = vs.numeric_with_exceptions() {
+                            for &(r_off, ref val) in &ex.exceptions {
+                                let Value::Text(s) = val else { continue };
+                                if has_spilled || has_rich {
+                                    let row = base + u32::from(r_off);
+                                    if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
+                                        || (has_rich
+                                            && sheet
+                                                .rich
+                                                .get(&(row, col))
+                                                .is_some_and(|runs| !runs.is_empty()))
+                                    {
+                                        continue;
+                                    }
+                                }
+                                record_arc(s);
+                            }
                         } else {
-                            vs.for_each_occupied(|r_off, val| {
-                                let Value::Text(s) = val else { return };
+                            vs.for_each_view(|r_off, view| {
+                                let crate::store::CellView::Value(Value::Text(s)) = view else {
+                                    return;
+                                };
                                 if has_spilled || has_rich {
                                     let row = base + r_off as u32;
                                     if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
@@ -2911,25 +2930,72 @@ impl<'a> FreshSst<'a> {
                         }
                     }
                     crate::store::ColSlab::Mixed(cs) => {
-                        cs.for_each_occupied(|r_off, cell| {
-                            if cell.formula.is_some() {
-                                return;
-                            }
-                            let Value::Text(s) = &cell.value else { return };
-                            if has_spilled || has_rich {
-                                let row = base + r_off as u32;
-                                if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
-                                    || (has_rich
-                                        && sheet
-                                            .rich
-                                            .get(&(row, col))
-                                            .is_some_and(|runs| !runs.is_empty()))
-                                {
-                                    return;
+                        if let Some(sh) = cs.shared() {
+                            // Runs always hold formulas (never enter SST); scan only non-formula overrides.
+                            for &(r_off, ref cell) in &sh.overrides {
+                                if cell.formula.is_some() {
+                                    continue;
                                 }
+                                let Value::Text(s) = &cell.value else { continue };
+                                if has_spilled || has_rich {
+                                    let row = base + u32::from(r_off);
+                                    if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
+                                        || (has_rich
+                                            && sheet
+                                                .rich
+                                                .get(&(row, col))
+                                                .is_some_and(|runs| !runs.is_empty()))
+                                    {
+                                        continue;
+                                    }
+                                }
+                                record_arc(s);
                             }
-                            record_arc(s);
-                        });
+                        } else if let Some(ex) = cs.numeric_with_exceptions() {
+                            for &(r_off, ref cell) in &ex.exceptions {
+                                if cell.formula.is_some() {
+                                    continue;
+                                }
+                                let Value::Text(s) = &cell.value else { continue };
+                                if has_spilled || has_rich {
+                                    let row = base + u32::from(r_off);
+                                    if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
+                                        || (has_rich
+                                            && sheet
+                                                .rich
+                                                .get(&(row, col))
+                                                .is_some_and(|runs| !runs.is_empty()))
+                                    {
+                                        continue;
+                                    }
+                                }
+                                record_arc(s);
+                            }
+                        } else {
+                            cs.for_each_view(|r_off, view| {
+                                let s = match view {
+                                    crate::store::CellView::Value(Value::Text(s)) => s,
+                                    crate::store::CellView::Cell(cell) if cell.formula.is_none() => {
+                                        let Value::Text(s) = &cell.value else { return };
+                                        s
+                                    }
+                                    _ => return,
+                                };
+                                if has_spilled || has_rich {
+                                    let row = base + r_off as u32;
+                                    if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
+                                        || (has_rich
+                                            && sheet
+                                                .rich
+                                                .get(&(row, col))
+                                                .is_some_and(|runs| !runs.is_empty()))
+                                    {
+                                        return;
+                                    }
+                                }
+                                record_arc(s);
+                            });
+                        }
                     }
                 }
             }
@@ -4265,7 +4331,8 @@ impl SharedFormulaPlan {
         if !sheet.has_formulas() {
             return None;
         }
-        let mut by_col_cells: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
+        let mut by_col_cells: HashMap<u32, Vec<(u32, crate::store::FormulaRef<'_>)>> =
+            HashMap::new();
         for (key, cell) in sheet.formula_cells() {
             if !arrays.is_empty() && arrays.contains_key(&key) {
                 continue;
@@ -4278,14 +4345,20 @@ impl SharedFormulaPlan {
             {
                 continue;
             }
-            if let Some(f) = cell.formula.as_deref() {
-                if f.as_bytes().contains(&b'[')
-                    || crate::formula::is_table_formula(f)
-                    || crate::formula_needs_dynamic_meta(f)
+            if let Some(fr) = cell.formula_ref() {
+                let raw_check: &str = match fr {
+                    crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                    crate::store::FormulaRef::Shared { template, .. } => {
+                        template.master_arc().as_ref()
+                    }
+                };
+                if raw_check.as_bytes().contains(&b'[')
+                    || crate::formula::is_table_formula(raw_check)
+                    || crate::formula_needs_dynamic_meta(raw_check)
                 {
                     continue;
                 }
-                by_col_cells.entry(key.col).or_default().push((key.row, f));
+                by_col_cells.entry(key.col).or_default().push((key.row, fr));
             }
         }
         if by_col_cells.is_empty() {
@@ -4297,6 +4370,7 @@ impl SharedFormulaPlan {
         let mut next_si = 0u32;
         let mut prev_key = Vec::with_capacity(128);
         let mut cur_key = Vec::with_capacity(128);
+        let mut render_buf = String::with_capacity(128);
 
         for col in cols {
             let Some(mut cells) = by_col_cells.remove(&col) else {
@@ -4310,18 +4384,60 @@ impl SharedFormulaPlan {
             let mut run_start = 0u32;
             let mut run_end = 0u32;
             let mut run_active = false;
+            let mut prev_shared: Option<(usize, i32, i32)> = None;
             prev_key.clear();
 
-            for (row, f) in cells {
+            for (row, fr) in cells {
+                // O(1) zero-render continuation when consecutive rows belong to the same
+                // in-bounds SharedFormulaTemplate run (even across 256-row page boundaries!).
+                if let crate::store::FormulaRef::Shared { template, dr, dc } = fr
+                    && run_active
+                    && row == run_end.saturating_add(1)
+                    && prev_shared
+                        == Some((
+                            template as *const crate::refs::SharedFormulaTemplate as usize,
+                            dr.wrapping_sub(1),
+                            dc,
+                        ))
+                    && template.in_bounds(i64::from(dr), i64::from(dc))
+                {
+                    run_end = row;
+                    prev_shared = Some((
+                        template as *const crate::refs::SharedFormulaTemplate as usize,
+                        dr,
+                        dc,
+                    ));
+                    continue;
+                }
+                let f_str: &str = match fr {
+                    crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                    crate::store::FormulaRef::Shared { template, dr, dc } => {
+                        template.render_into(i64::from(dr), i64::from(dc), &mut render_buf);
+                        render_buf.as_str()
+                    }
+                };
                 let ok = crate::formula::compiled::encode_relative_formula_key(
-                    f.as_ref(),
+                    f_str,
                     row,
                     col,
                     &mut cur_key,
                 )
                 .is_some();
+                let next_shared = match fr {
+                    crate::store::FormulaRef::Shared { template, dr, dc }
+                        if ok && template.in_bounds(i64::from(dr), i64::from(dc)) =>
+                    {
+                        Some((
+                            template as *const crate::refs::SharedFormulaTemplate as usize,
+                            dr,
+                            dc,
+                        ))
+                    }
+                    _ => None,
+                };
                 if ok && run_active && row == run_end.saturating_add(1) && cur_key == prev_key {
                     run_end = row;
+                    prev_shared = next_shared;
                 } else {
                     if run_active && run_end > run_start {
                         runs.push(SharedRun {
@@ -4335,9 +4451,11 @@ impl SharedFormulaPlan {
                         run_start = row;
                         run_end = row;
                         run_active = true;
+                        prev_shared = next_shared;
                         std::mem::swap(&mut prev_key, &mut cur_key);
                     } else {
                         run_active = false;
+                        prev_shared = None;
                     }
                 }
             }
@@ -4371,6 +4489,41 @@ impl SharedFormulaPlan {
             })
         } else {
             Some(SharedCell::Child { si: run.si })
+        }
+    }
+}
+
+#[inline]
+fn push_scalar_formula_tag_ref(
+    buf: &mut Vec<u8>,
+    key: CellRef,
+    formula_ref: crate::store::FormulaRef<'_>,
+    shared_cell: Option<SharedCell>,
+    formula_names: &crate::FormulaNames,
+) {
+    match shared_cell {
+        Some(SharedCell::Master { r_end, si }) => {
+            buf.extend_from_slice(b"<f t=\"shared\" ref=\"");
+            push_a1(buf, key.row, key.col);
+            buf.push(b':');
+            push_a1(buf, r_end, key.col);
+            buf.extend_from_slice(b"\" si=\"");
+            push_u32(buf, si);
+            buf.extend_from_slice(b"\">");
+            let f_cow = formula_ref.as_cow();
+            push_formula_xml_bytes(buf, f_cow.as_ref(), formula_names);
+            buf.extend_from_slice(b"</f>");
+        }
+        Some(SharedCell::Child { si }) => {
+            buf.extend_from_slice(b"<f t=\"shared\" si=\"");
+            push_u32(buf, si);
+            buf.extend_from_slice(b"\"/>");
+        }
+        None => {
+            buf.extend_from_slice(b"<f>");
+            let f_cow = formula_ref.as_cow();
+            push_formula_xml_bytes(buf, f_cow.as_ref(), formula_names);
+            buf.extend_from_slice(b"</f>");
         }
     }
 }
@@ -4572,22 +4725,33 @@ fn write_value_buf(
                     }
                 }
             },
+            crate::store::CellView::Shared { .. } => unreachable!("shared formula has_formula() == true"),
         }
     }
 
     // Fast path for unprefixed ordinary scalar formula cells (no CSE array / spill shape / dynamic meta).
-    if source_formula.is_none() && prefix.is_empty()
-        && let crate::store::CellView::Cell(cell_ref) = cell
-        && let Some(f_raw) = cell_ref.formula.as_deref()
-        && !crate::formula::is_table_formula(f_raw)
+    if source_formula.is_none()
+        && prefix.is_empty()
+        && let Some(formula_ref) = cell.formula_ref()
+        && {
+            let f_check: &str = match formula_ref {
+                crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+            };
+            !crate::formula::is_table_formula(f_check)
+        }
         && (arrays.is_empty() || !arrays.contains_key(&key))
         && (sheet.spill_shapes.is_empty() || !sheet.spill_shapes.contains_key(&key))
         && (sheet.declared_dynamic_formulas.is_empty()
             || !sheet.declared_dynamic_formulas.contains(&key))
     {
         let shared_cell = shared.and_then(|sp| sp.lookup(key));
+        let f_check: &str = match formula_ref {
+            crate::store::FormulaRef::Arc(a) => a.as_ref(),
+            crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+        };
         if shared_cell.is_some()
-            || !(cm_index.is_some() && crate::formula_needs_dynamic_meta(f_raw))
+            || !(cm_index.is_some() && crate::formula_needs_dynamic_meta(f_check))
         {
             buf.extend_from_slice(b"<c r=\"");
             push_a1(buf, key.row, key.col);
@@ -4595,28 +4759,29 @@ fn write_value_buf(
                 buf.extend_from_slice(b"\" s=\"");
                 push_u16(buf, xf);
             }
-            match &cell_ref.value {
+            let val_cow = cell.value();
+            match val_cow.as_ref() {
                 Value::Empty => {
                     buf.extend_from_slice(b"\">");
-                    push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, formula_names);
+                    push_scalar_formula_tag_ref(buf, key, formula_ref, shared_cell, formula_names);
                     buf.extend_from_slice(b"</c>");
                 }
                 Value::Number(n) => {
                     if n.is_finite() {
                         buf.extend_from_slice(b"\">");
-                        push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, formula_names);
+                        push_scalar_formula_tag_ref(buf, key, formula_ref, shared_cell, formula_names);
                         buf.extend_from_slice(b"<v>");
                         push_f64_xml(buf, *n);
                         buf.extend_from_slice(b"</v></c>");
                     } else {
                         buf.extend_from_slice(b"\" t=\"e\">");
-                        push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, formula_names);
+                        push_scalar_formula_tag_ref(buf, key, formula_ref, shared_cell, formula_names);
                         buf.extend_from_slice(b"<v>#NUM!</v></c>");
                     }
                 }
                 Value::Bool(b) => {
                     buf.extend_from_slice(b"\" t=\"b\">");
-                    push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, formula_names);
+                    push_scalar_formula_tag_ref(buf, key, formula_ref, shared_cell, formula_names);
                     buf.extend_from_slice(if *b {
                         b"<v>1</v></c>"
                     } else {
@@ -4625,14 +4790,14 @@ fn write_value_buf(
                 }
                 Value::Error(e) => {
                     buf.extend_from_slice(b"\" t=\"e\">");
-                    push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, formula_names);
+                    push_scalar_formula_tag_ref(buf, key, formula_ref, shared_cell, formula_names);
                     buf.extend_from_slice(b"<v>");
                     buf.extend_from_slice(e.text().as_bytes());
                     buf.extend_from_slice(b"</v></c>");
                 }
                 Value::Text(s) => {
                     buf.extend_from_slice(b"\" t=\"str\">");
-                    push_scalar_formula_tag_resolved(buf, key, f_raw, shared_cell, formula_names);
+                    push_scalar_formula_tag_ref(buf, key, formula_ref, shared_cell, formula_names);
                     buf.extend_from_slice(b"<v>");
                     if s.unpaired_units().is_none() {
                         push_xstring_xml_bytes(buf, s.as_ref());
@@ -6248,9 +6413,13 @@ pub(super) fn has_dynamic(sheet: &Sheet) -> bool {
     }
     sheet.formula_cells().any(|(k, c)| {
         !fixed.contains(&k)
-            && c.formula
-                .as_deref()
-                .is_some_and(crate::formula_needs_dynamic_meta)
+            && c.formula_ref().is_some_and(|fr| {
+                let probe: &str = match fr {
+                    crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                    crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+                };
+                crate::formula_needs_dynamic_meta(probe)
+            })
     })
 }
 
@@ -7220,9 +7389,15 @@ fn try_parallel_rebuild_from_clean_shell(
         return Ok(None);
     };
     if sheet.has_formulas()
-        && sheet
-            .formula_cells()
-            .any(|(_, c)| c.formula.as_deref().is_some_and(xml_contains_group_function))
+        && sheet.formula_cells().any(|(_, c)| {
+            c.formula_ref().is_some_and(|fr| {
+                let probe: &str = match fr {
+                    crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                    crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+                };
+                xml_contains_group_function(probe)
+            })
+        })
     {
         return Ok(None);
     }

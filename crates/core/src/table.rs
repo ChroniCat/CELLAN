@@ -1045,6 +1045,49 @@ pub fn rename_table_column(
                                 }
                             }
                         }
+                        crate::store::MixedSlabRepr::NumericWithExceptions(ex) => {
+                            for &(ro, ref cell) in &ex.exceptions {
+                                check(u32::from(ro), cell);
+                            }
+                        }
+                        crate::store::MixedSlabRepr::Shared(sh) => {
+                            for &(ro, ref cell) in &sh.overrides {
+                                check(u32::from(ro), cell);
+                            }
+                            let mut buf = String::new();
+                            for run in &sh.runs {
+                                if !run.template.has_bracket() {
+                                    continue;
+                                }
+                                for w in 0..4 {
+                                    let mut bits = run.mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros();
+                                        bits &= bits - 1;
+                                        let ro = (w as u32) * 64 + tz;
+                                        run.template.render_into(
+                                            i64::from(run.dr_at(ro)),
+                                            i64::from(run.dc),
+                                            &mut buf,
+                                        );
+                                        let row = base + ro;
+                                        let inside = table_ranges.iter().any(|&(r1, c1, r2, c2)| {
+                                            row >= r1 && row <= r2 && col >= c1 && col <= c2
+                                        });
+                                        let nf = rewrite_table_column_refs(
+                                            &buf,
+                                            &actual_name,
+                                            old,
+                                            new,
+                                            inside,
+                                        );
+                                        if nf != buf {
+                                            out.push((row, col, nf.into()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             };
@@ -1297,6 +1340,54 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
                                 bits &= bits - 1;
                                 let ro = (w as u32) * 64 + tz;
                                 check(ro, &cells[ro as usize]);
+                            }
+                        }
+                    }
+                    crate::store::MixedSlabRepr::NumericWithExceptions(ex) => {
+                        for &(ro, ref cell) in &ex.exceptions {
+                            check(u32::from(ro), cell);
+                        }
+                    }
+                    crate::store::MixedSlabRepr::Shared(sh) => {
+                        for &(ro, ref cell) in &sh.overrides {
+                            check(u32::from(ro), cell);
+                        }
+                        let mut buf = String::new();
+                        for run in &sh.runs {
+                            if !run.template.has_bracket() {
+                                continue;
+                            }
+                            for w in 0..4 {
+                                let mut bits = run.mask[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros();
+                                    bits &= bits - 1;
+                                    let ro = (w as u32) * 64 + tz;
+                                    run.template.render_into(
+                                        i64::from(run.dr_at(ro)),
+                                        i64::from(run.dc),
+                                        &mut buf,
+                                    );
+                                    let row = base + ro;
+                                    let body = buf.strip_prefix('=').unwrap_or(&buf);
+                                    let inside = table_ranges.iter().any(|&(r1, c1, r2, c2)| {
+                                        row >= r1 && row <= r2 && col >= c1 && col <= c2
+                                    });
+                                    if let Some(e) = convert_target_table_refs(
+                                        wb,
+                                        sidx,
+                                        row,
+                                        col,
+                                        body,
+                                        &table_name,
+                                        inside,
+                                    ) {
+                                        let nf = format!("={}", e);
+                                        if nf != buf {
+                                            out.push((sidx, row, col, nf.into()));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

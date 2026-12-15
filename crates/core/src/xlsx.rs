@@ -1869,7 +1869,12 @@ fn mark_uncalculated_import(wb: &mut Workbook, full: bool) {
     if wb.calc_manual || !wb.sheets.iter().any(Sheet::has_formulas) {
         return;
     }
-    if full || wb.sheets.iter().any(|s| s.formula_cells().any(|(_, c)| c.value.is_empty())) {
+    if full
+        || wb
+            .sheets
+            .iter()
+            .any(|s| s.formula_cells().any(|(_, c)| c.value().as_ref().is_empty()))
+    {
         // A dependent formula on another sheet may also carry an obsolete value.
         wb.calc_pending_sheets.extend(wb.sheets.iter().enumerate()
             .filter(|(_, s)| s.has_formulas()).map(|(si, _)| si));
@@ -1960,16 +1965,23 @@ pub fn formula_skeleton(wb: &Workbook) -> Workbook {
     sk.sheets.clear();
     for sh in &wb.sheets {
         let mut s = Sheet::new(sh.name.clone());
-        for (cref, cell) in sh.formula_cells() {
-            if let Some(f) = &cell.formula {
-                s.set(
-                    cref.row,
-                    cref.col,
-                    crate::model::Cell {
-                        value: cell.value.clone(),
-                        formula: Some(f.clone()),
-                    },
-                );
+        for (cref, view) in sh.formula_cells() {
+            if let Some(fr) = view.formula_ref() {
+                match fr {
+                    crate::store::FormulaRef::Arc(f) => {
+                        s.set(
+                            cref.row,
+                            cref.col,
+                            crate::model::Cell {
+                                value: view.value().into_owned(),
+                                formula: Some(f.clone()),
+                            },
+                        );
+                    }
+                    crate::store::FormulaRef::Shared { .. } => {
+                        s.set(cref.row, cref.col, view.to_cell());
+                    }
+                }
             }
         }
         s.spilled = sh.spilled.clone();
@@ -6211,11 +6223,16 @@ fn try_load_ooxml_from_memory(
     crate::excel_multiselect::restore(&mut wb, &multi_select_names);
     wb.load_incomplete = diag.has_fatal();
     for sheet in &wb.sheets {
-        for (cref, cell) in sheet.formula_cells() {
-            let Some(formula) = cell.formula.as_deref() else {
+        for (cref, view) in sheet.formula_cells() {
+            let Some(fr) = view.formula_ref() else {
                 continue;
             };
-            if let Some(reason) = crate::formula::unsupported_reference_combo(formula) {
+            let probe: &str = match fr {
+                crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+            };
+            if let Some(reason) = crate::formula::unsupported_reference_combo(probe) {
+                let f_cow = fr.as_cow();
                 diag.push(
                     Some(&sheet.name),
                     sheet.source_part.as_deref().unwrap_or("xl/worksheets"),
@@ -6223,7 +6240,7 @@ fn try_load_ooxml_from_memory(
                     format!(
                         "{} 的公式 {} 使用{reason}，当前版本暂不参与重算；保留文件里的缓存值，可另存为 .xlsx 或改为单工作簿引用。",
                         crate::model::cell_name(cref.row, cref.col),
-                        formula
+                        f_cow.as_ref()
                     ),
                     false,
                 );

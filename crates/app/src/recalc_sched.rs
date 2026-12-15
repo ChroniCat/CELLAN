@@ -2374,7 +2374,10 @@ pub(crate) fn trace_dependents(host: &mut impl RecalcSchedHost) {
             .wb
             .sheet(si)
             .formula_cells()
-            .filter_map(|(k, cell)| cell.formula.as_deref().map(|f| (k.row, k.col, f.to_string())))
+            .filter_map(|(k, view)| {
+                view.formula_ref()
+                    .map(|f| (k.row, k.col, f.as_cow().into_owned()))
+            })
             .collect();
         for (r, c, f) in keys {
             let refs = sheetcore::formula::deps::refs_of(ctx.wb, si, &f);

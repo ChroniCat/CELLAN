@@ -275,9 +275,10 @@ pub fn collect_volatile_map(wb: &Workbook, deps: &Deps) -> HashMap<CellKey, Stri
     let mut map: HashMap<CellKey, String> = HashMap::new();
     let mut direct_seeds: Vec<(CellKey, String)> = Vec::new();
     for (si, sh) in wb.sheets.iter().enumerate() {
-        for (cref, cell) in sh.formula_cells() {
-            if let Some(f) = cell.formula.as_deref() {
-                let analysis = analyze_formula(f);
+        for (cref, view) in sh.formula_cells() {
+            if let Some(fref) = view.formula_ref() {
+                let f = fref.as_cow();
+                let analysis = analyze_formula(f.as_ref());
                 if analysis.is_nondet_volatile() {
                     let key = (si, cref.row, cref.col);
                     let reason = format!("direct:{}", analysis.nondet_volatile_funcs.join("+"));
@@ -308,9 +309,9 @@ pub fn collect_volatile_map(wb: &Workbook, deps: &Deps) -> HashMap<CellKey, Stri
 pub fn collect_external_link_cells(wb: &Workbook, deps: &Deps) -> HashSet<CellKey> {
     let mut direct: Vec<CellKey> = Vec::new();
     for (si, sh) in wb.sheets.iter().enumerate() {
-        for (cref, cell) in sh.formula_cells() {
-            if let Some(f) = cell.formula.as_deref()
-                && analyze_formula(f).has_external_link
+        for (cref, view) in sh.formula_cells() {
+            if let Some(fref) = view.formula_ref()
+                && analyze_formula(fref.as_cow().as_ref()).has_external_link
             {
                 direct.push((si, cref.row, cref.col));
             }

@@ -1509,13 +1509,17 @@ pub fn build_book_filters(wb: &Workbook) -> Vec<BookFilter> {
             SHEET_FORMULA_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut sheet_filters = vec![BookFilter::default(); wb.links.len()];
             let mut depends_on_full_path = false;
-            for (cref, cell) in sheet.formula_cells() {
-                if let Some(f) = cell.formula.as_deref() {
+            for (cref, view) in sheet.formula_cells() {
+                if let Some(fr) = view.formula_ref() {
+                    if !fr.contains_bang() {
+                        continue;
+                    }
+                    let f = fr.as_cow();
                     scan_formula_for_links(
                         wb,
                         cref.row,
                         cref.col,
-                        f,
+                        f.as_ref(),
                         matchers,
                         all_matchers_have_dot,
                         &mut sheet_filters,
@@ -2510,6 +2514,7 @@ fn cell_view_is_empty(view: crate::store::CellView<'_>) -> bool {
         CellView::Number(_) => false,
         CellView::Value(v) => v.is_empty(),
         CellView::Cell(c) => c.value.is_empty(),
+        CellView::Shared { value, .. } => value.is_empty(),
     }
 }
 
@@ -2527,6 +2532,11 @@ fn cell_view_eq_value(view: crate::store::CellView<'_>, cached: Option<&Value>) 
         (CellView::Number(n), Some(Value::Number(m))) => n == *m,
         (CellView::Value(v), Some(c)) => v == c,
         (CellView::Cell(cell), Some(c)) => cell.value == *c,
+        (CellView::Shared { value, .. }, Some(c)) => match value {
+            crate::store::SharedCellValue::Empty => matches!(c, Value::Empty),
+            crate::store::SharedCellValue::Number(n) => matches!(c, Value::Number(m) if n == *m),
+            crate::store::SharedCellValue::Value(v) => v == c,
+        },
         _ => false,
     }
 }
@@ -3103,17 +3113,19 @@ pub fn break_link(wb: &mut Workbook, link_idx: usize) -> usize {
     for (si, sheet) in wb.sheets.iter_mut().enumerate() {
         let formulas: Vec<_> = sheet
             .formula_cells()
-            .filter_map(|(pos, cell)| {
-                let f = cell.formula.as_ref()?;
-                if !f.as_bytes().contains(&b'!') {
+            .filter_map(|(pos, view)| {
+                let fr = view.formula_ref()?;
+                if !fr.contains_bang() {
                     return None;
                 }
+                let f_cow = fr.as_cow();
+                let f = f_cow.as_ref();
                 let has_link_ref = book_tokens(f).iter().any(|tok| {
                     let book = tok.decoded(f);
                     (tok.bracketed || !wb_has_sheet(&base, &book))
                         && resolve_book(&base, &book).is_some_and(|idx| idx >= link_idx)
                 });
-                has_link_ref.then(|| (pos, f.clone()))
+                has_link_ref.then(|| (pos, fr.to_arc()))
             })
             .collect();
         for (pos, f) in formulas {

@@ -222,11 +222,12 @@ pub fn formula_image_ids(book: &Workbook) -> HashSet<String> {
     let mut calc = None;
     for (si, sheet) in book.sheets.iter().enumerate() {
         for (loc, cell) in sheet.formula_cells() {
-            if let Some(formula) = cell.formula.as_deref()
-                && !referenced_ids(formula, loc.row, loc.col, &mut ids)
-            {
-                calc.get_or_insert_with(|| Calc::new(book))
-                    .collect_image_ids(si, loc.row, loc.col, &mut ids);
+            if let Some(fr) = cell.formula_ref() {
+                let formula = fr.as_cow();
+                if !referenced_ids(formula.as_ref(), loc.row, loc.col, &mut ids) {
+                    calc.get_or_insert_with(|| Calc::new(book))
+                        .collect_image_ids(si, loc.row, loc.col, &mut ids);
+                }
             }
         }
     }

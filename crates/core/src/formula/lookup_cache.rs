@@ -1799,11 +1799,16 @@ fn same_occupied_keys(a: &[crate::cf::PageSlice], b: &[crate::cf::PageSlice]) ->
     }
 }
 
+#[inline]
+fn invalid_formula_cache_val(val: &Value) -> bool {
+    val.is_empty()
+        || matches!(val, Value::Error(ErrKind::Calc))
+        || matches!(val, Value::Text(s) if s.as_ref() == "#CALC!")
+}
+
+#[allow(dead_code)]
 fn invalid_formula_cache(cell: &Cell) -> bool {
-    cell.formula.is_some()
-        && (cell.value.is_empty()
-            || matches!(&cell.value, Value::Error(ErrKind::Calc))
-            || matches!(&cell.value, Value::Text(s) if s.as_ref() == "#CALC!"))
+    cell.formula.is_some() && invalid_formula_cache_val(&cell.value)
 }
 
 fn build_page_key_record(
@@ -1884,17 +1889,19 @@ fn build_page_key_record(
         ColSlab::Mixed(cs) => {
             for ro in start..slice_end {
                 let local = (ro - start) as u16;
-                let Some(cell) = cs.get_cell(ro) else {
+                let Some(view) = cs.get_view(ro) else {
                     mark_blank(local);
                     continue;
                 };
-                if cell.formula.is_some() {
+                let is_formula = view.has_formula();
+                let val = view.value();
+                if is_formula {
                     has_formula = true;
-                    if invalid_formula_cache(cell) {
+                    if invalid_formula_cache_val(val.as_ref()) {
                         has_invalid = true;
                     }
                 }
-                if cell.value.is_empty() {
+                if val.as_ref().is_empty() {
                     mark_blank(local);
                 } else {
                     nonempty_count += 1;
@@ -1947,20 +1954,18 @@ fn insert_page_into_map(
     }
     match cells.as_ref() {
         ColSlab::Numbers(ns) => {
-            if NumberSlab::all_present_in(&ns.present, start, end - start) {
-                for (i, &n) in ns.values[start..end].iter().enumerate() {
+            if let Some(slice) = ns.contiguous_slice(start, end) {
+                for (i, &n) in slice.iter().enumerate() {
                     let ro = start + i;
                     map.insert_next(LookupKey::Number(canonical_number_bits(n)), base + ro as u32 - r1);
                 }
             } else {
-                for ro in start..end {
-                    if (ns.present[ro / 64] & (1u64 << (ro % 64))) != 0 {
-                        map.insert_next(
-                            LookupKey::Number(canonical_number_bits(ns.values[ro])),
-                            base + ro as u32 - r1,
-                        );
-                    }
-                }
+                ns.for_each_occupied_in(start, end, |ro, n| {
+                    map.insert_next(
+                        LookupKey::Number(canonical_number_bits(n)),
+                        base + ro as u32 - r1,
+                    );
+                });
             }
         }
         ColSlab::Values(vs) => {
@@ -1974,18 +1979,98 @@ fn insert_page_into_map(
                     let lk = slot.get_or_insert_with(|| LookupKey::from_value(&dict[code as usize]));
                     map.insert_next(lk.clone(), base + (start + ro) as u32 - r1);
                 }
+            } else if let Some(ex) = vs.numeric_with_exceptions() {
+                if let Some(slice) = ex.nums.contiguous_slice(start, end) {
+                    for (i, &n) in slice.iter().enumerate() {
+                        let ro = start + i;
+                        map.insert_next(
+                            LookupKey::Number(canonical_number_bits(n)),
+                            base + ro as u32 - r1,
+                        );
+                    }
+                } else {
+                    ex.nums.for_each_occupied_in(start, end, |ro, n| {
+                        map.insert_next(
+                            LookupKey::Number(canonical_number_bits(n)),
+                            base + ro as u32 - r1,
+                        );
+                    });
+                }
+                for &(ro, ref v) in &ex.exceptions {
+                    let r = ro as usize;
+                    if r >= start && r < end && !v.is_empty() {
+                        map.insert_next(LookupKey::from_value(v), base + r as u32 - r1);
+                    }
+                }
             } else {
-                vs.for_each_occupied_in(start, end, |ro, v| {
-                    map.insert_next(LookupKey::from_value(v), base + ro as u32 - r1);
+                vs.for_each_view_in(start, end, |ro, view| match view {
+                    crate::store::CellView::Number(n) => {
+                        map.insert_next(
+                            LookupKey::Number(canonical_number_bits(n)),
+                            base + ro as u32 - r1,
+                        );
+                    }
+                    crate::store::CellView::Value(v) => {
+                        map.insert_next(LookupKey::from_value(v), base + ro as u32 - r1);
+                    }
+                    _ => {}
                 });
             }
         }
         ColSlab::Mixed(cs) => {
-            cs.for_each_occupied_in(start, end, |ro, cell| {
-                if !cell.value.is_empty() {
-                    map.insert_next(LookupKey::from_value(&cell.value), base + ro as u32 - r1);
+            if let Some(ex) = cs.numeric_with_exceptions() {
+                if let Some(slice) = ex.nums.contiguous_slice(start, end) {
+                    for (i, &n) in slice.iter().enumerate() {
+                        let ro = start + i;
+                        map.insert_next(
+                            LookupKey::Number(canonical_number_bits(n)),
+                            base + ro as u32 - r1,
+                        );
+                    }
+                } else {
+                    ex.nums.for_each_occupied_in(start, end, |ro, n| {
+                        map.insert_next(
+                            LookupKey::Number(canonical_number_bits(n)),
+                            base + ro as u32 - r1,
+                        );
+                    });
                 }
-            });
+                for &(ro, ref cell) in &ex.exceptions {
+                    let r = ro as usize;
+                    if r >= start && r < end && !cell.value.is_empty() {
+                        map.insert_next(LookupKey::from_value(&cell.value), base + r as u32 - r1);
+                    }
+                }
+            } else {
+                cs.for_each_view_in(start, end, |ro, view| match view {
+                    crate::store::CellView::Number(n) => {
+                        map.insert_next(
+                            LookupKey::Number(canonical_number_bits(n)),
+                            base + ro as u32 - r1,
+                        );
+                    }
+                    crate::store::CellView::Value(v) if !v.is_empty() => {
+                        map.insert_next(LookupKey::from_value(v), base + ro as u32 - r1);
+                    }
+                    crate::store::CellView::Cell(cell) if !cell.value.is_empty() => {
+                        map.insert_next(LookupKey::from_value(&cell.value), base + ro as u32 - r1);
+                    }
+                    crate::store::CellView::Shared { value, .. } => match value {
+                        crate::store::SharedCellValue::Empty => {}
+                        crate::store::SharedCellValue::Number(n) => {
+                            map.insert_next(
+                                LookupKey::Number(canonical_number_bits(n)),
+                                base + ro as u32 - r1,
+                            );
+                        }
+                        crate::store::SharedCellValue::Value(v) if !v.is_empty() => {
+                            map.insert_next(LookupKey::from_value(v), base + ro as u32 - r1);
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                });
+            }
         }
     }
 }
@@ -2024,15 +2109,47 @@ fn remove_page_from_map(
             }
         }
         ColSlab::Values(vs) => {
-            vs.for_each_occupied_in(start, end, |ro, v| {
-                map.remove_pos(&LookupKey::from_value(v), base + ro as u32 - r1);
+            vs.for_each_view_in(start, end, |ro, view| match view {
+                crate::store::CellView::Number(n) => {
+                    map.remove_pos(
+                        &LookupKey::Number(canonical_number_bits(n)),
+                        base + ro as u32 - r1,
+                    );
+                }
+                crate::store::CellView::Value(v) => {
+                    map.remove_pos(&LookupKey::from_value(v), base + ro as u32 - r1);
+                }
+                _ => {}
             });
         }
         ColSlab::Mixed(cs) => {
-            cs.for_each_occupied_in(start, end, |ro, cell| {
-                if !cell.value.is_empty() {
+            cs.for_each_view_in(start, end, |ro, view| match view {
+                crate::store::CellView::Number(n) => {
+                    map.remove_pos(
+                        &LookupKey::Number(canonical_number_bits(n)),
+                        base + ro as u32 - r1,
+                    );
+                }
+                crate::store::CellView::Value(v) if !v.is_empty() => {
+                    map.remove_pos(&LookupKey::from_value(v), base + ro as u32 - r1);
+                }
+                crate::store::CellView::Cell(cell) if !cell.value.is_empty() => {
                     map.remove_pos(&LookupKey::from_value(&cell.value), base + ro as u32 - r1);
                 }
+                crate::store::CellView::Shared { value, .. } => match value {
+                    crate::store::SharedCellValue::Empty => {}
+                    crate::store::SharedCellValue::Number(n) => {
+                        map.remove_pos(
+                            &LookupKey::Number(canonical_number_bits(n)),
+                            base + ro as u32 - r1,
+                        );
+                    }
+                    crate::store::SharedCellValue::Value(v) if !v.is_empty() => {
+                        map.remove_pos(&LookupKey::from_value(v), base + ro as u32 - r1);
+                    }
+                    _ => {}
+                },
+                _ => {}
             });
         }
     }
@@ -2048,11 +2165,11 @@ fn slab_lookup_key_at(slab: Option<&Arc<ColSlab>>, ro: usize) -> Option<LookupKe
         ColSlab::Numbers(ns) => ns
             .get(ro as u32)
             .map(|n| LookupKey::Number(canonical_number_bits(n))),
-        ColSlab::Values(vs) => vs.get_val(ro).map(LookupKey::from_value),
+        ColSlab::Values(vs) => vs.get_val_cow(ro).map(|v| LookupKey::from_value(v.as_ref())),
         ColSlab::Mixed(cs) => cs
-            .get_cell(ro)
-            .filter(|cell| !cell.value.is_empty())
-            .map(|cell| LookupKey::from_value(&cell.value)),
+            .value_ref(ro)
+            .filter(|v| !v.as_ref().is_empty())
+            .map(|v| LookupKey::from_value(v.as_ref())),
     }
 }
 
@@ -2072,14 +2189,14 @@ fn slab_cell_same_lookup_value(
             }
         }
         (Some(ColSlab::Values(a)), Some(ColSlab::Values(b))) => {
-            let va = a.get_val(ro);
-            let vb = b.get_val(ro);
-            same_raw_opt_value(va, vb)
+            let va = a.get_val_cow(ro);
+            let vb = b.get_val_cow(ro);
+            same_raw_opt_value(va.as_deref(), vb.as_deref())
         }
         (Some(ColSlab::Mixed(a)), Some(ColSlab::Mixed(b))) => {
-            let va = a.get_cell(ro).filter(|c| !c.value.is_empty()).map(|c| &c.value);
-            let vb = b.get_cell(ro).filter(|c| !c.value.is_empty()).map(|c| &c.value);
-            same_raw_opt_value(va, vb)
+            let va = a.value_ref(ro).filter(|v| !v.as_ref().is_empty());
+            let vb = b.value_ref(ro).filter(|v| !v.as_ref().is_empty());
+            same_raw_opt_value(va.as_deref(), vb.as_deref())
         }
         _ => false,
     }
@@ -2272,34 +2389,36 @@ fn build_page_key_record_overlay(
                     mark_blank(local);
                 }
             }
-            ColSlab::Values(vs) => match vs.get_val(ro) {
+            ColSlab::Values(vs) => match vs.get_val_cow(ro) {
                 None => mark_blank(local),
-                Some(v) => out.push((LookupKey::from_value(v), abs_row - r1)),
+                Some(v) => out.push((LookupKey::from_value(v.as_ref()), abs_row - r1)),
             },
             ColSlab::Mixed(cs) => {
-                let Some(cell) = cs.get_cell(ro) else {
+                let Some(view) = cs.get_view(ro) else {
                     mark_blank(local);
                     continue;
                 };
-                if cell.formula.is_some() {
+                let is_formula = view.has_formula();
+                let val = view.value();
+                if is_formula {
                     has_formula = true;
                     if eval_scope.overlay_all_formulas {
-                        let val = overlay_fn(abs_row)?;
-                        if val.is_empty() {
+                        let ov = overlay_fn(abs_row)?;
+                        if ov.is_empty() {
                             mark_blank(local);
                         } else {
-                            out.push((LookupKey::from_value(&val), abs_row - r1));
+                            out.push((LookupKey::from_value(&ov), abs_row - r1));
                         }
                         continue;
                     }
-                    if invalid_formula_cache(cell) {
+                    if invalid_formula_cache_val(val.as_ref()) {
                         return None;
                     }
                 }
-                if cell.value.is_empty() {
+                if val.as_ref().is_empty() {
                     mark_blank(local);
                 } else {
-                    out.push((LookupKey::from_value(&cell.value), abs_row - r1));
+                    out.push((LookupKey::from_value(val.as_ref()), abs_row - r1));
                 }
             }
         }
@@ -2506,13 +2625,13 @@ impl CondPage {
                 Some(_) => None,
                 None => Some(CondKey::Empty),
             },
-            Some(ColSlab::Values(vs)) => match vs.get_val(ro) {
+            Some(ColSlab::Values(vs)) => match vs.get_val_cow(ro) {
                 None => Some(CondKey::Empty),
-                Some(v) => value_to_cond_key(v),
+                Some(v) => value_to_cond_key(v.as_ref()),
             },
-            Some(ColSlab::Mixed(cs)) => match cs.get_cell(ro) {
+            Some(ColSlab::Mixed(cs)) => match cs.value_ref(ro) {
                 None => Some(CondKey::Empty),
-                Some(cell) => value_to_cond_key(&cell.value),
+                Some(v) => value_to_cond_key(v.as_ref()),
             },
         }
     }
@@ -2573,12 +2692,31 @@ impl CondPage {
                                 dict.entry(key).or_default().push(idx as u16);
                             }
                         }
+                    } else if let Some(ex) = vs.numeric_with_exceptions() {
+                        // Numbers produce `None` in `value_to_cond_key`; only check blanks and exceptions.
+                        let end = start + self.rows_in_page as usize;
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let w = ro / 64;
+                            let b = 1u64 << (ro % 64);
+                            if ((ex.nums.present[w] | ex.exc_mask[w]) & b) == 0 {
+                                dict.entry(CondKey::Empty).or_default().push(idx as u16);
+                            }
+                        }
+                        for &(ro, ref v) in &ex.exceptions {
+                            let r = ro as usize;
+                            if r >= start && r < end
+                                && let Some(key) = value_to_cond_key(v)
+                            {
+                                dict.entry(key).or_default().push((r - start) as u16);
+                            }
+                        }
                     } else {
                         for idx in 0..self.rows_in_page as usize {
                             let ro = start + idx;
-                            let key_opt = match vs.get_val(ro) {
+                            let key_opt = match vs.get_val_cow(ro) {
                                 None => Some(CondKey::Empty),
-                                Some(v) => value_to_cond_key(v),
+                                Some(v) => value_to_cond_key(v.as_ref()),
                             };
                             if let Some(key) = key_opt {
                                 dict.entry(key).or_default().push(idx as u16);
@@ -2587,14 +2725,34 @@ impl CondPage {
                     }
                 }
                 Some(ColSlab::Mixed(cs)) => {
-                    for idx in 0..self.rows_in_page as usize {
-                        let ro = start + idx;
-                        let key_opt = match cs.get_cell(ro) {
-                            None => Some(CondKey::Empty),
-                            Some(cell) => value_to_cond_key(&cell.value),
-                        };
-                        if let Some(key) = key_opt {
-                            dict.entry(key).or_default().push(idx as u16);
+                    if let Some(ex) = cs.numeric_with_exceptions() {
+                        let end = start + self.rows_in_page as usize;
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let w = ro / 64;
+                            let b = 1u64 << (ro % 64);
+                            if ((ex.nums.present[w] | ex.exc_mask[w]) & b) == 0 {
+                                dict.entry(CondKey::Empty).or_default().push(idx as u16);
+                            }
+                        }
+                        for &(ro, ref cell) in &ex.exceptions {
+                            let r = ro as usize;
+                            if r >= start && r < end
+                                && let Some(key) = value_to_cond_key(&cell.value)
+                            {
+                                dict.entry(key).or_default().push((r - start) as u16);
+                            }
+                        }
+                    } else {
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let key_opt = match cs.value_ref(ro) {
+                                None => Some(CondKey::Empty),
+                                Some(v) => value_to_cond_key(v.as_ref()),
+                            };
+                            if let Some(key) = key_opt {
+                                dict.entry(key).or_default().push(idx as u16);
+                            }
                         }
                     }
                 }
@@ -2615,13 +2773,13 @@ impl CondPage {
                 Some(_) => None,
                 None => Some(empty_arc.clone()),
             },
-            Some(ColSlab::Values(vs)) => match vs.get_val(ro) {
+            Some(ColSlab::Values(vs)) => match vs.get_val_cow(ro) {
                 None => Some(empty_arc.clone()),
-                Some(v) => value_to_non_num_lower_text(v),
+                Some(v) => value_to_non_num_lower_text(v.as_ref()),
             },
-            Some(ColSlab::Mixed(cs)) => match cs.get_cell(ro) {
+            Some(ColSlab::Mixed(cs)) => match cs.value_ref(ro) {
                 None => Some(empty_arc.clone()),
-                Some(cell) => value_to_non_num_lower_text(&cell.value),
+                Some(v) => value_to_non_num_lower_text(v.as_ref()),
             },
         }
     }
@@ -2668,12 +2826,30 @@ impl CondPage {
                                 dict.entry(txt).or_default().push(idx as u16);
                             }
                         }
+                    } else if let Some(ex) = vs.numeric_with_exceptions() {
+                        let end = start + self.rows_in_page as usize;
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let w = ro / 64;
+                            let b = 1u64 << (ro % 64);
+                            if ((ex.nums.present[w] | ex.exc_mask[w]) & b) == 0 {
+                                dict.entry(empty_arc.clone()).or_default().push(idx as u16);
+                            }
+                        }
+                        for &(ro, ref v) in &ex.exceptions {
+                            let r = ro as usize;
+                            if r >= start && r < end
+                                && let Some(txt) = value_to_non_num_lower_text(v)
+                            {
+                                dict.entry(txt).or_default().push((r - start) as u16);
+                            }
+                        }
                     } else {
                         for idx in 0..self.rows_in_page as usize {
                             let ro = start + idx;
-                            let txt_opt = match vs.get_val(ro) {
+                            let txt_opt = match vs.get_val_cow(ro) {
                                 None => Some(empty_arc.clone()),
-                                Some(v) => value_to_non_num_lower_text(v),
+                                Some(v) => value_to_non_num_lower_text(v.as_ref()),
                             };
                             if let Some(txt) = txt_opt {
                                 dict.entry(txt).or_default().push(idx as u16);
@@ -2682,14 +2858,34 @@ impl CondPage {
                     }
                 }
                 Some(ColSlab::Mixed(cs)) => {
-                    for idx in 0..self.rows_in_page as usize {
-                        let ro = start + idx;
-                        let txt_opt = match cs.get_cell(ro) {
-                            None => Some(empty_arc.clone()),
-                            Some(cell) => value_to_non_num_lower_text(&cell.value),
-                        };
-                        if let Some(txt) = txt_opt {
-                            dict.entry(txt).or_default().push(idx as u16);
+                    if let Some(ex) = cs.numeric_with_exceptions() {
+                        let end = start + self.rows_in_page as usize;
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let w = ro / 64;
+                            let b = 1u64 << (ro % 64);
+                            if ((ex.nums.present[w] | ex.exc_mask[w]) & b) == 0 {
+                                dict.entry(empty_arc.clone()).or_default().push(idx as u16);
+                            }
+                        }
+                        for &(ro, ref cell) in &ex.exceptions {
+                            let r = ro as usize;
+                            if r >= start && r < end
+                                && let Some(txt) = value_to_non_num_lower_text(&cell.value)
+                            {
+                                dict.entry(txt).or_default().push((r - start) as u16);
+                            }
+                        }
+                    } else {
+                        for idx in 0..self.rows_in_page as usize {
+                            let ro = start + idx;
+                            let txt_opt = match cs.value_ref(ro) {
+                                None => Some(empty_arc.clone()),
+                                Some(v) => value_to_non_num_lower_text(v.as_ref()),
+                            };
+                            if let Some(txt) = txt_opt {
+                                dict.entry(txt).or_default().push(idx as u16);
+                            }
                         }
                     }
                 }
@@ -2824,12 +3020,12 @@ fn build_cond_page(
         }
         Some(ColSlab::Numbers(ns)) => {
             let n_rows = rows_in_page as usize;
-            if end <= ns.values.len() && NumberSlab::all_present_in(&ns.present, start, n_rows) {
+            if let Some(slice) = ns.contiguous_slice(start, end) {
                 // Dense pure numeric page: memcpy f64s + tight unbranched summary loop!
                 if n_rows > 0 {
                     coerced_ok = row_range_mask(0, rows_in_page as u32 - 1);
                 }
-                coerced_nums.copy_from_slice(&ns.values[start..end]);
+                coerced_nums.copy_from_slice(slice);
                 strict_num_ok = coerced_ok;
                 nonempty_mask = coerced_ok;
                 for (idx, &n) in coerced_nums.iter().enumerate() {
@@ -2934,17 +3130,132 @@ fn build_cond_page(
                         }
                     }
                 }
+            } else if let Some(ex) = vs.numeric_with_exceptions() {
+                // Fast numeric body + sparse exceptions (`<= 16`), avoiding `dense_cache` materialization.
+                let n_rows = rows_in_page as usize;
+                let mut seen_mask = [0u64; 4];
+                if let Some(slice) = ex.nums.contiguous_slice(start, end) {
+                    if n_rows > 0 {
+                        coerced_ok = row_range_mask(0, rows_in_page as u32 - 1);
+                        strict_num_ok = coerced_ok;
+                        nonempty_mask = coerced_ok;
+                        seen_mask = coerced_ok;
+                    }
+                    coerced_nums.copy_from_slice(slice);
+                    for (idx, &n) in coerced_nums.iter().enumerate() {
+                        if n.is_finite() {
+                            num_count += 1;
+                            min_num = min_num.min(n);
+                            max_num = max_num.max(n);
+                            sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                            if all_exact_int {
+                                if n.fract() != 0.0 || n.abs() > EXACT as f64 {
+                                    all_exact_int = false;
+                                } else {
+                                    let w = n as i64;
+                                    int_sum = int_sum.wrapping_add(w);
+                                    int_abs_sum = int_abs_sum.saturating_add(w.unsigned_abs());
+                                    if int_abs_sum > EXACT {
+                                        all_exact_int = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            has_non_finite = true;
+                            all_exact_int = false;
+                        }
+                    }
+                } else {
+                    ex.nums.for_each_occupied_in(start, end, |ro, n| {
+                        let idx = ro - start;
+                        let word = idx / 64;
+                        let bit = 1u64 << (idx % 64);
+                        seen_mask[word] |= bit;
+                        coerced_ok[word] |= bit;
+                        strict_num_ok[word] |= bit;
+                        nonempty_mask[word] |= bit;
+                        coerced_nums[idx] = n;
+                        if n.is_finite() {
+                            num_count += 1;
+                            min_num = min_num.min(n);
+                            max_num = max_num.max(n);
+                            sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                            if all_exact_int {
+                                if n.fract() != 0.0 || n.abs() > EXACT as f64 {
+                                    all_exact_int = false;
+                                } else {
+                                    let w = n as i64;
+                                    int_sum = int_sum.wrapping_add(w);
+                                    int_abs_sum = int_abs_sum.saturating_add(w.unsigned_abs());
+                                    if int_abs_sum > EXACT {
+                                        all_exact_int = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            has_non_finite = true;
+                            all_exact_int = false;
+                        }
+                    });
+                }
+                for &(ro, ref val) in &ex.exceptions {
+                    let r = ro as usize;
+                    if r < start || r >= end {
+                        continue;
+                    }
+                    let idx = r - start;
+                    let word = idx / 64;
+                    let bit = 1u64 << (idx % 64);
+                    seen_mask[word] |= bit;
+                    nonempty_mask[word] |= bit;
+                    if matches!(val, Value::Bool(_)) {
+                        has_bool = true;
+                    }
+                    if matches!(val, Value::Error(_)) {
+                        has_error = true;
+                    }
+                    match value_to_coerced_number(val) {
+                        Ok(n) => {
+                            has_coerced_non_strict = true;
+                            coerced_nums[idx] = n;
+                            coerced_ok[word] |= bit;
+                            if n.is_finite() {
+                                sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                            } else {
+                                has_non_finite = true;
+                                all_exact_int = false;
+                            }
+                        }
+                        Err(_) => {
+                            has_non_num = true;
+                            if !has_formatted_num_text
+                                && let Value::Text(s) = val
+                                && super::value::text_could_be_formatted_criteria_number(s)
+                            {
+                                has_formatted_num_text = true;
+                            }
+                        }
+                    }
+                }
+                if n_rows > 0 {
+                    let all_mask = row_range_mask(0, rows_in_page as u32 - 1);
+                    if seen_mask != all_mask {
+                        has_empty = true;
+                        has_non_num = true;
+                    }
+                }
             } else {
                 for idx in 0..rows_in_page as usize {
                     let ro = start + idx;
                     let word = idx / 64;
                     let bit = 1u64 << (idx % 64);
-                    match vs.get_val(ro) {
+                    match vs.get_val_cow(ro) {
                         None => {
                             has_empty = true;
                             has_non_num = true;
                         }
                         Some(val) => {
+                            let val = val.as_ref();
                             nonempty_mask[word] |= bit;
                             let is_strict = matches!(val, Value::Number(_));
                             if is_strict {
@@ -3004,77 +3315,230 @@ fn build_cond_page(
             }
         }
         Some(ColSlab::Mixed(cs)) => {
-            for idx in 0..rows_in_page as usize {
-                let ro = start + idx;
-                let word = idx / 64;
-                let bit = 1u64 << (idx % 64);
-                match cs.get_cell(ro) {
-                    None => {
+            if let Some(ex) = cs.numeric_with_exceptions() {
+                let n_rows = rows_in_page as usize;
+                let mut seen_mask = [0u64; 4];
+                if let Some(slice) = ex.nums.contiguous_slice(start, end) {
+                    if n_rows > 0 {
+                        coerced_ok = row_range_mask(0, rows_in_page as u32 - 1);
+                        strict_num_ok = coerced_ok;
+                        nonempty_mask = coerced_ok;
+                        seen_mask = coerced_ok;
+                    }
+                    coerced_nums.copy_from_slice(slice);
+                    for (idx, &n) in coerced_nums.iter().enumerate() {
+                        if n.is_finite() {
+                            num_count += 1;
+                            min_num = min_num.min(n);
+                            max_num = max_num.max(n);
+                            sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                            if all_exact_int {
+                                if n.fract() != 0.0 || n.abs() > EXACT as f64 {
+                                    all_exact_int = false;
+                                } else {
+                                    let w = n as i64;
+                                    int_sum = int_sum.wrapping_add(w);
+                                    int_abs_sum = int_abs_sum.saturating_add(w.unsigned_abs());
+                                    if int_abs_sum > EXACT {
+                                        all_exact_int = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            has_non_finite = true;
+                            all_exact_int = false;
+                        }
+                    }
+                } else {
+                    ex.nums.for_each_occupied_in(start, end, |ro, n| {
+                        let idx = ro - start;
+                        let word = idx / 64;
+                        let bit = 1u64 << (idx % 64);
+                        seen_mask[word] |= bit;
+                        coerced_ok[word] |= bit;
+                        strict_num_ok[word] |= bit;
+                        nonempty_mask[word] |= bit;
+                        coerced_nums[idx] = n;
+                        if n.is_finite() {
+                            num_count += 1;
+                            min_num = min_num.min(n);
+                            max_num = max_num.max(n);
+                            sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                            if all_exact_int {
+                                if n.fract() != 0.0 || n.abs() > EXACT as f64 {
+                                    all_exact_int = false;
+                                } else {
+                                    let w = n as i64;
+                                    int_sum = int_sum.wrapping_add(w);
+                                    int_abs_sum = int_abs_sum.saturating_add(w.unsigned_abs());
+                                    if int_abs_sum > EXACT {
+                                        all_exact_int = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            has_non_finite = true;
+                            all_exact_int = false;
+                        }
+                    });
+                }
+                for &(ro, ref cell) in &ex.exceptions {
+                    let r = ro as usize;
+                    if r < start || r >= end {
+                        continue;
+                    }
+                    let idx = r - start;
+                    let word = idx / 64;
+                    let bit = 1u64 << (idx % 64);
+                    if cell.formula.is_some() {
+                        has_formula = true;
+                        if invalid_formula_cache(cell) {
+                            has_invalid_formula_cache = true;
+                        }
+                    }
+                    if cell.value.is_empty() {
                         has_empty = true;
                         has_non_num = true;
+                        continue;
                     }
-                    Some(cell) => {
-                        if cell.formula.is_some() {
-                            has_formula = true;
-                            if invalid_formula_cache(cell) {
-                                has_invalid_formula_cache = true;
+                    seen_mask[word] |= bit;
+                    nonempty_mask[word] |= bit;
+                    let is_strict = matches!(cell.value, Value::Number(_));
+                    if is_strict {
+                        strict_num_ok[word] |= bit;
+                    }
+                    if matches!(cell.value, Value::Bool(_)) {
+                        has_bool = true;
+                    }
+                    if matches!(cell.value, Value::Error(_)) {
+                        has_error = true;
+                    }
+                    match value_to_coerced_number(&cell.value) {
+                        Ok(n) => {
+                            if !is_strict {
+                                has_coerced_non_strict = true;
                             }
-                        }
-                        if cell.value.is_empty() {
-                            has_empty = true;
-                            has_non_num = true;
-                            continue;
-                        }
-                        nonempty_mask[word] |= bit;
-                        let is_strict = matches!(cell.value, Value::Number(_));
-                        if is_strict {
-                            strict_num_ok[word] |= bit;
-                        }
-                        if matches!(cell.value, Value::Bool(_)) {
-                            has_bool = true;
-                        }
-                        if matches!(cell.value, Value::Error(_)) {
-                            has_error = true;
-                        }
-                        match value_to_coerced_number(&cell.value) {
-                            Ok(n) => {
-                                if !is_strict {
-                                    has_coerced_non_strict = true;
-                                }
-                                coerced_nums[idx] = n;
-                                coerced_ok[word] |= bit;
-                                if n.is_finite() {
-                                    sorted_nums.push((super::functions::criteria_number(n), idx as u16));
-                                    if is_strict {
-                                        num_count += 1;
-                                        min_num = min_num.min(n);
-                                        max_num = max_num.max(n);
-                                        if all_exact_int {
-                                            if n.fract() != 0.0 || n.abs() > EXACT as f64 {
+                            coerced_nums[idx] = n;
+                            coerced_ok[word] |= bit;
+                            if n.is_finite() {
+                                sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                                if is_strict {
+                                    num_count += 1;
+                                    min_num = min_num.min(n);
+                                    max_num = max_num.max(n);
+                                    if all_exact_int {
+                                        if n.fract() != 0.0 || n.abs() > EXACT as f64 {
+                                            all_exact_int = false;
+                                        } else {
+                                            let w = n as i64;
+                                            int_sum = int_sum.wrapping_add(w);
+                                            int_abs_sum =
+                                                int_abs_sum.saturating_add(w.unsigned_abs());
+                                            if int_abs_sum > EXACT {
                                                 all_exact_int = false;
-                                            } else {
-                                                let w = n as i64;
-                                                int_sum = int_sum.wrapping_add(w);
-                                                int_abs_sum =
-                                                    int_abs_sum.saturating_add(w.unsigned_abs());
-                                                if int_abs_sum > EXACT {
-                                                    all_exact_int = false;
-                                                }
                                             }
                                         }
                                     }
-                                } else {
-                                    has_non_finite = true;
-                                    all_exact_int = false;
+                                }
+                            } else {
+                                has_non_finite = true;
+                                all_exact_int = false;
+                            }
+                        }
+                        Err(_) => {
+                            has_non_num = true;
+                            if !has_formatted_num_text
+                                && let Value::Text(s) = &cell.value
+                                && super::value::text_could_be_formatted_criteria_number(s)
+                            {
+                                has_formatted_num_text = true;
+                            }
+                        }
+                    }
+                }
+                if n_rows > 0 {
+                    let all_mask = row_range_mask(0, rows_in_page as u32 - 1);
+                    if seen_mask != all_mask {
+                        has_empty = true;
+                        has_non_num = true;
+                    }
+                }
+            } else {
+                for idx in 0..rows_in_page as usize {
+                    let ro = start + idx;
+                    let word = idx / 64;
+                    let bit = 1u64 << (idx % 64);
+                    match cs.get_view(ro) {
+                        None => {
+                            has_empty = true;
+                            has_non_num = true;
+                        }
+                        Some(view) => {
+                            let is_formula = view.has_formula();
+                            let val_cow = view.value();
+                            let val = val_cow.as_ref();
+                            if is_formula {
+                                has_formula = true;
+                                if invalid_formula_cache_val(val) {
+                                    has_invalid_formula_cache = true;
                                 }
                             }
-                            Err(_) => {
+                            if val.is_empty() {
+                                has_empty = true;
                                 has_non_num = true;
-                                if !has_formatted_num_text
-                                    && let Value::Text(s) = &cell.value
-                                    && super::value::text_could_be_formatted_criteria_number(s)
-                                {
-                                    has_formatted_num_text = true;
+                                continue;
+                            }
+                            nonempty_mask[word] |= bit;
+                            let is_strict = matches!(val, Value::Number(_));
+                            if is_strict {
+                                strict_num_ok[word] |= bit;
+                            }
+                            if matches!(val, Value::Bool(_)) {
+                                has_bool = true;
+                            }
+                            if matches!(val, Value::Error(_)) {
+                                has_error = true;
+                            }
+                            match value_to_coerced_number(val) {
+                                Ok(n) => {
+                                    if !is_strict {
+                                        has_coerced_non_strict = true;
+                                    }
+                                    coerced_nums[idx] = n;
+                                    coerced_ok[word] |= bit;
+                                    if n.is_finite() {
+                                        sorted_nums.push((super::functions::criteria_number(n), idx as u16));
+                                        if is_strict {
+                                            num_count += 1;
+                                            min_num = min_num.min(n);
+                                            max_num = max_num.max(n);
+                                            if all_exact_int {
+                                                if n.fract() != 0.0 || n.abs() > EXACT as f64 {
+                                                    all_exact_int = false;
+                                                } else {
+                                                    let w = n as i64;
+                                                    int_sum = int_sum.wrapping_add(w);
+                                                    int_abs_sum =
+                                                        int_abs_sum.saturating_add(w.unsigned_abs());
+                                                    if int_abs_sum > EXACT {
+                                                        all_exact_int = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        has_non_finite = true;
+                                        all_exact_int = false;
+                                    }
+                                }
+                                Err(_) => {
+                                    has_non_num = true;
+                                    if !has_formatted_num_text
+                                        && let Value::Text(s) = val
+                                        && super::value::text_could_be_formatted_criteria_number(s)
+                                    {
+                                        has_formatted_num_text = true;
+                                    }
                                 }
                             }
                         }
@@ -3175,22 +3639,26 @@ fn build_cond_page_overlay(
                     .get(ro as u32)
                     .map(Value::Number)
                     .unwrap_or(Value::Empty),
-                Some(ColSlab::Values(vs)) => vs.get_val(ro).cloned().unwrap_or(Value::Empty),
-                Some(ColSlab::Mixed(cs)) => match cs.get_cell(ro) {
+                Some(ColSlab::Values(vs)) => {
+                    vs.get_val_cow(ro).map(|v| v.into_owned()).unwrap_or(Value::Empty)
+                }
+                Some(ColSlab::Mixed(cs)) => match cs.get_view(ro) {
                     None => Value::Empty,
-                    Some(cell) => {
-                        if cell.formula.is_some() {
+                    Some(view) => {
+                        let is_formula = view.has_formula();
+                        let val = view.value();
+                        if is_formula {
                             has_formula = true;
                             if eval_scope.overlay_all_formulas {
                                 overlay_fn(abs_row)?
                             } else {
-                                if invalid_formula_cache(cell) {
+                                if invalid_formula_cache_val(val.as_ref()) {
                                     return None;
                                 }
-                                cell.value.clone()
+                                val.into_owned()
                             }
                         } else {
-                            cell.value.clone()
+                            val.into_owned()
                         }
                     }
                 },
@@ -4643,17 +5111,17 @@ impl SharedLookup {
             match slab.as_deref() {
                 None => data.resize(data.len() + rows_in_page, FValue::Empty),
                 Some(ColSlab::Numbers(ns)) => {
-                    let slice_end = end.min(ns.values.len());
-                    if start < slice_end
-                        && NumberSlab::all_present_in(&ns.present, start, slice_end - start)
-                    {
-                        data.extend(ns.values[start..slice_end].iter().map(|&n| FValue::Number(n)));
-                    } else if start < slice_end {
-                        for ro in start..slice_end {
-                            if let Some(n) = ns.get(ro as u32) {
-                                data.push(FValue::Number(n));
-                            } else {
-                                data.push(FValue::Empty);
+                    let slice_end = end.min(ns.len());
+                    if start < slice_end {
+                        if let Some(slice) = ns.contiguous_slice(start, slice_end) {
+                            data.extend(slice.iter().map(|&n| FValue::Number(n)));
+                        } else {
+                            for ro in start..slice_end {
+                                if let Some(n) = ns.get(ro as u32) {
+                                    data.push(FValue::Number(n));
+                                } else {
+                                    data.push(FValue::Empty);
+                                }
                             }
                         }
                     }
@@ -4668,10 +5136,29 @@ impl SharedLookup {
                             for &code in &codes[start..slice_end] {
                                 data.push(value_to_fvalue_fast(&raw_dict[code as usize]));
                             }
+                        } else if let Some(ex) = vs.numeric_with_exceptions() {
+                            let base_len = data.len();
+                            if let Some(slice) = ex.nums.contiguous_slice(start, slice_end) {
+                                data.extend(slice.iter().map(|&n| FValue::Number(n)));
+                            } else {
+                                for ro in start..slice_end {
+                                    if let Some(n) = ex.nums.get(ro as u32) {
+                                        data.push(FValue::Number(n));
+                                    } else {
+                                        data.push(FValue::Empty);
+                                    }
+                                }
+                            }
+                            for &(ro, ref v) in &ex.exceptions {
+                                let r = ro as usize;
+                                if r >= start && r < slice_end {
+                                    data[base_len + (r - start)] = value_to_fvalue_fast(v);
+                                }
+                            }
                         } else {
                             for ro in start..slice_end {
-                                match vs.get_val(ro) {
-                                    Some(v) => data.push(value_to_fvalue_fast(v)),
+                                match vs.get_val_cow(ro) {
+                                    Some(v) => data.push(value_to_fvalue_fast(v.as_ref())),
                                     None => data.push(FValue::Empty),
                                 }
                             }
@@ -4684,18 +5171,48 @@ impl SharedLookup {
                 Some(ColSlab::Mixed(cs)) => {
                     let slice_end = end.min(cs.len());
                     if start < slice_end {
-                        for ro in start..slice_end {
-                            let Some(cell) = cs.get_cell(ro) else {
-                                data.push(FValue::Empty);
-                                continue;
-                            };
-                            if cell.formula.is_some() {
-                                has_formula = true;
-                                if !allow_formulas || invalid_formula_cache(cell) {
-                                    return None;
+                        if let Some(ex) = cs.numeric_with_exceptions() {
+                            let base_len = data.len();
+                            if let Some(slice) = ex.nums.contiguous_slice(start, slice_end) {
+                                data.extend(slice.iter().map(|&n| FValue::Number(n)));
+                            } else {
+                                for ro in start..slice_end {
+                                    if let Some(n) = ex.nums.get(ro as u32) {
+                                        data.push(FValue::Number(n));
+                                    } else {
+                                        data.push(FValue::Empty);
+                                    }
                                 }
                             }
-                            data.push(value_to_fvalue_fast(&cell.value));
+                            for &(ro, ref cell) in &ex.exceptions {
+                                let r = ro as usize;
+                                if r >= start && r < slice_end {
+                                    if cell.formula.is_some() {
+                                        has_formula = true;
+                                        if !allow_formulas || invalid_formula_cache(cell) {
+                                            return None;
+                                        }
+                                    }
+                                    data[base_len + (r - start)] =
+                                        value_to_fvalue_fast(&cell.value);
+                                }
+                            }
+                        } else {
+                            for ro in start..slice_end {
+                                let Some(view) = cs.get_view(ro) else {
+                                    data.push(FValue::Empty);
+                                    continue;
+                                };
+                                let is_formula = view.has_formula();
+                                let val = view.value();
+                                if is_formula {
+                                    has_formula = true;
+                                    if !allow_formulas || invalid_formula_cache_val(val.as_ref()) {
+                                        return None;
+                                    }
+                                }
+                                data.push(value_to_fvalue_fast(val.as_ref()));
+                            }
                         }
                     }
                     if slice_end < end {

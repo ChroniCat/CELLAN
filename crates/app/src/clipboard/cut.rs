@@ -82,8 +82,8 @@ impl CutRange {
     ) -> Vec<(usize, u32, u32, String)> {
         let mut out = Vec::new();
         for (si, sh) in wb.sheets.iter().enumerate() {
-            for (CellRef { row, col }, cell) in sh.formula_cells() {
-                let Some(f) = &cell.formula else { continue };
+            for (CellRef { row, col }, view) in sh.formula_cells() {
+                let Some(fref) = view.formula_ref() else { continue };
                 if si == self.sheet
                     && (self.rect.0..=self.rect.2).contains(&row)
                     && (self.rect.1..=self.rect.3).contains(&col)
@@ -104,7 +104,8 @@ impl CutRange {
                 {
                     continue;
                 }
-                let new = self.rewrite(f, &sh.name, false, false);
+                let f = fref.as_cow();
+                let new = self.rewrite(f.as_ref(), &sh.name, false, false);
                 if new != f.as_ref() {
                     out.push((si, row, col, new));
                 }

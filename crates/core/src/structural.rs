@@ -218,13 +218,7 @@ impl Sheet {
         .then_some(shift.target_sheet.as_str());
         let changed = self
             .cells_mut()
-            .rewrite_formulas_parallel(foreign_sheet, |old| {
-                if !formula_may_be_affected(old, shift) {
-                    return None;
-                }
-                let new = crate::refs::rewrite_mapped(old, shift);
-                (new != old).then(|| new.into())
-            });
+            .rewrite_formulas_mapped_shift(foreign_sheet, shift, false);
         self.edited |= changed;
         for blk in self.cf.blocks.iter_mut() {
             for rule in blk.rules.iter_mut() {
@@ -2894,10 +2888,14 @@ impl CellShift {
             return Vec::new();
         }
         let scan_page = |pi: u32, page: &crate::store::Page, out: &mut Vec<(u32, u32)>| {
-            for (key, cell) in page.formula_cells(pi) {
-                let Some(formula) = cell.formula.as_deref() else { continue; };
-                if !same_sheet && (!formula.contains('!')
-                    || fast_foreign_ok && !formula.as_bytes().windows(target_name.len())
+            for (key, view) in page.formula_cells(pi) {
+                let Some(fr) = view.formula_ref() else { continue; };
+                if !same_sheet && !fr.contains_bang() {
+                    continue;
+                }
+                let formula_cow = fr.as_cow();
+                let formula = formula_cow.as_ref();
+                if !same_sheet && (fast_foreign_ok && !formula.as_bytes().windows(target_name.len())
                         .any(|w| w.eq_ignore_ascii_case(target_name.as_bytes())))
                 {
                     continue;
@@ -4001,10 +3999,18 @@ pub fn delete_row_intervals_wb(
     for (si, sheet) in wb.sheets.iter_mut().enumerate() {
         let own_name = sheet.name.clone();
         let foreign = (!own_name.eq_ignore_ascii_case(&target_name)).then_some(target_name.as_str());
-        let changed = sheet.cells_mut().rewrite_formulas_parallel(foreign, |old| {
-            let new = del_map.rewrite_formula_for_source(old, &own_name, &target_name, biff8);
-            (new != old).then(|| new.into())
-        });
+        let changed = sheet.cells_mut().rewrite_formulas_delete_intervals(
+            foreign,
+            &own_name,
+            &target_name,
+            &del_map.intervals,
+            &del_map.prefix_deleted,
+            biff8,
+            |old| {
+                let new = del_map.rewrite_formula_for_source(old, &own_name, &target_name, biff8);
+                (new != old).then(|| new.into())
+            },
+        );
         sheet.edited |= changed;
 
         if !sheet.tables.is_empty() {

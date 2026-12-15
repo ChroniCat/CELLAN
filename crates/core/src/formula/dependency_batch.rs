@@ -633,20 +633,20 @@ fn collect_slot_prerequisites(
     virt_keys: &mut Vec<VKey>,
 ) -> bool {
     let (si, row, col) = key;
-    let Some(formula_arc) = wb.sheet(si).formula_arc_of(row, col) else {
+    let Some(formula_ref) = wb.sheet(si).formula_ref_of(row, col) else {
         return false;
     };
 
     // Single-lookup fast path combining projected scalar refs, named-lambda check, and
-    // `TemplateRefSummary::Simple` (e.g. VLOOKUP/SUMIFS) without scanning `formula_arc` twice.
-    let may_use_table_ref = has_tables && formula_arc.as_bytes().contains(&b'[');
+    // `TemplateRefSummary::Simple` (e.g. VLOOKUP/SUMIFS) without scanning or rendering shared formulas.
+    let may_use_table_ref = has_tables && formula_ref.has_bracket();
     if !may_use_table_ref {
         enum FastPlan {
             Done,
             Reject,
             Fallback,
         }
-        let fast = compiled::with_plan_arc(formula_arc, row, col, |summary, node, dr, dc, kind| {
+        let fast = compiled::with_plan_ref(formula_ref, row, col, |summary, node, dr, dc, kind| {
             if kind != compiled::ScalarKind::None {
                 let mut seen: [CellKey; 4] = [(0, 0, 0); 4];
                 let mut seen_len = 0usize;
@@ -732,7 +732,7 @@ fn collect_slot_prerequisites(
             Ok(FastPlan::Fallback) => {}
         }
     } else if !lambda_names.is_empty()
-        && compiled::with_shifted_arc(formula_arc, row, col, |node, _, _| {
+        && compiled::with_shifted_ref(formula_ref, row, col, |node, _, _| {
             uses_named_lambda(node, lambda_names)
         })
         .unwrap_or(true)
@@ -741,13 +741,13 @@ fn collect_slot_prerequisites(
     }
 
     let mut areas_ok = true;
-    let inputs_ok = deps::visit_parallel_inputs_arc(
+    let inputs_ok = deps::visit_parallel_inputs_ref(
         wb,
         sheet_index,
         name_index,
         may_use_table_ref,
         key,
-        formula_arc,
+        formula_ref,
         |area| {
             if areas_ok {
                 if area.sheet == si
@@ -1123,9 +1123,13 @@ fn estimate_workload(wb: &Workbook, keys: &[CellKey], pending: usize) -> usize {
         let (si, r, c) = keys[(i * stride) % keys.len()];
         let heavy = wb
             .sheet(si)
-            .formula_of(r, c)
-            .is_some_and(|f| {
-                let b = f.as_bytes();
+            .formula_ref_of(r, c)
+            .is_some_and(|fr| {
+                let raw: &str = match fr {
+                    crate::store::FormulaRef::Arc(a) => a.as_ref(),
+                    crate::store::FormulaRef::Shared { template, .. } => template.master_arc().as_ref(),
+                };
+                let b = raw.as_bytes();
                 b.contains(&b':')
                     || b.windows(5).any(|w| {
                         w.eq_ignore_ascii_case(b"SUMIF")
@@ -1174,15 +1178,15 @@ pub(super) fn try_eval_tight_forward_chain(
         if key.0 != prev.0 {
             continue;
         }
-        let Some(f_arc) = wb.sheets[key.0].formula_arc_of(key.1, key.2) else {
+        let Some(f_ref) = wb.sheets[key.0].formula_ref_of(key.1, key.2) else {
             return None;
         };
-        if has_tables && f_arc.as_bytes().contains(&b'[') {
+        if has_tables && f_ref.has_bracket() {
             return None;
         }
         let mut saw_prev = false;
         let mut all_backward = true;
-        let ok = compiled::with_eval_arc(f_arc, key.1, key.2, |node, dr, dc, kind| {
+        let ok = compiled::with_eval_ref(f_ref, key.1, key.2, |node, dr, dc, kind| {
             if kind != compiled::ScalarKind::SameSheet {
                 return false;
             }
@@ -1222,11 +1226,11 @@ pub(super) fn try_eval_tight_forward_chain(
                 }
             }
             let (si, r, c) = keys[slot];
-            let f_arc = wb.sheets[si].formula_arc_of(r, c)?;
-            if has_tables && f_arc.as_bytes().contains(&b'[') {
+            let f_ref = wb.sheets[si].formula_ref_of(r, c)?;
+            if has_tables && f_ref.has_bracket() {
                 return None;
             }
-            let val = compiled::with_eval_arc(f_arc, r, c, |node, dr, dc, kind| match kind {
+            let val = compiled::with_eval_ref(f_ref, r, c, |node, dr, dc, kind| match kind {
                 compiled::ScalarKind::SameSheet => {
                     compiled::eval_projected_scalar(node, dr, dc, &mut |_, rr, cc| {
                         if slot > 0 {
@@ -1256,6 +1260,23 @@ pub(super) fn try_eval_tight_forward_chain(
                                 } else {
                                     None
                                 }
+                            }
+                            Some(crate::store::CellView::Shared { value, .. }) => {
+                                let target = (si, rr, cc);
+                                if target < (si, r, c) {
+                                    if let Ok(dep_slot) = keys[..slot].binary_search(&target) {
+                                        return Some(out[dep_slot].3.clone());
+                                    }
+                                } else if keys[slot..].binary_search(&target).is_ok() {
+                                    return None;
+                                }
+                                if is_dirty_subset {
+                                    let v = value.to_cow();
+                                    if !super::callable_cache_candidate(v.as_ref()) {
+                                        return Some(super::to_fvalue(v.as_ref()));
+                                    }
+                                }
+                                None
                             }
                         }
                     })
@@ -1343,16 +1364,16 @@ fn dirty_batch_has_parallel_work(wb: &Workbook, keys: &[CellKey]) -> bool {
     while idx < keys.len() && sampled < 32 {
         let key = keys[idx];
         let (si, row, col) = key;
-        if let Some(formula_arc) = wb.sheets.get(si).and_then(|s| s.formula_arc_of(row, col)) {
-            let may_use_table_ref = has_tables && formula_arc.as_bytes().contains(&b'[');
+        if let Some(formula_ref) = wb.sheets.get(si).and_then(|s| s.formula_ref_of(row, col)) {
+            let may_use_table_ref = has_tables && formula_ref.has_bracket();
             let mut self_loop = false;
-            let ok = deps::visit_parallel_inputs_arc(
+            let ok = deps::visit_parallel_inputs_ref(
                 wb,
                 sheet_ix_ref,
                 name_ix_ref,
                 may_use_table_ref,
                 key,
-                formula_arc,
+                formula_ref,
                 |area| {
                     if !self_loop
                         && area.sheet == si
@@ -1532,10 +1553,10 @@ fn evaluate_with_workers<'a>(
             // Fast zero-overhead direct scalar path (arithmetic, IF, IFERROR, IFNA):
             // reads prerequisites directly from `plan.inputs` via `pvals.get_by_slot` without
             // touching `Calc::memo`, `Calc::visiting`, or `pvals.binary_search`.
-            let fast_val = if let Some(f_arc) = wb.sheets[si].formula_arc_of(r, c)
-                && (!has_tables || !f_arc.as_bytes().contains(&b'['))
+            let fast_val = if let Some(f_ref) = wb.sheets[si].formula_ref_of(r, c)
+                && (!has_tables || !f_ref.has_bracket())
             {
-                compiled::try_eval_scalar_arc(f_arc, r, c, |node, dr, dc, kind| match kind {
+                compiled::try_eval_scalar_ref(f_ref, r, c, |node, dr, dc, kind| match kind {
                     compiled::ScalarKind::SameSheet => {
                         compiled::eval_projected_scalar(node, dr, dc, &mut |_, rr, cc| {
                             for &in_slot in inputs {
@@ -1555,6 +1576,16 @@ fn evaluate_with_workers<'a>(
                                         && !super::callable_cache_candidate(&c2.value) =>
                                 {
                                     Some(super::to_fvalue(&c2.value))
+                                }
+                                Some(crate::store::CellView::Shared { value, .. })
+                                    if fast_scope_ref.is_some_and(|fs| !fs.contains((si, rr, cc))) =>
+                                {
+                                    let v = value.to_cow();
+                                    if !super::callable_cache_candidate(v.as_ref()) {
+                                        Some(super::to_fvalue(v.as_ref()))
+                                    } else {
+                                        pvals.get((si, rr, cc)).cloned()
+                                    }
                                 }
                                 Some(_) => pvals.get((si, rr, cc)).cloned(),
                             }
@@ -1590,6 +1621,17 @@ fn evaluate_with_workers<'a>(
                                         && !super::callable_cache_candidate(&c2.value) =>
                                 {
                                     Some(super::to_fvalue(&c2.value))
+                                }
+                                Some(crate::store::CellView::Shared { value, .. })
+                                    if fast_scope_ref
+                                        .is_some_and(|fs| !fs.contains((target_si, rr, cc))) =>
+                                {
+                                    let v = value.to_cow();
+                                    if !super::callable_cache_candidate(v.as_ref()) {
+                                        Some(super::to_fvalue(v.as_ref()))
+                                    } else {
+                                        pvals.get((target_si, rr, cc)).cloned()
+                                    }
                                 }
                                 Some(_) => pvals.get((target_si, rr, cc)).cloned(),
                             }

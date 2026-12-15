@@ -1692,6 +1692,29 @@ impl Walker<'_> {
             self.result.rects.push(rect);
         }
     }
+    fn formula_ref(&mut self, si: usize, formula: crate::store::FormulaRef<'_>) {
+        if self.has_tables && formula.has_bracket() {
+            let f_cow = formula.as_cow();
+            let raw = f_cow.strip_prefix('=').unwrap_or(f_cow.as_ref());
+            if let Some(expanded) =
+                crate::table::expand_structured_at(self.wb, si, Some(self.row), Some(self.col), raw)
+            {
+                self.result.indirect_definition = true;
+                self.result.structural_sensitive = true;
+                let parsed = super::compiled::with_shifted(&expanded, self.row, self.col, |node, dr, dc| {
+                    self.walk(node, si, dr, dc)
+                });
+                self.result.unparsed |= parsed.is_err();
+                return;
+            }
+        }
+        let parsed = super::compiled::with_shifted_ref(formula, self.row, self.col, |node, dr, dc| {
+            self.walk(node, si, dr, dc)
+        });
+        self.result.unparsed |= parsed.is_err();
+    }
+
+    #[allow(dead_code)]
     fn formula_arc(&mut self, si: usize, formula: &Arc<str>) {
         if self.has_tables {
             let raw = formula.strip_prefix('=').unwrap_or(formula);
@@ -2196,6 +2219,58 @@ pub(super) fn parallel_inputs_arc(
     (!info.runtime && !info.nondet_volatile && !info.volatile_ref).then_some(info.rects)
 }
 
+pub(super) fn visit_parallel_inputs_ref(
+    wb: &crate::Workbook,
+    sheet_ix: Option<&super::SheetNameIndex>,
+    name_index: Option<&super::NameIndex>,
+    has_tables: bool,
+    key: CellKey,
+    formula: crate::store::FormulaRef<'_>,
+    mut visit: impl FnMut(Rect),
+) -> bool {
+    if !has_tables || !formula.has_bracket() {
+        let fast = super::compiled::with_ref_summary_ref(
+            formula,
+            key.1,
+            key.2,
+            |summary, _node, dr, dc| match summary {
+                super::compiled::TemplateRefSummary::Simple { flags, spans } => {
+                    if (flags & super::compiled::TEMPLATE_FLAG_NONDET_VOLATILE) != 0 {
+                        return Some(false);
+                    }
+                    for span in spans.iter() {
+                        let (r1, c1, r2, c2) = span.resolve(dr, dc);
+                        let sheet = sheet_index_with(wb, sheet_ix, span.sheet.as_deref(), key.0);
+                        visit(Rect {
+                            sheet,
+                            r1,
+                            c1,
+                            r2,
+                            c2,
+                        });
+                    }
+                    Some(true)
+                }
+                super::compiled::TemplateRefSummary::Complex => None,
+            },
+        );
+        match fast {
+            Ok(Some(ok)) => return ok,
+            Err(_) => return true,
+            Ok(None) => {}
+        }
+    }
+    let info = dependencies_ref_with(wb, sheet_ix, name_index, has_tables, key, formula);
+    if info.runtime || info.nondet_volatile || info.volatile_ref {
+        return false;
+    }
+    for r in info.rects {
+        visit(r);
+    }
+    true
+}
+
+#[allow(dead_code)]
 pub(super) fn visit_parallel_inputs_arc(
     wb: &crate::Workbook,
     sheet_ix: Option<&super::SheetNameIndex>,
@@ -2315,16 +2390,16 @@ pub(super) fn any_formula_depends_on_sorted(
     let sheet_ix_ref = sheet_ix.as_ref();
     let name_index = super::NameIndex::build_if_needed(wb);
     let check_one = |&(si, row, col): &CellKey| -> bool {
-        let Some(f_arc) = wb
+        let Some(f_ref) = wb
             .sheets
             .get(si)
-            .and_then(|s| s.formula_arc_of(row, col))
+            .and_then(|s| s.formula_ref_of(row, col))
         else {
             return false;
         };
-        if !has_tables || !f_arc.as_bytes().contains(&b'[') {
-            let fast = super::compiled::with_ref_summary_arc(
-                f_arc,
+        if !has_tables || !f_ref.has_bracket() {
+            let fast = super::compiled::with_ref_summary_ref(
+                f_ref,
                 row,
                 col,
                 |summary, _node, dr, dc| match summary {
@@ -2359,7 +2434,7 @@ pub(super) fn any_formula_depends_on_sorted(
                 Ok(None) => {}
             }
         }
-        let info = dependencies_arc_with(wb, sheet_ix_ref, name_index.as_ref(), has_tables, (si, row, col), f_arc);
+        let info = dependencies_ref_with(wb, sheet_ix_ref, name_index.as_ref(), has_tables, (si, row, col), f_ref);
         info.runtime
             || info.volatile_ref
             || info.rects.iter().any(|r| {
@@ -2417,6 +2492,42 @@ fn dependencies(wb: &crate::Workbook, key: CellKey, formula: &str) -> Dependenci
     walker.result
 }
 
+fn dependencies_ref(
+    wb: &crate::Workbook,
+    name_index: Option<&super::NameIndex>,
+    has_tables: bool,
+    key: CellKey,
+    formula: crate::store::FormulaRef<'_>,
+) -> Dependencies {
+    dependencies_ref_with(wb, None, name_index, has_tables, key, formula)
+}
+
+fn dependencies_ref_with(
+    wb: &crate::Workbook,
+    sheet_index: Option<&super::SheetNameIndex>,
+    name_index: Option<&super::NameIndex>,
+    has_tables: bool,
+    key: CellKey,
+    formula: crate::store::FormulaRef<'_>,
+) -> Dependencies {
+    let mut walker = Walker {
+        wb,
+        sheet_index,
+        name_index,
+        has_tables,
+        row: key.1,
+        col: key.2,
+        bound: Vec::new(),
+        names: Vec::new(),
+        name_expansions: 0,
+        narrow_lookups: true,
+        result: Dependencies::default(),
+    };
+    walker.formula_ref(key.0, formula);
+    walker.result
+}
+
+#[allow(dead_code)]
 fn dependencies_arc(
     wb: &crate::Workbook,
     name_index: Option<&super::NameIndex>,
@@ -2478,7 +2589,7 @@ fn extract_flat_deps(
     name_ix: Option<&super::NameIndex>,
     has_tables: bool,
     key: CellKey,
-    formula: &Arc<str>,
+    formula: crate::store::FormulaRef<'_>,
     is_spill_err: bool,
     rects_out: &mut Vec<CompactRect>,
 ) -> BuiltEntry {
@@ -2488,8 +2599,8 @@ fn extract_flat_deps(
     } else {
         0
     };
-    let fast_done = if !has_tables || !formula.as_bytes().contains(&b'[') {
-        let fast = super::compiled::with_ref_summary_arc(
+    let fast_done = if !has_tables || !formula.has_bracket() {
+        let fast = super::compiled::with_ref_summary_ref(
             formula,
             key.1,
             key.2,
@@ -2546,7 +2657,7 @@ fn extract_flat_deps(
         false
     };
     if !fast_done {
-        let info = dependencies_arc_with(wb, sheet_ix, name_ix, has_tables, key, formula);
+        let info = dependencies_ref_with(wb, sheet_ix, name_ix, has_tables, key, formula);
         if info.unparsed {
             flags |= DEP_FLAG_UNPARSED;
         }
@@ -2679,7 +2790,7 @@ impl Deps {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Option<Deps> {
         let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-        let mut jobs: Vec<(CellKey, &Arc<str>, bool)> = Vec::new();
+        let mut jobs: Vec<(CellKey, crate::store::FormulaRef<'_>, bool)> = Vec::new();
         let mut any_empty_cached = false;
         for (si, sheet) in wb.sheets.iter().enumerate() {
             if selected.is_some_and(|mask| !mask.get(si).copied().unwrap_or(false)) {
@@ -2688,10 +2799,11 @@ impl Deps {
             if is_cancelled() {
                 return None;
             }
-            for (cell_ref, cell) in sheet.formula_cells() {
-                if let Some(f) = cell.formula.as_ref() {
-                    any_empty_cached |= cell.value.is_empty();
-                    let is_spill_err = super::is_cached_spill_error(&cell.value);
+            for (cell_ref, view) in sheet.formula_cells() {
+                if let Some(f) = view.formula_ref() {
+                    let val = view.value();
+                    any_empty_cached |= val.as_ref().is_empty();
+                    let is_spill_err = super::is_cached_spill_error(val.as_ref());
                     jobs.push(((si, cell_ref.row, cell_ref.col), f, is_spill_err));
                 }
             }
@@ -3384,7 +3496,7 @@ impl Deps {
         let Some(sheet) = wb.sheets.get(key.0) else {
             return;
         };
-        let Some(f) = sheet.formula_arc_of(key.1, key.2) else {
+        let Some(f) = sheet.formula_ref_of(key.1, key.2) else {
             return;
         };
         let is_spill_err = super::is_cached_spill_error(sheet.value_ref(key.1, key.2).as_ref());
@@ -3439,12 +3551,12 @@ impl Deps {
         self.maybe_compact_tombstones();
 
         // Phase B: extract dependencies of the cells that now hold formulas.
-        let mut jobs: Vec<(CellKey, &Arc<str>, bool)> = Vec::new();
+        let mut jobs: Vec<(CellKey, crate::store::FormulaRef<'_>, bool)> = Vec::new();
         for &key in keys {
             let Some(sheet) = wb.sheets.get(key.0) else {
                 continue;
             };
-            if let Some(f) = sheet.formula_arc_of(key.1, key.2) {
+            if let Some(f) = sheet.formula_ref_of(key.1, key.2) {
                 let is_spill_err =
                     super::is_cached_spill_error(sheet.value_ref(key.1, key.2).as_ref());
                 jobs.push((key, f, is_spill_err));
@@ -3674,18 +3786,19 @@ impl Deps {
         let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
         let name_index = super::NameIndex::build_if_needed(wb);
         for (si, sheet) in wb.sheets.iter().enumerate().filter(|(si, _)| selected[*si]) {
-            for (k, cell) in sheet.formula_cells() {
+            for (k, view) in sheet.formula_cells() {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return None;
                 }
                 let key = (si, k.row, k.col);
-                let is_spill_err = super::is_cached_spill_error(&cell.value);
-                let mut info = dependencies_arc(
+                let val = view.value();
+                let is_spill_err = super::is_cached_spill_error(val.as_ref());
+                let mut info = dependencies_ref(
                     wb,
                     name_index.as_ref(),
                     has_tables,
                     key,
-                    cell.formula.as_ref()?,
+                    view.formula_ref()?,
                 );
                 info.cached_spill_error = is_spill_err;
                 if is_spill_err {
@@ -4044,7 +4157,7 @@ impl Deps {
                 };
                 visited_new.insert(key);
                 let sh = &wb.sheets[key.0];
-                let formula = sh.formula_arc_of(key.1, key.2)?;
+                let formula = sh.formula_ref_of(key.1, key.2)?;
                 let val = sh.value_ref(key.1, key.2);
                 let is_spill_err = super::is_cached_spill_error(val.as_ref());
                 rects_scratch.clear();
@@ -4079,7 +4192,7 @@ impl Deps {
                     continue;
                 }
                 let sh = &wb.sheets[key.0];
-                if let Some(formula) = sh.formula_arc_of(key.1, key.2) {
+                if let Some(formula) = sh.formula_ref_of(key.1, key.2) {
                     let val = sh.value_ref(key.1, key.2);
                     let is_spill_err = super::is_cached_spill_error(val.as_ref());
                     rects_scratch.clear();
@@ -4114,7 +4227,7 @@ impl Deps {
         struct StructuralJob<'a> {
             old: Option<CellKey>,
             new_key: CellKey,
-            formula: &'a Arc<str>,
+            formula: crate::store::FormulaRef<'a>,
             val_empty: bool,
             is_spill_err: bool,
             old_struct_sens: bool,
@@ -4132,7 +4245,7 @@ impl Deps {
             };
             visited_new.insert(new_key);
             let sh = &wb.sheets[new_key.0];
-            let formula = sh.formula_arc_of(new_key.1, new_key.2)?;
+            let formula = sh.formula_ref_of(new_key.1, new_key.2)?;
             let val = sh.value_ref(new_key.1, new_key.2);
             jobs.push(StructuralJob {
                 old: Some(old),
@@ -4148,7 +4261,7 @@ impl Deps {
                 continue;
             }
             let sh = &wb.sheets[key.0];
-            if let Some(formula) = sh.formula_arc_of(key.1, key.2) {
+            if let Some(formula) = sh.formula_ref_of(key.1, key.2) {
                 let val = sh.value_ref(key.1, key.2);
                 jobs.push(StructuralJob {
                     old: None,

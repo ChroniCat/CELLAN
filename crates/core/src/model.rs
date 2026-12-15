@@ -1482,6 +1482,11 @@ impl Sheet {
         self.cells.formula_of(r, c)
     }
 
+    #[inline]
+    pub fn formula_ref_of(&self, r: u32, c: u32) -> Option<crate::store::FormulaRef<'_>> {
+        self.cells.formula_ref_of(r, c)
+    }
+
     pub(crate) fn saved_spill_shapes(&self) -> CellMetadata<CellRef, (u32, u32)> {
         let mut shapes = self.spill_shapes.clone();
         for anchor in &self.declared_dynamic_formulas {
@@ -1518,7 +1523,7 @@ impl Sheet {
         if self.is_declared_dynamic_formula(row, col) == declared { return; }
         let key = CellRef::new(row, col);
         if declared {
-            if self.formula_of(row, col).is_none() { return; }
+            if self.formula_ref_of(row, col).is_none() { return; }
             self.declared_dynamic_formulas.insert(key);
         } else {
             self.forget_dynamic_declaration(key);
@@ -1576,6 +1581,44 @@ impl Sheet {
     /// Preserves the cell's loaded cached value and never marks `edited`.
     pub(crate) fn load_shared_formula(&mut self, r: u32, c: u32, formula: std::sync::Arc<str>) {
         self.attach_loaded_formula(r, c, formula);
+    }
+
+    /// Loader-only write for template-backed XLSX/XLS shared formulas.
+    /// Preserves any already-loaded cached value without allocating per-cell `Arc<str>`
+    /// and never marks `edited`.
+    pub(crate) fn load_shared_formula_template(
+        &mut self,
+        r: u32,
+        c: u32,
+        template: std::sync::Arc<crate::refs::SharedFormulaTemplate>,
+        dr: i32,
+        dc: i32,
+    ) {
+        if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
+            return;
+        }
+        self.cleared.remove_if_present(&CellRef::new(r, c));
+        self.cells.attach_shared_formula_template(r, c, template, dr, dc);
+        self.bump_formula_revision();
+    }
+
+    /// Loader-only write for a cell with both a cached value and a shared formula template
+    /// (zero per-cell `Arc<str>` allocation, never marks `edited`).
+    pub(crate) fn set_loaded_shared_formula(
+        &mut self,
+        r: u32,
+        c: u32,
+        value: Value,
+        template: std::sync::Arc<crate::refs::SharedFormulaTemplate>,
+        dr: i32,
+        dc: i32,
+    ) {
+        if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
+            return;
+        }
+        self.cleared.remove_if_present(&CellRef::new(r, c));
+        self.cells.set_shared_formula(r, c, value, template, dr, dc);
+        self.bump_formula_revision();
     }
 
     /// Loader-only write for XLS BIFF8 array formula expansion.
@@ -1680,8 +1723,33 @@ impl Sheet {
         changed
     }
 
+    /// Template-level parallel rewrite for sheet rename or deletion.
+    /// Preserves `SharedFormulaSlab` storage and optionally collects `(CellRef, old, new)` for undo.
+    pub(crate) fn rewrite_sheet_name_in_formulas(
+        &mut self,
+        old_sheet: &str,
+        new_sheet: Option<&str>,
+        three_d_order: Option<&[String]>,
+        collect: bool,
+    ) -> Vec<(CellRef, std::sync::Arc<str>, std::sync::Arc<str>)> {
+        let (changed, log) = self.cells.rewrite_sheet_name_in_formulas(
+            old_sheet,
+            new_sheet,
+            three_d_order,
+            collect,
+        );
+        if changed {
+            self.bump_formula_revision();
+            if !self.loading {
+                self.edited = true;
+            }
+        }
+        log
+    }
+
     /// Parallel qualified-formula rewrite on this sheet (skips pages without `!` in O(1)).
     /// When `collect` is `true`, returns `(CellRef, old_formula, new_formula)` for every changed cell.
+    #[allow(dead_code)]
     pub(crate) fn rewrite_qualified_formulas_parallel<F>(
         &mut self,
         foreign_sheet: &str,
@@ -1726,16 +1794,24 @@ impl Sheet {
         cleared
     }
 
-    pub(crate) fn foreign_formula_cells<'a>(&'a self, sheet_name: &'a str) -> impl Iterator<Item = (CellRef, &'a Cell)> {
+    pub(crate) fn foreign_formula_cells<'a>(
+        &'a self,
+        sheet_name: &'a str,
+    ) -> impl Iterator<Item = (CellRef, crate::store::CellView<'a>)> {
         let quoted = format!("'{}'", sheet_name.replace('\'', "''"));
-        self.cells.foreign_formula_cells().filter(move |(_, cell)| {
+        self.cells.foreign_formula_cells().filter(move |(_, view)| {
             // Every qualified local reference accepted by the rewriter ends in
             // one of these spellings before '!'. It handles final token boundaries,
             // strings and external books itself, so a false positive stays harmless.
-            let formula = cell.formula.as_deref().unwrap();
+            let Some(fr) = view.formula_ref() else { return false };
+            if !fr.contains_bang() {
+                return false;
+            }
+            let formula = fr.as_cow();
             formula.match_indices('!').any(|(end, _)| {
                 [sheet_name.as_bytes(), quoted.as_bytes()].iter().any(|name| {
-                    end >= name.len() && formula.as_bytes()[end-name.len()..end].eq_ignore_ascii_case(name)
+                    end >= name.len()
+                        && formula.as_bytes()[end - name.len()..end].eq_ignore_ascii_case(name)
                 })
             })
         })
@@ -1786,7 +1862,11 @@ impl Sheet {
         }
         let key = CellRef::new(r, c);
         if !self.loading && self.declared_dynamic_formulas.contains(&key)
-            && self.formula_of(r, c) != cell.formula.as_deref()
+            && match (self.formula_ref_of(r, c), cell.formula.as_deref()) {
+                (Some(fr), Some(new_f)) => !fr.matches_str(new_f),
+                (None, None) => false,
+                _ => true,
+            }
         {
             self.forget_dynamic_declaration(key);
         }
@@ -1820,10 +1900,12 @@ impl Sheet {
                 self.rich_dirty = true;
             }
         }
-        let formula_changed = if cell.formula.is_some() {
-            self.cells.formula_of(r, c) != cell.formula.as_deref()
+        let formula_changed = if let Some(new_f) = cell.formula.as_deref() {
+            self.cells
+                .formula_ref_of(r, c)
+                .is_none_or(|fr| !fr.matches_str(new_f))
         } else {
-            self.cells.has_formulas() && self.cells.formula_of(r, c).is_some()
+            self.cells.has_formulas() && self.cells.formula_ref_of(r, c).is_some()
         };
         if formula_changed {
             self.bump_formula_revision();
@@ -1893,7 +1975,7 @@ impl Sheet {
         }
     }
 
-    pub fn formula_cells(&self) -> impl Iterator<Item = (CellRef, &Cell)> {
+    pub fn formula_cells(&self) -> impl Iterator<Item = (CellRef, crate::store::CellView<'_>)> {
         self.cells.formula_cells()
     }
 
@@ -1902,7 +1984,7 @@ impl Sheet {
     pub fn formula_cache_candidates<'a>(
         &'a self,
         live: &'a Self,
-    ) -> impl Iterator<Item = (CellRef, &'a Cell)> + 'a {
+    ) -> impl Iterator<Item = (CellRef, crate::store::CellView<'a>)> + 'a {
         self.cells.formula_cache_candidates(&live.cells)
     }
 

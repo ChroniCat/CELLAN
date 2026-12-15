@@ -922,8 +922,11 @@ impl SemanticWorkbook {
                             sh.dynamic_formula_declarations().iter().copied().collect();
                         // OOXML writer emits `cm="1"` on formulas containing the `#` spill
                         // operator (e.g. `=SUM(A1#)`) so Excel does not inject legacy `@`.
-                        for (cr, cell) in sh.formula_cells() {
-                            if cell.formula.as_deref().is_some_and(|f| f.contains('#')) {
+                        for (cr, view) in sh.formula_cells() {
+                            if view
+                                .formula_ref()
+                                .is_some_and(|f| f.as_cow().contains('#'))
+                            {
                                 decls.insert(cr);
                             }
                         }

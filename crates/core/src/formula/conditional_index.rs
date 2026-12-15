@@ -2807,9 +2807,9 @@ impl ColumnIndex {
                 && let Some(crate::store::ColSlab::Values(vs)) = page.slab.as_deref()
                 && let Some((codes, dict)) = vs.dict_text()
             {
-                let mut table = [false; 129];
+                let mut table = [false; crate::store::DICT_TEXT_TABLE_LEN];
                 let mut any_match = false;
-                let dlen = dict.len().min(129);
+                let dlen = dict.len().min(crate::store::DICT_TEXT_TABLE_LEN);
                 for (code, val) in dict.iter().enumerate().take(dlen).skip(1) {
                     if let crate::Value::Text(s) = val
                         && match_str(s)
