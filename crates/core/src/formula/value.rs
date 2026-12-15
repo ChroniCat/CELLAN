@@ -91,12 +91,12 @@ impl Array {
     }
 }
 
-/// 词法环境帧：<=4 个局部变量（99% 的 LAMBDA/LET 调用）直接在栈上内联，零 HashMap 分配
+/// 词法环境帧：<=4 个局部变量（99% 的 LAMBDA/LET 调用）直接在栈上内联，零堆分配与零空槽原子计数
 #[derive(Clone, Debug, PartialEq)]
 pub enum EnvFrame {
     Small {
         len: u8,
-        slots: [(std::sync::Arc<str>, FValue); 4],
+        slots: [(Option<std::sync::Arc<str>>, FValue); 4],
     },
     Map(std::collections::HashMap<String, FValue>),
 }
@@ -109,15 +109,14 @@ impl Default for EnvFrame {
 
 impl EnvFrame {
     #[inline]
-    pub fn new_small() -> Self {
-        let empty: std::sync::Arc<str> = "".into();
+    pub const fn new_small() -> Self {
         Self::Small {
             len: 0,
             slots: [
-                (empty.clone(), FValue::Empty),
-                (empty.clone(), FValue::Empty),
-                (empty.clone(), FValue::Empty),
-                (empty, FValue::Empty),
+                (None, FValue::Empty),
+                (None, FValue::Empty),
+                (None, FValue::Empty),
+                (None, FValue::Empty),
             ],
         }
     }
@@ -131,12 +130,144 @@ impl EnvFrame {
         }
     }
 
+    /// Pre-initialize parameter names once so repeated `BYROW`/`MAP` invocations overwrite
+    /// values in-place with zero `Arc<str>` clones, zero string comparisons, and zero allocations.
+    #[inline]
+    pub fn init_params(params: &[std::sync::Arc<str>]) -> Self {
+        if params.len() <= 4 {
+            let mut frame = Self::new_small();
+            if let Self::Small { len, slots } = &mut frame {
+                for (i, p) in params.iter().enumerate() {
+                    slots[i].0 = Some(p.clone());
+                }
+                *len = params.len() as u8;
+            }
+            frame
+        } else {
+            let mut m = std::collections::HashMap::with_capacity(params.len());
+            for p in params {
+                m.insert(p.to_string(), FValue::Empty);
+            }
+            Self::Map(m)
+        }
+    }
+
+    /// Overwrite parameter values in-place on a uniquely owned frame (`Arc::get_mut`).
+    #[inline]
+    pub fn set_params_in_place(&mut self, params: &[std::sync::Arc<str>], vals: &mut [FValue]) {
+        match self {
+            Self::Small { len, slots } if params.len() <= 4 && (*len as usize) == params.len() => {
+                for (i, v) in vals.iter_mut().enumerate().take(params.len()) {
+                    slots[i].1 = std::mem::replace(v, FValue::Empty);
+                }
+            }
+            Self::Small { len, slots } if params.len() <= 4 => {
+                for i in 0..*len as usize {
+                    slots[i] = (None, FValue::Empty);
+                }
+                for (i, p) in params.iter().enumerate() {
+                    let v = vals
+                        .get_mut(i)
+                        .map_or(FValue::Empty, |x| std::mem::replace(x, FValue::Empty));
+                    slots[i] = (Some(p.clone()), v);
+                }
+                *len = params.len() as u8;
+            }
+            Self::Map(m) => {
+                for (i, p) in params.iter().enumerate() {
+                    let v = vals
+                        .get_mut(i)
+                        .map_or(FValue::Empty, |x| std::mem::replace(x, FValue::Empty));
+                    if let Some(slot) = m.get_mut(p.as_ref()) {
+                        *slot = v;
+                    } else {
+                        m.insert(p.to_string(), v);
+                    }
+                }
+            }
+            _ => {
+                let mut m = std::collections::HashMap::with_capacity(params.len());
+                for (i, p) in params.iter().enumerate() {
+                    let v = vals
+                        .get_mut(i)
+                        .map_or(FValue::Empty, |x| std::mem::replace(x, FValue::Empty));
+                    m.insert(p.to_string(), v);
+                }
+                *self = Self::Map(m);
+            }
+        }
+    }
+
+    /// Drop stored parameter values while retaining pre-bound parameter names so `Arc<Array>`
+    /// arguments (e.g. `BYROW`/`BYCOL` row buffers) return to `strong_count == 1` immediately.
+    #[inline]
+    pub fn clear_values_keep_keys(&mut self) {
+        match self {
+            Self::Small { len, slots } => {
+                for i in 0..*len as usize {
+                    slots[i].1 = FValue::Empty;
+                }
+            }
+            Self::Map(m) => {
+                for v in m.values_mut() {
+                    *v = FValue::Empty;
+                }
+            }
+        }
+    }
+
+    /// Clear all bindings so a uniquely owned frame can be recycled across `LET` evaluations.
+    #[inline]
+    pub fn clear(&mut self) {
+        match self {
+            Self::Small { len, slots } => {
+                for i in 0..*len as usize {
+                    slots[i] = (None, FValue::Empty);
+                }
+                *len = 0;
+            }
+            Self::Map(m) => {
+                m.clear();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn has_lambda(&self) -> bool {
+        match self {
+            Self::Small { len, slots } => slots[..*len as usize]
+                .iter()
+                .any(|(_, v)| matches!(v, FValue::Lambda(_))),
+            Self::Map(m) => m.values().any(|v| matches!(v, FValue::Lambda(_))),
+        }
+    }
+
+    #[inline]
+    pub fn for_each_key(&self, mut f: impl FnMut(&str)) {
+        match self {
+            Self::Small { len, slots } => {
+                for (k, _) in &slots[..*len as usize] {
+                    if let Some(name) = k.as_deref() {
+                        f(name);
+                    }
+                }
+            }
+            Self::Map(m) => {
+                for k in m.keys() {
+                    f(k.as_str());
+                }
+            }
+        }
+    }
+
     #[inline]
     pub fn get(&self, name: &str) -> Option<&FValue> {
         match self {
             Self::Small { len, slots } => {
                 for i in (0..*len as usize).rev() {
-                    if slots[i].0.as_ref() == name || slots[i].0.eq_ignore_ascii_case(name) {
+                    if let Some(k) = slots[i].0.as_deref()
+                        && (k == name || k.eq_ignore_ascii_case(name))
+                    {
                         return Some(&slots[i].1);
                     }
                 }
@@ -166,24 +297,23 @@ impl EnvFrame {
         match self {
             Self::Small { len, slots } => {
                 for i in 0..*len as usize {
-                    if slots[i].0.as_ref() == name.as_ref()
-                        || slots[i].0.eq_ignore_ascii_case(name.as_ref())
+                    if let Some(k) = slots[i].0.as_deref()
+                        && (k == name.as_ref() || k.eq_ignore_ascii_case(name.as_ref()))
                     {
                         slots[i].1 = val;
                         return;
                     }
                 }
                 if (*len as usize) < 4 {
-                    slots[*len as usize] = (name, val);
+                    slots[*len as usize] = (Some(name), val);
                     *len += 1;
                 } else {
                     let mut map = std::collections::HashMap::with_capacity(8);
-                    for i in 0..4 {
-                        let (k, v) = std::mem::replace(
-                            &mut slots[i],
-                            ("".into(), FValue::Empty),
-                        );
-                        map.insert(k.to_string(), v);
+                    for slot in slots.iter_mut() {
+                        let (k, v) = std::mem::replace(slot, (None, FValue::Empty));
+                        if let Some(key) = k {
+                            map.insert(key.to_string(), v);
+                        }
                     }
                     map.insert(name.to_string(), val);
                     *self = Self::Map(map);
@@ -202,7 +332,7 @@ pub struct LambdaVal {
     pub params: Vec<std::sync::Arc<str>>,
     /// Only a contiguous suffix of the declared parameters can be optional.
     pub(super) required: usize,
-    pub(super) env_extra: Vec<super::EnvExtra>,
+    pub(super) env_extra: Vec<Option<std::sync::Arc<super::EnvExtra>>>,
     pub body: crate::formula::Node,
     /// 定义时捕获的环境（词法闭包：内层 LAMBDA 要能看见外层的参数）
     pub env: Vec<std::sync::Arc<EnvFrame>>,

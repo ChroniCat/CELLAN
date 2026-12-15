@@ -2739,3 +2739,674 @@ fn batch_multicol_spill_in_place_updates_and_unique_key_wildcards_match_exact() 
         "prefix wildcard must reflect edited row after sorted_texts invalidation"
     );
 }
+
+#[test]
+fn subtotal_aggregate_same_sheet_formula_slabs_skip_only_real_nested_summaries() {
+    let mut wb = Workbook::new_blank();
+    let rows = 1_200u32;
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..rows {
+            let v = (r + 1) as f64;
+            sh.set(r, 0, Cell { value: Value::Number(v), formula: None });
+            // Col B (1): 1,200 ordinary formulas (`=A{r}*2`) — Mixed slabs with ZERO nested summaries
+            sh.set(
+                r,
+                1,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=A{}*2", r + 1).into()),
+                },
+            );
+            // Col C (2): ordinary formulas PLUS genuinely nested SUBTOTAL/AGGREGATE (direct, IF, LET, LAMBDA, spilled)
+            // plus a string-literal false positive `"SUBTOTAL"` at row 500.
+            let c_formula = match r {
+                100 => "=SUBTOTAL(9,C1:C10)".to_string(),
+                200 => "=IF(A201>0,SUBTOTAL(9,C1:C10),0)".to_string(),
+                300 => "=LET(x,AGGREGATE(9,4,C1:C10),x*2)".to_string(),
+                400 => "=LAMBDA(rng,SUBTOTAL(9,rng))(C1:C10)".to_string(),
+                500 => "=\"SUBTOTAL\"".to_string(),
+                600 => "=VSTACK(SUBTOTAL(9,A1:A10),SUBTOTAL(1,A1:A10))".to_string(), // spills into C601:C602 (rows 600..=601)
+                601 => String::new(),                          // empty so row 600 spills cleanly here
+                _ => format!("=A{}+10", r + 1),
+            };
+            if !c_formula.is_empty() {
+                sh.set(
+                    r,
+                    2,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(c_formula.into()),
+                    },
+                );
+            }
+            // Col D (3): ordinary formulas (`=B{r}+1`) for multi-column tests
+            sh.set(
+                r,
+                3,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=B{}+1", r + 1).into()),
+                },
+            );
+        }
+        // Same-sheet summary formulas in Col F (5)
+        sh.set(0, 5, Cell { value: Value::Empty, formula: Some("=SUBTOTAL(9,B1:B1200)".into()) });
+        sh.set(1, 5, Cell { value: Value::Empty, formula: Some("=SUBTOTAL(9,C1:C1200)".into()) });
+        sh.set(2, 5, Cell { value: Value::Empty, formula: Some("=SUBTOTAL(3,C1:C1200)".into()) });
+        sh.set(3, 5, Cell { value: Value::Empty, formula: Some("=SUBTOTAL(9,B1:D1200)".into()) });
+        sh.set(4, 5, Cell { value: Value::Empty, formula: Some("=AGGREGATE(9,0,C1:C1200)".into()) });
+        sh.set(5, 5, Cell { value: Value::Empty, formula: Some("=AGGREGATE(9,4,C1:C1200)".into()) });
+        sh.set(6, 5, Cell { value: Value::Empty, formula: Some("=AGGREGATE(14,0,B1:B1200,1)".into()) });
+        sh.set(7, 5, Cell { value: Value::Empty, formula: Some("=SUBTOTAL(1,B1:B1200)".into()) });
+    }
+    super::recalc_all_force(&mut wb);
+
+    let sum_b: f64 = (1..=rows).map(|r| (r as f64) * 2.0).sum();
+    let sum_d: f64 = (1..=rows).map(|r| (r as f64) * 2.0 + 1.0).sum();
+    let excluded_c = |r: u32| matches!(r, 100 | 200 | 300 | 400 | 600 | 601);
+    let sum_c_no_nested: f64 = (0..rows)
+        .filter(|&r| !excluded_c(r) && r != 500)
+        .map(|r| (r + 1) as f64 + 10.0)
+        .sum();
+    let counta_c_no_nested = (0..rows).filter(|&r| !excluded_c(r)).count() as f64;
+    // Value of C1:C10 = sum((1..=10)+10) = 55 + 100 = 155; A1:A10 sum=55, avg=5.5
+    let nested_c_total = 155.0 + 155.0 + 310.0 + 155.0 + 55.0 + 5.5;
+
+    let sh = wb.sheet(0);
+    // Verify spilled SUBTOTAL occupied rows 600 and 601
+    assert_eq!(sh.value(600, 2), Value::Number(55.0));
+    assert_eq!(sh.value(601, 2), Value::Number(5.5));
+    // Verify exact parity for all same-sheet SUBTOTAL/AGGREGATE formulas
+    assert_eq!(sh.value(0, 5), Value::Number(sum_b));
+    assert_eq!(sh.value(1, 5), Value::Number(sum_c_no_nested));
+    assert_eq!(sh.value(2, 5), Value::Number(counta_c_no_nested));
+    assert_eq!(sh.value(3, 5), Value::Number(sum_b + sum_c_no_nested + sum_d));
+    assert_eq!(sh.value(4, 5), Value::Number(sum_c_no_nested));
+    assert_eq!(sh.value(5, 5), Value::Number(sum_c_no_nested + nested_c_total));
+    assert_eq!(sh.value(6, 5), Value::Number(2400.0));
+    assert_eq!(sh.value(7, 5), Value::Number(sum_b / rows as f64));
+
+    // Verify fast-path summary index & slab hint behavior directly:
+    let mut calc = Calc::new(&wb);
+    assert!(
+        !calc.has_summary_formula_in_rect(0, 0, 1, rows - 1, 1),
+        "ordinary formula column B must report ZERO nested summary formulas"
+    );
+    assert!(
+        calc.has_summary_formula_in_rect(0, 0, 2, rows - 1, 2),
+        "column C with nested SUBTOTAL/AGGREGATE must be accurately flagged"
+    );
+    let c_rows = calc.summary_rows_in_col(0, 2);
+    assert_eq!(c_rows.as_slice(), &[100, 200, 300, 400, 600, 601]);
+    // Every MixedSlab in column B must have `has_summary_formula_hint == false`
+    for p in wb.sheet(0).cf_pages((0, 1, rows - 1, 1)) {
+        let agg = p.cells.agg_summary().expect("clean formula slab must have agg_summary");
+        assert!(
+            !agg.has_summary_formula_hint,
+            "ordinary formula slab on page {} must not set summary hint",
+            p.page
+        );
+    }
+
+    drop(calc);
+
+    // Incremental dirty recalc after editing 1 cell in Col A must hit clean-slab summaries & stay exact
+    let deps = deps::Deps::build_after_recalc(&wb);
+    wb.sheet_mut(0).set(700, 0, Cell { value: Value::Number(10_000.0), formula: None });
+    super::recalc_dirty(&mut wb, &deps, &[(0, 700, 0)]);
+    let delta_a = 10_000.0 - 701.0;
+    assert_eq!(wb.sheet(0).value(0, 5), Value::Number(sum_b + delta_a * 2.0));
+    assert_eq!(wb.sheet(0).value(1, 5), Value::Number(sum_c_no_nested + delta_a));
+    assert_eq!(
+        wb.sheet(0).value(3, 5),
+        Value::Number(sum_b + sum_c_no_nested + sum_d + delta_a * 5.0)
+    );
+    assert_eq!(wb.sheet(0).value(6, 5), Value::Number(20_000.0));
+}
+
+#[test]
+fn sumproduct_chunked_scalar_lifted_funcs_2d_ranges_and_date_systems_match_fallback() {
+    let mut wb = Workbook::new_blank();
+    let rows = 1_200u32;
+    {
+        let sh = wb.sheet_mut(0);
+        // Header row 0 for 2D broadcast-row tests (`E1:H1`)
+        sh.set(0, 4, Cell { value: Value::Text("Q1".into()), formula: None });
+        sh.set(0, 5, Cell { value: Value::Text("Q2".into()), formula: None });
+        sh.set(0, 6, Cell { value: Value::Text("Q1".into()), formula: None });
+        sh.set(0, 7, Cell { value: Value::Text("Q4".into()), formula: None });
+
+        for i in 0..rows {
+            let r = i + 1;
+            // Col A (0): Excel date serials (45292 = 2024-01-01 .. across 2024-2025, plus occasional blanks)
+            if i % 37 != 0 {
+                sh.set(r, 0, Cell { value: Value::Number(45292.0 + (i % 730) as f64), formula: None });
+            }
+            // Col B (1): amounts
+            sh.set(r, 1, Cell { value: Value::Number(((i % 25) as f64 + 1.0) * 1.5), formula: None });
+            // Col C (2): codes for LEFT/RIGHT/MID/SEARCH/FIND/TRIM/UPPER/LEN
+            let code = match i % 4 {
+                0 => format!("  ORD-{i:04}  "),
+                1 => format!("VIP-{:02}", i % 10),
+                2 => format!("vip-{:02}", i % 10),
+                _ => format!("REG-{:02}", i % 10),
+            };
+            sh.set(r, 2, Cell { value: Value::Text(code.into()), formula: None });
+            // Col D (3): signed decimals with zeros (for ABS/INT/ROUND/IFERROR(1/D, 0))
+            let dval = if i % 15 == 0 {
+                0.0
+            } else {
+                ((i % 20) as f64 - 9.5) * 1.37
+            };
+            sh.set(r, 3, Cell { value: Value::Number(dval), formula: None });
+            // 2D blocks E..H (cols 4..=7) and I..L (cols 8..=11)
+            for c in 0..4u32 {
+                sh.set(
+                    r,
+                    4 + c,
+                    Cell {
+                        value: Value::Number(((i + c * 7) % 100) as f64),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    8 + c,
+                    Cell {
+                        value: Value::Number(((i % 13 + c + 1) as f64) * 0.5),
+                        formula: None,
+                    },
+                );
+            }
+        }
+    }
+
+    let formulas = [
+        "SUMPRODUCT((MONTH(A2:A1201)=1)*B2:B1201)",
+        "SUMPRODUCT((YEAR(A2:A1201)=2025)*(MONTH(A2:A1201)=12)*B2:B1201)",
+        "SUMPRODUCT((DAY(A2:A1201)=15)*B2:B1201)",
+        "SUMPRODUCT((WEEKDAY(A2:A1201,2)<=5)*B2:B1201)",
+        "SUMPRODUCT((LEFT(TRIM(C2:C1201),3)=\"ORD\")*B2:B1201)",
+        "SUMPRODUCT((RIGHT(C2:C1201,2)=\"05\")*B2:B1201)",
+        "SUMPRODUCT((MID(C2:C1201,1,3)=\"VIP\")*B2:B1201)",
+        "SUMPRODUCT(ISNUMBER(SEARCH(\"vip\",C2:C1201))*B2:B1201)",
+        "SUMPRODUCT(ISNUMBER(FIND(\"VIP\",C2:C1201))*B2:B1201)",
+        "SUMPRODUCT((LEN(UPPER(TRIM(C2:C1201)))>=8)*B2:B1201)",
+        "SUMPRODUCT(ABS(D2:D1201),INT(B2:B1201))",
+        "SUMPRODUCT(ROUND(D2:D1201,1),B2:B1201)",
+        "SUMPRODUCT(IFERROR(1/D2:D1201,0),B2:B1201)",
+        "SUMPRODUCT(NOT(ISBLANK(A2:A1201))*ISNUMBER(B2:B1201)*B2:B1201)",
+        // Comma-arg Bool ignored vs `--` coercion
+        "SUMPRODUCT(MONTH(A2:A1201)=1,B2:B1201)",
+        "SUMPRODUCT(--(MONTH(A2:A1201)=1),B2:B1201)",
+        // Blank tail where `MONTH(Empty) = 1`
+        "SUMPRODUCT((MONTH(A2:A2000)=1)*1)",
+        // 2D streaming ranges, expressions, and col/row broadcasts
+        "SUMPRODUCT(E2:H1201,I2:L1201)",
+        "SUMPRODUCT((E2:H1201>50)*I2:L1201)",
+        "SUMPRODUCT((LEFT(C2:C1201,3)=\"VIP\")*E2:H1201)",
+        "SUMPRODUCT((E1:H1=\"Q1\")*E2:H1201)",
+        "SUMPRODUCT((MONTH(A2:A1201)=1)*E2:H1201)",
+    ];
+
+    for sys in [crate::model::DateSystem::D1900, crate::model::DateSystem::D1904] {
+        wb.date_system = sys;
+        let mut calc = Calc::new(&wb);
+        for src in formulas {
+            let node = parse(src).unwrap();
+            let Node::Func(_, args) = &node else { unreachable!() };
+            let fast = calc
+                .try_chunked_sumproduct(args, 0)
+                .unwrap_or_else(|| panic!("expected chunked SUMPRODUCT fast path for {src} ({sys:?})"));
+            let slow = calc.call_generic("SUMPRODUCT", args, 0);
+            match (&fast, &slow) {
+                (FValue::Number(a), FValue::Number(b)) => assert!(
+                    (a - b).abs() <= 1e-7 * b.abs().max(1.0),
+                    "mismatch for {src} ({sys:?}): fast={a}, slow={b}"
+                ),
+                _ => assert_eq!(fast, slow, "mismatch for {src} ({sys:?})"),
+            }
+        }
+    }
+
+    // 2D row-major error ordering: earlier row in later column beats later row in earlier column!
+    wb.date_system = crate::model::DateSystem::D1900;
+    wb.sheet_mut(0).set(500, 6, Cell { value: Value::Error(ErrKind::Na), formula: None });
+    wb.sheet_mut(0).set(600, 4, Cell { value: Value::Error(ErrKind::Div0), formula: None });
+    {
+        let mut calc = Calc::new(&wb);
+        let node = parse("SUMPRODUCT(E2:H1201,I2:L1201)").unwrap();
+        let Node::Func(_, args) = &node else { unreachable!() };
+        assert_eq!(calc.try_chunked_sumproduct(args, 0), Some(FValue::Error(ErrKind::Na)));
+        assert_eq!(calc.call_generic("SUMPRODUCT", args, 0), FValue::Error(ErrKind::Na));
+        // Shape mismatch still returns #VALUE!
+        assert_eq!(
+            calc.eval_node(&parse("SUMPRODUCT(E2:H1201,I2:K1201)").unwrap(), 0),
+            FValue::Error(ErrKind::Value)
+        );
+    }
+}
+
+#[test]
+fn xlookup_multi_condition_shared_composite_cache_parity_and_edge_cases() {
+    let mut wb = Workbook::new_blank();
+    let mut src = crate::Sheet::new("Src");
+    let rows = 2_400u32;
+    let regions = ["North", "South", "East", "West", "Central", "APAC", "EMEA", "LATAM"];
+    for r in 0..rows {
+        // Low-cardinality cols A (8 values) & B (12 values) -> ~200-300 rows/value -> triggers shared CompositeLookupMap!
+        let reg = regions[(r as usize) % regions.len()];
+        let month = ((r / 8) % 12 + 1) as f64;
+        let tier = format!("T{}", (r / 96) % 5);
+        let metric = (r as f64) * 2.0;
+        let payload = (r as f64) * 10.0 + 3.0;
+
+        if r == 20 {
+            // Error in col A BEFORE a valid later match for ("Central", 3, "T0")
+            src.set(r, 0, Cell { value: Value::Error(ErrKind::Div0), formula: None });
+            src.set(r, 1, Cell { value: Value::Number(3.0), formula: None });
+            src.set(r, 2, Cell { value: Value::Text("T0".into()), formula: None });
+        } else if r == 21 {
+            // Error in col B
+            src.set(r, 0, Cell { value: Value::Text("North".into()), formula: None });
+            src.set(r, 1, Cell { value: Value::Error(ErrKind::Na), formula: None });
+            src.set(r, 2, Cell { value: Value::Text("T0".into()), formula: None });
+        } else if r == 30 {
+            // Blank / Empty cell in col A paired with month 99
+            src.set(r, 1, Cell { value: Value::Number(99.0), formula: None });
+            src.set(r, 2, Cell { value: Value::Text("T0".into()), formula: None });
+        } else if r == 31 {
+            // Numeric 0 in col A paired with month 99
+            src.set(r, 0, Cell { value: Value::Number(0.0), formula: None });
+            src.set(r, 1, Cell { value: Value::Number(99.0), formula: None });
+            src.set(r, 2, Cell { value: Value::Text("T0".into()), formula: None });
+        } else if r == 32 {
+            // Empty string "" in col A paired with month 99
+            src.set(r, 0, Cell { value: Value::Text("".into()), formula: None });
+            src.set(r, 1, Cell { value: Value::Number(99.0), formula: None });
+            src.set(r, 2, Cell { value: Value::Text("T0".into()), formula: None });
+        } else if r == 33 {
+            // Float ULP tolerance test: 0.1 + 0.2 vs 0.3
+            src.set(r, 0, Cell { value: Value::Text("ULP".into()), formula: None });
+            src.set(r, 1, Cell { value: Value::Number(0.1_f64 + 0.2_f64), formula: None });
+            src.set(r, 2, Cell { value: Value::Text("T0".into()), formula: None });
+        } else {
+            src.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
+            src.set(r, 1, Cell { value: Value::Number(month), formula: None });
+            src.set(r, 2, Cell { value: Value::Text(tier.into()), formula: None });
+        }
+        src.set(r, 3, Cell { value: Value::Number(payload), formula: None });
+        src.set(r, 4, Cell { value: Value::Number(metric), formula: None });
+    }
+    wb.sheets.push(src);
+
+    // Brute-force oracle matching exact Excel `(A=x)*(B=y)[*(C=z)][*(E>m)] == 1`
+    let oracle = |wb: &Workbook,
+                  k_a: &FValue,
+                  k_b: &FValue,
+                  k_c: Option<&FValue>,
+                  min_e: Option<f64>,
+                  reverse: bool|
+     -> Option<f64> {
+        let sh = &wb.sheets[1];
+        for step in 0..rows {
+            let r = if reverse { rows - 1 - step } else { step };
+            let va = to_fvalue(&sh.value(r, 0));
+            let vb = to_fvalue(&sh.value(r, 1));
+            if !matches!(va.compare(k_a), Ok(std::cmp::Ordering::Equal)) {
+                continue;
+            }
+            if !matches!(vb.compare(k_b), Ok(std::cmp::Ordering::Equal)) {
+                continue;
+            }
+            if let Some(kc) = k_c {
+                let vc = to_fvalue(&sh.value(r, 2));
+                if !matches!(vc.compare(kc), Ok(std::cmp::Ordering::Equal)) {
+                    continue;
+                }
+            }
+            if let Some(me) = min_e {
+                let ve = to_fvalue(&sh.value(r, 4));
+                if !matches!(ve.compare(&FValue::Number(me)), Ok(std::cmp::Ordering::Greater)) {
+                    continue;
+                }
+            }
+            return match sh.value(r, 3) {
+                Value::Number(n) => Some(n),
+                _ => None,
+            };
+        }
+        None
+    };
+
+    let mut calc = Calc::new(&wb);
+    // 1. Sweep all 8x12 (region, month) pairs forward & reverse + case-insensitivity + operand flips
+    for (ri, &reg) in regions.iter().enumerate() {
+        for m in 1..=12u32 {
+            let q_reg = if (ri + m as usize) % 2 == 0 {
+                reg.to_ascii_lowercase()
+            } else {
+                reg.to_ascii_uppercase()
+            };
+            let fwd_f = format!(
+                "XLOOKUP(1,(Src!$A$1:$A${rows}=\"{q_reg}\")*(Src!$B$1:$B${rows}={m}),Src!$D$1:$D${rows},\"MISS\",0,1)"
+            );
+            let rev_f = format!(
+                "XLOOKUP(1,({m}=Src!$B$1:$B${rows})*(\"{q_reg}\"=Src!$A$1:$A${rows}),Src!$D$1:$D${rows},\"MISS\",0,-1)"
+            );
+            let exp_fwd = oracle(&wb, &FValue::text(q_reg.as_str()), &FValue::number(m as f64), None, None, false)
+                .map_or_else(|| FValue::text("MISS"), FValue::number);
+            let exp_rev = oracle(&wb, &FValue::text(q_reg.as_str()), &FValue::number(m as f64), None, None, true)
+                .map_or_else(|| FValue::text("MISS"), FValue::number);
+            assert_eq!(calc.eval_node(&parse(&fwd_f).unwrap(), 0), exp_fwd, "{fwd_f}");
+            assert_eq!(calc.eval_node(&parse(&rev_f).unwrap(), 0), exp_rev, "{rev_f}");
+        }
+    }
+    assert!(
+        !calc.composite_lookup_index.is_empty(),
+        "low-cardinality multi-condition XLOOKUP must populate shared composite_lookup_index"
+    );
+
+    // 2. Unary `--`, 3-way composite, mixed Eq+inequality, blank/0/""/ULP, error key, misses, XMATCH/MATCH/LOOKUP
+    let edge_cases: &[(&str, FValue)] = &[
+        (
+            "XLOOKUP(1,--(Src!$A$1:$A$2400=\"central\")*--(Src!$B$1:$B$2400=3),Src!$D$1:$D$2400,\"MISS\",0,1)",
+            FValue::number(oracle(&wb, &FValue::text("central"), &FValue::number(3.0), None, None, false).unwrap()),
+        ),
+        (
+            "XLOOKUP(1,(Src!$A$1:$A$2400=\"East\")*(Src!$B$1:$B$2400=5)*(Src!$C$1:$C$2400=\"t2\"),Src!$D$1:$D$2400,\"MISS\",0,1)",
+            FValue::number(oracle(&wb, &FValue::text("East"), &FValue::number(5.0), Some(&FValue::text("t2")), None, false).unwrap()),
+        ),
+        (
+            "XLOOKUP(1,(Src!$A$1:$A$2400=\"East\")*(Src!$B$1:$B$2400=5)*(Src!$E$1:$E$2400>1000),Src!$D$1:$D$2400,\"MISS\",0,1)",
+            FValue::number(oracle(&wb, &FValue::text("East"), &FValue::number(5.0), None, Some(1000.0), false).unwrap()),
+        ),
+        // Blank vs 0 vs "" equality semantics:
+        // `=0` matches row 30 (Empty) first and row 31 (0) last (NOT row 32 ""!)
+        ("XLOOKUP(1,(Src!$A$1:$A$2400=0)*(Src!$B$1:$B$2400=99),Src!$D$1:$D$2400,\"MISS\",0,1)", FValue::number(303.0)),
+        ("XLOOKUP(1,(Src!$A$1:$A$2400=0)*(Src!$B$1:$B$2400=99),Src!$D$1:$D$2400,\"MISS\",0,-1)", FValue::number(313.0)),
+        // `=""` matches row 30 (Empty) first and row 32 ("") last (NOT row 31 0!)
+        ("XLOOKUP(1,(Src!$A$1:$A$2400=\"\")*(Src!$B$1:$B$2400=99),Src!$D$1:$D$2400,\"MISS\",0,1)", FValue::number(303.0)),
+        ("XLOOKUP(1,(Src!$A$1:$A$2400=\"\")*(Src!$B$1:$B$2400=99),Src!$D$1:$D$2400,\"MISS\",0,-1)", FValue::number(323.0)),
+        // Float ULP tolerance (`0.1+0.2 = 0.3` at row 33)
+        ("XLOOKUP(1,(Src!$A$1:$A$2400=\"ulp\")*(Src!$B$1:$B$2400=0.3),Src!$D$1:$D$2400,\"MISS\",0,1)", FValue::number(333.0)),
+        // Error in lookup criterion -> misses cleanly to if_not_found
+        ("XLOOKUP(1,(Src!$A$1:$A$2400=1/0)*(Src!$B$1:$B$2400=1),Src!$D$1:$D$2400,\"MISS\",0,1)", FValue::text("MISS")),
+        // Non-existent combination -> if_not_found / #N/A
+        ("XLOOKUP(1,(Src!$A$1:$A$2400=\"North\")*(Src!$B$1:$B$2400=777),Src!$D$1:$D$2400,\"MISS\",0,1)", FValue::text("MISS")),
+        ("XLOOKUP(1,(Src!$A$1:$A$2400=\"North\")*(Src!$B$1:$B$2400=777),Src!$D$1:$D$2400)", FValue::Error(ErrKind::Na)),
+        // LOOKUP(1, 0/(...), D) returns last match
+        (
+            "LOOKUP(1,0/((Src!$A$1:$A$2400=\"North\")*(Src!$B$1:$B$2400=1)),Src!$D$1:$D$2400)",
+            FValue::number(oracle(&wb, &FValue::text("North"), &FValue::number(1.0), None, None, true).unwrap()),
+        ),
+    ];
+    for (src_f, exp) in edge_cases {
+        assert_eq!(calc.eval_node(&parse(src_f).unwrap(), 0), *exp, "{src_f}");
+    }
+    drop(calc);
+
+    // 3. Verify incremental dirty recalc invalidates shared composite lookup cache on edit
+    wb.sheet_mut(0).set(
+        0,
+        0,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=XLOOKUP(1,(Src!$A$1:$A$2400=\"North\")*(Src!$B$1:$B$2400=1),Src!$D$1:$D$2400,\"MISS\",0,1)".into()),
+        },
+    );
+    super::recalc_all_force(&mut wb);
+    assert_eq!(wb.sheet(0).value(0, 0), Value::Number(3.0));
+    let deps = deps::Deps::build_after_recalc(&wb);
+    wb.sheet_mut(1).set(0, 0, Cell { value: Value::Text("CHANGED".into()), formula: None });
+    super::recalc_dirty(&mut wb, &deps, &[(1, 0, 0)]);
+    let next_expected = oracle(&wb, &FValue::text("North"), &FValue::number(1.0), None, None, false).unwrap();
+    assert_eq!(wb.sheet(0).value(0, 0), Value::Number(next_expected));
+}
+
+#[test]
+fn filter_chunked_streaming_dense_ne_lifted_errors_and_if_empty_parity() {
+    let mut wb = Workbook::new_blank();
+    let rows = 2_000u32;
+    let depts = ["North", "South", "East", "West"];
+    {
+        let sh = wb.sheet_mut(0);
+        for i in 0..rows {
+            let r = i + 1;
+            sh.set(r, 0, Cell { value: Value::Text(depts[(i as usize) % 4].into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(45292.0 + (i % 365) as f64), formula: None });
+            sh.set(
+                r,
+                2,
+                Cell {
+                    value: Value::Text(
+                        if i % 5 == 0 {
+                            format!("VIP-{i:04}")
+                        } else {
+                            format!("REG-{i:04}")
+                        }
+                        .into(),
+                    ),
+                    formula: None,
+                },
+            );
+            sh.set(r, 3, Cell { value: Value::Number((i as f64) * 3.0), formula: None });
+        }
+    }
+
+    let cases = [
+        // Dense (>25% occupancy) equality & inequality (`<>` default-TRUE)
+        "FILTER(A2:D2001,A2:A2001=\"North\")",
+        "FILTER(A2:D2001,A2:A2001<>\"North\")",
+        // Scalar-lifted predicates (MONTH, LEFT, SEARCH)
+        "FILTER(A2:D2001,MONTH(B2:B2001)=3)",
+        "FILTER(A2:D2001,(LEFT(C2:C2001,3)=\"VIP\")*(D2:D2001>3000))",
+        "FILTER(A2:D2001,ISNUMBER(SEARCH(\"vip\",C2:C2001)))",
+        // Blank tail (`2002..=2500` are empty): `=` excludes blanks, `<>` includes blanks!
+        "FILTER(A2:B2500,A2:A2500=\"North\")",
+        "FILTER(A2:B2500,A2:A2500<>\"North\")",
+        // Empty result with & without `if_empty`
+        "FILTER(A2:D2001,A2:A2001=\"NONE\")",
+        "FILTER(A2:D2001,A2:A2001=\"NONE\",\"EMPTY\")",
+    ];
+    for src in cases {
+        let mut calc = Calc::new(&wb);
+        let node = parse(src).unwrap();
+        let Node::Func(_, args) = &node else { unreachable!() };
+        let rr = calc.resolve_range_node(&args[0], 0).unwrap();
+        let r_len = (rr.r2() - rr.r1() + 1) as usize;
+        let c_len = (rr.c2() - rr.c1() + 1) as usize;
+        assert!(
+            calc.try_chunked_filter_indices(&args[1], r_len, c_len, 0).is_some(),
+            "expected chunked FILTER path for {src}"
+        );
+        let mut calc_fast = Calc::new(&wb);
+        let fast = calc_fast.eval_node(&node, 0);
+        assert!(
+            calc_fast.range_cache.is_empty(),
+            "chunked FILTER must not materialize full include range into range_cache for {src}"
+        );
+        let mut calc_slow = Calc::new(&wb);
+        let slow = calc_slow.call_generic("FILTER", args, 0);
+        assert_eq!(fast, slow, "FILTER parity mismatch for {src}");
+    }
+
+    // Error propagation inside `include` (row 1200)
+    wb.sheet_mut(0).set(1200, 0, Cell { value: Value::Error(ErrKind::Div0), formula: None });
+    for src in [
+        "FILTER(A2:D2001,A2:A2001=\"North\")",
+        "FILTER(A2:D2001,A2:A2001<>\"North\")",
+    ] {
+        let mut calc = Calc::new(&wb);
+        let node = parse(src).unwrap();
+        let Node::Func(_, args) = &node else { unreachable!() };
+        assert_eq!(calc.eval_node(&node, 0), FValue::Error(ErrKind::Div0), "{src}");
+        assert_eq!(calc.call_generic("FILTER", args, 0), FValue::Error(ErrKind::Div0), "{src}");
+    }
+}
+
+#[test]
+fn byrow_map_zero_alloc_nested_let_refs_escaping_closures_and_parallel_parity() {
+    // 1. Unit-verify EnvFrame zero-alloc small init, in-place reuse, clear, and >4-param Map promotion
+    let mut frame = value::EnvFrame::new_small();
+    assert!(!frame.contains_key("x"));
+    let p_a: std::sync::Arc<str> = "A".into();
+    let p_b: std::sync::Arc<str> = "B".into();
+    let params = [p_a.clone(), p_b.clone()];
+    let mut f2 = value::EnvFrame::init_params(&params);
+    let mut vals = [FValue::number(10.0), FValue::number(20.0)];
+    f2.set_params_in_place(&params, &mut vals);
+    assert_eq!(f2.get("a"), Some(&FValue::number(10.0)));
+    assert_eq!(f2.get("B"), Some(&FValue::number(20.0)));
+    f2.clear_values_keep_keys();
+    assert_eq!(f2.get("A"), Some(&FValue::Empty));
+    f2.clear();
+    assert_eq!(f2.get("A"), None);
+    for i in 0..6 {
+        frame.insert(format!("K{i}"), FValue::number(i as f64));
+    }
+    for i in 0..6 {
+        assert_eq!(frame.get(&format!("k{i}")), Some(&FValue::number(i as f64)));
+    }
+
+    // 2. Large pure parallel BYROW / MAP / MAKEARRAY (>= 2,048 rows) + eta builtins + nested LET
+    let mut wb = Workbook::new_blank();
+    let rows = 2_048u32;
+    {
+        let sh = wb.sheet_mut(0);
+        for r in 0..rows {
+            let base = (r as f64) + 1.0;
+            sh.set(r, 0, Cell { value: Value::Number(base), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(-base * 0.5), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number((r % 7) as f64), formula: None });
+            sh.set(r, 3, Cell { value: Value::Number(2.0), formula: None });
+            // Date serials in Col G (6) for 1904 parallel TLS test
+            sh.set(r, 6, Cell { value: Value::Number(365.0 * ((r % 10) as f64) + 10.0), formula: None });
+        }
+        // Weights in F1:F4 for impure nested-LET range-ref test
+        for c in 0..4u32 {
+            sh.set(c, 5, Cell { value: Value::Number((c + 1) as f64), formula: None });
+        }
+    }
+
+    let check_arr_nums = |got: FValue, expected: &[f64], label: &str| {
+        let FValue::Array(arr) = got else {
+            panic!("{label}: expected Array, got {got:?}");
+        };
+        assert_eq!(arr.data.len(), expected.len(), "{label} len mismatch");
+        for (i, (&exp, got_v)) in expected.iter().zip(arr.data.iter()).enumerate() {
+            match got_v {
+                FValue::Number(n) => assert!(
+                    (n - exp).abs() <= 1e-7 * exp.abs().max(1.0),
+                    "{label}[{i}]: expected {exp}, got {n}"
+                ),
+                other => panic!("{label}[{i}]: expected Number({exp}), got {other:?}"),
+            }
+        }
+    };
+
+    {
+        let mut calc = Calc::new(&wb);
+        // Eta builtin BYROW(SUM)
+        let exp_sum: Vec<f64> = (0..rows)
+            .map(|r| {
+                let b = (r + 1) as f64;
+                b - b * 0.5 + (r % 7) as f64 + 2.0
+            })
+            .collect();
+        check_arr_nums(
+            calc.eval_node(&parse("BYROW(A1:D2048,SUM)").unwrap(), 0),
+            &exp_sum,
+            "BYROW(SUM)",
+        );
+        // Pure parallel BYROW with nested LET
+        let exp_let: Vec<f64> = exp_sum.iter().map(|&s| s / 4.0).collect();
+        check_arr_nums(
+            calc.eval_node(
+                &parse("BYROW(A1:D2048,LAMBDA(r,LET(s,SUM(r),c,COUNT(r),IF(c>0,s/c,0))))")
+                    .unwrap(),
+                0,
+            ),
+            &exp_let,
+            "BYROW(LAMBDA+LET)",
+        );
+        // Eta builtin MAP(ABS)
+        let exp_abs: Vec<f64> = (0..rows).map(|r| ((r + 1) as f64) * 0.5).collect();
+        check_arr_nums(
+            calc.eval_node(&parse("MAP(B1:B2048,ABS)").unwrap(), 0),
+            &exp_abs,
+            "MAP(ABS)",
+        );
+        // Pure parallel 2-arg MAP with nested LET
+        let exp_map2: Vec<f64> = (0..rows)
+            .map(|r| {
+                let b = (r + 1) as f64;
+                let d = b - (-b * 0.5);
+                d * 2.0
+            })
+            .collect();
+        check_arr_nums(
+            calc.eval_node(
+                &parse("MAP(A1:A2048,B1:B2048,LAMBDA(x,y,LET(d,x-y,IF(d>0,d*2,-d))))").unwrap(),
+                0,
+            ),
+            &exp_map2,
+            "MAP(2-arg LAMBDA+LET)",
+        );
+        // Pure parallel MAKEARRAY (64x32 = 2048 cells)
+        let exp_ma: Vec<f64> = (1..=64)
+            .flat_map(|r| (1..=32).map(move |c| (r * 100 + c) as f64))
+            .collect();
+        check_arr_nums(
+            calc.eval_node(&parse("MAKEARRAY(64,32,LAMBDA(r,c,r*100+c))").unwrap(), 0),
+            &exp_ma,
+            "MAKEARRAY",
+        );
+        // Nested array return inside parallel BYROW must still return deterministic #CALC!
+        assert_eq!(
+            calc.eval_node(&parse("BYROW(A1:D2048,LAMBDA(r,r))").unwrap(), 0),
+            FValue::Error(ErrKind::Calc)
+        );
+        // Impure BYROW with nested LET binding a worksheet range ref (`ISREF(w)` + `ROWS(w)` + `SUM(w)`)
+        let exp_ref: Vec<f64> = exp_sum.iter().map(|&s| s + 10.0 + 4.0).collect();
+        check_arr_nums(
+            calc.eval_node(
+                &parse("BYROW(A1:D2048,LAMBDA(r,LET(w,$F$1:$F$4,IF(ISREF(w),SUM(r)+SUM(w)+ROWS(w),-1))))").unwrap(),
+                0,
+            ),
+            &exp_ref,
+            "BYROW(impure LET range ref)",
+        );
+        // Escaping closures from BYROW & MAP must capture distinct lexical frames & row buffers!
+        // Row 0 sum = 1 - 0.5 + 0 + 2 = 2.5; Row 4 sum = 5 - 2.5 + 4 + 2 = 8.5 -> (2.5+100)+(8.5+100) = 211
+        assert_eq!(
+            calc.eval_node(
+                &parse("LET(fns,BYROW(A1:D5,LAMBDA(r,LAMBDA(x,SUM(r)+x))),fn_a,INDEX(fns,1),fn_b,INDEX(fns,5),fn_a(100)+fn_b(100))")
+                    .unwrap(),
+                0,
+            ),
+            FValue::number(211.0)
+        );
+        // MAP escaping closure: A1=1, A4=4 -> (1*10+7)+(4*10+7) = 64
+        assert_eq!(
+            calc.eval_node(
+                &parse("LET(fns,MAP(A1:A5,LAMBDA(a,LAMBDA(b,a*10+b))),fn_a,INDEX(fns,1),fn_b,INDEX(fns,4),fn_a(7)+fn_b(7))")
+                    .unwrap(),
+                0,
+            ),
+            FValue::number(64.0)
+        );
+    }
+
+    // 3. Verify parallel MAP respects DateSystem::D1904 on worker threads
+    wb.date_system = crate::model::DateSystem::D1904;
+    let mut calc1904 = Calc::new(&wb);
+    let got_years = calc1904.eval_node(&parse("MAP(G1:G2048,LAMBDA(d,YEAR(d)))").unwrap(), 0);
+    let FValue::Array(arr_y) = got_years else {
+        panic!("expected array for 1904 MAP(YEAR)");
+    };
+    assert_eq!(arr_y.data.len(), rows as usize);
+    // Serial 10 in 1904 system = 1904-01-11 -> YEAR = 1904 (whereas 1900 system would yield 1900!)
+    assert_eq!(arr_y.data[0], FValue::number(1904.0));
+}
