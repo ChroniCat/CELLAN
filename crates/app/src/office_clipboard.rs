@@ -76,7 +76,54 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 剪贴板 HTML 导出上限：防止 Win+V / RDP / 退出落盘对超大选区做无上限稠密展开
+pub const MAX_CLIPBOARD_HTML_EXPORT_CELLS: usize = 20_000;
+pub const MAX_CLIPBOARD_HTML_EXPORT_BYTES: usize = 4 * 1024 * 1024;
+/// CF_HTML 外层头/样式包装的额外探测余量，用于提前拦截超限剪贴板而不整块拷贝
+const CF_HTML_WRAPPER_ALLOWANCE: usize = 1024 * 1024;
+
+#[cfg(not(test))]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(not(test))]
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(haystack.len());
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+pub(crate) fn extract_html_fragment_bytes(raw: &[u8]) -> &[u8] {
+    let find_first = |h: &[u8], n: &[u8]| h.windows(n.len()).position(|w| w == n);
+    let find_last = |h: &[u8], n: &[u8]| h.windows(n.len()).rposition(|w| w == n);
+    match (
+        find_first(raw, b"<!--StartFragment"),
+        find_last(raw, b"<!--EndFragment"),
+    ) {
+        (Some(a), Some(b)) if b > a => &raw[a..b],
+        _ => raw,
+    }
+}
+
+/// 原始 `"HTML Format"` 剪贴板读取结果（先校验 `GlobalSize`/片段字节上限，超限时零拷贝直接拒绝）
+pub enum RawHtmlRead {
+    Bytes(Vec<u8>),
+    TooLarge(HtmlLimitKind),
+}
+
+/// 原始 `CF_UNICODETEXT` 剪贴板读取结果（先校验 `GlobalSize`，超限时零拷贝拒绝）
+pub enum RawTextRead {
+    Utf16(Vec<u16>),
+    TooLarge { actual_bytes: usize, limit_bytes: usize },
+}
+
 /// 读某个已注册格式的原始字节
+#[cfg(test)]
 fn read_format(fmt: u32) -> Option<Vec<u8>> {
     if fmt == 0 {
         return None;
@@ -103,6 +150,62 @@ fn read_format(fmt: u32) -> Option<Vec<u8>> {
         GlobalUnlock(handle);
         CloseClipboard();
         Some(buf)
+    }
+}
+
+#[cfg(not(test))]
+fn read_html_format_checked(fmt: u32, max_bytes: usize) -> Option<RawHtmlRead> {
+    if fmt == 0 {
+        return None;
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(fmt);
+        if handle.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u8;
+        if ptr.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let size = GlobalSize(handle);
+        let slice = std::slice::from_raw_parts(ptr, size);
+        // 在分配/拷贝 Vec 和 UTF-8 解码前先基于 GlobalSize 拦截超限 HTML
+        let probe_limit = max_bytes.saturating_add(CF_HTML_WRAPPER_ALLOWANCE);
+        if size > probe_limit && !slice[..probe_limit].contains(&0) {
+            GlobalUnlock(handle);
+            CloseClipboard();
+            return Some(RawHtmlRead::TooLarge(HtmlLimitKind::InputBytes {
+                actual: size,
+                limit: max_bytes,
+            }));
+        }
+        let len = slice.iter().position(|&b| b == 0).unwrap_or(size);
+        let raw_slice = &slice[..len];
+        let frag_slice = match (
+            find_subslice(raw_slice, b"<!--StartFragment"),
+            rfind_subslice(raw_slice, b"<!--EndFragment"),
+        ) {
+            (Some(a), Some(b)) if b > a => &raw_slice[a..b],
+            _ => raw_slice,
+        };
+        if frag_slice.len() > max_bytes {
+            let actual = frag_slice.len();
+            GlobalUnlock(handle);
+            CloseClipboard();
+            return Some(RawHtmlRead::TooLarge(HtmlLimitKind::InputBytes {
+                actual,
+                limit: max_bytes,
+            }));
+        }
+        let buf = frag_slice.to_vec();
+        GlobalUnlock(handle);
+        CloseClipboard();
+        Some(RawHtmlRead::Bytes(buf))
     }
 }
 
@@ -206,6 +309,18 @@ pub fn has_xml_spreadsheet() -> bool {
     }
 }
 
+pub fn has_html_format() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    unsafe {
+        let format = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
+        format != 0 && IsClipboardFormatAvailable(format) != 0
+    }
+}
+
 pub fn has_rich_table_format() -> bool {
     #[cfg(test)]
     {
@@ -251,6 +366,35 @@ pub enum RichClipboard {
     HtmlTruncated(HtmlLimitKind),
 }
 
+pub enum XmlssRawParse {
+    Sparse(sheetcore::clipboard_xmlss::SparseBlock),
+    Block(OfficeBlock),
+    ExplicitEmptyTable,
+    NoTable,
+}
+
+pub fn parse_raw_xmlss_checked(raw: &[u8], values_only: bool) -> XmlssRawParse {
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(raw),
+    };
+    let xml = text.trim_end_matches('\0');
+    if let Some(sparse) = sheetcore::clipboard_xmlss::parse_sparse_ext(xml, values_only) {
+        if sparse.rows > 0 && sparse.cols > 0 {
+            return XmlssRawParse::Sparse(sparse);
+        }
+    }
+    let parsed = sheetcore::clipboard_xmlss::parse(xml);
+    if !parsed.is_empty() {
+        return XmlssRawParse::Block(convert_block(parsed));
+    }
+    if contains_ascii_ci(xml, b"expandedrowcount=") {
+        XmlssRawParse::ExplicitEmptyTable
+    } else {
+        XmlssRawParse::NoTable
+    }
+}
+
 /// 单次读取系统剪贴板富格式：优先一次性读取 `"XML Spreadsheet"` 并直接走流式稀疏解析
 ///（不再二次读剪贴板、不再构建双份稠密矩阵、超阈值时不跌落慢速 `parse_html`）；
 /// 仅当剪贴板不存在 XMLSS 时才读取 `"HTML Format"`。
@@ -269,26 +413,11 @@ pub fn read_rich_table_ext(values_only: bool) -> Option<RichClipboard> {
         let xml_fmt = RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr());
         if xml_fmt != 0 && IsClipboardFormatAvailable(xml_fmt) != 0 {
             if let Some(raw) = read_format_raw(xml_fmt) {
-                let text = match std::str::from_utf8(&raw) {
-                    Ok(s) => std::borrow::Cow::Borrowed(s),
-                    Err(_) => String::from_utf8_lossy(&raw),
-                };
-                let xml = text.trim_end_matches('\0');
-                if let Some(sparse) =
-                    sheetcore::clipboard_xmlss::parse_sparse_ext(xml, values_only)
-                {
-                    if sparse.rows > 0 && sparse.cols > 0 {
-                        return Some(RichClipboard::Sparse(sparse));
-                    }
-                }
-                let parsed = sheetcore::clipboard_xmlss::parse(xml);
-                if !parsed.is_empty() {
-                    return Some(RichClipboard::Block(convert_block(parsed)));
-                }
-                // XMLSS existed on clipboard (e.g. giant malformed/empty export) — do not fall back
-                // to slow HTML parsing when XMLSS already carried an explicit spreadsheet table.
-                if contains_ascii_ci(xml, b"expandedrowcount=") {
-                    return None;
+                match parse_raw_xmlss_checked(&raw, values_only) {
+                    XmlssRawParse::Sparse(sparse) => return Some(RichClipboard::Sparse(sparse)),
+                    XmlssRawParse::Block(block) => return Some(RichClipboard::Block(block)),
+                    XmlssRawParse::ExplicitEmptyTable => return None,
+                    XmlssRawParse::NoTable => {}
                 }
             }
         }
@@ -316,23 +445,123 @@ pub fn read_raw_xmlss() -> Option<Vec<u8>> {
     }
 }
 
-#[cfg(not(test))]
-unsafe fn read_html_table() -> Option<Result<OfficeBlock, HtmlLimitKind>> {
+/// Read raw `CF_UNICODETEXT` UTF-16 code units with an early `GlobalSize` cap check before
+/// copying or UTF-8 decoding gigantic clipboard text on the UI thread.
+pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRead> {
+    #[cfg(test)]
+    {
+        let _ = max_utf8_bytes;
+        None
+    }
+    #[cfg(not(test))]
+    unsafe {
+        const CF_UNICODETEXT: u32 = 13;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            return None;
+        }
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u8;
+        if ptr.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let size = GlobalSize(handle);
+        let max_utf16_bytes = max_utf8_bytes.saturating_mul(2);
+        let probe_bytes = size.min(max_utf16_bytes.saturating_add(4));
+        let slice = std::slice::from_raw_parts(ptr, probe_bytes);
+        let mut nul_units = None;
+        for (idx, chunk) in slice.chunks_exact(2).enumerate() {
+            if chunk[0] == 0 && chunk[1] == 0 {
+                nul_units = Some(idx);
+                break;
+            }
+        }
+        if let Some(units) = nul_units {
+            let mut out = Vec::with_capacity(units);
+            for chunk in slice[..units * 2].chunks_exact(2) {
+                out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            GlobalUnlock(handle);
+            CloseClipboard();
+            return (!out.is_empty()).then_some(RawTextRead::Utf16(out));
+        }
+        if size > max_utf16_bytes {
+            GlobalUnlock(handle);
+            CloseClipboard();
+            return Some(RawTextRead::TooLarge {
+                actual_bytes: size / 2,
+                limit_bytes: max_utf8_bytes,
+            });
+        }
+        let full = std::slice::from_raw_parts(ptr, size);
+        let mut out = Vec::with_capacity(size / 2);
+        for chunk in full.chunks_exact(2) {
+            let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if u == 0 {
+                break;
+            }
+            out.push(u);
+        }
+        GlobalUnlock(handle);
+        CloseClipboard();
+        (!out.is_empty()).then_some(RawTextRead::Utf16(out))
+    }
+}
+
+/// Read raw `"HTML Format"` fragment bytes with early `GlobalSize` / byte-limit rejection
+/// BEFORE copying or decoding >`MAX_HTML_INPUT_BYTES` payloads on the UI thread.
+pub fn read_raw_html_checked() -> Option<RawHtmlRead> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
     unsafe {
         let fmt = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
         if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 {
             return None;
         }
-        let raw = read_format(fmt)?;
-        let text = String::from_utf8_lossy(&raw);
-        let html = match (text.find("<!--StartFragment"), text.rfind("<!--EndFragment")) {
-            (Some(a), Some(b)) if b > a => &text[a..b],
-            _ => text.as_ref(),
-        };
-        match parse_html_checked(html) {
-            Ok(block) => (!block.is_empty()).then_some(Ok(block)),
-            Err(limit) => Some(Err(limit)),
-        }
+        read_html_format_checked(fmt, MAX_HTML_INPUT_BYTES)
+    }
+}
+
+/// Parse raw `"HTML Format"` bytes (complete CF_HTML or pre-sliced fragment), checking the
+/// byte ceiling before UTF-8 lossy conversion so oversized payloads are rejected without
+/// allocating a decoded `String`.
+pub fn parse_raw_html_checked(raw: &[u8]) -> Option<Result<OfficeBlock, HtmlLimitKind>> {
+    let nul_trimmed = match raw.iter().position(|&b| b == 0) {
+        Some(pos) => &raw[..pos],
+        None => raw,
+    };
+    let frag = extract_html_fragment_bytes(nul_trimmed);
+    if frag.len() > MAX_HTML_INPUT_BYTES {
+        return Some(Err(HtmlLimitKind::InputBytes {
+            actual: frag.len(),
+            limit: MAX_HTML_INPUT_BYTES,
+        }));
+    }
+    let text = match std::str::from_utf8(frag) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(frag),
+    };
+    match parse_html_checked(&text) {
+        Ok(block) => (!block.is_empty()).then_some(Ok(block)),
+        Err(limit) => Some(Err(limit)),
+    }
+}
+
+#[cfg(not(test))]
+unsafe fn read_html_table() -> Option<Result<OfficeBlock, HtmlLimitKind>> {
+    match read_raw_html_checked()? {
+        RawHtmlRead::TooLarge(limit) => Some(Err(limit)),
+        RawHtmlRead::Bytes(raw) => parse_raw_html_checked(&raw),
     }
 }
 
@@ -1103,12 +1332,9 @@ fn write_office_clipboard_native(xmlss: &str, html: &str, text: &str) -> bool {
         text_utf16.extend_from_slice(&u.to_le_bytes());
     }
     text_utf16.extend_from_slice(&[0, 0]);
-    let html_bytes = cf_html(html);
-    // WPS 看到 HTML 会优先走它并丢弃 x:fmla 公式，因此带公式选区省略 CF_HTML 让 Excel/WPS
-    // 走首位的 XML Spreadsheet 通路；但始终保留 CF_UNICODETEXT（排在 XMLSS 之后），
-    // 确保粘贴到微信/记事本/Word 等纯文本应用时仍能得到单元格显示值而非空白。
     let has_formula = xmlss.contains("ss:Formula=");
-    let include_html = !has_formula;
+    let include_html = !has_formula && !html.is_empty();
+    let html_bytes = if include_html { cf_html(html) } else { Vec::new() };
     let include_text = true;
 
     const CF_UNICODETEXT: u32 = 13;
@@ -1350,15 +1576,33 @@ pub fn build_xmlss_rows(
         })
     };
 
-    let has_col_style = (c1..=c2).any(|c| sh.col_styles.get(&c).copied().unwrap_or(0) != 0);
+    let mut col_style_map: HashMap<u32, u16> = HashMap::new();
+    for (&c, &sid) in &sh.col_styles {
+        if sid != 0 && c >= c1 && c <= c2 {
+            col_style_map.insert(c, sid);
+        }
+    }
+    let mut col_xml = String::new();
+    if !col_style_map.is_empty() {
+        let mut styled_cols: Vec<(u32, u16)> = col_style_map.iter().map(|(&c, &s)| (c, s)).collect();
+        styled_cols.sort_unstable_by_key(|&(c, _)| c);
+        for (c, sid) in styled_cols {
+            let sid_idx = style_idx_of(sid, &mut ids);
+            let _ = write!(
+                col_xml,
+                "<Column ss:Index=\"{}\" ss:StyleID=\"sc{sid_idx}\"/>",
+                c - c1 + 1
+            );
+        }
+    }
     let wide_cols = (c2 - c1) >= 64;
     let area = u64::from(r2.saturating_sub(r1) + 1) * u64::from(c2.saturating_sub(c1) + 1);
-    let mut sparse_row_cols: Option<HashMap<u32, Vec<u32>>> = if !has_col_style && wide_cols {
+    let mut sparse_row_cols: Option<HashMap<u32, Vec<u32>>> = if wide_cols {
         Some(HashMap::new())
     } else {
         None
     };
-    let sparse_active_rows: Option<BTreeSet<u32>> = if !has_col_style && (area > 8_192 || wide_cols) {
+    let sparse_active_rows: Option<BTreeSet<u32>> = if area > 8_192 || wide_cols {
         let mut set = BTreeSet::new();
         for (key, _) in sh.iter_rect_views(rect) {
             set.insert(key.row);
@@ -1367,7 +1611,9 @@ pub fn build_xmlss_rows(
             }
         }
         for (key, sid) in sh.styles.iter_rect(rect) {
-            if sid != 0 {
+            // Also retain explicit `sid == 0` overrides inside styled columns so clearing a column
+            // style on a specific cell round-trips as `Default`.
+            if sid != 0 || col_style_map.contains_key(&key.col) {
                 set.insert(key.row);
                 if let Some(rc) = sparse_row_cols.as_mut() {
                     rc.entry(key.row).or_default().push(key.col);
@@ -1422,6 +1668,8 @@ pub fn build_xmlss_rows(
                 return;
             }
             let view_opt = sh.get_view(r, c);
+            let col_sid = col_style_map.get(&c).copied().unwrap_or(0);
+            let explicit_sid = sh.explicit_style_of(r, c);
             let style = sh.style_of(r, c);
             let formula_opt = view_opt.as_ref().and_then(|v| v.formula());
             let val_cow = view_opt.as_ref().map(|v| v.value());
@@ -1429,7 +1677,11 @@ pub fn build_xmlss_rows(
             let has_value = val_cow
                 .as_deref()
                 .is_some_and(|v| !matches!(v, sheetcore::Value::Empty));
-            if !has_formula && !has_value && style == 0 && merge.is_none() {
+            // Blank cells that purely inherit their `<Column ss:StyleID="..."/>` default need no
+            // per-row `<Cell/>` emission; explicit overrides (including `Some(0)` clearing a
+            // styled column back to Default) and row styles are still emitted.
+            let inherits_col_only = style == col_sid && explicit_sid.is_none() && !has_row_style;
+            if !has_formula && !has_value && merge.is_none() && inherits_col_only {
                 return;
             }
             if !row_started {
@@ -1440,12 +1692,16 @@ pub fn build_xmlss_rows(
                 }
                 row_started = true;
             }
-            let sid_idx = style_idx_of(style, &mut ids);
             body.push_str("<Cell");
             if c != expected_col {
                 let _ = write!(body, " ss:Index=\"{}\"", c - c1 + 1);
             }
-            let _ = write!(body, " ss:StyleID=\"sc{sid_idx}\"");
+            if style == 0 && col_sid != 0 {
+                body.push_str(" ss:StyleID=\"Default\"");
+            } else {
+                let sid_idx = style_idx_of(style, &mut ids);
+                let _ = write!(body, " ss:StyleID=\"sc{sid_idx}\"");
+            }
             let mut span_cols = 1u32;
             if let Some((a, b, cc, dd)) = merge {
                 if dd > b {
@@ -1552,7 +1808,7 @@ pub fn build_xmlss_rows(
 
     let cols = c2 - c1 + 1;
     let rows = out_row_count;
-    let mut out = String::with_capacity(512 + style_xml.len() + body.len());
+    let mut out = String::with_capacity(512 + style_xml.len() + col_xml.len() + body.len());
     out.push_str(
         "<?xml version=\"1.0\"?>\n\
 <?mso-application progid=\"Excel.Sheet\"?>\n\
@@ -1570,6 +1826,7 @@ pub fn build_xmlss_rows(
         out,
         "\"><Table ss:ExpandedColumnCount=\"{cols}\" ss:ExpandedRowCount=\"{rows}\">"
     );
+    out.push_str(&col_xml);
     out.push_str(&body);
     out.push_str("</Table></Worksheet>\n</Workbook>");
     out
@@ -1697,5 +1954,144 @@ mod audit_regression_tests {
             }
         );
         assert!(parse_html(&oversized).is_empty());
+    }
+
+    #[test]
+    fn perf_4b_xmlss_col_styles_preserves_sparse_fast_path_and_roundtrips_overrides() {
+        let _env = crate::test_env::TestEnv::new("xmlss-col-styles-sparse");
+        let mut src_wb = sheetcore::Workbook::new_blank();
+        let yellow_bold = src_wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            fill: Some([255, 242, 204]),
+            ..Default::default()
+        });
+        let blue_italic = src_wb.styles.intern(sheetcore::style::CellStyle {
+            italic: true,
+            fill: Some([217, 225, 242]),
+            ..Default::default()
+        });
+        let italic_no_fill = src_wb.styles.intern(sheetcore::style::CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        {
+            let sh = &mut src_wb.sheets[0];
+            sh.set_col_style(1, yellow_bold);
+            sh.set_col_style(3, blue_italic);
+            sh.set(0, 1, sheetcore::Cell { value: sheetcore::Value::Text("Header".into()), formula: None });
+            // Explicit Default (style 0) override on both non-empty and blank cells inside styled col 1.
+            sh.set(25_000, 1, sheetcore::Cell { value: sheetcore::Value::Text("DefaultOverride".into()), formula: None });
+            sh.set_style(25_000, 1, 0);
+            sh.set_style(25_001, 1, 0);
+            // Explicit style with NO fill inside styled col 1.
+            sh.set(49_999, 1, sheetcore::Cell { value: sheetcore::Value::Number(42.0), formula: None });
+            sh.set_style(49_999, 1, italic_no_fill);
+            sh.set(10_000, 3, sheetcore::Cell { value: sheetcore::Value::Text("ColD".into()), formula: None });
+        }
+
+        let xml = selection_xmlss(&src_wb, 0, (0, 0, 49_999, 4));
+        assert!(xml.contains("<Column ss:Index=\"2\""), "must emit <Column> for styled col 1: {xml}");
+        assert!(xml.contains("<Column ss:Index=\"4\""), "must emit <Column> for styled col 3: {xml}");
+        let row_tags = xml.matches("<Row").count();
+        assert!(
+            row_tags <= 10,
+            "sparse fast path must remain active with col_styles; got {row_tags} <Row> tags (len={})",
+            xml.len()
+        );
+        assert!(xml.len() < 16_384, "sparse XMLSS must stay compact, len={}", xml.len());
+
+        let sparse = sheetcore::clipboard_xmlss::parse_sparse(&xml).expect("parse sparse XMLSS");
+        assert_eq!(sparse.rows, 50_000);
+        assert_eq!(sparse.cols, 5);
+        assert_eq!(sparse.col_styles.len(), 2);
+        assert!(sparse.cells.len() <= 10, "sparse cells len={}", sparse.cells.len());
+
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.sel = (1, 1); // B2
+        app.sel_end = app.sel;
+        assert!(app.paste_sparse_xmlss(&sparse), "status={}", app.status);
+
+        {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.value(1, 2), sheetcore::Value::Text("Header".into()));
+            let st_header = app.wb.styles.get(sh.style_of(1, 2));
+            assert!(st_header.bold && st_header.fill == Some([255, 242, 204]));
+
+            // Empty middle row inside pasted rect inherits <Column> style.
+            let st_mid = app.wb.styles.get(sh.style_of(12_345, 2));
+            assert!(st_mid.bold && st_mid.fill == Some([255, 242, 204]));
+
+            // Explicit Default overrides must clear fill/bold on both text and blank cells.
+            assert_eq!(sh.value(25_001, 2), sheetcore::Value::Text("DefaultOverride".into()));
+            let st_def_txt = app.wb.styles.get(sh.style_of(25_001, 2));
+            assert!(!st_def_txt.bold && st_def_txt.fill.is_none());
+            let st_def_blank = app.wb.styles.get(sh.style_of(25_002, 2));
+            assert!(!st_def_blank.bold && st_def_blank.fill.is_none());
+
+            // Explicit italic-no-fill override must NOT inherit col 1's yellow fill.
+            assert_eq!(sh.value(50_000, 2), sheetcore::Value::Number(42.0));
+            let st_italic = app.wb.styles.get(sh.style_of(50_000, 2));
+            assert!(st_italic.italic && !st_italic.bold && st_italic.fill.is_none());
+
+            // Unstyled col and rows outside pasted rect stay unstyled.
+            assert_eq!(sh.style_of(12_345, 1), 0);
+            assert_eq!(sh.style_of(50_001, 2), 0);
+
+            // Second styled column propagates cleanly.
+            assert_eq!(sh.value(10_001, 4), sheetcore::Value::Text("ColD".into()));
+            let st_col4 = app.wb.styles.get(sh.style_of(20_000, 4));
+            assert!(st_col4.italic && st_col4.fill == Some([217, 225, 242]));
+        }
+
+        // Undo restores all cells & styles cleanly.
+        app.do_undo(false);
+        assert!(app.wb.sheet(0).get(1, 2).is_none());
+        assert_eq!(app.wb.sheet(0).style_of(12_345, 2), 0);
+        assert_eq!(app.wb.sheet(0).style_of(20_000, 4), 0);
+
+        // Full-column XMLSS with col_styles pastes directly into target col_styles and undoes cleanly.
+        let full_xml = sparse_column_xmlss(&src_wb, 0, (0, 0, 1_048_575, 2)).expect("full col xmlss");
+        let full_sparse = sheetcore::clipboard_xmlss::parse_sparse(&full_xml).expect("parse full col");
+        assert!(full_sparse.full_columns);
+        app.sel = (0, 5); // F1
+        app.sel_end = app.sel;
+        assert!(app.paste_sparse_xmlss(&full_sparse), "status={}", app.status);
+        {
+            let sh = app.wb.sheet(0);
+            let st_deep = app.wb.styles.get(sh.style_of(900_000, 6));
+            assert!(st_deep.bold && st_deep.fill == Some([255, 242, 204]));
+            let st_override = app.wb.styles.get(sh.style_of(25_000, 6));
+            assert!(!st_override.bold && st_override.fill.is_none());
+        }
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).style_of(900_000, 6), 0);
+    }
+
+    #[test]
+    fn perf_4c_parse_raw_html_checked_rejects_oversized_bytes_before_utf8_decode() {
+        let prefix = b"Version:0.9\r\n<!--StartFragment--><table><tr><td>";
+        let suffix = b"</td></tr></table><!--EndFragment-->";
+        let payload_len = MAX_HTML_INPUT_BYTES + 128;
+        let mut raw = Vec::with_capacity(prefix.len() + payload_len + suffix.len());
+        raw.extend_from_slice(prefix);
+        // Invalid UTF-8 bytes verify we reject BEFORE String::from_utf8_lossy runs.
+        raw.resize(prefix.len() + payload_len, 0xFF);
+        raw.extend_from_slice(suffix);
+
+        let t0 = std::time::Instant::now();
+        let res = parse_raw_html_checked(&raw);
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(
+                res,
+                Some(Err(HtmlLimitKind::InputBytes { limit, .. })) if limit == MAX_HTML_INPUT_BYTES
+            ),
+            "expected InputBytes rejection, got {res:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "early byte rejection should avoid decoding >32 MiB invalid UTF-8, took {elapsed:?}"
+        );
     }
 }

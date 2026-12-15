@@ -4834,6 +4834,82 @@ impl Workbook {
         }
     }
 
+    /// Apply pre-resolved XMLSS `<Column ss:StyleID="..."/>` styles to `sheet_idx`:
+    /// for full-column pastes, clears optional cell contents + explicit overrides and replaces
+    /// `col_styles` in batch (materializing differing `row_styles` intersections); for partial
+    /// ranges, writes `set_style_rect` across each visible row run.
+    pub fn apply_xmlss_col_styles(
+        &mut self,
+        sheet_idx: usize,
+        c0: u32,
+        cols: u32,
+        full_columns: bool,
+        clear_cells_rect: Option<(u32, u32, u32, u32)>,
+        runs: &[(u32, u32)],
+        col_styles: &[(u32, u16)],
+    ) {
+        if cols == 0 {
+            return;
+        }
+        let end_c = c0 + cols - 1;
+        let target = &mut self.sheets[sheet_idx];
+        if full_columns {
+            if let Some((r1, cr1, r2, cr2)) = clear_cells_rect {
+                target.clear_cells_rect(r1, cr1, r2, cr2);
+            }
+            let removed = target.styles.remove_rect_recording(
+                0,
+                c0,
+                crate::sync::MAX_ROWS - 1,
+                end_c,
+                &mut target.style_edits,
+            );
+            let mut defaults = vec![0u16; cols as usize];
+            for &(rel_c, sid) in col_styles {
+                if let Some(slot) = defaults.get_mut(rel_c as usize) {
+                    *slot = sid;
+                }
+            }
+            target.set_col_styles_batch(
+                (c0..=end_c).zip(defaults.iter().copied()),
+                defaults.len(),
+            );
+            if !target.row_styles.is_empty() {
+                let row_fixes: Vec<(u32, u32, u16)> = target
+                    .row_styles
+                    .iter()
+                    .flat_map(|(&row, &old)| {
+                        defaults
+                            .iter()
+                            .enumerate()
+                            .filter(move |&(_, &id)| id != old)
+                            .map(move |(rel_c, &id)| (row, c0 + rel_c as u32, id))
+                    })
+                    .collect();
+                for (row, col, id) in row_fixes {
+                    target.set_style(row, col, id);
+                }
+            }
+            if removed != 0 {
+                target.display_style_revision = next_sheet_identity();
+                if !target.loading {
+                    target.edited = true;
+                    target.styles_dirty = true;
+                }
+            }
+            return;
+        }
+        for &(rel_c, col_sid) in col_styles {
+            if rel_c >= cols || col_sid == 0 {
+                continue;
+            }
+            let cc = c0 + rel_c;
+            for &(r1, r2) in runs {
+                target.set_style_rect(r1, cc, r2, cc, col_sid);
+            }
+        }
+    }
+
     /// Swap a sheet's `col_styles` map in place (used to preserve pre-update column styles
     /// while materializing protected row-column intersections).
     pub fn swap_sheet_col_styles(
