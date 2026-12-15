@@ -13778,6 +13778,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 home_query: &mut self.app.home_query,
                 recent_entries,
                 home_thumbs: &mut self.app.home_thumbs,
+                thumb_worker: self.app.recent_metadata.thumbnail_worker_mut(),
             };
             home_page::show_home_page(ui, &mut hctx)
         };
@@ -16602,12 +16603,32 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 /// 挂载 Windows 原生屏幕 UI 字体：
-/// - 轻量西文字体（Segoe UI Regular/Semibold/Bold）首帧同步映射挂载；
-/// - 体积较大的中文字体（`msyh.ttc` / `msyhbd.ttc`，约 39.5 MB）采用 `MapViewOfFile` 零拷贝映射，
-///   常规启动先用轻量 `segoeui` + 内嵌 `noto-sans` 完成首帧，后台线程映射并校验后在下一帧合并切换；
+/// - 轻量西文字体（Segoe UI Regular/Semibold/Bold/Symbol）首帧同步映射挂载；
+/// - 体积较大的中文字体与系统衬线字体（`msyh.ttc` / `msyhbd.ttc` / `simsun.ttc` / `georgia*.ttf`，约 53 MiB）
+///   采用 `MapViewOfFile` 零拷贝映射；常规启动先用轻量 `segoeui` + 内嵌 `noto-sans` 完成首帧，
+///   由后台字体线程映射、校验并预热 `ab_glyph`/DirectWrite 后唤醒下一帧通过 `update_definitions_in_place` 无损切换；
 ///   无头截图/转储（`SC_DUMP`/`SC_SHOT`）仍同步等待，保持截图一致性。
 /// 挂在 `install_fonts` 而非 `font_defs()` 内，使 `font_defs()` 的内嵌字族契约单测保持稳定。
+fn should_load_ui_cjk_sync() -> bool {
+    debug_flags::dump() || debug_flags::shot()
+}
+
 fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Context) {
+    let cjk = if let Some(ready) = system_fonts::ui_cjk_cached() {
+        Some(ready)
+    } else if should_load_ui_cjk_sync() {
+        Some(system_fonts::load_ui_cjk_sync())
+    } else {
+        system_fonts::request_ui_cjk_async(ctx);
+        None
+    };
+    install_ui_system_fonts_with_cjk(fonts, cjk);
+}
+
+fn install_ui_system_fonts_with_cjk(
+    fonts: &mut egui::FontDefinitions,
+    cjk: Option<&'static system_fonts::UiCjkFonts>,
+) {
     use std::sync::{Arc, OnceLock};
     struct UiLatinFonts {
         segoe: Option<Arc<egui::FontData>>,
@@ -16636,8 +16657,6 @@ fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Contex
             segoe_sym: load_ttf("seguisym.ttf", 0),
         }
     });
-    let _ = ctx;
-    let cjk = Some(system_fonts::load_ui_cjk_sync());
 
     let mut prop_head = Vec::new();
     if let Some(f) = &latin.segoe {

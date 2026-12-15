@@ -12,6 +12,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
 
 use crate::collab_session::TabCollabBadge;
 use crate::i18n::pick;
+use crate::recent;
 use crate::ui_icons::{self, Icon};
 use crate::{HomeRecentEntry, paint_fitted_label, templates, theme, ui_kit, update};
 
@@ -47,6 +48,7 @@ pub(crate) struct HomePageCtx<'a> {
     pub(crate) home_query: &'a mut String,
     pub(crate) recent_entries: &'a [HomeRecentEntry],
     pub(crate) home_thumbs: &'a mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    pub(crate) thumb_worker: &'a mut recent::ThumbnailWorker,
 }
 
 pub(crate) fn home_rail_width(window_width: f32) -> f32 {
@@ -83,6 +85,11 @@ fn draw_home_page(
     rect: Rect,
     ctx: &mut HomePageCtx<'_>,
 ) -> Vec<HomePageAction> {
+    ctx.thumb_worker.poll_uploads(
+        ui.ctx(),
+        ctx.home_thumbs,
+        recent::THUMB_UPLOAD_BUDGET_PER_FRAME,
+    );
     let p = ui.painter().clone();
     let pal = theme::palette();
     let mica_active = crate::wps_chrome::title_bar_mica_active_opt(ui.ctx())
@@ -632,7 +639,7 @@ fn draw_home_files(
     } else {
         // 按原顺序展示两个分组，即使后台元信息尚未返回也不会改变同组文件次序。
         rows.sort_by_key(|row| !row.pinned);
-        let next = recent_list(ui, list, pal, &rows, ctx.home_thumbs);
+        let next = recent_list(ui, list, pal, &rows, ctx.home_thumbs, ctx.thumb_worker);
         action = action.or(next);
     }
     action
@@ -872,6 +879,7 @@ fn recent_list(
     pal: theme::ThemePalette,
     entries: &[&HomeRecentEntry],
     thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    thumb_worker: &mut recent::ThumbnailWorker,
 ) -> Option<HomePageAction> {
     let p = ui.painter_at(rect);
     let mut action = None;
@@ -945,7 +953,17 @@ fn recent_list(
                     Stroke::new(1.0_f32, pal.hover),
                 );
             }
-            action = action.take().or(recent_row(ui, row, pal, ent, thumbs, location_x, show_size, show_time));
+            action = action.take().or(recent_row(
+                ui,
+                row,
+                pal,
+                ent,
+                thumbs,
+                thumb_worker,
+                location_x,
+                show_size,
+                show_time,
+            ));
         }
     });
     action
@@ -957,6 +975,7 @@ fn recent_row(
     pal: theme::ThemePalette,
     ent: &HomeRecentEntry,
     thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    thumb_worker: &mut recent::ThumbnailWorker,
     location_x: Option<f32>,
     show_size: bool,
     show_time: bool,
@@ -979,7 +998,7 @@ fn recent_row(
         );
     }
     let box_r = Rect::from_center_size(row.left_center() + Vec2::new(30.0, 0.0), Vec2::splat(34.0));
-    paint_recent_thumbnail(&bp, box_r, pal, ent, thumbs);
+    paint_recent_thumbnail(&bp, box_r, pal, ent, thumbs, thumb_worker);
     let name_x = box_r.right() + 11.0;
     let end_x = row.right()
         - if show_size {
@@ -1074,23 +1093,12 @@ fn paint_recent_thumbnail(
     pal: theme::ThemePalette,
     ent: &HomeRecentEntry,
     thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    thumb_worker: &mut recent::ThumbnailWorker,
 ) {
     let path = &ent.path;
-    // 元信息尚未返回时不能按本地文件探测，离线网络盘可能阻塞绘制。
+    // 元信息尚未返回或属于共享盘时不触发探测；其余可见条目仅投递后台线程解码，绝不在 UI 绘制阶段同步触盘。
     if ent.size_txt != "—" && ent.size_txt != "共享盘" && !thumbs.contains_key(path) {
-        let thumb = sheetcore::xlsx::read_part(path, "docProps/thumbnail.jpeg")
-            .and_then(|b| image::load_from_memory(&b).ok())
-            .map(|img| {
-                let img = img.thumbnail(160, 120).to_rgba8();
-                let size = [img.width() as usize, img.height() as usize];
-                let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                bp.ctx().load_texture(
-                    format!("home-thumb:{}", path.display()),
-                    color,
-                    egui::TextureOptions::LINEAR,
-                )
-            });
-        thumbs.insert(path.clone(), thumb);
+        thumb_worker.request(bp.ctx(), path, thumbs);
     }
     if let Some(Some(tex)) = thumbs.get(path) {
         let [w, h] = tex.size();
@@ -1618,6 +1626,7 @@ mod tests {
         sessions: Vec<HomeSession>,
         drafts: usize,
         thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+        thumb_worker: recent::ThumbnailWorker,
     }
 
     impl HomeProbe {
@@ -1634,6 +1643,7 @@ mod tests {
                 sessions: Vec::new(),
                 drafts: 0,
                 thumbs: HashMap::new(),
+                thumb_worker: recent::ThumbnailWorker::default(),
             }
         }
 
@@ -1657,6 +1667,7 @@ mod tests {
                             home_query: &mut self.query,
                             recent_entries: &self.entries,
                             home_thumbs: &mut self.thumbs,
+                            thumb_worker: &mut self.thumb_worker,
                         },
                     );
                 });
@@ -1825,6 +1836,7 @@ mod tests {
         let egui_ctx = egui::Context::default();
         let mut query = String::new();
         let mut thumbs = HashMap::new();
+        let mut thumb_worker = recent::ThumbnailWorker::default();
         let mut emitted = Vec::new();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0))),
@@ -1847,6 +1859,7 @@ mod tests {
                     home_query: &mut query,
                     recent_entries: &[],
                     home_thumbs: &mut thumbs,
+                    thumb_worker: &mut thumb_worker,
                 };
                 emitted = show_home_page(ui, &mut hctx);
             });
@@ -1868,6 +1881,7 @@ mod tests {
         let egui_ctx = egui::Context::default();
         let mut query = String::new();
         let mut thumbs = HashMap::new();
+        let mut thumb_worker = recent::ThumbnailWorker::default();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0))),
             ..Default::default()
@@ -1882,6 +1896,7 @@ mod tests {
                     home_query: &mut query,
                     recent_entries: &[],
                     home_thumbs: &mut thumbs,
+                    thumb_worker: &mut thumb_worker,
                 };
                 let _ = show_home_page(ui, &mut hctx);
             });
@@ -1915,6 +1930,7 @@ mod tests {
         let egui_ctx = egui::Context::default();
         let mut query = String::new();
         let mut thumbs = HashMap::new();
+        let mut thumb_worker = recent::ThumbnailWorker::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
         // Left rail row geometry under Frame::NONE: rail_w = 224, rows at y = 14, 56, 98 (h = 38).
         let ai_row = Rect::from_min_size(egui::pos2(12.0, 56.0), Vec2::new(200.0, 38.0));
@@ -1941,6 +1957,7 @@ mod tests {
                             home_query: &mut query,
                             recent_entries: &[],
                             home_thumbs: &mut thumbs,
+                            thumb_worker: &mut thumb_worker,
                         };
                         let _ = show_home_page(ui, &mut hctx);
                     });
@@ -2022,12 +2039,13 @@ mod tests {
         egui_ctx.enable_accesskit();
         let mut query = String::new();
         let mut thumbs = HashMap::new();
+        let mut thumb_worker = recent::ThumbnailWorker::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
 
-        let run_home = |events: Vec<egui::Event>,
-                        modal_blocking: bool,
-                        query: &mut String,
-                        thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>| {
+        let mut run_home = |events: Vec<egui::Event>,
+                            modal_blocking: bool,
+                            query: &mut String,
+                            thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>| {
             let mut emitted = Vec::new();
             let out = egui_ctx.run(
                 egui::RawInput {
@@ -2047,6 +2065,7 @@ mod tests {
                                 home_query: query,
                                 recent_entries: &[],
                                 home_thumbs: thumbs,
+                                thumb_worker: &mut thumb_worker,
                             };
                             emitted = show_home_page(ui, &mut hctx);
                         });
@@ -2223,6 +2242,7 @@ mod tests {
             let egui_ctx = egui::Context::default();
             let mut query = String::new();
             let mut thumbs = HashMap::new();
+            let mut thumb_worker = recent::ThumbnailWorker::default();
             let out = egui_ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -2240,6 +2260,7 @@ mod tests {
                                 home_query: &mut query,
                                 recent_entries: &[],
                                 home_thumbs: &mut thumbs,
+                                thumb_worker: &mut thumb_worker,
                             };
                             let _ = show_home_page(ui, &mut hctx);
                         });
@@ -2275,6 +2296,7 @@ mod tests {
         egui_ctx.enable_accesskit();
         let mut query = String::new();
         let mut thumbs = HashMap::new();
+        let mut thumb_worker = recent::ThumbnailWorker::default();
 
         let click = |pos| {
             vec![
@@ -2294,7 +2316,7 @@ mod tests {
             ]
         };
 
-        let run_frame = |size: Vec2, events: Vec<egui::Event>, query: &mut String, thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>| {
+        let mut run_frame = |size: Vec2, events: Vec<egui::Event>, query: &mut String, thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>| {
             let mut acts = Vec::new();
             let out = egui_ctx.run(
                 egui::RawInput {
@@ -2314,6 +2336,7 @@ mod tests {
                                 home_query: query,
                                 recent_entries: &[],
                                 home_thumbs: thumbs,
+                                thumb_worker: &mut thumb_worker,
                             };
                             acts = show_home_page(ui, &mut hctx);
                         });
@@ -2357,5 +2380,63 @@ mod tests {
             acts.iter().any(|a| matches!(a, HomePageAction::CreateFromTemplate(3))),
             "clicking 月度收支预算表 must emit CreateFromTemplate(3)"
         );
+    }
+
+    #[test]
+    fn home_page_recent_thumbnails_load_asynchronously_without_blocking_ui() {
+        let env = crate::test_env::TestEnv::new("home-page-async-thumbs");
+        let xlsx_path = env.path("quarterly.xlsx");
+        recent::write_synthetic_xlsx_with_thumbnail(&xlsx_path);
+        let csv_path = env.path("raw.csv");
+        std::fs::write(&csv_path, b"a,b\n1,2\n").unwrap();
+        let net_path = PathBuf::from(r"\\nas-offline\finance\share.xlsx");
+
+        let mut probe = HomeProbe::new(1024.0, 640.0, 1.0);
+        for (path, name, size_txt) in [
+            (xlsx_path.clone(), "quarterly.xlsx", "16.0 KB"),
+            (csv_path.clone(), "raw.csv", "0.2 KB"),
+            (net_path.clone(), "share.xlsx", "共享盘"),
+        ] {
+            probe.entries.push(HomeRecentEntry {
+                lower_haystack: path.to_string_lossy().to_lowercase(),
+                path,
+                name: name.into(),
+                short_dir: "docs".into(),
+                pinned: false,
+                size_txt: size_txt.into(),
+                mtime_txt: "1 分钟前".into(),
+            });
+        }
+
+        // 首帧绘制：.csv 立即标记 None，共享盘跳过，.xlsx 仅异步投递，绝不在首帧同步解码上传纹理。
+        let _ = probe.frame(Vec::new());
+        assert_eq!(probe.thumbs.get(&csv_path).map(|v| v.is_none()), Some(true));
+        assert!(
+            !probe.thumbs.contains_key(&net_path),
+            "共享盘条目不得触发缩略图解码"
+        );
+        assert!(
+            !probe.thumbs.contains_key(&xlsx_path),
+            "首帧绘制不得同步解压 .xlsx 缩略图，必须交由后台线程异步完成"
+        );
+        assert!(probe.thumb_worker.has_worker_thread());
+
+        // 轮询后续帧直至后台线程解码完毕并经预算上传至 TextureHandle。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !probe
+            .thumbs
+            .get(&xlsx_path)
+            .is_some_and(|v| v.is_some())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let _ = probe.frame(Vec::new());
+        }
+        let tex = probe
+            .thumbs
+            .get(&xlsx_path)
+            .and_then(|v| v.as_ref())
+            .expect("后台解码完成后首页应显示 160x120 缩略图纹理");
+        assert_eq!(tex.size(), [160, 120]);
     }
 }
