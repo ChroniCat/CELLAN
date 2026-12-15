@@ -388,8 +388,8 @@ impl DocCalcState {
 /// and still blocking on any subsequent local-only edit.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SharedStructuralMetadata {
-    pub(crate) row_styles: Option<sheetcore::CellMetadata<u32, u16>>,
-    pub(crate) col_styles: Option<sheetcore::CellMetadata<u32, u16>>,
+    pub(crate) row_styles: Option<sheetcore::AxisStyles>,
+    pub(crate) col_styles: Option<sheetcore::AxisStyles>,
     pub(crate) freeze: Option<Option<(u32, u32)>>,
     pub(crate) page: Option<sheetcore::page::PageSetup>,
     pub(crate) ignored_errors: Option<sheetcore::CellSet<(u32, u32)>>,

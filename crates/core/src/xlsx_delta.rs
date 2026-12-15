@@ -31,8 +31,8 @@ pub(crate) struct SourceCells {
     style_map: Option<Arc<StyleMap>>,
     notes: Option<NoteSource>,
     pub(super) styles: CellStyles,
-    pub(super) row_styles: crate::model::CellMetadata<u32,u16>,
-    pub(super) col_styles: crate::model::CellMetadata<u32,u16>,
+    pub(super) row_styles: crate::model::AxisStyles,
+    pub(super) col_styles: crate::model::AxisStyles,
     pub(super) rich: crate::model::CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>,
     pub(super) arrays: Arc<Vec<(CellRef, Rect)>>,
     pub(super) spill_shapes: crate::model::CellMetadata<CellRef, (u32, u32)>,
@@ -1264,9 +1264,9 @@ fn coordinates(
     let axis_styles_direct_for_bulk = (sheet.row_styles.is_empty() && sheet.col_styles.is_empty())
         || sheet
             .row_styles
-            .values()
-            .chain(sheet.col_styles.values())
-            .all(|&sid| source.existing_xf(sid, styles).is_some());
+            .span_style_ids()
+            .chain(sheet.col_styles.span_style_ids())
+            .all(|sid| source.existing_xf(sid, styles).is_some());
     let can_bulk_fast = source.clean_shell.is_some()
         && !editable_dynamic
         && sheet.len() >= 32_768
@@ -3543,9 +3543,9 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         };
         let axis_styles_direct = sheet
             .row_styles
-            .values()
-            .chain(sheet.col_styles.values())
-            .all(|&sid| direct_xf.get(usize::from(sid)).copied().flatten().is_some());
+            .span_style_ids()
+            .chain(sheet.col_styles.span_style_ids())
+            .all(|sid| direct_xf.get(usize::from(sid)).copied().flatten().is_some());
         let can_orig_xf = source.non_canonical_xfs.is_some()
             && axis_styles_direct
             && all_style_edits_covered
@@ -3591,7 +3591,11 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
                 use_orig_xf_ctx = true;
             } else {
                 // Only decline if THIS sheet actually references an ambiguous/unmapped style ID.
-                for &sid in sheet.row_styles.values().chain(sheet.col_styles.values()) {
+                for sid in sheet
+                    .row_styles
+                    .span_style_ids()
+                    .chain(sheet.col_styles.span_style_ids())
+                {
                     if direct_xf.get(usize::from(sid)).copied().flatten().is_none() {
                         return Ok(None);
                     }

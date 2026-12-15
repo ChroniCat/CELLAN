@@ -5376,12 +5376,25 @@ impl BaselineBook {
                 let sh = &mut self.sheets[si];
                 sh.remap_cell_axis_no_journal(true, min_row_at, map_row);
                 if !sh.row_styles.is_empty() {
-                    let moved: Vec<_> = sh
-                        .row_styles
-                        .extract_if(|&r, _| r >= min_row_at)
-                        .filter_map(|(r, id)| map_row(r).map(|nr| (nr, id)))
-                        .collect();
-                    sh.row_styles.extend(moved);
+                    use crate::structural::Structural as S;
+                    for op in &row_ops {
+                        match op {
+                            BatchSheetOp::Structural(S::InsertRows { at, n }) => {
+                                sh.row_styles.shift_axis_bounded(*at, *n, false, MAX_ROWS);
+                            }
+                            BatchSheetOp::Structural(S::DeleteRows { at, n }) => {
+                                sh.row_styles.shift_axis_bounded(*at, *n, true, MAX_ROWS);
+                            }
+                            BatchSheetOp::DeleteRowIntervals(d) => {
+                                sh.row_styles
+                                    .shift_delete_intervals_bounded(&d.intervals, MAX_ROWS);
+                            }
+                            BatchSheetOp::InsertRowRuns(ins) => {
+                                sh.row_styles.remap_insertions(|r| ins.fwd_row(r));
+                            }
+                            BatchSheetOp::Structural(S::InsertCols { .. } | S::DeleteCols { .. }) => {}
+                        }
+                    }
                 }
             }
 
@@ -5402,12 +5415,18 @@ impl BaselineBook {
                 let sh = &mut self.sheets[si];
                 sh.remap_cell_axis_no_journal(false, min_col_at, map_col);
                 if !sh.col_styles.is_empty() {
-                    let moved: Vec<_> = sh
-                        .col_styles
-                        .extract_if(|&c, _| c >= min_col_at)
-                        .filter_map(|(c, id)| map_col(c).map(|nc| (nc, id)))
-                        .collect();
-                    sh.col_styles.extend(moved);
+                    use crate::structural::Structural as S;
+                    for op in &col_ops {
+                        match op {
+                            BatchSheetOp::Structural(S::InsertCols { at, n }) => {
+                                sh.col_styles.shift_axis_bounded(*at, *n, false, MAX_COLS);
+                            }
+                            BatchSheetOp::Structural(S::DeleteCols { at, n }) => {
+                                sh.col_styles.shift_axis_bounded(*at, *n, true, MAX_COLS);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         }

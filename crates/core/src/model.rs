@@ -16,6 +16,7 @@ impl CellRef {
 }
 
 pub use crate::cell_text::CellText;
+pub use crate::layout::{AxisStyles, StyleSpan};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Value {
@@ -488,6 +489,8 @@ impl<K: Eq + std::hash::Hash, V> FromIterator<(K, V)> for CellMetadata<K, V> {
 }
 
 impl<K, V> CellMetadata<K, V> {
+    pub fn new() -> Self { Self::default() }
+
     pub fn ptr_eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
@@ -498,6 +501,50 @@ impl<K, V> CellMetadata<K, V> {
         } else if !self.0.is_empty() {
             self.0 = Default::default();
         }
+    }
+
+    #[inline]
+    pub fn remove_if_present(&mut self, key: &K) -> Option<V>
+    where
+        K: Eq + std::hash::Hash + Clone,
+        V: Clone,
+    {
+        if self.0.is_empty() || !self.0.contains_key(key) {
+            return None;
+        }
+        std::sync::Arc::make_mut(&mut self.0).remove(key)
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, const N: usize> From<[(K, V); N]> for CellMetadata<K, V> {
+    fn from(entries: [(K, V); N]) -> Self {
+        Self(std::sync::Arc::new(HashMap::from(entries)))
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> Extend<(K, V)> for CellMetadata<K, V> {
+    fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
+        let mut iter = iter.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        std::sync::Arc::make_mut(&mut self.0).extend(iter);
+    }
+}
+
+impl<K: Eq + std::hash::Hash + serde::Serialize, V: serde::Serialize> serde::Serialize
+    for CellMetadata<K, V>
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de, K: Eq + std::hash::Hash + serde::Deserialize<'de>, V: serde::Deserialize<'de>>
+    serde::Deserialize<'de> for CellMetadata<K, V>
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        HashMap::<K, V>::deserialize(deserializer).map(Self::from)
     }
 }
 
@@ -1041,6 +1088,12 @@ impl<'a, K, V> IntoIterator for &'a CellMetadata<K, V> {
     fn into_iter(self) -> Self::IntoIter { self.0.iter() }
 }
 
+impl<'a, K: Clone, V: Clone> IntoIterator for &'a mut CellMetadata<K, V> {
+    type Item = (&'a K, &'a mut V);
+    type IntoIter = std::collections::hash_map::IterMut<'a, K, V>;
+    fn into_iter(self) -> Self::IntoIter { std::sync::Arc::make_mut(&mut self.0).iter_mut() }
+}
+
 pub(crate) struct RemappedRows {
     cells: Store,
     styles: CellStyles,
@@ -1122,10 +1175,10 @@ pub struct Sheet {
     pub rows: crate::layout::Axis,
     /// 有样式的单元格 → 样式表索引（只存有样式的格子，稀疏）
     pub styles: crate::store::CellStyles,
-    /// 整列默认样式（列号 -> 样式表索引，稀疏）
-    pub col_styles: CellMetadata<u32, u16>,
-    /// 整行默认样式（行号 -> 样式表索引，稀疏）
-    pub row_styles: CellMetadata<u32, u16>,
+    /// 整列默认样式（列区间 -> 样式表索引，CoW 区间压缩）
+    pub col_styles: AxisStyles,
+    /// 整行默认样式（行区间 -> 样式表索引，CoW 区间压缩）
+    pub row_styles: AxisStyles,
     /// 用户改过样式的格子（保存时只需要回写这些，不必重写整表样式）
     pub style_edits: CellJournal,
     /// 整列样式被改过
@@ -1147,7 +1200,7 @@ pub struct Sheet {
     /// 批注被改过
     pub notes_dirty: bool,
     /// Excel 365 原生线程批注（支持多轮回复与已解决状态，保存时写入 `xl/threadedComments/` + `xl/persons/`）
-    pub threads: std::collections::HashMap<CellRef, crate::notes::ThreadedComment>,
+    pub threads: CellMetadata<CellRef, crate::notes::ThreadedComment>,
     /// 线程批注被改过
     pub threads_dirty: bool,
     /// 冻结窗格：(冻结行数, 冻结列数)
@@ -1179,9 +1232,9 @@ pub struct Sheet {
     pub outline_symbols: bool,
     /// 分级设置被改过
     pub outline_pr_dirty: bool,
-    /// 分级显示（组合）级别：行/列 → 1..=7；不在表里表示不在任何分级里
-    pub row_levels: std::collections::HashMap<u32, u8>,
-    pub col_levels: std::collections::HashMap<u32, u8>,
+    /// 分级显示（组合）级别：行/列 → 1..=7；不在表里表示不在任何分级里（CoW 共享）
+    pub row_levels: CellMetadata<u32, u8>,
+    pub col_levels: CellMetadata<u32, u8>,
     /// 筛选状态被改过
     pub filter_dirty: bool,
     /// 页面设置
@@ -1358,7 +1411,7 @@ impl Sheet {
             dv_dirty: false,
             notes: Default::default(),
             notes_dirty: false,
-            threads: std::collections::HashMap::new(),
+            threads: Default::default(),
             threads_dirty: false,
             freeze: None,
             freeze_dirty: false,
@@ -1376,8 +1429,8 @@ impl Sheet {
             outline_summary_right: true,
             outline_symbols: true,
             outline_pr_dirty: false,
-            row_levels: std::collections::HashMap::new(),
-            col_levels: std::collections::HashMap::new(),
+            row_levels: Default::default(),
+            col_levels: Default::default(),
             filter_dirty: false,
             page: crate::page::PageSetup::default(),
             page_dirty: false,
@@ -2098,17 +2151,77 @@ impl Sheet {
     pub fn same_display_styles_in(&self, prior: &Self, rects: &[(u32,u32,u32,u32)],
         current_styles: &crate::style::StyleTable, prior_styles: &crate::style::StyleTable) -> bool {
         let equal = |a, b| current_styles.get(a).format == prior_styles.get(b).format;
-        let rows = self.row_styles.keys().chain(prior.row_styles.keys())
-            .filter(|&&r| rects.is_empty() || rects.iter().any(|&(r1,_,r2,_)| r1 <= r && r <= r2));
-        let cols = self.col_styles.keys().chain(prior.col_styles.keys())
-            .filter(|&&c| rects.is_empty() || rects.iter().any(|&(_,c1,_,c2)| c1 <= c && c <= c2));
-        let same_override = |a: Option<&u16>, b: Option<&u16>| match (a,b) {
-            (Some(&a),Some(&b)) => equal(a,b),
-            (None,None) => true,
-            _ => false, // An added row override may mask a column's format.
+        let same_axis = |a: &AxisStyles, b: &AxisStyles, overlaps: &dyn Fn(u32, u32) -> bool| -> bool {
+            if a.ptr_eq(b) {
+                return a
+                    .spans()
+                    .iter()
+                    .all(|s| !overlaps(s.start, s.end) || equal(s.style_id, s.style_id));
+            }
+            let (sa_slice, sb_slice) = (a.spans(), b.spans());
+            let (mut i, mut j) = (0usize, 0usize);
+            let mut ca = sa_slice.first().copied();
+            let mut cb = sb_slice.first().copied();
+            while ca.is_some() || cb.is_some() {
+                match (ca, cb) {
+                    (Some(sa), None) => {
+                        if overlaps(sa.start, sa.end) { return false; }
+                        i += 1;
+                        ca = sa_slice.get(i).copied();
+                    }
+                    (None, Some(sb)) => {
+                        if overlaps(sb.start, sb.end) { return false; }
+                        j += 1;
+                        cb = sb_slice.get(j).copied();
+                    }
+                    (Some(sa), Some(sb)) => {
+                        if sa.end < sb.start {
+                            if overlaps(sa.start, sa.end) { return false; }
+                            i += 1;
+                            ca = sa_slice.get(i).copied();
+                        } else if sb.end < sa.start {
+                            if overlaps(sb.start, sb.end) { return false; }
+                            j += 1;
+                            cb = sb_slice.get(j).copied();
+                        } else {
+                            if sa.start < sb.start && overlaps(sa.start, sb.start - 1) {
+                                return false;
+                            }
+                            if sb.start < sa.start && overlaps(sb.start, sa.start - 1) {
+                                return false;
+                            }
+                            let ov_lo = sa.start.max(sb.start);
+                            let ov_hi = sa.end.min(sb.end);
+                            if overlaps(ov_lo, ov_hi) && !equal(sa.style_id, sb.style_id) {
+                                return false;
+                            }
+                            if sa.end > ov_hi {
+                                ca = Some(StyleSpan::new(ov_hi + 1, sa.end, sa.style_id));
+                            } else {
+                                i += 1;
+                                ca = sa_slice.get(i).copied();
+                            }
+                            if sb.end > ov_hi {
+                                cb = Some(StyleSpan::new(ov_hi + 1, sb.end, sb.style_id));
+                            } else {
+                                j += 1;
+                                cb = sb_slice.get(j).copied();
+                            }
+                        }
+                    }
+                    (None, None) => break,
+                }
+            }
+            true
         };
-        rows.into_iter().all(|r| same_override(self.row_styles.get(r), prior.row_styles.get(r)))
-            && cols.into_iter().all(|c| same_override(self.col_styles.get(c), prior.col_styles.get(c)))
+        let row_overlaps = |lo: u32, hi: u32| {
+            rects.is_empty() || rects.iter().any(|&(r1, _, r2, _)| lo <= r2 && hi >= r1)
+        };
+        let col_overlaps = |lo: u32, hi: u32| {
+            rects.is_empty() || rects.iter().any(|&(_, c1, _, c2)| lo <= c2 && hi >= c1)
+        };
+        same_axis(&self.row_styles, &prior.row_styles, &row_overlaps)
+            && same_axis(&self.col_styles, &prior.col_styles, &col_overlaps)
             && self.styles.changed_keys(&prior.styles).chain(prior.styles.changed_keys(&self.styles)).all(|k| {
                 (!rects.is_empty() && !rects.iter().any(|&(r1,c1,r2,c2)| r1 <= k.row && k.row <= r2 && c1 <= k.col && k.col <= c2))
                     || equal(self.style_of(k.row,k.col), prior.style_of(k.row,k.col))
@@ -2286,10 +2399,8 @@ impl Sheet {
         let (r1,c1,r2,c2) = rect;
         let inside = |k: CellRef| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col);
         let intersects = |&(a,b,c,d): &(u32,u32,u32,u32)| a <= r2 && c >= r1 && b <= c2 && d >= c1;
-        let axis_matches = |live: &CellMetadata<u32,u16>, old: &CellMetadata<u32,u16>, first: u32, last: u32| {
-            let range = first..=last;
-            live.keys().chain(old.keys()).filter(|&k| range.contains(k))
-                .all(|k| live.get(k) == old.get(k))
+        let axis_matches = |live: &AxisStyles, old: &AxisStyles, first: u32, last: u32| {
+            live.equal_in_range(old, first, last)
         };
         self.same_cells_in(before, &[rect], true) && self.same_cells_in(before, &[rect], false)
             && self.merges.iter().filter(|r| intersects(r)).eq(before.merges.iter().filter(|r| intersects(r)))
@@ -2667,7 +2778,7 @@ impl Sheet {
         }
     }
 
-    /// 用户设置整列样式（稀疏）
+    /// 用户设置整列样式（区间压缩）
     pub fn set_col_style(&mut self, c: u32, id: u16) {
         self.display_style_revision = next_sheet_identity();
         if !self.loading {
@@ -2675,28 +2786,16 @@ impl Sheet {
             self.styles_dirty = true;
             self.col_styles_dirty = true;
         }
-        if id == 0 {
-            if self.col_styles.contains_key(&c) {
-                self.col_styles.remove(&c);
-            }
-        } else {
-            self.col_styles.insert(c, id);
-        }
+        self.col_styles.set(c, id);
     }
 
     /// 从文件载入整列样式（不算用户修改）
     pub fn set_col_style_loaded(&mut self, c: u32, id: u16) {
         self.display_style_revision = next_sheet_identity();
-        if id == 0 {
-            if self.col_styles.contains_key(&c) {
-                self.col_styles.remove(&c);
-            }
-        } else {
-            self.col_styles.insert(c, id);
-        }
+        self.col_styles.set(c, id);
     }
 
-    /// 用户设置整行样式（稀疏）
+    /// 用户设置整行样式（区间压缩）
     pub fn set_row_style(&mut self, r: u32, id: u16) {
         self.display_style_revision = next_sheet_identity();
         if !self.loading {
@@ -2704,25 +2803,13 @@ impl Sheet {
             self.styles_dirty = true;
             self.row_styles_dirty = true;
         }
-        if id == 0 {
-            if self.row_styles.contains_key(&r) {
-                self.row_styles.remove(&r);
-            }
-        } else {
-            self.row_styles.insert(r, id);
-        }
+        self.row_styles.set(r, id);
     }
 
     /// 从文件载入整行样式（不算用户修改）
     pub fn set_row_style_loaded(&mut self, r: u32, id: u16) {
         self.display_style_revision = next_sheet_identity();
-        if id == 0 {
-            if self.row_styles.contains_key(&r) {
-                self.row_styles.remove(&r);
-            }
-        } else {
-            self.row_styles.insert(r, id);
-        }
+        self.row_styles.set(r, id);
     }
 
     /// 合并一个矩形区域（与区域内已有合并冲突的先拆掉）
@@ -2818,19 +2905,40 @@ impl Sheet {
         if runs.is_empty() { return; }
         self.display_style_revision = next_sheet_identity();
         if !self.loading { self.edited = true; self.styles_dirty = true; }
-        let cols: Vec<_> = self.col_styles.keys().copied().filter(|c| (c1..=c2).contains(c)).collect();
-        for &(first,last) in runs {
-            self.styles.remove_rect_recording(first,c1,last,c2,&mut self.style_edits);
-            for &col in &cols {
-                self.styles.insert_rect(first,col,last,col,0);
-                self.style_edits.insert_rect(first,col,last,col);
+        let cols: Vec<(u32, u32)> = self
+            .col_styles
+            .spans_in_range(c1, c2)
+            .map(|s| (s.start, s.end))
+            .collect();
+        for &(first, last) in runs {
+            self.styles.remove_rect_recording(first, c1, last, c2, &mut self.style_edits);
+            for &(col_lo, col_hi) in &cols {
+                self.styles.insert_rect(first, col_lo, last, col_hi, 0);
+                self.style_edits.insert_rect(first, col_lo, last, col_hi);
             }
         }
-        for &row in self.row_styles.keys() {
-            let i = runs.partition_point(|&(first,_)| first <= row);
-            if i > 0 && row <= runs[i-1].1 {
-                self.styles.insert_rect(row,c1,row,c2,0);
-                self.style_edits.insert_rect(row,c1,row,c2);
+        if !self.row_styles.is_empty() {
+            let mut si = 0usize;
+            let mut ri = 0usize;
+            let row_spans = self.row_styles.spans();
+            while si < row_spans.len() && ri < runs.len() {
+                let sp = row_spans[si];
+                let (r_lo, r_hi) = runs[ri];
+                if sp.end < r_lo {
+                    si += 1;
+                } else if r_hi < sp.start {
+                    ri += 1;
+                } else {
+                    let lo = sp.start.max(r_lo);
+                    let hi = sp.end.min(r_hi);
+                    self.styles.insert_rect(lo, c1, hi, c2, 0);
+                    self.style_edits.insert_rect(lo, c1, hi, c2);
+                    if sp.end <= r_hi {
+                        si += 1;
+                    } else {
+                        ri += 1;
+                    }
+                }
             }
         }
     }
@@ -2895,38 +3003,14 @@ impl Sheet {
         changed
     }
 
-    /// Batch-update `col_styles` with a single `Arc::make_mut`, pre-reserved capacity, and a single
-    /// dirty/revision update. Returns `true` if any column style changed.
+    /// Batch-update `col_styles` with span coalescing and a single dirty/revision update.
+    /// Returns `true` if any column style changed.
     pub fn set_col_styles_batch(
         &mut self,
         entries: impl IntoIterator<Item = (u32, u16)>,
-        reserve_hint: usize,
+        _reserve_hint: usize,
     ) -> bool {
-        let mut iter = entries.into_iter().peekable();
-        if iter.peek().is_none() {
-            return false;
-        }
-        let mut changed = false;
-        let mut reserved = false;
-        for (c, id) in iter {
-            let cur = self.col_styles.get(&c).copied().unwrap_or(0);
-            if cur == id {
-                continue;
-            }
-            if !reserved && reserve_hint > 0 {
-                let target = reserve_hint.saturating_sub(self.col_styles.len());
-                if target > 0 {
-                    self.col_styles.reserve(target);
-                }
-                reserved = true;
-            }
-            if id == 0 {
-                self.col_styles.remove(&c);
-            } else {
-                self.col_styles.insert(c, id);
-            }
-            changed = true;
-        }
+        let changed = self.col_styles.set_batch(entries);
         if changed {
             self.display_style_revision = next_sheet_identity();
             if !self.loading {
@@ -2938,38 +3022,50 @@ impl Sheet {
         changed
     }
 
-    /// Batch-update `row_styles` with a single `Arc::make_mut`, pre-reserved capacity, and a single
-    /// dirty/revision update. Returns `true` if any row style changed.
+    /// Batch-update `col_styles` from sorted non-overlapping ranges `(start, end, style_id)`
+    /// (`style_id == 0` clears). Returns `true` if any column style changed.
+    pub fn set_col_styles_ranges(
+        &mut self,
+        ranges: impl IntoIterator<Item = (u32, u32, u16)>,
+    ) -> bool {
+        let changed = self.col_styles.set_sorted_ranges(ranges);
+        if changed {
+            self.display_style_revision = next_sheet_identity();
+            if !self.loading {
+                self.edited = true;
+                self.styles_dirty = true;
+                self.col_styles_dirty = true;
+            }
+        }
+        changed
+    }
+
+    /// Batch-update `row_styles` with span coalescing and a single dirty/revision update.
+    /// Returns `true` if any row style changed.
     pub fn set_row_styles_batch(
         &mut self,
         entries: impl IntoIterator<Item = (u32, u16)>,
-        reserve_hint: usize,
+        _reserve_hint: usize,
     ) -> bool {
-        let mut iter = entries.into_iter().peekable();
-        if iter.peek().is_none() {
-            return false;
+        let changed = self.row_styles.set_batch(entries);
+        if changed {
+            self.display_style_revision = next_sheet_identity();
+            if !self.loading {
+                self.edited = true;
+                self.styles_dirty = true;
+                self.row_styles_dirty = true;
+            }
         }
-        let mut changed = false;
-        let mut reserved = false;
-        for (r, id) in iter {
-            let cur = self.row_styles.get(&r).copied().unwrap_or(0);
-            if cur == id {
-                continue;
-            }
-            if !reserved && reserve_hint > 0 {
-                let target = reserve_hint.saturating_sub(self.row_styles.len());
-                if target > 0 {
-                    self.row_styles.reserve(target);
-                }
-                reserved = true;
-            }
-            if id == 0 {
-                self.row_styles.remove(&r);
-            } else {
-                self.row_styles.insert(r, id);
-            }
-            changed = true;
-        }
+        changed
+    }
+
+    /// Batch-update `row_styles` from sorted non-overlapping ranges `(start, end, style_id)`
+    /// (`style_id == 0` clears). Returns `true` if any row style changed.
+    pub fn set_row_styles_ranges(
+        &mut self,
+        ranges: impl IntoIterator<Item = (u32, u32, u16)>,
+    ) -> bool {
+        let changed = self.row_styles.set_sorted_ranges(ranges);
         if changed {
             self.display_style_revision = next_sheet_identity();
             if !self.loading {
@@ -4189,12 +4285,19 @@ impl Workbook {
         // A whole-sheet paste can swap row defaults as well. A single styled
         // row must not turn into 16,384 individual overrides in that case.
         if dest == 0 && end == MAX_COLS - 1 {
-            let removed_rows: Vec<_> = target.row_styles.keys()
-                .filter(|row| !source.row_styles.contains_key(*row))
-                .map(|&row| (row, 0))
-                .collect();
-            let incoming = source.row_styles.iter().map(|(&row, &id)| (row, map(id)));
-            target.set_row_styles_batch(removed_rows.into_iter().chain(incoming), source.row_styles.len());
+            let next_rows = AxisStyles::from_spans(source.row_styles.spans().iter().filter_map(|s| {
+                let id = map(s.style_id);
+                (id != 0).then_some(StyleSpan::new(s.start, s.end, id))
+            }));
+            if target.row_styles != next_rows {
+                target.row_styles = next_rows;
+                target.display_style_revision = next_sheet_identity();
+                if !target.loading {
+                    target.edited = true;
+                    target.styles_dirty = true;
+                    target.row_styles_dirty = true;
+                }
+            }
         }
 
         let mut wrote = false;
@@ -4205,20 +4308,38 @@ impl Workbook {
         };
         // A row default also affects cells outside the pasted columns. Keep it
         // untouched and materialize just the intersections that must differ.
-        for (&row, &id) in &source.row_styles {
-            let id = map(id);
-            if target.row_styles.get(&row) != Some(&id) {
-                put(row, dest, row, end, id);
-            }
+        for s in source.row_styles.spans() {
+            let id = map(s.style_id);
+            target.row_styles.visit_range_segments(s.start, s.end, |lo, hi, tgt| {
+                if tgt != Some(id) {
+                    put(lo, dest, hi, end, id);
+                }
+            });
         }
-        for (&row, &old) in &target.row_styles {
-            if !source.row_styles.contains_key(&row) {
-                for (col, &id) in (dest..=end).zip(&defaults) {
-                    if id != old {
-                        put(row, col, row, col, id);
+        for s in target.row_styles.spans() {
+            let old = s.style_id;
+            source.row_styles.visit_range_segments(s.start, s.end, |lo, hi, src| {
+                if src.is_none() {
+                    let mut run_start: Option<(u32, u16)> = None;
+                    for (col, &id) in (dest..=end).zip(&defaults) {
+                        if id != old {
+                            match run_start {
+                                Some((_cs, cid)) if cid == id => {}
+                                Some((cs, cid)) => {
+                                    put(lo, cs, hi, col - 1, cid);
+                                    run_start = Some((col, id));
+                                }
+                                None => run_start = Some((col, id)),
+                            }
+                        } else if let Some((cs, cid)) = run_start.take() {
+                            put(lo, cs, hi, col - 1, cid);
+                        }
+                    }
+                    if let Some((cs, cid)) = run_start {
+                        put(lo, cs, hi, end, cid);
                     }
                 }
-            }
+            });
         }
         // An explicit zero is a real override of a row or column style.
         source.styles.visit_rect_style_runs((0, first, MAX_ROWS - 1, last), |col, r1, r2, id| {
@@ -4240,7 +4361,7 @@ impl Workbook {
     pub fn swap_sheet_col_styles(
         &mut self,
         sheet_idx: usize,
-        cols: &mut CellMetadata<u32, u16>,
+        cols: &mut AxisStyles,
     ) {
         std::mem::swap(&mut self.sheets[sheet_idx].col_styles, cols);
     }
@@ -4271,41 +4392,44 @@ impl Workbook {
         let owned_rows: Vec<(u32, u32)>;
         let owned_cols: Vec<(u32, u32)>;
         let (eff_rows, eff_cols): (&[(u32, u32)], &[(u32, u32)]) = if full_sheet {
-            owned_rows = sheet.row_styles.keys().map(|&r| (r, r)).collect();
+            owned_rows = sheet.row_styles.spans().iter().map(|s| (s.start, s.end)).collect();
             owned_cols = vec![(0, crate::sync::MAX_COLS - 1)];
             (&owned_rows, &owned_cols)
         } else {
             (full_rows, full_cols)
         };
 
-        // 1) Update `row_styles` in batch (recording intersection candidates when `protect_rows`).
+        // 1) Update `row_styles` in span batches (recording intersection candidates when `protect_rows`).
         if !eff_rows.is_empty() {
-            let row_count: usize = eff_rows.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
-            let mut row_updates: Vec<(u32, u16)> = Vec::with_capacity(row_count);
+            let mut row_ranges: Vec<(u32, u32, u16)> = Vec::new();
             for &(r1, r2) in eff_rows {
-                for r in r1..=r2 {
-                    let old = sheet.row_styles.get(&r).copied().unwrap_or(0);
+                sheet.row_styles.visit_range_segments(r1, r2, |lo, hi, old_opt| {
+                    let old = old_opt.unwrap_or(0);
                     let id = if old == 0 {
                         default_new
                     } else {
                         cache.map_preserving_protection(styles, old, preserve_bits, &mut f)
                     };
                     if id != old {
-                        row_updates.push((r, id));
+                        row_ranges.push((lo, hi, id));
                         if protect_rows && (old == 0) != (id == 0) {
-                            res.pending_intersections.push((r, old, id));
+                            res.pending_intersections.reserve((hi - lo) as usize + 1);
+                            for r in lo..=hi {
+                                res.pending_intersections.push((r, old, id));
+                            }
                         }
                         if collect_wire {
-                            res.axis_patch
-                                .rows
-                                .push((r, (id != 0).then(|| styles.get(id).clone())));
+                            let wire_style = (id != 0).then(|| styles.get(id).clone());
+                            res.axis_patch.rows.reserve((hi - lo) as usize + 1);
+                            for r in lo..=hi {
+                                res.axis_patch.rows.push((r, wire_style.clone()));
+                            }
                         }
                     }
-                }
+                });
             }
-            if !row_updates.is_empty() {
-                let reserve = if default_new != 0 { row_updates.len() } else { 0 };
-                sheet.set_row_styles_batch(row_updates, reserve);
+            if !row_ranges.is_empty() {
+                sheet.set_row_styles_ranges(row_ranges);
             }
         }
 
@@ -4314,31 +4438,31 @@ impl Workbook {
             res.col_styles_before = Some(sheet.col_styles.clone());
         }
 
-        // 2) Update `col_styles` in batch.
+        // 2) Update `col_styles` in span batches.
         if !eff_cols.is_empty() {
-            let col_count: usize = eff_cols.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
-            let mut col_updates: Vec<(u32, u16)> = Vec::with_capacity(col_count);
+            let mut col_ranges: Vec<(u32, u32, u16)> = Vec::new();
             for &(c1, c2) in eff_cols {
-                for c in c1..=c2 {
-                    let old = sheet.col_styles.get(&c).copied().unwrap_or(0);
+                sheet.col_styles.visit_range_segments(c1, c2, |lo, hi, old_opt| {
+                    let old = old_opt.unwrap_or(0);
                     let id = if old == 0 {
                         default_new
                     } else {
                         cache.map_preserving_protection(styles, old, preserve_bits, &mut f)
                     };
                     if id != old {
-                        col_updates.push((c, id));
+                        col_ranges.push((lo, hi, id));
                         if collect_wire {
-                            res.axis_patch
-                                .cols
-                                .push((c, (id != 0).then(|| styles.get(id).clone())));
+                            let wire_style = (id != 0).then(|| styles.get(id).clone());
+                            res.axis_patch.cols.reserve((hi - lo) as usize + 1);
+                            for c in lo..=hi {
+                                res.axis_patch.cols.push((c, wire_style.clone()));
+                            }
                         }
                     }
-                }
+                });
             }
-            if !col_updates.is_empty() {
-                let reserve = if default_new != 0 { col_updates.len() } else { 0 };
-                sheet.set_col_styles_batch(col_updates, reserve);
+            if !col_ranges.is_empty() {
+                sheet.set_col_styles_ranges(col_ranges);
             }
         }
 
@@ -4434,7 +4558,7 @@ impl Workbook {
         let owned_rows: Vec<(u32, u32)>;
         let owned_cols: Vec<(u32, u32)>;
         let (eff_rows, eff_cols): (&[(u32, u32)], &[(u32, u32)]) = if full_sheet {
-            owned_rows = sheet.row_styles.keys().map(|&r| (r, r)).collect();
+            owned_rows = sheet.row_styles.spans().iter().map(|s| (s.start, s.end)).collect();
             owned_cols = vec![(0, crate::sync::MAX_COLS - 1)];
             (&owned_rows, &owned_cols)
         } else {
@@ -4584,7 +4708,7 @@ pub struct AxisStyleApplyResult {
     pub pending_intersections: Vec<(u32, u16, u16)>,
     /// Snapshot of `col_styles` prior to column updates when protected row-column intersections
     /// must be computed against pre-update column defaults.
-    pub col_styles_before: Option<CellMetadata<u32, u16>>,
+    pub col_styles_before: Option<AxisStyles>,
 }
 
 fn intervals_contain(sorted_merged: &[(u32, u32)], v: u32) -> bool {

@@ -41,6 +41,14 @@ fn cell_meta_unchanged<K, V>(
 }
 
 #[inline]
+fn axis_styles_unchanged(
+    cached: &sheetcore::model::AxisStyles,
+    live: &sheetcore::model::AxisStyles,
+) -> bool {
+    cached.ptr_eq(live) || (cached.is_empty() && live.is_empty())
+}
+
+#[inline]
 fn cell_set_unchanged<T>(
     cached: &sheetcore::model::CellSet<T>,
     live: &sheetcore::model::CellSet<T>,
@@ -74,8 +82,8 @@ fn saved_sheet_core_unchanged(cached: &sheetcore::Sheet, live: &sheetcore::Sheet
 
 fn saved_sheet_meta_unchanged(cached: &sheetcore::Sheet, live: &sheetcore::Sheet) -> bool {
     cached.name == live.name
-        && cell_meta_unchanged(&cached.row_styles, &live.row_styles)
-        && cell_meta_unchanged(&cached.col_styles, &live.col_styles)
+        && axis_styles_unchanged(&cached.row_styles, &live.row_styles)
+        && axis_styles_unchanged(&cached.col_styles, &live.col_styles)
         && cell_set_unchanged(&cached.spilled, &live.spilled)
         && cached.cleared == live.cleared
         && cached.style_edits == live.style_edits
@@ -107,15 +115,15 @@ impl net::Net {
                         if cached.name != sheet.name {
                             cached.name = sheet.name.clone();
                         }
-                        if !cell_meta_unchanged(&cached.row_styles, &sheet.row_styles) {
+                        if !axis_styles_unchanged(&cached.row_styles, &sheet.row_styles) {
                             let old = std::mem::replace(&mut cached.row_styles, sheet.row_styles.clone());
-                            if old.len() > 1024 {
+                            if old.span_count() > 1024 {
                                 crate::recalc_sched::dispose_large_value(old);
                             }
                         }
-                        if !cell_meta_unchanged(&cached.col_styles, &sheet.col_styles) {
+                        if !axis_styles_unchanged(&cached.col_styles, &sheet.col_styles) {
                             let old = std::mem::replace(&mut cached.col_styles, sheet.col_styles.clone());
-                            if old.len() > 1024 {
+                            if old.span_count() > 1024 {
                                 crate::recalc_sched::dispose_large_value(old);
                             }
                         }
@@ -188,15 +196,15 @@ impl net::Net {
                             if cached.name != sheet.name {
                                 cached.name = sheet.name.clone();
                             }
-                            if !cell_meta_unchanged(&cached.row_styles, &sheet.row_styles) {
+                            if !axis_styles_unchanged(&cached.row_styles, &sheet.row_styles) {
                                 let old = std::mem::replace(&mut cached.row_styles, sheet.row_styles.clone());
-                                if old.len() > 1024 {
+                                if old.span_count() > 1024 {
                                     crate::recalc_sched::dispose_large_value(old);
                                 }
                             }
-                            if !cell_meta_unchanged(&cached.col_styles, &sheet.col_styles) {
+                            if !axis_styles_unchanged(&cached.col_styles, &sheet.col_styles) {
                                 let old = std::mem::replace(&mut cached.col_styles, sheet.col_styles.clone());
-                                if old.len() > 1024 {
+                                if old.span_count() > 1024 {
                                     crate::recalc_sched::dispose_large_value(old);
                                 }
                             }

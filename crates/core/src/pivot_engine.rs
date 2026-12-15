@@ -1511,8 +1511,9 @@ impl PivotTableModel {
             || wb.pivots.iter().any(|p| p.modified && p.shares_cache(self))
     }
 
-    /// Lightweight clone for `compute_table*`: avoids deep-cloning 10k+ row `last_meta` arrays
-    /// while preserving the only `last_meta` inputs consumed by computation (`theme_accent_palette`, `date_styles`).
+    /// Lightweight clone for `compute_table*`: avoids pinning or CoW-forking the previous
+    /// `Arc`-backed `last_meta` while preserving the only `last_meta` inputs consumed by
+    /// computation (`theme_accent_palette`, `date_styles`).
     pub fn clone_for_compute(&self) -> Self {
         let mut last_meta = PivotGridMeta::default();
         last_meta.theme_accent_palette = self.last_meta.theme_accent_palette;
@@ -1540,7 +1541,8 @@ impl PivotTableModel {
     }
 
     /// Lightweight clone for `write_table_styled`: preserves `anchor` and `label_merges`
-    /// needed to clear previous label merges without deep-cloning 10k+ row metadata.
+    /// needed to clear previous label merges without pinning or CoW-forking the previous
+    /// `Arc`-backed `last_meta`.
     pub fn clone_for_write(&self) -> Self {
         let mut last_meta = PivotGridMeta::default();
         last_meta.anchor = self.last_meta.anchor;
@@ -4856,7 +4858,7 @@ fn collect_distinct_field_summary(
     let any_date_style = date_styles.as_ref().is_some_and(|ds| ds.has_dates());
     let any_row_date = any_date_style
         && date_styles.as_ref().is_some_and(|ds| {
-            sheet.row_styles.values().any(|&sid| ds.contains(sid))
+            sheet.row_styles.span_style_ids().any(|sid| ds.contains(sid))
         });
     let is_plain_group = *group == GroupBy::None;
 
@@ -6374,7 +6376,7 @@ pub(crate) fn compute_table_inner(
         if !occupied_pages.is_empty() {
             let ds_ref = date_styles.as_ref();
             let any_row_date = ds_ref.is_some_and(|ds| {
-                ds.has_dates() && source_sheet.row_styles.values().any(|&sid| ds.contains(sid))
+                ds.has_dates() && source_sheet.row_styles.span_style_ids().any(|sid| ds.contains(sid))
             });
             let col_is_fb_date = |col: u32| -> bool {
                 ds_ref.is_some_and(|ds| {

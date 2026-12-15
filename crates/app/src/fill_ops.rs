@@ -2516,17 +2516,19 @@ fn can_delegate_collab_axis_clear(
         }
         if is_full_sheet_rect(rect) {
             has_full_sheet = true;
-            if sh.col_styles.values().any(|&s| s != 0) || sh.row_styles.values().any(|&s| s != 0) {
+            if sh.col_styles.span_style_ids().any(|s| s != 0)
+                || sh.row_styles.span_style_ids().any(|s| s != 0)
+            {
                 hits_axis_style = true;
             }
         } else if is_full_col_rect(rect) {
             has_full_col = true;
-            if sh.col_styles.iter().any(|(&c, &s)| s != 0 && c >= c1 && c <= c2) {
+            if sh.col_styles.spans_in_range(c1, c2).any(|s| s.style_id != 0) {
                 hits_axis_style = true;
             }
         } else if is_full_row_rect(rect) {
             has_full_row = true;
-            if sh.row_styles.iter().any(|(&r, &s)| s != 0 && r >= r1 && r <= r2) {
+            if sh.row_styles.spans_in_range(r1, r2).any(|s| s.style_id != 0) {
                 hits_axis_style = true;
             }
         } else {
@@ -2538,11 +2540,15 @@ fn can_delegate_collab_axis_clear(
             if non_axis_area > COLLAB_STYLE_CLEAR_CAP {
                 return false;
             }
-            if sh.col_styles.iter().any(|(&c, &s)| {
-                c >= c1 && c <= c2 && !style_clears_via_axis_reset(&wb.styles, s)
-            }) || sh.row_styles.iter().any(|(&r, &s)| {
-                r >= r1 && r <= r2 && !style_clears_via_axis_reset(&wb.styles, s)
-            }) {
+            if sh
+                .col_styles
+                .spans_in_range(c1, c2)
+                .any(|s| !style_clears_via_axis_reset(&wb.styles, s.style_id))
+                || sh
+                    .row_styles
+                    .spans_in_range(r1, r2)
+                    .any(|s| !style_clears_via_axis_reset(&wb.styles, s.style_id))
+            {
                 return false;
             }
         }
@@ -2553,12 +2559,12 @@ fn can_delegate_collab_axis_clear(
     if has_full_sheet {
         if sh
             .col_styles
-            .values()
-            .any(|&s| !style_clears_via_axis_reset(&wb.styles, s))
+            .span_style_ids()
+            .any(|s| !style_clears_via_axis_reset(&wb.styles, s))
             || sh
                 .row_styles
-                .values()
-                .any(|&s| !style_clears_via_axis_reset(&wb.styles, s))
+                .span_style_ids()
+                .any(|s| !style_clears_via_axis_reset(&wb.styles, s))
         {
             return false;
         }
@@ -3131,10 +3137,10 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                             sh.col_styles_dirty = true;
                             sh.row_styles_dirty = true;
                         } else if r1 == 0 && r2 >= 1_000_000 {
-                            sh.col_styles.retain(|&c, _| c < c1 || c > c2);
+                            sh.col_styles.clear_range(c1, c2);
                             sh.col_styles_dirty = true;
                         } else if c1 == 0 && c2 >= 16_000 {
-                            sh.row_styles.retain(|&r, _| r < r1 || r > r2);
+                            sh.row_styles.clear_range(r1, r2);
                             sh.row_styles_dirty = true;
                         }
                         sh.set_style_rect(r1, c1, r2, c2, 0);

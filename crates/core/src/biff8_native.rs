@@ -683,17 +683,38 @@ fn formulas_biff8_equiv(a: &str, b: &str) -> bool {
 fn same_axis_styles(
     base_wb: &Workbook,
     wb: &Workbook,
-    before: &HashMap<u32, u16>,
-    after: &HashMap<u32, u16>,
+    before: &crate::model::AxisStyles,
+    after: &crate::model::AxisStyles,
 ) -> bool {
     if before.len() != after.len() {
         return false;
     }
-    before.iter().all(|(idx, &sid_b)| {
-        after
-            .get(idx)
-            .is_some_and(|&sid_a| base_wb.styles.get(sid_b) == wb.styles.get(sid_a))
-    })
+    if before.is_empty() {
+        return true;
+    }
+    let (a, b) = (before.spans(), after.spans());
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut ca = a.first().copied();
+    let mut cb = b.first().copied();
+    while let (Some(sa), Some(sb)) = (ca, cb) {
+        if sa.start != sb.start || base_wb.styles.get(sa.style_id) != wb.styles.get(sb.style_id) {
+            return false;
+        }
+        let ov_end = sa.end.min(sb.end);
+        if sa.end > ov_end {
+            ca = Some(crate::layout::StyleSpan::new(ov_end + 1, sa.end, sa.style_id));
+        } else {
+            i += 1;
+            ca = a.get(i).copied();
+        }
+        if sb.end > ov_end {
+            cb = Some(crate::layout::StyleSpan::new(ov_end + 1, sb.end, sb.style_id));
+        } else {
+            j += 1;
+            cb = b.get(j).copied();
+        }
+    }
+    ca.is_none() && cb.is_none()
 }
 
 /// Semantic BIFF8 `CfSheet` comparison for structural roundtrip verification & Save #2

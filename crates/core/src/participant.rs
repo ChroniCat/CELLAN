@@ -502,9 +502,9 @@ impl CoordParticipant {
                     .is_some_and(|b| overflows(if rows { b.2 } else { b.3 }));
                 let styles_hit = sheet.styles.iter_from(rows, tail_start).next().is_some();
                 let axis_styles_hit = if rows {
-                    sheet.row_styles.keys().any(|&r| overflows(r))
+                    sheet.row_styles.max_index().is_some_and(overflows)
                 } else {
-                    sheet.col_styles.keys().any(|&c| overflows(c))
+                    sheet.col_styles.max_index().is_some_and(overflows)
                 };
                 cells_hit || styles_hit || axis_styles_hit
             }

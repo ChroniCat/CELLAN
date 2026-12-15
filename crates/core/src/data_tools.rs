@@ -1530,7 +1530,8 @@ impl CompactSort {
         // and styles as well as the page buffers before handing it to the UI.
         let bytes = source.allocated_bytes() + order.capacity()*size_of::<u32>()
             + source.styles.payload_bytes()
-            + (source.row_styles.capacity() + source.col_styles.capacity()) * size_of::<(u32,u16)>()
+            + source.row_styles.heap_bytes()
+            + source.col_styles.heap_bytes()
             + source.cells().total_cell_heap_bytes();
         Self::Mixed { source, index, region, order, horizontal, bytes }
     }

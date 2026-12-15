@@ -503,26 +503,10 @@ pub(super) fn workbook_overlay_hash(
         sh.row_styles.len().hash(&mut h);
         sh.col_styles.len().hash(&mut h);
         if !sh.row_styles.is_empty() {
-            let (mut x, mut s) = (0u64, 0u64);
-            for (&k, &v) in sh.row_styles.iter() {
-                let mut eh = DefaultHasher::new();
-                (k, v).hash(&mut eh);
-                let val = eh.finish();
-                x ^= val;
-                s = s.wrapping_add(val);
-            }
-            (x, s).hash(&mut h);
+            sh.row_styles.spans().hash(&mut h);
         }
         if !sh.col_styles.is_empty() {
-            let (mut x, mut s) = (0u64, 0u64);
-            for (&k, &v) in sh.col_styles.iter() {
-                let mut eh = DefaultHasher::new();
-                (k, v).hash(&mut eh);
-                let val = eh.finish();
-                x ^= val;
-                s = s.wrapping_add(val);
-            }
-            (x, s).hash(&mut h);
+            sh.col_styles.spans().hash(&mut h);
         }
 
         // Dirty flags (pack into u32 bitmask)

@@ -64,7 +64,7 @@ fn sheet_used_max_row_in_cols(sh: &sheetcore::Sheet, c1: u32, c2: u32) -> Option
     {
         include(sr2);
     }
-    if let Some(&rr) = sh.row_styles.keys().max() {
+    if let Some(rr) = sh.row_styles.max_index() {
         include(rr);
     }
     for &(_, b, mr2, d) in &sh.merges {

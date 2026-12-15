@@ -794,6 +794,1475 @@ impl<'a> IntoIterator for &'a HiddenIndices {
     }
 }
 
+/// Contiguous inclusive axis interval `[start, end]` sharing an identical `style_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StyleSpan {
+    pub start: u32,
+    pub end: u32,
+    pub style_id: u16,
+}
+
+impl StyleSpan {
+    #[inline]
+    pub const fn new(start: u32, end: u32, style_id: u16) -> Self {
+        Self {
+            start,
+            end,
+            style_id,
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        (self.end - self.start) as usize + 1
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+fn empty_style_spans() -> Arc<Vec<StyleSpan>> {
+    static EMPTY: OnceLock<Arc<Vec<StyleSpan>>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
+}
+
+fn empty_style_overflow() -> Arc<Vec<u32>> {
+    static EMPTY: OnceLock<Arc<Vec<u32>>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
+}
+
+fn build_overflow_from_style_spans(spans: &[StyleSpan]) -> Arc<Vec<u32>> {
+    if !spans
+        .last()
+        .is_some_and(|s| (s.end as usize) >= STATIC_INDEX_CAP)
+    {
+        return empty_style_overflow();
+    }
+    let mut out = Vec::new();
+    for s in spans {
+        if (s.end as usize) >= STATIC_INDEX_CAP {
+            let start = s.start.max(STATIC_INDEX_CAP as u32);
+            out.extend(start..=s.end);
+        }
+    }
+    Arc::new(out)
+}
+
+#[inline]
+fn push_coalesced_span(out: &mut Vec<StyleSpan>, start: u32, end: u32, style_id: u16) {
+    if start > end {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.style_id == style_id
+        && last.end.checked_add(1) == Some(start)
+    {
+        last.end = end;
+    } else {
+        out.push(StyleSpan {
+            start,
+            end,
+            style_id,
+        });
+    }
+}
+
+fn coalesce_sorted_style_spans(raw: Vec<StyleSpan>) -> (Vec<StyleSpan>, usize) {
+    let mut out = Vec::with_capacity(raw.len());
+    for s in raw {
+        push_coalesced_span(&mut out, s.start, s.end, s.style_id);
+    }
+    let len = out.iter().map(StyleSpan::len).sum();
+    (out, len)
+}
+
+fn merge_style_spans_with_runs(
+    base: &[StyleSpan],
+    runs: &[(u32, u32, Option<u16>)],
+) -> (Vec<StyleSpan>, usize) {
+    let mut out = Vec::with_capacity(base.len() + runs.len());
+    let mut i = 0usize;
+    let mut cur_base = base.first().copied();
+    let mut j = 0usize;
+
+    while cur_base.is_some() || j < runs.len() {
+        match (cur_base, runs.get(j).copied()) {
+            (Some(b), None) => {
+                push_coalesced_span(&mut out, b.start, b.end, b.style_id);
+                i += 1;
+                cur_base = base.get(i).copied();
+            }
+            (None, Some((r_lo, r_hi, r_val))) => {
+                if let Some(sid) = r_val {
+                    push_coalesced_span(&mut out, r_lo, r_hi, sid);
+                }
+                j += 1;
+            }
+            (Some(b), Some((r_lo, r_hi, r_val))) => {
+                if b.end < r_lo {
+                    push_coalesced_span(&mut out, b.start, b.end, b.style_id);
+                    i += 1;
+                    cur_base = base.get(i).copied();
+                } else if r_hi < b.start {
+                    if let Some(sid) = r_val {
+                        push_coalesced_span(&mut out, r_lo, r_hi, sid);
+                    }
+                    j += 1;
+                } else {
+                    if b.start < r_lo {
+                        push_coalesced_span(&mut out, b.start, r_lo - 1, b.style_id);
+                    }
+                    if let Some(sid) = r_val {
+                        push_coalesced_span(&mut out, r_lo, r_hi, sid);
+                    }
+                    j += 1;
+                    while let Some(bs) = cur_base {
+                        if bs.end <= r_hi {
+                            i += 1;
+                            cur_base = base.get(i).copied();
+                        } else if bs.start <= r_hi {
+                            cur_base = Some(StyleSpan {
+                                start: r_hi + 1,
+                                end: bs.end,
+                                style_id: bs.style_id,
+                            });
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            (None, None) => break,
+        }
+    }
+
+    let len = out.iter().map(StyleSpan::len).sum();
+    (out, len)
+}
+
+fn collect_entries_to_runs(
+    entries: impl IntoIterator<Item = (u32, u16)>,
+    zero_removes: bool,
+) -> Vec<(u32, u32, Option<u16>)> {
+    let mut iter = entries.into_iter();
+    let Some((first_idx, first_id)) = iter.next() else {
+        return Vec::new();
+    };
+    let to_opt = |id: u16| {
+        if zero_removes && id == 0 {
+            None
+        } else {
+            Some(id)
+        }
+    };
+    let mut runs: Vec<(u32, u32, Option<u16>)> = vec![(first_idx, first_idx, to_opt(first_id))];
+    let mut last_idx = first_idx;
+    let mut unsorted_head: Option<(u32, u16)> = None;
+    for (idx, id) in &mut iter {
+        if idx > last_idx {
+            let val = to_opt(id);
+            let last = runs.last_mut().unwrap();
+            if last.2 == val && last.1.checked_add(1) == Some(idx) {
+                last.1 = idx;
+            } else {
+                runs.push((idx, idx, val));
+            }
+            last_idx = idx;
+        } else {
+            unsorted_head = Some((idx, id));
+            break;
+        }
+    }
+    let Some(head) = unsorted_head else {
+        return runs;
+    };
+    // Slow path for out-of-order / duplicate entries (last write wins).
+    let mut flat: Vec<(u32, Option<u16>)> = Vec::new();
+    for (lo, hi, val) in runs {
+        for idx in lo..=hi {
+            flat.push((idx, val));
+        }
+    }
+    flat.push((head.0, to_opt(head.1)));
+    for (idx, id) in iter {
+        flat.push((idx, to_opt(id)));
+    }
+    // Stable sort keeps the last entry for duplicate indices at the end of each key group.
+    flat.sort_by_key(|&(idx, _)| idx);
+    let mut deduped: Vec<(u32, u32, Option<u16>)> = Vec::new();
+    let mut k = 0usize;
+    while k < flat.len() {
+        let idx = flat[k].0;
+        let mut val = flat[k].1;
+        k += 1;
+        while k < flat.len() && flat[k].0 == idx {
+            val = flat[k].1;
+            k += 1;
+        }
+        if let Some(last) = deduped.last_mut()
+            && last.2 == val
+            && last.1.checked_add(1) == Some(idx)
+        {
+            last.1 = idx;
+        } else {
+            deduped.push((idx, idx, val));
+        }
+    }
+    deduped
+}
+
+/// Copy-on-write interval-compressed axis style map (`Sheet::row_styles` & `Sheet::col_styles`).
+///
+/// Stores sorted, non-overlapping, maximally coalesced `StyleSpan`s behind an `Arc<Vec<StyleSpan>>`
+/// so `Workbook::clone()` is O(1) (`Arc::ptr_eq`) and 500,000 contiguous styled rows occupy
+/// a single 12-byte span instead of 500,000 `HashMap` entries.
+#[derive(Clone, Debug)]
+pub struct AxisStyles {
+    spans: Arc<Vec<StyleSpan>>,
+    overflow: Arc<Vec<u32>>,
+    len: usize,
+}
+
+impl Default for AxisStyles {
+    fn default() -> Self {
+        Self {
+            spans: empty_style_spans(),
+            overflow: empty_style_overflow(),
+            len: 0,
+        }
+    }
+}
+
+impl PartialEq for AxisStyles {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && (Arc::ptr_eq(&self.spans, &other.spans) || self.spans == other.spans)
+    }
+}
+
+impl Eq for AxisStyles {}
+
+impl PartialEq<std::collections::HashMap<u32, u16>> for AxisStyles {
+    fn eq(&self, other: &std::collections::HashMap<u32, u16>) -> bool {
+        self.len == other.len()
+            && self
+                .spans
+                .iter()
+                .all(|s| (s.start..=s.end).all(|v| other.get(&v) == Some(&s.style_id)))
+    }
+}
+
+impl From<std::collections::HashMap<u32, u16>> for AxisStyles {
+    fn from(map: std::collections::HashMap<u32, u16>) -> Self {
+        map.into_iter().collect()
+    }
+}
+
+impl From<Vec<StyleSpan>> for AxisStyles {
+    fn from(raw: Vec<StyleSpan>) -> Self {
+        Self::from_spans(raw)
+    }
+}
+
+impl FromIterator<(u32, u16)> for AxisStyles {
+    fn from_iter<T: IntoIterator<Item = (u32, u16)>>(iter: T) -> Self {
+        let runs = collect_entries_to_runs(iter, false);
+        if runs.is_empty() {
+            return Self::default();
+        }
+        let mut spans = Vec::with_capacity(runs.len());
+        for (lo, hi, val) in runs {
+            if let Some(sid) = val {
+                push_coalesced_span(&mut spans, lo, hi, sid);
+            }
+        }
+        Self::from_coalesced(spans)
+    }
+}
+
+impl Extend<(u32, u16)> for AxisStyles {
+    fn extend<T: IntoIterator<Item = (u32, u16)>>(&mut self, iter: T) {
+        let runs = collect_entries_to_runs(iter, false);
+        if runs.is_empty() {
+            return;
+        }
+        self.apply_sorted_runs(&runs);
+    }
+}
+
+impl serde::Serialize for AxisStyles {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.len))?;
+        for span in self.spans.iter() {
+            for idx in span.start..=span.end {
+                map.serialize_entry(&idx, &span.style_id)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AxisStyles {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AxisStylesVisitor;
+        impl<'de> serde::de::Visitor<'de> for AxisStylesVisitor {
+            type Value = AxisStyles;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of axis index to style id")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some((k, v)) = access.next_entry::<u32, u16>()? {
+                    entries.push((k, v));
+                }
+                Ok(entries.into_iter().collect())
+            }
+        }
+        deserializer.deserialize_map(AxisStylesVisitor)
+    }
+}
+
+impl AxisStyles {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn from_coalesced(spans: Vec<StyleSpan>) -> Self {
+        if spans.is_empty() {
+            return Self::default();
+        }
+        let len = spans.iter().map(StyleSpan::len).sum();
+        let overflow = build_overflow_from_style_spans(&spans);
+        Self {
+            spans: Arc::new(spans),
+            overflow,
+            len,
+        }
+    }
+
+    /// Construct from arbitrary `StyleSpan`s (later overlapping spans win if unsorted/overlapping;
+    /// sorted non-overlapping spans take a direct O(S) coalescing fast path).
+    pub fn from_spans(raw: impl IntoIterator<Item = StyleSpan>) -> Self {
+        let mut spans: Vec<StyleSpan> = raw.into_iter().filter(|s| s.start <= s.end).collect();
+        if spans.is_empty() {
+            return Self::default();
+        }
+        let strictly_ordered = spans.windows(2).all(|w| w[0].end < w[1].start);
+        if strictly_ordered {
+            let (merged, len) = coalesce_sorted_style_spans(spans);
+            let overflow = build_overflow_from_style_spans(&merged);
+            return Self {
+                spans: Arc::new(merged),
+                overflow,
+                len,
+            };
+        }
+        // Check if non-overlapping once sorted.
+        let mut out = Self::default();
+        let mut sorted_by_start = spans.clone();
+        sorted_by_start.sort_unstable_by_key(|s| (s.start, s.end));
+        if sorted_by_start.windows(2).all(|w| w[0].end < w[1].start) {
+            let (merged, len) = coalesce_sorted_style_spans(sorted_by_start);
+            let overflow = build_overflow_from_style_spans(&merged);
+            return Self {
+                spans: Arc::new(merged),
+                overflow,
+                len,
+            };
+        }
+        // Overlapping spans: apply in input order so later spans overwrite earlier ones.
+        for s in spans.drain(..) {
+            out.insert_range_raw(s.start, s.end, s.style_id);
+        }
+        out
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.spans, &other.spans)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn span_count(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[inline]
+    pub fn spans(&self) -> &[StyleSpan] {
+        &self.spans
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        if self.spans.is_empty() {
+            0
+        } else {
+            self.spans.capacity() * std::mem::size_of::<StyleSpan>()
+                + if self.overflow.is_empty() {
+                    0
+                } else {
+                    self.overflow.capacity() * std::mem::size_of::<u32>()
+                }
+        }
+    }
+
+    #[inline]
+    pub fn min_index(&self) -> Option<u32> {
+        self.spans.first().map(|s| s.start)
+    }
+
+    #[inline]
+    pub fn max_index(&self) -> Option<u32> {
+        self.spans.last().map(|s| s.end)
+    }
+
+    #[inline]
+    pub fn get(&self, idx: &u32) -> Option<&u16> {
+        if self.spans.is_empty() {
+            return None;
+        }
+        let v = *idx;
+        let pos = self.spans.partition_point(|s| s.start <= v);
+        if pos > 0 {
+            let span = &self.spans[pos - 1];
+            if v <= span.end {
+                return Some(&span.style_id);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn get_value(&self, idx: u32) -> Option<u16> {
+        self.get(&idx).copied()
+    }
+
+    #[inline]
+    pub fn contains_key(&self, idx: &u32) -> bool {
+        self.get(idx).is_some()
+    }
+
+    /// O(log spans) overlap check for `[start, end]`.
+    #[inline]
+    pub fn intersects_range(&self, start: u32, end: u32) -> bool {
+        if start > end || self.spans.is_empty() {
+            return false;
+        }
+        let pos = self.spans.partition_point(|s| s.start <= end);
+        pos > 0 && self.spans[pos - 1].end >= start
+    }
+
+    /// O(log spans + overlapping) count of styled indices in `[start, end]`.
+    #[inline]
+    pub fn count_in_range(&self, start: u32, end: u32) -> usize {
+        if start > end || self.spans.is_empty() {
+            return 0;
+        }
+        let idx = self.spans.partition_point(|s| s.end < start);
+        let mut count = 0usize;
+        for s in &self.spans[idx..] {
+            if s.start > end {
+                break;
+            }
+            let lo = s.start.max(start);
+            let hi = s.end.min(end);
+            count += (hi - lo) as usize + 1;
+        }
+        count
+    }
+
+    /// Iterate clipped `StyleSpan`s intersecting `[start, end]` in ascending order.
+    pub fn spans_in_range(&self, start: u32, end: u32) -> impl Iterator<Item = StyleSpan> + '_ {
+        let slice = if start > end || self.spans.is_empty() {
+            &[][..]
+        } else {
+            let first = self.spans.partition_point(|s| s.end < start);
+            let after = first + self.spans[first..].partition_point(|s| s.start <= end);
+            &self.spans[first..after]
+        };
+        slice.iter().map(move |s| StyleSpan {
+            start: s.start.max(start),
+            end: s.end.min(end),
+            style_id: s.style_id,
+        })
+    }
+
+    /// Iterate `style_id` once per compressed span (O(spans), ideal for style-ID scans).
+    #[inline]
+    pub fn span_style_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.spans.iter().map(|s| s.style_id)
+    }
+
+    /// Visit `[start, end]` partitioned into contiguous styled (`Some(id)`) and unstyled (`None`)
+    /// segments in ascending order, in `O(log spans + overlapping)` time.
+    pub fn visit_range_segments(&self, start: u32, end: u32, mut f: impl FnMut(u32, u32, Option<u16>)) {
+        if start > end {
+            return;
+        }
+        let mut cur = start;
+        let idx = self.spans.partition_point(|s| s.end < start);
+        for &s in &self.spans[idx..] {
+            if s.start > end {
+                break;
+            }
+            if cur < s.start {
+                f(cur, s.start - 1, None);
+            }
+            let seg_lo = cur.max(s.start);
+            let seg_hi = end.min(s.end);
+            f(seg_lo, seg_hi, Some(s.style_id));
+            let Some(next) = seg_hi.checked_add(1) else {
+                return;
+            };
+            cur = next;
+            if cur > end {
+                return;
+            }
+        }
+        if cur <= end {
+            f(cur, end, None);
+        }
+    }
+
+    /// Two-pointer span diff between `self` and `other` in `O(spans_a + spans_b)` time.
+    /// Invokes `f(lo, hi, a_style, b_style)` only on maximal sub-intervals where `a_style != b_style`.
+    pub fn visit_diff_spans(
+        &self,
+        other: &Self,
+        mut f: impl FnMut(u32, u32, Option<u16>, Option<u16>) -> std::ops::ControlFlow<()>,
+    ) {
+        if self.ptr_eq(other) {
+            return;
+        }
+        let a = self.spans.as_slice();
+        let b = other.spans.as_slice();
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut cur_a = a.first().copied();
+        let mut cur_b = b.first().copied();
+
+        while cur_a.is_some() || cur_b.is_some() {
+            match (cur_a, cur_b) {
+                (Some(sa), None) => {
+                    if f(sa.start, sa.end, Some(sa.style_id), None).is_break() {
+                        return;
+                    }
+                    i += 1;
+                    cur_a = a.get(i).copied();
+                }
+                (None, Some(sb)) => {
+                    if f(sb.start, sb.end, None, Some(sb.style_id)).is_break() {
+                        return;
+                    }
+                    j += 1;
+                    cur_b = b.get(j).copied();
+                }
+                (Some(sa), Some(sb)) => {
+                    if sa.end < sb.start {
+                        if f(sa.start, sa.end, Some(sa.style_id), None).is_break() {
+                            return;
+                        }
+                        i += 1;
+                        cur_a = a.get(i).copied();
+                    } else if sb.end < sa.start {
+                        if f(sb.start, sb.end, None, Some(sb.style_id)).is_break() {
+                            return;
+                        }
+                        j += 1;
+                        cur_b = b.get(j).copied();
+                    } else {
+                        if sa.start < sb.start
+                            && f(sa.start, sb.start - 1, Some(sa.style_id), None).is_break()
+                        {
+                            return;
+                        } else if sb.start < sa.start
+                            && f(sb.start, sa.start - 1, None, Some(sb.style_id)).is_break()
+                        {
+                            return;
+                        }
+                        let ov_start = sa.start.max(sb.start);
+                        let ov_end = sa.end.min(sb.end);
+                        if sa.style_id != sb.style_id
+                            && f(ov_start, ov_end, Some(sa.style_id), Some(sb.style_id)).is_break()
+                        {
+                            return;
+                        }
+                        if sa.end > ov_end {
+                            cur_a = Some(StyleSpan {
+                                start: ov_end + 1,
+                                end: sa.end,
+                                style_id: sa.style_id,
+                            });
+                        } else {
+                            i += 1;
+                            cur_a = a.get(i).copied();
+                        }
+                        if sb.end > ov_end {
+                            cur_b = Some(StyleSpan {
+                                start: ov_end + 1,
+                                end: sb.end,
+                                style_id: sb.style_id,
+                            });
+                        } else {
+                            j += 1;
+                            cur_b = b.get(j).copied();
+                        }
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+    }
+
+    /// Check whether `self` and `other` have identical styles throughout `[start, end]` in
+    /// `O(log spans + overlapping)` time.
+    pub fn equal_in_range(&self, other: &Self, start: u32, end: u32) -> bool {
+        if start > end || self.ptr_eq(other) {
+            return true;
+        }
+        self.spans_in_range(start, end)
+            .eq(other.spans_in_range(start, end))
+    }
+
+    pub fn clear(&mut self) {
+        if self.len != 0 {
+            *self = Self::default();
+        }
+    }
+
+    fn refresh_overflow(&mut self) {
+        let has_overflow = self
+            .spans
+            .last()
+            .is_some_and(|s| (s.end as usize) >= STATIC_INDEX_CAP);
+        if has_overflow {
+            self.overflow = build_overflow_from_style_spans(&self.spans);
+        } else if !self.overflow.is_empty() {
+            self.overflow = empty_style_overflow();
+        }
+    }
+
+    fn insert_range_raw(&mut self, start: u32, end: u32, style_id: u16) -> bool {
+        if start > end {
+            return false;
+        }
+        let pos = self.spans.partition_point(|s| s.start <= start);
+        if pos > 0 {
+            let prev = self.spans[pos - 1];
+            if prev.start <= start && end <= prev.end && prev.style_id == style_id {
+                return false;
+            }
+        }
+        // O(1) amortized fast path for strictly ascending / contiguous tail writes.
+        if let Some(&last) = self.spans.last() {
+            if start > last.end {
+                let added = (end - start) as usize + 1;
+                let spans = Arc::make_mut(&mut self.spans);
+                if last.style_id == style_id && last.end.checked_add(1) == Some(start) {
+                    spans.last_mut().unwrap().end = end;
+                } else {
+                    spans.push(StyleSpan {
+                        start,
+                        end,
+                        style_id,
+                    });
+                }
+                self.len += added;
+                if (end as usize) >= STATIC_INDEX_CAP {
+                    self.refresh_overflow();
+                }
+                return true;
+            }
+        } else {
+            self.spans = Arc::new(vec![StyleSpan {
+                start,
+                end,
+                style_id,
+            }]);
+            self.len = (end - start) as usize + 1;
+            if (end as usize) >= STATIC_INDEX_CAP {
+                self.refresh_overflow();
+            }
+            return true;
+        }
+
+        let first = self.spans.partition_point(|s| s.end < start);
+        let after = first + self.spans[first..].partition_point(|s| s.start <= end);
+
+        let mut new_start = start;
+        let mut new_end = end;
+        let mut left_rem: Option<StyleSpan> = None;
+        let mut right_rem: Option<StyleSpan> = None;
+
+        if first < after {
+            let s_first = self.spans[first];
+            if s_first.start < start {
+                if s_first.style_id == style_id {
+                    new_start = s_first.start;
+                } else {
+                    left_rem = Some(StyleSpan {
+                        start: s_first.start,
+                        end: start - 1,
+                        style_id: s_first.style_id,
+                    });
+                }
+            }
+            let s_last = self.spans[after - 1];
+            if s_last.end > end {
+                if s_last.style_id == style_id {
+                    new_end = s_last.end;
+                } else {
+                    right_rem = Some(StyleSpan {
+                        start: end + 1,
+                        end: s_last.end,
+                        style_id: s_last.style_id,
+                    });
+                }
+            }
+        }
+
+        let mut splice_start = first;
+        if left_rem.is_none() && splice_start > 0 {
+            let prev = self.spans[splice_start - 1];
+            if prev.style_id == style_id && prev.end.checked_add(1) == Some(new_start) {
+                new_start = prev.start;
+                splice_start -= 1;
+            }
+        }
+        let mut splice_end = after;
+        if right_rem.is_none() && splice_end < self.spans.len() {
+            let next = self.spans[splice_end];
+            if next.style_id == style_id && new_end.checked_add(1) == Some(next.start) {
+                new_end = next.end;
+                splice_end += 1;
+            }
+        }
+
+        let mut repl = [StyleSpan::new(0, 0, 0); 3];
+        let mut repl_len = 0usize;
+        if let Some(l) = left_rem {
+            repl[repl_len] = l;
+            repl_len += 1;
+        }
+        repl[repl_len] = StyleSpan {
+            start: new_start,
+            end: new_end,
+            style_id,
+        };
+        repl_len += 1;
+        if let Some(r) = right_rem {
+            repl[repl_len] = r;
+            repl_len += 1;
+        }
+
+        let removed_len: usize = self.spans[splice_start..splice_end]
+            .iter()
+            .map(StyleSpan::len)
+            .sum();
+        let added_len: usize = repl[..repl_len].iter().map(StyleSpan::len).sum();
+        let spans = Arc::make_mut(&mut self.spans);
+        spans.splice(splice_start..splice_end, repl[..repl_len].iter().copied());
+        self.len = self.len + added_len - removed_len;
+        self.refresh_overflow();
+        true
+    }
+
+    /// Set a single index's style (`style_id == 0` removes it). Returns `true` if changed.
+    pub fn set(&mut self, idx: u32, style_id: u16) -> bool {
+        if style_id == 0 {
+            self.clear_range(idx, idx)
+        } else {
+            self.insert_range_raw(idx, idx, style_id)
+        }
+    }
+
+    /// Set an inclusive range `[start, end]` to `style_id` (`style_id == 0` clears it).
+    /// Returns `true` if changed.
+    pub fn set_range(&mut self, start: u32, end: u32, style_id: u16) -> bool {
+        if start > end {
+            return false;
+        }
+        if style_id == 0 {
+            self.clear_range(start, end)
+        } else {
+            self.insert_range_raw(start, end, style_id)
+        }
+    }
+
+    /// Remove all styled entries in `[start, end]`. Returns `true` if any entry was removed.
+    pub fn clear_range(&mut self, start: u32, end: u32) -> bool {
+        if start > end || self.spans.is_empty() {
+            return false;
+        }
+        let first = self.spans.partition_point(|s| s.end < start);
+        if first >= self.spans.len() || self.spans[first].start > end {
+            return false;
+        }
+        let after = first + self.spans[first..].partition_point(|s| s.start <= end);
+        let mut repl = [StyleSpan::new(0, 0, 0); 2];
+        let mut repl_len = 0usize;
+        let s_first = self.spans[first];
+        if s_first.start < start {
+            repl[repl_len] = StyleSpan {
+                start: s_first.start,
+                end: start - 1,
+                style_id: s_first.style_id,
+            };
+            repl_len += 1;
+        }
+        let s_last = self.spans[after - 1];
+        if s_last.end > end {
+            repl[repl_len] = StyleSpan {
+                start: end + 1,
+                end: s_last.end,
+                style_id: s_last.style_id,
+            };
+            repl_len += 1;
+        }
+        if first == 0 && after == self.spans.len() && repl_len == 0 {
+            *self = Self::default();
+            return true;
+        }
+        let removed_len: usize = self.spans[first..after].iter().map(StyleSpan::len).sum();
+        let kept_len: usize = repl[..repl_len].iter().map(StyleSpan::len).sum();
+        let spans = Arc::make_mut(&mut self.spans);
+        spans.splice(first..after, repl[..repl_len].iter().copied());
+        self.len = self.len + kept_len - removed_len;
+        self.refresh_overflow();
+        true
+    }
+
+    /// Exact `HashMap::insert` drop-in (preserves explicit `0` pin if inserted directly).
+    pub fn insert(&mut self, idx: u32, style_id: u16) -> Option<u16> {
+        let prev = self.get(&idx).copied();
+        if prev != Some(style_id) {
+            self.insert_range_raw(idx, idx, style_id);
+        }
+        prev
+    }
+
+    /// Exact `HashMap::remove` drop-in.
+    pub fn remove(&mut self, idx: &u32) -> Option<u16> {
+        let prev = self.get(idx).copied();
+        if prev.is_some() {
+            self.clear_range(*idx, *idx);
+        }
+        prev
+    }
+
+    fn apply_sorted_runs(&mut self, runs: &[(u32, u32, Option<u16>)]) -> bool {
+        if runs.is_empty() {
+            return false;
+        }
+        if !self.spans.is_empty() && runs.len() <= 8 {
+            let mut changed = false;
+            for &(lo, hi, val) in runs {
+                changed |= match val {
+                    Some(sid) => self.insert_range_raw(lo, hi, sid),
+                    None => self.clear_range(lo, hi),
+                };
+            }
+            return changed;
+        }
+        let (merged, len) = merge_style_spans_with_runs(&self.spans, runs);
+        if merged == *self.spans {
+            return false;
+        }
+        if merged.is_empty() {
+            *self = Self::default();
+        } else {
+            self.overflow = build_overflow_from_style_spans(&merged);
+            self.spans = Arc::new(merged);
+            self.len = len;
+        }
+        true
+    }
+
+    /// Batch-update entries (`style_id == 0` removes, non-zero sets) with automatic span coalescing.
+    /// Returns `true` if any index changed.
+    pub fn set_batch(&mut self, entries: impl IntoIterator<Item = (u32, u16)>) -> bool {
+        let runs = collect_entries_to_runs(entries, true);
+        self.apply_sorted_runs(&runs)
+    }
+
+    /// Batch-update sorted, non-overlapping spans `(start, end, style_id)` (`0` clears).
+    /// Returns `true` if any index changed.
+    ///
+    /// If the input violates strict ascending disjoint ordering, falls back to applying
+    /// each range in input order via [`Self::set_range`] so span invariants are always preserved.
+    pub fn set_sorted_ranges(
+        &mut self,
+        ranges: impl IntoIterator<Item = (u32, u32, u16)>,
+    ) -> bool {
+        let mut iter = ranges.into_iter();
+        let mut runs: Vec<(u32, u32, Option<u16>)> = Vec::new();
+        while let Some((lo, hi, sid)) = iter.next() {
+            if lo > hi {
+                continue;
+            }
+            let val = (sid != 0).then_some(sid);
+            if let Some(last) = runs.last_mut() {
+                if last.1 < lo {
+                    if last.2 == val && last.1.checked_add(1) == Some(lo) {
+                        last.1 = hi;
+                    } else {
+                        runs.push((lo, hi, val));
+                    }
+                } else {
+                    // Unsorted or overlapping input: fall back to ordered set_range writes
+                    // so later overlapping ranges win and span invariants cannot break.
+                    let before = self.clone();
+                    let _ = self.apply_sorted_runs(&runs);
+                    let _ = self.set_range(lo, hi, sid);
+                    for (r_lo, r_hi, r_sid) in iter {
+                        if r_lo <= r_hi {
+                            let _ = self.set_range(r_lo, r_hi, r_sid);
+                        }
+                    }
+                    if *self == before {
+                        *self = before;
+                        return false;
+                    }
+                    return true;
+                }
+            } else {
+                runs.push((lo, hi, val));
+            }
+        }
+        self.apply_sorted_runs(&runs)
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&u32, &mut u16) -> bool) {
+        if self.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let mut next: Vec<StyleSpan> = Vec::new();
+        for &span in self.spans.iter() {
+            for idx in span.start..=span.end {
+                let mut sid = span.style_id;
+                if f(&idx, &mut sid) {
+                    if sid != span.style_id {
+                        changed = true;
+                    }
+                    push_coalesced_span(&mut next, idx, idx, sid);
+                } else {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            *self = Self::from_coalesced(next);
+        }
+    }
+
+    /// Shift all style spans in `O(spans)` time for a structural insert or delete,
+    /// dropping any index `>= limit`.
+    pub fn shift_axis_bounded(&mut self, at: u32, n: u32, delete: bool, limit: u32) -> bool {
+        if n == 0 || self.spans.is_empty() {
+            return false;
+        }
+        if limit == 0 {
+            self.clear();
+            return true;
+        }
+        if self
+            .spans
+            .last()
+            .is_some_and(|s| s.end < at && s.end < limit)
+        {
+            return false;
+        }
+        let max_idx = limit - 1;
+        let mut raw = Vec::with_capacity(self.spans.len() + 1);
+        if delete {
+            let end_del = u64::from(at) + u64::from(n);
+            for &s in self.spans.iter() {
+                if s.end < at {
+                    if s.start <= max_idx {
+                        raw.push(StyleSpan::new(s.start, s.end.min(max_idx), s.style_id));
+                    }
+                } else if u64::from(s.start) >= end_del {
+                    let nlo = s.start - n;
+                    let nhi = s.end - n;
+                    if nlo <= max_idx {
+                        raw.push(StyleSpan::new(nlo, nhi.min(max_idx), s.style_id));
+                    }
+                } else {
+                    if s.start < at && s.start <= max_idx {
+                        raw.push(StyleSpan::new(s.start, (at - 1).min(max_idx), s.style_id));
+                    }
+                    if u64::from(s.end) >= end_del && at <= max_idx {
+                        raw.push(StyleSpan::new(at, (s.end - n).min(max_idx), s.style_id));
+                    }
+                }
+            }
+        } else {
+            for &s in self.spans.iter() {
+                if s.end < at {
+                    if s.start <= max_idx {
+                        raw.push(StyleSpan::new(s.start, s.end.min(max_idx), s.style_id));
+                    }
+                } else if s.start >= at {
+                    if let Some(nlo) = s.start.checked_add(n)
+                        && nlo <= max_idx
+                    {
+                        let nhi = s.end.saturating_add(n).min(max_idx);
+                        raw.push(StyleSpan::new(nlo, nhi, s.style_id));
+                    }
+                } else {
+                    if s.start <= max_idx {
+                        raw.push(StyleSpan::new(s.start, (at - 1).min(max_idx), s.style_id));
+                    }
+                    if let Some(nlo) = at.checked_add(n)
+                        && nlo <= max_idx
+                    {
+                        let nhi = s.end.saturating_add(n).min(max_idx);
+                        raw.push(StyleSpan::new(nlo, nhi, s.style_id));
+                    }
+                }
+            }
+        }
+        let (merged, len) = coalesce_sorted_style_spans(raw);
+        if merged == *self.spans {
+            return false;
+        }
+        if merged.is_empty() {
+            *self = Self::default();
+        } else {
+            self.overflow = build_overflow_from_style_spans(&merged);
+            self.spans = Arc::new(merged);
+            self.len = len;
+        }
+        true
+    }
+
+    /// Delete all indices inside sorted disjoint closed `del_intervals` and shift surviving
+    /// spans down in `O(spans + del_intervals)` time, dropping any index `>= limit`.
+    pub fn shift_delete_intervals_bounded(
+        &mut self,
+        del_intervals: &[(u32, u32)],
+        limit: u32,
+    ) -> bool {
+        if limit == 0 {
+            if self.is_empty() {
+                return false;
+            }
+            self.clear();
+            return true;
+        }
+        self.shift_delete_intervals_with_max(del_intervals, limit - 1)
+    }
+
+    pub fn shift_delete_intervals(&mut self, del_intervals: &[(u32, u32)]) -> bool {
+        self.shift_delete_intervals_with_max(del_intervals, u32::MAX)
+    }
+
+    fn shift_delete_intervals_with_max(
+        &mut self,
+        del_intervals: &[(u32, u32)],
+        max_idx: u32,
+    ) -> bool {
+        if del_intervals.is_empty() || self.spans.is_empty() {
+            return false;
+        }
+        let first_del = del_intervals[0].0;
+        if self
+            .spans
+            .last()
+            .is_some_and(|s| s.end < first_del && s.end <= max_idx)
+        {
+            return false;
+        }
+        let mut raw: Vec<StyleSpan> = Vec::with_capacity(self.spans.len());
+        let mut di = 0usize;
+        let mut deleted_before = 0u64;
+
+        for &s in self.spans.iter() {
+            let mut lo = s.start;
+            let hi = s.end.min(max_idx);
+            if lo > hi {
+                continue;
+            }
+            while di < del_intervals.len() && del_intervals[di].1 < lo {
+                let (d_lo, d_hi) = del_intervals[di];
+                if d_lo <= d_hi {
+                    deleted_before += u64::from(d_hi) - u64::from(d_lo) + 1;
+                }
+                di += 1;
+            }
+            let mut cur_del_idx = di;
+            let mut cur_shift = deleted_before;
+            let mut exhausted = false;
+            while cur_del_idx < del_intervals.len() {
+                let (d_lo, d_hi) = del_intervals[cur_del_idx];
+                if d_lo > d_hi {
+                    cur_del_idx += 1;
+                    continue;
+                }
+                if d_lo > hi {
+                    break;
+                }
+                if lo < d_lo {
+                    let shift = cur_shift as u32;
+                    raw.push(StyleSpan::new(
+                        lo - shift,
+                        (d_lo - 1) - shift,
+                        s.style_id,
+                    ));
+                }
+                cur_shift += u64::from(d_hi) - u64::from(d_lo) + 1;
+                cur_del_idx += 1;
+                let Some(next_lo) = d_hi.checked_add(1) else {
+                    exhausted = true;
+                    break;
+                };
+                lo = next_lo;
+                if lo > hi {
+                    break;
+                }
+            }
+            if !exhausted && lo <= hi {
+                let shift = cur_shift as u32;
+                raw.push(StyleSpan::new(lo - shift, hi - shift, s.style_id));
+            }
+            while di < del_intervals.len() && del_intervals[di].1 <= hi {
+                let (d_lo, d_hi) = del_intervals[di];
+                if d_lo <= d_hi {
+                    deleted_before += u64::from(d_hi) - u64::from(d_lo) + 1;
+                }
+                di += 1;
+            }
+        }
+
+        let (merged, len) = coalesce_sorted_style_spans(raw);
+        if merged == *self.spans {
+            return false;
+        }
+        if merged.is_empty() {
+            *self = Self::default();
+        } else {
+            self.overflow = build_overflow_from_style_spans(&merged);
+            self.spans = Arc::new(merged);
+            self.len = len;
+        }
+        true
+    }
+
+    /// Remap style spans for multi-point non-deleting insertions (e.g. `MappedShift` subtotals)
+    /// in `O(spans + insertions * log(span))` without expanding large spans.
+    pub fn remap_insertions(&mut self, map: impl Fn(u32) -> Option<u32>) -> bool {
+        if self.spans.is_empty() {
+            return false;
+        }
+        fn split_span(
+            lo: u32,
+            hi: u32,
+            style_id: u16,
+            map: &impl Fn(u32) -> Option<u32>,
+            out: &mut Vec<StyleSpan>,
+        ) {
+            match (map(lo), map(hi)) {
+                (None, None) => {}
+                (Some(a), Some(b)) if b >= a && b - a == hi - lo => {
+                    out.push(StyleSpan::new(a, b, style_id));
+                }
+                _ if lo == hi => {
+                    if let Some(a) = map(lo) {
+                        out.push(StyleSpan::new(a, a, style_id));
+                    }
+                }
+                _ => {
+                    let mid = lo + (hi - lo) / 2;
+                    split_span(lo, mid, style_id, map, out);
+                    split_span(mid + 1, hi, style_id, map, out);
+                }
+            }
+        }
+        let mut raw = Vec::with_capacity(self.spans.len());
+        for &s in self.spans.iter() {
+            split_span(s.start, s.end, s.style_id, &map, &mut raw);
+        }
+        let (merged, len) = coalesce_sorted_style_spans(raw);
+        if merged == *self.spans {
+            return false;
+        }
+        if merged.is_empty() {
+            *self = Self::default();
+        } else {
+            self.overflow = build_overflow_from_style_spans(&merged);
+            self.spans = Arc::new(merged);
+            self.len = len;
+        }
+        true
+    }
+
+    /// Permute band `[from, from + n)` moved to `at` in `O(spans log spans)` time.
+    pub fn permute_band(&mut self, from: u32, n: u32, at: u32) -> bool {
+        if n == 0 || from == at || self.spans.is_empty() {
+            return false;
+        }
+        let lo = from.min(at);
+        let hi_excl = (u64::from(from) + u64::from(n)).max(u64::from(at) + u64::from(n));
+        let hi_incl = (hi_excl - 1).min(u64::from(u32::MAX)) as u32;
+        if !self.intersects_range(lo, hi_incl) {
+            return false;
+        }
+        let mut raw = Vec::with_capacity(self.spans.len() + 2);
+        for &s in self.spans.iter() {
+            for (pa, pb) in crate::transform::permute_axis_range_split(s.start, s.end, from, n, at)
+            {
+                raw.push(StyleSpan::new(pa, pb, s.style_id));
+            }
+        }
+        raw.sort_unstable_by_key(|s| s.start);
+        let (merged, len) = coalesce_sorted_style_spans(raw);
+        if merged == *self.spans {
+            return false;
+        }
+        if merged.is_empty() {
+            *self = Self::default();
+        } else {
+            self.overflow = build_overflow_from_style_spans(&merged);
+            self.spans = Arc::new(merged);
+            self.len = len;
+        }
+        true
+    }
+
+    pub fn iter(&self) -> AxisStylesIter<'_> {
+        AxisStylesIter {
+            spans: &self.spans,
+            overflow: &self.overflow,
+            span_idx: 0,
+            cur: self.spans.first().map_or(0, |s| s.start),
+            rem: self.len,
+        }
+    }
+
+    pub fn keys(&self) -> AxisStylesKeys<'_> {
+        AxisStylesKeys {
+            spans: &self.spans,
+            overflow: &self.overflow,
+            span_idx: 0,
+            cur: self.spans.first().map_or(0, |s| s.start),
+            rem: self.len,
+        }
+    }
+
+    pub fn values(&self) -> AxisStylesValues<'_> {
+        AxisStylesValues {
+            spans: &self.spans,
+            span_idx: 0,
+            cur: self.spans.first().map_or(0, |s| s.start),
+            rem: self.len,
+        }
+    }
+}
+
+pub struct AxisStylesIter<'a> {
+    spans: &'a [StyleSpan],
+    overflow: &'a [u32],
+    span_idx: usize,
+    cur: u32,
+    rem: usize,
+}
+
+impl<'a> Iterator for AxisStylesIter<'a> {
+    type Item = (&'a u32, &'a u16);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rem == 0 {
+            return None;
+        }
+        let span = &self.spans[self.span_idx];
+        let v = self.cur;
+        self.rem -= 1;
+        if v == span.end {
+            self.span_idx += 1;
+            if let Some(next_span) = self.spans.get(self.span_idx) {
+                self.cur = next_span.start;
+            }
+        } else {
+            self.cur = v + 1;
+        }
+        Some((resolve_index_ref(v, self.overflow), &span.style_id))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.rem, Some(self.rem))
+    }
+}
+
+impl ExactSizeIterator for AxisStylesIter<'_> {}
+
+pub struct AxisStylesKeys<'a> {
+    spans: &'a [StyleSpan],
+    overflow: &'a [u32],
+    span_idx: usize,
+    cur: u32,
+    rem: usize,
+}
+
+impl<'a> Iterator for AxisStylesKeys<'a> {
+    type Item = &'a u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rem == 0 {
+            return None;
+        }
+        let span = &self.spans[self.span_idx];
+        let v = self.cur;
+        self.rem -= 1;
+        if v == span.end {
+            self.span_idx += 1;
+            if let Some(next_span) = self.spans.get(self.span_idx) {
+                self.cur = next_span.start;
+            }
+        } else {
+            self.cur = v + 1;
+        }
+        Some(resolve_index_ref(v, self.overflow))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.rem, Some(self.rem))
+    }
+}
+
+impl ExactSizeIterator for AxisStylesKeys<'_> {}
+
+pub struct AxisStylesValues<'a> {
+    spans: &'a [StyleSpan],
+    span_idx: usize,
+    cur: u32,
+    rem: usize,
+}
+
+impl<'a> Iterator for AxisStylesValues<'a> {
+    type Item = &'a u16;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rem == 0 {
+            return None;
+        }
+        let span = &self.spans[self.span_idx];
+        let v = self.cur;
+        self.rem -= 1;
+        if v == span.end {
+            self.span_idx += 1;
+            if let Some(next_span) = self.spans.get(self.span_idx) {
+                self.cur = next_span.start;
+            }
+        } else {
+            self.cur = v + 1;
+        }
+        Some(&span.style_id)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.rem, Some(self.rem))
+    }
+}
+
+impl ExactSizeIterator for AxisStylesValues<'_> {}
+
+pub struct AxisStylesIntoIter {
+    spans: Vec<StyleSpan>,
+    span_idx: usize,
+    cur: u32,
+    rem: usize,
+}
+
+impl Iterator for AxisStylesIntoIter {
+    type Item = (u32, u16);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rem == 0 {
+            return None;
+        }
+        let span = self.spans[self.span_idx];
+        let v = self.cur;
+        self.rem -= 1;
+        if v == span.end {
+            self.span_idx += 1;
+            if let Some(next_span) = self.spans.get(self.span_idx) {
+                self.cur = next_span.start;
+            }
+        } else {
+            self.cur = v + 1;
+        }
+        Some((v, span.style_id))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.rem, Some(self.rem))
+    }
+}
+
+impl ExactSizeIterator for AxisStylesIntoIter {}
+
+impl IntoIterator for AxisStyles {
+    type Item = (u32, u16);
+    type IntoIter = AxisStylesIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let spans = Arc::unwrap_or_clone(self.spans);
+        let cur = spans.first().map_or(0, |s| s.start);
+        AxisStylesIntoIter {
+            spans,
+            span_idx: 0,
+            cur,
+            rem: self.len,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a AxisStyles {
+    type Item = (&'a u32, &'a u16);
+    type IntoIter = AxisStylesIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl std::ops::Index<&u32> for AxisStyles {
+    type Output = u16;
+
+    #[inline]
+    fn index(&self, idx: &u32) -> &Self::Output {
+        self.get(idx).expect("no entry found for key")
+    }
+}
+
 /// Excel 96 DPI 的默认列宽（54 pt = 72 px）
 pub const DEFAULT_COL_W: f32 = 72.0;
 /// Excel 96 DPI 的默认行高（14.25 pt = 19 px）
@@ -1885,5 +3354,317 @@ mod tests {
         assert!(hi_max.covers_range(u32::MAX - 2, u32::MAX));
         assert!(hi_max.covers_range(u32::MAX, u32::MAX));
         assert!(!hi_max.covers_range(u32::MAX - 3, u32::MAX));
+    }
+
+    #[test]
+    fn axis_styles_500k_compression_coalesce_split_and_cow() {
+        // 1) Range set compresses 500,000 contiguous styled rows into 1 span.
+        let mut s = AxisStyles::new();
+        assert!(s.set_range(0, 499_999, 7));
+        assert_eq!(s.span_count(), 1);
+        assert_eq!(s.len(), 500_000);
+        assert_eq!(s.spans(), &[StyleSpan::new(0, 499_999, 7)]);
+        assert!(s.heap_bytes() <= 64, "1 span should stay tiny, got {} B", s.heap_bytes());
+        assert_eq!(s.get(&0), Some(&7));
+        assert_eq!(s.get(&250_000), Some(&7));
+        assert_eq!(s.get(&499_999), Some(&7));
+        assert_eq!(s.get(&500_000), None);
+
+        // 2) Sequential per-row set AND set_batch ALSO compress 500,000 rows to 1 span.
+        let mut seq = AxisStyles::new();
+        for r in 0..500_000u32 {
+            assert!(seq.set(r, 7));
+        }
+        assert_eq!(seq.span_count(), 1);
+        assert_eq!(seq, s);
+
+        let mut batched = AxisStyles::new();
+        assert!(batched.set_batch((0..500_000u32).map(|r| (r, 7))));
+        assert_eq!(batched.span_count(), 1);
+        assert_eq!(batched, s);
+
+        // 3) O(1) CoW clone & no-op mutation preserves Arc pointer sharing.
+        let snap = s.clone();
+        assert!(s.ptr_eq(&snap));
+        assert!(!s.set(250_000, 7));
+        assert!(!s.set_range(100, 200, 7));
+        assert!(s.ptr_eq(&snap));
+
+        // 4) Interior edit splits 1 span into 3 and isolates CoW snapshot.
+        assert!(s.set(250_000, 9));
+        assert!(!s.ptr_eq(&snap));
+        assert_eq!(snap.span_count(), 1);
+        assert_eq!(snap.get(&250_000), Some(&7));
+        assert_eq!(
+            s.spans(),
+            &[
+                StyleSpan::new(0, 249_999, 7),
+                StyleSpan::new(250_000, 250_000, 9),
+                StyleSpan::new(250_001, 499_999, 7),
+            ]
+        );
+        assert_eq!(s.len(), 500_000);
+
+        // 5) Restoring interior index re-coalesces back into 1 span.
+        assert!(s.set(250_000, 7));
+        assert_eq!(s.span_count(), 1);
+        assert_eq!(s.spans(), &[StyleSpan::new(0, 499_999, 7)]);
+
+        // 6) Interior remove / clear_range splits into 2 spans; filling gap re-coalesces.
+        assert_eq!(s.remove(&100_000), Some(7));
+        assert_eq!(s.len(), 499_999);
+        assert_eq!(
+            s.spans(),
+            &[
+                StyleSpan::new(0, 99_999, 7),
+                StyleSpan::new(100_001, 499_999, 7),
+            ]
+        );
+        assert!(s.clear_range(100_000, 100_010));
+        assert_eq!(
+            s.spans(),
+            &[
+                StyleSpan::new(0, 99_999, 7),
+                StyleSpan::new(100_011, 499_999, 7),
+            ]
+        );
+        assert!(s.set_range(100_000, 100_010, 7));
+        assert_eq!(s.span_count(), 1);
+        assert_eq!(s.len(), 500_000);
+
+        // 7) Explicit 0 pin via insert vs removal via set(idx, 0).
+        let mut pin = AxisStyles::new();
+        assert_eq!(pin.insert(4, 0), None);
+        assert_eq!(pin.get(&4), Some(&0));
+        assert!(pin.contains_key(&4));
+        assert!(pin.set(4, 0));
+        assert_eq!(pin.get(&4), None);
+        assert!(pin.is_empty());
+
+        // 8) Unsorted + duplicate set_batch preserves last-write-wins & coalesces.
+        let mut uns = AxisStyles::new();
+        assert!(uns.set_batch([(5, 1), (3, 1), (4, 2), (4, 1), (6, 3), (6, 0)]));
+        assert_eq!(uns.spans(), &[StyleSpan::new(3, 5, 1)]);
+        assert_eq!(uns.len(), 3);
+
+        // 9) u32::MAX boundary without overflow.
+        let mut hi = AxisStyles::new();
+        assert!(hi.set_range(u32::MAX - 2, u32::MAX, 5));
+        assert_eq!(hi.len(), 3);
+        assert_eq!(hi.get(&u32::MAX), Some(&5));
+        assert_eq!(
+            hi.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+            vec![(u32::MAX - 2, 5), (u32::MAX - 1, 5), (u32::MAX, 5)]
+        );
+        assert!(hi.clear_range(u32::MAX - 1, u32::MAX - 1));
+        assert_eq!(
+            hi.spans(),
+            &[
+                StyleSpan::new(u32::MAX - 2, u32::MAX - 2, 5),
+                StyleSpan::new(u32::MAX, u32::MAX, 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn axis_styles_structural_shift_delete_remap_and_permute() {
+        let mut s = AxisStyles::new();
+        s.set_range(0, 99, 1);
+        s.set_range(100, 199, 2);
+
+        // Insert 5 rows inside span 1 at row 50 -> splits [0..99] into [0..49] and [55..104].
+        assert!(s.shift_axis_bounded(50, 5, false, 1_048_576));
+        assert_eq!(
+            s.spans(),
+            &[
+                StyleSpan::new(0, 49, 1),
+                StyleSpan::new(55, 104, 1),
+                StyleSpan::new(105, 204, 2),
+            ]
+        );
+
+        // Delete the 5 inserted blank rows -> re-coalesces [0..49] and [50..99] into [0..99].
+        assert!(s.shift_axis_bounded(50, 5, true, 1_048_576));
+        assert_eq!(
+            s.spans(),
+            &[StyleSpan::new(0, 99, 1), StyleSpan::new(100, 199, 2)]
+        );
+
+        // Delete rows across boundary [90..=109] -> trims both spans cleanly.
+        assert!(s.shift_delete_intervals_bounded(&[(10, 19), (90, 109)], 1_048_576));
+        assert_eq!(
+            s.spans(),
+            &[StyleSpan::new(0, 79, 1), StyleSpan::new(80, 169, 2)]
+        );
+
+        // Permute band forward and back restores original spans.
+        let before_perm = s.clone();
+        assert!(s.permute_band(75, 10, 10));
+        assert_ne!(s, before_perm);
+        assert!(s.permute_band(10, 10, 75));
+        assert_eq!(s, before_perm);
+
+        // Multi-point remap_insertions splits a large span accurately.
+        let mut sub = AxisStyles::new();
+        sub.set_range(0, 9_999, 4);
+        let ins = [100u32, 5_000u32];
+        assert!(sub.remap_insertions(|r| {
+            let delta = ins.partition_point(|&p| p <= r) as u32;
+            Some(r + delta)
+        }));
+        assert_eq!(
+            sub.spans(),
+            &[
+                StyleSpan::new(0, 99, 4),
+                StyleSpan::new(101, 5_000, 4),
+                StyleSpan::new(5_002, 10_001, 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn axis_styles_and_cell_metadata_serde_wire_compat() {
+        let mut styles = AxisStyles::new();
+        styles.set_range(2, 4, 9);
+        styles.set(10, 3);
+        let json = serde_json::to_string(&styles).unwrap();
+        let as_map: std::collections::HashMap<u32, u16> = serde_json::from_str(&json).unwrap();
+        assert_eq!(styles, as_map);
+        let roundtrip: AxisStyles = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, styles);
+        assert_eq!(
+            roundtrip.spans(),
+            &[StyleSpan::new(2, 4, 9), StyleSpan::new(10, 10, 3)]
+        );
+
+        let mut levels: crate::model::CellMetadata<u32, u8> = Default::default();
+        levels.insert(1, 2);
+        levels.insert(5, 3);
+        let ljson = serde_json::to_string(&levels).unwrap();
+        let lmap: std::collections::HashMap<u32, u8> = serde_json::from_str(&ljson).unwrap();
+        assert_eq!(levels, lmap);
+        let lround: crate::model::CellMetadata<u32, u8> = serde_json::from_str(&ljson).unwrap();
+        assert_eq!(lround, levels);
+    }
+
+    #[test]
+    fn axis_styles_edge_cases_unsorted_u32_max_and_remap_none() {
+        // 1) set_sorted_ranges preserves span invariants even on unsorted or overlapping input.
+        let mut s = AxisStyles::new();
+        assert!(s.set_sorted_ranges([(10, 20, 1), (0, 5, 2)]));
+        assert_eq!(
+            s.spans(),
+            &[StyleSpan::new(0, 5, 2), StyleSpan::new(10, 20, 1)]
+        );
+        assert_eq!(s.get(&3), Some(&2));
+        assert_eq!(s.get(&15), Some(&1));
+
+        let mut ov = AxisStyles::new();
+        assert!(ov.set_sorted_ranges([(0, 10, 1), (5, 15, 2), (12, 13, 0)]));
+        assert_eq!(
+            ov.spans(),
+            &[
+                StyleSpan::new(0, 4, 1),
+                StyleSpan::new(5, 11, 2),
+                StyleSpan::new(14, 15, 2),
+            ]
+        );
+        assert_eq!(ov.len(), 14);
+        assert_eq!(ov.get(&4), Some(&1));
+        assert_eq!(ov.get(&5), Some(&2));
+        assert_eq!(ov.get(&12), None);
+
+        // Logical no-op overlapping input restores original Arc sharing and returns false.
+        let snap = ov.clone();
+        assert!(!ov.set_sorted_ranges([(100, 110, 9), (100, 110, 0)]));
+        assert!(ov.ptr_eq(&snap));
+
+        // 2) shift_axis_bounded delete at/past u32::MAX distinguishes exact boundary vs overflow.
+        let mut exact_edge = AxisStyles::new();
+        exact_edge.set_range(u32::MAX - 2, u32::MAX, 3);
+        // Deleting [u32::MAX - 1, u32::MAX) removes only u32::MAX - 1; u32::MAX shifts to u32::MAX - 1.
+        assert!(exact_edge.shift_axis_bounded(u32::MAX - 1, 1, true, u32::MAX));
+        assert_eq!(
+            exact_edge.spans(),
+            &[StyleSpan::new(u32::MAX - 2, u32::MAX - 1, 3)]
+        );
+
+        let mut top = AxisStyles::new();
+        top.set_range(u32::MAX - 5, u32::MAX, 3);
+        assert!(top.shift_axis_bounded(u32::MAX - 2, 10, true, u32::MAX));
+        assert_eq!(top.spans(), &[StyleSpan::new(u32::MAX - 5, u32::MAX - 3, 3)]);
+        assert_eq!(top.get(&u32::MAX), None);
+
+        let mut at_max = AxisStyles::new();
+        at_max.set(u32::MAX, 4);
+        assert!(at_max.shift_axis_bounded(u32::MAX - 1, 5, true, u32::MAX));
+        assert!(at_max.is_empty());
+
+        // 3) shift_delete_intervals handles (0, u32::MAX) and d_hi == u32::MAX without overflow
+        //    or bogus retained u32::MAX entry.
+        let mut full_del = AxisStyles::new();
+        full_del.set_range(u32::MAX - 3, u32::MAX, 6);
+        assert!(full_del.shift_delete_intervals(&[(0, u32::MAX)]));
+        assert!(full_del.is_empty());
+
+        let mut tail_del = AxisStyles::new();
+        tail_del.set_range(u32::MAX - 5, u32::MAX, 7);
+        assert!(tail_del.shift_delete_intervals(&[(u32::MAX - 2, u32::MAX)]));
+        assert_eq!(
+            tail_del.spans(),
+            &[StyleSpan::new(u32::MAX - 5, u32::MAX - 3, 7)]
+        );
+        assert_eq!(tail_del.get(&u32::MAX), None);
+
+        let mut split_del = AxisStyles::new();
+        split_del.set_range(10, 12, 8);
+        split_del.set_range(u32::MAX - 1, u32::MAX, 9);
+        assert!(split_del.shift_delete_intervals(&[(0, 5), (u32::MAX, u32::MAX)]));
+        assert_eq!(
+            split_del.spans(),
+            &[
+                StyleSpan::new(4, 6, 8),
+                StyleSpan::new(u32::MAX - 7, u32::MAX - 7, 9),
+            ]
+        );
+        assert_eq!(split_del.get(&u32::MAX), None);
+
+        // 4) remap_insertions short-circuits (None, None) in O(1) and straddling cutoff in O(log N).
+        let calls = std::cell::Cell::new(0usize);
+        let mut all_oob = AxisStyles::new();
+        all_oob.set_range(0, 499_999, 5);
+        assert!(all_oob.remap_insertions(|_| {
+            calls.set(calls.get() + 1);
+            None
+        }));
+        assert!(all_oob.is_empty());
+        assert_eq!(calls.get(), 2);
+
+        calls.set(0);
+        let mut half_oob = AxisStyles::new();
+        half_oob.set_range(0, 499_999, 5);
+        assert!(half_oob.remap_insertions(|r| {
+            calls.set(calls.get() + 1);
+            (r < 123_456).then_some(r + 10)
+        }));
+        assert_eq!(half_oob.spans(), &[StyleSpan::new(10, 123_465, 5)]);
+        assert!(
+            calls.get() < 128,
+            "expected O(log N) calls, got {}",
+            calls.get()
+        );
+
+        // 5) permute_band near u32::MAX does not overflow.
+        let mut near_max = AxisStyles::new();
+        near_max.set_range(u32::MAX - 4, u32::MAX - 3, 2);
+        assert!(near_max.permute_band(u32::MAX - 4, 2, u32::MAX - 6));
+        assert_eq!(
+            near_max.spans(),
+            &[StyleSpan::new(u32::MAX - 6, u32::MAX - 5, 2)]
+        );
+        // Band extending past u32::MAX with no overflow when spans are disjoint.
+        let mut low = AxisStyles::new();
+        low.set_range(0, 3, 1);
+        assert!(!low.permute_band(u32::MAX - 2, 10, u32::MAX - 5));
     }
 }

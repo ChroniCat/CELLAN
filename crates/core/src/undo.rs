@@ -960,10 +960,10 @@ pub struct MetaEdit {
     pub filter_hidden_explicit: bool,
     pub tables: Option<(Vec<crate::table::Table>, Vec<crate::table::Table>)>,
     pub outline: Option<(
-        std::collections::HashMap<u32, u8>,
-        std::collections::HashMap<u32, u8>,
-        std::collections::HashMap<u32, u8>,
-        std::collections::HashMap<u32, u8>,
+        crate::model::CellMetadata<u32, u8>,
+        crate::model::CellMetadata<u32, u8>,
+        crate::model::CellMetadata<u32, u8>,
+        crate::model::CellMetadata<u32, u8>,
     )>,
     pub rich: Vec<(
         (u32, u32),
@@ -3085,8 +3085,8 @@ impl TxAction {
 #[inline]
 pub(crate) fn effective_snapshot_style(
     styles: &crate::store::CellStyles,
-    row_styles: &crate::model::CellMetadata<u32, u16>,
-    col_styles: &crate::model::CellMetadata<u32, u16>,
+    row_styles: &crate::model::AxisStyles,
+    col_styles: &crate::model::AxisStyles,
     r: u32,
     c: u32,
 ) -> u16 {
@@ -3199,10 +3199,10 @@ struct CowBatchAction {
     after_cells: crate::store::Store,
     before_styles: crate::store::CellStyles,
     after_styles: crate::store::CellStyles,
-    before_row_styles: crate::model::CellMetadata<u32, u16>,
-    after_row_styles: crate::model::CellMetadata<u32, u16>,
-    before_col_styles: crate::model::CellMetadata<u32, u16>,
-    after_col_styles: crate::model::CellMetadata<u32, u16>,
+    before_row_styles: crate::model::AxisStyles,
+    after_row_styles: crate::model::AxisStyles,
+    before_col_styles: crate::model::AxisStyles,
+    after_col_styles: crate::model::AxisStyles,
     row_style_deltas: Vec<(u32, u16, u16)>,
     col_style_deltas: Vec<(u32, u16, u16)>,
     cell_mask: crate::model::CellJournal,
@@ -5259,7 +5259,7 @@ struct StyleColCache<'a> {
     c1: u32,
     col_fbs: Vec<u16>,
     pages: Vec<Vec<Option<&'a crate::store::StyleColumn>>>,
-    row_styles: &'a crate::model::CellMetadata<u32, u16>,
+    row_styles: &'a crate::model::AxisStyles,
 }
 
 impl<'a> StyleColCache<'a> {

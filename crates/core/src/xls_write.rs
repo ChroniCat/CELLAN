@@ -1062,10 +1062,10 @@ fn sheet_stream(
             }
         };
         ensure_sid(0);
-        for &sid in sheet.col_styles.values() {
+        for sid in sheet.col_styles.span_style_ids() {
             ensure_sid(sid);
         }
-        for &sid in sheet.row_styles.values() {
+        for sid in sheet.row_styles.span_style_ids() {
             ensure_sid(sid);
         }
         sheet
@@ -2388,10 +2388,10 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         ensure_sid(0);
         for &si in &parallel_indices {
             let sh = &wb.sheets[si];
-            for &sid in sh.col_styles.values() {
+            for sid in sh.col_styles.span_style_ids() {
                 ensure_sid(sid);
             }
-            for &sid in sh.row_styles.values() {
+            for sid in sh.row_styles.span_style_ids() {
                 ensure_sid(sid);
             }
             sh.styles.visit_column_style_runs(|_, _, _, sid| ensure_sid(sid));

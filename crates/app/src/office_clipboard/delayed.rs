@@ -43,8 +43,14 @@ fn rect_covers_sheet(source: &sheetcore::Sheet, (r1, c1, r2, c2): (u32, u32, u32
     if !styles_inside {
         return false;
     }
-    source.row_styles.keys().all(|&r| r >= r1 && r <= r2)
-        && source.col_styles.keys().all(|&c| c >= c1 && c <= c2)
+    source
+        .row_styles
+        .min_index()
+        .is_none_or(|lo| lo >= r1 && source.row_styles.max_index().unwrap() <= r2)
+        && source
+            .col_styles
+            .min_index()
+            .is_none_or(|lo| lo >= c1 && source.col_styles.max_index().unwrap() <= c2)
         && source
             .merges
             .iter()
@@ -267,10 +273,8 @@ impl Range {
             .any(|(&pos, link)| overlaps(&&link.rect(pos)) && source.hyperlinks.get(&pos) != live.hyperlinks.get(&pos)) {
             return false;
         }
-        for col in c1..=c2 {
-            if source.col_styles.get(&col) != live.col_styles.get(&col) {
-                return false;
-            }
+        if !source.col_styles.equal_in_range(&live.col_styles, c1, c2) {
+            return false;
         }
         let vis_set: Option<HashSet<u32>> = self
             .visible_rows
@@ -279,10 +283,22 @@ impl Range {
         let row_in_scope = |r: u32| -> bool {
             r >= r1 && r <= r2 && vis_set.as_ref().is_none_or(|s| s.contains(&r))
         };
-        for &r in source.row_styles.keys().chain(live.row_styles.keys()) {
-            if row_in_scope(r) && source.row_styles.get(&r) != live.row_styles.get(&r) {
-                return false;
+        let mut row_style_diff = false;
+        source.row_styles.visit_diff_spans(&live.row_styles, |lo, hi, _, _| {
+            if hi < r1 || lo > r2 {
+                return std::ops::ControlFlow::Continue(());
             }
+            let clo = lo.max(r1);
+            let chi = hi.min(r2);
+            if vis_set.is_none() || (clo..=chi).any(|r| vis_set.as_ref().unwrap().contains(&r)) {
+                row_style_diff = true;
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+        if row_style_diff {
+            return false;
         }
         // Rich runs can change while the displayed string and cell style remain identical.
         if source.rich.keys().chain(live.rich.keys()).any(|&(r,c)|
