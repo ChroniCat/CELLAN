@@ -556,6 +556,7 @@ pub(crate) fn run_frame(
         chrome_key_before_ui,
         focused_before_ui,
     );
+    sanitize_dangling_accesskit_focus(ctx);
     if frame_start.elapsed() >= Duration::from_millis(50) {
         host.ctx_mut().workspace.autosave_pace.note_slow_frame(Instant::now());
     }
@@ -6293,6 +6294,31 @@ fn drain_consumed_typing_events(
 // 7. Standalone Zero-SheetApp Unit Tests
 // ============================================================================
 
+/// 帧尾 AccessKit 焦点不变量兜底：
+/// egui 0.31 的 `Focus::end_pass` 会为首帧刚获焦（`recently_gained_focus`）的控件保留一帧焦点，
+/// 而 `ContextImpl::end_pass` 构造 `accesskit::TreeUpdate` 时直接填入 `memory.focused()`，
+/// 不校验该节点是否存在于 `this_pass.accesskit_state.nodes`；缺失时 Windows 侧 `accesskit_consumer`
+/// 会在 `Tree::validate_global` 直接 panic 闪退。
+/// 在不丢弃本 pass（`!ctx.will_discard()`）时，若焦点 ID 缺失于本 pass 节点表，则主动放弃该悬空焦点并重绘。
+pub(crate) fn sanitize_dangling_accesskit_focus(ctx: &egui::Context) {
+    if ctx.will_discard() {
+        return;
+    }
+    let Some(focused) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    let missing_node = ctx.viewport(|v| {
+        v.this_pass
+            .accesskit_state
+            .as_ref()
+            .is_some_and(|s| !s.nodes.contains_key(&focused))
+    });
+    if missing_node {
+        ctx.memory_mut(|m| m.surrender_focus(focused));
+        ctx.request_repaint();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6637,5 +6663,83 @@ mod tests {
             &mk(Key::ArrowDown, true, egui::Modifiers::NONE),
             true
         ));
+    }
+
+    #[test]
+    fn dangling_accesskit_focus_guard_prevents_tree_validation_panic() {
+        struct NoopHandler;
+        impl accesskit_consumer::TreeChangeHandler for NoopHandler {
+            fn node_added(&mut self, _node: &accesskit_consumer::Node) {}
+            fn node_updated(
+                &mut self,
+                _old_node: &accesskit_consumer::Node,
+                _new_node: &accesskit_consumer::Node,
+            ) {
+            }
+            fn focus_moved(
+                &mut self,
+                _old_node: Option<&accesskit_consumer::Node>,
+                _new_node: Option<&accesskit_consumer::Node>,
+            ) {
+            }
+            fn node_removed(&mut self, _node: &accesskit_consumer::Node) {}
+        }
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let ghost_id = egui::Id::new("ghost_unrendered_focus_target");
+        let real_id = egui::Id::new("real_rendered_focus_target");
+
+        // 1. Dangling focus on an unrendered widget is surrendered so AccessKit never panics.
+        let out1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.interact(
+                        egui::Rect::from_min_size(egui::pos2(16.0, 16.0), egui::vec2(80.0, 24.0)),
+                        real_id,
+                        egui::Sense::click(),
+                    );
+                });
+                ctx.memory_mut(|m| m.request_focus(ghost_id));
+                sanitize_dangling_accesskit_focus(ctx);
+            },
+        );
+        let upd1 = out1
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit TreeUpdate expected");
+        let mut tree = accesskit_consumer::Tree::new(upd1, true);
+        assert!(ctx.memory(|m| m.focused().is_none()));
+
+        // 2. Focus on a rendered widget in the current pass is preserved intact.
+        let out2 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.interact(
+                        egui::Rect::from_min_size(egui::pos2(16.0, 16.0), egui::vec2(80.0, 24.0)),
+                        real_id,
+                        egui::Sense::click(),
+                    );
+                    resp.request_focus();
+                });
+                sanitize_dangling_accesskit_focus(ctx);
+            },
+        );
+        let upd2 = out2
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit TreeUpdate expected");
+        let mut handler = NoopHandler;
+        tree.update_and_process_changes(upd2, &mut handler);
+        assert!(ctx.memory(|m| m.has_focus(real_id)));
     }
 }
