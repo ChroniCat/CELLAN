@@ -2643,6 +2643,7 @@ impl SheetApp {
                 recovery_saved_gen: std::collections::HashMap::new(),
                 recovery_inflight_gen: std::collections::HashMap::new(),
                 recovery_orphans: Vec::new(),
+                recovery_scan: Default::default(),
                 recovery_pw: None,
                 recovery_open: None,
                 version_history: Default::default(),
@@ -3099,24 +3100,7 @@ impl SheetApp {
         theme::set_current_theme(theme::AppTheme::from_u8(app.app.prefs.theme));
         theme::set_current_accent(theme::AppAccent::from_u8(app.app.prefs.accent));
         if !debug_flags::has_any_sc() && !cfg!(test) {
-            let orphans = recovery::scan_orphaned_entries();
-            if !orphans.is_empty() {
-                let count = orphans.len();
-                app.app.recovery_orphans = orphans;
-                app.app.backup_center.open_window(
-                    Some(backup_center::types::BackupCenterTab::CrashRecovery),
-                    app.workspace.has_open_workbook,
-                    count,
-                );
-                app.set_notice(NoticeBanner {
-                    level: NoticeLevel::Warn,
-                    title: format!("检测到 {count} 份未正常保存的自动恢复草稿"),
-                    detail: "程序上次异常退出前已在独立恢复区保存副本，点击查看可恢复或清理。".into(),
-                    actions: vec![("打开备份中心".into(), NoticeAction::OpenRecovery)],
-                    tag: Some("recovery"),
-                    target_doc_uid: None,
-                });
-            }
+            app.app.recovery_scan.start_startup_scan(ctx);
         }
         // 总是先检查并消费一次性的更新重启会话文件（避免带有 initial 参数时永不删除，下次正常启动误弹旧标签）
         let restored_any = if !debug_flags::has_any_sc() && !cfg!(test) {
@@ -3455,7 +3439,7 @@ impl SheetApp {
     fn pause_close(&mut self, uid: u64, error: Option<String>) { doc_io::save::pause_close(self, uid, error); }
     fn tab_close_confirm_dialog(&mut self, ctx: &egui::Context) { doc_io::dialogs::tab_close_confirm_dialog(self, ctx); }
 
-    /// 打开本地备份中心弹窗并同步扫描异常退出草稿（自动退场旧异常恢复侧栏避免重复窗口）。
+    /// 打开本地备份中心弹窗并异步刷新异常退出草稿（自动退场旧异常恢复侧栏避免重复窗口，不阻塞 UI 线程）。
     pub(crate) fn open_backup_center(&mut self, tab: Option<backup_center::types::BackupCenterTab>) {
         if self.is_non_ai_sidebar_open(app_state::RightSidebarSlot::Recovery) {
             self.close_non_ai_sidebar(
@@ -3463,7 +3447,7 @@ impl SheetApp {
                 app_state::CloseReason::Preempted,
             );
         }
-        self.app.recovery_orphans = recovery::scan_orphaned_entries();
+        self.app.recovery_scan.request_async_refresh(None);
         self.app.backup_center.open_window(
             tab,
             self.workspace.has_open_workbook,
@@ -3916,6 +3900,7 @@ impl SheetApp {
                         .iter()
                         .position(|e| e.token == token)
                     {
+                        self.app.recovery_scan.invalidate_inflight();
                         let entry = self.app.recovery_orphans.remove(pos);
                         recovery::remove_entry(&entry);
                         if self.app.recovery_orphans.is_empty() {
@@ -3925,6 +3910,7 @@ impl SheetApp {
                     }
                 }
                 BackupHostEffect::ClearAllCrashDrafts => {
+                    self.app.recovery_scan.invalidate_inflight();
                     for entry in self.app.recovery_orphans.drain(..) {
                         recovery::remove_entry(&entry);
                     }

@@ -1013,6 +1013,18 @@ fn fast_parse_csv_number(t: &str, was_quoted: bool) -> Option<f64> {
     None
 }
 
+/// Output of [`import_csv_str_parallel_with_key_limit`].
+/// When `key_limit` is exceeded, `keys` is omitted (`None`) so large CoW imports
+/// never allocate tens/hundreds of MB of throwaway `(row, col)` tuples while still
+/// reporting the exact `total_cells` count.
+pub struct CsvParallelImport {
+    pub rows: u32,
+    pub cols: u32,
+    pub total_cells: usize,
+    pub keys: Option<Vec<(u32, u32)>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_csv_slice_chunk<'a>(
     slice: &'a str,
     start_row: usize,
@@ -1022,8 +1034,9 @@ fn parse_csv_slice_chunk<'a>(
     text_cols_mask: &[bool],
     text_cols_extra: &[u32],
     at: (u32, u32),
+    key_limit: Option<usize>,
     keep_going: &(dyn Fn() -> bool + Sync),
-) -> Result<(usize, u32, Vec<Vec<(u32, Cell)>>, Vec<(u32, u32)>), String> {
+) -> Result<(usize, u32, usize, Vec<Vec<(u32, Cell)>>, Option<Vec<(u32, u32)>>), String> {
     let bytes = slice.as_bytes();
     let db = delim as u8;
     let qb = quote as u8;
@@ -1046,6 +1059,8 @@ fn parse_csv_slice_chunk<'a>(
 
     let mut col_batches: Vec<Vec<(u32, Cell)>> = Vec::new();
     let mut keys: Vec<(u32, u32)> = Vec::new();
+    let mut collect_keys = key_limit != Some(0);
+    let mut cell_count: usize = 0;
     let mut row_cells: Vec<Cell> = Vec::with_capacity(16);
     let mut unescaped = String::new();
 
@@ -1117,9 +1132,20 @@ fn parse_csv_slice_chunk<'a>(
         if col_batches.len() < row_cells.len() {
             col_batches.resize_with(row_cells.len(), Vec::new);
         }
+        let row_cells_count = row_cells.len();
+        cell_count = cell_count.saturating_add(row_cells_count);
+        if collect_keys
+            && let Some(lim) = key_limit
+            && cell_count > lim
+        {
+            keys = Vec::new();
+            collect_keys = false;
+        }
         for (ci, cell) in row_cells.drain(..).enumerate() {
-            let c_abs = at.1 + ci as u32;
-            keys.push((r_abs, c_abs));
+            if collect_keys {
+                let c_abs = at.1 + ci as u32;
+                keys.push((r_abs, c_abs));
+            }
             col_batches[ci].push((r_abs, cell));
         }
         *ri += 1;
@@ -1289,7 +1315,13 @@ fn parse_csv_slice_chunk<'a>(
         flush_row(&mut ri, first_was_quoted, first_raw_ws_only, &mut row_cells)?;
     }
 
-    Ok((ri - start_row, max_cols, col_batches, keys))
+    Ok((
+        ri - start_row,
+        max_cols,
+        cell_count,
+        col_batches,
+        collect_keys.then_some(keys),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1304,6 +1336,25 @@ pub fn import_csv_str_parallel(
     at: (u32, u32),
     keep_going: &(dyn Fn() -> bool + Sync),
 ) -> Result<(u32, u32, Vec<(u32, u32)>), String> {
+    let imported = import_csv_str_parallel_with_key_limit(
+        sheet, text, delim, quote, header, text_cols, old, at, None, keep_going,
+    )?;
+    Ok((imported.rows, imported.cols, imported.keys.unwrap_or_default()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn import_csv_str_parallel_with_key_limit(
+    sheet: &mut Sheet,
+    text: &str,
+    delim: char,
+    quote: char,
+    header: bool,
+    text_cols: &[u32],
+    old: (u32, u32),
+    at: (u32, u32),
+    key_limit: Option<usize>,
+    keep_going: &(dyn Fn() -> bool + Sync),
+) -> Result<CsvParallelImport, String> {
     if !delim.is_ascii()
         || !quote.is_ascii()
         || delim == '\r'
@@ -1313,15 +1364,32 @@ pub fn import_csv_str_parallel(
     {
         let records = crate::csv::records_strict_while(text, delim, quote, || keep_going())?;
         let mut keys = Vec::new();
+        let mut collect_keys = key_limit != Some(0);
+        let mut total_cells: usize = 0;
         let (rows, cols) = visit_csv_records(records, header, text_cols, old, at, |r, c, cell| {
-            if keys.len() % 1024 == 0 && !keep_going() {
+            if total_cells % 1024 == 0 && !keep_going() {
                 return Err(String::from("已取消"));
             }
-            keys.push((r, c));
+            total_cells = total_cells.saturating_add(1);
+            if collect_keys {
+                if let Some(lim) = key_limit
+                    && total_cells > lim
+                {
+                    keys = Vec::new();
+                    collect_keys = false;
+                } else {
+                    keys.push((r, c));
+                }
+            }
             sheet.set(r, c, cell);
             Ok(())
         })?;
-        return Ok((rows, cols, keys));
+        return Ok(CsvParallelImport {
+            rows,
+            cols,
+            total_cells,
+            keys: collect_keys.then_some(keys),
+        });
     }
 
     let mut mask = vec![false; 256];
@@ -1352,59 +1420,67 @@ pub fn import_csv_str_parallel(
         vec![(0, text.len(), 0)]
     };
 
-    let chunk_results: Vec<Result<(usize, u32, Vec<Vec<(u32, Cell)>>, Vec<(u32, u32)>), String>> =
-        if chunks.len() <= 1 {
-            chunks
-                .into_iter()
-                .map(|(s, e, r0)| {
-                    parse_csv_slice_chunk(
-                        &text[s..e],
-                        r0,
-                        delim,
-                        quote,
-                        header,
-                        &mask,
-                        &extra,
-                        at,
-                        keep_going,
-                    )
-                })
-                .collect()
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = chunks
-                    .iter()
-                    .map(|&(s, e, r0)| {
-                        let mask_ref = &mask;
-                        let extra_ref = &extra;
-                        scope.spawn(move || {
-                            parse_csv_slice_chunk(
-                                &text[s..e],
-                                r0,
-                                delim,
-                                quote,
-                                header,
-                                mask_ref,
-                                extra_ref,
-                                at,
-                                keep_going,
-                            )
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+    #[allow(clippy::type_complexity)]
+    let chunk_results: Vec<
+        Result<(usize, u32, usize, Vec<Vec<(u32, Cell)>>, Option<Vec<(u32, u32)>>), String>,
+    > = if chunks.len() <= 1 {
+        chunks
+            .into_iter()
+            .map(|(s, e, r0)| {
+                parse_csv_slice_chunk(
+                    &text[s..e],
+                    r0,
+                    delim,
+                    quote,
+                    header,
+                    &mask,
+                    &extra,
+                    at,
+                    key_limit,
+                    keep_going,
+                )
             })
-        };
+            .collect()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .iter()
+                .map(|&(s, e, r0)| {
+                    let mask_ref = &mask;
+                    let extra_ref = &extra;
+                    scope.spawn(move || {
+                        parse_csv_slice_chunk(
+                            &text[s..e],
+                            r0,
+                            delim,
+                            quote,
+                            header,
+                            mask_ref,
+                            extra_ref,
+                            at,
+                            key_limit,
+                            keep_going,
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
 
     let mut total_rows = 0u32;
     let mut max_cols = 0u32;
-    let mut total_keys = 0usize;
+    let mut total_cells = 0usize;
+    let mut all_chunks_kept_keys = key_limit != Some(0);
     let mut unpacked = Vec::with_capacity(chunk_results.len());
     for res in chunk_results {
-        let (rc, mc, batches, k) = res?;
+        let (rc, mc, cc, batches, k) = res?;
         total_rows = total_rows.saturating_add(rc as u32);
         max_cols = max_cols.max(mc);
-        total_keys += k.len();
+        total_cells = total_cells.saturating_add(cc);
+        if k.is_none() {
+            all_chunks_kept_keys = false;
+        }
         unpacked.push((batches, k));
     }
 
@@ -1412,7 +1488,30 @@ pub fn import_csv_str_parallel(
         return Err("目标起始坐标超出工作表边界".into());
     };
     let old = (old_rows, old_cols);
-    let mut all_keys = Vec::with_capacity(total_keys);
+    let mut collect_keys = all_chunks_kept_keys && key_limit.is_none_or(|lim| total_cells <= lim);
+    if !collect_keys {
+        for (_, k) in &mut unpacked {
+            *k = None;
+        }
+    }
+    let mut all_keys = if collect_keys {
+        Vec::with_capacity(total_cells)
+    } else {
+        Vec::new()
+    };
+    let mut record_cleared = |r_abs: u32, c_abs: u32, all_keys: &mut Vec<(u32, u32)>| {
+        total_cells = total_cells.saturating_add(1);
+        if collect_keys {
+            if let Some(lim) = key_limit
+                && total_cells > lim
+            {
+                *all_keys = Vec::new();
+                collect_keys = false;
+            } else {
+                all_keys.push((r_abs, c_abs));
+            }
+        }
+    };
     for r in 0..old.0 {
         if (r & 1023) == 0 && !keep_going() {
             return Err("已取消".into());
@@ -1425,7 +1524,7 @@ pub fn import_csv_str_parallel(
                 break;
             };
             sheet.set(r_abs, c_abs, Cell::default());
-            all_keys.push((r_abs, c_abs));
+            record_cleared(r_abs, c_abs, &mut all_keys);
         }
     }
 
@@ -1450,7 +1549,7 @@ pub fn import_csv_str_parallel(
                     break;
                 };
                 sheet.set(r_abs, c_abs, Cell::default());
-                all_keys.push((r_abs, c_abs));
+                record_cleared(r_abs, c_abs, &mut all_keys);
             }
         }
     }
@@ -1473,11 +1572,20 @@ pub fn import_csv_str_parallel(
         }
     }
 
-    for (_, mut k) in unpacked {
-        all_keys.append(&mut k);
+    if collect_keys {
+        for (_, k) in unpacked {
+            if let Some(mut chunk_keys) = k {
+                all_keys.append(&mut chunk_keys);
+            }
+        }
     }
 
-    Ok((total_rows, max_cols, all_keys))
+    Ok(CsvParallelImport {
+        rows: total_rows,
+        cols: max_cols,
+        total_cells,
+        keys: collect_keys.then_some(all_keys),
+    })
 }
 
 /// Apply fully validated CSV records, including the shorter rows of a refreshed source.
@@ -1654,5 +1762,133 @@ pub fn refresh(wb: &mut crate::model::Workbook, sheet_idx: usize, src: &Source) 
             };
             Ok(copied)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_parallel_import_key_limit_skips_keys_and_preserves_exact_data() {
+        // 1. Multi-chunk parallel ASCII CSV (>= 512 KiB, 20,000 rows x 4 cols = 80,000 cells > 16,384)
+        let mut csv = String::with_capacity(800 * 1024);
+        for r in 0..20_000u32 {
+            csv.push_str(&format!("{r},item_{r:06},{},tail_{r:06}\n", (r as f64) * 1.5));
+        }
+        assert!(csv.len() >= 512 * 1024, "must exercise multi-chunk parallel CSV parsing");
+
+        let mut sh_full = Sheet::new("Full");
+        let (rows_f, cols_f, keys_f) = import_csv_str_parallel(
+            &mut sh_full,
+            &csv,
+            ',',
+            '"',
+            false,
+            &[],
+            (0, 0),
+            (0, 0),
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!((rows_f, cols_f), (20_000, 4));
+        assert_eq!(keys_f.len(), 80_000);
+
+        for lim in [16_384usize, 0usize] {
+            let mut sh_lim = Sheet::new("Limited");
+            let imp = import_csv_str_parallel_with_key_limit(
+                &mut sh_lim,
+                &csv,
+                ',',
+                '"',
+                false,
+                &[],
+                (0, 0),
+                (0, 0),
+                Some(lim),
+                &|| true,
+            )
+            .unwrap();
+            assert_eq!((imp.rows, imp.cols), (20_000, 4));
+            assert_eq!(imp.total_cells, 80_000);
+            assert!(
+                imp.keys.is_none(),
+                "limit={lim} must omit throwaway keys Vec when total_cells > limit"
+            );
+            assert_eq!(sh_lim.len(), sh_full.len());
+            for r in [0u32, 1, 255, 256, 9_999, 19_999] {
+                for c in 0..4u32 {
+                    assert_eq!(sh_lim.value(r, c), sh_full.value(r, c));
+                }
+            }
+        }
+
+        // 2. Small CSV below key_limit retains exact keys Vec.
+        let small = "1,2\n3,4\n";
+        let mut sh_small = Sheet::new("Small");
+        let imp_small = import_csv_str_parallel_with_key_limit(
+            &mut sh_small,
+            small,
+            ',',
+            '"',
+            false,
+            &[],
+            (0, 0),
+            (1, 2),
+            Some(16_384),
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!((imp_small.rows, imp_small.cols, imp_small.total_cells), (2, 2, 4));
+        assert_eq!(
+            imp_small.keys.unwrap(),
+            vec![(1, 2), (1, 3), (2, 2), (2, 3)]
+        );
+
+        // 3. Non-ASCII delimiter path respects key_limit cleanly (both above and below).
+        let mut wide_delim = String::new();
+        for r in 0..40u32 {
+            wide_delim.push_str(&format!("{r}；v{r}\n"));
+        }
+        let mut sh_u_skip = Sheet::new("UniSkip");
+        let imp_u_skip = import_csv_str_parallel_with_key_limit(
+            &mut sh_u_skip,
+            &wide_delim,
+            '；',
+            '"',
+            false,
+            &[],
+            (0, 0),
+            (0, 0),
+            Some(10),
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!((imp_u_skip.rows, imp_u_skip.cols, imp_u_skip.total_cells), (40, 2, 80));
+        assert!(imp_u_skip.keys.is_none());
+        assert_eq!(sh_u_skip.value(39, 0), Value::Number(39.0));
+        assert_eq!(sh_u_skip.value(39, 1), Value::Text("v39".into()));
+
+        // 4. Refresh clearing old bounds updates total_cells and clears stale tail cells.
+        let mut sh_ref = Sheet::new("Refresh");
+        sh_ref.set(5, 0, Cell { value: Value::Number(99.0), formula: None });
+        let imp_ref = import_csv_str_parallel_with_key_limit(
+            &mut sh_ref,
+            "7,8\n",
+            ',',
+            '"',
+            false,
+            &[],
+            (6, 2),
+            (0, 0),
+            Some(4),
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!((imp_ref.rows, imp_ref.cols), (1, 2));
+        assert_eq!(imp_ref.total_cells, 12); // 2 written + 10 cleared
+        assert!(imp_ref.keys.is_none());
+        assert_eq!(sh_ref.value(0, 0), Value::Number(7.0));
+        assert_eq!(sh_ref.value(5, 0), Value::Empty);
     }
 }
