@@ -3959,6 +3959,32 @@ pub(crate) fn is_exact_int_f64(n: f64) -> bool {
         && !(n == 0.0 && n.is_sign_negative())
 }
 
+/// Fast ASCII case-insensitive substring prefilter for `SUBTOTAL` / `AGGREGATE`
+/// used by both `SlabAgg` and formula-engine `contains_summary`.
+#[inline]
+pub(crate) fn formula_has_summary_hint(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    if bytes.len() < 8 {
+        return false;
+    }
+    let mut i = 0usize;
+    let end8 = bytes.len() - 7;
+    while i < end8 {
+        let b = bytes[i];
+        if (b == b'S' || b == b's') && bytes[i..i + 8].eq_ignore_ascii_case(b"SUBTOTAL") {
+            return true;
+        }
+        if (b == b'A' || b == b'a')
+            && i + 9 <= bytes.len()
+            && bytes[i..i + 9].eq_ignore_ascii_case(b"AGGREGATE")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Cached per-256-row slab aggregate summary used by streaming range aggregates
 /// (`SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `MIN`, `MAX`) to skip clean pages in O(1).
 /// Lazily populated via `OnceLock<Box<SlabAgg>>` and cleared on any slab mutation or clone.
@@ -3968,6 +3994,10 @@ pub(crate) struct SlabAgg {
     pub non_empty: u16,
     pub all_exact_int: bool,
     pub has_callable_cache: bool,
+    /// True iff any formula cell in this slab contains ASCII case-insensitive `"SUBTOTAL"`
+    /// or `"AGGREGATE"`. Allows `SUBTOTAL`/`AGGREGATE` to skip ordinary formula slabs
+    /// (e.g. `=A2*B2`, `=VLOOKUP(...)`) in O(1) without scanning formula strings.
+    pub has_summary_formula_hint: bool,
     pub first_err: Option<(u16, crate::formula::ErrKind)>,
     pub min_v: f64,
     pub max_v: f64,
@@ -3983,6 +4013,7 @@ impl Default for SlabAgg {
             non_empty: 0,
             all_exact_int: true,
             has_callable_cache: false,
+            has_summary_formula_hint: false,
             first_err: None,
             min_v: f64::INFINITY,
             max_v: f64::NEG_INFINITY,
@@ -5759,11 +5790,15 @@ impl MixedSlab {
         Some(self.agg_cache.get_or_init(|| {
             let mut agg = SlabAgg::default();
             self.for_each_occupied(|ro, cell| {
-                if cell.formula.is_some()
-                    && (matches!(cell.value, Value::Error(crate::formula::ErrKind::Calc))
-                        || matches!(&cell.value, Value::Text(t) if t.as_ref() == "#CALC!"))
-                {
-                    agg.has_callable_cache = true;
+                if let Some(src) = cell.formula.as_deref() {
+                    if matches!(cell.value, Value::Error(crate::formula::ErrKind::Calc))
+                        || matches!(&cell.value, Value::Text(t) if t.as_ref() == "#CALC!")
+                    {
+                        agg.has_callable_cache = true;
+                    }
+                    if !agg.has_summary_formula_hint && formula_has_summary_hint(src) {
+                        agg.has_summary_formula_hint = true;
+                    }
                 }
                 agg.push_value(ro, &cell.value);
             });
