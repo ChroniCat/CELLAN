@@ -475,6 +475,15 @@ mod tests {
         sst_cell.extend_from_slice(&0u32.to_le_bytes());
         sst_cell.extend_from_slice(&0u32.to_le_bytes());
         push_biff12_record(&mut sheet3, 0x0007, &sst_cell);
+        // (1,6): BrtCellRString (0x003e) inline rich string with style_ref=1 and flags=1 + 1 dummy run
+        let mut rstr_cell = Vec::new();
+        rstr_cell.extend_from_slice(&6u32.to_le_bytes());
+        rstr_cell.extend_from_slice(&1u32.to_le_bytes());
+        rstr_cell.push(0x01); // fRichStr
+        push_wide(&mut rstr_cell, "内联富文本");
+        rstr_cell.extend_from_slice(&1u32.to_le_bytes()); // cRun = 1
+        rstr_cell.extend_from_slice(&[0u8; 8]); // 1 StrRun (ich + ifnt)
+        push_biff12_record(&mut sheet3, 0x003e, &rstr_cell);
         push_biff12_record(&mut sheet3, 0x0092, &[]);
         // BrtMergeCell: (1,0)..=(2,1)
         let mut merge = Vec::with_capacity(16);
@@ -583,22 +592,45 @@ mod tests {
         assert_eq!(s1.value(0, 0), Value::Number(123.0));
         assert_eq!(s1.value(500_000, 10_000), Value::Number(45.25));
 
-        // Sheet 2: typed cells, geometry, merge, and very_hidden flag.
+        // Sheet 2: typed cells (including 0x003e BrtCellRString), geometry, merge, and very_hidden flag.
         let s2 = &wb.sheets[2];
         assert_eq!(s2.name, "TypedVeryHidden");
         assert!(s2.hidden && s2.very_hidden);
-        assert_eq!(s2.len(), 6);
+        assert_eq!(s2.len(), 7);
         assert_eq!(s2.value(1, 0), Value::Number(1.5));
         assert_eq!(s2.value(1, 1), Value::Number(3.14159265));
         assert_eq!(s2.value(1, 2), Value::Bool(true));
         assert_eq!(s2.value(1, 3), Value::Error(crate::formula::ErrKind::Div0));
         assert_eq!(s2.value(1, 4), Value::Text("内联文本".into()));
         assert!(matches!(s2.value(1, 5), Value::Text(_)));
+        assert_eq!(s2.value(1, 6), Value::Text("内联富文本".into()));
+        assert_ne!(s2.style_of(1, 6), 0);
         assert!(s2.hidden_rows_user.contains(&1));
         assert!(s2.hidden_cols.contains(&2) && s2.hidden_cols.contains(&3));
         assert_eq!(s2.merges.as_slice(), &[(1, 0, 2, 1)]);
         // Baseline CoW shares cell versions immediately after load.
         let base = wb.xlsb_baseline.as_ref().unwrap();
         assert_eq!(base.sheets[1].cell_version(), s1.cell_version());
+
+        // Native save editing a numeric cell on sheet3 (which contains an untouched 0x003e cell)
+        // must pass verify_staged_patches without miscounting or rejecting BrtCellRString.
+        let mut wb_edit = wb.clone();
+        wb_edit.sheets[2].set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(9.75),
+                formula: None,
+            },
+        );
+        let staged_rstr = dir.path().join("staged_rstr.xlsb");
+        native::stage(&multi_path, &staged_rstr, &wb_edit)
+            .expect("native save on sheet containing BrtCellRString must succeed");
+        let (reloaded_rstr, _) = load_xlsb(&staged_rstr, false, None).unwrap();
+        assert_eq!(reloaded_rstr.sheets[2].value(1, 0), Value::Number(9.75));
+        assert_eq!(
+            reloaded_rstr.sheets[2].value(1, 6),
+            Value::Text("内联富文本".into())
+        );
     }
 }

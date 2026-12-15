@@ -194,9 +194,9 @@ pub(super) fn decode_biff12_error(code: u8) -> crate::formula::ErrKind {
     }
 }
 
-/// Decode a BIFF12 worksheet cell record (`0x0002..=0x000b`) into a `Value`.
-/// Returns `None` for `BrtCellBlank` (`0x0001`), unsupported/malformed records,
-/// or out-of-range SST indices.
+/// Decode a BIFF12 worksheet cell record (`0x0002..=0x000b` and `0x003e` `BrtCellRString`)
+/// into a `Value`. Returns `None` for `BrtCellBlank` (`0x0001`), unsupported/malformed
+/// records, or out-of-range SST indices.
 #[inline]
 pub(super) fn decode_cell_value(id: u16, b: &[u8], sst: &[CellText]) -> Option<Value> {
     match id {
@@ -207,6 +207,7 @@ pub(super) fn decode_cell_value(id: u16, b: &[u8], sst: &[CellText]) -> Option<V
             b[8..16].try_into().unwrap(),
         ))),
         0x0006 | 0x0008 => wide_cow(b, 8).map(|(s, _)| Value::Text(CellText::from(s.as_ref()))),
+        0x003e => wide_cow(b, 9).map(|(s, _)| Value::Text(CellText::from(s.as_ref()))),
         0x0007 if b.len() >= 12 => {
             let isst = dword(b, 8) as usize;
             sst.get(isst).cloned().map(Value::Text)
@@ -456,7 +457,7 @@ pub(super) fn load_sheet_from_stream(
         0x0092 => {
             row = u32::MAX;
         }
-        1..=0xb if row < 1_048_576 && b.len() >= 8 => {
+        1..=0xb | 0x3e if row < 1_048_576 && b.len() >= 8 => {
             let col = dword(b, 0);
             if col < 16_384 {
                 let index = dword(b, 4) & 0xffffff;
@@ -526,11 +527,7 @@ fn read_rels<R: Read + Seek>(
         ) else {
             continue;
         };
-        let part = if let Some(p) = target.strip_prefix('/') {
-            p.to_owned()
-        } else {
-            format!("xl/{target}")
-        };
+        let part = crate::fixups::resolve_target("xl/_rels/workbook.bin.rels", target);
         if typ.ends_with("/styles") {
             style_part = Some(part);
         } else if typ.ends_with("/sharedStrings") {

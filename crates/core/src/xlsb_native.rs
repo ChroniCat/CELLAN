@@ -294,7 +294,7 @@ fn verify_staged_patches(
             edits.values().any(|c| matches!(c.value, Value::Text(_)))
         });
     let staged_sst = if need_sst {
-        format::read_shared_strings(&mut staged_zip, meta.sst_part.as_deref(), true)?
+        format::read_shared_strings(&mut staged_zip, meta.sst_part.as_deref(), sst_replaced)?
     } else {
         Vec::new()
     };
@@ -316,7 +316,7 @@ fn verify_staged_patches(
             0x0092 => {
                 row = u32::MAX;
             }
-            0x0002..=0x000b if row < 1_048_576 && b.len() >= 8 => {
+            0x0002..=0x000b | 0x003e if row < 1_048_576 && b.len() >= 8 => {
                 let col = word(b, 0);
                 if col >= 16_384 {
                     return;
@@ -580,7 +580,7 @@ pub(crate) fn stage_with_meta(
                 !matches!(id, 0x218 | 0x2a6 | 0x2a8 | 0x44f | 0x450 | 0x1aa | 0x1ab),
                 "含受保护区域或数组/共享公式"
             );
-            if (1..=0xb).contains(&id)
+            if matches!(id, 1..=0xb | 0x3e)
                 && b.len() >= 8
                 && let Some(c) = changes.remove(&(row, word(b, 0)))
             {
@@ -989,7 +989,43 @@ mod tests {
         let err = verify_staged_patches(&bad_calc, zip_len, true, false, &patched, &wb).unwrap_err();
         assert!(format!("{err:#}").contains("重读 XLSB 计算配置校验失败"), "{err:#}");
 
-        // 3. Truncating the staged ZIP file must fail verification.
+        // 3. Untouched sharedStrings.bin with unspecified cstUnique=0 passes when sst_replaced=false
+        //    even when need_sst=true (text edit reusing an existing SST entry), but fails strict
+        //    count validation when sst_replaced=true.
+        let zero_unique = dir.path().join("zero_unique_sst.xlsb");
+        std::fs::copy(&staged, &zero_unique).unwrap();
+        let mut sst_bytes =
+            crate::fixups::read_part_file(&zero_unique, "xl/sharedStrings.bin").unwrap();
+        let mut pos = 0;
+        let mut zeroed = false;
+        while let Some((id, r)) = next(&sst_bytes, &mut pos).unwrap() {
+            if id == 0x9f && r.len() >= 8 {
+                sst_bytes[r.start + 4..r.start + 8].fill(0);
+                zeroed = true;
+                break;
+            }
+        }
+        assert!(zeroed);
+        crate::patch::append_entry(&zero_unique, "xl/sharedStrings.bin", &sst_bytes).unwrap();
+        let mut text_edits = HashMap::new();
+        if let Some((tp, tc)) = wb.sheets[si]
+            .iter()
+            .find(|(_, c)| c.formula.is_none() && matches!(c.value, Value::Text(_)))
+        {
+            text_edits.insert((tp.row, tp.col), tc.into_owned());
+        }
+        assert!(!text_edits.is_empty(), "expected text cell in real.xlsb");
+        let patched_text = vec![(si, "xl/worksheets/sheet1.bin".to_string(), text_edits)];
+        verify_staged_patches(&zero_unique, zip_len, true, false, &patched_text, &wb)
+            .expect("untouched SST with cstUnique=0 must not spuriously fail when sst_replaced=false");
+        let err = verify_staged_patches(&zero_unique, zip_len, true, true, &patched_text, &wb)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("共享字符串计数不一致"),
+            "{err:#}"
+        );
+
+        // 4. Truncating the staged ZIP file must fail verification.
         let truncated = dir.path().join("truncated.xlsb");
         let raw = std::fs::read(&staged).unwrap();
         std::fs::write(&truncated, &raw[..raw.len() / 2]).unwrap();
