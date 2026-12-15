@@ -1325,6 +1325,7 @@ fn load_rust_inner<'a>(
         source_encryption: None,
         package_revision: Default::default(),
         xlsb_source: None,
+        xlsb_baseline: None,
         biff8_source: None,
         biff8_row_ops: Vec::new(),
         document_signature_source: None,
@@ -2522,6 +2523,7 @@ pub struct SaveReceipt {
     source_encryption: Option<crate::crypto::EncryptionSettings>,
     package_revision: Option<crate::model::PackageSource>,
     xlsb_source: Option<[u8;32]>,
+    xlsb_baseline: Option<std::sync::Arc<crate::model::XlsbBaseline>>,
     biff8_source: Option<[u8;32]>,
     biff8_committed_row_ops: Vec<crate::model::BiffRowOp>,
     biff8_committed_pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
@@ -2592,6 +2594,7 @@ pub struct RetiredSaveBaselines {
     package_template: Option<crate::model::PackageSource>,
     package_current: Option<crate::model::PackageSource>,
     base_package: Option<std::sync::Arc<crate::model::BasePackage>>,
+    xlsb_baseline: Option<std::sync::Arc<crate::model::XlsbBaseline>>,
 }
 
 impl RetiredSaveBaselines {
@@ -2600,6 +2603,7 @@ impl RetiredSaveBaselines {
             && self.package_template.is_none()
             && self.package_current.is_none()
             && self.base_package.is_none()
+            && self.xlsb_baseline.is_none()
     }
 }
 
@@ -2611,7 +2615,10 @@ impl SaveReceipt {
     pub(crate) fn set_document_signature_source(&mut self, digest: [u8;32]) {
         self.package_revision = None;
         self.document_signature_source = Some(digest);
-        if self.xlsb_source.is_some() { self.xlsb_source = Some(digest); }
+        if self.xlsb_source.is_some() {
+            self.xlsb_source = Some(digest);
+            self.xlsb_baseline = None;
+        }
         if self.biff8_source.is_some() { self.biff8_source = Some(digest); }
         if let Some(source) = self.office_source.as_mut() {
             std::sync::Arc::make_mut(source).original_digest = digest;
@@ -2636,10 +2643,13 @@ impl SaveReceipt {
     ) -> (
         Option<crate::model::PackageSource>,
         Option<crate::model::PackageSource>,
+        Option<std::sync::Arc<crate::model::XlsbBaseline>>,
     ) {
         wb.source_encryption.clone_from(&self.source_encryption);
-        let displaced_packages = wb.package_revision.replace(self.package_revision.clone());
-        wb.xlsb_source=self.xlsb_source;
+        let (package_template, package_current) = wb.package_revision.replace(self.package_revision.clone());
+        wb.xlsb_source = self.xlsb_source;
+        let displaced_xlsb_baseline =
+            std::mem::replace(&mut wb.xlsb_baseline, self.xlsb_baseline.clone());
         wb.biff8_source = self.biff8_source;
         if self.biff8_source.is_some() {
             let row_ops_prefix_matched = crate::model::rebase_biff8_row_ops(
@@ -2954,7 +2964,7 @@ impl SaveReceipt {
         if any_charts_still_dirty {
             wb.dirty = true;
         }
-        displaced_packages
+        (package_template, package_current, displaced_xlsb_baseline)
     }
 
     /// Build a portable [`crate::sync::OoxmlChartSaveReceipt`] describing newly persisted
@@ -3030,7 +3040,8 @@ impl SaveReceipt {
         target: &Path,
         calculation_matches: bool,
     ) -> RetiredSaveBaselines {
-        let (package_template, package_current) = self.apply_to_disposing_old(wb);
+        let (package_template, package_current, retired_xlsb_baseline) =
+            self.apply_to_disposing_old(wb);
         wb.path = Some(target.to_owned());
         wb.draft_title = None;
         let retired_base_package = wb.base_package.take();
@@ -3345,6 +3356,7 @@ impl SaveReceipt {
             package_template,
             package_current,
             base_package: retired_base_package,
+            xlsb_baseline: retired_xlsb_baseline,
         }
     }
 }
@@ -3521,6 +3533,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         source_encryption: wb.encryption.clone(),
         package_revision:None,
         xlsb_source:None,
+        xlsb_baseline: None,
         biff8_source:None,
         biff8_committed_row_ops: Vec::new(),
         biff8_committed_pivot_shifts: Vec::new(),
@@ -4851,6 +4864,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let provider = office::uses_provider(wb,path);
     let patch_biff = biff8::is_original(wb, path);
     let mut patch_biff_staged_len: Option<u64> = None;
+    let mut patch_xlsb_staged_len: Option<u64> = None;
     let mut receipt = if patch_biff {
         let (digest, staged_len) = biff8::stage(path, &staged, wb)?;
         patch_biff_staged_len = Some(staged_len);
@@ -4871,8 +4885,14 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     } else if provider {
         office::stage(&staged, wb)?
     } else if is_xlsb {
-        let digest=binary::native::stage(path,&staged,wb).context("此改动无法原样写回 XLSB，请另存为 XLSX 副本")?;
-        SaveReceipt {xlsb_source:Some(digest), ..Default::default()}
+        let (digest, staged_len) = binary::native::stage_with_meta(path, &staged, wb)
+            .context("此改动无法原样写回 XLSB，请另存为 XLSX 副本")?;
+        patch_xlsb_staged_len = Some(staged_len);
+        SaveReceipt {
+            xlsb_source: Some(digest),
+            xlsb_baseline: Some(crate::model::XlsbBaseline::capture(wb, digest, true)),
+            ..Default::default()
+        }
     } else if is_xls {
         crate::xls_write::write_atomic_payload(&staged,wb)?;
         office::simple_biff_receipt(&staged,path,wb)?
@@ -4952,9 +4972,24 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         }
         verified_staged_digest = Some(d);
     } else if is_xlsb {
-        let d = binary::native::digest(&staged)?;
-        anyhow::ensure!(Some(d) == receipt.xlsb_source,"XLSB 暂存文件校验失败");
-        verified_staged_digest = Some(d);
+        if !corrupt_injected
+            && let (Some(expected_len), Some(expected_digest)) =
+                (patch_xlsb_staged_len, receipt.xlsb_source)
+        {
+            let actual_len = std::fs::metadata(&staged)
+                .with_context(|| format!("读取保存产物元数据失败：{}", staged.display()))?
+                .len();
+            anyhow::ensure!(
+                actual_len == expected_len,
+                "XLSB 暂存文件长度不符（期望 {expected_len}，实际 {actual_len}）"
+            );
+            verified_staged_digest = Some(expected_digest);
+            synced_staged = true;
+        } else {
+            let d = binary::native::digest(&staged)?;
+            anyhow::ensure!(Some(d) == receipt.xlsb_source, "XLSB 暂存文件校验失败");
+            verified_staged_digest = Some(d);
+        }
     } else {
         match verify_saved_package_against(&staged, verify_trusted, is_xls.then_some(wb.as_ref())) {
             Ok(bytes_opt) => verified_staged_bytes = bytes_opt,
@@ -6292,6 +6327,7 @@ fn try_load_ooxml_from_memory(
         source_encryption: None,
         package_revision: Default::default(),
         xlsb_source: None,
+        xlsb_baseline: None,
         biff8_source: None,
         biff8_row_ops: Vec::new(),
         document_signature_source: None,
@@ -6581,6 +6617,7 @@ pub fn load_with_password_diag_with_control(
     diag.biff8_relocatable = false;
     wb.biff8_row_ops.clear();
     wb.xlsb_source = None;
+    wb.xlsb_baseline = None;
     if let Some(src)=wb.office_source.as_mut().and_then(std::sync::Arc::get_mut) {
         let digest=binary::native::digest(path)?;
         anyhow::ensure!(Some(digest)==native_digest,"打开期间来源已变化，请重新打开");
