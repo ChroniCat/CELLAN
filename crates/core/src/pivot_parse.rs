@@ -421,6 +421,14 @@ pub(crate) fn load_all_from_zip<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     wb: &Workbook,
 ) -> (Vec<PivotTableModel>, Vec<external::ExternalPivot>) {
+    load_all_from_zip_with_cache(zip, wb, None)
+}
+
+pub(crate) fn load_all_from_zip_with_cache<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    wb: &Workbook,
+    drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
+) -> (Vec<PivotTableModel>, Vec<external::ExternalPivot>) {
     let mut out = Vec::new();
     let mut external_pivots = Vec::new();
     if !zip_may_have_pivots_or_controls(zip) {
@@ -548,7 +556,7 @@ pub(crate) fn load_all_from_zip<R: Read + Seek>(
         }
     }
     external::load_controls(zip,wb,&external_sheet_ids,&wb_rels,&mut external_pivots);
-    controls::load(zip, wb, &sheet_parts, &wb_rels, &mut out);
+    controls::load(zip, wb, &sheet_parts, &wb_rels, &mut out, drawing_cache);
     (out, external_pivots)
 }
 

@@ -78,7 +78,10 @@ fn local_name(raw: &str) -> &str {
     raw.rsplit_once(':').map(|(_, l)| l).unwrap_or(raw)
 }
 
-fn read_zip_str(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
+fn read_zip_str<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<String> {
     use std::io::Read;
     let mut f = zip.by_name(name).ok()?;
     let mut s = String::new();
@@ -88,19 +91,26 @@ fn read_zip_str(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<
 
 /// 解析 xl/styles.xml + xl/theme/*.xml，并读取每张表的 `s=` 序号
 pub fn load(path: &Path, sheet_parts: &[String]) -> ThemeBook {
+    let Ok(file) = std::fs::File::open(path) else {
+        return ThemeBook::default();
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return ThemeBook::default();
+    };
+    load_from_zip(&mut zip, sheet_parts)
+}
+
+pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    sheet_parts: &[String],
+) -> ThemeBook {
     let mut out = ThemeBook::default();
-    let Ok(file) = std::fs::File::open(path) else { return out };
-    let Ok(mut zip) = zip::ZipArchive::new(file) else { return out };
-    let theme_xml = read_zip_str(&mut zip, "xl/theme/theme1.xml").or_else(|| {
-        let alt_name = (0..zip.len()).find_map(|i| {
-            let n = zip.by_index(i).ok()?.name().to_string();
-            if n.starts_with("xl/theme/") && n.ends_with(".xml") {
-                Some(n)
-            } else {
-                None
-            }
-        })?;
-        read_zip_str(&mut zip, &alt_name)
+    let theme_xml = read_zip_str(zip, "xl/theme/theme1.xml").or_else(|| {
+        let alt_name = zip
+            .file_names()
+            .find(|n| n.starts_with("xl/theme/") && n.ends_with(".xml"))
+            .map(str::to_owned)?;
+        read_zip_str(zip, &alt_name)
     });
     if let Some(theme) = theme_xml {
         out.palette = parse_palette(&theme);
@@ -108,13 +118,13 @@ pub fn load(path: &Path, sheet_parts: &[String]) -> ThemeBook {
     if out.palette.is_empty() {
         out.palette = DEFAULT_THEME_PALETTE.to_vec();
     }
-    if let Some(styles) = read_zip_str(&mut zip, "xl/styles.xml") {
+    if let Some(styles) = read_zip_str(zip, "xl/styles.xml") {
         let (xfs, resolved) = parse_styles_with_palette(&styles, &out.palette);
         out.xfs = xfs;
         out.resolved = resolved;
     }
     for part in sheet_parts {
-        if let Some(xml) = read_zip_str(&mut zip, part) {
+        if let Some(xml) = read_zip_str(zip, part) {
             out.cells.insert(part.clone(), parse_cell_styles(&xml));
         }
     }
@@ -801,5 +811,33 @@ mod tests {
         let mut accent = CellStyle::default();
         apply(&mut accent, Some(&XfTheme { font: Some(ThemeRef { idx: 4, tint: 0.0 }), fill: None }), &palette);
         assert_eq!(accent.color, [0x44, 0x72, 0xC4]);
+    }
+
+    #[test]
+    fn load_from_zip_resolves_non_default_theme_part_without_by_index() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alt-theme.xlsx");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("xl/theme/theme2.xml", opts).unwrap();
+        zw.write_all(
+            br#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="Alt"><a:dk1><a:srgbClr val="111111"/></a:dk1><a:lt1><a:srgbClr val="EEEEEE"/></a:lt1><a:dk2><a:srgbClr val="222222"/></a:dk2><a:lt2><a:srgbClr val="DDDDDD"/></a:lt2><a:accent1><a:srgbClr val="12AB34"/></a:accent1></a:clrScheme></a:themeElements></a:theme>"#,
+        )
+        .unwrap();
+        zw.start_file("xl/styles.xml", opts).unwrap();
+        zw.write_all(
+            br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><color theme="4"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><cellXfs count="1"><xf fontId="0" fillId="0"/></cellXfs></styleSheet>"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+
+        let via_path = load(&path, &[]);
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let via_zip = load_from_zip(&mut zip, &[]);
+        assert_eq!(via_path.palette, via_zip.palette);
+        assert_eq!(via_zip.palette[4], [0x12, 0xAB, 0x34]);
+        assert_eq!(via_zip.xfs.len(), 1);
     }
 }

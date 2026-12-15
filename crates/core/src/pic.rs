@@ -130,6 +130,9 @@ pub fn parse_pic_transform(chunk: &str) -> (f32, [f32; 4]) {
 
 /// 从 drawing XML 里挑出图片（不含图表），带旋转与裁剪元数据。
 pub fn parse_drawing_full(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], String, f32, [f32; 4])> {
+    if !xml.contains("pic") {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for tag in ["twoCellAnchor", "oneCellAnchor", "absoluteAnchor"] {
         for prefix in ["xdr:", ""] {
@@ -214,20 +217,28 @@ fn rels_map(xml: &str) -> HashMap<String, String> {
 
 /// 读整本文件：表名 → 图片列表
 pub fn load(path: &Path) -> HashMap<String, Vec<Picture>> {
-    let mut out: HashMap<String, Vec<Picture>> = HashMap::new();
     let Ok(targets) = crate::patch::sheet_targets(path) else {
-        return out;
+        return HashMap::new();
     };
     let Ok(file) = std::fs::File::open(path) else {
-        return out;
+        return HashMap::new();
     };
     let Ok(mut zip) = zip::ZipArchive::new(file) else {
-        return out;
+        return HashMap::new();
     };
+    load_from_zip(&mut zip, &targets, None)
+}
+
+pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    targets: &HashMap<String, String>,
+    drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
+) -> HashMap<String, Vec<Picture>> {
+    let mut out: HashMap<String, Vec<Picture>> = HashMap::new();
 
     for (sheet_name, part) in targets.iter() {
         let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
-        let Ok(rels_xml) = crate::xlsx::read_zip_text(&mut zip, &rels_path) else { continue };
+        let Ok(rels_xml) = crate::xlsx::read_zip_text(zip, &rels_path) else { continue };
         // 找 drawing 关系
         let mut drawing_part = None;
         let mut rest = rels_xml.as_str();
@@ -243,19 +254,32 @@ pub fn load(path: &Path) -> HashMap<String, Vec<Picture>> {
             rest = &rest[end.min(rest.len())..];
         }
         let Some(drawing) = drawing_part else { continue };
-        let Ok(drawing_xml) = crate::xlsx::read_zip_text(&mut zip, &drawing) else { continue };
+        let drawing_xml: std::sync::Arc<str> = match drawing_cache {
+            Some(cache) => {
+                let Some(xml) = cache.get_or_read(zip, &drawing) else { continue };
+                xml
+            }
+            None => {
+                let Ok(xml) = crate::xlsx::read_zip_text(zip, &drawing) else { continue };
+                xml.into()
+            }
+        };
+        let parsed = parse_drawing_full(&drawing_xml);
+        if parsed.is_empty() {
+            continue;
+        }
         let drawing_rels_path = {
             let dir = drawing.rsplit_once('/').map(|(d, _)| d).unwrap_or("xl");
             let name = drawing.rsplit('/').next().unwrap_or("drawing1.xml");
             format!("{dir}/_rels/{name}.rels")
         };
         let mut draw_rels = HashMap::new();
-        if let Ok(xml) = crate::xlsx::read_zip_text(&mut zip, &drawing_rels_path) {
+        if let Ok(xml) = crate::xlsx::read_zip_text(zip, &drawing_rels_path) {
             for (key, target) in rels_map(&xml) {
                 draw_rels.insert(key, crate::fixups::resolve_target(&drawing_rels_path, &target));
             }
         }
-        let list: Vec<Picture> = parse_drawing_full(&drawing_xml)
+        let list: Vec<Picture> = parsed
             .into_iter()
             .filter_map(|(r1, c1, r2, c2, off, rid, rot_deg, crop)| {
                 draw_rels.get(&rid).map(|p| Picture {

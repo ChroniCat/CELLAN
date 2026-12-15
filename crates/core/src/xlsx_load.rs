@@ -68,7 +68,7 @@ mod mmap_win {
         fn CloseHandle(obj: Handle) -> i32;
     }
 
-    pub(in crate::xlsx) struct MappedFile {
+    pub(crate) struct MappedFile {
         ptr: ptr::NonNull<u8>,
         len: usize,
         _file: File,
@@ -121,7 +121,7 @@ mod mmap_win {
 }
 
 #[allow(dead_code)]
-pub(super) enum ArchiveBytes<'a> {
+pub(crate) enum ArchiveBytes<'a> {
     #[cfg(windows)]
     Mapped(mmap_win::MappedFile),
     Owned(Vec<u8>),
@@ -129,7 +129,7 @@ pub(super) enum ArchiveBytes<'a> {
 }
 
 impl<'a> ArchiveBytes<'a> {
-    pub(super) fn open(path: &Path) -> Result<ArchiveBytes<'static>> {
+    pub(crate) fn open(path: &Path) -> Result<ArchiveBytes<'static>> {
         let file = File::open(path)?;
         #[cfg(windows)]
         {
@@ -149,8 +149,44 @@ impl<'a> ArchiveBytes<'a> {
         Ok(ArchiveBytes::Owned(std::fs::read(path)?))
     }
 
+    /// Open `path` once, inspect its 4-byte ZIP magic (`PK\x03\x04` / `PK\x05\x06` /
+    /// `PK\x07\x08`), and map the same file handle read-only. Returns `Ok(None)` if the
+    /// file cannot be opened or does not begin with a ZIP signature (so text/TSV pseudo-`.xls`
+    /// files like `PK_ID\tVal` are never mistaken for OOXML packages).
+    pub(crate) fn try_open_ooxml(path: &Path) -> Result<Option<ArchiveBytes<'static>>> {
+        use std::io::SeekFrom;
+        let Ok(mut file) = File::open(path) else {
+            return Ok(None);
+        };
+        let mut head = [0u8; 4];
+        if file.read_exact(&mut head).is_err()
+            || !matches!(&head, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+        {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(meta) = file.metadata() {
+                if let Ok(len) = usize::try_from(meta.len()) {
+                    if len > 0 {
+                        if let Some(mapped) = mmap_win::MappedFile::try_map(file, len) {
+                            return Ok(Some(ArchiveBytes::Mapped(mapped)));
+                        }
+                        return Ok(Some(ArchiveBytes::Owned(std::fs::read(path)?)));
+                    } else {
+                        return Ok(Some(ArchiveBytes::Owned(Vec::new())));
+                    }
+                }
+            }
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        Ok(Some(ArchiveBytes::Owned(buf)))
+    }
+
     #[inline]
-    pub(super) fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             #[cfg(windows)]
             Self::Mapped(m) => m.as_slice(),
@@ -160,19 +196,22 @@ impl<'a> ArchiveBytes<'a> {
     }
 }
 
+pub(super) fn bytes_package_stamp<R: Read + Seek>(
+    zip: &zip::ZipArchive<R>,
+    bytes: &[u8],
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let start = usize::try_from(zip.central_directory_start()).unwrap_or(bytes.len());
+    let slice = bytes.get(start..).unwrap_or(&[]);
+    Sha256::digest(slice).into()
+}
+
 pub(super) fn open_bytes_stamped<'a>(
     bytes: &'a [u8],
     compute_stamp: bool,
 ) -> Result<(zip::ZipArchive<Cursor<&'a [u8]>>, Option<[u8; 32]>)> {
-    use sha2::{Digest, Sha256};
     let zip = zip::ZipArchive::new(Cursor::new(bytes))?;
-    let stamp = if compute_stamp {
-        let start = usize::try_from(zip.central_directory_start()).unwrap_or(bytes.len());
-        let slice = bytes.get(start..).unwrap_or(&[]);
-        Some(Sha256::digest(slice).into())
-    } else {
-        None
-    };
+    let stamp = compute_stamp.then(|| bytes_package_stamp(&zip, bytes));
     Ok((zip, stamp))
 }
 
@@ -2698,7 +2737,7 @@ impl<R: std::io::Read> std::io::Read for ProgressCancelReader<'_, R> {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn worksheets<'a>(
-    path_for_rels: Option<&Path>,
+    drawing_cache: Option<&super::DrawingXmlCache>,
     zip: &mut zip::ZipArchive<Cursor<&'a [u8]>>,
     header: &Header,
     targets: &HashMap<String, String>,
@@ -2918,25 +2957,20 @@ pub(super) fn worksheets<'a>(
                     loaded.layout = Some(layout);
                     loaded.sheet.page = crate::page::parse_page_setup(&shell);
                     if has_drawing && shell.contains("drawing") {
-                        if let Some(p) = path_for_rels {
-                            let loaded_draw = crate::textbox::load_from_sheet_with_theme(
-                                p,
-                                part,
-                                &shell,
-                                &style_lookup.parsed.theme_palette,
-                            );
-                            loaded.sheet.textboxes = loaded_draw.textboxes;
-                            loaded.sheet.display_shapes = loaded_draw.display_shapes;
-                            loaded.sheet.foreign_anchors = loaded_draw.foreign_anchors;
-                        }
-                    }
-                    if shell.contains("hyperlink") {
-                        loaded.sheet.hyperlinks = crate::hyperlinks::load_sheet(
-                            path_for_rels.unwrap_or(Path::new("")),
+                        let loaded_draw = crate::textbox::load_from_sheet_with_theme_from_zip(
+                            zip,
+                            drawing_cache,
                             part,
                             &shell,
-                        )
-                        .into();
+                            &style_lookup.parsed.theme_palette,
+                        );
+                        loaded.sheet.textboxes = loaded_draw.textboxes;
+                        loaded.sheet.display_shapes = loaded_draw.display_shapes;
+                        loaded.sheet.foreign_anchors = loaded_draw.foreign_anchors;
+                    }
+                    if shell.contains("hyperlink") {
+                        loaded.sheet.hyperlinks =
+                            crate::hyperlinks::load_sheet_from_zip(zip, part, &shell).into();
                     }
                     if shell.contains("sparkline") {
                         loaded.sheet.sparklines = crate::sparkline::parse_sheet(&shell);

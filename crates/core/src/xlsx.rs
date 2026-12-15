@@ -455,11 +455,119 @@ pub fn load_diag(path: &Path) -> Result<(Workbook, LoadDiag)> {
     load_diag_with_control(path, None)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LAST_DRAWING_DECOMPRESS_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn last_drawing_decompress_count() -> usize {
+    LAST_DRAWING_DECOMPRESS_COUNT.with(|c| c.get())
+}
+
+/// Per-load thread-safe single-flight cache of decoded `xl/drawings/drawingN.xml` parts,
+/// shared across `pic`, `textbox`, `charts`, and `pivot_controls` so each drawing XML is
+/// decompressed at most once per workbook open and discarded immediately when load completes.
+#[derive(Default)]
+pub(crate) struct DrawingXmlCache {
+    entries: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            std::sync::Arc<std::sync::OnceLock<std::result::Result<std::sync::Arc<str>, String>>>,
+        >,
+    >,
+    #[cfg(test)]
+    decompressed: std::sync::atomic::AtomicUsize,
+}
+
+impl DrawingXmlCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn entry_cell(
+        &self,
+        part: &str,
+    ) -> std::sync::Arc<std::sync::OnceLock<std::result::Result<std::sync::Arc<str>, String>>> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = guard.get(part) {
+            return std::sync::Arc::clone(cell);
+        }
+        let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+        guard.insert(part.to_owned(), std::sync::Arc::clone(&cell));
+        cell
+    }
+
+    pub(crate) fn get_or_read<R: std::io::Read + std::io::Seek>(
+        &self,
+        zip: &mut zip::ZipArchive<R>,
+        part: &str,
+    ) -> Option<std::sync::Arc<str>> {
+        self.get_or_read_result(zip, part).ok()
+    }
+
+    pub(crate) fn get_or_read_result<R: std::io::Read + std::io::Seek>(
+        &self,
+        zip: &mut zip::ZipArchive<R>,
+        part: &str,
+    ) -> Result<std::sync::Arc<str>> {
+        let cell = self.entry_cell(part);
+        let cached = cell.get_or_init(|| {
+            #[cfg(test)]
+            self.decompressed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            read_zip_text(zip, part)
+                .map(std::sync::Arc::<str>::from)
+                .map_err(|e| format!("{e:#}"))
+        });
+        match cached {
+            Ok(xml) => Ok(std::sync::Arc::clone(xml)),
+            Err(msg) => Err(anyhow::anyhow!("{msg}")),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decompressed_count(&self) -> usize {
+        self.decompressed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 pub fn load_diag_with_control(
     path: &Path,
     ctrl: Option<std::sync::Arc<LoadControl>>,
 ) -> Result<(Workbook, LoadDiag)> {
-    if !crate::document_sign::is_signed(path)? {
+    if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
+        anyhow::bail!(LOAD_CANCELLED_ERR);
+    }
+    // Single-open OOXML fast path: open + mmap `path` once, inspect ZIP signatures using the
+    // same in-memory `ZipArchive`, and pass it straight into `load_rust_inner` with zero
+    // redundant `File::open + ZipArchive::new` calls. Skip `.xls` here so pseudo-`.xls` files
+    // always go through `load_document_contents` -> `xls_pseudo`.
+    if crate::office_compat::format(path) != Some(56)
+        && let Some(ab) = sheets::ArchiveBytes::try_open_ooxml(path)?.map(std::sync::Arc::new)
+    {
+        let (mut shared_zip, package_stamp) = sheets::open_bytes_stamped(ab.as_slice(), true)?;
+        let is_signed = ab.as_slice().starts_with(b"PK\x03\x04")
+            && crate::document_sign::signed_opc(&mut shared_zip)?;
+        if !is_signed {
+            if shared_zip.index_for_name("xl/workbook.bin").is_some()
+                && shared_zip.index_for_name("xl/workbook.xml").is_none()
+            {
+                let has_vba = shared_zip.index_for_name("xl/vbaProject.bin").is_some();
+                drop(shared_zip);
+                drop(ab);
+                return load_document_contents_xlsb(path, has_vba, ctrl);
+            }
+            if crate::office_compat::format(path).is_none() {
+                return load_rust_inner(path, ctrl, Some((&ab, shared_zip, package_stamp)));
+            }
+            drop(shared_zip);
+            drop(ab);
+            return load_document_contents(path, ctrl);
+        }
+        drop(shared_zip);
+        drop(ab);
+    } else if !crate::document_sign::is_signed(path)? {
         return load_document_contents(path, ctrl);
     }
     let digest = binary::native::digest(path)?;
@@ -650,6 +758,41 @@ fn load_biff_native_stream(
     Ok((wb, diag, true))
 }
 
+fn load_document_contents_xlsb(
+    path: &Path,
+    has_vba: bool,
+    ctrl: Option<std::sync::Arc<LoadControl>>,
+) -> Result<(Workbook, LoadDiag)> {
+    set_load_kind(LOAD_KIND_UNKNOWN);
+    if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
+        anyhow::bail!(LOAD_CANCELLED_ERR);
+    }
+    if injected(&INJECT_WORKER_PANIC, path) {
+        panic!("注入：主加载线程 panic");
+    }
+    let office_enabled = crate::office_compat::enabled();
+    let (mut wb, mut diag) = binary::load_xlsb(path, has_vba, ctrl.as_deref())?;
+    if office_enabled && crate::office_compat::format(path).is_some_and(|f| f != 56) {
+        match office::load(path, &wb, ctrl) {
+            Ok(result) => return Ok(result),
+            Err(e) if is_load_cancelled_err(&e) => return Err(e),
+            Err(e) => {
+                if diag.has_fatal() {
+                    if let Some(first) = diag.problems.first_mut() {
+                        first.detail.push_str(&format!(" 本机转换未完成：{e}"));
+                    }
+                } else if crate::office_compat::format(path) != Some(56)
+                    || !crate::xls_write::lossy_features(&wb).is_empty()
+                {
+                    diag.push(None, "", "原生转换未完成", e.to_string(), true);
+                }
+            }
+        }
+    }
+    wb.load_incomplete = diag.has_fatal();
+    Ok((wb, diag))
+}
+
 fn load_document_contents(
     path: &Path,
     ctrl: Option<std::sync::Arc<LoadControl>>,
@@ -814,7 +957,7 @@ fn load_document_contents(
                 } else {
                     retain_package(path, std::fs::File::open(path)?)?
                 };
-                anyhow::ensure!(source.digest == pf.digest, "打开期间 XLS 原件已变化，请重新打开");
+                anyhow::ensure!(source.wait_digest() == Some(pf.digest), "打开期间 XLS 原件已变化，请重新打开");
                 source.ooxml_template = false;
                 wb.package_revision.set(Some(source));
             } else if let Some(handle) = bg_retain.take() {
@@ -877,7 +1020,7 @@ fn load_document_contents(
         && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls"))
     {
         let mut source = retain_package(path, std::fs::File::open(path)?)?;
-        anyhow::ensure!(source.digest == expected, "打开期间 XLS 原件已变化，请重新打开");
+        anyhow::ensure!(source.wait_digest() == Some(expected), "打开期间 XLS 原件已变化，请重新打开");
         source.ooxml_template = false;
         wb.package_revision.set(Some(source));
     }
@@ -886,6 +1029,18 @@ fn load_document_contents(
 }
 
 fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workbook,LoadDiag)> {
+    load_rust_inner(path, ctrl, None)
+}
+
+fn load_rust_inner<'a>(
+    path: &Path,
+    ctrl: Option<std::sync::Arc<LoadControl>>,
+    preopened: Option<(
+        &'a std::sync::Arc<sheets::ArchiveBytes<'static>>,
+        zip::ZipArchive<std::io::Cursor<&'a [u8]>>,
+        Option<[u8; 32]>,
+    )>,
+) -> Result<(Workbook, LoadDiag)> {
     set_load_kind(LOAD_KIND_UNKNOWN);
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
@@ -894,70 +1049,81 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         panic!("注入：主加载线程 panic");
     }
     let mut diag = LoadDiag::default();
-    if is_password_encrypted(path) {
-        anyhow::bail!(
-            "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
-        );
-    }
-    // .xls：先让 calamine 读（它对真实 Excel 文件最稳），读不了再走内置 BIFF 读取器
-    //（我们自己写出的容器就属于后一种）。
-    let is_ooxml = crate::crypto::has_magic(path, b"PK");
-    let is_cfb = !is_ooxml && crate::crypto::has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0]);
-    if is_cfb && crate::crypto::biff::uses_default_password(path) {
-        let plain = crate::crypto::decrypt(path, crate::crypto::biff::DEFAULT_PASSWORD)?;
-        let scratch = private_workbook_dir()?;
-        let tmp = scratch
-            .path()
-            .join("default_plain")
-            .with_extension(path.extension().unwrap_or_default());
-        std::fs::write(&tmp, &plain)?;
-        let (mut wb, diag) = load_rust(&tmp, ctrl)?;
-        wb.path = Some(path.to_path_buf());
-        return Ok((wb, diag));
-    }
-    let biff_vba = if is_cfb {
-        crate::xls_read::has_vba_project(path).context("无法核验 .xls 宏工程目录")?
+    let owned_archive_bytes: Option<std::sync::Arc<sheets::ArchiveBytes<'static>>>;
+    let is_ooxml: bool;
+    let is_cfb: bool;
+    let biff_vba: bool;
+    let (mut shared_zip, package_stamp): (
+        Option<zip::ZipArchive<std::io::Cursor<&[u8]>>>,
+        Option<[u8; 32]>,
+    );
+    let archive_bytes_ref: Option<&std::sync::Arc<sheets::ArchiveBytes<'static>>>;
+    if let Some((ab, z, s)) = preopened {
+        owned_archive_bytes = None;
+        archive_bytes_ref = Some(ab);
+        is_ooxml = true;
+        is_cfb = false;
+        biff_vba = false;
+        shared_zip = Some(z);
+        package_stamp = s;
     } else {
-        false
-    };
-    let archive_bytes = is_ooxml
-        .then(|| sheets::ArchiveBytes::open(path))
-        .transpose()?
-        .map(std::sync::Arc::new);
-    let (mut shared_zip, package_stamp) = match archive_bytes.as_ref() {
-        Some(ab) => {
-            let (z, s) = sheets::open_bytes_stamped(ab.as_slice(), true)?;
-            (Some(z), s)
+        if is_password_encrypted(path) {
+            anyhow::bail!(
+                "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
+            );
         }
-        None => (None, None),
-    };
+        // .xls：先让 calamine 读（它对真实 Excel 文件最稳），读不了再走内置 BIFF 读取器
+        //（我们自己写出的容器就属于后一种）。
+        owned_archive_bytes = sheets::ArchiveBytes::try_open_ooxml(path)?.map(std::sync::Arc::new);
+        is_ooxml = owned_archive_bytes.is_some();
+        is_cfb = !is_ooxml && crate::crypto::has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0]);
+        if is_cfb && crate::crypto::biff::uses_default_password(path) {
+            let plain = crate::crypto::decrypt(path, crate::crypto::biff::DEFAULT_PASSWORD)?;
+            let scratch = private_workbook_dir()?;
+            let tmp = scratch
+                .path()
+                .join("default_plain")
+                .with_extension(path.extension().unwrap_or_default());
+            std::fs::write(&tmp, &plain)?;
+            let (mut wb, diag) = load_rust(&tmp, ctrl)?;
+            wb.path = Some(path.to_path_buf());
+            return Ok((wb, diag));
+        }
+        biff_vba = if is_cfb {
+            crate::xls_read::has_vba_project(path).context("无法核验 .xls 宏工程目录")?
+        } else {
+            false
+        };
+        archive_bytes_ref = owned_archive_bytes.as_ref();
+        (shared_zip, package_stamp) = match archive_bytes_ref {
+            Some(ab) => {
+                let (z, s) = sheets::open_bytes_stamped(ab.as_slice(), true)?;
+                (Some(z), s)
+            }
+            None => (None, None),
+        };
+    }
     if let Some(zip) = &shared_zip
         && zip.index_for_name("xl/workbook.bin").is_some()
         && zip.index_for_name("xl/workbook.xml").is_none()
     {
-        return binary::load_xlsb(path, zip.index_for_name("xl/vbaProject.bin").is_some(), ctrl.as_deref());
+        let has_vba = zip.index_for_name("xl/vbaProject.bin").is_some();
+        drop(shared_zip);
+        drop(owned_archive_bytes);
+        return binary::load_xlsb(path, has_vba, ctrl.as_deref());
     }
-    struct RetainGuard(Option<std::thread::JoinHandle<Result<crate::model::PackageSource>>>);
-    impl Drop for RetainGuard {
-        fn drop(&mut self) {
-            if let Some(h) = self.0.take() {
-                let _ = h.join();
-            }
-        }
-    }
-    let mut retain_guard = RetainGuard(
-        if let Some(ab) = archive_bytes.as_ref()
-            && shared_zip
-                .as_ref()
-                .is_some_and(|zip| zip.index_for_name("xl/workbook.xml").is_some())
-        {
-            let ab_bg = std::sync::Arc::clone(ab);
-            let p_bg = path.to_path_buf();
-            Some(std::thread::spawn(move || retain_package(&p_bg, ab_bg.as_slice())))
-        } else {
-            None
-        },
-    );
+    // Async retain directly from the shared read-only `ArchiveBytes` (zero Vec copy, zero
+    // sync `join()` blocking before returning `Workbook`). On early error return, dropping
+    // `pending_retain` cancels the background retain and unmaps the source immediately.
+    let pending_retain = if let Some(ab) = archive_bytes_ref
+        && shared_zip
+            .as_ref()
+            .is_some_and(|zip| zip.index_for_name("xl/workbook.xml").is_some())
+    {
+        Some(retain_package_async_open(path, std::sync::Arc::clone(ab))?)
+    } else {
+        None
+    };
     let (
         zip_has_vba,
         zip_has_xlinks,
@@ -987,7 +1153,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                 vba = true;
             } else if name == "xl/styles.xml" {
                 styles = true;
-            } else if name == "docProps/custom.xml" {
+            } else if name == "docProps/custom.xml" || name == "xl/sheetcore/sources.xml" {
                 custom_props = true;
             } else if name.starts_with("xl/theme/") {
                 theme = true;
@@ -1100,6 +1266,14 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         || workbook_xml.contains("_sc_src_");
     let (calc_iterate, calc_max_iterations, calc_max_change) =
         crate::patch::calc_iteration_xml(&workbook_xml).unwrap_or((false, 100, 0.001));
+    let loaded_sources = if is_ooxml && (zip_has_custom_props || has_source_names) {
+        shared_zip
+            .as_mut()
+            .map(|zip| crate::external::read_sources_from_zip(zip, &defined_names))
+            .unwrap_or_else(|| crate::external::read_sources(path))
+    } else {
+        Vec::new()
+    };
     let mut wb = Workbook {
         cell_images: Default::default(),
         cell_image_catalog: Default::default(),
@@ -1108,11 +1282,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         names: defined_names,
         hidden_names,
         // 数据源存在 `docProps/custom.xml` 或旧版 `_sc_src_*` 名称里，按需读出来重建
-        sources: if is_ooxml && (zip_has_custom_props || has_source_names) {
-            crate::external::read_sources(path)
-        } else {
-            Vec::new()
-        },
+        sources: loaded_sources,
         links_removed: false,
         links: if is_ooxml && (zip_has_xlinks || workbook_xml.contains("externalReference")) {
             shared_zip
@@ -1173,32 +1343,14 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
 
     let prof_load = std::env::var("SC_LOAD_PROF").is_ok();
     let t_all_load = std::time::Instant::now();
-    // 图片、表格对象和批注从独立部件读取，与工作表 XML 的流式解析并行。
+    let drawing_cache = DrawingXmlCache::new();
+    // 图片、表格对象和批注从独立部件读取，复用内存 mmap `shared_zip` 与工作表 XML 流式解析并行。
     let need_side = is_ooxml
         && (zip_has_drawing
             || zip_has_table
             || zip_has_comments
             || zip_has_sheet_rels
             || injected(&INJECT_SIDE_PANIC, path));
-    let (side_tx, side_rx) = std::sync::mpsc::channel();
-    if need_side {
-        let p = path.to_path_buf();
-        std::thread::spawn(move || {
-            if injected(&INJECT_SIDE_PANIC, &p) {
-                panic!("注入：旁路扫描线程 panic");
-            }
-            let out = (
-                if zip_has_drawing || zip_has_sheet_rels { crate::pic::load(&p) } else { Default::default() },
-                if zip_has_table || zip_has_sheet_rels { crate::table::load_with_filter_xml(&p) } else { Default::default() },
-                if zip_has_comments || zip_has_sheet_rels {
-                    crate::notes::load_notes(&p).unwrap_or_default()
-                } else {
-                    Default::default()
-                },
-            );
-            let _ = side_tx.send(out);
-        });
-    }
     let t_all = std::time::Instant::now();
     // 仅在未能走单遍 quick-xml 快速头解析（header.is_none()）时才回退多遍旧解析路径。
     let (theme_book, ext_book, ooxml_styles, fallback_dxfs, fallback_dxf_ext) = if header.is_some() {
@@ -1219,7 +1371,10 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
             String::new()
         };
         let theme_book = if zip_has_styles || zip_has_theme {
-            crate::style_theme::load(path, &[])
+            shared_zip
+                .as_mut()
+                .map(|zip| crate::style_theme::load_from_zip(zip, &[]))
+                .unwrap_or_else(|| crate::style_theme::load(path, &[]))
         } else {
             Default::default()
         };
@@ -1275,156 +1430,206 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     > = std::collections::HashMap::new();
     let mut canonical_style_xfs: Option<std::collections::HashMap<u16, u16>> = None;
     let mut layouts = std::collections::HashMap::new();
-    if let Some(header) = &header {
-        let style_lookup = sheets::StyleLookup::new(
-            std::mem::replace(&mut wb.styles, crate::style::StyleTable::new()),
-            style_ids,
-            &header.parsed_styles,
-        );
-        let loaded_res = sheets::worksheets(
-            Some(path),
-            shared_zip.as_mut().unwrap(),
-            header,
-            &targets,
-            &style_lookup,
-            &header.parsed_styles.dxfs,
-            header.parsed_styles.dxf_ext,
-            zip_has_drawing || zip_has_sheet_rels,
-            ctrl.as_deref(),
-        );
-        let (styles_back, ids_back, canon_back) = style_lookup.into_inner();
-        wb.styles = styles_back;
-        style_ids = ids_back;
-        canonical_style_xfs = Some(canon_back);
-        let loaded = loaded_res?;
-        for mut part in loaded {
-            recalc_on_load |= part.full_calc_on_load;
-            diag.take_sheet_diagnostics(wb.sheets.len(), &mut part);
-            clean_fast_meta_outer.insert(
-                part.sheet.name.clone(),
-                (
-                    part.clean_shell.take(),
-                    part.sst_arcs.take(),
-                    Some(std::sync::Arc::new(std::mem::take(
-                        &mut part.non_canonical_xfs,
-                    ))),
-                ),
-            );
-            if let Some(layout) = part.layout {
-                layouts.insert(part.sheet.name.clone(), layout);
-            }
-            if let Some((area, rows, cols)) = page_names.get(&(wb.sheets.len() as u32)) {
-                part.sheet.page.print_area = *area;
-                part.sheet.page.title_rows = *rows;
-                part.sheet.page.title_cols = *cols;
-            }
-            part.sheet.loading = false;
-            part.sheet.edited = false;
-            wb.sheets.push(part.sheet);
-        }
-    } else if let Some(reader) = &mut reader {
-        let mut intern_xf = |idx: u16, styles: &mut crate::style::StyleTable| {
-            *style_ids.entry(idx).or_insert_with(|| {
-                let mut cs = ooxml_styles.get(idx as usize).map(convert_style)
-                    .unwrap_or_else(|| crate::style::CellStyle { size: 11.0, color: [0, 0, 0], ..Default::default() });
-                let xf = theme_book.xfs.get(idx as usize);
-                let resolved = theme_book.resolved.get(idx as usize);
-                crate::style_theme::apply_resolved(&mut cs, xf, resolved, &theme_book.palette);
-                cs.diagonal = ext_book.xf_border.get(idx as usize)
-                    .and_then(|id| ext_book.diags.get(*id as usize)).cloned().flatten();
-                let id = styles.intern(cs);
-                if let Some(xf) = xf {
-                    styles.set_theme(id, *xf);
+    let (sheet_res, side_res) = std::thread::scope(|s| {
+        let side_handle = need_side.then(|| {
+            let side_zip = shared_zip.as_ref().cloned();
+            let targets_ref = &targets;
+            let cache_ref = &drawing_cache;
+            s.spawn(move || {
+                if injected(&INJECT_SIDE_PANIC, path) {
+                    panic!("注入：旁路扫描线程 panic");
                 }
-                crate::style_ext::attach(styles, &ext_book, id, idx);
-                id
+                if let Some(mut zip) = side_zip {
+                    (
+                        if zip_has_drawing || zip_has_sheet_rels {
+                            crate::pic::load_from_zip(&mut zip, targets_ref, Some(cache_ref))
+                        } else {
+                            Default::default()
+                        },
+                        if zip_has_table || zip_has_sheet_rels {
+                            crate::table::load_with_filter_xml_from_zip(&mut zip, targets_ref)
+                        } else {
+                            Default::default()
+                        },
+                        if zip_has_comments || zip_has_sheet_rels {
+                            crate::notes::load_notes_from_zip(&mut zip, targets_ref).unwrap_or_default()
+                        } else {
+                            Default::default()
+                        },
+                    )
+                } else {
+                    (
+                        if zip_has_drawing || zip_has_sheet_rels { crate::pic::load(path) } else { Default::default() },
+                        if zip_has_table || zip_has_sheet_rels { crate::table::load_with_filter_xml(path) } else { Default::default() },
+                        if zip_has_comments || zip_has_sheet_rels {
+                            crate::notes::load_notes(path).unwrap_or_default()
+                        } else {
+                            Default::default()
+                        },
+                    )
+                }
             })
-        };
-        for name in &names {
-            let t_sheet = std::time::Instant::now();
-            let mut sheet = Sheet::new(name.clone());
-            sheet.source_part = targets.get(name).cloned();
-            sheet.loading = true;
-            if let calamine::Sheets::Xlsx(book) = reader {
-                if let Err(err) = load_xlsx_cells(book, &mut sheet, wb.date_system) {
-                    diag.push(Some(name), sheet.source_part.as_deref().unwrap_or("xl/worksheets"),
-                        "稀疏单元格数据和公式", format!("{err:#}"), true);
+        });
+        let sheet_res: Result<()> = (|| {
+            if let Some(header) = &header {
+                let style_lookup = sheets::StyleLookup::new(
+                    std::mem::replace(&mut wb.styles, crate::style::StyleTable::new()),
+                    std::mem::take(&mut style_ids),
+                    &header.parsed_styles,
+                );
+                let loaded_res = sheets::worksheets(
+                    Some(&drawing_cache),
+                    shared_zip.as_mut().unwrap(),
+                    header,
+                    &targets,
+                    &style_lookup,
+                    &header.parsed_styles.dxfs,
+                    header.parsed_styles.dxf_ext,
+                    zip_has_drawing || zip_has_sheet_rels,
+                    ctrl.as_deref(),
+                );
+                let (styles_back, ids_back, canon_back) = style_lookup.into_inner();
+                wb.styles = styles_back;
+                style_ids = ids_back;
+                canonical_style_xfs = Some(canon_back);
+                let loaded = loaded_res?;
+                for mut part in loaded {
+                    recalc_on_load |= part.full_calc_on_load;
+                    diag.take_sheet_diagnostics(wb.sheets.len(), &mut part);
+                    clean_fast_meta_outer.insert(
+                        part.sheet.name.clone(),
+                        (
+                            part.clean_shell.take(),
+                            part.sst_arcs.take(),
+                            Some(std::sync::Arc::new(std::mem::take(
+                                &mut part.non_canonical_xfs,
+                            ))),
+                        ),
+                    );
+                    if let Some(layout) = part.layout {
+                        layouts.insert(part.sheet.name.clone(), layout);
+                    }
+                    if let Some((area, rows, cols)) = page_names.get(&(wb.sheets.len() as u32)) {
+                        part.sheet.page.print_area = *area;
+                        part.sheet.page.title_rows = *rows;
+                        part.sheet.page.title_cols = *cols;
+                    }
+                    part.sheet.loading = false;
+                    part.sheet.edited = false;
+                    wb.sheets.push(part.sheet);
                 }
-            } else {
-                load_legacy_sheet(reader, &mut sheet, &mut wb.styles, wb.date_system, &mut diag);
-            }
-            if let (Some(zip), Some(part)) = (shared_zip.as_mut(), targets.get(name)) {
-                match read_zip_text(zip, part) {
-                    Ok(xml) => {
-                        let shell = crate::style_theme::visit_cell_styles(&xml, |r, c, xf| {
-                            let id = intern_xf(xf, &mut wb.styles);
-                            sheet.styles.insert(crate::CellRef::new(r, c), id);
-                        });
-                        match shell {
-                            Ok((shell, implicit_coordinates)) => {
-                                sheet.source_needs_dom_repair |= implicit_coordinates;
-                                layouts.insert(name.clone(), crate::merges::sheet_layout_with_theme(&shell, &fallback_dxfs, fallback_dxf_ext, &theme_book));
-                                sheet.page = crate::page::parse_page_setup(&shell);
-                                let loaded_draw = crate::textbox::load_from_sheet_with_theme(
-                                    path,
-                                    part,
-                                    &shell,
-                                    &theme_book.palette,
-                                );
-                                sheet.textboxes = loaded_draw.textboxes;
-                                sheet.display_shapes = loaded_draw.display_shapes;
-                                sheet.foreign_anchors = loaded_draw.foreign_anchors;
-                                sheet.hyperlinks = crate::hyperlinks::load_sheet(path, part, &shell).into();
-                                if shell.contains("sparkline") {
-                                    sheet.sparklines = crate::sparkline::parse_sheet(&shell);
-                                    sheet.sparklines.sort_by_key(|s| (s.c, s.r));
+            } else if let Some(reader) = &mut reader {
+                let mut intern_xf = |idx: u16, styles: &mut crate::style::StyleTable| {
+                    *style_ids.entry(idx).or_insert_with(|| {
+                        let mut cs = ooxml_styles.get(idx as usize).map(convert_style)
+                            .unwrap_or_else(|| crate::style::CellStyle { size: 11.0, color: [0, 0, 0], ..Default::default() });
+                        let xf = theme_book.xfs.get(idx as usize);
+                        let resolved = theme_book.resolved.get(idx as usize);
+                        crate::style_theme::apply_resolved(&mut cs, xf, resolved, &theme_book.palette);
+                        cs.diagonal = ext_book.xf_border.get(idx as usize)
+                            .and_then(|id| ext_book.diags.get(*id as usize)).cloned().flatten();
+                        let id = styles.intern(cs);
+                        if let Some(xf) = xf {
+                            styles.set_theme(id, *xf);
+                        }
+                        crate::style_ext::attach(styles, &ext_book, id, idx);
+                        id
+                    })
+                };
+                for name in &names {
+                    let t_sheet = std::time::Instant::now();
+                    let mut sheet = Sheet::new(name.clone());
+                    sheet.source_part = targets.get(name).cloned();
+                    sheet.loading = true;
+                    if let calamine::Sheets::Xlsx(book) = reader {
+                        if let Err(err) = load_xlsx_cells(book, &mut sheet, wb.date_system) {
+                            diag.push(Some(name), sheet.source_part.as_deref().unwrap_or("xl/worksheets"),
+                                "稀疏单元格数据和公式", format!("{err:#}"), true);
+                        }
+                    } else {
+                        load_legacy_sheet(reader, &mut sheet, &mut wb.styles, wb.date_system, &mut diag);
+                    }
+                    if let (Some(zip), Some(part)) = (shared_zip.as_mut(), targets.get(name)) {
+                        match read_zip_text(zip, part) {
+                            Ok(xml) => {
+                                let shell = crate::style_theme::visit_cell_styles(&xml, |r, c, xf| {
+                                    let id = intern_xf(xf, &mut wb.styles);
+                                    sheet.styles.insert(crate::CellRef::new(r, c), id);
+                                });
+                                match shell {
+                                    Ok((shell, implicit_coordinates)) => {
+                                        sheet.source_needs_dom_repair |= implicit_coordinates;
+                                        layouts.insert(name.clone(), crate::merges::sheet_layout_with_theme(&shell, &fallback_dxfs, fallback_dxf_ext, &theme_book));
+                                        sheet.page = crate::page::parse_page_setup(&shell);
+                                        let loaded_draw = crate::textbox::load_from_sheet_with_theme_from_zip(
+                                            zip,
+                                            Some(&drawing_cache),
+                                            part,
+                                            &shell,
+                                            &theme_book.palette,
+                                        );
+                                        sheet.textboxes = loaded_draw.textboxes;
+                                        sheet.display_shapes = loaded_draw.display_shapes;
+                                        sheet.foreign_anchors = loaded_draw.foreign_anchors;
+                                        sheet.hyperlinks = crate::hyperlinks::load_sheet_from_zip(zip, part, &shell).into();
+                                        if shell.contains("sparkline") {
+                                            sheet.sparklines = crate::sparkline::parse_sheet(&shell);
+                                            sheet.sparklines.sort_by_key(|s| (s.c, s.r));
+                                        }
+                                    }
+                                    Err(e) => diag.push(Some(name), part, "单元格样式和版面", format!("{e:#}"), true),
+                                }
+                                if xml.contains("array") {
+                                    sheet.arrays = crate::arr::scan_xml(&xml).into_iter().map(|a| (
+                                        crate::model::CellRef::new(a.anchor.0, a.anchor.1), a.range,
+                                    )).collect();
+                                }
+                                if xml.contains("inlineStr") && (xml.contains("<r>") || xml.contains("<r ")) {
+                                    sheet.rich = crate::richtext::inline_cells(&xml).into();
                                 }
                             }
-                            Err(e) => diag.push(Some(name), part, "单元格样式和版面", format!("{e:#}"), true),
+                            Err(e) if e.downcast_ref::<std::io::Error>().is_some() => {
+                                return Err(e).with_context(|| format!("工作表「{name}」的文件数据损坏或无法完整读取（{part}）"));
+                            }
+                            Err(e) => diag.push(Some(name), part, "工作表属性和样式", format!("{e:#}"), true),
                         }
-                        if xml.contains("array") {
-                            sheet.arrays = crate::arr::scan_xml(&xml).into_iter().map(|a| (
-                                crate::model::CellRef::new(a.anchor.0, a.anchor.1), a.range,
-                            )).collect();
-                        }
-                        if xml.contains("inlineStr") && (xml.contains("<r>") || xml.contains("<r ")) {
-                            sheet.rich = crate::richtext::inline_cells(&xml).into();
+                        if let Some((a, r, c)) = page_names.get(&(wb.sheets.len() as u32)) {
+                            sheet.page.print_area = *a;
+                            sheet.page.title_rows = *r;
+                            sheet.page.title_cols = *c;
                         }
                     }
-                    Err(e) if e.downcast_ref::<std::io::Error>().is_some() => {
-                        return Err(e).with_context(|| format!("工作表「{name}」的文件数据损坏或无法完整读取（{part}）"));
+                    sheet.loading = false;
+                    sheet.edited = false;
+                    if prof_load {
+                        eprintln!("[load] {:<16} {:>7} 格  {:.2}s", sheet.name, sheet.len(), t_sheet.elapsed().as_secs_f64());
                     }
-                    Err(e) => diag.push(Some(name), part, "工作表属性和样式", format!("{e:#}"), true),
-                }
-                if let Some((a, r, c)) = page_names.get(&(wb.sheets.len() as u32)) {
-                    sheet.page.print_area = *a;
-                    sheet.page.title_rows = *r;
-                    sheet.page.title_cols = *c;
+                    wb.sheets.push(sheet);
                 }
             }
-            sheet.loading = false;
-            sheet.edited = false;
-            if prof_load {
-                eprintln!("[load] {:<16} {:>7} 格  {:.2}s", sheet.name, sheet.len(), t_sheet.elapsed().as_secs_f64());
-            }
-            wb.sheets.push(sheet);
+            Ok(())
+        })();
+        let t_side = std::time::Instant::now();
+        let side_res = side_handle.map(|h| h.join());
+        if prof_load {
+            eprintln!("[load] 旁路扫描等待 {:.2}s", t_side.elapsed().as_secs_f64());
         }
-    }
+        (sheet_res, side_res)
+    });
+    sheet_res?;
     if prof_load {
         eprintln!("[load] 逐表读取合计 {:.2}s", t_all.elapsed().as_secs_f64());
     }
 
-    let t_side = std::time::Instant::now();
-    let (pics, mut tables, side_notes) = if need_side {
-        side_rx.recv().unwrap_or_else(|_| {
+    let (pics, mut tables, side_notes) = match side_res {
+        Some(Ok(v)) => v,
+        Some(Err(_)) => {
             diag.push(None, "xl/worksheets（版面扫描）", "图片/表格",
                 "旁路扫描线程异常退出，这些结构没有加载".into(), true);
             Default::default()
-        })
-    } else { Default::default() };
-    if prof_load {
-        eprintln!("[load] 旁路扫描等待 {:.2}s", t_side.elapsed().as_secs_f64());
-    }
+        }
+        None => Default::default(),
+    };
 
     if wb.sheets.is_empty() {
         wb.sheets.push(Sheet::new("Sheet1"));
@@ -1627,33 +1832,39 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
 
     if is_ooxml {
         // Excel 写在 sharedStrings.xml 里的富文本：按整段文字回填
-        if header.is_none() && let Some(bytes) = crate::fixups::read_part_file(path, "xl/sharedStrings.xml") {
-            if let Ok(xml) = String::from_utf8(bytes) {
-                let table = if xml.contains("<r>") || xml.contains("<r ") { crate::richtext::sst_runs(&xml) } else { Vec::new() };
-                if !table.is_empty() {
-                    let mut map: std::collections::HashMap<String, Vec<crate::richtext::RichRun>> =
-                        std::collections::HashMap::new();
-                    for (text, runs) in table {
-                        if runs.iter().any(|r| !r.is_plain()) {
-                            map.entry(text).or_insert(runs);
-                        }
+        if header.is_none()
+            && let Some(xml) = shared_zip
+                .as_mut()
+                .and_then(|zip| read_zip_text(zip, "xl/sharedStrings.xml").ok())
+                .or_else(|| {
+                    crate::fixups::read_part_file(path, "xl/sharedStrings.xml")
+                        .and_then(|b| String::from_utf8(b).ok())
+                })
+        {
+            let table = if xml.contains("<r>") || xml.contains("<r ") { crate::richtext::sst_runs(&xml) } else { Vec::new() };
+            if !table.is_empty() {
+                let mut map: std::collections::HashMap<String, Vec<crate::richtext::RichRun>> =
+                    std::collections::HashMap::new();
+                for (text, runs) in table {
+                    if runs.iter().any(|r| !r.is_plain()) {
+                        map.entry(text).or_insert(runs);
                     }
-                    if !map.is_empty() {
-                        for sheet in wb.sheets.iter_mut() {
-                            let hits: Vec<(u32, u32, Vec<crate::richtext::RichRun>)> = sheet
-                                .iter()
-                                .filter_map(|(cref, cell)| {
-                                    if let crate::model::Value::Text(t) = &cell.value {
-                                        map.get(t.as_ref())
-                                            .map(|r| (cref.row, cref.col, r.clone()))
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            for (r, c, runs) in hits {
-                                sheet.rich.insert((r, c), runs);
-                            }
+                }
+                if !map.is_empty() {
+                    for sheet in wb.sheets.iter_mut() {
+                        let hits: Vec<(u32, u32, Vec<crate::richtext::RichRun>)> = sheet
+                            .iter()
+                            .filter_map(|(cref, cell)| {
+                                if let crate::model::Value::Text(t) = &cell.value {
+                                    map.get(t.as_ref())
+                                        .map(|r| (cref.row, cref.col, r.clone()))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        for (r, c, runs) in hits {
+                            sheet.rich.insert((r, c), runs);
                         }
                     }
                 }
@@ -1680,19 +1891,31 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                 }
             }
         }
-        // 图表与透视表/嵌入图片/审计均只读工作簿与 ZIP，并发重叠以缩短打开延迟
+        // 图表与透视表/嵌入图片/审计均只读工作簿与内存 mmap ZIP，并发重叠以缩短打开延迟
         let (charts_res, defs, zip_extras) = std::thread::scope(|s| {
             let charts_handle = may_have_charts.then(|| {
+                let charts_zip = shared_zip.as_ref().cloned();
+                let targets_ref = &targets;
+                let cache_ref = &drawing_cache;
                 let sheets_ref = &wb.sheets;
                 let styles_ref = &wb.styles;
                 let ds = wb.date_system;
-                s.spawn(move || {
-                    crate::charts::load_charts_all_in(path, sheets_ref, Some(styles_ref), ds)
+                s.spawn(move || match charts_zip {
+                    Some(mut zip) => crate::charts::load_charts_all_from_zip(
+                        &mut zip,
+                        targets_ref,
+                        Some(cache_ref),
+                        sheets_ref,
+                        Some(styles_ref),
+                        ds,
+                    ),
+                    None => crate::charts::load_charts_all_in(path, sheets_ref, Some(styles_ref), ds),
                 })
             });
             let defs = pivot_definitions_with_zip(shared_zip.as_mut(), path);
             let zip_extras = shared_zip.as_mut().map(|zip| {
-                let (pivots, external_pivots) = crate::pivot_parse::load_all_from_zip(zip, &wb);
+                let (pivots, external_pivots) =
+                    crate::pivot_parse::load_all_from_zip_with_cache(zip, &wb, Some(&drawing_cache));
                 let cell_images = crate::cell_images::read(zip);
                 let audit = crate::audit::read_from_zip(zip);
                 (pivots, external_pivots, cell_images, audit)
@@ -1745,19 +1968,36 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
             eprintln!("[load] 总计 {:.2}s", t_all_load.elapsed().as_secs_f64());
         }
     }
+    #[cfg(test)]
+    LAST_DRAWING_DECOMPRESS_COUNT.with(|c| c.set(drawing_cache.decompressed_count()));
+    drop(drawing_cache);
     crate::excel_multiselect::restore(&mut wb, &multi_select_names);
     wb.load_incomplete = diag.has_fatal();
-    if let Some(handle) = retain_guard.0.take() {
-        let retained = handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("保留工作簿基准副本线程异常退出"))??;
+    if let Some(retained) = pending_retain {
         wb.package_revision.set(Some(retained));
     }
     mark_uncalculated_import(&mut wb, recalc_on_load);
-    drop(shared_zip);
-    drop(archive_bytes);
     if let Some(stamp) = package_stamp {
-        anyhow::ensure!(sheets::package_stamp(path)? == stamp, "读取期间工作簿已被替换，请重新打开");
+        if header.is_some()
+            && let (Some(zip), Some(ab)) = (shared_zip.as_ref(), archive_bytes_ref)
+        {
+            anyhow::ensure!(
+                sheets::bytes_package_stamp(zip, ab.as_slice()) == stamp,
+                "读取期间工作簿已被替换，请重新打开"
+            );
+            drop(shared_zip);
+            drop(owned_archive_bytes);
+        } else {
+            drop(shared_zip);
+            drop(owned_archive_bytes);
+            anyhow::ensure!(
+                sheets::package_stamp(path)? == stamp,
+                "读取期间工作簿已被替换，请重新打开"
+            );
+        }
+    } else {
+        drop(shared_zip);
+        drop(owned_archive_bytes);
     }
     Ok((wb, diag))
 }
@@ -4458,7 +4698,7 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
     let retained = std::fs::File::open(&source.path)
         .context("无法读取共享原件，请重新打开或另存副本")
         .and_then(|file| retain_package(&source.path, file));
-    if !in_place && !retained.as_ref().is_ok_and(|s| s.digest == base.digest) {
+    if !in_place && !retained.as_ref().is_ok_and(|s| s.wait_digest() == Some(base.digest)) {
         // An external replacement must never become the recovery copy's
         // template. Replay even the metadata the host previously acknowledged.
         let snapshot = wb.to_mut();
@@ -4470,7 +4710,7 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
         return Ok(());
     }
     let verified = retained?;
-    anyhow::ensure!(verified.digest == base.digest,
+    anyhow::ensure!(verified.wait_digest() == Some(base.digest),
         "原文件已被其他进程修改或移走，请重新打开或另存副本");
     let retained = verified.preserved.ready_path().context("无法读取已保存的原件")?;
     let mut zip = zip::ZipArchive::new(std::fs::File::open(retained)?)?;
@@ -4522,6 +4762,16 @@ fn stream_copy_with_sha256(src_path: &Path, dst_path: &Path) -> Result<[u8; 32]>
 }
 
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
+    // If the target carries an in-flight async open retain, wait on the background save worker
+    // thread now so we obtain the authoritative open-time digest AND guarantee the source file's
+    // read-only Windows mmap is unmapped before any write/replace touches `path`.
+    let resolved_pending_target;
+    let target = if target.has_pending_base() {
+        resolved_pending_target = target.clone().resolve()?;
+        &resolved_pending_target
+    } else {
+        target
+    };
     let blocked: Vec<_> = wb.sheets.iter().enumerate().flat_map(|(si, sheet)| {
         sheet.blocked_spills_for_save().into_iter().map(move |spill| (si, spill))
     }).collect();
@@ -4561,7 +4811,12 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         bind_shared_package(wb, &source, base, same_file(path, &source.path))?;
     }
     let original_ooxml = wb.package_revision.snapshot(Some(path));
-    if let Some(expected) = original_ooxml.as_ref().map(|source| source.digest) {
+    if let Some(template) = wb.package_revision.template(Some(path)) {
+        // Ensure any in-flight open retain holding a read-only mapping on `path` finishes and
+        // unmaps before we verify or overwrite `path` (even if `load_incomplete` skips template).
+        let _ = template.preserved.wait_ready();
+    }
+    if let Some(expected) = original_ooxml.as_ref().and_then(|source| source.wait_digest()) {
         // Avoid a redundant full-file read before serialization (which triggers an extra Windows
         // Defender on-access scan on encrypted CFB files); `target.commit` (`replace_verified`)
         // performs the authoritative SHA-256 verification under a write-denying handle before replacing.
@@ -4898,7 +5153,9 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         } else {
             let mut source = retain_package(path, std::fs::File::open(&staged)?)?;
             source.ooxml_template = ooxml;
-            let digest = source.digest;
+            let digest = source
+                .wait_digest()
+                .ok_or_else(|| anyhow::anyhow!("无法计算暂存包摘要"))?;
             receipt.package_revision = Some(source);
             digest
         }
@@ -5086,13 +5343,12 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                         ooxml_template,
                     } => {
                         let _kept = scratch.keep();
-                        receipt.package_revision = Some(crate::model::PackageSource {
-                            path: path.to_owned(),
+                        receipt.package_revision = Some(crate::model::PackageSource::new(
+                            path.to_owned(),
                             digest,
-                            delegated: None,
                             ooxml_template,
-                            preserved: crate::model::BasePackage::retained_temp(file),
-                        });
+                            crate::model::BasePackage::retained_temp(file),
+                        ));
                     }
                     DeferredRetain::Async {
                         scratch,
@@ -5102,13 +5358,12 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                         ooxml_template,
                     } => {
                         let _kept = scratch.keep();
-                        receipt.package_revision = Some(crate::model::PackageSource {
-                            path: path.to_owned(),
+                        receipt.package_revision = Some(crate::model::PackageSource::new(
+                            path.to_owned(),
                             digest,
-                            delegated: None,
                             ooxml_template,
-                            preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
-                        });
+                            crate::model::BasePackage::retained_temp_async(file, bytes),
+                        ));
                     }
                 }
             }
@@ -5163,7 +5418,7 @@ fn replace_locked(
     let previous_owned;
     let backup;
     let previous = match original
-        .filter(|source| source.digest == expected)
+        .filter(|source| source.wait_digest() == Some(expected))
         .and_then(|source| source.preserved.ready_path())
     {
         Some(p) => {
@@ -5180,7 +5435,7 @@ fn replace_locked(
             // Read the exclusive SMB handle once to both capture a local rollback copy
             // and verify the expected SHA-256 without opening/reading `path` twice.
             backup = retain_package(path, &mut dst).map_err(std::io::Error::other)?;
-            if backup.digest != expected {
+            if backup.wait_digest() != Some(expected) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     "原文件已被其他进程修改，请重新打开或另存副本",
@@ -5231,6 +5486,26 @@ pub fn save(path: &Path, wb: &Workbook) -> Result<()> {
     save_atomic(path, wb)
 }
 
+/// Retain a shared read-only `ArchiveBytes` (e.g. Windows mmap) to `%TEMP%` and compute its
+/// SHA-256 digest asynchronously off the open path. Releases the mmap handle immediately when
+/// done or cancelled.
+fn retain_package_async_open(
+    path: &Path,
+    source: std::sync::Arc<sheets::ArchiveBytes<'static>>,
+) -> Result<crate::model::PackageSource> {
+    let scratch = private_workbook_dir()?;
+    let file = scratch
+        .path()
+        .join("base")
+        .with_extension(path.extension().unwrap_or_default());
+    let _kept = scratch.keep();
+    Ok(crate::model::PackageSource::new_async(
+        path.to_owned(),
+        true,
+        crate::model::BasePackage::retained_temp_async_hashed(file, path, source),
+    ))
+}
+
 /// Keep an exact read-only template even if Excel or a sync client later
 /// overwrites the public path. Encrypted workbooks are retained as ciphertext.
 fn retain_package_from_bytes_async(
@@ -5245,13 +5520,12 @@ fn retain_package_from_bytes_async(
         .join("base")
         .with_extension(path.extension().unwrap_or_default());
     let _kept = scratch.keep();
-    Ok(crate::model::PackageSource {
-        path: path.to_owned(),
+    Ok(crate::model::PackageSource::new(
+        path.to_owned(),
         digest,
-        delegated: None,
         ooxml_template,
-        preserved: crate::model::BasePackage::retained_temp_async(file, bytes),
-    })
+        crate::model::BasePackage::retained_temp_async(file, bytes),
+    ))
 }
 
 fn retain_package(path: &Path, mut input: impl std::io::Read) -> Result<crate::model::PackageSource> {
@@ -5270,10 +5544,12 @@ fn retain_package(path: &Path, mut input: impl std::io::Read) -> Result<crate::m
     }
     drop(output);
     let _kept = scratch.keep();
-    Ok(crate::model::PackageSource {
-        path: path.to_owned(), digest: hash.finalize().into(), delegated: None, ooxml_template: true,
-        preserved: crate::model::BasePackage::retained_temp(file),
-    })
+    Ok(crate::model::PackageSource::new(
+        path.to_owned(),
+        hash.finalize().into(),
+        true,
+        crate::model::BasePackage::retained_temp(file),
+    ))
 }
 
 pub(crate) fn private_workbook_dir() -> Result<tempfile::TempDir> {
@@ -5771,7 +6047,7 @@ fn write_ooxml_with_cache(
         return package_receipt(path, wb, write);
     }
     let revision_source = wb.package_revision.template(wb.path.as_deref());
-    let revision_digest = revision_source.as_ref().map(|s| s.digest);
+    let revision_digest = revision_source.as_ref().and_then(|s| s.wait_digest());
     // Fast path: match retained encrypted base by its verified SHA-256 digest without opening
     // the temp CFB copy on disk (eliminates both a Defender scan and 100k-round SHA-512 decrypt).
     let cached_by_digest = if wb.office_source.is_none()
@@ -6280,7 +6556,7 @@ pub fn load_with_password_diag_with_control(
             retain_package_from_bytes_async(path, cfb_bytes, encrypted_digest, true)?
         } else {
             let s = retain_package(path, std::fs::File::open(path)?)?;
-            anyhow::ensure!(s.digest == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
+            anyhow::ensure!(s.wait_digest() == Some(encrypted_digest), "打开期间加密原件发生变化，请重新打开");
             s
         };
         wb.package_revision.set(Some(source));
@@ -6328,7 +6604,7 @@ pub fn load_with_password_diag_with_control(
             retain_package_from_bytes_async(path, cfb_bytes, encrypted_digest, format.is_none())?
         } else {
             let mut s = retain_package(path, std::fs::File::open(path)?)?;
-            anyhow::ensure!(s.digest == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
+            anyhow::ensure!(s.wait_digest() == Some(encrypted_digest), "打开期间加密原件发生变化，请重新打开");
             s.ooxml_template = format.is_none();
             s
         };
@@ -10363,13 +10639,12 @@ mod tests {
             b"bad".to_vec(),
         );
         assert!(bad_preserved.ready_path().is_none());
-        loaded.package_revision.set(Some(crate::model::PackageSource {
-            path: src_path.clone(),
-            digest: expected_digest,
-            delegated: None,
-            ooxml_template: true,
-            preserved: bad_preserved,
-        }));
+        loaded.package_revision.set(Some(crate::model::PackageSource::new(
+            src_path.clone(),
+            expected_digest,
+            true,
+            bad_preserved,
+        )));
         loaded.base_package = Some(crate::model::BasePackage::borrowed(src_path.clone()));
         loaded.sheets[0].set(0, 1, Cell { value: Value::Text("fallback-ok".into()), formula: None });
 
@@ -10584,7 +10859,7 @@ mod tests {
         // 1. Initial save-as -> encrypted CFB package.
         let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
         r1.adopt_document(&mut wb, &path, true);
-        assert_eq!(binary::native::digest(&path).unwrap(), r1.package_revision.as_ref().unwrap().digest);
+        assert_eq!(Some(binary::native::digest(&path).unwrap()), r1.package_revision.as_ref().unwrap().wait_digest());
 
         // 2. Reopen encrypted file, edit, and perform two consecutive in-place saves.
         let mut opened = load_with_password(&path, password).unwrap();
@@ -10592,12 +10867,12 @@ mod tests {
         opened.sheets[0].set(42, 0, Cell { value: Value::Number(4242.0), formula: None });
         let r2 = save_atomic_with_receipt(&path, &opened).unwrap();
         r2.adopt_document(&mut opened, &path, true);
-        assert_eq!(binary::native::digest(&path).unwrap(), r2.package_revision.as_ref().unwrap().digest);
+        assert_eq!(Some(binary::native::digest(&path).unwrap()), r2.package_revision.as_ref().unwrap().wait_digest());
 
         opened.sheets[0].set(99, 1, Cell { value: Value::Text("updated-99".into()), formula: None });
         let r3 = save_atomic_with_receipt(&path, &opened).unwrap();
         r3.adopt_document(&mut opened, &path, true);
-        assert_eq!(binary::native::digest(&path).unwrap(), r3.package_revision.as_ref().unwrap().digest);
+        assert_eq!(Some(binary::native::digest(&path).unwrap()), r3.package_revision.as_ref().unwrap().wait_digest());
 
         let verified = load_with_password(&path, password).unwrap();
         assert_eq!(verified.sheets[0].value(42, 0), Value::Number(4242.0));
@@ -11366,13 +11641,12 @@ mod tests {
         let (base_pkg, base_gate) =
             crate::model::BasePackage::retained_temp_blocked_for_test(base_file);
 
-        wb.package_revision.set(Some(crate::model::PackageSource {
-            path: target.clone(),
-            digest: [0xAB; 32],
-            delegated: None,
-            ooxml_template: true,
-            preserved: rev_pkg,
-        }));
+        wb.package_revision.set(Some(crate::model::PackageSource::new(
+            target.clone(),
+            [0xAB; 32],
+            true,
+            rev_pkg,
+        )));
         wb.base_package = Some(base_pkg);
 
         // Adopting the new receipt MUST return immediately without calling `BasePackage::drop`
@@ -12270,6 +12544,356 @@ mod tests {
             Some("Keep tableParts intact")
         );
         assert_eq!(reloaded.sheets[0].value(1, 1), Value::Number(999.0));
+    }
+
+    #[test]
+    fn plain_xlsx_open_async_retain_nonblocking_and_immediate_save_over_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("async-retain-open.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Number(123.0), formula: None });
+        seed.sheets[0].set(0, 1, Cell { value: Value::Text("orig".into()), formula: None });
+        save_atomic(&path, &seed).unwrap();
+
+        let gate = crate::model::OpenRetainPauseGate::new();
+        crate::model::install_open_retain_pause_for_test(&path, std::sync::Arc::clone(&gate));
+
+        // Open MUST return without blocking on the background retain copy + SHA-256.
+        let started = std::time::Instant::now();
+        let (mut wb, diag) = load_diag(&path).unwrap();
+        assert!(diag.is_complete(), "{:?}", diag.problems);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "plain .xlsx load must not block waiting on retain_guard"
+        );
+        assert!(
+            gate.wait_entered(std::time::Duration::from_secs(5)),
+            "background open retain thread must have started"
+        );
+        assert!(
+            wb.package_revision
+                .snapshot(Some(&path))
+                .unwrap()
+                .preserved
+                .is_pending(),
+            "open retain must still be in-flight while paused at gate"
+        );
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(123.0));
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Text("orig".into()));
+
+        // UI-thread SaveTarget::prepare_deferred MUST also return immediately without blocking.
+        let prep_started = std::time::Instant::now();
+        let target = SaveTarget::prepare_deferred(&wb, &path).unwrap();
+        assert!(
+            prep_started.elapsed() < std::time::Duration::from_secs(2),
+            "prepare_deferred must not block UI thread while open retain is pending"
+        );
+        assert!(!target.is_deferred());
+        assert!(target.exists_at_selection());
+
+        // Immediate save-over on Windows waits for retain completion (releasing the read-only
+        // mmap handle) and overwrites `path` with zero Windows file-lock conflict.
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::Text("edited".into()), formula: None });
+        let save_handle = std::thread::spawn(move || save_snapshot_to_target(&target, wb));
+        gate.release();
+        let (receipt, _saved_wb) = save_handle.join().unwrap().expect("immediate save-over after async open retain must succeed without Windows file-lock error");
+        assert!(receipt.package_revision.is_some());
+
+        let (reloaded, diag2) = load_diag(&path).unwrap();
+        assert!(diag2.is_complete(), "{:?}", diag2.problems);
+        assert_eq!(reloaded.sheets[0].value(0, 0), Value::Number(999.0));
+        assert_eq!(reloaded.sheets[0].value(0, 1), Value::Text("edited".into()));
+
+        // External modification detection remains intact after async open retain finishes.
+        let mut stale = load(&path).unwrap();
+        assert!(stale.package_digest_for_current_path().is_some());
+        let mut external = load(&path).unwrap();
+        external.sheets[0].set(1, 0, Cell { value: Value::Text("external".into()), formula: None });
+        save_atomic(&path, &external).unwrap();
+        stale.sheets[0].set(2, 0, Cell { value: Value::Text("stale".into()), formula: None });
+        assert!(
+            save_atomic(&path, &stale).is_err(),
+            "async-retained workbook must reject overwriting externally replaced file"
+        );
+    }
+
+    #[test]
+    fn plain_xlsx_open_early_drop_cancels_async_retain_and_unmaps_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("early-drop-retain.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        save_atomic(&path, &seed).unwrap();
+
+        let gate = crate::model::OpenRetainPauseGate::new();
+        crate::model::install_open_retain_pause_for_test(&path, std::sync::Arc::clone(&gate));
+
+        let wb = load(&path).unwrap();
+        assert!(gate.wait_entered(std::time::Duration::from_secs(5)));
+        let temp_file = wb
+            .package_revision
+            .snapshot(Some(&path))
+            .unwrap()
+            .preserved
+            .path
+            .clone();
+        let temp_dir = temp_file.parent().unwrap().to_path_buf();
+
+        let drop_handle = std::thread::spawn(move || {
+            drop(wb);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !gate.is_cancelled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dropping Workbook must signal cancellation to in-flight open retain"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        gate.release();
+        drop_handle.join().unwrap();
+
+        assert!(!temp_file.exists(), "cancelled async retain must not leave temp file");
+        assert!(!temp_dir.exists(), "cancelled async retain must clean temp directory");
+        std::fs::remove_file(&path).expect(
+            "source .xlsx must be completely unmapped on Windows immediately after early drop",
+        );
+    }
+
+    #[test]
+    fn complex_xlsx_loads_via_shared_zip_single_drawing_decompress_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("complex-shared-zip.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Report".into();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("Item".into()), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::Text("Amount".into()), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::Text("Alpha".into()), formula: None });
+        wb.sheets[0].set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+        wb.sheets[0].set(2, 0, Cell { value: Value::Text("Beta".into()), formula: None });
+        wb.sheets[0].set(2, 1, Cell { value: Value::Number(250.0), formula: None });
+        wb.sheets[0].set(3, 1, Cell { value: Value::Number(350.0), formula: Some("=SUM(B2:B3)".into()) });
+
+        // Table (ListObject)
+        wb.sheets[0].tables.push(crate::table::Table {
+            name: "SalesTable".into(),
+            display: "SalesTable".into(),
+            range: (0, 0, 2, 1),
+            columns: vec!["Item".into(), "Amount".into()],
+            header_row: true,
+            ..Default::default()
+        });
+        wb.sheets[0].tables_dirty = true;
+
+        // External + internal hyperlinks
+        wb.sheets[0].hyperlinks.insert(
+            (1, 0),
+            crate::hyperlinks::Hyperlink {
+                target: "https://example.com/alpha".into(),
+                location: String::new(),
+                tooltip: "External".into(),
+                external: true,
+                span: (0, 0),
+                attributes: Vec::new(),
+            },
+        );
+        wb.sheets[0].hyperlinks.insert(
+            (2, 0),
+            crate::hyperlinks::Hyperlink {
+                target: String::new(),
+                location: "Gallery!A1".into(),
+                tooltip: "Internal".into(),
+                external: false,
+                span: (0, 0),
+                attributes: Vec::new(),
+            },
+        );
+        wb.sheets[0].hyperlinks_dirty = true;
+
+        // Legacy note
+        wb.sheets[0].notes.insert(
+            CellRef::new(1, 1),
+            crate::notes::Note {
+                r: 1,
+                c: 1,
+                author: "Auditor".into(),
+                text: "Verify Q1 amount".into(),
+            },
+        );
+        wb.sheets[0].notes_dirty = true;
+
+        // Textbox / shape on Sheet 1
+        wb.sheets[0].textboxes.push(crate::textbox::TextBox {
+            id: 10,
+            name: "SummaryBox".into(),
+            from: (4, 0, 0, 0),
+            to: (7, 0, 3, 0),
+            text: "Quarterly summary".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].textboxes_dirty = true;
+
+        // Minimal valid 1x1 PNG for pictures on both sheets
+        let png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        wb.sheets[0].pictures.push(crate::pic::Picture {
+            rect: (8, 0, 11, 2),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: Some(std::sync::Arc::new(png.clone())),
+            ext: "png".into(),
+            name: "PicReport".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        wb.sheets[0].pictures_dirty = true;
+
+        // Sheet 2: picture-only drawing (0 charts -> tests charts.rs anchors.is_empty() short-circuit)
+        let mut sh2 = Sheet::new("Gallery");
+        sh2.set(0, 0, Cell { value: Value::Text("Photo sheet".into()), formula: None });
+        sh2.pictures.push(crate::pic::Picture {
+            rect: (1, 0, 4, 2),
+            off: [0; 4],
+            part: "xl/media/image2.png".into(),
+            data: Some(std::sync::Arc::new(png)),
+            ext: "png".into(),
+            name: "PicGallery".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        sh2.pictures_dirty = true;
+        wb.sheets.push(sh2);
+
+        // External data source stored in docProps/custom.xml
+        wb.sources.push(crate::external::Source {
+            name: "_sc_src_1".into(),
+            kind: crate::external::Kind::Internal {
+                sheet: "Report".into(),
+                rect: (0, 0, 2, 1),
+            },
+            at: (0, 4),
+            target_sheet: Some("Gallery".into()),
+            rows: 3,
+            cols: 2,
+            csv_opts: None,
+        });
+
+        save_atomic(&path, &wb).unwrap();
+
+        // Add a real chart on Sheet 1 + threaded comment with xl/persons/person.xml
+        let chart = crate::chart_write::chart_from_selection(
+            &wb.sheets[0],
+            "Report",
+            (0, 0, 2, 1),
+            "Sales Chart",
+            crate::charts::ChartKind::Column,
+        );
+        crate::chart_write::insert_chart(&path, "Report", &chart).unwrap();
+        let mut threads = std::collections::HashMap::new();
+        threads.insert(
+            CellRef::new(2, 1),
+            crate::notes::ThreadedComment {
+                r: 2,
+                c: 1,
+                resolved: false,
+                entries: vec![crate::notes::ThreadEntry {
+                    id: "{T-1}".into(),
+                    author: "Reviewer".into(),
+                    timestamp: "2026-01-02T03:04:05Z".into(),
+                    text: "Checked Beta".into(),
+                }],
+            },
+        );
+        crate::notes::write_sheet_threaded_comments(&path, "Report", &threads).unwrap();
+
+        // Load through single-open shared_zip + DrawingXmlCache path
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(!diag.has_fatal(), "fatal load diag: {:?}", diag.problems);
+        assert_eq!(
+            last_drawing_decompress_count(),
+            2,
+            "each of the 2 drawingN.xml parts must be decompressed at most once across pic/textbox/charts/pivots"
+        );
+        assert_eq!(loaded.sheets.len(), 2);
+        let r0 = &loaded.sheets[0];
+        let r1 = &loaded.sheets[1];
+        assert_eq!(r0.tables.len(), 1);
+        assert_eq!(r0.tables[0].name, "SalesTable");
+        assert_eq!(r0.hyperlinks.len(), 2);
+        assert_eq!(
+            r0.hyperlinks.get(&(1, 0)).map(|h| (h.target.as_str(), h.external)),
+            Some(("https://example.com/alpha", true))
+        );
+        assert_eq!(
+            r0.hyperlinks.get(&(2, 0)).map(|h| (h.location.as_str(), h.external)),
+            Some(("Gallery!A1", false))
+        );
+        assert_eq!(
+            r0.notes.get(&CellRef::new(1, 1)).map(|n| (n.author.as_str(), n.text.as_str())),
+            Some(("Auditor", "Verify Q1 amount"))
+        );
+        assert_eq!(
+            r0.notes.get(&CellRef::new(2, 1)).map(|n| (n.author.as_str(), n.text.as_str())),
+            Some(("Reviewer", "Checked Beta"))
+        );
+        assert_eq!(
+            r0.threads.get(&CellRef::new(2, 1)).map(|t| t.entries[0].author.as_str()),
+            Some("Reviewer")
+        );
+        assert_eq!(r0.textboxes.len(), 1);
+        assert_eq!(r0.textboxes[0].text, "Quarterly summary");
+        assert_eq!(r0.pictures.len(), 1);
+        assert_eq!(r0.charts.len(), 1);
+        assert_eq!(r0.charts[0].title, "Sales Chart");
+        assert_eq!(r1.pictures.len(), 1);
+        assert!(r1.charts.is_empty());
+        assert_eq!(loaded.sources.len(), 1);
+        assert_eq!(loaded.sources[0].name, "_sc_src_1");
+
+        // Edit and round-trip save to a new file
+        let copy = dir.path().join("complex-roundtrip.xlsx");
+        loaded.sheets[0].set(1, 1, Cell { value: Value::Number(175.0), formula: None });
+        save_atomic(&copy, &loaded).unwrap();
+        let (reopened, diag2) = load_diag(&copy).unwrap();
+        assert!(!diag2.has_fatal(), "{:?}", diag2.problems);
+        assert_eq!(last_drawing_decompress_count(), 2);
+        assert_eq!(reopened.sheets[0].value(1, 1), Value::Number(175.0));
+        assert_eq!(reopened.sheets[0].tables.len(), 1);
+        assert_eq!(reopened.sheets[0].hyperlinks.len(), 2);
+        assert_eq!(reopened.sheets[0].textboxes.len(), 1);
+        assert_eq!(reopened.sheets[0].pictures.len(), 1);
+        assert_eq!(reopened.sheets[0].charts.len(), 1);
+        assert_eq!(reopened.sheets[1].pictures.len(), 1);
+        assert_eq!(reopened.sources.len(), 1);
+    }
+
+    #[test]
+    fn pseudo_xls_starting_with_pk_opens_without_zip_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pk_export.xls");
+        std::fs::write(&path, "PK_ID\tVal\n1\t2\n").unwrap();
+
+        assert!(
+            sheets::ArchiveBytes::try_open_ooxml(&path).unwrap().is_none(),
+            "text pseudo-.xls starting with PK must not match 4-byte ZIP magic"
+        );
+        let (wb, diag) = load_diag(&path).unwrap();
+        assert!(
+            diag.problems.iter().any(|p| p.what.contains("伪 XLS")),
+            "expected pseudo-XLS import diagnostic, got: {:?}",
+            diag.problems
+        );
+        assert_eq!(wb.sheets[0].value(0, 0).display(), "PK_ID");
+        assert_eq!(wb.sheets[0].value(0, 1).display(), "Val");
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(1.0));
+        assert_eq!(wb.sheets[0].value(1, 1), Value::Number(2.0));
     }
 }
 
