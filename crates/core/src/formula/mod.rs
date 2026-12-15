@@ -2409,14 +2409,29 @@ impl SharedCalcCaches {
                 }
             }
         }
+        let mut spilled_cols_cache: Vec<Option<FxHashSet<u32>>> =
+            if to_commit.is_empty() {
+                Vec::new()
+            } else {
+                vec![None; wb.sheets.len()]
+            };
         for (rk, ix) in to_commit {
             let Some(sheet) = wb.sheets.get(rk.0) else {
                 continue;
             };
             let col = rk.2 as u32;
             // Skip columns containing spill targets so we never persist a pre-spill snapshot.
-            if !sheet.spilled.is_empty() && sheet.spilled.iter().any(|cr| cr.col == col) {
-                continue;
+            if !sheet.spilled.is_empty() {
+                let cols = spilled_cols_cache[rk.0].get_or_insert_with(|| {
+                    let mut set = FxHashSet::default();
+                    for cr in sheet.spilled.iter() {
+                        set.insert(cr.col);
+                    }
+                    set
+                });
+                if cols.contains(&col) {
+                    continue;
+                }
             }
             sheet
                 .shared_lookup
@@ -3159,6 +3174,16 @@ impl<'a> Calc<'a> {
             self.memo.remove(&pk);
         } else {
             self.memo_overflow.remove(&key);
+        }
+    }
+
+    #[inline]
+    pub(super) fn trim_memo_if_large(&mut self) {
+        if self.memo.len() >= 4096 {
+            self.memo.clear();
+            if !self.memo_overflow.is_empty() {
+                self.memo_overflow.clear();
+            }
         }
     }
 
@@ -19013,7 +19038,141 @@ pub(crate) fn probe_blocked_spill_shape(wb: &Workbook, key: deps::CellKey) -> Sp
     }
 }
 
-fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ignore_old_spills: bool) -> bool {
+/// Disjoint coalesced per-column row intervals `[start, end]` indexing `sheet.spilled`.
+/// Answers rect-overlap queries in `O(min(cols, active_cols) * log I)` and rect inserts in
+/// `O(cols * log I)`, eliminating `O(A * S)` full-sheet `sheet.spilled` scans and `O(area)`
+/// per-cell `HashSet` probes for large spills (e.g. `100,000 × 5`).
+#[derive(Default)]
+struct SpillColIndex {
+    /// `col -> (start_row -> end_row)` where intervals per column are disjoint and non-adjacent.
+    cols: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, u32>>,
+}
+
+impl SpillColIndex {
+    fn from_spilled(spilled: &crate::model::CellSet<CellRef>) -> Self {
+        if spilled.is_empty() {
+            return Self::default();
+        }
+        let mut by_col: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for &cr in spilled.iter() {
+            by_col.entry(cr.col).or_default().push(cr.row);
+        }
+        let mut cols = std::collections::BTreeMap::new();
+        for (col, mut rows) in by_col {
+            rows.sort_unstable();
+            let mut intervals = std::collections::BTreeMap::new();
+            let mut iter = rows.into_iter();
+            if let Some(mut start) = iter.next() {
+                let mut end = start;
+                for r in iter {
+                    if r <= end.saturating_add(1) {
+                        end = end.max(r);
+                    } else {
+                        intervals.insert(start, end);
+                        start = r;
+                        end = r;
+                    }
+                }
+                intervals.insert(start, end);
+            }
+            cols.insert(col, intervals);
+        }
+        Self { cols }
+    }
+
+    fn insert_col_interval(&mut self, col: u32, mut lo: u32, mut hi: u32) {
+        if lo > hi {
+            return;
+        }
+        let map = self.cols.entry(col).or_default();
+        if let Some((&ps, &pe)) = map.range(..=lo).next_back()
+            && pe.saturating_add(1) >= lo
+        {
+            if pe >= hi {
+                return;
+            }
+            lo = ps;
+            hi = hi.max(pe);
+            map.remove(&ps);
+        }
+        let mut merge_hi = hi.saturating_add(1);
+        loop {
+            let Some((&ns, &ne)) = map.range(lo..=merge_hi).next() else {
+                break;
+            };
+            map.remove(&ns);
+            if ne > hi {
+                hi = ne;
+                merge_hi = hi.saturating_add(1);
+            }
+        }
+        map.insert(lo, hi);
+    }
+
+    fn insert_rect_excluding_anchor(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) {
+        if r1 > r2 || c1 > c2 {
+            return;
+        }
+        if r1 < r2 {
+            self.insert_col_interval(c1, r1 + 1, r2);
+        }
+        if c1 < c2 {
+            for col in (c1 + 1)..=c2 {
+                self.insert_col_interval(col, r1, r2);
+            }
+        }
+    }
+
+    #[inline]
+    fn col_overlaps(intervals: &std::collections::BTreeMap<u32, u32>, lo: u32, hi: u32) -> bool {
+        lo <= hi
+            && intervals
+                .range(..=hi)
+                .next_back()
+                .is_some_and(|(_, &end)| end >= lo)
+    }
+
+    fn overlaps_rect_excluding_anchor(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if self.cols.is_empty() || r1 > r2 || c1 > c2 {
+            return false;
+        }
+        for (&col, intervals) in self.cols.range(c1..=c2) {
+            let lo = if col == c1 {
+                match r1.checked_add(1) {
+                    Some(next) if next <= r2 => next,
+                    _ => continue,
+                }
+            } else {
+                r1
+            };
+            if Self::col_overlaps(intervals, lo, r2) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn array_blocked(
+    wb: &Workbook,
+    si: usize,
+    r: u32,
+    c: u32,
+    a: &value::Array,
+    ignore_old_spills: bool,
+) -> bool {
+    array_blocked_with_index(wb, si, r, c, a, ignore_old_spills, None)
+}
+
+fn array_blocked_with_index(
+    wb: &Workbook,
+    si: usize,
+    r: u32,
+    c: u32,
+    a: &value::Array,
+    ignore_old_spills: bool,
+    spill_index: Option<&SpillColIndex>,
+) -> bool {
     if a.rows == 0 || a.cols == 0 {
         return false;
     }
@@ -19043,18 +19202,28 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
     // `iter_rect` vectors or scanning the entire `sheet.spilled` set (avoids O(A^2) on batch spills).
     if area <= 64 {
         let has_spilled = !sheet.spilled.is_empty();
+        if !ignore_old_spills
+            && has_spilled
+            && let Some(idx) = spill_index
+            && idx.overlaps_rect_excluding_anchor(r, c, r2, c2)
+        {
+            return true;
+        }
+        let check_spilled_per_cell = has_spilled && (ignore_old_spills || spill_index.is_none());
         for rr in r..=r2 {
             for cc in c..=c2 {
                 let key = CellRef::new(rr, cc);
                 if key == anchor {
                     continue;
                 }
-                let is_spilled = has_spilled && sheet.spilled.contains(&key);
-                if !ignore_old_spills && is_spilled {
-                    return true;
-                }
-                if ignore_old_spills && is_spilled {
-                    continue;
+                if check_spilled_per_cell {
+                    let is_spilled = sheet.spilled.contains(&key);
+                    if !ignore_old_spills && is_spilled {
+                        return true;
+                    }
+                    if ignore_old_spills && is_spilled {
+                        continue;
+                    }
                 }
                 if let Some(cv) = sheet.get_view(rr, cc)
                     && (cv.has_formula() || !cv.value().as_ref().is_empty())
@@ -19066,7 +19235,11 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
         return false;
     }
     if !ignore_old_spills && !sheet.spilled.is_empty() {
-        if area <= sheet.spilled.len() {
+        if let Some(idx) = spill_index {
+            if idx.overlaps_rect_excluding_anchor(r, c, r2, c2) {
+                return true;
+            }
+        } else if area <= sheet.spilled.len() {
             for rr in r..=r2 {
                 for cc in c..=c2 {
                     let key = CellRef::new(rr, cc);
@@ -19083,15 +19256,17 @@ fn array_blocked(wb: &Workbook, si: usize, r: u32, c: u32, a: &value::Array, ign
             return true;
         }
     }
+    // When `!ignore_old_spills`, all spilled cells overlapping `(r..=r2, c..=c2) \ {anchor}`
+    // were already ruled out above, so we skip per-cell `sheet.spilled.contains` probes here.
+    let check_spilled_in_views = ignore_old_spills && !sheet.spilled.is_empty();
     sheet.iter_rect_views((r, c, r2, c2)).any(|(key, cv)| {
         if key == anchor {
             return false;
         }
-        let is_spilled = !sheet.spilled.is_empty() && sheet.spilled.contains(&key);
-        if ignore_old_spills && is_spilled {
+        if check_spilled_in_views && sheet.spilled.contains(&key) {
             return false;
         }
-        is_spilled || cv.has_formula() || !cv.value().as_ref().is_empty()
+        cv.has_formula() || !cv.value().as_ref().is_empty()
     })
 }
 
@@ -19185,6 +19360,16 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
             })
         })
         .collect();
+    // Spatial per-column coalesced-interval spill index per sheet for O(cols * log I) overlap checks.
+    // Sheets starting with empty `spilled` (e.g. `recalc_selected` after `clear_spills`) enable the
+    // index immediately at O(1) cost; sheets with pre-existing spills (e.g. incremental dirty
+    // `apply_dirty_results_local`) build lazily only when a large spill or repeated probes warrant it.
+    let mut spill_indices: Vec<Option<SpillColIndex>> = wb
+        .sheets
+        .iter()
+        .map(|sh| sh.spilled.is_empty().then(SpillColIndex::default))
+        .collect();
+    let mut small_probe_budget: Vec<usize> = vec![0; wb.sheets.len()];
     for (si, r, c, v) in results {
         let anchor = CellRef::new(r, c);
         // 旧式 CSE 数组公式（`sheet.arrays`，非 `=TABLE(...)`）：严格裁剪/按 Excel 规则重复或 `#N/A` 填充到固定矩形（`DA-26`）
@@ -19238,13 +19423,28 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                         }
                     }
                 }
+                if (target_rows > 1 || target_cols > 1)
+                    && let Some(idx) = &mut spill_indices[si]
+                {
+                    idx.insert_rect_excluding_anchor(ar1, ac1, ar2, ac2);
+                }
                 continue;
             }
         }
         match v {
             FValue::Array(a) => {
+                let multi_cell = a.rows > 1 || a.cols > 1;
+                let area = a.rows.saturating_mul(a.cols);
+                if multi_cell && spill_indices[si].is_none() {
+                    if area > 64 || small_probe_budget[si].saturating_add(area) > 256 {
+                        spill_indices[si] =
+                            Some(SpillColIndex::from_spilled(&wb.sheets[si].spilled));
+                    } else {
+                        small_probe_budget[si] += area;
+                    }
+                }
                 // 检查溢出区域是否被别的数据/合并格/表格占着
-                if array_blocked(wb, si, r, c, &a, false) {
+                if array_blocked_with_index(wb, si, r, c, &a, false, spill_indices[si].as_ref()) {
                     // Track the blocked anchor even when no tail cells exist.
                     // A later edit may clear the obstruction anywhere in its footprint.
                     if wb.sheets[si].spill_shapes.get(&anchor) != Some(&(0, 0)) {
@@ -19257,6 +19457,11 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                 if wb.sheets[si].spill_shapes.get(&anchor) != Some(&shape) {
                     wb.sheets[si].spill_shapes.insert(anchor, shape);
                 }
+                if multi_cell && area > 64 {
+                    // `array_blocked_with_index(..., false)` proved none of the `area - 1` tails
+                    // are in `sheet.spilled` yet, so every tail will insert; reserve once up front.
+                    wb.sheets[si].spilled.reserve(area - 1);
+                }
                 for i in 0..a.rows {
                     for j in 0..a.cols {
                         let key = CellRef::new(r + i as u32, c + j as u32);
@@ -19267,6 +19472,16 @@ pub fn write_back(wb: &mut Workbook, results: Vec<(usize, u32, u32, FValue)>) {
                             set_spill_tail_if_changed(&mut wb.sheets[si], key, &elem);
                         }
                     }
+                }
+                if multi_cell
+                    && let Some(idx) = &mut spill_indices[si]
+                {
+                    idx.insert_rect_excluding_anchor(
+                        r,
+                        c,
+                        r + a.rows as u32 - 1,
+                        c + a.cols as u32 - 1,
+                    );
                 }
             }
             other => {
@@ -19944,6 +20159,8 @@ fn recalc_dirty_impl(
             return None;
         }
         let results = if let Some(mut batch) = parallel {
+            #[cfg(test)]
+            record_test_parallel_arrays(&batch.values, &batch.pending);
             if !batch.pending.is_empty() {
                 let fast_scope = (!dirty.is_empty()).then(|| FastScope::from_std(&dirty));
                 let mut pending_updates = Vec::with_capacity(batch.pending.len());
@@ -19972,6 +20189,8 @@ fn recalc_dirty_impl(
                             functions::set_now_snapshot(prev_now);
                             return None;
                         }
+                        #[cfg(test)]
+                        record_test_pending_serial_eval(&v);
                         pending_updates.push((slot, v));
                     }
                     volatile_values = std::mem::take(&mut calc.volatile_values);
@@ -21138,7 +21357,11 @@ fn recalc_selected(
             return mark_cancelled(wb);
         }
         let (mut results, pending) = match parallel {
-            Some(batch) => (batch.values, Some(batch.pending)),
+            Some(batch) => {
+                #[cfg(test)]
+                record_test_parallel_arrays(&batch.values, &batch.pending);
+                (batch.values, Some(batch.pending))
+            }
             None => (Vec::with_capacity(formulas.len()), None),
         };
         let remaining = pending.as_ref().map_or(formulas.len(), Vec::len);
@@ -21202,6 +21425,8 @@ fn recalc_selected(
                         ));
                     }
                     if pending.is_some() {
+                        #[cfg(test)]
+                        record_test_pending_serial_eval(&v);
                         pending_updates.push((slot, v));
                     } else {
                         seq_results.push((si, r, c, v));
@@ -21335,6 +21560,8 @@ fn recalc_selected(
                     }
                     let fast_scope = (!affected.is_empty()).then(|| FastScope::from_std(&affected));
                     let sub_results = if let Some(mut batch) = sub_parallel {
+                        #[cfg(test)]
+                        record_test_parallel_arrays(&batch.values, &batch.pending);
                         if !batch.pending.is_empty() {
                             let mut pending_updates = Vec::with_capacity(batch.pending.len());
                             {
@@ -21359,6 +21586,8 @@ fn recalc_selected(
                                         drop(calc);
                                         return mark_cancelled(wb);
                                     }
+                                    #[cfg(test)]
+                                    record_test_pending_serial_eval(&v);
                                     pending_updates.push((slot, v));
                                 }
                                 volatile_values = std::mem::take(&mut calc.volatile_values);
@@ -21423,16 +21652,30 @@ fn recalc_selected(
                             && (r as u64 + rows as u64) <= 1_048_576
                             && (c as u64 + cols as u64) <= 16_384
                         {
-                            'scan: for dy in 0..rows {
-                                for dx in 0..cols {
-                                    if (dy != 0 || dx != 0)
-                                        && wb.sheets[si]
-                                            .spilled
-                                            .contains(&CellRef::new(r + dy, c + dx))
-                                    {
-                                        spill_conflict = true;
-                                        break 'scan;
+                            let r2 = r + rows - 1;
+                            let c2 = c + cols - 1;
+                            let anchor = CellRef::new(r, c);
+                            let sh_spilled = &wb.sheets[si].spilled;
+                            if !sh_spilled.is_empty() {
+                                let area = (rows as usize).saturating_mul(cols as usize);
+                                if area <= sh_spilled.len() {
+                                    'scan: for rr in r..=r2 {
+                                        for cc in c..=c2 {
+                                            let key = CellRef::new(rr, cc);
+                                            if key != anchor && sh_spilled.contains(&key) {
+                                                spill_conflict = true;
+                                                break 'scan;
+                                            }
+                                        }
                                     }
+                                } else if sh_spilled.iter().any(|k| {
+                                    *k != anchor
+                                        && k.row >= r
+                                        && k.row <= r2
+                                        && k.col >= c
+                                        && k.col <= c2
+                                }) {
+                                    spill_conflict = true;
                                 }
                             }
                             if spill_conflict {
@@ -21916,6 +22159,54 @@ pub fn recalc_sheet_with_progress(
     wb.calc_pending_sheets = pending_sheets;
     wb.calc_pending = !wb.calc_pending_sheets.is_empty();
     completed.then(|| eff_progress.unwrap().1.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PARALLEL_ARRAYS_ADOPTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PENDING_SERIAL_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PENDING_SERIAL_ARRAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_test_parallel_arrays(values: &[(usize, u32, u32, FValue)], pending: &[usize]) {
+    let mut adopted = 0usize;
+    let mut pend_it = pending.iter().copied().peekable();
+    for (slot, (_, _, _, v)) in values.iter().enumerate() {
+        if pend_it.next_if_eq(&slot).is_some() {
+            continue;
+        }
+        if matches!(v, FValue::Array(_)) {
+            adopted += 1;
+        }
+    }
+    if adopted > 0 {
+        TEST_PARALLEL_ARRAYS_ADOPTED.with(|c| c.set(c.get() + adopted));
+    }
+}
+
+#[cfg(test)]
+fn record_test_pending_serial_eval(v: &FValue) {
+    TEST_PENDING_SERIAL_EVALS.with(|c| c.set(c.get() + 1));
+    if matches!(v, FValue::Array(_)) {
+        TEST_PENDING_SERIAL_ARRAYS.with(|c| c.set(c.get() + 1));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn reset_test_sched_array_stats() {
+    TEST_PARALLEL_ARRAYS_ADOPTED.with(|c| c.set(0));
+    TEST_PENDING_SERIAL_EVALS.with(|c| c.set(0));
+    TEST_PENDING_SERIAL_ARRAYS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn test_sched_array_stats() -> (usize, usize, usize) {
+    (
+        TEST_PARALLEL_ARRAYS_ADOPTED.with(|c| c.get()),
+        TEST_PENDING_SERIAL_EVALS.with(|c| c.get()),
+        TEST_PENDING_SERIAL_ARRAYS.with(|c| c.get()),
+    )
 }
 
 #[cfg(test)]
@@ -22906,5 +23197,187 @@ mod calc_sheet_tests {
         recalc_all_force(&mut wb);
         assert_eq!(wb.sheet(0).value(5, 1), crate::Value::Number(200.0));
         assert_ne!(wb.sheet(0).cell_version(), &ver_before);
+    }
+
+    #[test]
+    fn spill_col_index_coalescing_and_exact_overlap_semantics() {
+        let mut idx = SpillColIndex::default();
+        assert!(!idx.overlaps_rect_excluding_anchor(0, 0, 10, 5));
+
+        // 10,000 consecutive 1x5 row spills coalesce to 1 interval per spilled column.
+        for r in 0..10_000u32 {
+            idx.insert_rect_excluding_anchor(r, 0, r, 4);
+        }
+        assert!(!idx.cols.contains_key(&0), "anchor-only col 0 must have no spill tails");
+        for col in 1..=4u32 {
+            assert_eq!(idx.cols[&col].len(), 1, "col {col} should coalesce into 1 interval");
+            assert_eq!(idx.cols[&col].get(&0), Some(&9_999));
+        }
+        assert!(idx.overlaps_rect_excluding_anchor(0, 0, 9_999, 4));
+        // (9999, 4) is the sole overlapping cell and is the excluded anchor -> false;
+        // shifting anchor one row up or one col left exposes (9999, 4) as a non-anchor collision -> true.
+        assert!(!idx.overlaps_rect_excluding_anchor(9_999, 4, 10_005, 6));
+        assert!(idx.overlaps_rect_excluding_anchor(9_998, 4, 10_005, 6));
+        assert!(idx.overlaps_rect_excluding_anchor(9_999, 3, 10_005, 6));
+        assert!(!idx.overlaps_rect_excluding_anchor(10_000, 0, 10_010, 4));
+        assert!(!idx.overlaps_rect_excluding_anchor(0, 5, 9_999, 9));
+
+        // Anchor exclusion: if (r, c) itself is marked spilled but no other cell in the rect is,
+        // `overlaps_rect_excluding_anchor` must return false.
+        let mut anchor_only = SpillColIndex::default();
+        anchor_only.insert_col_interval(3, 10, 10);
+        assert!(!anchor_only.overlaps_rect_excluding_anchor(10, 3, 10, 8));
+        assert!(!anchor_only.overlaps_rect_excluding_anchor(10, 3, 20, 3));
+        assert!(anchor_only.overlaps_rect_excluding_anchor(9, 3, 20, 3));
+        assert!(anchor_only.overlaps_rect_excluding_anchor(10, 2, 10, 5));
+
+        // `from_spilled` merges out-of-order scattered cells into minimal disjoint intervals.
+        let mut set = crate::model::CellSet::default();
+        for r in [5u32, 3, 4, 10, 12, 11, 0] {
+            set.insert(CellRef::new(r, 7));
+        }
+        set.insert(CellRef::new(2, 9));
+        let built = SpillColIndex::from_spilled(&set);
+        let col7: Vec<(u32, u32)> = built.cols[&7].iter().map(|(&s, &e)| (s, e)).collect();
+        assert_eq!(col7, vec![(0, 0), (3, 5), (10, 12)]);
+        assert!(!built.overlaps_rect_excluding_anchor(0, 7, 2, 7));
+        assert!(built.overlaps_rect_excluding_anchor(0, 7, 3, 7));
+        assert!(!built.overlaps_rect_excluding_anchor(6, 7, 9, 7));
+        assert!(built.overlaps_rect_excluding_anchor(6, 7, 10, 7));
+        assert!(built.overlaps_rect_excluding_anchor(0, 0, 2, 16_383));
+    }
+
+    #[test]
+    fn large_spill_10000x5_writeback_collisions_and_incremental_update() {
+        let mut wb = Workbook::new_blank();
+        let rows = 10_000usize;
+        let cols = 5usize;
+
+        // 1. Multiple large 10,000x5 dynamic arrays written in a single `write_back` batch
+        //    (4 non-overlapping blocks = 200,000 cells + 1 colliding block at bottom-right corner).
+        let make_block = |base: f64| -> FValue {
+            let data: Vec<FValue> = (0..rows * cols)
+                .map(|i| FValue::Number(base + i as f64))
+                .collect();
+            FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, data)))
+        };
+        for b in 0..4u32 {
+            wb.sheet_mut(0).set(0, b * 6, f("=SEQUENCE(10000,5)"));
+        }
+        // Colliding anchor placed at row 9999, col 3 -> overlaps block 0's tail at (9999, 4)!
+        // (Actually put anchor at row 9998, col 5 so anchor is empty and tail (9999, 5) doesn't hit;
+        //  to hit block 0's (9999, 4), place anchor at (9999, 5)? Wait: spills go down & right!
+        //  Put a colliding anchor at (9999, 5) colliding with block 1 at (9999, 6)!)
+        wb.sheet_mut(0).set(9_999, 5, f("=SEQUENCE(1,3)"));
+
+        let mut results = Vec::new();
+        for b in 0..4u32 {
+            results.push((0, 0, b * 6, make_block((b * 100_000) as f64)));
+        }
+        // Row-major order: (9999, 5) comes after (0, 6), so (9999, 5) spilling to (9999, 5..=7)
+        // must collide with block 1's already-written tail at (9999, 6) and become #SPILL!.
+        results.push((
+            0,
+            9_999,
+            5,
+            FValue::Array(std::sync::Arc::new(value::Array::new(
+                1,
+                3,
+                vec![FValue::Number(1.0), FValue::Number(2.0), FValue::Number(3.0)],
+            ))),
+        ));
+
+        let t0 = std::time::Instant::now();
+        write_back(&mut wb, results);
+        let wb_elapsed = t0.elapsed();
+        assert!(
+            wb_elapsed.as_secs() < 15,
+            "4x(10,000x5) write_back should avoid O(A*S) blowup, took {wb_elapsed:?}"
+        );
+        for b in 0..4u32 {
+            assert_eq!(
+                wb.sheet(0).spill_shapes.get(&CellRef::new(0, b * 6)),
+                Some(&(10_000, 5))
+            );
+            assert_eq!(
+                wb.sheet(0).value(9_999, b * 6 + 4),
+                crate::Value::Number((b * 100_000) as f64 + (rows * cols - 1) as f64)
+            );
+            assert!(wb.sheet(0).spilled.contains(&CellRef::new(9_999, b * 6 + 4)));
+        }
+        assert_eq!(
+            wb.sheet(0).value(9_999, 5),
+            crate::Value::Error(ErrKind::Spill),
+            "colliding spill must turn into #SPILL!"
+        );
+        assert_eq!(
+            wb.sheet(0).spill_shapes.get(&CellRef::new(9_999, 5)),
+            Some(&(0, 0))
+        );
+        // Block 1's corner tail (9999, 6) must remain intact.
+        assert_eq!(
+            wb.sheet(0).value(9_999, 6),
+            crate::Value::Number(100_000.0 + (9_999 * 5) as f64)
+        );
+
+        // 2. Empty spilled marker (present in `sheet.spilled` with NO cell in `sheet.cells`)
+        //    must still block an overlapping dynamic array when `ignore_old_spills == false`.
+        let mut wb_empty_spill = Workbook::new_blank();
+        wb_empty_spill.sheet_mut(0).set(0, 0, f("=SEQUENCE(200,5)"));
+        wb_empty_spill.sheet_mut(0).spilled.insert(CellRef::new(150, 3));
+        assert!(wb_empty_spill.sheet(0).get(150, 3).is_none());
+        let arr_200x5 = FValue::Array(std::sync::Arc::new(value::Array::new(
+            200,
+            5,
+            vec![FValue::Number(1.0); 1_000],
+        )));
+        write_back(&mut wb_empty_spill, vec![(0, 0, 0, arr_200x5)]);
+        assert_eq!(
+            wb_empty_spill.sheet(0).value(0, 0),
+            crate::Value::Error(ErrKind::Spill),
+            "empty cell present in sheet.spilled must still block dynamic spill"
+        );
+
+        // 3. Real end-to-end 10,000x5 dynamic array recalc + obstruction + incremental unblock/resize.
+        let mut wb_dyn = Workbook::new_blank();
+        wb_dyn.sheet_mut(0).set(0, 0, Cell { value: crate::Value::Number(10_000.0), formula: None });
+        wb_dyn.sheet_mut(0).set(0, 1, Cell { value: crate::Value::Number(1.0), formula: None });
+        wb_dyn.sheet_mut(0).set(0, 2, f("=SEQUENCE(A1,5,B1)"));
+        wb_dyn.sheet_mut(0).set(0, 8, f("=SUM(C1#)"));
+        recalc_all_force(&mut wb_dyn);
+        assert_eq!(wb_dyn.sheet(0).spill_shapes.get(&CellRef::new(0, 2)), Some(&(10_000, 5)));
+        assert_eq!(wb_dyn.sheet(0).value(9_999, 6), crate::Value::Number(50_000.0));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), crate::Value::Number(1_250_025_000.0));
+
+        let deps = deps::Deps::build_after_recalc(&wb_dyn);
+        // Same-shape incremental update: B1 = 2 -> every element +1
+        wb_dyn.sheet_mut(0).set(0, 1, Cell { value: crate::Value::Number(2.0), formula: None });
+        recalc_dirty(&mut wb_dyn, &deps, &[(0, 0, 1)]);
+        assert_eq!(wb_dyn.sheet(0).value(9_999, 6), crate::Value::Number(50_001.0));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), crate::Value::Number(1_250_075_000.0));
+
+        // Obstruction inside the 10,000x5 footprint blocks with #SPILL!, then clearing restores it.
+        wb_dyn.sheet_mut(0).set(5_000, 4, Cell { value: crate::Value::Number(999.0), formula: None });
+        recalc_dirty(&mut wb_dyn, &deps, &[(0, 5_000, 4)]);
+        assert_eq!(wb_dyn.sheet(0).value(0, 2), crate::Value::Error(ErrKind::Spill));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), crate::Value::Error(ErrKind::Spill));
+        assert!(wb_dyn.sheet(0).get(9_999, 6).is_none());
+
+        wb_dyn.sheet_mut(0).set(5_000, 4, Cell::default());
+        recalc_dirty(&mut wb_dyn, &deps, &[(0, 5_000, 4)]);
+        assert_eq!(wb_dyn.sheet(0).spill_shapes.get(&CellRef::new(0, 2)), Some(&(10_000, 5)));
+        assert_eq!(wb_dyn.sheet(0).value(9_999, 6), crate::Value::Number(50_001.0));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), crate::Value::Number(1_250_075_000.0));
+
+        // Shrink 10,000x5 -> 500x5 incrementally and compare against fresh recalc_all_force oracle.
+        wb_dyn.sheet_mut(0).set(0, 0, Cell { value: crate::Value::Number(500.0), formula: None });
+        let mut oracle = wb_dyn.clone();
+        recalc_all_force(&mut oracle);
+        recalc_dirty(&mut wb_dyn, &deps, &[(0, 0, 0)]);
+        assert_eq!(wb_dyn.sheet(0).spill_shapes, oracle.sheet(0).spill_shapes);
+        assert_eq!(wb_dyn.sheet(0).spilled, oracle.sheet(0).spilled);
+        assert_eq!(wb_dyn.sheet(0).value(499, 6), oracle.sheet(0).value(499, 6));
+        assert_eq!(wb_dyn.sheet(0).value(0, 8), oracle.sheet(0).value(0, 8));
+        assert!(wb_dyn.sheet(0).get(500, 2).is_none());
     }
 }
