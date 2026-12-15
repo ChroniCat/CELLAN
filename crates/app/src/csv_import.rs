@@ -369,6 +369,111 @@ fn store_source(wb: &mut Workbook, registration: Registration) {
     }
 }
 
+/// Sample up to `sheetcore::revision::MAX_CELLS` leading changed cells across `rects` directly
+/// from the CoW `before`/`result` snapshots (skipping untouched 256-row pages in O(1)), avoiding
+/// any multi-million-element `(u32, u32)` key vector allocation on the CoW batch fast path.
+fn sample_revision_deltas_from_rects(
+    sheet_idx: usize,
+    before: &Sheet,
+    result: &Sheet,
+    rects: &[(u32, u32, u32, u32)],
+    cancel: &AtomicBool,
+) -> Result<Vec<undo::CellDelta>, String> {
+    const PAGE_ROWS: u32 = 256;
+    let limit = sheetcore::revision::MAX_CELLS;
+    let mut revision_sample = Vec::with_capacity(limit);
+    let mut seen = (rects.len() > 1).then(|| std::collections::HashSet::with_capacity(limit));
+    let same_styles = before.styles.version() == result.styles.version();
+    let mut visited: usize = 0;
+
+    for &(r1, c1, r2, c2) in rects {
+        if revision_sample.len() >= limit {
+            break;
+        }
+        let p_lo = r1 / PAGE_ROWS;
+        let p_hi = r2 / PAGE_ROWS;
+        for page_idx in p_lo..=p_hi {
+            if revision_sample.len() >= limit {
+                break;
+            }
+            if (page_idx & 63) == 0 {
+                check_cancelled(cancel)?;
+            }
+            if same_styles && before.same_page(result, page_idx) {
+                continue;
+            }
+            let pr1 = r1.max(page_idx * PAGE_ROWS);
+            let pr2 = r2.min(page_idx * PAGE_ROWS + (PAGE_ROWS - 1));
+            let sub = (pr1, c1, pr2, c2);
+            let mut bi = before.iter_rect_views(sub).peekable();
+            let mut ai = result.iter_rect_views(sub).peekable();
+            loop {
+                if revision_sample.len() >= limit {
+                    break;
+                }
+                if (visited & 4095) == 0 {
+                    check_cancelled(cancel)?;
+                }
+                visited += 1;
+                let (r, c, bc, ac) = match (bi.peek(), ai.peek()) {
+                    (None, None) => break,
+                    (Some(&(bk, bv)), None) => {
+                        bi.next();
+                        (bk.row, bk.col, Some(bv), None)
+                    }
+                    (None, Some(&(ak, av))) => {
+                        ai.next();
+                        (ak.row, ak.col, None, Some(av))
+                    }
+                    (Some(&(bk, bv)), Some(&(ak, av))) => {
+                        match (bk.row, bk.col).cmp(&(ak.row, ak.col)) {
+                            std::cmp::Ordering::Less => {
+                                bi.next();
+                                (bk.row, bk.col, Some(bv), None)
+                            }
+                            std::cmp::Ordering::Greater => {
+                                ai.next();
+                                (ak.row, ak.col, None, Some(av))
+                            }
+                            std::cmp::Ordering::Equal => {
+                                bi.next();
+                                ai.next();
+                                (bk.row, bk.col, Some(bv), Some(av))
+                            }
+                        }
+                    }
+                };
+                let same_input = match (bc, ac) {
+                    (None, None) => true,
+                    (Some(b), Some(a)) => b.same_input(&a),
+                    (Some(x), None) | (None, Some(x)) => x.is_blank(),
+                };
+                let bs = before.style_of(r, c);
+                let as_ = result.style_of(r, c);
+                if same_input && bs == as_ {
+                    continue;
+                }
+                if let Some(ref mut dedup) = seen
+                    && !dedup.insert((r, c))
+                {
+                    continue;
+                }
+                revision_sample.push(undo::CellDelta {
+                    dynamic: None,
+                    sheet: sheet_idx,
+                    row: r,
+                    col: c,
+                    before: bc.map_or_else(sheetcore::Cell::default, |v| v.to_cell()),
+                    after: ac.map_or_else(sheetcore::Cell::default, |v| v.to_cell()),
+                    before_style: bs,
+                    after_style: as_,
+                });
+            }
+        }
+    }
+    Ok(revision_sample)
+}
+
 fn prepare(
     input: Input,
     target: Target,
@@ -379,7 +484,10 @@ fn prepare(
     cancel: &AtomicBool,
 ) -> Result<PreparedImport, String> {
     let mut result = before.reorder_snapshot();
+    let allow_cow = target.room.is_none();
     let mut keys = Vec::new();
+    let mut total_touched: usize = 0;
+    let mut keys_omitted = false;
     let mut rects: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut location = Workbook::new_blank();
     location.path = path;
@@ -456,7 +564,19 @@ fn prepare(
                 };
             check_cancelled(cancel)?;
             opts.encoding = Some(used_enc);
-            let (rows, cols, imported_keys) = external::import_csv_str_parallel(
+            let key_limit = if !allow_cow {
+                None
+            } else if parsed
+                .as_ref()
+                .is_some_and(|d| d.row_count > undo::COW_BATCH_THRESHOLD)
+            {
+                // Preview already proved row_count > COW_BATCH_THRESHOLD (each row has >= 1 cell):
+                // skip collecting `keys` completely (0 bytes allocated from cell #1).
+                Some(0)
+            } else {
+                Some(undo::COW_BATCH_THRESHOLD)
+            };
+            let imported = external::import_csv_str_parallel_with_key_limit(
                 &mut result,
                 text_ref,
                 actual_delim,
@@ -465,15 +585,22 @@ fn prepare(
                 &opts.text_cols,
                 (0, 0),
                 target.at,
+                key_limit,
                 &|| !cancel.load(Ordering::Relaxed),
             )?;
+            let rows = imported.rows;
+            let cols = imported.cols;
             if rows == 0 {
                 return Err("这个文件里没有可导入的内容".into());
             }
             if !within_grid(target.at, rows as usize, cols as usize) {
                 return Err("数据超出工作表边界".into());
             }
-            keys = imported_keys;
+            total_touched = imported.total_cells;
+            match imported.keys {
+                Some(imported_keys) => keys = imported_keys,
+                None => keys_omitted = true,
+            }
             if rows > 0 && cols > 0 {
                 rects.push((
                     target.at.0,
@@ -526,7 +653,14 @@ fn prepare(
                             return Err("所选编码无法完整解码这个文件".into());
                         }
                         let mut scratch_sheet = result.clone();
-                        let (rows, cols, mut src_keys) = external::import_csv_str_parallel(
+                        let src_key_limit = if !allow_cow {
+                            None
+                        } else if keys_omitted {
+                            Some(0)
+                        } else {
+                            Some(undo::COW_BATCH_THRESHOLD.saturating_sub(total_touched))
+                        };
+                        let imported = external::import_csv_str_parallel_with_key_limit(
                             &mut scratch_sheet,
                             &text,
                             *delim,
@@ -535,8 +669,11 @@ fn prepare(
                             &opts.text_cols,
                             (src.rows, src.cols),
                             src.at,
+                            src_key_limit,
                             &|| !cancel.load(Ordering::Relaxed),
                         )?;
+                        let rows = imported.rows;
+                        let cols = imported.cols;
                         if !within_grid(
                             src.at,
                             (rows as usize).max(src.rows as usize),
@@ -545,7 +682,16 @@ fn prepare(
                             return Err("数据超出工作表边界".into());
                         }
                         result = scratch_sheet;
-                        keys.append(&mut src_keys);
+                        total_touched = total_touched.saturating_add(imported.total_cells);
+                        if allow_cow
+                            && (imported.keys.is_none()
+                                || total_touched > undo::COW_BATCH_THRESHOLD)
+                        {
+                            keys = Vec::new();
+                            keys_omitted = true;
+                        } else if let Some(mut src_keys) = imported.keys {
+                            keys.append(&mut src_keys);
+                        }
                         Ok((rows, cols))
                     }
                     Kind::Internal {
@@ -574,21 +720,42 @@ fn prepare(
                         }
                         let mut scratch_sheet = result.clone();
                         let mut src_keys = Vec::new();
+                        let mut src_count: usize = 0;
+                        let mut src_collect = !allow_cow || !keys_omitted;
                         let res = external::visit_source_sheet(
                             sh,
                             (*r, *c, *end_r, *end_c),
                             src.at,
                             &mut |r, c, cell| {
-                                if src_keys.len() % 1024 == 0 {
+                                if src_count % 1024 == 0 {
                                     check_cancelled(cancel)?;
                                 }
-                                src_keys.push((r, c));
+                                src_count = src_count.saturating_add(1);
+                                if src_collect {
+                                    if allow_cow
+                                        && total_touched.saturating_add(src_count)
+                                            > undo::COW_BATCH_THRESHOLD
+                                    {
+                                        src_keys = Vec::new();
+                                        src_collect = false;
+                                    } else {
+                                        src_keys.push((r, c));
+                                    }
+                                }
                                 scratch_sheet.set(r, c, cell);
                                 Ok::<_, String>(())
                             },
                         )?;
                         result = scratch_sheet;
-                        keys.append(&mut src_keys);
+                        total_touched = total_touched.saturating_add(src_count);
+                        if allow_cow
+                            && (!src_collect || total_touched > undo::COW_BATCH_THRESHOLD)
+                        {
+                            keys = Vec::new();
+                            keys_omitted = true;
+                        } else {
+                            keys.append(&mut src_keys);
+                        }
                         Ok(res)
                     }
                 })();
@@ -648,40 +815,13 @@ fn prepare(
         }
     };
     let use_cow_batch =
-        target.room.is_none() && keys.len() > undo::COW_BATCH_THRESHOLD && !rects.is_empty();
+        allow_cow && total_touched > undo::COW_BATCH_THRESHOLD && !rects.is_empty();
     let (changed, broadcast, revision_sample, history) = if use_cow_batch {
-        // Sample up to MAX_CELLS leading deltas for revision logs, then free millions of
-        // coordinate tuples and build a zero-CellDelta CoW batch directly from Sheet snapshots.
-        let sheet_idx = target.sheet;
-        let mut revision_sample = Vec::with_capacity(sheetcore::revision::MAX_CELLS);
-        let blank = sheetcore::Cell::default();
-        for (i, &(r, c)) in keys.iter().enumerate() {
-            if (i & 4095) == 0 {
-                check_cancelled(cancel)?;
-            }
-            let bc_opt = before.get(r, c);
-            let ac_opt = result.get(r, c);
-            let bc = bc_opt.as_deref().unwrap_or(&blank);
-            let ac = ac_opt.as_deref().unwrap_or(&blank);
-            let bs = before.style_of(r, c);
-            let as_ = result.style_of(r, c);
-            if !bc.same_input(ac) || bs != as_ {
-                revision_sample.push(undo::CellDelta {
-                    dynamic: None,
-                    sheet: sheet_idx,
-                    row: r,
-                    col: c,
-                    before: bc.clone(),
-                    after: ac.clone(),
-                    before_style: bs,
-                    after_style: as_,
-                });
-                if revision_sample.len() >= sheetcore::revision::MAX_CELLS {
-                    break;
-                }
-            }
-        }
+        // Sample up to MAX_CELLS leading deltas directly from CoW Sheet snapshots (without
+        // materializing millions of coordinate tuples) and build a zero-CellDelta CoW batch.
         keys = Vec::new();
+        let revision_sample =
+            sample_revision_deltas_from_rects(target.sheet, &before, &result, &rects, cancel)?;
         check_cancelled(cancel)?;
         let batch = undo::PreparedCowBatch::from_sheets_with(
             label,
@@ -695,6 +835,17 @@ fn prepare(
         let changed = batch.as_ref().map_or(0, |b| b.changed_count());
         (changed, Vec::new(), revision_sample, PreparedHistory::Cow(batch))
     } else {
+        // Defensive fallback if `keys` was omitted via a preview hint yet final cell count fell
+        // at or below `COW_BATCH_THRESHOLD` (at most 16,384 cells).
+        if keys_omitted {
+            for &(r1, c1, r2, c2) in &rects {
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        keys.push((r, c));
+                    }
+                }
+            }
+        }
         if !keys.windows(2).all(|w| w[0] < w[1]) {
             keys.sort_unstable();
             keys.dedup();
@@ -1643,5 +1794,99 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(6, 0), Value::Empty);
         assert_eq!(app.undo.depth(), depth);
         assert_eq!(app.wb.sources.len(), 1);
+    }
+
+    #[test]
+    fn cow_fast_path_skips_keys_vec_and_preserves_data_rects_revision_and_undo() {
+        let env = crate::test_env::TestEnv::new("csv-cow-skip-keys");
+        let ctx = egui::Context::default();
+
+        // Build a 17,000-row x 2-col CSV (34,000 cells > COW_BATCH_THRESHOLD = 16,384).
+        let path = env.path("large_cow.csv");
+        let mut csv = String::with_capacity(512 * 1024);
+        for r in 0..17_000u32 {
+            csv.push_str(&format!("{},row_{r:05}\n", r + 1));
+        }
+        std::fs::write(&path, &csv).unwrap();
+
+        // 1. Direct `prepare()` (no preview): must take CoW fast path with empty keys Vec,
+        //    exact bounding rect, and 200-cell leading revision sample.
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let target = Target::current(&app, (0, 0));
+        let cancel = AtomicBool::new(false);
+        let prepared = prepare(
+            Input::Import {
+                path: path.clone(),
+                delim: ',',
+                header: false,
+                opts: CsvOpts::default(),
+                parsed: None,
+            },
+            target.clone(),
+            None,
+            Vec::new(),
+            app.wb.sheet(0).reorder_snapshot(),
+            Vec::new(),
+            &cancel,
+        )
+        .unwrap();
+        assert!(prepared.keys.is_empty() && prepared.keys.capacity() == 0);
+        assert!(matches!(prepared.history, PreparedHistory::Cow(Some(_))));
+        assert_eq!(prepared.rects, vec![(0, 0, 16_999, 1)]);
+        assert_eq!(prepared.changed, 34_000);
+        assert_eq!(prepared.revision_sample.len(), sheetcore::revision::MAX_CELLS);
+        assert_eq!((prepared.revision_sample[0].row, prepared.revision_sample[0].col), (0, 0));
+        assert_eq!(prepared.revision_sample[0].after.value, Value::Number(1.0));
+        assert_eq!((prepared.revision_sample[1].row, prepared.revision_sample[1].col), (0, 1));
+        assert_eq!(prepared.revision_sample[1].after.value, Value::Text("row_00000".into()));
+
+        // 2. End-to-end CsvDlg confirm (`parsed: Some(...)`, row_count > COW_BATCH_THRESHOLD -> key_limit=Some(0)):
+        //    preserves exact cells, sources, revision sample, undo, and redo.
+        let mut dlg = CsvDlg::new(&path, target, app.wb.sheet(0).reorder_snapshot());
+        dlg.wait_preview();
+        assert_eq!(dlg.records.as_ref().unwrap().row_count, 17_000);
+        app.confirm_csv(dlg);
+        app.finish_csv_probe();
+        assert_eq!(app.wb.sheet(0).len(), 34_000);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(app.wb.sheet(0).value(8_500, 1), Value::Text("row_08500".into()));
+        assert_eq!(app.wb.sheet(0).value(16_999, 0), Value::Number(17_000.0));
+        assert_eq!(app.wb.sources.len(), 1);
+        assert_eq!((app.wb.sources[0].rows, app.wb.sources[0].cols), (17_000, 2));
+
+        // 3. Refresh where first 600 rows (covering > 2 full 256-row pages) are UNCHANGED and row 600+ changed:
+        //    `sample_revision_deltas_from_rects` must skip unchanged pages and still sample 200 deltas starting at row 600.
+        let mut csv_updated = String::with_capacity(512 * 1024);
+        for r in 0..17_000u32 {
+            if r < 600 {
+                csv_updated.push_str(&format!("{},row_{r:05}\n", r + 1));
+            } else {
+                csv_updated.push_str(&format!("{},upd_{r:05}\n", r + 100_001));
+            }
+        }
+        std::fs::write(&path, &csv_updated).unwrap();
+        let prep_ref = prepare(
+            Input::Refresh,
+            Target::current(&app, (0, 0)),
+            app.wb.path.clone(),
+            app.wb.sources.clone(),
+            app.wb.sheet(0).reorder_snapshot(),
+            Vec::new(),
+            &cancel,
+        )
+        .unwrap();
+        assert!(prep_ref.keys.is_empty() && prep_ref.keys.capacity() == 0);
+        assert!(matches!(prep_ref.history, PreparedHistory::Cow(Some(_))));
+        assert_eq!(prep_ref.revision_sample.len(), sheetcore::revision::MAX_CELLS);
+        assert_eq!((prep_ref.revision_sample[0].row, prep_ref.revision_sample[0].col), (600, 0));
+        assert_eq!(prep_ref.revision_sample[0].before.value, Value::Number(601.0));
+        assert_eq!(prep_ref.revision_sample[0].after.value, Value::Number(100_601.0));
+
+        // 4. Undo & redo of the CoW CSV import restores blank sheet and full data cleanly.
+        app.do_undo(false);
+        assert!(app.wb.sheet(0).is_empty(), "undo must restore blank sheet cleanly");
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(0).len(), 34_000);
+        assert_eq!(app.wb.sheet(0).value(16_999, 1), Value::Text("row_16999".into()));
     }
 }
