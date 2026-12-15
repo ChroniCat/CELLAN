@@ -5780,8 +5780,6 @@ impl CompositeLookupMap {
                                     cands[j][cnt] =
                                         CompositeProbePart::Num(canonical_number_bits(up));
                                     cnt += 1;
-                                } else {
-                                    break;
                                 }
                             }
                             let mut dn = *n;
@@ -5794,8 +5792,6 @@ impl CompositeLookupMap {
                                     cands[j][cnt] =
                                         CompositeProbePart::Num(canonical_number_bits(dn));
                                     cnt += 1;
-                                } else {
-                                    break;
                                 }
                             }
                         }

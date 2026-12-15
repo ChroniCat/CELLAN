@@ -3031,6 +3031,18 @@ fn xlookup_multi_condition_shared_composite_cache_parity_and_edge_cases() {
             src.set(r, 0, Cell { value: Value::Text("ULP".into()), formula: None });
             src.set(r, 1, Cell { value: Value::Number(0.1_f64 + 0.2_f64), formula: None });
             src.set(r, 2, Cell { value: Value::Text("T0".into()), formula: None });
+        } else if r == 34 {
+            // Large-integer non-monotonic ±4 ULP parity (`2^52 - 2` vs `2^52 - 0.5`:
+            // step +2 hits integer `2^52 - 1` which is NOT equal, step +3 hits `2^52 - 0.5` which IS equal)
+            src.set(r, 0, Cell { value: Value::Text("ULP52".into()), formula: None });
+            src.set(r, 1, Cell { value: Value::Number(((1u64 << 52) as f64) - 0.5), formula: None });
+            src.set(r, 2, Cell { value: Value::Text("T0".into()), formula: None });
+        } else if r == 35 {
+            // Symmetric downward ±4 ULP parity (`2^52 - 2` vs `2^52 - 3.5`:
+            // step -2 hits integer `2^52 - 3` which is NOT equal, step -3 hits `2^52 - 3.5` which IS equal)
+            src.set(r, 0, Cell { value: Value::Text("ULP52".into()), formula: None });
+            src.set(r, 1, Cell { value: Value::Number(((1u64 << 52) as f64) - 3.5), formula: None });
+            src.set(r, 2, Cell { value: Value::Text("T0".into()), formula: None });
         } else {
             src.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
             src.set(r, 1, Cell { value: Value::Number(month), formula: None });
@@ -3131,6 +3143,16 @@ fn xlookup_multi_condition_shared_composite_cache_parity_and_edge_cases() {
         ("XLOOKUP(1,(Src!$A$1:$A$2400=\"\")*(Src!$B$1:$B$2400=99),Src!$D$1:$D$2400,\"MISS\",0,-1)", FValue::number(323.0)),
         // Float ULP tolerance (`0.1+0.2 = 0.3` at row 33)
         ("XLOOKUP(1,(Src!$A$1:$A$2400=\"ulp\")*(Src!$B$1:$B$2400=0.3),Src!$D$1:$D$2400,\"MISS\",0,1)", FValue::number(333.0)),
+        // Large-integer non-monotonic ±4 ULP parity (`2^52 - 2` = 4503599627370494 matches
+        // `2^52 - 0.5` at row 34 forward and `2^52 - 3.5` at row 35 reverse via CompositeLookupMap!)
+        (
+            "XLOOKUP(1,(Src!$A$1:$A$2400=\"ULP52\")*(Src!$B$1:$B$2400=4503599627370494),Src!$D$1:$D$2400,\"MISS\",0,1)",
+            FValue::number(oracle(&wb, &FValue::text("ULP52"), &FValue::number(((1u64 << 52) - 2) as f64), None, None, false).unwrap()),
+        ),
+        (
+            "XLOOKUP(1,(Src!$A$1:$A$2400=\"ULP52\")*(Src!$B$1:$B$2400=4503599627370494),Src!$D$1:$D$2400,\"MISS\",0,-1)",
+            FValue::number(oracle(&wb, &FValue::text("ULP52"), &FValue::number(((1u64 << 52) - 2) as f64), None, None, true).unwrap()),
+        ),
         // Error in lookup criterion -> misses cleanly to if_not_found
         ("XLOOKUP(1,(Src!$A$1:$A$2400=1/0)*(Src!$B$1:$B$2400=1),Src!$D$1:$D$2400,\"MISS\",0,1)", FValue::text("MISS")),
         // Non-existent combination -> if_not_found / #N/A
