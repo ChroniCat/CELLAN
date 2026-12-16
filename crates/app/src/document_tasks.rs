@@ -1925,6 +1925,133 @@ fn open_presave_vault_cached(
     Ok(vault)
 }
 
+/// Legacy `versions/*.clv` stores full un-deduplicated workbook copies inside a 512 MiB
+/// machine-wide quota. When BackupCenter (`backup_enabled && backup_on_save`) is active,
+/// skip redundant legacy timeline writes for workbooks above 32 MiB so large media-heavy
+/// workbooks never stall Ctrl+S or evict every other workbook's legacy history.
+const LEGACY_TIMELINE_WITH_VAULT_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum file size for inline post-save legacy timeline capture before notifying UI.
+/// Above 16 MiB (e.g. when BackupCenter is disabled), post-save capture runs asynchronously
+/// on `cellan-history` AFTER `"已保存"` is delivered to the UI.
+const LEGACY_TIMELINE_SYNC_POST_SAVE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+enum AsyncTimelineMsg {
+    Capture {
+        root: PathBuf,
+        target: PathBuf,
+        local_source: Option<sheetcore::backup::vault::LocalPackageSource>,
+        history_tx: mpsc::Sender<String>,
+    },
+    #[cfg(test)]
+    Barrier(mpsc::Sender<()>),
+}
+
+fn async_timeline_worker() -> Option<&'static std::sync::Mutex<mpsc::Sender<AsyncTimelineMsg>>> {
+    use std::sync::{Mutex, OnceLock};
+    static WORKER: OnceLock<Option<Mutex<mpsc::Sender<AsyncTimelineMsg>>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<AsyncTimelineMsg>();
+            std::thread::Builder::new()
+                .name("cellan-history".into())
+                .spawn(move || {
+                    for msg in rx {
+                        match msg {
+                            AsyncTimelineMsg::Capture {
+                                root,
+                                target,
+                                local_source,
+                                history_tx,
+                            } => {
+                                let _prio =
+                                    crate::recalc_sched::ThreadPriorityGuard::automatic_backup();
+                                let verified_local = local_source.as_ref().and_then(|src| {
+                                    let d = src.ready_digest()?;
+                                    src.ready_path().map(|p| (p, d))
+                                });
+                                let read_src =
+                                    verified_local.as_ref().map(|(p, d)| (p.as_path(), *d));
+                                let known = verified_local.as_ref().map(|(_, d)| *d);
+                                if let Err(error) =
+                                    sheetcore::backup::timeline::capture_from_verified_source(
+                                        &root, &target, read_src, known, false,
+                                    )
+                                {
+                                    let _ = history_tx.send(format!(
+                                        "工作簿已保存，本地版本历史提示：{error:#}"
+                                    ));
+                                }
+                                drop(local_source);
+                                crate::recalc_sched::collect_current_thread_heap_light();
+                            }
+                            #[cfg(test)]
+                            AsyncTimelineMsg::Barrier(ack) => {
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| Mutex::new(tx))
+        })
+        .as_ref()
+}
+
+fn submit_async_legacy_timeline_capture(
+    root: PathBuf,
+    target: PathBuf,
+    local_source: Option<sheetcore::backup::vault::LocalPackageSource>,
+    history_tx: mpsc::Sender<String>,
+) {
+    if let Some(worker) = async_timeline_worker()
+        && let Ok(tx) = worker.lock()
+        && tx
+            .send(AsyncTimelineMsg::Capture {
+                root: root.clone(),
+                target: target.clone(),
+                local_source: local_source.clone(),
+                history_tx: history_tx.clone(),
+            })
+            .is_ok()
+    {
+        return;
+    }
+    let verified_local = local_source.as_ref().and_then(|src| {
+        let d = src.ready_digest()?;
+        src.ready_path().map(|p| (p, d))
+    });
+    let read_src = verified_local.as_ref().map(|(p, d)| (p.as_path(), *d));
+    let known = verified_local.as_ref().map(|(_, d)| *d);
+    if let Err(error) = sheetcore::backup::timeline::capture_from_verified_source(
+        &root, &target, read_src, known, false,
+    ) {
+        let _ = history_tx.send(format!("工作簿已保存，本地版本历史提示：{error:#}"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn flush_async_legacy_timeline_for_test() {
+    if let Some(worker) = async_timeline_worker()
+        && let Ok(tx) = worker.lock()
+    {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.send(AsyncTimelineMsg::Barrier(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(30));
+        }
+    }
+}
+
+fn extract_receipt_local_source(
+    receipt: &sheetcore::xlsx::SaveReceipt,
+    target: &Path,
+) -> Option<sheetcore::backup::vault::LocalPackageSource> {
+    let mut probe = Workbook::new_blank();
+    probe.sheets.clear();
+    probe.path = Some(target.to_path_buf());
+    receipt.apply_to(&mut probe);
+    sheetcore::backup::vault::local_package_source_for_path(&probe, target)
+}
+
 #[inline]
 pub(crate) fn formula_mentions_env(f: &str) -> bool {
     let bytes = f.as_bytes();
@@ -2446,21 +2573,48 @@ impl DocumentTasks {
                         backup_on_save: true,
                     })
             });
-            // Skip redundant full-file DPAPI legacy `timeline` encryption on automatic saves when
-            // BackupCenter is already capturing incremental snapshots on save.
-            let skip_legacy_timeline_for_autosave = automatic_history_save
-                && backup_prefs.backup_enabled
-                && backup_prefs.backup_on_save;
+            // Signed writes use a separate replacement path.
+            let expected = if signing_certificate.is_none() {
+                approved.expected_digest()
+            } else {
+                None
+            };
+            let pre_save_local = signing_certificate
+                .is_none()
+                .then(|| sheetcore::backup::vault::local_package_source_for_path(&snapshot, &target))
+                .flatten();
+            let target_exists = target.try_exists().unwrap_or(false);
+            let pre_save_len = target_exists
+                .then(|| std::fs::metadata(&target).ok().map(|m| m.len()))
+                .flatten();
+            let vault_covers_save = backup_prefs.backup_enabled && backup_prefs.backup_on_save;
+            // Skip redundant full-file legacy `timeline` encryption on automatic saves and on
+            // large (>32 MiB) workbooks when BackupCenter is already capturing deduplicated
+            // incremental snapshots on save (preventing Ctrl+S stalls and 512 MiB quota eviction).
+            let skip_legacy_timeline_for_autosave = automatic_history_save && vault_covers_save;
+            let skip_legacy_timeline_for_large_vault = vault_covers_save
+                && pre_save_len.is_some_and(|len| len > LEGACY_TIMELINE_WITH_VAULT_MAX_BYTES);
             let history_root = history_root.filter(|root| {
                 backup_prefs.local_history
                     && !skip_legacy_timeline_for_autosave
                     && (!automatic_history_save
                         || sheetcore::backup::timeline::autosave_due(root, &target).unwrap_or(true))
             });
-            if let Some(root) = &history_root {
+            if let Some(root) = &history_root
+                && !skip_legacy_timeline_for_large_vault
+            {
                 let initial = (|| -> anyhow::Result<()> {
                     if target.try_exists()? {
-                        sheetcore::backup::timeline::capture_existing(root, &target)?;
+                        let verified_local = pre_save_local.as_ref().and_then(|src| {
+                            let exp = expected?;
+                            (src.ready_digest() == Some(exp))
+                                .then(|| src.ready_path().map(|p| (p, exp)))
+                                .flatten()
+                        });
+                        let read_src = verified_local.as_ref().map(|(p, d)| (p.as_path(), *d));
+                        sheetcore::backup::timeline::capture_from_verified_source(
+                            root, &target, read_src, expected, true,
+                        )?;
                     }
                     Ok(())
                 })();
@@ -2470,7 +2624,7 @@ impl DocumentTasks {
             }
             let backup_root_for_presave = backup_root.filter(|_| backup_prefs.backup_on_save);
             if let Some(vault_root) = &backup_root_for_presave {
-                if target.try_exists().unwrap_or(false) {
+                if target_exists {
                     if let Ok(vault) = open_presave_vault_cached(vault_root) {
                         let norm = sheetcore::backup::vault::normalize_doc_path(&target);
                         let title = target
@@ -2493,12 +2647,6 @@ impl DocumentTasks {
                             load_incomplete: false,
                             sheet_names: Vec::new(),
                         };
-                        // Signed writes use a separate replacement path.
-                        let expected = if signing_certificate.is_none() {
-                            approved.expected_digest()
-                        } else {
-                            None
-                        };
                         let own_prior_save = automatic_history_save
                             && signing_certificate.is_none()
                             && expected.is_some_and(|exp| {
@@ -2507,11 +2655,18 @@ impl DocumentTasks {
                                     .is_some_and(|(p, d)| p == &target && *d == exp)
                             });
                         let captured = if automatic_history_save && signing_certificate.is_none() {
-                            vault.capture_before_autosave_if_needed(
+                            vault.capture_before_autosave_with_source(
                                 request,
                                 expected,
                                 large_auto,
                                 own_prior_save,
+                                pre_save_local.as_ref(),
+                            )
+                        } else if signing_certificate.is_none() {
+                            vault.capture_before_manual_save(
+                                request,
+                                expected,
+                                pre_save_local.as_ref(),
                             )
                         } else {
                             vault.capture_before_save(request, expected)
@@ -2524,6 +2679,12 @@ impl DocumentTasks {
                     }
                 }
             }
+            drop(pre_save_local);
+            let mut deferred_post_save_timeline: Option<(
+                PathBuf,
+                PathBuf,
+                Option<sheetcore::backup::vault::LocalPackageSource>,
+            )> = None;
             let write_started = Instant::now();
             let result = match signing_certificate {
                 Some(cert) if snapshot.path.as_deref() == Some(target.as_path()) =>
@@ -2540,10 +2701,37 @@ impl DocumentTasks {
                     if touch_recent_on_save {
                         crate::recent::touch(&target);
                     }
-                    if let Some(root) = &history_root
-                        && let Err(error) = sheetcore::backup::timeline::capture(root, &target)
-                    {
-                        let _ = history_tx.send(format!("工作簿已保存，本地版本历史提示：{error:#}"));
+                    if let Some(root) = &history_root {
+                        let saved_len = std::fs::metadata(&target).ok().map(|m| m.len());
+                        let skip_large_with_vault = vault_covers_save
+                            && saved_len
+                                .is_some_and(|len| len > LEGACY_TIMELINE_WITH_VAULT_MAX_BYTES);
+                        if !skip_large_with_vault {
+                            let post_save_local = extract_receipt_local_source(&receipt, &target);
+                            if saved_len
+                                .is_some_and(|len| len > LEGACY_TIMELINE_SYNC_POST_SAVE_MAX_BYTES)
+                            {
+                                deferred_post_save_timeline =
+                                    Some((root.clone(), target.clone(), post_save_local));
+                            } else {
+                                let verified_local = post_save_local.as_ref().and_then(|src| {
+                                    let d = src.ready_digest()?;
+                                    src.ready_path().map(|p| (p, d))
+                                });
+                                let read_src =
+                                    verified_local.as_ref().map(|(p, d)| (p.as_path(), *d));
+                                let known = verified_local.as_ref().map(|(_, d)| *d);
+                                if let Err(error) =
+                                    sheetcore::backup::timeline::capture_from_verified_source(
+                                        root, &target, read_src, known, false,
+                                    )
+                                {
+                                    let _ = history_tx.send(format!(
+                                        "工作簿已保存，本地版本历史提示：{error:#}"
+                                    ));
+                                }
+                            }
+                        }
                     }
                     let mut precomputed_verification = None;
                     if let (Some(_), Some(meta)) = (audit_base_tx.as_ref(), audit_saved_meta.as_ref()) {
@@ -2616,6 +2804,9 @@ impl DocumentTasks {
                 })
                 .map_err(|e| humanize_save_anyhow(&e));
             let _ = tx.send(result);
+            if let Some((root, logical_target, local_source)) = deferred_post_save_timeline {
+                submit_async_legacy_timeline_capture(root, logical_target, local_source, history_tx);
+            }
         }) {
             let _ = tx_err.send(Err(format!("无法启动后台保存线程：{err}")));
         }
@@ -4917,6 +5108,176 @@ mod partial_calc_tests {
         assert!(
             !calc_heavy.prefers_full_rebuild(&heavy),
             "heavy range-formula sheets must preserve recalc_structural"
+        );
+    }
+
+    #[test]
+    fn manual_save_large_media_skips_redundant_legacy_timeline_with_vault_and_offloads_when_vault_disabled()
+    {
+        let env = crate::test_env::TestEnv::new("large-media-manual-save-timeline");
+        let versions_root = crate::version_history::storage_root().expect("TestEnv versions root");
+        let vault_root = crate::backup_center::storage_root().expect("TestEnv backups root");
+
+        let wait_one_save = |tasks: &mut DocumentTasks, wb: &mut Workbook| {
+            let started = Instant::now();
+            loop {
+                if let Some(res) = tasks.poll_save(wb) {
+                    res.unwrap();
+                    return;
+                }
+                assert!(started.elapsed() < Duration::from_secs(45), "save timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let make_random_blob = |len: usize, mut s: u64| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            for b in &mut out {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (s >> 33) as u8;
+            }
+            out
+        };
+
+        // Plant a small unrelated workbook in legacy `versions/` to verify large media saves
+        // with BackupCenter active never evict other workbooks' legacy history.
+        let other_small = env.path("other_small.xlsx");
+        let mut small_wb = Workbook::new_blank();
+        small_wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("keep-me".into()),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&other_small, &small_wb).unwrap();
+        sheetcore::backup::timeline::capture(&versions_root, &other_small).unwrap();
+        assert_eq!(
+            sheetcore::backup::timeline::list(&versions_root, &other_small)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 1. Build a ~34 MiB (> 32 MiB) media-heavy workbook; manual save with BackupCenter active
+        //    must skip redundant legacy timeline writes while Vault PreSave protects the original.
+        let large_path = env.path("media_34mb.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(10.0),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&large_path, &wb).unwrap();
+        let media_34mb: Vec<(String, Vec<u8>)> = (0..17u64)
+            .map(|i| (format!("xl/media/img_{i}.jpg"), make_random_blob(2 * 1024 * 1024, 0x100 + i)))
+            .collect();
+        sheetcore::patch::append_entries(&large_path, &media_34mb).unwrap();
+        let orig_large_bytes = std::fs::read(&large_path).unwrap();
+        assert!(orig_large_bytes.len() as u64 > LEGACY_TIMELINE_WITH_VAULT_MAX_BYTES);
+
+        wb = sheetcore::xlsx::load(&large_path).unwrap();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(20.0),
+                formula: None,
+            },
+        );
+        wb.dirty = true;
+        let mut tasks = DocumentTasks::default();
+        tasks.history_root = Some(versions_root.clone());
+        tasks.automatic_history_save = false;
+        tasks.save_backup_prefs = Some(SaveBackupPrefs {
+            local_history: true,
+            backup_enabled: true,
+            backup_on_save: true,
+        });
+        tasks.start_save(&mut wb, large_path.clone());
+        wait_one_save(&mut tasks, &mut wb);
+
+        assert!(
+            sheetcore::backup::timeline::list(&versions_root, &large_path)
+                .unwrap()
+                .is_empty(),
+            ">32 MiB manual save with BackupCenter active must skip redundant legacy timeline"
+        );
+        assert_eq!(
+            sheetcore::backup::timeline::list(&versions_root, &other_small)
+                .unwrap()
+                .len(),
+            1,
+            "large media save must not evict unrelated workbooks from legacy timeline"
+        );
+        let vault = sheetcore::backup::vault::Vault::open(vault_root).unwrap();
+        let doc_id = sheetcore::backup::vault::doc_id_for_path(&large_path);
+        let snaps = vault.list_snapshots(&doc_id).unwrap();
+        assert_eq!(snaps.len(), 1, "Vault PreSave must still capture the pre-save original");
+        let mat = vault.materialize_to_temp(&doc_id, &snaps[0].snap_id).unwrap();
+        assert_eq!(std::fs::read(mat.path()).unwrap(), orig_large_bytes);
+
+        // 2. Build an ~18 MiB (> 16 MiB) media workbook with BackupCenter DISABLED (`local_history=true`):
+        //    post-save legacy timeline must offload asynchronously after save completion and write CLNHIST2.
+        let med_path = env.path("media_18mb_fallback.xlsx");
+        let mut med_wb = Workbook::new_blank();
+        med_wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(1.0),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&med_path, &med_wb).unwrap();
+        let media_18mb: Vec<(String, Vec<u8>)> = (0..9u64)
+            .map(|i| (format!("xl/media/fb_{i}.png"), make_random_blob(2 * 1024 * 1024, 0x900 + i)))
+            .collect();
+        sheetcore::patch::append_entries(&med_path, &media_18mb).unwrap();
+        assert!(
+            std::fs::metadata(&med_path).unwrap().len() > LEGACY_TIMELINE_SYNC_POST_SAVE_MAX_BYTES
+        );
+
+        med_wb = sheetcore::xlsx::load(&med_path).unwrap();
+        med_wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(2.0),
+                formula: None,
+            },
+        );
+        med_wb.dirty = true;
+        let mut med_tasks = DocumentTasks::default();
+        med_tasks.history_root = Some(versions_root.clone());
+        med_tasks.automatic_history_save = false;
+        med_tasks.save_backup_prefs = Some(SaveBackupPrefs {
+            local_history: true,
+            backup_enabled: false,
+            backup_on_save: false,
+        });
+        med_tasks.start_save(&mut med_wb, med_path.clone());
+        wait_one_save(&mut med_tasks, &mut med_wb);
+        flush_async_legacy_timeline_for_test();
+
+        let versions = sheetcore::backup::timeline::list(&versions_root, &med_path).unwrap();
+        assert_eq!(
+            versions.len(),
+            2,
+            "when BackupCenter is disabled, >16 MiB manual save must still capture pre-save and async post-save CLNHIST2 versions"
+        );
+        let restored_post = env.path("restored_post_18mb.xlsx");
+        versions[0].export_new(&restored_post).unwrap();
+        assert_eq!(
+            sheetcore::xlsx::load(&restored_post)
+                .unwrap()
+                .sheets[0]
+                .value(0, 0),
+            sheetcore::Value::Number(2.0)
         );
     }
 }

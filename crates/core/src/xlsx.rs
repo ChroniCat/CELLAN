@@ -3771,13 +3771,51 @@ fn verify_saved_package_against(
         anyhow::bail!("保存产物开头不是 ZIP/CFB 签名，格式无法识别");
     }
     file.rewind()?;
-    verify_saved_zip_reader(file, trusted)?;
+    verify_saved_zip_reader_with_path(
+        std::io::BufReader::with_capacity(64 * 1024, file),
+        trusted,
+        Some(path),
+    )?;
     Ok(None)
+}
+
+fn drain_zip_entry_checked(entry: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<()> {
+    loop {
+        match entry.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn verify_untrusted_sequential<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    items: &[(usize, String, u64)],
+) -> Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    for (entry_idx, name, _) in items {
+        let mut e = zip
+            .by_index(*entry_idx)
+            .with_context(|| format!("读取保存产物第 {entry_idx} 个条目失败"))?;
+        drain_zip_entry_checked(&mut e, &mut buf)
+            .with_context(|| format!("保存产物条目损坏：{name}"))?;
+    }
+    Ok(())
 }
 
 fn verify_saved_zip_reader<R: std::io::Read + std::io::Seek>(
     reader: R,
     trusted: Option<&std::collections::HashMap<String, (u32, u64)>>,
+) -> Result<()> {
+    verify_saved_zip_reader_with_path(reader, trusted, None)
+}
+
+fn verify_saved_zip_reader_with_path<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    trusted: Option<&std::collections::HashMap<String, (u32, u64)>>,
+    parallel_path: Option<&Path>,
 ) -> Result<()> {
     let mut zip = zip::ZipArchive::new(reader).context("保存产物不是有效的 ZIP（中央目录缺失或文件被截断）")?;
     const CRITICAL_XML: [&str; 4] = ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels"];
@@ -3801,6 +3839,8 @@ fn verify_saved_zip_reader<R: std::io::Read + std::io::Seek>(
         }
     }
     let mut seen_critical = std::collections::HashSet::new();
+    let mut untrusted_other: Vec<(usize, String, u64)> = Vec::new();
+    let mut inline_drain_buf: Option<Vec<u8>> = None;
     for i in 0..zip.len() {
         let name = zip
             .name_for_index(i)
@@ -3822,8 +3862,10 @@ fn verify_saved_zip_reader<R: std::io::Read + std::io::Seek>(
                 }
             }
         }
-        let mut e = zip.by_index(i).with_context(|| format!("读取保存产物第 {i} 个条目失败"))?;
         if worksheets.contains(&name) {
+            let mut e = zip
+                .by_index(i)
+                .with_context(|| format!("读取保存产物第 {i} 个条目失败"))?;
             delta::stream::xml_input(&mut e, &name, |source| {
                 check_xml_reader(
                     &name,
@@ -3831,10 +3873,104 @@ fn verify_saved_zip_reader<R: std::io::Read + std::io::Seek>(
                     Some("worksheet"),
                 )?;
                 Ok(true)
-            }).with_context(|| format!("保存产物条目损坏：{name}"))?;
+            })
+            .with_context(|| format!("保存产物条目损坏：{name}"))?;
+        } else if parallel_path.is_some() {
+            let sz = zip
+                .by_index_raw(i)
+                .with_context(|| format!("读取保存产物第 {i} 个条目头失败"))?
+                .size();
+            untrusted_other.push((i, name, sz));
         } else {
-            std::io::copy(&mut e, &mut std::io::sink())
+            let mut e = zip
+                .by_index(i)
+                .with_context(|| format!("读取保存产物第 {i} 个条目失败"))?;
+            let buf = inline_drain_buf.get_or_insert_with(|| vec![0u8; 256 * 1024]);
+            drain_zip_entry_checked(&mut e, buf)
                 .with_context(|| format!("保存产物条目损坏：{name}"))?;
+        }
+    }
+    if !untrusted_other.is_empty() {
+        let total_bytes: u64 = untrusted_other.iter().map(|(_, _, sz)| *sz).sum();
+        let threads = if parallel_path.is_some()
+            && untrusted_other.len() >= 4
+            && total_bytes >= 4 * 1024 * 1024
+        {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(untrusted_other.len())
+        } else {
+            1
+        };
+        if let Some(path) = parallel_path
+            && threads > 1
+        {
+            let next_pos = std::sync::atomic::AtomicUsize::new(0);
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+            let items = &untrusted_other;
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        let file = match std::fs::File::open(path) {
+                            Ok(f) => f,
+                            Err(err) => {
+                                failed.store(true, std::sync::atomic::Ordering::Release);
+                                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.is_none() {
+                                    *g = Some(anyhow::Error::new(err).context("打开保存产物失败"));
+                                }
+                                return;
+                            }
+                        };
+                        let mut wzip = match zip::ZipArchive::new(
+                            std::io::BufReader::with_capacity(64 * 1024, file),
+                        ) {
+                            Ok(z) => z,
+                            Err(err) => {
+                                failed.store(true, std::sync::atomic::Ordering::Release);
+                                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.is_none() {
+                                    *g = Some(anyhow::Error::new(err).context("打开保存产物 ZIP 失败"));
+                                }
+                                return;
+                            }
+                        };
+                        let mut buf = vec![0u8; 256 * 1024];
+                        loop {
+                            if failed.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            let pos = next_pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((entry_idx, name, _)) = items.get(pos) else {
+                                break;
+                            };
+                            let res = wzip
+                                .by_index(*entry_idx)
+                                .with_context(|| format!("读取保存产物第 {entry_idx} 个条目失败"))
+                                .and_then(|mut e| {
+                                    drain_zip_entry_checked(&mut e, &mut buf)
+                                        .with_context(|| format!("保存产物条目损坏：{name}"))
+                                });
+                            if let Err(err) = res {
+                                failed.store(true, std::sync::atomic::Ordering::Release);
+                                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.is_none() {
+                                    *g = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
+            }
+        } else {
+            verify_untrusted_sequential(&mut zip, &untrusted_other)?;
         }
     }
     // 必需结构：Content-Types 至少要有 workbook 与 worksheet 的类型；
@@ -4755,23 +4891,141 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
     Ok(())
 }
 
-fn stream_copy_with_sha256(src_path: &Path, dst_path: &Path) -> Result<[u8; 32]> {
+fn open_sequential_read(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+/// 单遍流式拷贝 + SHA-256；对 >= 16 MiB 的大文件采用 3×1 MiB 复用缓冲双线程流水线，
+/// 让读取 + SHA-256 与磁盘写入完全并行，既零内存峰值又隐藏大文件哈希延迟。
+fn pipelined_copy_with_sha256(src_path: &Path, dst_path: &Path, sync_dst: bool) -> Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
-    let mut src = std::fs::File::open(src_path)?;
+    let mut src = open_sequential_read(src_path)?;
+    let src_len = src.metadata().map(|m| m.len()).unwrap_or(0);
     let mut out = std::fs::File::create(dst_path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
+    if src_len < 16 * 1024 * 1024 {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
         }
-        hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])?;
+        if sync_dst {
+            sync_save_file(&out)?;
+        }
+        return Ok(hasher.finalize().into());
     }
-    sync_save_file(&out)?;
-    Ok(hasher.finalize().into())
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    let (tx_write, rx_write) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(2);
+    let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+    for _ in 0..3 {
+        let _ = tx_free.send(vec![0u8; CHUNK_BYTES]);
+    }
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+    let aborted_ref = &aborted;
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> Result<()> {
+            while let Ok((buf, n)) = rx_write.recv() {
+                out.write_all(&buf[..n])?;
+                let _ = tx_free.send(buf);
+            }
+            if sync_dst && !aborted_ref.load(std::sync::atomic::Ordering::Acquire) {
+                sync_save_file(&out)?;
+            }
+            Ok(())
+        });
+        let mut hasher = Sha256::new();
+        let mut read_err: Option<anyhow::Error> = None;
+        while let Ok(mut buf) = rx_free.recv() {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match src.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        read_err = Some(e.into());
+                        break;
+                    }
+                }
+            }
+            if read_err.is_some() {
+                aborted_ref.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+            if filled == 0 {
+                break;
+            }
+            hasher.update(&buf[..filled]);
+            if tx_write.send((buf, filled)).is_err() {
+                break;
+            }
+        }
+        drop(tx_write);
+        let write_res = writer
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("后台写入线程异常中止")));
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+        write_res?;
+        Ok(hasher.finalize().into())
+    })
+}
+
+fn stream_copy_with_sha256(src_path: &Path, dst_path: &Path) -> Result<[u8; 32]> {
+    pipelined_copy_with_sha256(src_path, dst_path, true)
+}
+
+/// 同卷 >64 MiB 大文件保留基准 + 刷盘：并行执行 `sync_all(&staged)` 与
+/// `pipelined_copy_with_sha256(staged -> base.xlsx)`，且保持 `base.xlsx` 与目标完全隔离；
+/// 刷盘提前在暂存文件完成，避免 `rename(&staged, &tmp)` 后二次写打开 `.saving-*` 触发杀软重扫。
+fn retain_and_sync_large_same_vol(staged: &Path, dst_base: &Path) -> Result<[u8; 32]> {
+    std::thread::scope(|scope| {
+        let syncer = scope.spawn(|| -> Result<()> {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(staged)
+                .context("无法打开保存临时文件进行刷盘")?;
+            sync_save_file(&f)
+        });
+        let copy_res = pipelined_copy_with_sha256(staged, dst_base, false);
+        let sync_res = syncer
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("后台刷盘线程异常中止")));
+        sync_res?;
+        copy_res
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ASYNC_MAX_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn same_vol_async_max_bytes() -> u64 {
+    const ASYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
+    #[cfg(test)]
+    if let Some(limit) = TEST_ASYNC_MAX_BYTES.with(|c| c.get()) {
+        return limit;
+    }
+    ASYNC_MAX_BYTES
 }
 
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
@@ -5038,7 +5292,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let mut synced_tmp = false;
     let mut wrote_tmp_already = false;
     let saved_digest = if need_retain {
-        const ASYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
+        let async_max_bytes = same_vol_async_max_bytes();
         if let Some((bytes, digest)) = prebuilt_encrypted_bytes.take() {
             // `crypto::encrypt_with_fingerprint` already built `bytes` in memory, wrote `staged`,
             // and called `sync_all()`. Reusing `bytes` + `digest` avoids immediately reopening
@@ -5150,7 +5404,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                 }
                 digest
             }
-        } else if std::fs::metadata(&staged).is_ok_and(|m| m.len() <= ASYNC_MAX_BYTES) {
+        } else if std::fs::metadata(&staged).is_ok_and(|m| m.len() <= async_max_bytes) {
             use sha2::{Digest, Sha256};
             use std::io::Read;
             let scratch = private_workbook_dir()?;
@@ -5186,12 +5440,19 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
             });
             digest
         } else {
-            let mut source = retain_package(path, std::fs::File::open(&staged)?)?;
-            source.ooxml_template = ooxml;
-            let digest = source
-                .wait_digest()
-                .ok_or_else(|| anyhow::anyhow!("无法计算暂存包摘要"))?;
-            receipt.package_revision = Some(source);
+            let scratch = private_workbook_dir()?;
+            let file = scratch
+                .path()
+                .join("base")
+                .with_extension(path.extension().unwrap_or_default());
+            let digest = retain_and_sync_large_same_vol(&staged, &file)?;
+            synced_staged = true;
+            deferred_retain = Some(DeferredRetain::Ready {
+                scratch,
+                file,
+                digest,
+                ooxml_template: ooxml,
+            });
             digest
         }
     } else if let Some(d) = verified_staged_digest {
@@ -7234,11 +7495,11 @@ fn save_plain_at(
         path.to_path_buf()
     };
     // 先在基准包上协调工作表的增删改名与重排，保留既有工作表部件路径与非网格部件。
-    let prepared_base = structure::prepare_base(&original_base, path, wb)?;
+    let mut prepared_base = structure::prepare_base(&original_base, path, wb)?;
     let base = prepared_base.path.clone();
-    // Single ZIP probe on `base`: check VBA presence, reusability metadata, and main Content-Type
-    // together, eliminating redundant `File::open` + ZIP central directory scans per delta save.
-    let (base_has_vba, base_reusable_ok, base_ct_is_xlsx) = if base.exists() {
+    // Single ZIP probe on `base`: check VBA presence, reusability metadata, custom source props,
+    // and main Content-Type together, eliminating redundant `File::open` + ZIP central directory scans.
+    let (base_has_vba, base_reusable_ok, base_ct_is_xlsx, base_has_sc_src) = if base.exists() {
         std::fs::File::open(&base)
             .ok()
             .and_then(|f| {
@@ -7252,6 +7513,27 @@ fn save_plain_at(
                     .is_some_and(|ct| {
                         ct.contains("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
                     });
+                let custom_bytes = zip.by_name("docProps/custom.xml").ok().and_then(|mut e| {
+                    crate::fixups::read_zip_entry_limited(
+                        &mut e,
+                        crate::fixups::MAX_META_PART_BYTES,
+                    )
+                    .ok()
+                });
+                let has_sc_src = match custom_bytes {
+                    Some(b) => b.windows(8).any(|w| w == b"_sc_src_"),
+                    None => zip
+                        .by_name("_rels/.rels")
+                        .ok()
+                        .and_then(|mut e| {
+                            crate::fixups::read_zip_entry_limited(
+                                &mut e,
+                                crate::fixups::MAX_META_PART_BYTES,
+                            )
+                            .ok()
+                        })
+                        .is_some_and(|b| b.windows(18).any(|w| w == b"docProps/custom.xml")),
+                };
                 let reusable = !fail_step_active
                     && zip
                         .index_for_name("xl/workbook.xml")
@@ -7270,11 +7552,11 @@ fn save_plain_at(
                             bt.len() == wb.sheets.len()
                                 && wb.sheets.iter().all(|s| bt.contains_key(&s.name))
                         });
-                (has_vba, reusable, ct_is_xlsx)
+                (has_vba, reusable, ct_is_xlsx, has_sc_src)
             })
-            .unwrap_or((false, false, false))
+            .unwrap_or((false, false, false, false))
     } else {
-        (false, false, false)
+        (false, false, false, false)
     };
     let vba = if wb.has_vba || base_has_vba {
         crate::vba::read_vba(&base)
@@ -7315,9 +7597,20 @@ fn save_plain_at(
 
     // 快路径 1：全新工作簿且无需任何后置元数据补丁 → 单遍原生纯流式直接落盘！
     if fresh_base && fresh::can_write_direct(wb, wants_macro) {
-        let fresh_res = fresh::write_direct(path, wb)?;
+        let mut fresh_res = fresh::write_direct(path, wb)?;
         crate::excel_multiselect::sync(path, wb)?;
-        crate::cell_images::write_workbook(path, wb)?;
+        if !wb.cell_images.is_empty() || !wb.retired_cell_images.is_empty() {
+            let mut empty_shells = std::collections::HashMap::new();
+            crate::patch::begin_stage_for(path);
+            crate::cell_images::write_workbook(path, wb)?;
+            commit_stage_fast(
+                path,
+                None,
+                wb,
+                &mut fresh_res.trusted_parts,
+                &mut empty_shells,
+            )?;
+        }
         if !fresh_res.handled_audit {
             crate::audit::sync_package_audit(path, wb)?;
         }
@@ -7411,8 +7704,63 @@ fn save_plain_at(
     } else {
         crate::notes::capture_external_rels(if has_restore_base { &restore_base } else { path })
     };
+    let has_verified_baseline = !wb.load_incomplete
+        && !fail_step_active
+        && (wb.package_revision.template(None).is_some()
+            || wb.base_package.is_some()
+            || base_override.is_some());
+    let has_any_charts = wb
+        .sheets
+        .iter()
+        .any(|s| !s.charts.is_empty() || !s.deleted_charts.is_empty());
+    let any_chart_edits = wb
+        .sheets
+        .iter()
+        .any(|s| s.charts_dirty || !s.deleted_charts.is_empty());
+    // 当绕过 delta（例如仅移动/插入图片、改视图、插单元格图片、或纯改表名）且 Stage 1/2
+    // 均无需触碰磁盘包时，推迟 `base -> path` 拷贝：Stage 3 直接透明读取 `restore_base`，
+    // 落盘时单遍直接生成 `path`（彻底省去 350+ MiB 先拷贝再重写的双倍写入！）。
+    let defer_base_copy = can_bypass
+        && !patched
+        && base != path
+        && !fail_step_active
+        && !wb.has_vba
+        && !base_has_vba
+        && vba.is_none()
+        && wb.pivot_cache_base.definitions.is_empty()
+        && wb.sources.is_empty()
+        && !base_has_sc_src
+        && !wb
+            .pivots
+            .iter()
+            .any(|p| p.imported_part.is_some() && !p.needs_rebuild(wb))
+        && wb.external_pivots.is_empty()
+        && wb.pivot_shifts.is_empty()
+        && !wb.names_dirty
+        && !any_chart_edits
+        && !wb.links_removed
+        && wb.links.is_empty()
+        && external_rels.is_empty()
+        && wb.audit.log.is_none()
+        && !wb.audit.strip_on_save
+        && !wb.sheets.iter().any(|s| {
+            s.source_part.is_none()
+                || s.cf_dirty
+                || s.dv_dirty
+                || s.freeze_dirty
+                || s.filter_dirty
+                || s.page_dirty
+                || s.sparklines_dirty
+                || s.hyperlinks_dirty
+                || s.notes_dirty
+                || s.threads_dirty
+                || s.tables_dirty
+                || s.dv.iter().any(|v| v.multi_select)
+        });
     let mut trusted_parts = if patched {
         delta_summary.trusted_parts
+    } else if can_bypass && !defer_base_copy && has_verified_baseline {
+        collect_baseline_raw_signatures(&restore_base, &prepared_base.modified_parts)
     } else {
         std::collections::HashMap::new()
     };
@@ -7441,7 +7789,7 @@ fn save_plain_at(
         std::collections::HashSet::new()
     };
     if can_bypass {
-        if !patched && base != path {
+        if !patched && base != path && !defer_base_copy {
             std::fs::copy(&base, path).with_context(|| format!("写入失败 {}", path.display()))?;
         }
         if prof {
@@ -7484,345 +7832,361 @@ fn save_plain_at(
         }
     }
 
-    // 第一批内存暂存合并（vba / pivot-definitions / sources）
-    crate::patch::begin_stage_for(path);
-
-    if fail_step_active && !can_bypass {
-        must_save!("merge-sheet-data", Ok(()));
-    }
-
     let had_vba_blob = vba.is_some();
-    if let Some(v) = vba {
-        let has_vba_now = crate::patch::stage_entries(path)
-            .iter()
-            .any(|n| n == "xl/vbaProject.bin");
-        if fail_step_active || !has_vba_now {
-            must_save!("vba", crate::vba::restore_vba(path, &v));
+    let formula_names = crate::collect_formula_names(wb);
+    let mut table_filters = TableFilters::new();
+    let mut base_zip_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let stage2_committed = if defer_base_copy {
+        if !fresh_base && has_any_charts {
+            base_zip_parts = std::fs::File::open(&restore_base)
+                .ok()
+                .and_then(|f| {
+                    zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, f)).ok()
+                })
+                .map(|z| z.file_names().map(str::to_owned).collect())
+                .unwrap_or_default();
         }
-    } else if wb.has_vba
-        && !crate::patch::stage_entries(path)
-            .iter()
-            .any(|n| n == "xl/vbaProject.bin")
-    {
-        anyhow::bail!(
-            "无法保留工作簿中的 VBA 宏工程（原始宏部件来源不可用），已中止保存以防静默丢失宏"
-        );
-    }
+        0
+    } else {
+        // 第一批内存暂存合并（vba / pivot-definitions / sources）
+        crate::patch::begin_stage_for(path);
 
-    // 同步透视表缓存定义（仅当定义随改名/编辑有变化时回写；原包未变更的缓存已由原生重打包原样拷贝）
-    if has_restore_base && !wb.pivot_cache_base.definitions.is_empty() {
-        let mut definitions = pivot_definitions(&restore_base);
-        let changes: Vec<_> = wb
-            .pivot_cache_base
-            .sheets
-            .iter()
-            .filter_map(|(id, old)| {
-                let new = wb
-                    .sheets
-                    .iter()
-                    .find(|s| s.identity == *id)
-                    .map(|s| s.name.clone());
-                (new.as_ref() != Some(old)).then(|| (old.clone(), new))
-            })
-            .collect();
-        let mut defs_changed = false;
-        for (name, body) in &wb.pivot_cache_base.definitions {
-            // The package builder already removed these caches and their relationships.
-            // Restoring an old definition here would leave an unregistered duplicate.
-            if prepared_base.removed_pivot_parts.contains(name) {
-                continue;
+        if fail_step_active && !can_bypass {
+            must_save!("merge-sheet-data", Ok(()));
+        }
+
+        if let Some(v) = vba {
+            let has_vba_now = crate::patch::stage_entries(path)
+                .iter()
+                .any(|n| n == "xl/vbaProject.bin");
+            if fail_step_active || !has_vba_now {
+                must_save!("vba", crate::vba::restore_vba(path, &v));
             }
-            let body = structure::rewrite_pivot_source(body, &changes)?;
-            if let Some((_, old)) = definitions.iter_mut().find(|(part, _)| part == name) {
-                if *old != body {
-                    *old = body;
+        } else if wb.has_vba
+            && !crate::patch::stage_entries(path)
+                .iter()
+                .any(|n| n == "xl/vbaProject.bin")
+        {
+            anyhow::bail!(
+                "无法保留工作簿中的 VBA 宏工程（原始宏部件来源不可用），已中止保存以防静默丢失宏"
+            );
+        }
+
+        // 同步透视表缓存定义（仅当定义随改名/编辑有变化时回写；原包未变更的缓存已由原生重打包原样拷贝）
+        if has_restore_base && !wb.pivot_cache_base.definitions.is_empty() {
+            let mut definitions = pivot_definitions(&restore_base);
+            let changes: Vec<_> = wb
+                .pivot_cache_base
+                .sheets
+                .iter()
+                .filter_map(|(id, old)| {
+                    let new = wb
+                        .sheets
+                        .iter()
+                        .find(|s| s.identity == *id)
+                        .map(|s| s.name.clone());
+                    (new.as_ref() != Some(old)).then(|| (old.clone(), new))
+                })
+                .collect();
+            let mut defs_changed = false;
+            for (name, body) in &wb.pivot_cache_base.definitions {
+                // The package builder already removed these caches and their relationships.
+                // Restoring an old definition here would leave an unregistered duplicate.
+                if prepared_base.removed_pivot_parts.contains(name) {
+                    continue;
+                }
+                let body = structure::rewrite_pivot_source(body, &changes)?;
+                if let Some((_, old)) = definitions.iter_mut().find(|(part, _)| part == name) {
+                    if *old != body {
+                        *old = body;
+                        defs_changed = true;
+                    }
+                } else {
+                    definitions.push((name.clone(), body));
                     defs_changed = true;
                 }
-            } else {
-                definitions.push((name.clone(), body));
-                defs_changed = true;
+            }
+            if !definitions.is_empty() && defs_changed {
+                crate::patch::append_entries(path, &definitions).context("保留透视表缓存定义失败")?;
             }
         }
-        if !definitions.is_empty() && defs_changed {
-            crate::patch::append_entries(path, &definitions).context("保留透视表缓存定义失败")?;
-        }
-    }
 
-    // 数据源存成"自定义文档属性"
-    let skip_sources = !fail_step_active
-        && wb.sources.is_empty()
-        && (fresh_base
-            || match crate::patch::stage_read_part(path, "docProps/custom.xml") {
-                Some(b) => !b.windows(8).any(|w| w == b"_sc_src_"),
-                None => crate::patch::stage_read_part(path, "_rels/.rels")
-                    .is_none_or(|b| !b.windows(18).any(|w| w == b"docProps/custom.xml")),
-            });
-    if std::env::var("SC_NO_SRC_PROP").is_err() && !skip_sources {
-        must_save!(
-            "sources",
-            crate::external::write_sources_from(
+        // 数据源存成"自定义文档属性"
+        let skip_sources = !fail_step_active
+            && wb.sources.is_empty()
+            && (fresh_base
+                || match crate::patch::stage_read_part(path, "docProps/custom.xml") {
+                    Some(b) => !b.windows(8).any(|w| w == b"_sc_src_"),
+                    None => crate::patch::stage_read_part(path, "_rels/.rels")
+                        .is_none_or(|b| !b.windows(18).any(|w| w == b"docProps/custom.xml")),
+                });
+        if std::env::var("SC_NO_SRC_PROP").is_err() && !skip_sources {
+            must_save!(
+                "sources",
+                crate::external::write_sources_from(
+                    path,
+                    &wb.sources,
+                    has_restore_base.then_some(restore_base.as_path()),
+                )
+            );
+            // `write_sources_from` rebuilds `docProps/custom.xml` from `restore_base`,
+            // so re-stage `_sc_audit_meta` inside this same stage window to avoid losing it.
+            if handled_audit && (wb.audit.log.is_some() || wb.audit.strip_on_save) {
+                crate::audit::stage_package_audit(path, wb)?;
+            }
+        }
+
+        if wb
+            .pivots
+            .iter()
+            .any(|p| p.imported_part.is_some() && !p.needs_rebuild(wb))
+        {
+            must_save!(
+                "imported-pivot-location",
+                sync_imported_pivot_locations(path, wb, &prepared_base.removed_pivot_parts)
+            );
+        }
+
+        commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
+            .context("保存第一阶段补丁落盘失败")?;
+
+        // 透视表缓存里的源区域
+        if !wb.external_pivots.is_empty() {
+            must_save!("external-pivot-location", crate::pivot_parse::external::write_locations(path, wb));
+        }
+        if !wb.pivot_shifts.is_empty() {
+            must_save!("pivot-shifts", crate::patch::shift_pivot_caches(path, &wb.pivot_shifts));
+        }
+
+        // 自定义名称（新建簿绕过 write_direct 时骨架不含 definedNames，需同步写出）
+        if wb.names_dirty || (fresh_base && !wb.names.is_empty()) {
+            crate::patch::write_user_names_with_tables_and_hidden(
                 path,
-                &wb.sources,
-                has_restore_base.then_some(restore_base.as_path()),
+                &wb.names,
+                &wb.hidden_names,
+                &formula_names,
             )
-        );
-        // `write_sources_from` rebuilds `docProps/custom.xml` from `restore_base`,
-        // so re-stage `_sc_audit_meta` inside this same stage window to avoid losing it.
-        if handled_audit && (wb.audit.log.is_some() || wb.audit.strip_on_save) {
-            crate::audit::stage_package_audit(path, wb)?;
+            .context("名称回写失败")?;
         }
-    }
 
-    if wb
-        .pivots
-        .iter()
-        .any(|p| p.imported_part.is_some() && !p.needs_rebuild(wb))
-    {
-        must_save!(
-            "imported-pivot-location",
-            sync_imported_pivot_locations(path, wb, &prepared_base.removed_pivot_parts)
-        );
-    }
+        // 收集当前目标包实际已存在的部件集合：
+        // - 新建基准包（fresh_base）尚无旧图表部件；
+        // - 共享盘访客从 T0 基准包另存副本或接管保存时，宿主随后落盘并经 `OoxmlChartSaveReceipt`
+        //   回填的 `ch.part` 并不在 T0 基准包里，必须按新图表插入而非对不存在的部件执行 `replace_chart`。
+        if !fresh_base && has_any_charts {
+            base_zip_parts = std::fs::File::open(path)
+                .ok()
+                .and_then(|f| {
+                    zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, f)).ok()
+                })
+                .map(|z| z.file_names().map(str::to_owned).collect())
+                .unwrap_or_default();
+        }
 
-    crate::patch::commit_stage(path).context("保存第一阶段补丁落盘失败")?;
-
-    // 透视表缓存里的源区域
-    if !wb.external_pivots.is_empty() {
-        must_save!("external-pivot-location", crate::pivot_parse::external::write_locations(path, wb));
-    }
-    if !wb.pivot_shifts.is_empty() {
-        must_save!("pivot-shifts", crate::patch::shift_pivot_caches(path, &wb.pivot_shifts));
-    }
-
-    // 自定义名称（新建簿绕过 write_direct 时骨架不含 definedNames，需同步写出）
-    let formula_names = crate::collect_formula_names(wb);
-    if wb.names_dirty || (fresh_base && !wb.names.is_empty()) {
-        crate::patch::write_user_names_with_tables_and_hidden(
-            path,
-            &wb.names,
-            &wb.hidden_names,
-            &formula_names,
-        )
-        .context("名称回写失败")?;
-    }
-
-    // 收集当前目标包实际已存在的部件集合：
-    // - 新建基准包（fresh_base）尚无旧图表部件；
-    // - 共享盘访客从 T0 基准包另存副本或接管保存时，宿主随后落盘并经 `OoxmlChartSaveReceipt`
-    //   回填的 `ch.part` 并不在 T0 基准包里，必须按新图表插入而非对不存在的部件执行 `replace_chart`。
-    let has_any_charts = wb
-        .sheets
-        .iter()
-        .any(|s| !s.charts.is_empty() || !s.deleted_charts.is_empty());
-    let base_zip_parts: std::collections::HashSet<String> = if fresh_base || !has_any_charts {
-        std::collections::HashSet::new()
-    } else {
-        std::fs::File::open(path)
-            .ok()
-            .and_then(|f| zip::ZipArchive::new(f).ok())
-            .map(|z| z.file_names().map(str::to_owned).collect())
-            .unwrap_or_default()
-    };
-
-    // 图表删除、内容改写、锚点移动与引用改写（仅对当前目标包内真实存在的旧图表部件执行原地更新）
-    if !fresh_base {
-        for sheet in wb.sheets.iter() {
-            if !sheet.charts_dirty && sheet.deleted_charts.is_empty() {
-                continue;
-            }
-            // 1. 先摘除已删除的旧图表部件（若撤销恢复后仍在 live 列表中或不在当前基准包中则跳过）
-            for (drawing, part) in &sheet.deleted_charts {
-                if drawing.is_empty() || part.is_empty() || !base_zip_parts.contains(part) {
+        // 图表删除、内容改写、锚点移动与引用改写（仅对当前目标包内真实存在的旧图表部件执行原地更新）
+        if !fresh_base {
+            for sheet in wb.sheets.iter() {
+                if !sheet.charts_dirty && sheet.deleted_charts.is_empty() {
                     continue;
                 }
-                if sheet.charts.iter().any(|c| c.part == *part) {
-                    continue;
+                // 1. 先摘除已删除的旧图表部件（若撤销恢复后仍在 live 列表中或不在当前基准包中则跳过）
+                for (drawing, part) in &sheet.deleted_charts {
+                    if drawing.is_empty() || part.is_empty() || !base_zip_parts.contains(part) {
+                        continue;
+                    }
+                    if sheet.charts.iter().any(|c| c.part == *part) {
+                        continue;
+                    }
+                    let _ = crate::chart_write::delete_chart(path, drawing, part);
                 }
-                let _ = crate::chart_write::delete_chart(path, drawing, part);
-            }
-            // 2. 更新当前基准包内已有图表的锚点、内容或引用
-            for ch in &sheet.charts {
-                if ch.part.is_empty() || !base_zip_parts.contains(&ch.part) {
-                    continue;
-                }
-                if ch.content_dirty
-                    && !ch.is_chartex
-                    && !matches!(ch.kind, crate::charts::ChartKind::Unknown)
-                {
-                    let mut committed = ch.clone();
-                    if committed.series.iter().any(|s| !s.val_ref.is_empty()) {
-                        let _ = crate::chart_write::refresh_series_from_refs(
-                            wb,
-                            &sheet.name,
-                            &mut committed,
+                // 2. 更新当前基准包内已有图表的锚点、内容或引用
+                for ch in &sheet.charts {
+                    if ch.part.is_empty() || !base_zip_parts.contains(&ch.part) {
+                        continue;
+                    }
+                    if ch.content_dirty
+                        && !ch.is_chartex
+                        && !matches!(ch.kind, crate::charts::ChartKind::Unknown)
+                    {
+                        let mut committed = ch.clone();
+                        if committed.series.iter().any(|s| !s.val_ref.is_empty()) {
+                            let _ = crate::chart_write::refresh_series_from_refs(
+                                wb,
+                                &sheet.name,
+                                &mut committed,
+                            );
+                        }
+                        must_save!(
+                            "chart-replace",
+                            crate::chart_write::replace_chart(path, &ch.part, &committed)
+                        );
+                    } else if !ch.ref_fixes.is_empty() {
+                        must_save!(
+                            "chart-refs",
+                            crate::chart_write::write_series_refs(path, ch)
                         );
                     }
+                }
+            }
+        }
+
+        // 第二批内存暂存合并：表格对象挂载/条件格式/数据验证/冻结/筛选/分页与外链缓存
+        crate::patch::begin_stage_for(path);
+
+        // 表格对象挂载：仅新建表或故障注入检查时挂载（既有基准表的 tableParts 已由原生重打包完整保留）
+        if !can_bypass {
+            for sheet in wb.sheets.iter() {
+                if !sheet.tables.is_empty()
+                    && (fresh_base || sheet.source_part.is_none() || fail_step_active)
+                    && std::env::var("SC_NO_TABLE_ATTACH").is_err()
+                {
                     must_save!(
-                        "chart-replace",
-                        crate::chart_write::replace_chart(path, &ch.part, &committed)
-                    );
-                } else if !ch.ref_fixes.is_empty() {
-                    must_save!(
-                        "chart-refs",
-                        crate::chart_write::write_series_refs(path, ch)
+                        "table-attach",
+                        crate::table::attach_with_tables(path, &sheet.name, &sheet.tables, &formula_names)
                     );
                 }
             }
         }
-    }
 
-    // 第二批内存暂存合并：表格对象挂载/条件格式/数据验证/冻结/筛选/分页与外链缓存
-    crate::patch::begin_stage_for(path);
-
-    // 表格对象挂载：仅新建表或故障注入检查时挂载（既有基准表的 tableParts 已由原生重打包完整保留）
-    if !can_bypass {
-        for sheet in wb.sheets.iter() {
-            if !sheet.tables.is_empty()
-                && (fresh_base || sheet.source_part.is_none() || fail_step_active)
-                && std::env::var("SC_NO_TABLE_ATTACH").is_err()
-            {
-                must_save!(
-                    "table-attach",
-                    crate::table::attach_with_tables(path, &sheet.name, &sheet.tables, &formula_names)
-                );
-            }
-        }
-    }
-
-    let any_cf = wb.sheets.iter().any(|s| {
-        !handled_cf_sheets.contains(&s.identity)
-            && (s.cf_dirty
-                || ((fresh_base || s.source_part.is_none() || fail_step_active)
-                    && !s.cf.blocks.is_empty()))
-    });
-    let any_dv = wb.sheets.iter().any(|s| {
-        !handled_dv_sheets.contains(&s.identity)
-            && (s.dv_dirty
-                || ((fresh_base || s.source_part.is_none() || fail_step_active) && !s.dv.is_empty()))
-    });
-    let any_freeze = !delta_summary.handled_freeze
-        && wb
-            .sheets
-            .iter()
-            .any(|s| s.freeze_dirty && !handled_freeze_sheets.contains(&s.identity));
-    // A ListObject owns its filter in the table part, even when the worksheet
-    // delta has already handled the row visibility and worksheet-level filters.
-    let mut table_filters = TableFilters::new();
-    let mut table_colors = false;
-    for (si, sh) in wb.sheets.iter().enumerate() {
-        if !(fresh_base || sh.source_part.is_none() || sh.tables_dirty || sh.filter_dirty) {
-            continue;
-        }
-        let default_arrows = sh.source_part.is_none()
-            && !flags.get(si).map_or(sh.filter_dirty, |original| original.filter_dirty);
-        for table in &sh.tables {
-            let mut xml = String::new();
-            if let Some(range) = table.filter_range() {
-                if let Some(f) = sh.filter_for_range(range) {
-                    if f.has_any_color_filter() {
-                        // Resolve every table's colors against the workbook's shared DXFs below.
-                        table_colors = true;
-                    } else {
-                        xml = crate::patch::auto_filter_xml(f);
-                    }
-                } else if default_arrows {
-                    xml = crate::patch::auto_filter_xml(&crate::sort_filter::Filter::new(
-                        range.0, range.1, range.2, range.3,
-                    ));
-                }
-            }
-            table_filters.entry(sh.name.clone()).or_default().insert(table.range, xml);
-        }
-    }
-    let any_filter = !delta_summary.handled_filter
-        && wb.sheets.iter().any(|s| {
-            !handled_filter_sheets.contains(&s.identity)
-                && (s.filter_dirty
-                    || ((fresh_base || s.source_part.is_none())
-                        && worksheet_filter(s)
-                            .is_some_and(|f| f.has_any_color_filter())))
+        let any_cf = wb.sheets.iter().any(|s| {
+            !handled_cf_sheets.contains(&s.identity)
+                && (s.cf_dirty
+                    || ((fresh_base || s.source_part.is_none() || fail_step_active)
+                        && !s.cf.blocks.is_empty()))
         });
-    let any_page = !delta_summary.handled_page && wb.sheets.iter().any(|s| s.page_dirty);
-    let any_arr = fail_step_active && !can_bypass && wb.sheets.iter().any(|s| !s.arrays.is_empty());
-    if any_cf || any_dv || any_freeze || any_filter || any_page || any_arr || table_colors {
-        must_save!(
-            "cf-patch",
-            apply_cf_patch(
-                path,
-                wb,
-                any_cf,
-                any_dv,
-                any_freeze,
-                any_filter,
-                any_page,
-                fresh_base || fail_step_active,
-                &handled_filter_sheets,
-                &handled_freeze_sheets,
-                &handled_cf_sheets,
-                &handled_dv_sheets,
-                &mut table_filters,
-            )
-        );
-    }
-    if prof {
-        eprintln!("  [save] 其余补丁 {:.2}s", t_write.elapsed().as_secs_f64());
-    }
-    let t_fix = std::time::Instant::now();
-    if fail_step_active && !can_bypass {
-        for step in [
-            "fixups-migrate-sheet-rels",
-            "fixups-drawing-rels",
-            "fixups-dedupe-rels",
-            "fixups-prune-orphans",
-            "fixups-sheet-refs",
-            "fixups-workbook-rels",
-            "fixups-drawing-props",
-            "fixups-content-types",
-            "restore-unedited-sheets",
-            "rehome-sheets",
-            "workbook-skeleton",
-            "base-sheet-rels",
-            "fixups-content-types-2",
-            "fixups-prune-orphans-2",
-            "styles-count",
-            "shared-strings-rel",
-            "content-types",
-            "prune-content-types",
-        ] {
-            must_save!(step, Ok(()));
-        }
-    }
-    // 跨工作簿引用：先把缺的部件补齐（用户新加的工作簿），再按本簿实际引用的范围写回缓存
-    if (wb.links_removed || !wb.links.is_empty()) && std::env::var("SC_NO_XLINKS").is_err() {
-        must_save!("xlink-parts", crate::xlinks::ensure_parts_for_wb(path, wb));
-    }
-    if !wb.links.is_empty() && std::env::var("SC_NO_XLINKS").is_err() {
-        let refreshed = must_save!("xlink-cache", crate::xlinks::write_cache_for_wb(path, wb));
-        if refreshed > 0 && prof {
-            eprintln!("  [save] 刷新 {refreshed} 个外部链接缓存");
-        }
-    }
-    let stage2_committed = match commit_stage_fast(
-        path,
-        Some(&restore_base),
-        wb,
-        &mut trusted_parts,
-        &mut updated_clean_shells,
-    ) {
-        Ok(n) if n > 0 => {
-            if prof {
-                eprintln!("  [save] 一次落盘 {n} 个部件");
+        let any_dv = wb.sheets.iter().any(|s| {
+            !handled_dv_sheets.contains(&s.identity)
+                && (s.dv_dirty
+                    || ((fresh_base || s.source_part.is_none() || fail_step_active) && !s.dv.is_empty()))
+        });
+        let any_freeze = !delta_summary.handled_freeze
+            && wb
+                .sheets
+                .iter()
+                .any(|s| s.freeze_dirty && !handled_freeze_sheets.contains(&s.identity));
+        // A ListObject owns its filter in the table part, even when the worksheet
+        // delta has already handled the row visibility and worksheet-level filters.
+        let mut table_colors = false;
+        for (si, sh) in wb.sheets.iter().enumerate() {
+            if !(fresh_base || sh.source_part.is_none() || sh.tables_dirty || sh.filter_dirty) {
+                continue;
             }
-            n
+            let default_arrows = sh.source_part.is_none()
+                && !flags.get(si).map_or(sh.filter_dirty, |original| original.filter_dirty);
+            for table in &sh.tables {
+                let mut xml = String::new();
+                if let Some(range) = table.filter_range() {
+                    if let Some(f) = sh.filter_for_range(range) {
+                        if f.has_any_color_filter() {
+                            // Resolve every table's colors against the workbook's shared DXFs below.
+                            table_colors = true;
+                        } else {
+                            xml = crate::patch::auto_filter_xml(f);
+                        }
+                    } else if default_arrows {
+                        xml = crate::patch::auto_filter_xml(&crate::sort_filter::Filter::new(
+                            range.0, range.1, range.2, range.3,
+                        ));
+                    }
+                }
+                table_filters.entry(sh.name.clone()).or_default().insert(table.range, xml);
+            }
         }
-        Ok(_) => 0,
-        Err(e) => return Err(e).context("保存补丁落盘失败"),
+        let any_filter = !delta_summary.handled_filter
+            && wb.sheets.iter().any(|s| {
+                !handled_filter_sheets.contains(&s.identity)
+                    && (s.filter_dirty
+                        || ((fresh_base || s.source_part.is_none())
+                            && worksheet_filter(s)
+                                .is_some_and(|f| f.has_any_color_filter())))
+            });
+        let any_page = !delta_summary.handled_page && wb.sheets.iter().any(|s| s.page_dirty);
+        let any_arr = fail_step_active && !can_bypass && wb.sheets.iter().any(|s| !s.arrays.is_empty());
+        if any_cf || any_dv || any_freeze || any_filter || any_page || any_arr || table_colors {
+            must_save!(
+                "cf-patch",
+                apply_cf_patch(
+                    path,
+                    wb,
+                    any_cf,
+                    any_dv,
+                    any_freeze,
+                    any_filter,
+                    any_page,
+                    fresh_base || fail_step_active,
+                    &handled_filter_sheets,
+                    &handled_freeze_sheets,
+                    &handled_cf_sheets,
+                    &handled_dv_sheets,
+                    &mut table_filters,
+                )
+            );
+        }
+        if prof {
+            eprintln!("  [save] 其余补丁 {:.2}s", t_write.elapsed().as_secs_f64());
+        }
+        let t_fix = std::time::Instant::now();
+        if fail_step_active && !can_bypass {
+            for step in [
+                "fixups-migrate-sheet-rels",
+                "fixups-drawing-rels",
+                "fixups-dedupe-rels",
+                "fixups-prune-orphans",
+                "fixups-sheet-refs",
+                "fixups-workbook-rels",
+                "fixups-drawing-props",
+                "fixups-content-types",
+                "restore-unedited-sheets",
+                "rehome-sheets",
+                "workbook-skeleton",
+                "base-sheet-rels",
+                "fixups-content-types-2",
+                "fixups-prune-orphans-2",
+                "styles-count",
+                "shared-strings-rel",
+                "content-types",
+                "prune-content-types",
+            ] {
+                must_save!(step, Ok(()));
+            }
+        }
+        // 跨工作簿引用：先把缺的部件补齐（用户新加的工作簿），再按本簿实际引用的范围写回缓存
+        if (wb.links_removed || !wb.links.is_empty()) && std::env::var("SC_NO_XLINKS").is_err() {
+            must_save!("xlink-parts", crate::xlinks::ensure_parts_for_wb(path, wb));
+        }
+        if !wb.links.is_empty() && std::env::var("SC_NO_XLINKS").is_err() {
+            let refreshed = must_save!("xlink-cache", crate::xlinks::write_cache_for_wb(path, wb));
+            if refreshed > 0 && prof {
+                eprintln!("  [save] 刷新 {refreshed} 个外部链接缓存");
+            }
+        }
+        let committed = match commit_stage_fast(
+            path,
+            Some(&restore_base),
+            wb,
+            &mut trusted_parts,
+            &mut updated_clean_shells,
+        ) {
+            Ok(n) if n > 0 => {
+                if prof {
+                    eprintln!("  [save] 一次落盘 {n} 个部件");
+                }
+                n
+            }
+            Ok(_) => 0,
+            Err(e) => return Err(e).context("保存补丁落盘失败"),
+        };
+        if prof {
+            eprintln!("  [save] 收尾修补 {:.2}s", t_fix.elapsed().as_secs_f64());
+        }
+        committed
     };
-    if prof {
-        eprintln!("  [save] 收尾修补 {:.2}s", t_fix.elapsed().as_secs_f64());
+    // 第三批内存暂存合并：布局、隐藏行、分级、标签色、保护、迷你图、文本框、图片、单元格图片、视图与收尾校验
+    if defer_base_copy {
+        crate::patch::begin_stage_with_base(path, &restore_base);
+    } else {
+        crate::patch::begin_stage_for(path);
     }
-    // 第三批内存暂存合并：布局、隐藏行、分级、标签色、保护、迷你图、页面设置与收尾校验
-    crate::patch::begin_stage_for(path);
 
     // 列宽/行高/手动隐藏的行列：仅在存在未由 delta/重建处理的脏布局工作表（或故障注入测试）时才调用，
     // 彻底避免纯数值编辑每次进入布局补丁分支。
@@ -7918,16 +8282,8 @@ fn save_plain_at(
     must_save!("sparkline", crate::sparkline::apply(path, wb));
 
     must_save!("hyperlinks", crate::hyperlinks::apply_after_save(path, wb, has_new_sheet));
-    if wb
-        .sheets
-        .iter()
-        .any(|s| s.textboxes_dirty || s.foreign_anchors_dirty || s.pictures_dirty)
-    {
-        crate::patch::commit_stage(path).context("保存多媒体前落盘失败")?;
-    }
     must_save!("textbox", crate::textbox::apply(path, wb));
     must_save!("picture", crate::pic_write::apply(path, wb));
-    crate::patch::begin_stage_for(path);
 
     must_save!("sheet-states", crate::patch::apply_sheet_states(path, wb));
     must_save!("sheet-views", crate::patch::apply_sheet_views(path, wb));
@@ -8067,9 +8423,11 @@ fn save_plain_at(
         crate::audit::stage_package_audit(path, wb)?;
         handled_audit = true;
     }
+    // 单元格图片（DISPIMG）并入同一 Stage 3 暂存窗口，避免在收尾落盘后再多写一整遍 350+ MiB ZIP。
+    crate::cell_images::write_workbook(path, wb)?;
     let stage3_has_pending = !crate::patch::staged_names_at(path).is_empty()
         || !crate::patch::staged_deleted_at(path).is_empty();
-    let skip_noop_final_ct = patched
+    let skip_noop_final_ct = can_bypass
         && !fail_step_active
         && !stage3_has_pending
         && stage2_committed == 0
@@ -8078,9 +8436,13 @@ fn save_plain_at(
         && !wb.protection_dirty
         && !wants_macro
         && target_is_xlsx
-        && base_ct_is_xlsx;
+        && base_ct_is_xlsx
+        && prepared_base.path == original_base;
     if !skip_noop_final_ct {
-        must_save!("prune-content-types-final", crate::fixups::prune_content_types(path));
+        must_save!(
+            "prune-content-types-final",
+            crate::patch::prune_content_types_staged(path)
+        );
     }
     if target_is_xlsx
         && (base_has_vba || wb.has_vba || had_vba_blob || fail_step_active)
@@ -8093,7 +8455,7 @@ fn save_plain_at(
     if (wants_macro || target_is_xlsx) && !skip_noop_final_ct {
         must_save!(
             "content-type-main",
-            crate::fixups::normalise_workbook_ct(path, wants_macro)
+            crate::patch::normalise_workbook_ct_staged(path, wants_macro)
         );
     }
     // 最后一步：外链关系按原文恢复，避免 URL 被归一、TargetMode 被丢
@@ -8103,8 +8465,27 @@ fn save_plain_at(
             crate::notes::restore_external_rels(path, &external_rels)
         );
     }
-    commit_stage_fast(path, None, wb, &mut trusted_parts, &mut updated_clean_shells)
-        .context("保存收尾补丁落盘失败")?;
+    let stage3_committed = commit_stage_fast_inner(
+        path,
+        None,
+        wb,
+        &mut trusted_parts,
+        &mut updated_clean_shells,
+        (defer_base_copy && has_verified_baseline).then_some(&prepared_base.modified_parts),
+    )
+    .context("保存收尾补丁落盘失败")?;
+    if defer_base_copy && stage3_committed == 0 {
+        if !prepared_base.try_move_into(path) {
+            std::fs::copy(&restore_base, path)
+                .with_context(|| format!("写入失败 {}", path.display()))?;
+        }
+        if has_verified_baseline {
+            trusted_parts.extend(collect_baseline_raw_signatures(
+                path,
+                &prepared_base.modified_parts,
+            ));
+        }
+    }
     if fresh_base && streamed.iter().any(|&s| s) {
         let fresh_res = fresh::write(path, wb, &streamed, true)?;
         if let Some(st) = fresh_res.styles {
@@ -8228,7 +8609,6 @@ fn save_plain_at(
         }
     }
     crate::excel_multiselect::sync(path, wb)?;
-    crate::cell_images::write_workbook(path, wb)?;
     if !handled_audit {
         crate::audit::sync_package_audit(path, wb)?;
     }
@@ -8252,10 +8632,43 @@ fn save_plain_at(
     })
 }
 
-/// Commit staged parts using parallel level-2 deflate + speculative XML verification for any
-/// staged worksheet parts, updating `trusted_parts` and `updated_clean_shells` so post-delta
-/// patches (`apply_cf_patch`, layout, notes, hyperlinks, tables) avoid single-threaded level-4
-/// re-deflate and 50+ MiB XML re-parse during `verify_saved_zip_reader`.
+fn collect_baseline_raw_signatures(
+    zip_path: &Path,
+    excluded: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, (u32, u64)> {
+    let mut trusted = std::collections::HashMap::new();
+    let Ok(file) = std::fs::File::open(zip_path) else {
+        return trusted;
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, file))
+    else {
+        return trusted;
+    };
+    for i in 0..zip.len() {
+        let Some(name) = zip.name_for_index(i).map(str::to_owned) else {
+            continue;
+        };
+        if matches!(
+            name.as_str(),
+            "[Content_Types].xml" | "_rels/.rels" | "xl/workbook.xml" | "xl/_rels/workbook.xml.rels"
+        ) || excluded.contains(&name)
+        {
+            continue;
+        }
+        if let Ok(raw) = zip.by_index_raw(i)
+            && (raw.size() == 0 || raw.compressed_size() > 0)
+        {
+            trusted.insert(name, (raw.crc32(), raw.size()));
+        }
+    }
+    trusted
+}
+
+/// Commit staged parts in one ZIP pass:
+/// - Worksheet XML parts use parallel level-2 deflate + speculative XML verification (`trusted_parts` + `updated_clean_shells`).
+/// - Pre-compressed media parts (`.png`/`.jpg`/etc.) use `CompressionMethod::Stored` + CRC32 recorded in `trusted_parts`.
+/// - Other staged writes use level-2 deflate and drop any stale `trusted_parts` entry so `verify_saved_zip_reader` verifies them.
+/// - Untouched raw-copied entries preserve existing trust (and record baseline trust when reading directly from a verified baseline).
 fn commit_stage_fast(
     path: &Path,
     raw_source: Option<&Path>,
@@ -8263,34 +8676,59 @@ fn commit_stage_fast(
     trusted_parts: &mut std::collections::HashMap<String, (u32, u64)>,
     updated_clean_shells: &mut std::collections::HashMap<u64, ((u32, u64), std::sync::Arc<str>)>,
 ) -> Result<usize> {
-    let staged_names = crate::patch::staged_names_at(path);
-    let staged_deleted = crate::patch::staged_deleted_at(path);
-    let has_staged_sheet = staged_names
-        .iter()
-        .any(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"));
-    if !has_staged_sheet || raw_source.is_some() {
-        return match raw_source {
-            Some(src) => crate::patch::commit_stage_with_raw_copies(path, src),
-            None => crate::patch::commit_stage(path),
-        };
+    commit_stage_fast_inner(path, raw_source, wb, trusted_parts, updated_clean_shells, None)
+}
+
+fn commit_stage_fast_inner(
+    path: &Path,
+    raw_source: Option<&Path>,
+    wb: &Workbook,
+    trusted_parts: &mut std::collections::HashMap<String, (u32, u64)>,
+    updated_clean_shells: &mut std::collections::HashMap<u64, ((u32, u64), std::sync::Arc<str>)>,
+    trust_baseline_excluding: Option<&std::collections::HashSet<String>>,
+) -> Result<usize> {
+    use std::collections::{HashMap, hash_map::Entry};
+    use std::io::{BufReader, BufWriter, Write};
+
+    enum Part {
+        Write(std::rc::Rc<Vec<u8>>),
+        Remove,
+        Copy(usize),
     }
-    let mut pending_writes: std::collections::HashMap<String, Vec<u8>> =
-        std::collections::HashMap::with_capacity(staged_names.len());
-    for name in staged_names {
-        if let Some(Some(body)) = crate::patch::staged_at(path, &name) {
-            pending_writes.insert(name, body);
+
+    let taken = crate::patch::take_stage_for_commit(path, raw_source.is_some());
+    let mut pending: HashMap<String, Part> =
+        HashMap::with_capacity(taken.writes.len() + taken.deletes.len() + taken.raw_copies.len());
+    for (name, body) in taken.writes {
+        pending.insert(name, Part::Write(body));
+    }
+    for name in taken.deletes {
+        pending.insert(name, Part::Remove);
+    }
+    let mut source_zip = None;
+    if let Some(src) = raw_source
+        && !taken.raw_copies.is_empty()
+    {
+        let zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, std::fs::File::open(src)?))?;
+        for (from, to) in taken.raw_copies.into_iter().rev() {
+            if let Entry::Vacant(dest) = pending.entry(to) {
+                let index = zip
+                    .index_for_name(&from)
+                    .with_context(|| format!("源包里没有 {from}"))?;
+                dest.insert(Part::Copy(index));
+            }
         }
+        source_zip = Some(zip);
     }
-    let count = pending_writes.len() + staged_deleted.len();
-    crate::patch::clear_stage();
+    let count = pending.len();
     if count == 0 {
         return Ok(0);
     }
 
-    use std::io::{BufReader, BufWriter, Write};
+    let input_path = taken.read_base.as_deref().unwrap_or(path);
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(
         64 * 1024,
-        std::fs::File::open(path)?,
+        std::fs::File::open(input_path)?,
     ))?;
     let parent = path
         .parent()
@@ -8298,67 +8736,129 @@ fn commit_stage_fast(
         .unwrap_or(Path::new("."));
     let (file, temp) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
     let mut out = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .compression_level(Some(2));
 
     let write_part = |out: &mut zip::ZipWriter<BufWriter<std::fs::File>>,
+                      source_zip: &mut Option<zip::ZipArchive<BufReader<std::fs::File>>>,
                       name: String,
-                      body: Vec<u8>,
+                      part: Part,
                       trusted_parts: &mut std::collections::HashMap<String, (u32, u64)>,
                       updated_clean_shells: &mut std::collections::HashMap<
         u64,
         ((u32, u64), std::sync::Arc<str>),
     >|
      -> Result<()> {
-        if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
-            let sig_opt =
-                fresh::write_parallel_deflate_slice(out, &name, 2, Some("worksheet"), &body)?;
-            if let Some(sh) = wb
-                .sheets
-                .iter()
-                .find(|s| s.source_part.as_deref() == Some(name.as_str()))
-            {
-                if let (Some(sig), Some(shell)) =
-                    (sig_opt, delta::extract_clean_shell_from_bytes(&body))
-                {
-                    updated_clean_shells.insert(sh.identity, (sig, shell));
+        match part {
+            Part::Remove => {
+                trusted_parts.remove(&name);
+            }
+            Part::Copy(index) => {
+                let src = source_zip.as_mut().context("缺少原样搬运的基准包")?;
+                let raw = src.by_index_raw(index)?;
+                if !wb.load_incomplete && (raw.size() == 0 || raw.compressed_size() > 0) {
+                    trusted_parts.insert(name.clone(), (raw.crc32(), raw.size()));
                 } else {
-                    updated_clean_shells.remove(&sh.identity);
+                    trusted_parts.remove(&name);
+                }
+                out.raw_copy_file_rename(raw, name)?;
+            }
+            Part::Write(body) => {
+                if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
+                    let sig_opt = fresh::write_parallel_deflate_slice(
+                        out,
+                        &name,
+                        2,
+                        Some("worksheet"),
+                        &body,
+                    )?;
+                    if let Some(sh) = wb
+                        .sheets
+                        .iter()
+                        .find(|s| s.source_part.as_deref() == Some(name.as_str()))
+                    {
+                        if let (Some(sig), Some(shell)) =
+                            (sig_opt, delta::extract_clean_shell_from_bytes(&body))
+                        {
+                            updated_clean_shells.insert(sh.identity, (sig, shell));
+                        } else {
+                            updated_clean_shells.remove(&sh.identity);
+                        }
+                    }
+                    if let Some(sig) = sig_opt
+                        && !wb.load_incomplete
+                    {
+                        trusted_parts.insert(name, sig);
+                    } else {
+                        trusted_parts.remove(&name);
+                    }
+                } else if crate::patch::is_precompressed_part(&name) {
+                    let opts = crate::patch::zip_options_for_part(&name, Some(2));
+                    let mut crc = flate2::Crc::new();
+                    crc.update(&body);
+                    let sig = (crc.sum(), body.len() as u64);
+                    out.start_file(&name, opts)?;
+                    out.write_all(&body)?;
+                    if !wb.load_incomplete {
+                        trusted_parts.insert(name, sig);
+                    } else {
+                        trusted_parts.remove(&name);
+                    }
+                } else {
+                    let opts = crate::patch::zip_options_for_part(&name, Some(2));
+                    out.start_file(&name, opts)?;
+                    out.write_all(&body)?;
+                    trusted_parts.remove(&name);
                 }
             }
-            if let Some(sig) = sig_opt
-                && !wb.load_incomplete
-            {
-                trusted_parts.insert(name, sig);
-            }
-        } else {
-            out.start_file(name, opts)?;
-            out.write_all(&body)?;
         }
         Ok(())
     };
 
     for i in 0..zip.len() {
         let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
-        if staged_deleted.contains(&name) {
-            continue;
-        }
-        if let Some(body) = pending_writes.remove(&name) {
-            write_part(&mut out, name, body, trusted_parts, updated_clean_shells)?;
+        if let Some(part) = pending.remove(&name) {
+            write_part(
+                &mut out,
+                &mut source_zip,
+                name,
+                part,
+                trusted_parts,
+                updated_clean_shells,
+            )?;
         } else {
-            out.raw_copy_file(zip.by_index_raw(i)?)?;
+            let raw = zip.by_index_raw(i)?;
+            if let Some(excluded) = trust_baseline_excluding
+                && !wb.load_incomplete
+                && !excluded.contains(&name)
+                && (raw.size() == 0 || raw.compressed_size() > 0)
+            {
+                trusted_parts
+                    .entry(name)
+                    .or_insert((raw.crc32(), raw.size()));
+            }
+            out.raw_copy_file(raw)?;
         }
     }
-    let mut extra_keys: Vec<String> = pending_writes.keys().cloned().collect();
+    let mut extra_keys: Vec<String> = pending.keys().cloned().collect();
     extra_keys.sort_unstable();
     for name in extra_keys {
-        if let Some(body) = pending_writes.remove(&name) {
-            write_part(&mut out, name, body, trusted_parts, updated_clean_shells)?;
+        if let Some(part) = pending.remove(&name) {
+            write_part(
+                &mut out,
+                &mut source_zip,
+                name,
+                part,
+                trusted_parts,
+                updated_clean_shells,
+            )?;
         }
     }
     out.finish()?.flush()?;
     drop(zip);
+    drop(source_zip);
+    #[cfg(unix)]
+    if path.exists() {
+        std::fs::set_permissions(&temp, std::fs::metadata(path)?.permissions())?;
+    }
     temp.persist(path)?;
     Ok(count)
 }
@@ -12931,6 +13431,417 @@ mod tests {
         assert_eq!(wb.sheets[0].value(0, 1).display(), "Val");
         assert_eq!(wb.sheets[0].value(1, 0), Value::Number(1.0));
         assert_eq!(wb.sheets[0].value(1, 1), Value::Number(2.0));
+    }
+
+    #[test]
+    fn media_parts_use_stored_compression_across_pic_write_cell_images_and_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media-stored-roundtrip.xlsx");
+
+        let png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        // Minimal JPEG header bytes (with SOF0 2x2) + payload
+        let jpg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x02, 0x00, 0x02, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("Media".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            1,
+            0,
+            Cell {
+                value: Value::Text("".into()),
+                formula: Some("=DISPIMG(\"ID_CELL_PNG\",1)".into()),
+            },
+        );
+        wb.sheets[0].set(
+            2,
+            0,
+            Cell {
+                value: Value::Text("".into()),
+                formula: Some("=DISPIMG(\"ID_CELL_JPG\",1)".into()),
+            },
+        );
+        wb.cell_images.insert(
+            "ID_CELL_PNG".into(),
+            crate::cell_images::CellImage {
+                data: std::sync::Arc::new(png.clone()),
+                ext: "png".into(),
+                alt: "cell png".into(),
+                width: 16,
+                height: 16,
+            },
+        );
+        wb.cell_images.insert(
+            "ID_CELL_JPG".into(),
+            crate::cell_images::CellImage {
+                data: std::sync::Arc::new(jpg.clone()),
+                ext: "jpg".into(),
+                alt: "cell jpg".into(),
+                width: 24,
+                height: 24,
+            },
+        );
+        wb.sheets[0].textboxes.push(crate::textbox::TextBox {
+            from: (0, 3, 0, 0),
+            to: (2, 5, 0, 0),
+            text: "Keep me alongside picture".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].textboxes_dirty = true;
+        wb.sheets[0].pictures.push(crate::pic::Picture {
+            rect: (4, 1, 7, 3),
+            off: [0; 4],
+            part: crate::pic_write::memory_part(&png, "png"),
+            data: Some(std::sync::Arc::new(png.clone())),
+            ext: "png".into(),
+            name: "FloatingPng".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        wb.sheets[0].pictures_dirty = true;
+
+        save_atomic(&path, &wb).unwrap();
+
+        // Also test standalone `pic_write::insert_picture` with JPEG
+        let standalone = dir.path().join("standalone-insert-pic.xlsx");
+        save_atomic(&standalone, &Workbook::new_blank()).unwrap();
+        crate::pic_write::insert_picture(&standalone, "Sheet1", &jpg, "jpeg", 1, 1).unwrap();
+        verify_saved_package(&standalone).unwrap();
+        {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(&standalone).unwrap()).unwrap();
+            let mut found_jpg = false;
+            for i in 0..z.len() {
+                let e = z.by_index(i).unwrap();
+                if e.name().starts_with("xl/media/") && e.name().ends_with(".jpeg") {
+                    assert_eq!(
+                        e.compression(),
+                        zip::CompressionMethod::Stored,
+                        "insert_picture jpeg must be Stored"
+                    );
+                    found_jpg = true;
+                }
+            }
+            assert!(found_jpg, "expected inserted jpeg in standalone package");
+        }
+
+        // Verify compression methods in combined workbook package
+        {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            let mut media_count = 0usize;
+            for i in 0..z.len() {
+                let e = z.by_index(i).unwrap();
+                let name = e.name().to_owned();
+                if name.starts_with("xl/media/") {
+                    assert_eq!(
+                        e.compression(),
+                        zip::CompressionMethod::Stored,
+                        "media part {name} must use CompressionMethod::Stored"
+                    );
+                    media_count += 1;
+                } else if matches!(
+                    name.as_str(),
+                    "xl/workbook.xml"
+                        | "xl/worksheets/sheet1.xml"
+                        | "xl/drawings/drawing1.xml"
+                        | "xl/cellimages.xml"
+                ) {
+                    assert_eq!(
+                        e.compression(),
+                        zip::CompressionMethod::Deflated,
+                        "XML part {name} must remain Deflated"
+                    );
+                }
+            }
+            assert!(
+                media_count >= 3,
+                "expected floating PNG + 2 DISPIMG media parts, got {media_count}"
+            );
+        }
+
+        // Reload and verify lossless roundtrip of textbox + floating picture + cell images
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(!diag.has_fatal(), "{:?}", diag.problems);
+        assert_eq!(loaded.sheets[0].textboxes.len(), 1);
+        assert_eq!(loaded.sheets[0].textboxes[0].text, "Keep me alongside picture");
+        assert_eq!(loaded.sheets[0].pictures.len(), 1);
+        assert_eq!(loaded.sheets[0].pictures[0].rect, (4, 1, 7, 3));
+        assert_eq!(loaded.cell_images["ID_CELL_PNG"].data.as_slice(), png.as_slice());
+        assert_eq!(loaded.cell_images["ID_CELL_JPG"].data.as_slice(), jpg.as_slice());
+
+        // Move floating picture + add a second floating JPEG + retire one cell image in a single save
+        loaded.sheets[0].pictures[0].rect = (5, 2, 8, 4);
+        loaded.sheets[0].pictures.push(crate::pic::Picture {
+            rect: (10, 1, 12, 3),
+            off: [0; 4],
+            part: crate::pic_write::memory_part(&jpg, "jpeg"),
+            data: Some(std::sync::Arc::new(jpg.clone())),
+            ext: "jpeg".into(),
+            name: "FloatingJpg".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        loaded.sheets[0].pictures_dirty = true;
+        loaded.cell_images.remove("ID_CELL_JPG");
+        loaded.retired_cell_images.insert("ID_CELL_JPG".into());
+        loaded.sheets[0].remove(2, 0);
+
+        let receipt = save_atomic_with_receipt(&path, &loaded).unwrap();
+        receipt.adopt_document(&mut loaded, &path, true);
+        verify_saved_package(&path).unwrap();
+
+        let (reloaded, diag2) = load_diag(&path).unwrap();
+        assert!(!diag2.has_fatal(), "{:?}", diag2.problems);
+        assert_eq!(reloaded.sheets[0].textboxes.len(), 1);
+        assert_eq!(reloaded.sheets[0].pictures.len(), 2);
+        assert_eq!(reloaded.sheets[0].pictures[0].rect, (5, 2, 8, 4));
+        assert_eq!(reloaded.sheets[0].pictures[1].rect, (10, 1, 12, 3));
+        assert!(reloaded.cell_images.contains_key("ID_CELL_PNG"));
+        assert!(!reloaded.cell_images.contains_key("ID_CELL_JPG"));
+
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        for i in 0..z.len() {
+            let e = z.by_index(i).unwrap();
+            if e.name().starts_with("xl/media/") {
+                assert_eq!(
+                    e.compression(),
+                    zip::CompressionMethod::Stored,
+                    "re-saved media part {} must remain Stored",
+                    e.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_media_and_view_save_preserves_trusted_parts_and_still_catches_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bypass-trusted-media.xlsx");
+
+        // Build 6 distinct ~800 KiB PNG-headed blobs (~4.8 MiB total) so both
+        // `trusted_parts` bypass preservation AND parallel untrusted verification (>=4 entries, >=4 MiB) run.
+        let make_blob = |seed: u8, len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            out.extend_from_slice(&[
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49,
+                0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04,
+            ]);
+            let mut state = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+            while out.len() < len {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                out.push((state >> 32) as u8);
+            }
+            out
+        };
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        let mut expected_media_parts = Vec::new();
+        for idx in 0..6u8 {
+            let bytes = make_blob(idx + 1, 800 * 1024);
+            let part = crate::pic_write::memory_part(&bytes, "png");
+            expected_media_parts.push(part.clone());
+            wb.sheets[0].pictures.push(crate::pic::Picture {
+                rect: (idx as u32 * 2, 1, idx as u32 * 2 + 1, 2),
+                off: [0; 4],
+                part,
+                data: Some(std::sync::Arc::new(bytes)),
+                ext: "png".into(),
+                name: format!("Blob{idx}"),
+                rot_deg: 0.0,
+                crop: [0.0; 4],
+            });
+        }
+        wb.sheets[0].pictures_dirty = true;
+        save_atomic(&path, &wb).unwrap();
+
+        let (mut loaded, diag) = load_diag(&path).unwrap();
+        assert!(!diag.has_fatal(), "{:?}", diag.problems);
+        assert_eq!(loaded.sheets[0].pictures.len(), 6);
+        assert!(loaded.package_revision.template(None).is_some());
+
+        // Scenario 1: `can_bypass && !patched` view-only edit (deferred virtual-base Stage 3)
+        loaded.sheets[0].zoom_scale = 125;
+        loaded.sheets[0].view_dirty = true;
+        let view_out = dir.path().join("view-only-out.xlsx");
+        let mut cow_view = std::borrow::Cow::Borrowed(&loaded);
+        let write_view = save_plain_base(&view_out, &mut cow_view, None).unwrap();
+        assert!(!write_view.used_delta, "view-only edit should bypass cell delta");
+        for part in &expected_media_parts {
+            assert!(
+                write_view.trusted_parts.contains_key(part),
+                "view-only bypass must preserve trusted_parts for {part}"
+            );
+        }
+        assert!(
+            write_view.trusted_parts.contains_key("xl/worksheets/sheet1.xml"),
+            "view-only Stage 3 worksheet commit must record verified worksheet sig"
+        );
+        verify_saved_package_against(&view_out, Some(&write_view.trusted_parts), None).unwrap();
+
+        // Scenario 2: `can_bypass && !patched` picture move + new PNG insert (single-pass virtual base)
+        loaded.sheets[0].view_dirty = false;
+        loaded.sheets[0].pictures[0].rect = (20, 2, 22, 4);
+        let extra_png = make_blob(99, 64 * 1024);
+        let extra_part = crate::pic_write::memory_part(&extra_png, "png");
+        loaded.sheets[0].pictures.push(crate::pic::Picture {
+            rect: (24, 1, 26, 3),
+            off: [0; 4],
+            part: extra_part.clone(),
+            data: Some(std::sync::Arc::new(extra_png)),
+            ext: "png".into(),
+            name: "ExtraPng".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        loaded.sheets[0].pictures_dirty = true;
+        let pic_out = dir.path().join("pic-only-out.xlsx");
+        let mut cow_pic = std::borrow::Cow::Borrowed(&loaded);
+        let write_pic = save_plain_base(&pic_out, &mut cow_pic, None).unwrap();
+        assert!(!write_pic.used_delta);
+        for part in &expected_media_parts {
+            assert!(
+                write_pic.trusted_parts.contains_key(part),
+                "picture-only bypass must preserve raw-copied media trust for {part}"
+            );
+        }
+        assert!(
+            write_pic.trusted_parts.contains_key(&extra_part),
+            "newly written Stored PNG {extra_part} must be recorded in trusted_parts"
+        );
+        assert!(
+            !write_pic.trusted_parts.contains_key("xl/drawings/drawing1.xml"),
+            "overwritten drawing XML must remain untrusted so verify_saved_zip_reader verifies it"
+        );
+        verify_saved_package_against(&pic_out, Some(&write_pic.trusted_parts), None).unwrap();
+        // Also exercise parallel untrusted `verify_saved_package` (>=4 entries, >=4 MiB)
+        verify_saved_package(&pic_out).unwrap();
+
+        // Scenario 3: Sheet rename bypass (`PreparedBase::try_move_into`) preserves all 7 pictures
+        let receipt = save_atomic_with_receipt(&path, &loaded).unwrap();
+        receipt.adopt_document(&mut loaded, &path, true);
+        loaded.sheets[0].name = "Photos".into();
+        let receipt2 = save_atomic_with_receipt(&path, &loaded).unwrap();
+        receipt2.adopt_document(&mut loaded, &path, true);
+        let (renamed, diag_ren) = load_diag(&path).unwrap();
+        assert!(!diag_ren.has_fatal(), "{:?}", diag_ren.problems);
+        assert_eq!(renamed.sheets[0].name, "Photos");
+        assert_eq!(renamed.sheets[0].pictures.len(), 7);
+        assert_eq!(renamed.sheets[0].pictures[0].rect, (20, 2, 22, 4));
+
+        // Scenario 4: Flip a byte inside a Stored PNG payload -> parallel untrusted verify MUST fail!
+        let corrupt = dir.path().join("corrupted-stored-png.xlsx");
+        std::fs::copy(&pic_out, &corrupt).unwrap();
+        let (data_start, data_len) = {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(&corrupt).unwrap()).unwrap();
+            let raw = z.by_name(&extra_part).unwrap();
+            assert_eq!(raw.compression(), zip::CompressionMethod::Stored);
+            (raw.data_start().unwrap(), raw.size())
+        };
+        assert!(data_len > 128);
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&corrupt).unwrap();
+            f.seek(SeekFrom::Start(data_start + 64)).unwrap();
+            let mut byte = [0u8; 1];
+            f.read_exact(&mut byte).unwrap();
+            byte[0] ^= 0xFF;
+            f.seek(SeekFrom::Start(data_start + 64)).unwrap();
+            f.write_all(&byte).unwrap();
+        }
+        let err = verify_saved_package(&corrupt).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&extra_part),
+            "parallel verify_saved_package must reject corrupted Stored media part {extra_part}, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn large_same_vol_retain_pipeline_isolates_baseline_and_detects_external_edits() {
+        use sha2::{Digest, Sha256};
+
+        struct LimitGuard;
+        impl Drop for LimitGuard {
+            fn drop(&mut self) {
+                TEST_ASYNC_MAX_BYTES.with(|c| c.set(None));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-same-vol.xlsx");
+
+        // Force `same_vol && staged.len() > async_max_bytes` branch (`retain_and_sync_large_same_vol`)
+        TEST_ASYNC_MAX_BYTES.with(|c| c.set(Some(1024)));
+        let _guard = LimitGuard;
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("v1".into()), formula: None });
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(
+            std::fs::metadata(&path).unwrap().len() > 1024,
+            "fixture must exceed overridden threshold to hit large same_vol retain path"
+        );
+        r1.adopt_document(&mut wb, &path, true);
+
+        let rev = wb
+            .package_revision
+            .snapshot(Some(&path))
+            .expect("large same_vol save must populate package_revision");
+        let saved_bytes = std::fs::read(&path).unwrap();
+        let expected_digest: [u8; 32] = Sha256::digest(&saved_bytes).into();
+        assert_eq!(rev.wait_digest(), Some(expected_digest));
+        let retained_path = rev.preserved.ready_path().expect("retained base must be ready");
+        assert_ne!(retained_path, path, "retained base must be isolated in private temp dir");
+        assert_eq!(std::fs::read(&retained_path).unwrap(), saved_bytes);
+
+        // Externally modify public file: retained baseline must stay untouched and next save MUST fail closed.
+        let external_bytes = b"external-process-overwrote-file".to_vec();
+        std::fs::write(&path, &external_bytes).unwrap();
+        assert_eq!(
+            std::fs::read(&retained_path).unwrap(),
+            saved_bytes,
+            "external overwrite must never mutate retained private base"
+        );
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("v2".into()), formula: None });
+        let conflict = save_atomic_with_receipt(&path, &wb).unwrap_err();
+        assert!(
+            format!("{conflict:#}").contains("其他进程"),
+            "external modification must be rejected by replace_verified, got: {conflict:#}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            external_bytes,
+            "rejected save must not overwrite external file"
+        );
+
+        // Also directly exercise the >= 16 MiB multi-threaded 3x1 MiB pipelined copy + SHA-256 helper.
+        let big_src = dir.path().join("pipe-src.bin");
+        let big_dst = dir.path().join("pipe-dst.bin");
+        let mut big_payload = vec![0u8; 17 * 1024 * 1024 + 321];
+        for (i, chunk) in big_payload.chunks_mut(8).enumerate() {
+            let v = (i as u64).wrapping_mul(0x517C_C1B7_2722_0A95).to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&v[..n]);
+        }
+        std::fs::write(&big_src, &big_payload).unwrap();
+        let want_hash: [u8; 32] = Sha256::digest(&big_payload).into();
+        let got_hash = retain_and_sync_large_same_vol(&big_src, &big_dst).unwrap();
+        assert_eq!(got_hash, want_hash);
+        assert_eq!(std::fs::read(&big_dst).unwrap(), big_payload);
     }
 }
 

@@ -4974,12 +4974,7 @@ where
             continue;
         }
         if let Some(data) = parts.remove(&part) {
-            out.start_file(
-                &part,
-                SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated)
-                    .compression_level(Some(2)),
-            )?;
+            out.start_file(&part, crate::patch::zip_options_for_part(&part, Some(2)))?;
             out.write_all(&data)?;
         } else if let Some(pp) = parallel_sheets.remove(&part) {
             match pp {
@@ -5165,12 +5160,7 @@ where
         keys.sort_unstable();
         for name in keys {
             if let Some(bytes) = extra_new_parts.remove(&name) {
-                out.start_file(
-                    &name,
-                    SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated)
-                        .compression_level(Some(2)),
-                )?;
+                out.start_file(&name, crate::patch::zip_options_for_part(&name, Some(2)))?;
                 out.write_all(&bytes)?;
             }
         }
@@ -5189,12 +5179,7 @@ where
         keys.sort_unstable();
         for name in keys {
             if let Some(bytes) = audit_new_parts.remove(&name) {
-                out.start_file(
-                    &name,
-                    SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated)
-                        .compression_level(Some(2)),
-                )?;
+                out.start_file(&name, crate::patch::zip_options_for_part(&name, Some(2)))?;
                 out.write_all(&bytes)?;
             }
         }

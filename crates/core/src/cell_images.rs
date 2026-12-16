@@ -268,13 +268,36 @@ pub(crate) fn undo_image_additions(book: &mut Workbook, introduced: impl Iterato
 /// Save the workbook's gallery, including assets added through the core API
 /// before a formula selects them. Undo transfers private bytes to the receipt.
 pub(crate) fn write_workbook(path: &Path, book: &Workbook) -> Result<()> {
+    if book.cell_images.is_empty() && book.retired_cell_images.is_empty() {
+        return Ok(());
+    }
     if book.retired_cell_images.is_empty() {
         return write(path, &book.cell_images);
     }
+    // 已有活动暂存时直接复用（并入同一遍 ZIP 落盘）；否则开启局部暂存，
+    // 将 write + prune_retired 的写入与删条目合并为单遍 ZIP 重写。
+    let started_local_stage = !crate::patch::stage_active_for(path);
+    struct LocalStageGuard(bool);
+    impl Drop for LocalStageGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::patch::clear_stage();
+            }
+        }
+    }
+    if started_local_stage {
+        crate::patch::begin_stage_for(path);
+    }
+    let mut guard = LocalStageGuard(started_local_stage);
     let mut assets = book.cell_images.clone();
     assets.retain(|id, _| !book.retired_cell_images.contains(id));
     write(path, &assets)?;
-    prune_retired(path, &book.retired_cell_images, &assets)
+    prune_retired(path, &book.retired_cell_images, &assets)?;
+    if started_local_stage {
+        crate::patch::commit_stage(path)?;
+        guard.0 = false;
+    }
+    Ok(())
 }
 
 fn without_nodes(xml: &str, nodes: Vec<std::ops::Range<usize>>) -> String {
@@ -285,11 +308,19 @@ fn without_nodes(xml: &str, nodes: Vec<std::ops::Range<usize>>) -> String {
     result
 }
 
-fn output_xml<R: Read + Seek>(
+fn read_part_xml(
     path: &Path,
-    zip: &mut zip::ZipArchive<R>,
+    zip: Option<&mut zip::ZipArchive<std::io::BufReader<std::fs::File>>>,
     name: &str,
 ) -> Result<Option<String>> {
+    if crate::patch::stage_active_for(path) {
+        return crate::patch::stage_read_part(path, name)
+            .map(|bytes| {
+                ensure!(bytes.len() as u64 <= SIZE_LIMIT, "图片部件过大");
+                Ok(String::from_utf8(bytes)?)
+            })
+            .transpose();
+    }
     if let Some(staged) = crate::patch::staged_at(path, name) {
         return staged
             .map(|bytes| {
@@ -298,7 +329,10 @@ fn output_xml<R: Read + Seek>(
             })
             .transpose();
     }
-    xml(zip, name)
+    match zip {
+        Some(z) => xml(z, name),
+        None => Ok(None),
+    }
 }
 
 /// Remove a previously saved insertion only after its owning undo has removed it.
@@ -308,8 +342,16 @@ fn prune_retired(
     retired: &std::collections::BTreeSet<String>,
     active: &Assets,
 ) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let Some(index) = output_xml(path, &mut zip, PART)? else {
+    let staged = crate::patch::stage_active_for(path);
+    let mut disk_zip = if staged {
+        None
+    } else {
+        Some(zip::ZipArchive::new(std::io::BufReader::with_capacity(
+            64 * 1024,
+            std::fs::File::open(path)?,
+        ))?)
+    };
+    let Some(index) = read_part_xml(path, disk_zip.as_mut(), PART)? else {
         return Ok(());
     };
     let doc = roxmltree::Document::parse(&index)?;
@@ -340,7 +382,7 @@ fn prune_retired(
             links.remove(link);
         }
     }
-    let relations = output_xml(path, &mut zip, RELS)?.context("缺少工作簿图片关系")?;
+    let relations = read_part_xml(path, disk_zip.as_mut(), RELS)?.context("缺少工作簿图片关系")?;
     let mut removed = Vec::new();
     let mut media = HashSet::new();
     for rel in roxmltree::Document::parse(&relations)?
@@ -358,10 +400,17 @@ fn prune_retired(
         }
     }
     let relations = without_nodes(&relations, removed);
-    let relation_parts: Vec<_> = crate::fixups::entries_of(path)
-        .into_iter()
-        .filter(|s| s.ends_with(".rels"))
-        .collect();
+    let relation_parts: Vec<_> = if staged {
+        crate::patch::stage_entries(path)
+            .into_iter()
+            .filter(|s| s.ends_with(".rels"))
+            .collect()
+    } else {
+        crate::fixups::entries_of(path)
+            .into_iter()
+            .filter(|s| s.ends_with(".rels"))
+            .collect()
+    };
     for part in relation_parts {
         if media.is_empty() {
             break;
@@ -369,7 +418,7 @@ fn prune_retired(
         let text = if part == RELS {
             relations.clone()
         } else {
-            output_xml(path, &mut zip, &part)?.unwrap_or_default()
+            read_part_xml(path, disk_zip.as_mut(), &part)?.unwrap_or_default()
         };
         for n in roxmltree::Document::parse(&text)?.descendants() {
             if let Some(target) = n.attribute("Target") {
@@ -377,7 +426,7 @@ fn prune_retired(
             }
         }
     }
-    drop(zip);
+    drop(disk_zip);
     crate::patch::append_entries(
         path,
         &[
@@ -393,8 +442,16 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
     if assets.is_empty() {
         return Ok(());
     }
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let index = output_xml(path,&mut zip, PART)?
+    let staged = crate::patch::stage_active_for(path);
+    let mut disk_zip = if staged {
+        None
+    } else {
+        Some(zip::ZipArchive::new(std::io::BufReader::with_capacity(
+            64 * 1024,
+            std::fs::File::open(path)?,
+        ))?)
+    };
+    let index = read_part_xml(path, disk_zip.as_mut(), PART)?
         .unwrap_or_else(|| format!(r#"<etc:cellImages xmlns:etc="{WPS}"></etc:cellImages>"#));
     let doc = roxmltree::Document::parse(&index)?;
     let ids: HashSet<_> = doc
@@ -409,11 +466,20 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
         return Ok(());
     }
     let mut pictures = index.clone();
-    let mut rels=output_xml(path,&mut zip,RELS)?.unwrap_or_else(||r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.into());
-    let mut types = output_xml(path,&mut zip, "[Content_Types].xml")?.context("缺少内容类型")?;
-    let mut wb_rels = output_xml(path,&mut zip, "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
+    let mut rels = read_part_xml(path, disk_zip.as_mut(), RELS)?.unwrap_or_else(|| {
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.into()
+    });
+    let mut types = read_part_xml(path, disk_zip.as_mut(), "[Content_Types].xml")?.context("缺少内容类型")?;
+    let mut wb_rels = read_part_xml(path, disk_zip.as_mut(), "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
     let mut entries = vec![];
-    let mut media_names: HashSet<String> = zip.file_names().map(str::to_owned).collect();
+    let mut media_names: HashSet<String> = if staged {
+        crate::patch::stage_entries(path).into_iter().collect()
+    } else {
+        disk_zip
+            .as_ref()
+            .map(|z| z.file_names().map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
     let mut number = 1usize;
     let mut drawing_id = doc
         .descendants()
@@ -508,7 +574,7 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
             ),
         )?;
     }
-    drop(zip);
+    drop(disk_zip);
     entries.extend([
         (PART.into(), pictures.into_bytes()),
         (RELS.into(), rels.into_bytes()),
