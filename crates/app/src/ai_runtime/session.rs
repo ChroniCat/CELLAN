@@ -567,6 +567,8 @@ struct SessionWorker {
     meta_recorded: bool,
     catalog_advertised_for: Option<Vec<String>>,
     sandbox_caps_advertised: bool,
+    last_advertised_mounts: Option<Vec<(String, bool)>>,
+    last_advertised_output_dir: Option<bool>,
 }
 
 impl SessionWorker {
@@ -595,6 +597,8 @@ impl SessionWorker {
             meta_recorded: false,
             catalog_advertised_for: None,
             sandbox_caps_advertised: false,
+            last_advertised_mounts: None,
+            last_advertised_output_dir: None,
         }
     }
 
@@ -935,23 +939,42 @@ impl SessionWorker {
             }
             self.sandbox_caps_advertised = true;
         }
-        if !active_mounts.is_empty() {
-            let mount_list: Vec<String> = active_mounts
-                .iter()
-                .map(|m| {
-                    if m.is_dir {
-                        format!("{}(目录,只读)", m.virtual_path)
-                    } else {
-                        format!("{}(文件,只读)", m.virtual_path)
-                    }
-                })
-                .collect();
-            env_notes.push(format!("[已授权只读挂载] {}", mount_list.join(", ")));
+        let current_mounts_sig: Vec<(String, bool)> = active_mounts
+            .iter()
+            .map(|m| (m.virtual_path.clone(), m.is_dir))
+            .collect();
+        if self.last_advertised_mounts.as_ref() != Some(&current_mounts_sig) {
+            if !active_mounts.is_empty() {
+                let mount_list: Vec<String> = active_mounts
+                    .iter()
+                    .map(|m| {
+                        if m.is_dir {
+                            format!("{}(目录,只读)", m.virtual_path)
+                        } else {
+                            format!("{}(文件,只读)", m.virtual_path)
+                        }
+                    })
+                    .collect();
+                env_notes.push(format!("[已授权只读挂载] {}", mount_list.join(", ")));
+            } else if self
+                .last_advertised_mounts
+                .as_ref()
+                .is_some_and(|prev| !prev.is_empty())
+            {
+                env_notes.push("[已授权只读挂载] 已清空".to_owned());
+            }
+            self.last_advertised_mounts = Some(current_mounts_sig);
         }
-        if active_output_dir.is_some() {
-            env_notes.push(
-                "[已授权导出目录 /output] 仅新建写入（不可覆盖已有文件）".to_owned(),
-            );
+        let has_output_dir = active_output_dir.is_some();
+        if self.last_advertised_output_dir != Some(has_output_dir) {
+            if has_output_dir {
+                env_notes.push(
+                    "[已授权导出目录 /output] 仅新建写入（不可覆盖已有文件）".to_owned(),
+                );
+            } else if self.last_advertised_output_dir == Some(true) {
+                env_notes.push("[已授权导出目录 /output] 已取消授权".to_owned());
+            }
+            self.last_advertised_output_dir = Some(has_output_dir);
         }
         self.maybe_append_env_delta(turn_id, &context_mgr, &env_notes);
 

@@ -1286,7 +1286,7 @@ fn settle_room_receipt(
 }
 
 fn receipt_to_tool_result(receipt: PatchCommitReceipt) -> ToolExecutionResult {
-    let output = json!({
+    let mut output = json!({
         "ok": true,
         "summary": receipt.summary,
         "mutated_workbook": receipt.mutated_workbook,
@@ -1298,6 +1298,18 @@ fn receipt_to_tool_result(receipt: PatchCommitReceipt) -> ToolExecutionResult {
         "undo_ids": receipt.undo_ids,
         "details": receipt.details,
     });
+    // Lift structured detail fields (e.g. `samples`, `written`, `errors`) to top level
+    // without overwriting envelope keys so models and tests can read them directly.
+    if let (Some(out_map), Some(detail_map)) = (
+        output.as_object_mut(),
+        receipt.details.as_object(),
+    ) {
+        for (k, v) in detail_map {
+            if !out_map.contains_key(k) {
+                out_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
     ToolExecutionResult {
         ok: true,
         output,

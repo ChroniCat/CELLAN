@@ -1076,9 +1076,15 @@ impl ContextManager {
         }
     }
 
-    /// Builds a compact environment delta item when the workbook environment
-    /// changed relative to `previous` or when `extra_notes` are non-empty.
-    /// Returns `None` if nothing changed, avoiding noisy duplicate context items.
+    /// Builds a compact environment delta item ONLY when semantic workbook
+    /// environment state changed relative to `previous` (`doc_uid`, active sheet,
+    /// selection, sheet names/identities/hidden/protected flags, collaboration
+    /// status, `has_private_parts`) or when `extra_notes` are non-empty.
+    ///
+    /// Pure cell-edit revision ticks (`revision_gen`, `wb_epoch`, `cell_rev`,
+    /// `coord_rev`, `used_bounds`) do NOT emit trailing `EnvironmentContext`
+    /// items so prompt-cache prefixes stay clean and Chat Completions tool
+    /// rounds end cleanly on the `tool` observation.
     #[must_use]
     pub fn build_environment_delta_item(
         &self,
@@ -1088,14 +1094,16 @@ impl ContextManager {
         current: &WorkbookEnvSnapshot,
         extra_notes: &[String],
     ) -> Option<AgentItem> {
-        let has_notes = extra_notes.iter().any(|n| !n.trim().is_empty());
         let Some(prev) = previous else {
             return Some(self.build_environment_item(item_id, turn_id, current, extra_notes));
         };
-        if prev == current && !has_notes {
-            return None;
-        }
         let mut delta_lines = Vec::new();
+        if prev.revision.doc_uid != current.revision.doc_uid {
+            delta_lines.push(format!(
+                "工作簿切换: doc_uid {} -> {}",
+                prev.revision.doc_uid, current.revision.doc_uid
+            ));
+        }
         if prev.active_sheet_name != current.active_sheet_name
             || prev.active_sheet_identity != current.active_sheet_identity
         {
@@ -1111,18 +1119,17 @@ impl ContextManager {
                 prev.selection_a1, current.selection_a1
             ));
         }
-        if prev.revision != current.revision {
-            delta_lines.push(format!(
-                "工作簿版本更新: ({},{},{}) -> ({},{},{})",
-                prev.revision.doc_uid,
-                prev.revision.revision_gen,
-                prev.revision.wb_epoch,
-                current.revision.doc_uid,
-                current.revision.revision_gen,
-                current.revision.wb_epoch
-            ));
-        }
-        if prev.sheet_metas != current.sheet_metas {
+        let prev_sheets_semantic: Vec<(u64, &str, bool, bool)> = prev
+            .sheet_metas
+            .iter()
+            .map(|m| (m.identity, m.name.as_str(), m.hidden, m.protected))
+            .collect();
+        let curr_sheets_semantic: Vec<(u64, &str, bool, bool)> = current
+            .sheet_metas
+            .iter()
+            .map(|m| (m.identity, m.name.as_str(), m.hidden, m.protected))
+            .collect();
+        if prev_sheets_semantic != curr_sheets_semantic {
             let names: Vec<&str> = current
                 .sheet_metas
                 .iter()
@@ -1141,6 +1148,12 @@ impl ContextManager {
             delta_lines.push(format!(
                 "协作状态变更: in_room={} lost={}",
                 current.in_collab_room, current.collab_room_lost
+            ));
+        }
+        if prev.has_private_parts != current.has_private_parts {
+            delta_lines.push(format!(
+                "原生扩展部件状态变更: has_private_parts={}",
+                current.has_private_parts
             ));
         }
         for note in extra_notes {
@@ -2309,5 +2322,39 @@ mod tests {
             panic!("expected EnvironmentContext");
         };
         assert!(content.contains("A1 -> B2:D8"));
+
+        // Pure cell-write revision ticks (revision_gen, wb_epoch, cell_rev, used_bounds)
+        // must NOT emit noisy trailing EnvironmentContext messages.
+        let mut env_rev_only = env2.clone();
+        env_rev_only.revision.revision_gen += 5;
+        env_rev_only.revision.wb_epoch += 1;
+        env_rev_only.sheet_metas.push(crate::ai_runtime::traits::SheetMetaSnapshot {
+            index: 0,
+            identity: 10,
+            name: "Sheet1".to_owned(),
+            hidden: false,
+            protected: false,
+            used_bounds: Some((0, 0, 10, 4)),
+            cell_rev: 1,
+            coord_rev: 1,
+        });
+        let mut env_rev_only_after = env_rev_only.clone();
+        env_rev_only_after.revision.revision_gen += 1;
+        env_rev_only_after.sheet_metas[0].cell_rev += 7;
+        env_rev_only_after.sheet_metas[0].used_bounds = Some((0, 0, 20, 4));
+        assert!(
+            mgr.build_environment_delta_item(4, 2, Some(&env_rev_only), &env_rev_only_after, &[])
+                .is_none(),
+            "pure cell revision / used_bounds ticks must not emit EnvironmentContext delta"
+        );
+
+        // Semantic sheet change (e.g., protection flag or sheet rename) MUST still emit a delta.
+        let mut env_protected = env_rev_only_after.clone();
+        env_protected.sheet_metas[0].protected = true;
+        assert!(
+            mgr.build_environment_delta_item(5, 2, Some(&env_rev_only_after), &env_protected, &[])
+                .is_some(),
+            "semantic sheet metadata change must emit EnvironmentContext delta"
+        );
     }
 }
