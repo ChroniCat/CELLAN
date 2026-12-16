@@ -4537,14 +4537,19 @@ pub fn is_dialog_blocking(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(dialog_blocking_mark()).unwrap_or(false))
 }
 
-/// 本帧是否已绘制任意 `ui_kit::Dlg`（模态或非模态浮窗）或 `SidePanelCard` 侧边栏（非破坏性读取）。
-pub fn any_overlay_or_side_panel_open(ctx: &egui::Context) -> bool {
+/// 本帧是否已绘制任意 `ui_kit::Dlg`（模态或非模态浮窗，不含停靠式左右侧边栏；非破坏性读取）。
+pub fn any_dialog_or_floating_window_open(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
         d.get_temp::<bool>(dialog_blocking_mark()).unwrap_or(false)
-            || d.get_temp::<bool>(side_panel_mark()).unwrap_or(false)
             || d.get_temp::<Vec<egui::Rect>>(floating_rects_mark())
                 .is_some_and(|rects| !rects.is_empty())
     })
+}
+
+/// 本帧是否已绘制任意 `ui_kit::Dlg`（模态或非模态浮窗）或 `SidePanelCard` 侧边栏（非破坏性读取）。
+pub fn any_overlay_or_side_panel_open(ctx: &egui::Context) -> bool {
+    any_dialog_or_floating_window_open(ctx)
+        || ctx.data(|d| d.get_temp::<bool>(side_panel_mark()).unwrap_or(false))
 }
 
 /// 判断屏幕坐标是否落在任意非模态浮动工具窗口（查找替换、监视窗口、协作面板等）内部，防止点击穿透到表格。

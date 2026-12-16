@@ -74,6 +74,12 @@ impl SheetApp {
                 return false;
             }
             self.ai.request_input_focus = true;
+        } else if self.ai.open {
+            self.ai.attach_menu_open = false;
+            self.ai.confirm_new_chat = false;
+            self.ai.pending_turbo_confirm = None;
+            self.ai.ai_panel_rect = None;
+            self.ai.clear_render_caches();
         }
         self.ai.open = next;
         true

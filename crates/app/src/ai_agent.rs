@@ -21,6 +21,12 @@ mod confirmation;
 mod comment_plan;
 use confirmation::ai_sort_key;
 mod markdown;
+#[cfg(test)]
+pub(crate) use markdown::{
+    TestPerfCounters as MarkdownTestPerfCounters, read_test_galley_builds as read_md_galley_builds,
+    read_test_perf_counters as read_md_perf_counters,
+    reset_test_perf_counters as reset_md_perf_counters,
+};
 mod pasted_paths;
 mod profile;
 mod style;
@@ -289,6 +295,16 @@ struct ObjectPreviewJob {
     revision: (u64, u64, u64),
 }
 
+struct CachedAiDraftGalley {
+    text_sig: (usize, u64, u64),
+    wrap_width_bits: u32,
+    color: [u8; 4],
+    pixels_per_point_bits: u32,
+    font_atlas: crate::grid_render_cache::FontAtlasId,
+    sys_fonts_gen: u64,
+    galley: Arc<egui::Galley>,
+}
+
 pub struct AiState {
     pub open: bool,
     pub settings_open: bool,
@@ -344,9 +360,18 @@ pub struct AiState {
     pub(crate) ui_ctx: Option<egui::Context>,
     pub(crate) bound_doc_uid: Option<u64>,
     pub(crate) request_input_focus: bool,
-    pub(super) elide_cache: std::collections::HashMap<(u32, u32, String), (String, bool)>,
     pub(super) card_heights: std::collections::HashMap<usize, (u64, f32)>,
     pub(super) markdown_cache: markdown::MarkdownRenderCache,
+    undo_check_rev: Option<(u64, (u64, u32))>,
+    undo_check_cache: std::collections::HashMap<usize, ((usize, u64, u64), bool)>,
+    tool_err_count_cache: std::collections::HashMap<usize, ((usize, usize), usize)>,
+    user_galley_cache: std::collections::HashMap<
+        usize,
+        (u64, crate::grid_render_cache::FontAtlasId, Arc<egui::Galley>),
+    >,
+    draft_galley_cache: Option<CachedAiDraftGalley>,
+    #[cfg(test)]
+    pub(crate) undo_check_evals: usize,
     pub(super) pending_search_cache: Arc<
         std::sync::Mutex<
             Option<(
@@ -510,9 +535,15 @@ impl Default for AiState {
             ui_ctx: None,
             bound_doc_uid: None,
             request_input_focus: false,
-            elide_cache: std::collections::HashMap::new(),
             card_heights: std::collections::HashMap::new(),
             markdown_cache: markdown::MarkdownRenderCache::default(),
+            undo_check_rev: None,
+            undo_check_cache: std::collections::HashMap::new(),
+            tool_err_count_cache: std::collections::HashMap::new(),
+            user_galley_cache: std::collections::HashMap::new(),
+            draft_galley_cache: None,
+            #[cfg(test)]
+            undo_check_evals: 0,
             pending_search_cache: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -648,6 +679,28 @@ impl AiState {
         }
     }
 
+    pub(crate) fn clear_render_caches(&mut self) {
+        self.card_heights.clear();
+        self.markdown_cache.clear();
+        self.undo_check_rev = None;
+        self.undo_check_cache.clear();
+        self.tool_err_count_cache.clear();
+        self.user_galley_cache.clear();
+        self.draft_galley_cache = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_cache_counts(&self) -> (usize, usize, usize, usize, usize, bool) {
+        (
+            self.card_heights.len(),
+            self.markdown_cache.len(),
+            self.undo_check_cache.len(),
+            self.tool_err_count_cache.len(),
+            self.user_galley_cache.len(),
+            self.draft_galley_cache.is_some(),
+        )
+    }
+
     /// 清空当前对话与会话级沙箱目录挂载（「新对话」入口调用）。
     pub(crate) fn clear_conversation(&mut self) {
         self.schedule_board.progress = None;
@@ -674,8 +727,7 @@ impl AiState {
         self.confirm_new_chat = false;
         self.pending_turbo_confirm = None;
         self.last_quick_action_wire = None;
-        self.card_heights.clear();
-        self.markdown_cache.clear();
+        self.clear_render_caches();
         self.clear_sandbox_mounts();
     }
 
@@ -2527,6 +2579,9 @@ impl SheetApp {
         if self.ai.messages.is_empty() {
             self.ai.confirm_new_chat = false;
             self.ai.markdown_cache.clear();
+            self.ai.undo_check_cache.clear();
+            self.ai.tool_err_count_cache.clear();
+            self.ai.user_galley_cache.clear();
         }
         if self.ai.confirm_new_chat && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.ai.confirm_new_chat = false;
@@ -3845,9 +3900,15 @@ impl SheetApp {
                                 }
                             });
                         }
-                        if !compact_composer && !self.ai.busy && self.ai.confirmation_label.is_none() {
-                            let active_sheet_has_data =
-                                self.wb.sheet(self.sheet_idx).used_bounds().is_some();
+                        if !compact_composer
+                            && !self.ai.busy
+                            && self.ai.confirmation_label.is_none()
+                            && (self.ai.mount_hint_stats.image_count > 0
+                                || self.ai.mount_hint_stats.table_count > 0
+                                || self.ai.sandbox_output_dir.is_some())
+                        {
+                            let active_sheet_has_data = self.ai.sandbox_output_dir.is_some()
+                                && !self.wb.sheet(self.sheet_idx).is_empty();
                             let quick_actions =
                                 self.ai.sandbox_quick_actions(active_sheet_has_data);
                             if !quick_actions.is_empty() {
@@ -3931,8 +3992,47 @@ impl SheetApp {
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         let width = ui.available_width();
-                                        ui_kit::multiline_edit_with_id(
-                                            ui, te_id, &mut self.ai.draft, |te| te
+                                        let text_color = pal.text;
+                                        let color_key = text_color.to_array();
+                                        let font_atlas_now =
+                                            crate::grid_render_cache::FontAtlasId::current(ui.ctx());
+                                        let sys_fonts_gen_now = crate::system_fonts::generation();
+                                        let draft_cache = &mut self.ai.draft_galley_cache;
+                                        let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                                            let text_sig =
+                                                crate::comments_panel::text_fingerprint_128(text);
+                                            let w_bits = wrap_width.to_bits();
+                                            let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+                                            if let Some(entry) = draft_cache.as_ref()
+                                                && entry.text_sig == text_sig
+                                                && entry.wrap_width_bits == w_bits
+                                                && entry.color == color_key
+                                                && entry.pixels_per_point_bits == ppp_bits
+                                                && entry.font_atlas == font_atlas_now
+                                                && entry.sys_fonts_gen == sys_fonts_gen_now
+                                            {
+                                                return Arc::clone(&entry.galley);
+                                            }
+                                            let job = egui::text::LayoutJob::simple(
+                                                text.to_owned(),
+                                                FontId::proportional(13.0),
+                                                text_color,
+                                                wrap_width,
+                                            );
+                                            let g = ui.fonts(|f| f.layout_job(job));
+                                            *draft_cache = Some(CachedAiDraftGalley {
+                                                text_sig,
+                                                wrap_width_bits: w_bits,
+                                                color: color_key,
+                                                pixels_per_point_bits: ppp_bits,
+                                                font_atlas: font_atlas_now.clone(),
+                                                sys_fonts_gen: sys_fonts_gen_now,
+                                                galley: Arc::clone(&g),
+                                            });
+                                            g
+                                        };
+                                        ui_kit::multiline_edit_with_id_layouter_output(
+                                            ui, te_id, &mut self.ai.draft, &mut layouter, |te| te
                                                 .frame(false)
                                                 .margin(egui::Margin::ZERO)
                                                 .font(FontId::proportional(13.0))
@@ -3951,88 +4051,97 @@ impl SheetApp {
                                                     .color(pal.text_muted),
                                                 ),
                                         )
+                                        .response
                                     })
                                     .inner;
 
-                                // 盒内第 1 行：紧凑选区上下文芯片 + 状态提示
+                                // 盒内第 1 行：紧凑选区上下文芯片 + 状态提示（固定整行占位、按悬停延迟注册提示，
+                                // 杜绝点选不同单元格时芯片宽度变化触发 egui `repaint_on_widget_change` 额外重绘）
                                 if !compact_composer || !self.ai.status_hint.is_empty() {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let chip_max_w = (avail_w * 0.52).clamp(80.0, 176.0);
-                                        let (ctx_short, _) = elide_to_width(
-                                            ui.painter(),
-                                            &ctx_lbl,
-                                            FontId::proportional(11.0),
-                                            (chip_max_w - 22.0).max(40.0),
-                                        );
-                                        let cg = ui.painter().layout_no_wrap(
-                                            ctx_short.clone(),
-                                            FontId::proportional(11.0),
-                                            pal.text_weak,
-                                        );
-                                        let chip_w = cg.size().x + 22.0;
-                                        let (chip_r, chip_resp) = ui.allocate_exact_size(
-                                            Vec2::new(chip_w, 20.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().rect(
-                                            chip_r,
-                                            5.0,
-                                            pal.surface_subtle(),
-                                            Stroke::new(1.0_f32, pal.chrome_separator()),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        ui_icons::draw(
-                                            ui.painter(),
-                                            Rect::from_center_size(
-                                                egui::pos2(chip_r.left() + 9.0, chip_r.center().y),
-                                                Vec2::splat(11.0),
-                                            ),
-                                            Icon::Grid,
-                                            pal.brand_ink(),
-                                        );
-                                        ui.painter().text(
+                                    let (_, row_r) = ui.allocate_space(Vec2::new(avail_w, 20.0));
+                                    let chip_max_w = (avail_w * 0.52).clamp(80.0, 176.0);
+                                    let cg = layout_singleline_truncated(
+                                        ui.painter(),
+                                        &ctx_lbl,
+                                        FontId::proportional(11.0),
+                                        pal.text,
+                                        (chip_max_w - 22.0).max(40.0),
+                                    );
+                                    let chip_w = (cg.size().x + 22.0).min(chip_max_w);
+                                    let chip_r = Rect::from_min_size(
+                                        row_r.min,
+                                        Vec2::new(chip_w, 20.0),
+                                    );
+                                    ui.painter().rect(
+                                        chip_r,
+                                        5.0,
+                                        pal.surface_subtle(),
+                                        Stroke::new(1.0_f32, pal.chrome_separator()),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui_icons::draw(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            egui::pos2(chip_r.left() + 9.0, chip_r.center().y),
+                                            Vec2::splat(11.0),
+                                        ),
+                                        Icon::Grid,
+                                        pal.brand_ink(),
+                                    );
+                                    let cg_pos = Align2::LEFT_CENTER
+                                        .anchor_size(
                                             egui::pos2(chip_r.left() + 18.0, chip_r.center().y),
-                                            Align2::LEFT_CENTER,
-                                            ctx_short,
-                                            FontId::proportional(11.0),
-                                            pal.text,
-                                        );
+                                            cg.size(),
+                                        )
+                                        .min;
+                                    ui.painter().galley(cg_pos, cg, pal.text);
+                                    if ui.rect_contains_pointer(chip_r) {
                                         let ctx_tip = if crate::i18n::is_en() {
                                             format!("Active selection context: {ctx_lbl}")
                                         } else {
                                             format!("当前选区上下文：{ctx_lbl}")
                                         };
-                                        chip_resp.on_hover_text(ctx_tip);
+                                        ui.interact(
+                                            chip_r,
+                                            egui::Id::new("ai_ctx_chip_hover"),
+                                            Sense::hover(),
+                                        )
+                                        .on_hover_text(ctx_tip);
+                                    }
 
-                                        if !self.ai.status_hint.is_empty() {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let rem_w = (ui.available_width() - 2.0).max(24.0);
-                                                    let (st_short, clipped) = elide_to_width(
-                                                        ui.painter(),
-                                                        &self.ai.status_hint,
-                                                        FontId::proportional(11.0),
-                                                        rem_w,
-                                                    );
-                                                    let st_col = if last_has_err {
-                                                        pal.err_fg
-                                                    } else {
-                                                        pal.text_weak
-                                                    };
-                                                    let r = ui.label(
-                                                        egui::RichText::new(st_short)
-                                                            .size(11.0)
-                                                            .color(st_col),
-                                                    );
-                                                    if clipped {
-                                                        r.on_hover_text(&self.ai.status_hint);
-                                                    }
-                                                },
-                                            );
+                                    if !self.ai.status_hint.is_empty() {
+                                        let rem_w = (row_r.right() - chip_r.right() - 8.0).max(24.0);
+                                        let st_col = if last_has_err {
+                                            pal.err_fg
+                                        } else {
+                                            pal.text_weak
+                                        };
+                                        let st_g = layout_singleline_truncated(
+                                            ui.painter(),
+                                            &self.ai.status_hint,
+                                            FontId::proportional(11.0),
+                                            st_col,
+                                            rem_w,
+                                        );
+                                        let clipped = st_g.elided;
+                                        let st_size = st_g.size();
+                                        let st_pos = Align2::RIGHT_CENTER
+                                            .anchor_size(
+                                                egui::pos2(row_r.right() - 2.0, row_r.center().y),
+                                                st_size,
+                                            )
+                                            .min;
+                                        let st_r = Rect::from_min_size(st_pos, st_size);
+                                        ui.painter().galley(st_pos, st_g, st_col);
+                                        if clipped && ui.rect_contains_pointer(st_r) {
+                                            ui.interact(
+                                                st_r,
+                                                egui::Id::new("ai_status_hint_hover"),
+                                                Sense::hover(),
+                                            )
+                                            .on_hover_text(&self.ai.status_hint);
                                         }
-                                    });
+                                    }
                                 }
 
                                 // 盒内第 2 行：左为 [+] 附件入口 + 执行模式切换（手动 / 自动 / 跳过确认），右为发送 / 停止按钮
@@ -4286,6 +4395,20 @@ impl SheetApp {
                                     .iter()
                                     .rposition(|m| !m.undo_ids.is_empty());
                                 let undo_stack_empty = self.undo.next_undo_id().is_none();
+                                let undo_rev = (self.doc_uid, self.undo.done_revision());
+                                if self.ai.undo_check_rev != Some(undo_rev) {
+                                    self.ai.undo_check_rev = Some(undo_rev);
+                                    self.ai.undo_check_cache.clear();
+                                }
+                                let chat_text_selectable = ctx
+                                    .pointer_latest_pos()
+                                    .is_some_and(|p| chat_rect.contains(p))
+                                    || egui::text_selection::LabelSelectionState::load(ctx)
+                                        .has_selection();
+                                let font_atlas_now =
+                                    crate::grid_render_cache::FontAtlasId::current(ctx);
+                                let sys_fonts_gen_now = crate::system_fonts::generation();
+                                let ppp_bits = ctx.pixels_per_point().to_bits();
                                 let msg_len = self.ai.messages.len();
                                 if msg_len > 0 {
                                     self.ai.markdown_cache.begin_frame();
@@ -4295,19 +4418,26 @@ impl SheetApp {
                                     let role = self.ai.messages[idx].role;
                                     match role {
                                         AiRole::User => {
+                                            let content_fp =
+                                                crate::comments_panel::text_fingerprint_128(
+                                                    &self.ai.messages[idx].content,
+                                                );
                                             let sig = {
                                                 use std::hash::{Hash, Hasher};
                                                 let mut h = std::hash::DefaultHasher::new();
                                                 (
                                                     0u8,
                                                     pal.theme as u8,
-                                                    self.ai.messages[idx].content.len(),
+                                                    pal.text.to_array(),
+                                                    content_fp,
                                                     avail_msg_w.to_bits(),
+                                                    ppp_bits,
+                                                    sys_fonts_gen_now,
                                                 )
                                                     .hash(&mut h);
                                                 h.finish()
                                             };
-                                            if !is_last
+                                            if (!is_last || !self.ai.busy)
                                                 && let Some(&(cached_sig, cached_h)) =
                                                     self.ai.card_heights.get(&idx)
                                                 && cached_sig == sig
@@ -4342,21 +4472,37 @@ impl SheetApp {
                                             let max_w = (avail_msg_w - 30.0)
                                                 .min(avail_msg_w * 0.86)
                                                 .max(120.0);
-                                            let mut job = egui::text::LayoutJob::default();
-                                            job.wrap.max_width = max_w;
-                                            job.halign = egui::Align::LEFT;
-                                            job.append(
-                                                txt,
-                                                0.0,
-                                                egui::TextFormat {
-                                                    font_id: FontId::proportional(13.0),
-                                                    color: pal.text,
-                                                    line_height: Some(20.0),
-                                                    ..Default::default()
-                                                },
-                                            );
-                                            let measured_w = ui
-                                                .fonts(|f| f.layout_job(job.clone()))
+                                            let galley = if let Some((csig, catlas, cg)) =
+                                                self.ai.user_galley_cache.get(&idx)
+                                                && *csig == sig
+                                                && *catlas == font_atlas_now
+                                            {
+                                                Arc::clone(cg)
+                                            } else {
+                                                let mut job = egui::text::LayoutJob::default();
+                                                job.wrap.max_width = max_w;
+                                                job.halign = egui::Align::LEFT;
+                                                job.append(
+                                                    txt,
+                                                    0.0,
+                                                    egui::TextFormat {
+                                                        font_id: FontId::proportional(13.0),
+                                                        color: pal.text,
+                                                        line_height: Some(20.0),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                let g = ui.fonts(|f| f.layout_job(job));
+                                                if self.ai.user_galley_cache.len() >= 64 {
+                                                    self.ai.user_galley_cache.clear();
+                                                }
+                                                self.ai.user_galley_cache.insert(
+                                                    idx,
+                                                    (sig, font_atlas_now.clone(), Arc::clone(&g)),
+                                                );
+                                                g
+                                            };
+                                            let measured_w = galley
                                                 .size()
                                                 .x
                                                 .ceil()
@@ -4385,9 +4531,8 @@ impl SheetApp {
                                                                 .show(ui, |ui| {
                                                                     ui.set_max_width(measured_w);
                                                                     ui.add(
-                                                                        egui::Label::new(job)
-                                                                            .selectable(true)
-                                                                            .wrap(),
+                                                                        egui::Label::new(galley)
+                                                                            .selectable(chat_text_selectable),
                                                                     );
                                                                 });
                                                         },
@@ -4399,18 +4544,37 @@ impl SheetApp {
                                                 .insert(idx, (sig, row_resp.response.rect.height()));
                                         }
                                         AiRole::Assistant => {
-                                            let open_id = egui::Id::new(("ai_tools_open", idx));
-                                            let default_tools_open = {
-                                                let msg = &self.ai.messages[idx];
-                                                let any_err = msg
-                                                    .tool_logs
-                                                    .iter()
-                                                    .any(|l| classify_tool_log(l).1);
-                                                (self.ai.busy
-                                                    && is_last
-                                                    && msg.content.is_empty())
-                                                    || any_err
+                                            let err_count = {
+                                                let logs = &self.ai.messages[idx].tool_logs;
+                                                if logs.is_empty() {
+                                                    0
+                                                } else {
+                                                    let logs_key = (
+                                                        logs.len(),
+                                                        logs.last().map_or(0, String::len),
+                                                    );
+                                                    if let Some(&(ck, count)) =
+                                                        self.ai.tool_err_count_cache.get(&idx)
+                                                        && ck == logs_key
+                                                    {
+                                                        count
+                                                    } else {
+                                                        let count = logs
+                                                            .iter()
+                                                            .filter(|l| classify_tool_log(l).1)
+                                                            .count();
+                                                        self.ai
+                                                            .tool_err_count_cache
+                                                            .insert(idx, (logs_key, count));
+                                                        count
+                                                    }
+                                                }
                                             };
+                                            let open_id = egui::Id::new(("ai_tools_open", idx));
+                                            let default_tools_open = (self.ai.busy
+                                                && is_last
+                                                && self.ai.messages[idx].content.is_empty())
+                                                || err_count > 0;
                                             let tools_open = ui.ctx().data(|d| {
                                                 d.get_temp::<bool>(open_id)
                                                     .unwrap_or(default_tools_open)
@@ -4422,11 +4586,35 @@ impl SheetApp {
                                             });
                                             let can_retry = is_last && last_can_retry;
                                             let usteps = self.ai.messages[idx].undo_ids.len();
-                                            let group_undoable = usteps > 0
+                                            let group_undoable = if usteps > 0
                                                 && self.ai.bound_doc_uid == Some(self.doc_uid)
-                                                && self
-                                                    .undo
-                                                    .can_group_undo(&self.ai.messages[idx].undo_ids);
+                                            {
+                                                let ids = &self.ai.messages[idx].undo_ids;
+                                                let ids_sig = (
+                                                    ids.len(),
+                                                    ids.first().copied().unwrap_or(0),
+                                                    ids.last().copied().unwrap_or(0),
+                                                );
+                                                if let Some(&(cached_sig, cached_ok)) =
+                                                    self.ai.undo_check_cache.get(&idx)
+                                                    && cached_sig == ids_sig
+                                                {
+                                                    cached_ok
+                                                } else {
+                                                    #[cfg(test)]
+                                                    {
+                                                        self.ai.undo_check_evals =
+                                                            self.ai.undo_check_evals.saturating_add(1);
+                                                    }
+                                                    let ok = self.undo.can_group_undo(ids);
+                                                    self.ai
+                                                        .undo_check_cache
+                                                        .insert(idx, (ids_sig, ok));
+                                                    ok
+                                                }
+                                            } else {
+                                                false
+                                            };
                                             let can_undo = usteps > 0
                                                 && !self.ai.busy
                                                 && (group_undoable
@@ -4436,11 +4624,6 @@ impl SheetApp {
                                             let sig = {
                                                 use std::hash::{Hash, Hasher};
                                                 let msg = &self.ai.messages[idx];
-                                                let err_count = msg
-                                                    .tool_logs
-                                                    .iter()
-                                                    .filter(|l| classify_tool_log(l).1)
-                                                    .count();
                                                 let mut h = std::hash::DefaultHasher::new();
                                                 (
                                                     1u8,
@@ -4465,7 +4648,7 @@ impl SheetApp {
                                                     .hash(&mut h);
                                                 h.finish()
                                             };
-                                            if !is_last
+                                            if (!is_last || !self.ai.busy)
                                                 && let Some(&(cached_sig, cached_h)) =
                                                     self.ai.card_heights.get(&idx)
                                                 && cached_sig == sig
@@ -4484,7 +4667,6 @@ impl SheetApp {
                                             }
                                             let AiState {
                                                 messages,
-                                                elide_cache,
                                                 card_heights,
                                                 markdown_cache,
                                                 busy,
@@ -4707,11 +4889,6 @@ impl SheetApp {
 
                                                     // b) 嵌入式工具执行子卡片（准确反映运行中/失败/完成三态，默认折叠为单行状态条）
                                                     if !msg.tool_logs.is_empty() {
-                                                        let err_count = msg
-                                                            .tool_logs
-                                                            .iter()
-                                                            .filter(|l| classify_tool_log(l).1)
-                                                            .count();
                                                         let any_err = err_count > 0;
                                                         let tools_running = is_last
                                                             && ai_busy
@@ -4861,23 +5038,25 @@ impl SheetApp {
                                                                     ui.ctx(),
                                                                     12.0,
                                                                 );
-                                                                let (hdr_fit, hdr_clipped) =
-                                                                    elide_to_width(
-                                                                        ui.painter(),
-                                                                        &hdr_lbl,
-                                                                        hdr_font.clone(),
-                                                                        (sub_w - 34.0).max(40.0),
-                                                                    );
-                                                                ui.painter().text(
-                                                                    egui::pos2(
-                                                                        th.left() + 19.0,
-                                                                        th.center().y,
-                                                                    ),
-                                                                    Align2::LEFT_CENTER,
-                                                                    &hdr_fit,
+                                                                let hdr_g = layout_singleline_truncated(
+                                                                    ui.painter(),
+                                                                    &hdr_lbl,
                                                                     hdr_font,
                                                                     hdr_fg,
+                                                                    (sub_w - 34.0).max(40.0),
                                                                 );
+                                                                let hdr_clipped = hdr_g.elided;
+                                                                let hdr_pos = Align2::LEFT_CENTER
+                                                                    .anchor_size(
+                                                                        egui::pos2(
+                                                                            th.left() + 19.0,
+                                                                            th.center().y,
+                                                                        ),
+                                                                        hdr_g.size(),
+                                                                    )
+                                                                    .min;
+                                                                ui.painter()
+                                                                    .galley(hdr_pos, hdr_g, hdr_fg);
                                                                 if tools_open {
                                                                     ui_kit::caret(
                                                                         ui,
@@ -4925,7 +5104,7 @@ impl SheetApp {
                                                                         0.0,
                                                                         pal.chrome_separator(),
                                                                     );
-                                                                    let mut render_steps =
+                                                                    let render_steps =
                                                                         |ui: &mut egui::Ui| {
                                                                             ui.spacing_mut()
                                                                                 .item_spacing
@@ -4948,7 +5127,6 @@ impl SheetApp {
                                                                                                 ti,
                                                                                             )),
                                                                                             tl,
-                                                                                            elide_cache,
                                                                                         );
                                                                                     }
                                                                                 });
@@ -5000,7 +5178,7 @@ impl SheetApp {
 
                                                     // c) 助手 Markdown 正文阅读流
                                                     if !msg.content.is_empty() {
-                                                        markdown::render_markdown_cached(
+                                                        markdown::render_markdown_cached_with_selection(
                                                             ui,
                                                             markdown_cache,
                                                             msg.content.as_str(),
@@ -5008,6 +5186,7 @@ impl SheetApp {
                                                             pal.text,
                                                             ("ai_md", idx),
                                                             pal,
+                                                            chat_text_selectable,
                                                         );
                                                     }
                                                     if is_last && ai_busy && !has_confirm {
@@ -5398,21 +5577,16 @@ impl SheetApp {
                                                                         ),
                                                                         pal.text_weak,
                                                                     );
-                                                                    let (short_name, _) =
-                                                                        elide_to_width(
-                                                                            ui.painter(),
-                                                                            &exp.display_name,
-                                                                            FontId::proportional(
-                                                                                12.0,
-                                                                            ),
-                                                                            name_w,
-                                                                        );
-                                                                    ui.label(
-                                                                        egui::RichText::new(
-                                                                            short_name,
-                                                                        )
-                                                                        .size(12.0)
-                                                                        .color(pal.text),
+                                                                    let exp_g = layout_singleline_truncated(
+                                                                        ui.painter(),
+                                                                        &exp.display_name,
+                                                                        FontId::proportional(12.0),
+                                                                        pal.text,
+                                                                        name_w,
+                                                                    );
+                                                                    ui.add(
+                                                                        egui::Label::new(exp_g)
+                                                                            .selectable(false),
                                                                     )
                                                                     .on_hover_text(format!(
                                                                         "{}\n大小：{}",
@@ -5617,13 +5791,12 @@ impl SheetApp {
                         });
                 }
 
-                // 拖放文件/文件夹悬停反馈：在悬浮卡片画布内叠加高对比边框与提示卡片（纯绘制不影响面板宽度）
-                let live_drop_pos = self.drop_pointer_pos(ctx);
-                let hovering_attach_on_ai = !self.ai.busy
-                    && ctx.input(|i| {
-                        if i.raw.hovered_files.is_empty() {
-                            return false;
-                        }
+                // 拖放文件/文件夹悬停反馈：仅在存在拖入文件时读取实时光标（避免每帧 Win32 光标查询）
+                let hovering_attach_on_ai = if !self.ai.busy
+                    && ctx.input(|i| !i.raw.hovered_files.is_empty())
+                {
+                    let live_drop_pos = self.drop_pointer_pos(ctx);
+                    ctx.input(|i| {
                         let has_dir = i
                             .raw
                             .hovered_files
@@ -5632,7 +5805,10 @@ impl SheetApp {
                         let pointer_in_panel =
                             live_drop_pos.is_some_and(|p| panel_rect.contains(p));
                         has_dir || pointer_in_panel
-                    });
+                    })
+                } else {
+                    false
+                };
                 if hovering_attach_on_ai {
                     let overlay_rect = body_rect.shrink(6.0);
                     if overlay_rect.width() > 40.0 && overlay_rect.height() > 40.0 {
@@ -5826,7 +6002,7 @@ impl SheetApp {
             self.ai.confirm_new_chat = false;
             self.ai.pending_turbo_confirm = None;
             self.ai.ai_panel_rect = None;
-            self.ai.markdown_cache.clear();
+            self.ai.clear_render_caches();
         }
         if let Some(action) = schedule_action {
             self.ai_schedule_action(action, ctx);
@@ -5941,42 +6117,16 @@ fn classify_tool_log(log: &str) -> (Icon, bool) {
     (icon, false)
 }
 
-fn elide_to_width(
+fn layout_singleline_truncated(
     painter: &egui::Painter,
     text: &str,
     font: FontId,
+    color: Color32,
     max_w: f32,
-) -> (String, bool) {
-    if painter
-        .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
-        .size()
-        .x
-        <= max_w
-    {
-        return (text.to_owned(), false);
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let cand: String = chars[..mid].iter().collect::<String>() + "…";
-        let w = painter
-            .layout_no_wrap(cand, font.clone(), Color32::PLACEHOLDER)
-            .size()
-            .x;
-        if w <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let out = if lo == 0 {
-        "…".to_string()
-    } else {
-        chars[..lo].iter().collect::<String>() + "…"
-    };
-    (out, true)
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(1.0));
+    painter.layout_job(job)
 }
 
 /// 采样 CELLAN 品牌极光色带（Indigo -> Sky -> Emerald 循环过渡，无接缝）。
@@ -6277,27 +6427,21 @@ fn ai_welcome_prompt_card(
         true,
     );
 
-    // 中部两行文字：主标题 + 简明说明
+    // 中部两行文字：主标题 + 简明说明（单遍截断排版，杜绝二分 layout_no_wrap）
     let text_left = card_r.left() + 50.0;
     let text_max_w = (card_r.width() - 82.0).max(40.0);
     let title_font = ui_kit::medium_in(ui.ctx(), 12.0);
-    let (title_fit, _) = elide_to_width(ui.painter(), title, title_font.clone(), text_max_w);
-    ui.painter().text(
-        egui::pos2(text_left, card_r.center().y - 8.5),
-        Align2::LEFT_CENTER,
-        title_fit,
-        title_font,
-        pal.text,
-    );
+    let title_g = layout_singleline_truncated(ui.painter(), title, title_font, pal.text, text_max_w);
+    let title_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(text_left, card_r.center().y - 8.5), title_g.size())
+        .min;
+    ui.painter().galley(title_pos, title_g, pal.text);
     let desc_font = FontId::proportional(11.0);
-    let (desc_fit, _) = elide_to_width(ui.painter(), desc, desc_font.clone(), text_max_w);
-    ui.painter().text(
-        egui::pos2(text_left, card_r.center().y + 8.5),
-        Align2::LEFT_CENTER,
-        desc_fit,
-        desc_font,
-        pal.text_weak,
-    );
+    let desc_g = layout_singleline_truncated(ui.painter(), desc, desc_font, pal.text_weak, text_max_w);
+    let desc_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(text_left, card_r.center().y + 8.5), desc_g.size())
+        .min;
+    ui.painter().galley(desc_pos, desc_g, pal.text_weak);
 
     // 右侧柔和圆角箭头徽章
     let arrow_r = Rect::from_center_size(
@@ -6379,8 +6523,10 @@ fn ai_header_ghost_btn(
         ui.painter()
             .rect(rect, 6.0, bg, border, egui::StrokeKind::Inside);
     }
-    ui.painter()
-        .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    let text_pos = Align2::CENTER_CENTER
+        .anchor_size(rect.center(), galley.size())
+        .min;
+    ui.painter().galley(text_pos, galley, fg);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -6497,13 +6643,10 @@ fn ai_micro_action(
         Vec2::splat(12.0),
     );
     ui_icons::draw(ui.painter(), ir, icon, fg);
-    ui.painter().text(
-        egui::pos2(rect.left() + 19.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        font,
-        fg,
-    );
+    let text_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 19.0, rect.center().y), galley.size())
+        .min;
+    ui.painter().galley(text_pos, galley, fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -6811,12 +6954,11 @@ fn ai_attachment_chip(
 ) -> bool {
     let pal = crate::theme::palette();
     let font = FontId::proportional(11.0);
-    let (name_short, _) = elide_to_width(ui.painter(), name, font.clone(), 144.0);
-    let name_g = ui
-        .painter()
-        .layout_no_wrap(name_short.clone(), font.clone(), Color32::PLACEHOLDER);
     let close_w = if can_remove { 22.0 } else { 8.0 };
-    let chip_w = (24.0 + name_g.size().x + close_w).min(ui.available_width().max(76.0));
+    let avail_chip_w = ui.available_width().max(76.0);
+    let max_name_w = 144.0_f32.min((avail_chip_w - 24.0 - close_w).max(16.0));
+    let name_g = layout_singleline_truncated(ui.painter(), name, font, pal.text, max_name_w);
+    let chip_w = (24.0 + name_g.size().x + close_w).min(avail_chip_w);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 24.0), Sense::hover());
 
     let (bg, border, icon_fg) = if is_output {
@@ -6837,15 +6979,10 @@ fn ai_attachment_chip(
     );
     ui_icons::draw(ui.painter(), ir, icon, icon_fg);
     let x = rect.left() + 22.0;
-    let max_name_w = (rect.right() - close_w - x).max(16.0);
-    let (fit_name, _) = elide_to_width(ui.painter(), name, font.clone(), max_name_w);
-    ui.painter().text(
-        egui::pos2(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        fit_name,
-        font,
-        pal.text,
-    );
+    let name_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(x, rect.center().y), name_g.size())
+        .min;
+    ui.painter().galley(name_pos, name_g, pal.text);
 
     let mut removed = false;
     if can_remove {
@@ -6888,10 +7025,7 @@ fn ai_quick_action_chip(
     let font = FontId::proportional(11.0);
     let max_w = ui.available_width().max(84.0);
     let max_txt_w = (max_w - 28.0).max(40.0);
-    let (fit_label, _) = elide_to_width(ui.painter(), label, font.clone(), max_txt_w);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(fit_label.clone(), font.clone(), Color32::PLACEHOLDER);
+    let galley = layout_singleline_truncated(ui.painter(), label, font, pal.text, max_txt_w);
     let size = Vec2::new((galley.size().x + 26.0).min(max_w), 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hover_t = ui_kit::anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.11);
@@ -6914,13 +7048,10 @@ fn ai_quick_action_chip(
         Vec2::splat(12.0),
     );
     ui_icons::draw(ui.painter(), ir, icon, icon_fg);
-    ui.painter().text(
-        egui::pos2(rect.left() + 19.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        fit_label,
-        font,
-        pal.text,
-    );
+    let text_pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 19.0, rect.center().y), galley.size())
+        .min;
+    ui.painter().galley(text_pos, galley, pal.text);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -6932,7 +7063,6 @@ fn draw_ai_tool_step(
     ui: &mut egui::Ui,
     step_id: egui::Id,
     log: &str,
-    elide_cache: &mut std::collections::HashMap<(u32, u32, String), (String, bool)>,
 ) {
     let pal = crate::theme::palette();
     let (icon, is_err) = classify_tool_log(log);
@@ -6959,26 +7089,21 @@ fn draw_ai_tool_step(
     ui_icons::draw_excel(ui.painter(), ir, icon, icon_fg, true);
 
     let max_txt_w = (row_rect.width() - 38.0).max(32.0);
-    let width_key = (max_txt_w * 2.0).round() as u32;
-    let font_key = 120u32;
-    let cache_key = (font_key, width_key, log.to_owned());
-    let (shown, clipped) = if let Some(hit) = elide_cache.get(&cache_key) {
-        hit.clone()
-    } else {
-        if elide_cache.len() >= 2048 {
-            elide_cache.clear();
-        }
-        let computed = elide_to_width(ui.painter(), log, FontId::proportional(12.0), max_txt_w);
-        elide_cache.insert(cache_key, computed.clone());
-        computed
-    };
-    ui.painter().text(
-        egui::pos2(row_rect.left() + 21.0, row_rect.center().y),
-        Align2::LEFT_CENTER,
-        shown,
+    let log_g = layout_singleline_truncated(
+        ui.painter(),
+        log,
         FontId::proportional(12.0),
         fg,
+        max_txt_w,
     );
+    let clipped = log_g.elided;
+    let log_pos = Align2::LEFT_CENTER
+        .anchor_size(
+            egui::pos2(row_rect.left() + 21.0, row_rect.center().y),
+            log_g.size(),
+        )
+        .min;
+    ui.painter().galley(log_pos, log_g, fg);
 
     let mc = egui::pos2(row_rect.right() - 8.0, row_rect.center().y);
     if is_err {

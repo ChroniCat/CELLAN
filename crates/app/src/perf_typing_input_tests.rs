@@ -1162,3 +1162,316 @@ fn perf_typing_comments_sidebar_virtualizes_viewport_and_preserves_expand_search
         "不匹配搜索词的卡片应被过滤隐藏"
     );
 }
+
+#[test]
+fn perf_typing_ai_sidebar_open_grid_click_and_typing_avoids_vsync_storm_and_rechecks() {
+    let _env = crate::test_env::TestEnv::new("perf-ai-sidebar-grid-click-typing");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.prefs.name_onboarded = true;
+    app.wb.dirty = true;
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..120u32 {
+            sh.set(r, 0, Cell { value: Value::Text(format!("科目-{r:03}").into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number((r + 1) as f64 * 10.0), formula: None });
+        }
+    }
+
+    // Open AI sidebar and populate rich markdown + a prior AI undoable edit + later non-overlapping manual edit.
+    app.toggle_ai_from_ui(&ctx);
+    assert!(app.ai.open);
+    app.ai.bound_doc_uid = Some(app.doc_uid);
+    app.ai.draft = "请帮我核对当前选区公式".into();
+
+    let cp_ai = app.undo.checkpoint();
+    let txn_ai = app.txn_begin(&[(0, 10), (1, 10)]);
+    app.wb.sheet_mut(0).set(0, 10, Cell { value: Value::Number(100.0), formula: None });
+    app.wb.sheet_mut(0).set(1, 10, Cell { value: Value::Number(200.0), formula: None });
+    app.txn_end("AI write", txn_ai);
+    let ai_undo_ids = app.undo.ids_since(cp_ai);
+
+    let txn_man = app.txn_begin(&[(0, 11)]);
+    app.wb.sheet_mut(0).set(0, 11, Cell { value: Value::Number(99.0), formula: None });
+    app.txn_end("Manual non-overlap", txn_man);
+
+    app.ai.messages.push(crate::ai_agent::AiMessage {
+        role: crate::ai_agent::AiRole::User,
+        content: "请核对 Q1 科目汇总表".into(),
+        reasoning: String::new(),
+        reasoning_open: false,
+        tool_logs: Vec::new(),
+        error: None,
+        undo_ids: Vec::new(),
+        exported_files: Vec::new(),
+    });
+    app.ai.messages.push(crate::ai_agent::AiMessage {
+        role: crate::ai_agent::AiRole::Assistant,
+        content: "\
+## 核对结果
+
+- 合计 `=SUM(B1:B120)` 已更新为 **¥72,600**
+
+```excel
+=SUM(B1:B120)
+```
+
+| 项目 | 金额 | 状态 |
+| :--- | ---: | :---: |
+| 主营收入 | 72600 | 正常 |
+"
+        .into(),
+        reasoning: "检查数据并写入公式。".into(),
+        reasoning_open: false,
+        tool_logs: vec!["读取工作簿概览".into(), "批量写入 2 格".into()],
+        error: None,
+        undo_ids: ai_undo_ids,
+        exported_files: Vec::new(),
+    });
+
+    let mut t_sim = 1.0_f64;
+    let mut step = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        t_sim += 0.02;
+        let raw = egui::RawInput {
+            time: Some(t_sim),
+            predicted_dt: 0.02,
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+
+    // Warm up entrance animation, click once in grid to release composer focus, and let focus ring settle.
+    for _ in 0..16 {
+        let _ = step(&mut app, vec![]);
+    }
+    let pane = app.interaction.last_pane;
+    let init_pos = egui::pos2(pane.x + 110.0, pane.y + 60.0);
+    let _ = step(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(init_pos),
+            egui::Event::PointerButton {
+                pos: init_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = step(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: init_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    for _ in 0..12 {
+        let _ = step(&mut app, vec![]);
+    }
+    assert!(
+        has_rendered_substr(&step(&mut app, vec![]), "撤销本轮表格编辑"),
+        "non-overlapping AI turn must initially expose one-click undo button"
+    );
+
+    // 1) Repeated cell clicks on grid while AI sidebar is open:
+    //    0 `can_group_undo` re-evaluations, 0 markdown galley rebuilds, 0 off-panel markdown TextRun nodes.
+    let count_md_text_runs = |out: &egui::FullOutput| -> (usize, usize) {
+        let mut total = 0usize;
+        let mut md_hits = 0usize;
+        if let Some(u) = out.platform_output.accesskit_update.as_ref() {
+            for (_, n) in &u.nodes {
+                if n.role() == egui::accesskit::Role::TextRun {
+                    total += 1;
+                    if let Some(val) = n.value()
+                        && (val.contains("核对结果")
+                            || val.contains("主营收入")
+                            || val.contains("=SUM(B1:B120)"))
+                    {
+                        md_hits += 1;
+                    }
+                }
+            }
+        }
+        (total, md_hits)
+    };
+    app.ai.undo_check_evals = 0;
+    crate::ai_agent::reset_md_perf_counters();
+    let mut prev_sel = app.sel;
+    let mut grid_total_text_runs = 0usize;
+    for i in 0..4usize {
+        let pos = egui::pos2(
+            pane.x + 90.0 + (i as f32) * 85.0,
+            pane.y + 52.0 + ((i + 1) as f32) * 26.0,
+        );
+        let out_down = step(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_ne!(app.sel, prev_sel, "grid click #{i} must update active cell");
+        prev_sel = app.sel;
+        let expected_chip = format!("Sheet1!{}", cell_name(app.sel.0, app.sel.1));
+        assert!(
+            has_rendered_substr(&out_down, &expected_chip),
+            "AI selection chip must sync same-frame to {expected_chip}"
+        );
+        let (total_runs, md_runs) = count_md_text_runs(&out_down);
+        grid_total_text_runs = total_runs;
+        assert_eq!(
+            md_runs, 0,
+            "grid clicks with pointer outside AI chat must not emit off-panel markdown TextRun nodes"
+        );
+        let _ = step(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    assert_eq!(
+        app.ai.undo_check_evals, 0,
+        "clicking cells must hit UndoStack done_revision cache with 0 can_group_undo re-evaluations"
+    );
+    assert_eq!(
+        crate::ai_agent::read_md_perf_counters(),
+        crate::ai_agent::MarkdownTestPerfCounters::default(),
+        "clicking cells must not re-parse markdown or rebuild LayoutJobs"
+    );
+    assert_eq!(
+        crate::ai_agent::read_md_galley_builds(),
+        0,
+        "clicking cells must reuse cached markdown galleys with 0 rebuilds"
+    );
+
+    // 2) Hovering back over AI chat stream re-enables selectable text (AccessKit TextRun emitted for markdown).
+    let ai_rect = app.ai.ai_panel_rect.expect("ai_panel_rect populated");
+    let chat_hover_pos = egui::pos2(ai_rect.center().x, ai_rect.top() + 140.0);
+    let out_hover_chat = step(&mut app, vec![egui::Event::PointerMoved(chat_hover_pos)]);
+    let (hovered_total_runs, hovered_md_runs) = count_md_text_runs(&out_hover_chat);
+    assert!(
+        hovered_md_runs >= 3 && hovered_total_runs > grid_total_text_runs,
+        "hovering AI chat stream must restore selectable markdown labels and TextRun nodes (md={hovered_md_runs}, total={hovered_total_runs} vs grid={grid_total_text_runs})"
+    );
+
+    // Move pointer back onto grid and settle hover animations before keyboard timing check.
+    let _ = step(&mut app, vec![egui::Event::PointerMoved(init_pos)]);
+    for _ in 0..10 {
+        let _ = step(&mut app, vec![]);
+    }
+
+    // 3) Arrow navigation across differing cell-ref widths (`AA100` -> `AA101`), typing, KeyUp,
+    //    and Enter commit while AI sidebar is open must NOT trigger any 0ms VSync repaint cascades.
+    app.sel = (99, 26); // AA100
+    app.sel_end = (99, 26);
+    for _ in 0..4 {
+        let _ = step(&mut app, vec![]);
+    }
+    for (label, evs) in [
+        ("ArrowDown press", vec![key_event(Key::ArrowDown, true)]),
+        ("ArrowDown release", vec![key_event(Key::ArrowDown, false)]),
+        ("type a", vec![key_event(Key::A, true), egui::Event::Text("a".into())]),
+        ("release a", vec![key_event(Key::A, false)]),
+        ("type b", vec![key_event(Key::B, true), egui::Event::Text("b".into())]),
+        ("release b", vec![key_event(Key::B, false)]),
+        ("Enter press", vec![key_event(Key::Enter, true)]),
+        ("Enter release", vec![key_event(Key::Enter, false)]),
+    ] {
+        let out = step(&mut app, evs);
+        assert!(
+            !out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero(),
+            "AI sidebar open must not trigger 0ms VSync cascade on {label}"
+        );
+    }
+    assert_eq!(app.wb.sheet(0).value(100, 26).display(), "ab");
+    assert_eq!(app.sel, (101, 26));
+
+    // Chinese IME composition + commit on the next cell works cleanly while AI sidebar is open.
+    let _ = step(
+        &mut app,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("sh".into())),
+        ],
+    );
+    let _ = step(
+        &mut app,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+            egui::Event::Ime(egui::ImeEvent::Commit("税".into())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ],
+    );
+    let out_ime_enter = step(&mut app, vec![key_event(Key::Enter, true)]);
+    assert!(
+        !out_ime_enter.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+        "IME Enter commit with AI sidebar open must not trigger 0ms VSync cascade"
+    );
+    assert_eq!(app.wb.sheet(0).value(101, 26).display(), "税");
+    assert_eq!(app.sel, (102, 26));
+
+    // 4) Focusing AI composer still preserves Tab focus handling and keeps grid shortcuts isolated.
+    let ai_te_id = egui::Id::new("wps_ai_draft_input");
+    ctx.memory_mut(|m| m.request_focus(ai_te_id));
+    let _ = step(&mut app, vec![]);
+    assert!(ctx.memory(|m| m.has_focus(ai_te_id)));
+    let _ = step(&mut app, vec![egui::Event::Text("!".into())]);
+    assert!(
+        app.ai.draft.ends_with('!'),
+        "typing while AI composer is focused must append to AI draft, not edit spreadsheet cell"
+    );
+    assert!(app.editing.is_none());
+    let _ = step(&mut app, vec![key_event(Key::Tab, true)]);
+    assert!(
+        !ctx.memory(|m| m.has_focus(ai_te_id)),
+        "Tab inside AI composer must not be drained before egui focus traversal"
+    );
+
+    // 5) Overlapping manual edit bumps UndoStack done_revision -> re-evaluates exactly once and flips undo eligibility.
+    app.ai.undo_check_evals = 0;
+    let txn_conflict = app.txn_begin(&[(0, 10)]);
+    app.wb.sheet_mut(0).set(0, 10, Cell { value: Value::Number(777.0), formula: None });
+    app.txn_end("Manual conflict", txn_conflict);
+    let out_conflict = step(&mut app, vec![]);
+    assert_eq!(
+        app.ai.undo_check_evals, 1,
+        "overlapping edit must invalidate undo_check_cache and re-evaluate exactly once"
+    );
+    assert!(
+        !has_rendered_substr(&out_conflict, "撤销本轮表格编辑"),
+        "conflicting manual edit on (0, 10) must revoke one-click undo eligibility"
+    );
+    let _ = step(&mut app, vec![]);
+    assert_eq!(
+        app.ai.undo_check_evals, 1,
+        "subsequent steady frame must hit updated undo_check_cache with 0 extra evaluations"
+    );
+
+    // 6) M9 lifecycle: closing AI sidebar clears all transient render/check caches.
+    app.toggle_ai_from_ui(&ctx);
+    assert!(!app.ai.open);
+    assert_eq!(
+        app.ai.render_cache_counts(),
+        (0, 0, 0, 0, 0, false),
+        "closing AI sidebar must release card_heights, markdown_cache, undo/tool/user/draft caches"
+    );
+}

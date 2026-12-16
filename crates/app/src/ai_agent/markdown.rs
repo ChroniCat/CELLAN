@@ -23,27 +23,29 @@ std::thread_local! {
     static TEST_PARSED_BLOCKS_TOTAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_PARSE_INLINES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_LAYOUT_JOB_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_GALLEY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct TestPerfCounters {
-    parse_blocks_calls: usize,
-    parsed_blocks_total: usize,
-    parse_inlines_calls: usize,
-    layout_job_builds: usize,
+pub(crate) struct TestPerfCounters {
+    pub(crate) parse_blocks_calls: usize,
+    pub(crate) parsed_blocks_total: usize,
+    pub(crate) parse_inlines_calls: usize,
+    pub(crate) layout_job_builds: usize,
 }
 
 #[cfg(test)]
-fn reset_test_perf_counters() {
+pub(crate) fn reset_test_perf_counters() {
     TEST_PARSE_BLOCKS_CALLS.with(|c| c.set(0));
     TEST_PARSED_BLOCKS_TOTAL.with(|c| c.set(0));
     TEST_PARSE_INLINES_CALLS.with(|c| c.set(0));
     TEST_LAYOUT_JOB_BUILDS.with(|c| c.set(0));
+    TEST_GALLEY_BUILDS.with(|c| c.set(0));
 }
 
 #[cfg(test)]
-fn read_test_perf_counters() -> TestPerfCounters {
+pub(crate) fn read_test_perf_counters() -> TestPerfCounters {
     TestPerfCounters {
         parse_blocks_calls: TEST_PARSE_BLOCKS_CALLS.with(std::cell::Cell::get),
         parsed_blocks_total: TEST_PARSED_BLOCKS_TOTAL.with(std::cell::Cell::get),
@@ -52,10 +54,26 @@ fn read_test_perf_counters() -> TestPerfCounters {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn read_test_galley_builds() -> usize {
+    TEST_GALLEY_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_galley_builds() {
+    TEST_GALLEY_BUILDS.with(|c| c.set(0));
+}
+
 #[inline]
 fn record_layout_job_build() {
     #[cfg(test)]
     TEST_LAYOUT_JOB_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
+#[inline]
+fn record_galley_build() {
+    #[cfg(test)]
+    TEST_GALLEY_BUILDS.with(|c| c.set(c.get() + 1));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1038,6 +1056,13 @@ fn hit_test_link<'a>(
 struct PreparedInline {
     job: LayoutJob,
     links: Vec<(usize, usize, String)>,
+    galley: Option<(u32, egui::Align, std::sync::Arc<egui::Galley>)>,
+}
+
+impl PreparedInline {
+    fn clear_galley(&mut self) {
+        self.galley = None;
+    }
 }
 
 #[derive(Clone)]
@@ -1052,6 +1077,9 @@ struct PreparedCodeBlock {
     lang_job_normal: LayoutJob,
     lang_job_copied: LayoutJob,
     code_job: LayoutJob,
+    lang_galley_normal: Option<std::sync::Arc<egui::Galley>>,
+    lang_galley_copied: Option<std::sync::Arc<egui::Galley>>,
+    code_galley: Option<std::sync::Arc<egui::Galley>>,
 }
 
 #[derive(Clone)]
@@ -1066,6 +1094,7 @@ struct PreparedTable {
     table_w: f32,
     col_ws: Vec<f32>,
     meta_job: LayoutJob,
+    meta_galley: Option<std::sync::Arc<egui::Galley>>,
     header_cells: Vec<PreparedTableCell>,
     body_rows: Vec<Vec<PreparedTableCell>>,
     row_heights: Vec<Option<f32>>,
@@ -1081,6 +1110,43 @@ enum PreparedBlock {
     Table(PreparedTable),
     Blockquote(PreparedInline),
     Rule,
+}
+
+impl PreparedBlock {
+    fn clear_galleys(&mut self) {
+        match self {
+            Self::Heading(inline) | Self::Paragraph(inline) | Self::Blockquote(inline) => {
+                inline.clear_galley();
+            }
+            Self::BulletList(items) => {
+                for item in items {
+                    item.clear_galley();
+                }
+            }
+            Self::OrderedList(list) => {
+                for item in &mut list.items {
+                    item.clear_galley();
+                }
+            }
+            Self::CodeBlock(code) => {
+                code.lang_galley_normal = None;
+                code.lang_galley_copied = None;
+                code.code_galley = None;
+            }
+            Self::Table(table) => {
+                table.meta_galley = None;
+                for cell in &mut table.header_cells {
+                    cell.inline.clear_galley();
+                }
+                for row in &mut table.body_rows {
+                    for cell in row {
+                        cell.inline.clear_galley();
+                    }
+                }
+            }
+            Self::Rule => {}
+        }
+    }
 }
 
 struct CachedBlock {
@@ -1102,6 +1168,13 @@ impl CachedBlock {
 
     fn invalidate_layout(&mut self) {
         self.prepared = None;
+        self.measured_height = None;
+    }
+
+    fn invalidate_galleys(&mut self) {
+        if let Some(prep) = self.prepared.as_mut() {
+            prep.clear_galleys();
+        }
         self.measured_height = None;
     }
 }
@@ -1182,18 +1255,26 @@ struct CachedMarkdownMessage {
     finalized: Vec<CachedBlock>,
     tail: Vec<CachedBlock>,
     style_sig: Option<StyleSig>,
+    font_atlas: crate::grid_render_cache::FontAtlasId,
     last_frame_seq: u64,
     last_use_seq: u64,
 }
 
 impl CachedMarkdownMessage {
-    fn new(text: &str, style_sig: StyleSig, frame_seq: u64, use_seq: u64) -> Self {
+    fn new(
+        text: &str,
+        style_sig: StyleSig,
+        font_atlas: crate::grid_render_cache::FontAtlasId,
+        frame_seq: u64,
+        use_seq: u64,
+    ) -> Self {
         let mut entry = Self {
             cached_text: text.to_owned(),
             finalized_end_byte: 0,
             finalized: Vec::new(),
             tail: Vec::new(),
             style_sig: Some(style_sig),
+            font_atlas,
             last_frame_seq: frame_seq,
             last_use_seq: use_seq,
         };
@@ -1201,7 +1282,11 @@ impl CachedMarkdownMessage {
         entry
     }
 
-    fn invalidate_all_layouts(&mut self, style_sig: StyleSig) {
+    fn invalidate_all_layouts(
+        &mut self,
+        style_sig: StyleSig,
+        font_atlas: crate::grid_render_cache::FontAtlasId,
+    ) {
         for b in &mut self.finalized {
             b.invalidate_layout();
         }
@@ -1209,6 +1294,17 @@ impl CachedMarkdownMessage {
             b.invalidate_layout();
         }
         self.style_sig = Some(style_sig);
+        self.font_atlas = font_atlas;
+    }
+
+    fn invalidate_all_galleys(&mut self, font_atlas: crate::grid_render_cache::FontAtlasId) {
+        for b in &mut self.finalized {
+            b.invalidate_galleys();
+        }
+        for b in &mut self.tail {
+            b.invalidate_galleys();
+        }
+        self.font_atlas = font_atlas;
     }
 
     fn reparse_all_blocks(&mut self) {
@@ -1335,7 +1431,7 @@ impl MarkdownRenderCache {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
 
@@ -1358,7 +1454,11 @@ fn build_prepared_inline(
     let (mut job, links) =
         build_inline_job_with_links(ctx, text, size, color, pal, max_w, base_bold);
     job.halign = halign;
-    PreparedInline { job, links }
+    PreparedInline {
+        job,
+        links,
+        galley: None,
+    }
 }
 
 fn build_heading_inline(
@@ -1450,16 +1550,54 @@ fn build_heading_inline(
             }
         }
     }
-    PreparedInline { job, links }
+    PreparedInline {
+        job,
+        links,
+        galley: None,
+    }
 }
 
-fn render_prepared_inline(ui: &mut egui::Ui, prepared: &PreparedInline, tip_salt: &str) {
+fn render_prepared_inline(
+    ui: &mut egui::Ui,
+    prepared: &mut PreparedInline,
+    tip_salt: &str,
+    selectable: bool,
+) {
+    let (wrap_w, halign, justify) = if prepared.links.is_empty() {
+        (
+            ui.available_width(),
+            ui.layout().horizontal_placement(),
+            ui.layout().horizontal_justify(),
+        )
+    } else {
+        (prepared.job.wrap.max_width, prepared.job.halign, prepared.job.justify)
+    };
+    let w_bits = wrap_w.to_bits();
+    let galley = if let Some((cw, ca, g)) = &prepared.galley
+        && *cw == w_bits
+        && *ca == halign
+    {
+        std::sync::Arc::clone(g)
+    } else {
+        let mut job = prepared.job.clone();
+        job.wrap.max_width = wrap_w;
+        job.halign = halign;
+        job.justify = justify;
+        record_galley_build();
+        let g = ui.fonts(|f| f.layout_job(job));
+        prepared.galley = Some((w_bits, halign, std::sync::Arc::clone(&g)));
+        g
+    };
+
     if prepared.links.is_empty() {
-        ui.add(egui::Label::new(prepared.job.clone()).selectable(true).wrap());
+        ui.add(egui::Label::new(galley).selectable(selectable));
         return;
     }
-    let galley = ui.fonts(|f| f.layout_job(prepared.job.clone()));
-    let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
+    let mut label = egui::Label::new(std::sync::Arc::clone(&galley)).selectable(selectable);
+    if !selectable {
+        label = label.sense(Sense::click());
+    }
+    let resp = ui.add(label);
     let galley_pos = match galley.job.halign {
         egui::Align::LEFT => resp.rect.left_top(),
         egui::Align::Center => resp.rect.center_top(),
@@ -1630,6 +1768,9 @@ fn prepare_code_block(
         lang_job_normal,
         lang_job_copied,
         code_job,
+        lang_galley_normal: None,
+        lang_galley_copied: None,
+        code_galley: None,
     }
 }
 
@@ -1817,13 +1958,21 @@ fn prepare_table(
     let mut header_cells = header_cells;
     for (ci, cell) in header_cells.iter_mut().enumerate() {
         let cw = col_ws[ci];
-        cell.inline.job.wrap.max_width = (cw - 16.0).max(20.0).max(40.0);
+        let next_w = (cw - 16.0).max(20.0).max(40.0);
+        if cell.inline.job.wrap.max_width.to_bits() != next_w.to_bits() {
+            cell.inline.job.wrap.max_width = next_w;
+            cell.inline.clear_galley();
+        }
     }
     let mut body_rows = body_rows;
     for row in &mut body_rows {
         for (ci, cell) in row.iter_mut().enumerate() {
             let cw = col_ws[ci];
-            cell.inline.job.wrap.max_width = (cw - 16.0).max(20.0).max(40.0);
+            let next_w = (cw - 16.0).max(20.0).max(40.0);
+            if cell.inline.job.wrap.max_width.to_bits() != next_w.to_bits() {
+                cell.inline.job.wrap.max_width = next_w;
+                cell.inline.clear_galley();
+            }
         }
     }
 
@@ -1844,6 +1993,7 @@ fn prepare_table(
         table_w,
         col_ws,
         meta_job,
+        meta_galley: None,
         header_cells,
         body_rows,
         row_heights,
@@ -1976,24 +2126,25 @@ fn render_prepared_block(
     pal: ThemePalette,
     avail_w: f32,
     is_sizing: bool,
+    selectable: bool,
 ) {
     match (block, prepared) {
         (MdBlock::Heading { level, .. }, PreparedBlock::Heading(inline)) => {
             if bi > 0 {
                 ui.add_space(if *level == 1 { 6.0 } else { 4.0 });
             }
-            render_prepared_inline(ui, inline, "md_hlink_tip");
+            render_prepared_inline(ui, inline, "md_hlink_tip", selectable);
         }
 
         (MdBlock::Paragraph(_), PreparedBlock::Paragraph(inline)) => {
-            render_prepared_inline(ui, inline, "md_link_tip");
+            render_prepared_inline(ui, inline, "md_link_tip", selectable);
         }
 
         (MdBlock::BulletList(_), PreparedBlock::BulletList(items)) => {
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let row_w = ui.available_width().max(60.0);
-                for inline in items.iter() {
+                for inline in items.iter_mut() {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         let (mr, _) = ui.allocate_exact_size(
@@ -2007,7 +2158,7 @@ fn render_prepared_block(
                         );
                         ui.vertical(|ui| {
                             ui.set_max_width((row_w - 14.0).max(40.0));
-                            render_prepared_inline(ui, inline, "md_link_tip");
+                            render_prepared_inline(ui, inline, "md_link_tip", selectable);
                         });
                     });
                 }
@@ -2019,7 +2170,7 @@ fn render_prepared_block(
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let row_w = ui.available_width().max(60.0);
                 let marker_w = prep.marker_w;
-                for ((marker, _), inline) in raw_items.iter().zip(prep.items.iter()) {
+                for ((marker, _), inline) in raw_items.iter().zip(prep.items.iter_mut()) {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         let (mr, _) = ui.allocate_exact_size(
@@ -2035,7 +2186,7 @@ fn render_prepared_block(
                         );
                         ui.vertical(|ui| {
                             ui.set_max_width((row_w - marker_w).max(40.0));
-                            render_prepared_inline(ui, inline, "md_link_tip");
+                            render_prepared_inline(ui, inline, "md_link_tip", selectable);
                         });
                     });
                 }
@@ -2043,7 +2194,16 @@ fn render_prepared_block(
         }
 
         (MdBlock::CodeBlock { lang, code, .. }, PreparedBlock::CodeBlock(prep)) => {
-            render_code_block_prepared(ui, root_id.with(("code", bi)), lang, code, prep, pal, avail_w);
+            render_code_block_prepared(
+                ui,
+                root_id.with(("code", bi)),
+                lang,
+                code,
+                prep,
+                pal,
+                avail_w,
+                selectable,
+            );
         }
 
         (MdBlock::Table { alignments, .. }, PreparedBlock::Table(prep)) => {
@@ -2054,6 +2214,7 @@ fn render_prepared_block(
                 prep,
                 pal,
                 is_sizing,
+                selectable,
             );
         }
 
@@ -2064,7 +2225,7 @@ fn render_prepared_block(
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
                     ui.set_max_width((q_w - 12.0).max(40.0));
-                    render_prepared_inline(ui, inline, "md_link_tip");
+                    render_prepared_inline(ui, inline, "md_link_tip", selectable);
                 });
             });
             let bar = Rect::from_min_max(
@@ -2091,6 +2252,7 @@ fn render_prepared_block(
 }
 
 /// 在开放式 AI 对话画布上使用消息与块级缓存渲染 Markdown 内容（支持流式增量更新与块级视口裁剪）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_markdown_cached(
     ui: &mut egui::Ui,
     cache: &mut MarkdownRenderCache,
@@ -2099,6 +2261,19 @@ pub(crate) fn render_markdown_cached(
     color: Color32,
     id_salt: impl std::hash::Hash,
     pal: ThemePalette,
+) {
+    render_markdown_cached_with_selection(ui, cache, text, base_size, color, id_salt, pal, true);
+}
+
+pub(crate) fn render_markdown_cached_with_selection(
+    ui: &mut egui::Ui,
+    cache: &mut MarkdownRenderCache,
+    text: &str,
+    base_size: f32,
+    color: Color32,
+    id_salt: impl std::hash::Hash,
+    pal: ThemePalette,
+    selectable: bool,
 ) {
     let root_id = ui.make_persistent_id(id_salt);
     if text.is_empty() {
@@ -2111,6 +2286,7 @@ pub(crate) fn render_markdown_cached(
     }
     let avail_w = ui.available_width().max(80.0);
     let style_sig = StyleSig::capture(ui.ctx(), avail_w, base_size, color, pal);
+    let font_atlas = crate::grid_render_cache::FontAtlasId::current(ui.ctx());
 
     cache.use_seq = cache.use_seq.wrapping_add(1);
     let use_seq = cache.use_seq;
@@ -2122,7 +2298,9 @@ pub(crate) fn render_markdown_cached(
         entry.last_use_seq = use_seq;
         let style_changed = entry.style_sig != Some(style_sig);
         if style_changed {
-            entry.invalidate_all_layouts(style_sig);
+            entry.invalidate_all_layouts(style_sig, font_atlas.clone());
+        } else if entry.font_atlas != font_atlas {
+            entry.invalidate_all_galleys(font_atlas.clone());
         }
 
         if text.len() == entry.cached_text.len() && text == entry.cached_text {
@@ -2177,13 +2355,14 @@ pub(crate) fn render_markdown_cached(
             entry.cached_text.clear();
             entry.cached_text.push_str(text);
             entry.style_sig = Some(style_sig);
+            entry.font_atlas = font_atlas;
             entry.reparse_all_blocks();
         }
     } else {
         cache.total_text_bytes += text.len();
         cache.entries.insert(
             root_id,
-            CachedMarkdownMessage::new(text, style_sig, frame_seq, use_seq),
+            CachedMarkdownMessage::new(text, style_sig, font_atlas, frame_seq, use_seq),
         );
         bytes_grew = true;
     }
@@ -2255,7 +2434,16 @@ pub(crate) fn render_markdown_cached(
             let y_before = ui.cursor().min.y;
             if let Some(prep) = cb.prepared.as_mut() {
                 render_prepared_block(
-                    ui, root_id, bi, &cb.block, prep, base_size, pal, avail_w, is_sizing,
+                    ui,
+                    root_id,
+                    bi,
+                    &cb.block,
+                    prep,
+                    base_size,
+                    pal,
+                    avail_w,
+                    is_sizing,
+                    selectable,
                 );
             }
             let y_after = ui.cursor().min.y;
@@ -2311,6 +2499,7 @@ pub(crate) fn render_markdown(
                 pal,
                 avail_w,
                 is_sizing,
+                true,
             );
         }
     });
@@ -2410,14 +2599,16 @@ fn markdown_table_palette(pal: ThemePalette) -> MarkdownTablePalette {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_code_block_prepared(
     ui: &mut egui::Ui,
     block_id: egui::Id,
     lang: &str,
     code: &str,
-    prep: &PreparedCodeBlock,
+    prep: &mut PreparedCodeBlock,
     pal: ThemePalette,
     avail_w: f32,
+    selectable: bool,
 ) {
     let copied_id = block_id.with("copied_until");
     let now = ui.ctx().input(|i| i.time);
@@ -2471,12 +2662,17 @@ fn render_code_block_prepared(
             } else {
                 38.0
             };
-            let lang_job = if show_copied {
-                prep.lang_job_copied.clone()
+            let lang_galley = if show_copied {
+                std::sync::Arc::clone(prep.lang_galley_copied.get_or_insert_with(|| {
+                    record_galley_build();
+                    ui.painter().layout_job(prep.lang_job_copied.clone())
+                }))
             } else {
-                prep.lang_job_normal.clone()
+                std::sync::Arc::clone(prep.lang_galley_normal.get_or_insert_with(|| {
+                    record_galley_build();
+                    ui.painter().layout_job(prep.lang_job_normal.clone())
+                }))
             };
-            let lang_galley = ui.painter().layout_job(lang_job);
             let lang_elided = lang_galley.elided;
             let lang_pos = Align2::LEFT_CENTER
                 .anchor_size(
@@ -2561,7 +2757,13 @@ fn render_code_block_prepared(
                         .max_height(260.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(prep.code_job.clone()).selectable(true));
+                            let code_galley = std::sync::Arc::clone(
+                                prep.code_galley.get_or_insert_with(|| {
+                                    record_galley_build();
+                                    ui.fonts(|f| f.layout_job(prep.code_job.clone()))
+                                }),
+                            );
+                            ui.add(egui::Label::new(code_galley).selectable(selectable));
                         });
                 });
         });
@@ -2596,6 +2798,7 @@ fn render_table_prepared(
     prep: &mut PreparedTable,
     pal: ThemePalette,
     is_sizing: bool,
+    selectable: bool,
 ) {
     let inner_w = prep.inner_w;
     let table_w = prep.table_w;
@@ -2645,7 +2848,10 @@ fn render_table_prepared(
                 egui::pos2(bar_r.right() - copy_w - 5.0, bar_r.top() + 4.0),
                 Vec2::new(copy_w, 18.0),
             );
-            let meta_g = ui.painter().layout_job(prep.meta_job.clone());
+            let meta_g = std::sync::Arc::clone(prep.meta_galley.get_or_insert_with(|| {
+                record_galley_build();
+                ui.painter().layout_job(prep.meta_job.clone())
+            }));
             let meta_pos = Align2::LEFT_CENTER
                 .anchor_size(egui::pos2(bar_r.left() + 8.0, bar_r.center().y), meta_g.size())
                 .min;
@@ -2727,14 +2933,15 @@ fn render_table_prepared(
                             ui.set_width(table_w);
                             paint_prepared_table_row(
                                 ui,
-                                &prep.header_cells,
+                                &mut prep.header_cells,
                                 alignments,
                                 &prep.col_ws,
+                                selectable,
                             );
                         });
 
                     // 数据行（首行采用表头加强分割线，隔行柔和斑马底纹；支持按行垂直视口裁剪）
-                    for (ri, row) in prep.body_rows.iter().enumerate() {
+                    for (ri, row) in prep.body_rows.iter_mut().enumerate() {
                         if !is_sizing
                             && let Some(cached_h) =
                                 prep.row_heights.get(ri).copied().flatten()
@@ -2763,7 +2970,13 @@ fn render_table_prepared(
                         }
                         row_frame.show(ui, |ui| {
                             ui.set_width(table_w);
-                            paint_prepared_table_row(ui, row, alignments, &prep.col_ws);
+                            paint_prepared_table_row(
+                                ui,
+                                row,
+                                alignments,
+                                &prep.col_ws,
+                                selectable,
+                            );
                         });
                         let row_h = (ui.cursor().min.y - row_y0).max(0.0);
                         if row_h > 0.0 && row_h.is_finite() && ri < prep.row_heights.len() {
@@ -2776,9 +2989,10 @@ fn render_table_prepared(
 
 fn paint_prepared_table_row(
     ui: &mut egui::Ui,
-    cells: &[PreparedTableCell],
+    cells: &mut [PreparedTableCell],
     alignments: &[TableAlign],
     col_ws: &[f32],
+    selectable: bool,
 ) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -2792,8 +3006,8 @@ fn paint_prepared_table_row(
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(8, 0))
                         .show(ui, |ui| {
-                            if let Some(cell) = cells.get(ci) {
-                                render_prepared_inline(ui, &cell.inline, "md_link_tip");
+                            if let Some(cell) = cells.get_mut(ci) {
+                                render_prepared_inline(ui, &mut cell.inline, "md_link_tip", selectable);
                             }
                         });
                 },
@@ -3840,5 +4054,107 @@ let x = 1;\n\
         app.ai.clear_conversation();
         assert_eq!(app.ai.markdown_cache.len(), 0);
         assert_eq!(app.ai.markdown_cache.total_text_bytes(), 0);
+    }
+
+    #[test]
+    fn galley_cache_reuses_across_frames_and_invalidates_on_font_atlas_and_width() {
+        let ctx = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let md = "\
+## 经营分析
+
+- 合计 `=SUM(B2:B10)` 为 **¥1,032.5 万**，参考 [明细](https://example.com)
+
+```excel
+=IF(C2=0, 0, (C2-D2)/C2)
+```
+
+| 部门 | 营收 | 毛利率 |
+| :--- | ---: | ---: |
+| 华东区 | 482.0 | **36.2%** |
+| 西北区 | 154.0 | 21.8% |
+";
+        let mut cache = MarkdownRenderCache::default();
+        let run_cached = |cache: &mut MarkdownRenderCache, width: f32, selectable: bool| -> f32 {
+            let mut h = 0.0_f32;
+            let raw_w = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width + 24.0, 640.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_w, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(width);
+                    ui.set_width(width);
+                    let y0 = ui.cursor().min.y;
+                    render_markdown_cached_with_selection(
+                        ui, cache, md, 13.0, pal.text, "galley_reuse", pal, selectable,
+                    );
+                    h = ui.cursor().min.y - y0;
+                });
+            });
+            h
+        };
+
+        // Frame 1: cold populate builds blocks, layouts, and galleys.
+        reset_test_perf_counters();
+        let h_320 = run_cached(&mut cache, 320.0, true);
+        assert!(read_test_galley_builds() >= 10, "cold render must shape heading, list, code, and table galleys");
+
+        // Frame 2 (same width, selectable=true) & Frame 3 (selectable=false) & Frame 4 (selectable=true):
+        // zero re-parse, zero LayoutJob rebuild, zero Galley rebuild.
+        for selectable in [true, false, true] {
+            reset_test_perf_counters();
+            let h = run_cached(&mut cache, 320.0, selectable);
+            assert_eq!(read_test_perf_counters(), TestPerfCounters::default());
+            assert_eq!(
+                read_test_galley_builds(),
+                0,
+                "repeat frame (selectable={selectable}) must reuse cached Arc<Galley> with 0 builds"
+            );
+            assert!((h - h_320).abs() < 0.01);
+        }
+
+        // Font atlas swap: must rebuild galleys cleanly WITHOUT re-parsing blocks/inlines or rebuilding LayoutJobs.
+        let mut defs = ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone());
+        let prop = defs.families[&egui::FontFamily::Proportional].clone();
+        defs.families
+            .insert(egui::FontFamily::Name("md-galley-atlas-swap".into()), prop);
+        ctx.set_fonts(defs);
+        reset_test_perf_counters();
+        let _ = run_cached(&mut cache, 320.0, true);
+        let after_swap = read_test_perf_counters();
+        assert_eq!(after_swap.parse_blocks_calls, 0, "atlas swap must not re-parse AST");
+        assert_eq!(after_swap.parse_inlines_calls, 0, "atlas swap must not re-parse inlines");
+        assert_eq!(after_swap.layout_job_builds, 0, "atlas swap must reuse existing LayoutJobs");
+        assert!(
+            read_test_galley_builds() >= 10,
+            "atlas swap must invalidate cached galleys and rebuild against new atlas"
+        );
+        reset_test_perf_counters();
+        let _ = run_cached(&mut cache, 320.0, true);
+        assert_eq!(read_test_galley_builds(), 0, "post-swap steady frame must hit galley cache again");
+
+        // Width change (320 -> 220): rebuilds galleys and matches uncached height.
+        reset_test_perf_counters();
+        let h_220 = run_cached(&mut cache, 220.0, true);
+        assert!(read_test_galley_builds() > 0, "width change must re-shape galleys");
+        let mut ref_h_220 = 0.0_f32;
+        let raw_220 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(244.0, 640.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_220, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(220.0);
+                ui.set_width(220.0);
+                let y0 = ui.cursor().min.y;
+                render_markdown(ui, md, 13.0, pal.text, "galley_ref_220", pal);
+                ref_h_220 = ui.cursor().min.y - y0;
+            });
+        });
+        assert!(
+            (h_220 - ref_h_220).abs() < 0.5,
+            "resized cached height {h_220} must match uncached {ref_h_220}"
+        );
     }
 }

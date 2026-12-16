@@ -195,13 +195,17 @@ pub(crate) fn compute_idle_repaint_interval(
 }
 
 /// 判断本帧是否处于纯净网格 / 格内编辑 / 编辑栏打字热路径（可安全清空已消费的 Key/Text/Ime 事件）。
+///
+/// 停靠式侧边栏（AI 助手、批注、透视字段等）不阻塞网格输入，当焦点位于网格或格内/编辑栏编辑器且无任何
+/// 模态/浮动窗口/弹出菜单打开时，仍允许帧尾清空已消费的网格键入与导航事件，避免 6 帧 VSync 级联重绘。
 pub(crate) fn is_clean_grid_typing_surface(
     has_any_non_grid_overlay: bool,
     ctx: &egui::Context,
 ) -> bool {
     !has_any_non_grid_overlay
-        && !ui_kit::any_overlay_or_side_panel_open(ctx)
+        && !ui_kit::any_dialog_or_floating_window_open(ctx)
         && !ctx.memory(|m| m.any_popup_open())
+        && !ui_kit::any_text_edit_context_menu_open(ctx)
 }
 
 /// 判断当对话框/侧边栏内某个可编辑 `TextEdit` 处于稳态焦点时，帧尾是否可安全清空已消费事件。
@@ -6323,13 +6327,16 @@ fn drain_consumed_typing_events(
     chrome_key_before_ui: CenterChromeKey,
     focused_before_ui: Option<egui::Id>,
 ) {
+    let is_grid_or_editor = |id: Option<egui::Id>| {
+        id.is_none_or(|id| id == egui::Id::new("grid_edit") || id == egui::Id::new("fx_edit"))
+    };
     let focused_after_ui = ctx.memory(|m| m.focused());
-    let focused_grid_or_editor = focused_after_ui.is_none_or(|id| {
-        id == egui::Id::new("grid_edit") || id == egui::Id::new("fx_edit")
-    });
+    let focused_grid_or_editor =
+        is_grid_or_editor(focused_before_ui) && is_grid_or_editor(focused_after_ui);
     if clean_typing_surface_before
         && is_clean_grid_typing_surface(host.has_any_non_grid_overlay(), ctx)
         && focused_grid_or_editor
+        && chrome_key_before_ui.overlay_fp == host.center_chrome_key().overlay_fp
     {
         ctx.input_mut(|i| {
             i.events.retain(|ev| {

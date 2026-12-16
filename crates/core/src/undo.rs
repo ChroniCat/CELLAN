@@ -376,8 +376,61 @@ impl Action {
     }
 }
 
+#[derive(Default)]
+struct TrackedEntries {
+    entries: Vec<Entry>,
+    rev: u64,
+}
+
+impl TrackedEntries {
+    #[inline]
+    fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    #[inline]
+    fn as_mut_vec(&mut self) -> &mut Vec<Entry> {
+        self.rev = self.rev.wrapping_add(1);
+        &mut self.entries
+    }
+
+    #[inline]
+    fn push(&mut self, entry: Entry) {
+        self.as_mut_vec().push(entry);
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Entry> {
+        self.as_mut_vec().pop()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.as_mut_vec().clear();
+        }
+    }
+}
+
+impl std::ops::Deref for TrackedEntries {
+    type Target = [Entry];
+
+    #[inline]
+    fn deref(&self) -> &[Entry] {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for TrackedEntries {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Entry] {
+        self.rev = self.rev.wrapping_add(1);
+        &mut self.entries
+    }
+}
+
 pub struct UndoStack {
-    done: Vec<Entry>,
+    done: TrackedEntries,
     undone: Vec<Entry>,
     pending_compaction: bool,
     /// 最多保留多少步
@@ -9379,7 +9432,7 @@ fn restore_structure(
 impl Default for UndoStack {
     fn default() -> Self {
         Self {
-            done: Vec::new(),
+            done: TrackedEntries::default(),
             undone: Vec::new(),
             pending_compaction: false,
             limit: 200,
@@ -9510,7 +9563,7 @@ impl UndoStack {
     }
 
     fn push_done(&mut self, entry: Entry) {
-        Self::compact_top_pivot_in(&mut self.done);
+        Self::compact_top_pivot_in(self.done.as_mut_vec());
         self.done.push(entry);
     }
 
@@ -9521,7 +9574,7 @@ impl UndoStack {
 
     fn pop_done(&mut self) -> Option<Entry> {
         let popped = self.done.pop()?;
-        Self::inflate_top_pivot_in(&mut self.done);
+        Self::inflate_top_pivot_in(self.done.as_mut_vec());
         Some(popped)
     }
 
@@ -10257,7 +10310,7 @@ impl UndoStack {
         if !self.pending_compaction { return false; }
         self.pending_compaction = false;
         let mut completed = false;
-        for entry in &mut self.done {
+        for entry in self.done.iter_mut() {
             if let Entry::Tx(stamp, action) = entry
                 && let crate::tx::TxDelta::Structure(history) = &mut action.delta
             {
@@ -10294,7 +10347,7 @@ impl UndoStack {
         let limit = if self.limit == 0 { 200 } else { self.limit };
         if self.done.len() > limit {
             let excess = self.done.len() - limit;
-            Self::drain_with_offload(&mut self.done, excess);
+            Self::drain_with_offload(self.done.as_mut_vec(), excess);
         }
         if self.undone.len() > limit {
             let excess = self.undone.len() - limit;
@@ -10347,7 +10400,7 @@ impl UndoStack {
             }
         }
         if drop_done > 0 {
-            Self::drain_with_offload(&mut self.done, drop_done);
+            Self::drain_with_offload(self.done.as_mut_vec(), drop_done);
         }
         if drop_undone > 0 {
             Self::drain_with_offload(&mut self.undone, drop_undone);
@@ -10715,7 +10768,11 @@ impl UndoStack {
     }
 
     pub fn confirm_room_tx_patch(&mut self, transaction: u64, redo: bool) -> bool {
-        let (from, to) = if redo { (&mut self.undone, &mut self.done) } else { (&mut self.done, &mut self.undone) };
+        let (from, to) = if redo {
+            (&mut self.undone, self.done.as_mut_vec())
+        } else {
+            (self.done.as_mut_vec(), &mut self.undone)
+        };
         if !matches!(
             from.last(),
             Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::RoomPatch { transaction: tx, .. }, .. })) if *tx == transaction
@@ -10754,6 +10811,13 @@ impl UndoStack {
         (self.done.len(), self.undone.len())
     }
 
+    /// Monotonic revision token for the `done` stack plus active collaboration `site`.
+    /// Any mutation to `done` advances the revision, letting UI caches memoize `can_group_undo`.
+    #[inline]
+    pub fn done_revision(&self) -> (u64, u32) {
+        (self.done.rev(), self.site)
+    }
+
     /// Mark a synchronous edit so its undo records can be identified even if
     /// the history limit evicts old records or another workbook is activated.
     pub fn checkpoint(&self) -> u64 {
@@ -10788,9 +10852,11 @@ impl UndoStack {
                 }
             } else {
                 has_later_edit = true;
-                match entry.simple_cells() {
-                    Some(keys) => later_cells.extend(keys),
-                    None => structural_barrier = true,
+                if !structural_barrier {
+                    match entry.simple_cells() {
+                        Some(keys) => later_cells.extend(keys),
+                        None => structural_barrier = true,
+                    }
                 }
             }
         }
@@ -10808,7 +10874,7 @@ impl UndoStack {
         };
         let wanted: HashSet<_> = ids.iter().copied().collect();
         self.done[first..].sort_by_key(|entry| wanted.contains(&entry.id()));
-        Self::inflate_top_pivot_in(&mut self.done);
+        Self::inflate_top_pivot_in(self.done.as_mut_vec());
         self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::DoneTop);
         true
     }
@@ -10817,7 +10883,11 @@ impl UndoStack {
         match replay {
             None => if let Some(entry) = self.done.last_mut() { entry.stamp_mut().sort_created = Some(first_ts); },
             Some(redo) => {
-                let (from,to) = if redo { (&self.undone,&mut self.done) } else { (&self.done,&mut self.undone) };
+                let (from, to): (&[Entry], &mut [Entry]) = if redo {
+                    (&self.undone, &mut *self.done)
+                } else {
+                    (&self.done, &mut self.undone)
+                };
                 if let Some(entry) = to.last_mut() {
                     entry.stamp_mut().sort_replay = Some((first_ts,redo,from.last().map(Entry::id)));
                 }
@@ -10828,7 +10898,7 @@ impl UndoStack {
     pub fn reject_sort(&mut self, first_ts: u64) {
         let mut modified_anchor = None;
         for (anchor, stack) in [
-            (BudgetAnchor::DoneTop, &mut self.done),
+            (BudgetAnchor::DoneTop, self.done.as_mut_vec()),
             (BudgetAnchor::UndoneTop, &mut self.undone),
         ] {
             if let Some(i) = stack.iter().position(|e| e.stamp().sort_created == Some(first_ts)) {
@@ -10843,7 +10913,11 @@ impl UndoStack {
             return;
         }
         for redo in [false,true] {
-            let (from,to) = if redo { (&mut self.done,&mut self.undone) } else { (&mut self.undone,&mut self.done) };
+            let (from, to) = if redo {
+                (self.done.as_mut_vec(), &mut self.undone)
+            } else {
+                (&mut self.undone, self.done.as_mut_vec())
+            };
             if let Some(index) = from.iter().position(|e| e.stamp().sort_replay.is_some_and(|(ts,r,_)| ts == first_ts && r == redo)) {
                 let mut entry = from.remove(index);
                 Self::inflate_top_pivot_in(from);
@@ -12509,6 +12583,98 @@ mod tests {
             assert_eq!(wb.sheets[0].style_of(r, 0), expected_after.sheets[0].style_of(r, 0));
         }
         assert_eq!(wb.sheets[1].get(0, 0), expected_after.sheets[1].get(0, 0));
+    }
+
+    #[test]
+    fn done_revision_advances_on_every_done_mutation_and_site_change() {
+        let mut wb = wb();
+        wb.sheets[0].set(0, 1, Cell { value: Value::Number(2.0), formula: None });
+        wb.sheets[0].set(0, 2, Cell { value: Value::Number(3.0), formula: None });
+        wb.sheets[0].set(0, 3, Cell { value: Value::Number(4.0), formula: None });
+        let mut stack = UndoStack::new();
+        assert_eq!(stack.done_revision(), (0, 0));
+
+        // 1) Push advances done_revision monotonically; read-only queries never bump it.
+        let cp1 = stack.checkpoint();
+        stack.push(edit(&mut wb, 0, 0, 10.0));
+        let ids1 = stack.ids_since(cp1);
+        let r1 = stack.done_revision();
+        assert!(r1.0 > 0 && r1.1 == 0);
+
+        let cp2 = stack.checkpoint();
+        stack.push(edit(&mut wb, 0, 1, 20.0));
+        let ids2 = stack.ids_since(cp2);
+        let r2 = stack.done_revision();
+        assert!(r2.0 > r1.0);
+
+        assert!(stack.can_group_undo(&ids1));
+        assert!(stack.can_group_undo(&ids2));
+        assert_eq!(
+            stack.done_revision(),
+            r2,
+            "read-only can_group_undo/ids_since queries must not mutate done_revision"
+        );
+
+        // 2) Reordering via prepare_group_undo mutates `done` and must advance rev.
+        assert!(stack.prepare_group_undo(&ids1));
+        let r_prep = stack.done_revision();
+        assert!(r_prep.0 > r2.0, "prepare_group_undo must bump done_revision");
+
+        // 3) Undo and redo each advance done_revision monotonically.
+        assert!(stack.undo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        let r_undo = stack.done_revision();
+        assert!(r_undo.0 > r_prep.0);
+        assert!(!stack.can_group_undo(&ids1));
+
+        assert!(stack.redo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        let r_redo = stack.done_revision();
+        assert!(r_redo.0 > r_undo.0);
+        assert!(stack.can_group_undo(&ids1));
+
+        // 4) Structural barrier blocks earlier actions even when followed by additional simple edits.
+        let op = crate::structural::Structural::InsertRows { at: 5, n: 1 };
+        let before = snapshot_structure(&wb, 0, &op);
+        let after = before.capture_after(&wb);
+        stack.push_structure("插入行", before, after, (0, 5, 0));
+        stack.push(edit(&mut wb, 0, 3, 40.0));
+        assert!(
+            !stack.can_group_undo(&ids1),
+            "structural barrier must block earlier group undo even after later simple edits"
+        );
+
+        // 5) set_site changes the site component of done_revision, clears prior history, and enforces ownership.
+        let r_before_site = stack.done_revision();
+        stack.set_site(2);
+        let r_site2 = stack.done_revision();
+        assert!(r_site2.0 > r_before_site.0, "set_site must advance done_revision");
+        assert_eq!(r_site2.1, 2);
+        assert!(!stack.can_group_undo(&ids1));
+
+        let mut foreign_action = edit(&mut wb, 0, 2, 30.0);
+        foreign_action.by_site = 1;
+        let cp_foreign = stack.checkpoint();
+        stack.push(foreign_action);
+        let ids_foreign = stack.ids_since(cp_foreign);
+        assert!(
+            !stack.can_group_undo(&ids_foreign),
+            "site 2 must not group-undo an entry owned by site 1"
+        );
+
+        let cp_own = stack.checkpoint();
+        stack.push(edit(&mut wb, 0, 3, 50.0));
+        let ids_own = stack.ids_since(cp_own);
+        assert!(
+            stack.can_group_undo(&ids_own),
+            "site 2 must group-undo its own action"
+        );
+
+        // 6) clear() advances done_revision so any cached checks invalidate.
+        let r_before_clear = stack.done_revision();
+        stack.clear();
+        assert!(
+            stack.done_revision().0 > r_before_clear.0,
+            "clear() must advance done_revision"
+        );
     }
 }
 

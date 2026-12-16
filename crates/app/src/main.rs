@@ -15249,8 +15249,9 @@ impl SheetApp {
             || self.chrome.error_badge_open
             || self.find.open
             || self.find.find_all_open
-            || self.ai.open
-            || self.app.non_ai_sidebar().is_some()
+            || self.ai.attach_menu_open
+            || self.ai.confirm_new_chat
+            || self.ai.pending_turbo_confirm.is_some()
             || self.pivot_ui.grid_filter.is_some()
             || self.pivot_ui.create_wizard.is_some()
             || self.pivot_ui.change_source.is_some()
