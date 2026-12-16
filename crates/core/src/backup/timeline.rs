@@ -1,10 +1,10 @@
 //! Persistent per-user workbook versions. Capture uses the bytes written by the
 //! application's ordinary save, including its signature and unmodeled parts.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,8 +13,62 @@ pub const MAX_VERSIONS: usize = 10;
 pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const BLOCK: usize = 1024 * 1024;
 const ENTROPY: &[u8] = b"CELLAN local workbook versions v1";
+const ENTROPY_V2: &[u8] = b"CELLAN local workbook versions v2";
 const HEADER: &[u8; 8] = b"CLNHIST1";
+const HEADER_V2: &[u8; 8] = b"CLNHIST2";
+const V2_SALT_LEN: usize = 16;
+const V2_TAG_LEN: usize = 32;
+/// Authenticated header prefix per chunk: `HEADER_V2 (8) || file_salt (16) || chunk_idx_le (8) || plain_len_le (4)`.
+const V2_AAD_LEN: usize = 8 + V2_SALT_LEN + 8 + 4;
+const V2_MAX_WRAPPED_KEY_LEN: usize = 65536;
 const PENDING: &str = ".capture.pending";
+
+fn derive_v2_keys(master: &[u8; 32], salt: &[u8; V2_SALT_LEN]) -> ([u8; 32], [u8; 32]) {
+    let derive = |label: &[u8]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(label);
+        h.update(salt);
+        h.update(master);
+        h.finalize().into()
+    };
+    (
+        derive(b"CELLAN-timeline-v2:enc:"),
+        derive(b"CELLAN-timeline-v2:mac:"),
+    )
+}
+
+#[inline]
+fn chunk_nonce_v2(salt: &[u8; V2_SALT_LEN], chunk_idx: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[..8].copy_from_slice(&chunk_idx.to_le_bytes());
+    nonce[8..12].copy_from_slice(&salt[..4]);
+    nonce
+}
+
+#[inline]
+fn ct_eq_32(a: &[u8; 32], b: &[u8]) -> bool {
+    if b.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn read_chunk_full(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
 
 #[derive(Clone, Debug)]
 pub struct Version {
@@ -190,33 +244,43 @@ fn reclaim_idle_preparation(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Capture a newly saved version, sealing and hashing the same stream in one pass.
+/// Capture a newly saved version, sealing and hashing the same stream in one pass
+/// using `CLNHIST2` envelope encryption (1 DPAPI key wrap + ChaCha20 + HMAC-SHA256).
 pub fn capture(root: &Path, source: &Path) -> Result<()> {
-    capture_with_limits(root, source, MAX_VERSIONS, MAX_BYTES, false)
+    capture_with_limits_and_source(root, source, None, None, MAX_VERSIONS, MAX_BYTES, false)
 }
 
 /// A pre-save file normally already has an identical archived version. Hash the
-/// existing handle first so ordinary saves do not reseal that version with DPAPI.
+/// existing handle first so ordinary saves do not reseal that version.
 pub fn capture_existing(root: &Path, source: &Path) -> Result<()> {
-    capture_with_limits(root, source, MAX_VERSIONS, MAX_BYTES, true)
+    capture_with_limits_and_source(root, source, None, None, MAX_VERSIONS, MAX_BYTES, true)
 }
 
-fn capture_with_limits(
+/// Capture a version for `logical_target`, optionally reading from a verified local retained
+/// copy (`read_source = Some((local_path, expected_digest))`) and/or short-circuiting
+/// `check_existing` via a caller-verified `known_digest` without re-reading the file.
+///
+/// Always buckets history under `logical_target` (never `local_path`) and transparently
+/// falls back to reading `logical_target` if opening or digest-verifying `local_path` fails.
+pub fn capture_from_verified_source(
     root: &Path,
-    source: &Path,
-    count: usize,
-    budget: u64,
+    logical_target: &Path,
+    read_source: Option<(&Path, [u8; 32])>,
+    known_digest: Option<[u8; 32]>,
     check_existing: bool,
 ) -> Result<()> {
-    ensure!(count > 0, "本地历史至少需保留一个版本");
-    // Canonical Windows paths use the extended-length prefix, including on redirected profiles.
-    let root = protect_directory_canonical(root)?;
-    let dir = directory(&root, source)?;
-    fs::create_dir_all(&dir)?;
-    // Acquire before opening the source: two writers for this document cannot
-    // publish an older file handle after a newer one. Other documents prepare independently.
-    let _document_lock = exclusive_lock(&dir.join("capture.lock"))?;
-    remove_pending(&dir)?;
+    capture_with_limits_and_source(
+        root,
+        logical_target,
+        read_source,
+        known_digest,
+        MAX_VERSIONS,
+        MAX_BYTES,
+        check_existing,
+    )
+}
+
+fn open_capture_input(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
@@ -224,57 +288,190 @@ fn capture_with_limits(
         use std::os::windows::fs::OpenOptionsExt;
         opts.share_mode(1 | 4); // Allow atomic replacement, deny in-place writes during capture.
     }
-    let mut input = opts.open(source)?;
+    opts.open(path)
+}
+
+fn seal_stream_v2(
+    input: &mut impl Read,
+    dir: &Path,
+    budget: u64,
+) -> Result<(tempfile::NamedTempFile, String)> {
+    let mut master_key = [0u8; 32];
+    let mut file_salt = [0u8; V2_SALT_LEN];
+    getrandom::fill(&mut master_key)
+        .map_err(|e| anyhow::anyhow!("生成本地历史主密钥失败：{e}"))?;
+    getrandom::fill(&mut file_salt)
+        .map_err(|e| anyhow::anyhow!("生成本地历史随机盐失败：{e}"))?;
+    let wrapped_key = crate::audit::dpapi_protect(&master_key, ENTROPY_V2)?;
     ensure!(
-        input.metadata()?.len() <= budget,
-        "此文件超过本地历史空间上限"
+        !wrapped_key.is_empty() && wrapped_key.len() <= V2_MAX_WRAPPED_KEY_LEN,
+        "历史文件密钥封装异常"
     );
-    let global_lock = root.join("history.lock");
-    let mut buf = vec![0u8; BLOCK];
-    if check_existing && let Some((_, previous)) = entries(&dir)?.first() {
-        let mut hash = Sha256::new();
-        loop {
-            let got = input.read(&mut buf)?;
-            if got == 0 {
-                break;
-            }
-            hash.update(&buf[..got]);
-        }
-        let digest = crate::audit::hex_encode(&hash.finalize());
-        if digest == previous.sha256 {
-            let _publish = exclusive_lock(&global_lock)?;
-            // Rotation on another document may have evicted this version while hashing.
-            if let Some((_, latest)) = entries(&dir)?.first()
-                && latest.sha256 == digest
-            {
-                return prune_after_capture(&root, &dir, &latest.path, count, budget);
-            }
-        }
-        input.rewind()?;
-    }
-    let mut hash = Sha256::new();
+    let (enc_key, mac_key) = derive_v2_keys(&master_key, &file_salt);
+
     let mut tmp = tempfile::Builder::new()
         .prefix(PENDING)
         .rand_bytes(0)
-        .tempfile_in(&dir)?;
-    tmp.write_all(HEADER)?;
-    loop {
-        let got = input.read(&mut buf)?;
-        if got == 0 {
-            break;
+        .tempfile_in(dir)?;
+    let mut hash = Sha256::new();
+    let mut frame = vec![0u8; V2_AAD_LEN + BLOCK];
+    frame[..8].copy_from_slice(HEADER_V2);
+    frame[8..8 + V2_SALT_LEN].copy_from_slice(&file_salt);
+
+    {
+        let mut writer = BufWriter::with_capacity(256 * 1024, tmp.as_file_mut());
+        writer.write_all(HEADER_V2)?;
+        writer.write_all(&file_salt)?;
+        writer.write_all(&(wrapped_key.len() as u32).to_le_bytes())?;
+        writer.write_all(&wrapped_key)?;
+
+        let mut chunk_idx = 0u64;
+        loop {
+            let got = read_chunk_full(input, &mut frame[V2_AAD_LEN..])?;
+            if got == 0 {
+                break;
+            }
+            hash.update(&frame[V2_AAD_LEN..V2_AAD_LEN + got]);
+            frame[24..32].copy_from_slice(&chunk_idx.to_le_bytes());
+            frame[32..36].copy_from_slice(&(got as u32).to_le_bytes());
+            let nonce = chunk_nonce_v2(&file_salt, chunk_idx);
+            crate::wire::apply_keystream(&enc_key, 1, &nonce, &mut frame[V2_AAD_LEN..V2_AAD_LEN + got]);
+            let tag = crate::wire::hmac_sha256(&mac_key, &frame[..V2_AAD_LEN + got]);
+            writer.write_all(&frame[32..36])?;
+            writer.write_all(&frame[V2_AAD_LEN..V2_AAD_LEN + got])?;
+            writer.write_all(&tag)?;
+            chunk_idx = chunk_idx
+                .checked_add(1)
+                .context("历史文件数据块数量溢出")?;
         }
-        hash.update(&buf[..got]);
-        let sealed = crate::audit::dpapi_protect(&buf[..got], ENTROPY)?;
-        tmp.write_all(&(sealed.len() as u32).to_le_bytes())?;
-        tmp.write_all(&sealed)?;
+        frame[24..32].copy_from_slice(&chunk_idx.to_le_bytes());
+        frame[32..36].copy_from_slice(&0u32.to_le_bytes());
+        let eof_tag = crate::wire::hmac_sha256(&mac_key, &frame[..V2_AAD_LEN]);
+        writer.write_all(&0u32.to_le_bytes())?;
+        writer.write_all(&eof_tag)?;
+        writer.flush()?;
     }
-    tmp.write_all(&0u32.to_le_bytes())?;
+
     tmp.as_file().sync_all()?;
     ensure!(
         tmp.as_file().metadata()?.len() <= budget,
         "此版本超过本地历史空间上限"
     );
     let digest = crate::audit::hex_encode(&hash.finalize());
+    Ok((tmp, digest))
+}
+
+#[cfg(test)]
+fn capture_with_limits(
+    root: &Path,
+    source: &Path,
+    count: usize,
+    budget: u64,
+    check_existing: bool,
+) -> Result<()> {
+    capture_with_limits_and_source(root, source, None, None, count, budget, check_existing)
+}
+
+fn capture_with_limits_and_source(
+    root: &Path,
+    logical_target: &Path,
+    read_source: Option<(&Path, [u8; 32])>,
+    known_digest: Option<[u8; 32]>,
+    count: usize,
+    budget: u64,
+    check_existing: bool,
+) -> Result<()> {
+    ensure!(count > 0, "本地历史至少需保留一个版本");
+    // Canonical Windows paths use the extended-length prefix, including on redirected profiles.
+    let root = protect_directory_canonical(root)?;
+    let dir = directory(&root, logical_target)?;
+    fs::create_dir_all(&dir)?;
+    // Acquire before opening the source: two writers for this document cannot
+    // publish an older file handle after a newer one. Other documents prepare independently.
+    let _document_lock = exclusive_lock(&dir.join("capture.lock"))?;
+    remove_pending(&dir)?;
+    let global_lock = root.join("history.lock");
+
+    // Zero-read fast path: when caller already holds an authoritative pre-save digest
+    // (verified again at replace time) and it matches the latest archived version,
+    // skip reading the file entirely.
+    if check_existing
+        && let Some(expected_bytes) = known_digest
+        && let Some((_, previous)) = entries(&dir)?.first()
+    {
+        let expected_hex = crate::audit::hex_encode(&expected_bytes);
+        if previous.sha256 == expected_hex {
+            let meta_len = read_source
+                .filter(|(_, d)| *d == expected_bytes)
+                .and_then(|(p, _)| fs::metadata(p).ok().map(|m| m.len()))
+                .or_else(|| fs::metadata(logical_target).ok().map(|m| m.len()));
+            if let Some(len) = meta_len {
+                ensure!(len <= budget, "此文件超过本地历史空间上限");
+                let _publish = exclusive_lock(&global_lock)?;
+                if let Some((_, latest)) = entries(&dir)?.first()
+                    && latest.sha256 == expected_hex
+                {
+                    return prune_after_capture(&root, &dir, &latest.path, count, budget);
+                }
+            }
+        }
+    }
+
+    // Attempt reading from a verified local retained copy (`%TEMP%`) first so SMB targets
+    // are not re-read over the network; transparently fall back to `logical_target` on any
+    // open/read failure or digest mismatch.
+    let mut sealed_from_local: Option<(tempfile::NamedTempFile, String)> = None;
+    if let Some((local_path, expected_local_digest)) = read_source {
+        let expected_hex = crate::audit::hex_encode(&expected_local_digest);
+        if let Ok(mut local_input) = open_capture_input(local_path)
+            && let Ok(meta) = local_input.metadata()
+            && meta.len() <= budget
+        {
+            if let Ok((tmp, digest)) = seal_stream_v2(&mut local_input, &dir, budget) {
+                if digest == expected_hex {
+                    sealed_from_local = Some((tmp, digest));
+                }
+                // On digest mismatch `tmp` drops and cleans `.capture.pending` automatically.
+            }
+        }
+        if sealed_from_local.is_none() {
+            let _ = remove_pending(&dir);
+        }
+    }
+
+    let (tmp, digest) = if let Some(ready) = sealed_from_local {
+        ready
+    } else {
+        let mut input = open_capture_input(logical_target)?;
+        ensure!(
+            input.metadata()?.len() <= budget,
+            "此文件超过本地历史空间上限"
+        );
+        if check_existing && let Some((_, previous)) = entries(&dir)?.first() {
+            let mut buf = vec![0u8; BLOCK];
+            let mut hash = Sha256::new();
+            loop {
+                let got = input.read(&mut buf)?;
+                if got == 0 {
+                    break;
+                }
+                hash.update(&buf[..got]);
+            }
+            let digest = crate::audit::hex_encode(&hash.finalize());
+            if digest == previous.sha256 {
+                let _publish = exclusive_lock(&global_lock)?;
+                // Rotation on another document may have evicted this version while hashing.
+                if let Some((_, latest)) = entries(&dir)?.first()
+                    && latest.sha256 == digest
+                {
+                    return prune_after_capture(&root, &dir, &latest.path, count, budget);
+                }
+            }
+            input.rewind()?;
+        }
+        seal_stream_v2(&mut input, &dir, budget)?
+    };
+
     let _publish = exclusive_lock(&global_lock)?;
     let previous = entries(&dir)?;
     if let Some((_, latest)) = previous.first()
@@ -340,10 +537,19 @@ fn enforce_limits(root: &Path, dir: &Path, newest: &Path, count: usize, budget: 
 
 impl Version {
     fn unpack(&self, out: &mut File) -> Result<()> {
-        let mut input = File::open(&self.path).context("此版本已轮转或暂时不可读")?;
+        let input = File::open(&self.path).context("此版本已轮转或暂时不可读")?;
+        let mut reader = BufReader::with_capacity(256 * 1024, input);
         let mut header = [0; 8];
-        input.read_exact(&mut header)?;
-        ensure!(&header == HEADER, "历史文件格式不正确");
+        reader.read_exact(&mut header)?;
+        match &header {
+            h if h == HEADER => self.unpack_v1(&mut reader, out),
+            h if h == HEADER_V2 => self.unpack_v2(&mut reader, out),
+            _ => bail!("历史文件格式不正确"),
+        }
+    }
+
+    fn unpack_v1(&self, input: &mut impl Read, out: &mut File) -> Result<()> {
+        let mut writer = BufWriter::with_capacity(256 * 1024, out);
         let mut hash = Sha256::new();
         loop {
             let mut n = [0; 4];
@@ -357,8 +563,80 @@ impl Version {
             input.read_exact(&mut bytes)?;
             let raw = crate::audit::dpapi_unprotect(&bytes, ENTROPY)?;
             hash.update(&raw);
-            out.write_all(&raw)?;
+            writer.write_all(&raw)?;
         }
+        writer.flush()?;
+        let mut extra = [0];
+        ensure!(
+            input.read(&mut extra)? == 0
+                && crate::audit::hex_encode(&hash.finalize()) == self.sha256,
+            "历史版本未通过完整性校验"
+        );
+        Ok(())
+    }
+
+    fn unpack_v2(&self, input: &mut impl Read, out: &mut File) -> Result<()> {
+        let mut file_salt = [0u8; V2_SALT_LEN];
+        input.read_exact(&mut file_salt)?;
+        let mut wrapped_len_bytes = [0u8; 4];
+        input.read_exact(&mut wrapped_len_bytes)?;
+        let wrapped_len = u32::from_le_bytes(wrapped_len_bytes) as usize;
+        ensure!(
+            wrapped_len > 0 && wrapped_len <= V2_MAX_WRAPPED_KEY_LEN,
+            "历史文件密钥头异常"
+        );
+        let mut wrapped_key = vec![0u8; wrapped_len];
+        input.read_exact(&mut wrapped_key)?;
+        let raw_master = crate::audit::dpapi_unprotect(&wrapped_key, ENTROPY_V2)
+            .context("无法解密本地历史版本密钥")?;
+        let master_key: [u8; 32] = raw_master
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("历史文件密钥长度无效"))?;
+        let (enc_key, mac_key) = derive_v2_keys(&master_key, &file_salt);
+
+        let mut writer = BufWriter::with_capacity(256 * 1024, out);
+        let mut hash = Sha256::new();
+        let mut frame = vec![0u8; V2_AAD_LEN + BLOCK];
+        frame[..8].copy_from_slice(HEADER_V2);
+        frame[8..8 + V2_SALT_LEN].copy_from_slice(&file_salt);
+
+        let mut chunk_idx = 0u64;
+        loop {
+            let mut len_bytes = [0u8; 4];
+            input.read_exact(&mut len_bytes)?;
+            let n = u32::from_le_bytes(len_bytes) as usize;
+            if n == 0 {
+                let mut stored_eof_tag = [0u8; V2_TAG_LEN];
+                input.read_exact(&mut stored_eof_tag)?;
+                frame[24..32].copy_from_slice(&chunk_idx.to_le_bytes());
+                frame[32..36].copy_from_slice(&0u32.to_le_bytes());
+                let expected_eof_tag = crate::wire::hmac_sha256(&mac_key, &frame[..V2_AAD_LEN]);
+                ensure!(
+                    ct_eq_32(&expected_eof_tag, &stored_eof_tag),
+                    "历史版本未通过完整性校验"
+                );
+                break;
+            }
+            ensure!(n <= BLOCK, "历史文件数据块异常");
+            frame[24..32].copy_from_slice(&chunk_idx.to_le_bytes());
+            frame[32..36].copy_from_slice(&len_bytes);
+            input.read_exact(&mut frame[V2_AAD_LEN..V2_AAD_LEN + n])?;
+            let mut stored_tag = [0u8; V2_TAG_LEN];
+            input.read_exact(&mut stored_tag)?;
+            let expected_tag = crate::wire::hmac_sha256(&mac_key, &frame[..V2_AAD_LEN + n]);
+            ensure!(
+                ct_eq_32(&expected_tag, &stored_tag),
+                "历史版本未通过完整性校验"
+            );
+            let nonce = chunk_nonce_v2(&file_salt, chunk_idx);
+            crate::wire::apply_keystream(&enc_key, 1, &nonce, &mut frame[V2_AAD_LEN..V2_AAD_LEN + n]);
+            hash.update(&frame[V2_AAD_LEN..V2_AAD_LEN + n]);
+            writer.write_all(&frame[V2_AAD_LEN..V2_AAD_LEN + n])?;
+            chunk_idx = chunk_idx
+                .checked_add(1)
+                .context("历史文件数据块数量溢出")?;
+        }
+        writer.flush()?;
         let mut extra = [0];
         ensure!(
             input.read(&mut extra)? == 0
@@ -546,5 +824,153 @@ mod tests {
         let bad_copy = tmp.path().join("damaged-copy.xlsx");
         assert!(latest.export_new(&bad_copy).is_err());
         assert!(!bad_copy.exists());
+    }
+
+    #[test]
+    fn envelope_v2_roundtrip_tamper_detection_and_legacy_v1_compat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("history");
+        let book = tmp.path().join("multi_chunk.xlsx");
+
+        // Multi-chunk payload (> 2 MiB) spanning 3 CLNHIST2 blocks with known marker bytes.
+        let mut payload = vec![0u8; 2 * BLOCK + 137_513];
+        let mut state = 0xD00D_F00D_1234_5678u64;
+        for b in &mut payload {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+        let marker = b"CONFIDENTIAL_CELLAN_TIMELINE_V2_PAYLOAD_MARKER";
+        payload[512..512 + marker.len()].copy_from_slice(marker);
+        fs::write(&book, &payload).unwrap();
+
+        capture(&root, &book).unwrap();
+        let versions = list(&root, &book).unwrap();
+        assert_eq!(versions.len(), 1);
+        let v2 = &versions[0];
+        let raw_clv = fs::read(&v2.path).unwrap();
+        assert!(raw_clv.starts_with(HEADER_V2), "new captures must write CLNHIST2 header");
+        assert!(
+            !raw_clv.windows(marker.len()).any(|w| w == marker),
+            "CLNHIST2 ciphertext must never leak plaintext"
+        );
+
+        let exported = tmp.path().join("restored_v2.xlsx");
+        v2.export_new(&exported).unwrap();
+        assert_eq!(fs::read(&exported).unwrap(), payload);
+
+        // Tamper detection across salt, wrapped key, ciphertext, tag, truncation, and trailing bytes.
+        let wrapped_len =
+            u32::from_le_bytes(raw_clv[24..28].try_into().unwrap()) as usize;
+        let first_chunk_ct_pos = 28 + wrapped_len + 4 + 16;
+        let tamper_cases: Vec<(&str, Vec<u8>)> = vec![
+            ("salt_flip", {
+                let mut b = raw_clv.clone();
+                b[10] ^= 0x01;
+                b
+            }),
+            ("wrapped_key_flip", {
+                let mut b = raw_clv.clone();
+                b[28] ^= 0x80;
+                b
+            }),
+            ("ciphertext_flip", {
+                let mut b = raw_clv.clone();
+                b[first_chunk_ct_pos] ^= 0x40;
+                b
+            }),
+            ("eof_tag_flip", {
+                let mut b = raw_clv.clone();
+                let last = b.len() - 1;
+                b[last] ^= 0x01;
+                b
+            }),
+            ("truncated_eof", raw_clv[..raw_clv.len() - 8].to_vec()),
+            ("trailing_garbage", {
+                let mut b = raw_clv.clone();
+                b.push(0x99);
+                b
+            }),
+        ];
+        for (idx, (label, corrupted)) in tamper_cases.into_iter().enumerate() {
+            fs::write(&v2.path, corrupted).unwrap();
+            let dest = tmp.path().join(format!("tampered_{idx}_{label}.xlsx"));
+            assert!(
+                v2.export_new(&dest).is_err(),
+                "CLNHIST2 tamper case `{label}` must be rejected"
+            );
+            assert!(
+                !dest.exists(),
+                "rejected tamper case `{label}` must not leave partial export"
+            );
+        }
+        // Restore valid v2 file.
+        fs::write(&v2.path, &raw_clv).unwrap();
+
+        // Synthesize a legacy CLNHIST1 `.clv` file alongside CLNHIST2 and verify full read/export/preview compat.
+        let legacy_plain = b"legacy CLNHIST1 workbook content for backward compatibility";
+        let legacy_sha = crate::audit::hex_encode(&Sha256::digest(legacy_plain));
+        let dir = directory(&protect_directory_canonical(&root).unwrap(), &book).unwrap();
+        let legacy_path = dir.join(format!("1000000-{legacy_sha}.clv"));
+        {
+            let mut f = File::create(&legacy_path).unwrap();
+            f.write_all(HEADER).unwrap();
+            let sealed = crate::audit::dpapi_protect(legacy_plain, ENTROPY).unwrap();
+            f.write_all(&(sealed.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(&sealed).unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap();
+        }
+
+        let both = list(&root, &book).unwrap();
+        assert_eq!(both.len(), 2);
+        let legacy_out = tmp.path().join("restored_v1.xlsx");
+        both[1].export_new(&legacy_out).unwrap();
+        assert_eq!(fs::read(&legacy_out).unwrap(), legacy_plain);
+        let preview_bytes = both[1]
+            .preview(&book, |p| Ok(fs::read(p)?))
+            .unwrap();
+        assert_eq!(preview_bytes, legacy_plain);
+    }
+
+    #[test]
+    fn capture_from_verified_source_reuses_local_copy_falls_back_on_mismatch_and_skips_known_digest()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("history");
+        let logical = tmp.path().join("smb_book.xlsx");
+        let local_copy = tmp.path().join("temp_base.xlsx");
+
+        let v1 = b"version-one-retained-on-local-nvme";
+        let v1_digest: [u8; 32] = Sha256::digest(v1).into();
+        fs::write(&local_copy, v1).unwrap();
+
+        // 1. Capture from local retained copy even when `logical` is absent on disk.
+        capture_from_verified_source(&root, &logical, Some((&local_copy, v1_digest)), Some(v1_digest), false)
+            .unwrap();
+        let listed = list(&root, &logical).unwrap();
+        assert_eq!(listed.len(), 1);
+        let out1 = tmp.path().join("out1.xlsx");
+        listed[0].export_new(&out1).unwrap();
+        assert_eq!(fs::read(&out1).unwrap(), v1);
+
+        // 2. check_existing with matching known_digest skips reading `logical` completely.
+        assert!(!logical.exists());
+        capture_from_verified_source(&root, &logical, Some((&local_copy, v1_digest)), Some(v1_digest), true)
+            .unwrap();
+        assert_eq!(list(&root, &logical).unwrap().len(), 1);
+
+        // 3. Mismatched local copy digest falls back cleanly to `logical`.
+        let v2 = b"version-two-authoritative-on-logical-target";
+        fs::write(&logical, v2).unwrap();
+        let mut wrong_digest = v1_digest;
+        wrong_digest[0] ^= 0xFF;
+        capture_from_verified_source(&root, &logical, Some((&local_copy, wrong_digest)), None, false)
+            .unwrap();
+        let listed2 = list(&root, &logical).unwrap();
+        assert_eq!(listed2.len(), 2);
+        let out2 = tmp.path().join("out2.xlsx");
+        listed2[0].export_new(&out2).unwrap();
+        assert_eq!(fs::read(&out2).unwrap(), v2);
     }
 }

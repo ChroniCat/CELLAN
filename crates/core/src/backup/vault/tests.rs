@@ -1128,3 +1128,222 @@ fn incremental_catalog_needs_retention_and_single_pass_enforce_match_disk() {
     assert_eq!(report.remaining_stored_bytes, disk_bytes2);
     assert!(!vault.needs_retention(&doc_id, &tight, false));
 }
+
+fn inject_media_parts_with_method(
+    xlsx_path: &Path,
+    parts: &[(&str, &[u8], CompressionMethod)],
+) {
+    let original = fs::read(xlsx_path).unwrap();
+    let mut src = ZipArchive::new(io::Cursor::new(original)).unwrap();
+    let mut out = Vec::new();
+    {
+        let mut zw = ZipWriter::new(io::Cursor::new(&mut out));
+        for i in 0..src.len() {
+            let entry = src.by_index_raw(i).unwrap();
+            zw.raw_copy_file(entry).unwrap();
+        }
+        for &(media_name, payload, method) in parts {
+            let opts = match method {
+                CompressionMethod::Stored => {
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+                }
+                _ => SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .compression_level(Some(1)),
+            };
+            zw.start_file(media_name, opts).unwrap();
+            zw.write_all(payload).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    fs::write(xlsx_path, out).unwrap();
+}
+
+#[test]
+fn media_parts_use_large_chunks_single_pass_dedup_and_bit_exact_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path().join("vault")).unwrap();
+    let book_path = tmp.path().join("media_large_chunks.xlsx");
+
+    let mut wb = sample_workbook_with_date_and_formula();
+    crate::xlsx::save_atomic(&book_path, &wb).unwrap();
+
+    let jpg_1500k = pseudo_random_bytes(1500 * 1024, 0xCAFE_0001);
+    let png_2500k = pseudo_random_bytes(2500 * 1024, 0xCAFE_0002);
+    inject_media_parts_with_method(
+        &book_path,
+        &[
+            ("xl/media/photo_1500k.jpg", &jpg_1500k, CompressionMethod::Stored),
+            ("xl/media/photo_2500k.png", &png_2500k, CompressionMethod::Deflated),
+        ],
+    );
+    wb = crate::xlsx::load(&book_path).unwrap();
+
+    let first = vault
+        .capture_file(save_request(&book_path, BackupTrigger::PostSave))
+        .unwrap();
+    assert!(first.is_created());
+    let m1 = first.meta().clone();
+
+    let SnapshotPayload::OoxmlParts { entries } = saved_payload(&vault, &first) else {
+        panic!("PostSave of 4 MiB media workbook must produce OoxmlParts");
+    };
+    let jpg_ref = entries
+        .iter()
+        .find(|e| e.name == "xl/media/photo_1500k.jpg")
+        .expect("jpg part present");
+    let png_ref = entries
+        .iter()
+        .find(|e| e.name == "xl/media/photo_2500k.png")
+        .expect("png part present");
+    assert_eq!(
+        jpg_ref.chunks.len(),
+        1,
+        "1.5 MiB incompressible JPEG must be stored as 1 chunk (not ~24 64 KiB FastCDC chunks)"
+    );
+    assert_eq!(
+        png_ref.chunks.len(),
+        2,
+        "2.5 MiB incompressible PNG must be stored as 2 chunks (2 MiB + 0.5 MiB)"
+    );
+
+    let report = vault.verify_snapshot(&m1.doc_id, &m1.snap_id).unwrap();
+    assert!(report.ok, "verify_snapshot failed: {:?}", report.detail);
+    let restored = vault.materialize_to_temp(&m1.doc_id, &m1.snap_id).unwrap();
+    assert_eq!(
+        crate::xlsx::read_part(restored.path(), "xl/media/photo_1500k.jpg").unwrap(),
+        jpg_1500k
+    );
+    assert_eq!(
+        crate::xlsx::read_part(restored.path(), "xl/media/photo_2500k.png").unwrap(),
+        png_2500k
+    );
+
+    // Edit one cell and re-save: parent_map must reuse both Stored and Deflated media parts
+    // via exact single-pass `raw_hint_sha256` with zero decompression and near-zero added bytes.
+    wb.sheets[0].set(
+        1,
+        1,
+        Cell {
+            value: Value::Number(8888.0),
+            formula: None,
+        },
+    );
+    crate::xlsx::save_atomic(&book_path, &wb).unwrap();
+    let second = vault
+        .capture_file(save_request(&book_path, BackupTrigger::PostSave))
+        .unwrap();
+    assert!(second.is_created());
+    let m2 = second.meta();
+    assert!(
+        m2.added_bytes < 64 * 1024,
+        "unchanged 4 MiB media must dedup cleanly on next save: added={}",
+        m2.added_bytes
+    );
+    assert!(
+        m2.reused_bytes >= (jpg_1500k.len() + png_2500k.len()) as u64,
+        "both Stored and Deflated media parts must reuse parent chunks: reused={}",
+        m2.reused_bytes
+    );
+}
+
+#[test]
+fn large_media_presave_fast_path_local_source_lock_timeout_and_corruption_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path().join("vault")).unwrap();
+    let logical_path = tmp.path().join("smb_media_heavy.xlsx");
+
+    let wb = sample_workbook_with_date_and_formula();
+    crate::xlsx::save_atomic(&logical_path, &wb).unwrap();
+
+    // Build an 18 MiB media-heavy workbook (>= LARGE_MEDIA_PACKAGE_BYTES = 16 MiB)
+    // with tiny worksheet XML (~1 KiB) so the old worksheet-only heuristic would have missed it.
+    let img_payloads: Vec<(String, Vec<u8>)> = (0..12u64)
+        .map(|i| {
+            (
+                format!("xl/media/pic_{i}.jpg"),
+                pseudo_random_bytes(1536 * 1024, 0xBEEF_0000 + i),
+            )
+        })
+        .collect();
+    let part_refs: Vec<(&str, &[u8], CompressionMethod)> = img_payloads
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), CompressionMethod::Stored))
+        .collect();
+    inject_media_parts_with_method(&logical_path, &part_refs);
+
+    let full_bytes = fs::read(&logical_path).unwrap();
+    assert!(full_bytes.len() as u64 > LARGE_MEDIA_PACKAGE_BYTES);
+    let digest: [u8; 32] = Sha256::digest(&full_bytes).into();
+
+    // Copy to a simulated local NVMe `%TEMP%` retained package and delete logical SMB target
+    // to prove `capture_before_manual_save` reads exclusively from `LocalPackageSource`.
+    let local_temp = tmp.path().join("temp_retained_base.xlsx");
+    fs::write(&local_temp, &full_bytes).unwrap();
+    fs::remove_file(&logical_path).unwrap();
+    let local_src = LocalPackageSource::from_borrowed_path(local_temp.clone(), digest);
+
+    let req = || save_request(&logical_path, BackupTrigger::PreSave);
+
+    // 1. Cold first manual PreSave hits single-pass 2 MiB RawChunks fast path (<= 10 chunks, not ~290).
+    let first = vault
+        .capture_before_manual_save(req(), Some(digest), Some(&local_src))
+        .expect("large media PreSave must succeed from verified local retained copy");
+    assert!(first.is_created());
+    assert_eq!(first.meta().doc_id, doc_id_for_path(&logical_path));
+    assert_eq!(first.meta().sheet_names, vec!["总账", "明细"]);
+    let SnapshotPayload::RawChunks { chunks } = saved_payload(&vault, &first) else {
+        panic!("cold >=16 MiB media-heavy PreSave must use byte-exact RawChunks fast path");
+    };
+    assert!(
+        chunks.len() <= 12,
+        "18 MiB media-heavy first checkpoint must use 2 MiB chunks (<= 12 chunks), got {}",
+        chunks.len()
+    );
+    let mat = vault
+        .materialize_to_temp(&first.meta().doc_id, &first.meta().snap_id)
+        .unwrap();
+    assert_eq!(fs::read(mat.path()).unwrap(), full_bytes);
+
+    // 2. Warm manual PreSave with matching expected digest hits Unchanged without touching absent SMB target.
+    let second = vault
+        .capture_before_manual_save(req(), Some(digest), Some(&local_src))
+        .unwrap();
+    assert!(!second.is_created());
+    assert_eq!(second.meta().snap_id, first.meta().snap_id);
+
+    // 3. Contended exclusive gc.lock must fail promptly with Busy instead of hanging Ctrl+S.
+    let gc_guard = vault.gc_lock_exclusive().unwrap();
+    let t0 = std::time::Instant::now();
+    let busy = vault.capture_before_manual_save(req(), Some(digest), Some(&local_src));
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "manual PreSave must bound lock wait under exclusive gc.lock"
+    );
+    assert!(matches!(busy, Err(VaultError::Busy)));
+    drop(gc_guard);
+
+    // 4. Corrupted >=16 MiB media-heavy ZIP with mismatched expected digest must enforce CRC and fail closed!
+    let corrupt_path = tmp.path().join("corrupt_media_heavy.xlsx");
+    let mut damaged = full_bytes.clone();
+    let probe = &img_payloads[0].1[..64];
+    let pos = damaged.windows(probe.len()).position(|w| w == probe).unwrap();
+    damaged[pos] ^= 0xFF;
+    fs::write(&corrupt_path, damaged).unwrap();
+    let mut wrong_expected = digest;
+    wrong_expected[0] ^= 0xAA;
+    let corrupt_req = save_request(&corrupt_path, BackupTrigger::PreSave);
+    assert!(
+        vault
+            .capture_before_manual_save(corrupt_req, Some(wrong_expected), None)
+            .is_err(),
+        "corrupted >=16 MiB media-heavy ZIP with mismatched expected digest must fail closed"
+    );
+    assert!(
+        vault
+            .list_snapshots(&doc_id_for_path(&corrupt_path))
+            .unwrap()
+            .is_empty(),
+        "rejected corrupt ZIP must not publish any snapshot"
+    );
+}
