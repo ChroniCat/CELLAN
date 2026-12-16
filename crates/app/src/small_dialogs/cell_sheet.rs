@@ -1388,6 +1388,14 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
     };
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
+    let cell_st = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        ctx.wb
+            .styles
+            .get(ctx.wb.sheet(si).style_of(d.r, d.c))
+            .clone()
+    };
     let mut open = true;
     let mut apply = false;
     ui_kit::window(
@@ -1403,6 +1411,7 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
         let mut buf = text;
         let rich = std::cell::RefCell::new(Some(std::mem::take(&mut d.runs)));
         let mut editor = rich_edit::RunBuffer::new(&mut buf, &rich);
+        let edit_id = egui::Id::new("rich_dlg_text_edit");
         ui_kit::dialog_card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -1416,12 +1425,34 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                 .color(pal.text_weak),
             );
             let w = ui.available_width();
-            let resp = ui_kit::multiline_edit(ui, &mut editor, |te| {
-                te.desired_rows(4).desired_width(w)
-            });
+            let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let mut job = rich_edit::text_job_with_style(
+                    &rich,
+                    text,
+                    None,
+                    font,
+                    &cell_st,
+                    1.0,
+                    pal.text,
+                    Some(pal.card_bg),
+                    pal,
+                );
+                job.wrap.max_width = wrap_width;
+                ui.fonts(|f| f.layout_job(job))
+            };
+            let resp = ui_kit::multiline_edit_with_id_layouter_output(
+                ui,
+                edit_id,
+                &mut editor,
+                &mut layouter,
+                |te| te.desired_rows(4).desired_width(w),
+            )
+            .response;
             ui_kit::autofocus(ui, &resp);
-            if let Some(range) = egui::TextEdit::load_state(ui.ctx(), resp.id)
-                .and_then(|s| s.cursor.char_range())
+            if (resp.has_focus() || resp.clicked() || resp.dragged() || resp.changed())
+                && let Some(range) = egui::TextEdit::load_state(ui.ctx(), edit_id)
+                    .and_then(|s| s.cursor.char_range())
             {
                 let a = range.primary.index;
                 let b = range.secondary.index;
@@ -1429,10 +1460,50 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
             }
         });
         d.runs = rich.into_inner().unwrap_or_default();
+        let total_chars: usize = d.runs.iter().map(|r| r.text.chars().count()).sum();
         let (start, end) = if d.sel.0 == d.sel.1 {
-            (0, d.runs.iter().map(|r| r.text.chars().count()).sum())
+            (0, total_chars)
         } else {
-            d.sel
+            (d.sel.0.min(total_chars), d.sel.1.min(total_chars))
+        };
+        let all_in_range = |runs: &[sheetcore::richtext::RichRun],
+                            pred: &dyn Fn(&sheetcore::richtext::RichRun) -> bool|
+         -> bool {
+            let mut pos = 0usize;
+            let mut any = false;
+            for r in runs {
+                let r_end = pos + r.text.chars().count();
+                if pos < end && r_end > start {
+                    any = true;
+                    let rr = sheetcore::richtext::resolved_run(r, &cell_st);
+                    if !pred(&rr) {
+                        return false;
+                    }
+                }
+                pos = r_end;
+            }
+            any
+        };
+        let apply_rich = |runs: &mut Vec<sheetcore::richtext::RichRun>,
+                          f: &dyn Fn(&mut sheetcore::richtext::RichRun)| {
+            let default_st = sheetcore::style::CellStyle::default_dark();
+            if sheetcore::richtext::style_has_inheritable_flags(&cell_st)
+                || cell_st.color != default_st.color
+                || !cell_st.font.is_empty()
+                || (sheetcore::richtext::effective_style_size(&cell_st) - default_st.size).abs()
+                    > 0.01
+            {
+                for r in runs.iter_mut() {
+                    if r.is_plain() {
+                        let txt = std::mem::take(&mut r.text);
+                        *r = sheetcore::richtext::base_run_from_style(txt, &cell_st);
+                    }
+                }
+            }
+            sheetcore::richtext::apply_range(runs, start, end, &|r| {
+                f(r);
+                sheetcore::richtext::ensure_explicit_against_style(r, &cell_st);
+            });
         };
         ui_kit::dialog_card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1441,34 +1512,28 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 if ui_kit::compact_button(ui, tr("加粗", "Bold")).clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.bold = !r.bold
-                    });
+                    let next = !all_in_range(&d.runs, &|r| r.bold);
+                    apply_rich(&mut d.runs, &move |r| r.bold = next);
                 }
                 if ui_kit::compact_button(ui, tr("斜体", "Italic")).clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.italic = !r.italic
-                    });
+                    let next = !all_in_range(&d.runs, &|r| r.italic);
+                    apply_rich(&mut d.runs, &move |r| r.italic = next);
                 }
                 if ui_kit::compact_button(ui, tr("下划线", "Underline")).clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.underline = !r.underline
-                    });
+                    let next = !all_in_range(&d.runs, &|r| r.underline);
+                    apply_rich(&mut d.runs, &move |r| r.underline = next);
                 }
                 if ui_kit::compact_button(ui, tr("删除线", "Strikethrough")).clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.strikethrough = !r.strikethrough
-                    });
+                    let next = !all_in_range(&d.runs, &|r| r.strikethrough);
+                    apply_rich(&mut d.runs, &move |r| r.strikethrough = next);
                 }
                 if ui_kit::compact_button(ui, tr("上标", "Superscript")).clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.vert_align = if r.vert_align == 1 { 0 } else { 1 };
-                    });
+                    let next = if all_in_range(&d.runs, &|r| r.vert_align == 1) { 0 } else { 1 };
+                    apply_rich(&mut d.runs, &move |r| r.vert_align = next);
                 }
                 if ui_kit::compact_button(ui, tr("下标", "Subscript")).clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.vert_align = if r.vert_align == 2 { 0 } else { 2 };
-                    });
+                    let next = if all_in_range(&d.runs, &|r| r.vert_align == 2) { 0 } else { 2 };
+                    apply_rich(&mut d.runs, &move |r| r.vert_align = next);
                 }
                 if ui_kit::color_swatch_picker(
                     ui,
@@ -1476,38 +1541,71 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                     &mut d.color,
                     tr("选中文字颜色", "Selected text color"),
                 ) {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.color = Some(d.color)
-                    });
+                    let col = d.color;
+                    apply_rich(&mut d.runs, &move |r| r.color = Some(col));
                 }
                 if ui_kit::compact_button(ui, tr("恢复默认", "Reset")).clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.bold = false;
-                        r.italic = false;
-                        r.underline = false;
-                        r.strikethrough = false;
-                        r.vert_align = 0;
-                        r.color = None;
-                        r.size = None;
-                        r.font = None;
+                    apply_rich(&mut d.runs, &|r| {
+                        let txt = std::mem::take(&mut r.text);
+                        *r = sheetcore::richtext::base_run_from_style(txt, &cell_st);
                     });
                 }
             });
             ui.horizontal(|ui| {
                 ui.label(
+                    egui::RichText::new(tr("字体", "Font"))
+                        .size(ui_kit::T_BODY)
+                        .color(pal.text_weak),
+                );
+                let cur_font_lbl = if d.font.is_empty() {
+                    tr("默认（思源黑体）", "Default (Source Han Sans)").to_string()
+                } else {
+                    d.font.clone()
+                };
+                ui.menu_button(cur_font_lbl, |ui| {
+                    ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("rich_dlg_font_scroll")
+                        .max_height(240.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for name in sheetcore::style::FONT_CHOICES {
+                                let label = if name.is_empty() {
+                                    tr("默认（思源黑体）", "Default (Source Han Sans)")
+                                } else {
+                                    *name
+                                };
+                                if ui_kit::popup_item(ui, label, true, 160.0).clicked() {
+                                    d.font = name.to_string();
+                                    let target = if name.is_empty() {
+                                        if cell_st.font.is_empty() {
+                                            None
+                                        } else {
+                                            Some("思源黑体".to_string())
+                                        }
+                                    } else {
+                                        Some(name.to_string())
+                                    };
+                                    apply_rich(&mut d.runs, &move |r| r.font = target.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+                ui.label(
                     egui::RichText::new(tr("字号", "Font size"))
                         .size(ui_kit::T_BODY)
                         .color(pal.text_weak),
                 );
-                let mut sz = d.size.max(11.0) as f64;
+                let fallback_sz = sheetcore::richtext::effective_style_size(&cell_st);
+                let mut sz = if d.size >= 6.0 { d.size } else { fallback_sz }.clamp(6.0, 72.0) as f64;
                 if ui_kit::spin(ui, &mut sz, 6.0, 72.0, 1.0, 54.0) {
                     d.size = sz as f32;
                 }
-                if ui_kit::compact_button(ui, tr("应用到选中", "Apply to selection")).clicked() {
-                    let sz = d.size.max(6.0);
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &move |r| {
-                        r.size = Some(sz)
-                    });
+                if ui_kit::compact_button(ui, tr("应用字号", "Apply size")).clicked() {
+                    let sz = if d.size >= 6.0 { d.size } else { fallback_sz }.clamp(6.0, 72.0);
+                    apply_rich(&mut d.runs, &move |r| r.size = Some(sz));
                 }
             });
         });
@@ -1526,19 +1624,20 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                     let mut job = egui::text::LayoutJob::default();
                     let def_col = pal.text;
                     for run in &d.runs {
-                        let base_sz = run.size.unwrap_or(11.0) * 4.0 / 3.0;
-                        let eff_sz = if run.vert_align != 0 {
+                        let rr = sheetcore::richtext::resolved_run(run, &cell_st);
+                        let base_sz = rr.size.unwrap_or(cell_st.size) * 4.0 / 3.0;
+                        let eff_sz = if rr.vert_align != 0 {
                             (base_sz * 0.70).max(7.0)
                         } else {
                             base_sz
                         };
-                        let rname = run.font.as_deref().unwrap_or("");
-                        let (fam, fsz, _) = if run.bold {
+                        let rname = rr.font.as_deref().unwrap_or("");
+                        let (fam, fsz, _) = if rr.bold {
                             bold_font(rname, eff_sz)
                         } else {
                             (cell_family(rname), eff_sz, false)
                         };
-                        let col = run
+                        let col = rr
                             .color
                             .map(|c| {
                                 let raw = Color32::from_rgb(c[0], c[1], c[2]);
@@ -1552,23 +1651,23 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                             })
                             .unwrap_or(def_col);
                         job.append(
-                            &run.text,
+                            &rr.text,
                             0.0,
                             egui::TextFormat {
                                 font_id: FontId::new(fsz, fam),
                                 color: col,
-                                italics: run.italic,
-                                underline: if run.underline {
+                                italics: rr.italic,
+                                underline: if rr.underline {
                                     Stroke::new(1.0_f32, col)
                                 } else {
                                     Stroke::NONE
                                 },
-                                strikethrough: if run.strikethrough {
+                                strikethrough: if rr.strikethrough {
                                     Stroke::new(1.0_f32, col)
                                 } else {
                                     Stroke::NONE
                                 },
-                                valign: match run.vert_align {
+                                valign: match rr.vert_align {
                                     1 => egui::Align::TOP,
                                     2 => egui::Align::BOTTOM,
                                     _ => egui::Align::Center,
@@ -1628,7 +1727,9 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                 value: sheetcore::model::Value::Text(text.into()),
                 formula: None,
             };
-            let after_rich = if runs.iter().all(|r| r.is_plain()) {
+            let after_rich = if runs.is_empty()
+                || sheetcore::richtext::runs_match_cell_style(&runs, &cell_st)
+            {
                 None
             } else {
                 Some(runs)
@@ -1645,6 +1746,7 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                     }
                 }
                 sheet.rich_dirty = true;
+                sheet.bump_display_style_revision();
             }
             (si, key, before_cell, after_cell, before_rich, after_rich)
         };

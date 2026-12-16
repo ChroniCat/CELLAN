@@ -88,7 +88,12 @@ impl SheetApp {
         // A rejected draft must keep its original cell and sheet coordinates.
         // UI-11.3：仅在公式光标处于合法引用槽位或函数向导拾取时不提交；完整公式末尾/非引用槽位点击网格或表头直接提交并转移焦点。
         let interact_on_editor = editor_hit_rect
-            .is_some_and(|r| resp.interact_pointer_pos().is_some_and(|p| r.contains(p)));
+            .is_some_and(|r| resp.interact_pointer_pos().is_some_and(|p| r.contains(p)))
+            || self
+                .editing
+                .as_ref()
+                .and_then(|ed| ed.selection_format_rect)
+                .is_some_and(|r| resp.interact_pointer_pos().is_some_and(|p| r.contains(p)));
         if grid_input_enabled
             && (resp.clicked() || resp.drag_started() || resp.dragged())
             && !interact_on_editor
@@ -1131,6 +1136,11 @@ impl SheetApp {
                         || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                         || ui_kit::pointer_over_floating_window(ctx, p)
                         || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
+                        || self
+                            .editing
+                            .as_ref()
+                            .and_then(|ed| ed.selection_format_rect)
+                            .is_some_and(|r| r.contains(p))
                         || ui
                             .ctx()
                             .layer_id_at(p)

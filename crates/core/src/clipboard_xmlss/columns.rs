@@ -190,13 +190,21 @@ fn style_attr(xml: &mut String, ids: &mut BTreeSet<u16>, id: u16) {
     }
 }
 
-fn write_cell(xml: &mut String, cell: Option<&Cell>, r: u32, c: u32, quote: bool) {
+fn write_cell(
+    wb: &Workbook,
+    xml: &mut String,
+    cell: Option<&Cell>,
+    r: u32,
+    c: u32,
+    quote: bool,
+) {
     let Some(cell) = cell else {
         xml.push_str("/>");
         return;
     };
     if let Some(f) = &cell.formula {
-        let formula = super::a1_to_r1c1(f, r, c);
+        let prepared = super::prepare_formula_for_xmlss(wb, f);
+        let formula = super::a1_to_r1c1(prepared.as_ref(), r, c);
         write!(xml, " ss:Formula=\"{}\"", escaped(&formula)).unwrap();
     }
     let (kind, data) = match &cell.value {
@@ -401,7 +409,7 @@ pub fn sparse_column_xmlss(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32))
                 }
             }
             let cell = sh.get(r, c);
-            write_cell(&mut body, cell.as_deref(), r, c, wb.styles.quote_of(id));
+            write_cell(wb, &mut body, cell.as_deref(), r, c, wb.styles.quote_of(id));
         }
         body.push_str("</Row>");
     }

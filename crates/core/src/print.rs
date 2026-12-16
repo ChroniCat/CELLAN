@@ -1899,11 +1899,17 @@ fn draw_view(
             let color = run.and_then(|r| r.color).map_or(text_color, |col| bw_color(col, bw));
             let tw = out.tw(&s, sz);
             let tx = x + (cw - tw) * 0.5;
+            let plain = run.is_none_or(|r| r.is_plain());
+            let run_bold = if plain { view.bold } else { run.is_some_and(|r| r.bold) };
+            let run_italic = if plain { view.italic } else { run.is_some_and(|r| r.italic) };
+            let run_underline = if plain { ordinary_underline } else { run.is_some_and(|r| r.underline) };
+            let run_double = plain && ordinary_double;
+            let run_strike = if plain { view.strikethrough } else { run.is_some_and(|r| r.strikethrough) };
             emit_text_with_decorations(
-                tx, ty, sz, tw, s, color, view.bold || run.is_some_and(|r| r.bold),
-                view.italic || run.is_some_and(|r| r.italic), 0.0,
-                ordinary_underline || run.is_some_and(|r| r.underline), ordinary_double,
-                view.strikethrough || run.is_some_and(|r| r.strikethrough), clip, out,
+                tx, ty, sz, tw, s, color, run_bold,
+                run_italic, 0.0,
+                run_underline, run_double,
+                run_strike, clip, out,
             );
             ty -= line_h;
         }
@@ -2016,7 +2022,8 @@ fn draw_view(
         let mut cur_w = 0.0f32;
         for rr in runs {
             let base_rsz = (rr.size.unwrap_or(view.size) * scale).max(3.0);
-            let eff_rsz = if rr.vert_align != 0 {
+            let eff_va = if rr.is_plain() { view.vert_align } else { rr.vert_align };
+            let eff_rsz = if eff_va != 0 {
                 (base_rsz * 0.68).max(2.5)
             } else {
                 base_rsz
@@ -2075,8 +2082,10 @@ fn draw_view(
                 _ => x + pad + indent + icon_gutter,
             };
             for (seg_txt, rr, eff_rsz, rw) in line_segs {
+                let plain = rr.is_plain();
                 let rc = bw_color(rr.color.unwrap_or(view.color), bw);
-                let dy_va = match rr.vert_align {
+                let eff_va = if plain { view.vert_align } else { rr.vert_align };
+                let dy_va = match eff_va {
                     1 => eff_rsz * 0.48,
                     2 => -eff_rsz * 0.20,
                     _ => 0.0,
@@ -2089,12 +2098,12 @@ fn draw_view(
                     rw,
                     seg_txt,
                     rc,
-                    rr.bold || view.bold,
-                    rr.italic || view.italic,
+                    if plain { view.bold } else { rr.bold },
+                    if plain { view.italic } else { rr.italic },
                     rotation,
-                    rr.underline || ordinary_underline,
-                    ordinary_double,
-                    rr.strikethrough || view.strikethrough,
+                    if plain { ordinary_underline } else { rr.underline },
+                    plain && ordinary_double,
+                    if plain { view.strikethrough } else { rr.strikethrough },
                     clip_box,
                     out,
                 );

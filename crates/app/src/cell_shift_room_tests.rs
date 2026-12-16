@@ -2801,10 +2801,15 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         ("no-overlay", None),
     ];
 
-    for (label, maybe_ov) in modes {
+    // First joins of a saved clean file buffer the complete introduction.
+    // Reconnecting to the same room enters the snapshot immediately. Both
+    // guests have the saved file that provides the legacy layout baseline.
+    for (label, maybe_ov, first_join) in modes.into_iter().flat_map(|(name, overlay)| {
+        [(name, overlay.clone(), true), (name, overlay, false)]
+    }) {
         let (port, _srv) = spawn_silent_listener();
         let mut guest = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
-        guest.wb.path = Some(env.path(&format!("r1_cross_{label}.xlsx")));
+        guest.wb.path = Some(env.path(&format!("r1_cross_{label}_{first_join}.xlsx")));
         seed_phase7_r1_baseline(&mut guest.wb);
         guest.net = Some(
             crate::net::join(
@@ -2818,6 +2823,13 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         );
         guest.doc.collab.peer = Some(Peer::new(2));
         guest.undo.set_site(2);
+
+        // Simulate the transport binding the connection before Welcome.
+        let room = "phase7-snapshot";
+        *guest.net.as_ref().unwrap().save_receipt_room().lock().unwrap() = room.into();
+        if !first_join {
+            guest.doc.collab.shift_intro.room_id = room.into();
+        }
 
         // Frame 1: Welcome + StructuralHistory arrive BEFORE SnapshotDone.
         {
@@ -2834,7 +2846,17 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
             )]));
         }
         tick_ui_frame(&mut guest);
-        assert!(guest.doc.collab.in_snapshot, "{label}: still in snapshot on frame 1");
+        if first_join {
+            let intro = &guest.net.as_ref().unwrap().takeover.intro;
+            assert!(matches!(intro.as_slice(), [
+                crate::net::NetEvent::Welcome { .. },
+                crate::net::NetEvent::StructuralHistory(_),
+            ]), "{label}: first file join buffers both events");
+            assert!(!guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot,
+                "{label}: a partial snapshot cannot replace the open file");
+        } else {
+            assert!(guest.doc.collab.in_snapshot, "{label}: still in snapshot on frame 1");
+        }
         assert_eq!(
             guest.wb.sheet(0).tables[0].range,
             (0, 0, 1, 1),
@@ -2860,6 +2882,8 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
         }
         tick_ui_frame(&mut guest);
         assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot, "{label}: snapshot settled");
+        assert!(guest.net.as_ref().unwrap().takeover.intro.is_empty());
+        assert!(!guest.wb.sheet(0).tables.is_empty(), "{label}: file table retained, first_join={first_join}");
         assert_eq!(
             guest.wb.sheet(0).tables[0].range,
             (1, 0, 2, 1),
@@ -4254,8 +4278,13 @@ fn room_image_catalog_converges_when_selector_changes_after_late_join() {
         selected(h, "ID_first") && selected(g, "ID_first")
     });
     let mut late = late_join(&env, &guest, |_| {});
+    // A visible image does not prove that the rest of the catalog has
+    // arrived. Both must converge before the selector changes on the guest.
     until(&mut host, &mut late, |_, l| {
-        l.doc.collab.joined_doc && selected(l, "ID_first")
+        l.doc.collab.joined_doc
+            && !l.doc.collab.in_snapshot
+            && selected(l, "ID_first")
+            && l.wb.cell_image_catalog.contains("ID_second")
     });
     assert!(late.wb.cell_image_catalog.contains("ID_second"));
     guest.sel = (6, 3);
@@ -5909,4 +5938,95 @@ fn edge_pinned_rules_pivot_and_uniform_tail_styles_insert_cleanly_offline_and_in
         guest.leave_session();
         host.leave_session();
     }
+}
+
+#[test]
+fn in_cell_rich_edit_collab_tcp_sync_preserves_multi_font_runs() {
+    use crate::ribbon::ui::CompactRibbonHost;
+    use sheetcore::richtext::{resolved_run, runs_text};
+    use sheetcore::style::CellStyle;
+
+    let env = crate::test_env::TestEnv::new("in-cell-rich-collab-sync");
+    let baseline = |wb: &mut sheetcore::Workbook| {
+        wb.sheet_mut(0).set(
+            1,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("单价：100元".into()),
+                formula: None,
+            },
+        );
+    };
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+    let ctx = eframe::egui::Context::default();
+
+    // Guest enters inline edit on B2 (1, 1) and applies two distinct font/size/color/style runs via Ribbon.
+    guest.sel = (1, 1);
+    guest.sel_end = (1, 1);
+    guest.begin_edit(None);
+    until(&mut host, &mut guest, |_, g| g.editing.is_some());
+
+    guest.editing.as_mut().unwrap().text_selection = Some((0, 3)); // "单价："
+    guest.compact_set_font("黑体".into());
+    guest.compact_set_font_size(18.0);
+    guest.ribbon_action("Bold", &ctx);
+    guest.apply_font_color([220, 38, 38]);
+
+    guest.editing.as_mut().unwrap().text_selection = Some((3, 7)); // "100元"
+    guest.compact_set_font("宋体".into());
+    guest.compact_set_font_size(9.0);
+    guest.ribbon_action("Italic", &ctx);
+    guest.apply_font_color([0, 102, 204]);
+
+    assert!(guest.commit_edit(None), "guest rich edit commit failed: {}", guest.status);
+
+    let has_expected_rich = |app: &SheetApp| -> bool {
+        let sh = app.wb.sheet(0);
+        let st = app.wb.styles.get(sh.style_of(1, 1));
+        if st.bold || st.italic || !st.font.is_empty() || (st.size - CellStyle::default_dark().size).abs() > 0.01 {
+            return false;
+        }
+        let Some(runs) = sh.rich.get(&(1, 1)) else {
+            return false;
+        };
+        if runs.len() != 2 || runs_text(runs) != "单价：100元" {
+            return false;
+        }
+        let r0 = resolved_run(&runs[0], st);
+        let r1 = resolved_run(&runs[1], st);
+        r0.text == "单价："
+            && r0.bold
+            && !r0.italic
+            && r0.font.as_deref() == Some("黑体")
+            && r0.size == Some(18.0)
+            && r0.color == Some([220, 38, 38])
+            && r1.text == "100元"
+            && !r1.bold
+            && r1.italic
+            && r1.font.as_deref() == Some("宋体")
+            && r1.size == Some(9.0)
+            && r1.color == Some([0, 102, 204])
+    };
+
+    until(&mut host, &mut guest, |h, g| {
+        has_expected_rich(h) && has_expected_rich(g)
+    });
+
+    // Undo on guest reverts both peers back to plain text without rich runs.
+    assert!(guest.apply_undo(false), "guest undo failed: {}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).rich.get(&(1, 1)).is_none()
+            && g.wb.sheet(0).rich.get(&(1, 1)).is_none()
+            && h.wb.sheet(0).value(1, 1) == sheetcore::Value::Text("单价：100元".into())
+            && g.wb.sheet(0).value(1, 1) == sheetcore::Value::Text("单价：100元".into())
+    });
+
+    // Redo on guest restores both runs identically across both peers.
+    assert!(guest.apply_undo(true), "guest redo failed: {}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        has_expected_rich(h) && has_expected_rich(g)
+    });
+
+    guest.leave_session();
+    host.leave_session();
 }

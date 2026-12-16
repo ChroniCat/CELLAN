@@ -1377,10 +1377,16 @@ impl DocumentTasks {
         }
     }
 
+    /// The old workbook is still installed. F9 uses the same receiver without
+    /// an open label, and Loaded clears the label before background recalculation.
+    pub(crate) fn awaiting_open_workbook(&self) -> bool {
+        self.open_rx.is_some() && self.open_label.is_some()
+    }
+
     pub fn poll_base_hash(&mut self, wb: &Workbook, wb_base_hash: &mut String) -> Option<String> {
         // The hash and Loaded travel on separate channels. Until Loaded installs
         // the new workbook, even a matching path may belong to a previous open.
-        if self.open_rx.is_some() && self.open_label.is_some() {
+        if self.awaiting_open_workbook() {
             return None;
         }
         let rx = self.base_hash_rx.as_ref()?;

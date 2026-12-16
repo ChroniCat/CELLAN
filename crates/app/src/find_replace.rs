@@ -68,6 +68,8 @@ pub(crate) struct FindState {
     pub(crate) history: Vec<String>,
     /// 查找对话框当前是否处于键盘活跃态（用于区分对话框内 `↑`/`↓` 选结果与网格方向键）
     pub(crate) dialog_kb_active: bool,
+    /// 打开或重新唤起查找会话时，在首帧聚焦并全选「查找内容」输入框（消费一次）
+    pub(crate) focus_select_query: bool,
     /// 0 = 当前工作表，1 = 整个工作簿，2 = 当前选区
     pub(crate) scope: u8,
     /// false = 行优先，true = 列优先
@@ -137,6 +139,7 @@ impl FindState {
         self.skip_hidden_user_override = false;
         self.replace_formula_results = false;
         self.dialog_kb_active = false;
+        self.focus_select_query = false;
         if self.auto_selection_scope && self.scope == 2 {
             self.scope = self.non_selection_scope.min(1);
             self.auto_selection_scope = false;
@@ -405,6 +408,7 @@ pub(crate) fn open_new_session(
     }
     find.observed_sel = Some((sheet_idx, main_rect, extra_sel.to_vec()));
     find.dialog_kb_active = true;
+    find.focus_select_query = true;
     find.results_dirty = find.has_query();
     find.open = true;
 }
@@ -1225,7 +1229,12 @@ fn show_compact_find_bar(
                                 let edit_w = (ui.available_width() - clear_reserve).max(72.0);
                                 let margin = egui::Margin::symmetric(4, 3);
                                 let shape = ui.painter().add(egui::Shape::Noop);
-                                let mut r = ui_kit::singleline_edit(ui, &mut ui_ctx.find.find, |te| {
+                                let compact_input_id = area_id.with("find_compact_input");
+                                let mut r = ui_kit::singleline_edit_with_id(
+                                    ui,
+                                    compact_input_id,
+                                    &mut ui_ctx.find.find,
+                                    |te| {
                                     te.frame(false)
                                         .margin(margin)
                                         .min_size(Vec2::new(edit_w, 26.0))
@@ -1263,10 +1272,17 @@ fn show_compact_find_bar(
                                         egui::StrokeKind::Inside,
                                     ),
                                 );
-                                ui_kit::autofocus(ui, &r);
-                                if want_focus {
-                                    r.request_focus();
-                                }
+                                let did_focus_select = if ui_ctx.find.focus_select_query {
+                                    ui_ctx.find.focus_select_query = false;
+                                    ui_kit::focus_and_select_all_text_edit(ctx, &r, &ui_ctx.find.find);
+                                    true
+                                } else {
+                                    ui_kit::autofocus(ui, &r);
+                                    if want_focus {
+                                        r.request_focus();
+                                    }
+                                    false
+                                };
                                 ctx.data_mut(|d| d.insert_temp(find_input_id_key, r.id));
                                 if r.has_focus() || r.clicked() {
                                     ui_ctx.find.dialog_kb_active = true;
@@ -1274,6 +1290,13 @@ fn show_compact_find_bar(
                                 text_changed = r.changed();
 
                                 let ime_busy = ui_kit::text_edit_ime_busy(ui.ctx(), r.id);
+                                if !did_focus_select
+                                    && !ime_busy
+                                    && ui_ctx.find.dialog_kb_active
+                                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F))
+                                {
+                                    ui_kit::focus_and_select_all_text_edit(ctx, &r, &ui_ctx.find.find);
+                                }
                                 if let Some(backwards) = ui_kit::search_enter_backwards(ui, &r) {
                                     if backwards {
                                         do_prev = true;
@@ -1358,6 +1381,7 @@ fn show_compact_find_bar(
         ui_ctx.find.find_all_open = false;
         ui_ctx.find.debounce_since = None;
         ui_ctx.find.dialog_kb_active = false;
+        ui_ctx.find.focus_select_query = false;
         if let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(find_input_id_key)) {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
@@ -1555,22 +1579,32 @@ pub(crate) fn show_find_dialog(
                 let gap = ui.spacing().item_spacing.x;
                 let extra_w = hist_w + gap + if has_find_text { clear_w + gap } else { 0.0 };
                 let input_w = (ui.available_width() - extra_w).max(120.0);
-                let r = ui
+                let (r, did_focus_select) = ui
                     .allocate_ui_with_layout(
                         Vec2::new(input_w, 34.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            let r = ui_kit::text_input(
+                            let find_input_id = egui::Id::new("find_dialog_query_input");
+                            let r = ui_kit::text_input_sized(
                                 ui,
+                                Some(find_input_id),
                                 &mut ui_ctx.find.find,
                                 if en {
                                     "Enter text or value to find..."
                                 } else {
                                     "输入要查找的文本或数值…"
                                 },
+                                Vec2::new(f32::INFINITY, 34.0),
                             );
-                            ui_kit::autofocus(ui, &r);
-                            r
+                            let did_focus_select = if ui_ctx.find.focus_select_query {
+                                ui_ctx.find.focus_select_query = false;
+                                ui_kit::focus_and_select_all_text_edit(ctx, &r, &ui_ctx.find.find);
+                                true
+                            } else {
+                                ui_kit::autofocus(ui, &r);
+                                false
+                            };
+                            (r, did_focus_select)
                         },
                     )
                     .inner;
@@ -1579,6 +1613,14 @@ pub(crate) fn show_find_dialog(
                     ui_ctx.find.dialog_kb_active = true;
                 }
                 text_changed = r.changed();
+                if !did_focus_select
+                    && !ui_kit::text_edit_ime_busy(ui.ctx(), r.id)
+                    && ui_ctx.find.dialog_kb_active
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F))
+                {
+                    ui_ctx.find.tab = 0;
+                    ui_kit::focus_and_select_all_text_edit(ctx, &r, &ui_ctx.find.find);
+                }
                 if let Some(backwards) = ui_kit::search_enter_backwards(ui, &r) {
                     if backwards {
                         do_prev = true;
@@ -2496,6 +2538,7 @@ pub(crate) fn show_find_dialog(
         ui_ctx.find.find_all_open = false;
         ui_ctx.find.debounce_since = None;
         ui_ctx.find.dialog_kb_active = false;
+        ui_ctx.find.focus_select_query = false;
         // 对话框关闭后把键盘焦点还给网格；否则 Esc/× 后第一次键入仍被隐藏的查找框吃掉。
         if let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(find_input_id_key)) {
             ctx.memory_mut(|m| m.surrender_focus(id));
@@ -4058,5 +4101,333 @@ mod tests {
         // Toggle back to full dialog mode
         assert!(!toggle_compact_find_bar(&ctx));
         assert!(!is_compact_find_bar(&ctx));
+    }
+
+    #[test]
+    fn copy_cell_ctrl_f_ctrl_v_pastes_clean_query_and_matches_cell() {
+        let _env = crate::test_env::TestEnv::new("copy-cell-ctrl-f-ctrl-v-clean");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets[0].set(
+            2,
+            1,
+            Cell {
+                value: Value::Text("愉悦-F6789".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("r1c1".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Text("r1c2".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            1,
+            0,
+            Cell {
+                value: Value::Text("r2c1".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            1,
+            1,
+            Cell {
+                value: Value::Text("r2c2".into()),
+                formula: None,
+            },
+        );
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 1.0_f64;
+        let mut step = |app: &mut crate::SheetApp,
+                        events: Vec<egui::Event>,
+                        modifiers: egui::Modifiers|
+         -> egui::FullOutput {
+            time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut frame),
+            )
+        };
+
+        for _ in 0..2 {
+            let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        }
+
+        // 1) Copy cell B3 ("愉悦-F6789") -> clipboard TSV ends with '\n'.
+        app.sel = (2, 1);
+        app.sel_end = (2, 1);
+        app.clip_copy(false, &ctx);
+        let copied_tsv = app
+            .clipboard
+            .clip_stamp
+            .clone()
+            .expect("clip_copy must populate clip_stamp");
+        assert_eq!(copied_tsv, "愉悦-F6789\n");
+
+        // Move away to D6, press Ctrl+F, settle focus on "查找内容".
+        app.sel = (5, 3);
+        app.sel_end = (5, 3);
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            egui::Modifiers::COMMAND,
+        );
+        assert!(app.find.open, "Ctrl+F must open Find & Replace dialog");
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+
+        // 2) Ctrl+V (egui-winit emits Event::Paste with trailing '\n') into Find & Replace dialog.
+        let out_paste = step(
+            &mut app,
+            vec![egui::Event::Paste(copied_tsv)],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(
+            app.find.find, "愉悦-F6789",
+            "Find query must strip trailing newline from copied cell instead of rendering a square glyph"
+        );
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::epaint::Shape::Vec(v) => collect_texts(v, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut rendered = Vec::new();
+        for cs in &out_paste.shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut rendered);
+        }
+        assert!(
+            rendered.iter().any(|t| t == "愉悦-F6789"),
+            "Find input must render clean '愉悦-F6789' without trailing newline"
+        );
+        assert!(
+            !rendered.iter().any(|t| t.contains("愉悦-F6789\n")),
+            "Rendered shapes must not contain '愉悦-F6789\\n'"
+        );
+
+        // Press Enter -> must jump to matching cell B3 (2, 1), not 0 matches.
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.sel, (2, 1), "Find Next must hit cell B3 after pasting copied cell");
+
+        // 3) Compact Find bar with CRLF clipboard (as produced by Excel/WPS).
+        set_compact_find_bar(&ctx, true);
+        app.find.find.clear();
+        app.sel = (5, 3);
+        app.sel_end = (5, 3);
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Paste("愉悦-F6789\r\n".into())],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(app.find.find, "愉悦-F6789");
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.sel, (2, 1), "Compact Find bar must also hit B3 after pasting CRLF cell");
+
+        // 4) Close Find and verify multi-row grid Event::Paste still receives untouched TSV
+        //    even though unfocused singleline inputs (e.g. Name Box) rendered earlier in the frame.
+        app.find.open = false;
+        set_compact_find_bar(&ctx, false);
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        app.sel = (8, 0);
+        app.sel_end = (8, 0);
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Paste("x1\tx2\ny1\ty2\n".into())],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(app.wb.sheet(0).value(8, 0), Value::Text("x1".into()));
+        assert_eq!(app.wb.sheet(0).value(8, 1), Value::Text("x2".into()));
+        assert_eq!(app.wb.sheet(0).value(9, 0), Value::Text("y1".into()));
+        assert_eq!(app.wb.sheet(0).value(9, 1), Value::Text("y2".into()));
+    }
+
+    #[test]
+    fn ctrl_f_reopen_keeps_and_selects_previous_query_for_immediate_replace() {
+        let _env = crate::test_env::TestEnv::new("ctrl-f-reopen-select-all");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 1.0_f64;
+        let mut step = |app: &mut crate::SheetApp,
+                        dt: f64,
+                        events: Vec<egui::Event>,
+                        modifiers: egui::Modifiers| {
+            time += dt;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut frame),
+            );
+        };
+        let key_ev = |key: Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let selected_char_span = |ctx: &egui::Context| -> (egui::Id, Option<(usize, usize)>) {
+            let id = ctx
+                .data(|d| d.get_temp::<egui::Id>(egui::Id::new(FIND_INPUT_ID_KEY)))
+                .expect("find query input id must be recorded");
+            let span = egui::TextEdit::load_state(ctx, id)
+                .and_then(|st| st.cursor.char_range())
+                .map(|r| {
+                    (
+                        r.primary.index.min(r.secondary.index),
+                        r.primary.index.max(r.secondary.index),
+                    )
+                });
+            (id, span)
+        };
+
+        for _ in 0..2 {
+            step(&mut app, 0.05, vec![], egui::Modifiers::NONE);
+        }
+
+        // 1) Open Find with Ctrl+F, paste "愉悦-F6789\n", then close with Esc.
+        step(&mut app, 0.05, vec![key_ev(Key::F, egui::Modifiers::COMMAND)], egui::Modifiers::COMMAND);
+        step(&mut app, 0.05, vec![], egui::Modifiers::NONE);
+        step(
+            &mut app,
+            0.05,
+            vec![egui::Event::Paste("愉悦-F6789\n".into())],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(app.find.find, "愉悦-F6789");
+
+        step(&mut app, 0.05, vec![key_ev(Key::Escape, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        assert!(!app.find.open, "Esc must close Find & Replace dialog");
+        assert_eq!(app.find.find, "愉悦-F6789", "Closing Find must preserve previous query");
+
+        // 2) Wait well past dlg_born autofocus window (>0.6s), then reopen with Ctrl+F.
+        step(&mut app, 2.0, vec![key_ev(Key::F, egui::Modifiers::COMMAND)], egui::Modifiers::COMMAND);
+        assert!(app.find.open, "Ctrl+F must reopen Find & Replace dialog");
+        step(&mut app, 0.05, vec![], egui::Modifiers::NONE);
+        assert_eq!(app.find.find, "愉悦-F6789");
+        let (qid, span) = selected_char_span(&ctx);
+        assert!(ctx.memory(|m| m.has_focus(qid)), "Reopened Find input must have focus");
+        let expected_len = "愉悦-F6789".chars().count();
+        assert_eq!(
+            span,
+            Some((0, expected_len)),
+            "Reopened Find input must select the entire previous query"
+        );
+
+        // Immediately pasting a newly copied cell replaces the whole selected query,
+        // and subsequent typing appends normally without re-selecting.
+        step(
+            &mut app,
+            0.05,
+            vec![egui::Event::Paste("新客户-999\n".into())],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(app.find.find, "新客户-999");
+        step(&mut app, 0.05, vec![egui::Event::Text("!".into())], egui::Modifiers::NONE);
+        assert_eq!(app.find.find, "新客户-999!");
+
+        // 3) Close and reopen via Ctrl+H: must keep intact text (no Emacs Ctrl+H backspace)
+        //    and select the entire previous query.
+        step(&mut app, 0.05, vec![key_ev(Key::Escape, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        assert!(!app.find.open);
+        step(&mut app, 2.0, vec![key_ev(Key::H, egui::Modifiers::COMMAND)], egui::Modifiers::COMMAND);
+        assert!(app.find.open && app.find.tab == 1);
+        step(&mut app, 0.05, vec![], egui::Modifiers::NONE);
+        assert_eq!(
+            app.find.find, "新客户-999!",
+            "Ctrl+H reopen must not delete the last character"
+        );
+        let (qid_h, span_h) = selected_char_span(&ctx);
+        assert!(ctx.memory(|m| m.has_focus(qid_h)));
+        assert_eq!(span_h, Some((0, "新客户-999!".chars().count())));
+
+        // Pressing Ctrl+F while already open & focused switches back to Find tab and re-selects all.
+        step(&mut app, 0.05, vec![key_ev(Key::ArrowRight, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        let (_, collapsed) = selected_char_span(&ctx);
+        assert_eq!(collapsed, Some(("新客户-999!".chars().count(), "新客户-999!".chars().count())));
+        step(&mut app, 0.05, vec![key_ev(Key::F, egui::Modifiers::COMMAND)], egui::Modifiers::COMMAND);
+        step(&mut app, 0.05, vec![], egui::Modifiers::NONE);
+        assert_eq!(app.find.tab, 0);
+        let (_, reselected) = selected_char_span(&ctx);
+        assert_eq!(reselected, Some((0, "新客户-999!".chars().count())));
+
+        // 4) Compact Find bar: close and reopen with Ctrl+F must also select the entire previous query.
+        set_compact_find_bar(&ctx, true);
+        step(&mut app, 0.05, vec![], egui::Modifiers::NONE);
+        step(&mut app, 0.05, vec![key_ev(Key::Escape, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        assert!(!app.find.open, "Esc must close compact find bar");
+        step(&mut app, 2.0, vec![key_ev(Key::F, egui::Modifiers::COMMAND)], egui::Modifiers::COMMAND);
+        assert!(app.find.open);
+        step(&mut app, 0.05, vec![], egui::Modifiers::NONE);
+        let (qid_c, span_c) = selected_char_span(&ctx);
+        assert!(ctx.memory(|m| m.has_focus(qid_c)));
+        assert_eq!(span_c, Some((0, "新客户-999!".chars().count())));
+        step(&mut app, 0.05, vec![egui::Event::Text("Z".into())], egui::Modifiers::NONE);
+        assert_eq!(
+            app.find.find, "Z",
+            "Typing immediately after reopening compact find bar must replace selected previous query"
+        );
     }
 }

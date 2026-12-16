@@ -530,8 +530,8 @@ impl SheetApp {
             self.status = "选择性粘贴范围过大（单次最多支持 50 万个单元格）".into();
             return;
         }
-        if let Some(range) = deferred_remap {
-            Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, &range);
+        if let Some(range) = deferred_remap.as_ref() {
+            Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, range);
         }
         if self.dialogs.cell_sheet.ps_transpose {
             let h = matrix.len();
@@ -959,6 +959,16 @@ impl SheetApp {
         let mut touched = Vec::new();
         let mut no_border_cache: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
         let mut fmt_merge_cache: std::collections::HashMap<(u16, u16), u16> = std::collections::HashMap::new();
+        let before_links = self.wb.capture_external_links();
+        let was_shared_links = self.only_shared_cell_edits();
+        let mut cross_book = if policy.writes_cells() && !policy.evaluates_formulas_to_values() {
+            deferred_remap
+                .as_ref()
+                .and_then(|range| self.cross_book_session_for_deferred(range))
+                .or_else(|| xmlss_formulas.then(|| self.cross_book_session_for_xmlss()))
+        } else {
+            None
+        };
         let mut fill_cache = sheetcore::refs::FillFormulas::default();
         for (i, row) in matrix.iter().enumerate() {
             let r = dst_rows
@@ -1028,13 +1038,28 @@ impl SheetApp {
                             let (sr, sc) = co[i][j];
                             let dr = r as i64 - sr as i64;
                             let dc = c as i64 - sc as i64;
-                            if !f.contains('!') {
+                            if let Some(cb) = cross_book.as_mut() {
+                                cb.translate_and_rewrite(
+                                    f,
+                                    dr,
+                                    dc,
+                                    &target_sheet_name,
+                                    &mut fill_cache,
+                                )
+                            } else if !f.contains('!') {
                                 fill_cache.translate(f, dr, dc)
                             } else {
                                 sheetcore::refs::translate(f, dr, dc, &target_sheet_name)
                             }
                         }
-                        _ if xmlss_formulas => sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c),
+                        _ if xmlss_formulas => {
+                            let a1 = sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c);
+                            if let Some(cb) = cross_book.as_mut() {
+                                cb.normalize_xmlss_formula(&a1)
+                            } else {
+                                a1
+                            }
+                        }
                         _ => f.to_string(),
                     }
                 };
@@ -1205,7 +1230,10 @@ impl SheetApp {
                 self.clipboard.clip_dv.paste_plan(sh, &plan);
             }
             if let Some(original) = room_original {
-                self.submit_room_paste(original, false, false);
+                let submitted = self.submit_room_paste(original, false, false);
+                if submitted && let Some(cb) = cross_book {
+                    self.commit_cross_book_links(cb, before_links, was_shared_links);
+                }
                 return;
             }
             self.commit_cow_batch_tx(
@@ -1253,6 +1281,9 @@ impl SheetApp {
         }
         let committed = self.undo.top_undo_id() != undo_id_before;
         if committed {
+            if let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             let sent_owners = !policy.writes_cells() && policy.writes_styles() && !wire_styles.is_empty();
             if sent_owners {
                 // Per-cell undo ownership follows the cell operation, including format-only edits.

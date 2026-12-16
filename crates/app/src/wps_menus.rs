@@ -1869,8 +1869,8 @@ impl SheetApp {
             self.status = "粘贴范围过大（单次最多支持 20 万个单元格）".into();
             return;
         }
-        if let Some(range) = deferred_remap {
-            Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, &range);
+        if let Some(range) = deferred_remap.as_ref() {
+            Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, range);
         }
         let si = self.sheet_idx;
         let (r0, c0) = self.sel;
@@ -2087,6 +2087,17 @@ impl SheetApp {
         let before_rules = (carry_cf || carry_dv || change_widths).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&keys);
         let mut before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
+        let before_links = self.wb.capture_external_links();
+        let was_shared_links = self.only_shared_cell_edits();
+        let mut cross_book = if !values_only_rich && mode != PasteMode::Formats {
+            deferred_remap
+                .as_ref()
+                .and_then(|range| self.cross_book_session_for_deferred(range))
+                .or_else(|| xmlss_formulas.then(|| self.cross_book_session_for_xmlss()))
+        } else {
+            None
+        };
+        let mut fill_cache = sheetcore::refs::FillFormulas::default();
         let mut wire_styles = Vec::new();
         let mut touched_cells = Vec::new();
         for (i, row) in matrix.iter_mut().enumerate() {
@@ -2095,10 +2106,22 @@ impl SheetApp {
                 if let Some(f) = &src.formula {
                     if let Some(co) = &coords {
                         let (sr, sc) = co[i][j];
-                        src.formula = Some(sheetcore::refs::translate(f, i64::from(r) - i64::from(sr),
-                            i64::from(c) - i64::from(sc), &target_sheet_name).into());
+                        let dr = i64::from(r) - i64::from(sr);
+                        let dc = i64::from(c) - i64::from(sc);
+                        let nf = if let Some(cb) = cross_book.as_mut() {
+                            cb.translate_and_rewrite(f, dr, dc, &target_sheet_name, &mut fill_cache)
+                        } else {
+                            sheetcore::refs::translate(f, dr, dc, &target_sheet_name)
+                        };
+                        src.formula = Some(nf.into());
                     } else if xmlss_formulas {
-                        src.formula = Some(sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c).into());
+                        let a1 = sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c);
+                        let nf = if let Some(cb) = cross_book.as_mut() {
+                            cb.normalize_xmlss_formula(&a1)
+                        } else {
+                            a1
+                        };
+                        src.formula = Some(nf.into());
                     }
                 }
                 let dst_sid = self.wb.sheet(si).style_of(r, c);
@@ -2211,7 +2234,10 @@ impl SheetApp {
             popup_open: false,
         });
         if let Some(original) = room_original {
-            self.submit_room_paste_with_badge(original, false, false, badge);
+            let submitted = self.submit_room_paste_with_badge(original, false, false, badge);
+            if submitted && let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             return;
         }
         let undo_id_before = self.undo.top_undo_id();
@@ -2238,6 +2264,9 @@ impl SheetApp {
             before_runs.record(self,label,changes);
         }
         if self.undo.top_undo_id() != undo_id_before {
+            if let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             if !wire_styles.is_empty() {
                 self.queue_or_broadcast_style(si, wire_styles);
             }
@@ -6272,6 +6301,126 @@ impl SheetApp {
             Ok(false) => {}
             Err(msg) => {
                 self.status = msg;
+            }
+        }
+    }
+
+    /// 删除空列：扫描选区（单列或单格选区自动扫描当前表数据区 0..=末列），删除无数据的整空列。
+    /// 自动保留跨列合并单元格涉及列及透视表区域列，单人模式下合并为单步 Undo。
+    pub(crate) fn delete_empty_cols_in_sel(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        if self.doc.calc.deps_pending {
+            self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return;
+        }
+        if self.prot_denied(sheetcore::protection::ProtOp::DeleteColumns, "删除空列") {
+            return;
+        }
+        if !self.finish_pending_edit() {
+            return;
+        }
+        let idx = self.sheet_idx;
+        let Some((_, _, _, used_c2)) = self.wb.sheet(idx).used_bounds() else {
+            self.status = "当前工作表没有数据，无需删除空列".into();
+            return;
+        };
+        let rects = self.sel_rects();
+        let scan_ranges: Vec<(u32, u32)> =
+            if rects.len() == 1 && rects[0].1 == rects[0].3 {
+                vec![(0, used_c2)]
+            } else {
+                let mut v: Vec<(u32, u32)> = rects
+                    .iter()
+                    .filter_map(|&(_, c1, _, c2)| {
+                        let hi = c2.min(used_c2);
+                        (c1 <= hi).then_some((c1, hi))
+                    })
+                    .collect();
+                v.sort_unstable();
+                let mut merged: Vec<(u32, u32)> = Vec::new();
+                for (lo, hi) in v {
+                    if let Some(last) = merged.last_mut()
+                        && lo <= last.1.saturating_add(1)
+                    {
+                        last.1 = last.1.max(hi);
+                        continue;
+                    }
+                    merged.push((lo, hi));
+                }
+                merged
+            };
+        if scan_ranges.is_empty() {
+            self.status = "所选范围内没有可删除的空列".into();
+            return;
+        }
+        let max_scan_c = scan_ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
+        let intervals: Vec<(u32, u32)> = {
+            let sh = self.wb.sheet(idx);
+            let mut occupied = std::collections::HashSet::<u32>::new();
+            for (cr, cell) in sh.iter() {
+                if cr.col <= max_scan_c && (cell.formula.is_some() || !cell.is_blank()) {
+                    occupied.insert(cr.col);
+                }
+            }
+            // 保护跨列合并单元格，避免删除中间空列破坏横向合并结构
+            for &(_, mc1, _, mc2) in &sh.merges {
+                if mc2 > mc1 && mc1 <= max_scan_c {
+                    for c in mc1..=mc2.min(max_scan_c) {
+                        occupied.insert(c);
+                    }
+                }
+            }
+            // 保护透视表区域列
+            for p in &self.wb.pivots {
+                if p.target_sheet == idx && p.rect.1 <= max_scan_c {
+                    for c in p.rect.1..=p.rect.3.min(max_scan_c) {
+                        occupied.insert(c);
+                    }
+                }
+            }
+            let sid = sh.identity;
+            for ep in &self.wb.external_pivots {
+                if ep.sheet_id == sid && ep.rect.1 <= max_scan_c {
+                    for c in ep.rect.1..=ep.rect.3.min(max_scan_c) {
+                        occupied.insert(c);
+                    }
+                }
+            }
+            let mut out: Vec<(u32, u32)> = Vec::new();
+            for (lo, hi) in scan_ranges {
+                let mut cur: Option<(u32, u32)> = None;
+                for c in lo..=hi {
+                    if !occupied.contains(&c) {
+                        match &mut cur {
+                            Some((_, end)) => *end = c,
+                            None => cur = Some((c, c)),
+                        }
+                    } else if let Some(iv) = cur.take() {
+                        out.push(iv);
+                    }
+                }
+                if let Some(iv) = cur.take() {
+                    out.push(iv);
+                }
+            }
+            out
+        };
+        if intervals.is_empty() {
+            self.status = "所选范围内没有可删除的空列".into();
+            return;
+        }
+        let total_deleted: u32 = intervals.iter().map(|&(lo, hi)| hi - lo + 1).sum();
+        let gen_before = self.doc_gen;
+        crate::structural_ops::delete_axis_intervals(self, true, intervals);
+        if self.doc_gen != gen_before {
+            if self.net.is_some() {
+                self.set_status_info(format!(
+                    "已删除 {total_deleted} 个空列（协作期间不支持结构撤销）"
+                ));
+            } else {
+                self.set_status_info(format!("已删除 {total_deleted} 个空列（可 Ctrl+Z 撤销）"));
             }
         }
     }
