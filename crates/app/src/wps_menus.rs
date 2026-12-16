@@ -175,7 +175,17 @@ pub(crate) enum CfRuleOp {
     IconSet,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CfRuleCategory {
+    Compare,
+    TextDate,
+    RankSpecial,
+    Formula,
+    Visual,
+}
+
 impl CfRuleOp {
+    #[allow(dead_code)]
     pub(crate) const ALL: [CfRuleOp; 27] = [
         CfRuleOp::Greater,
         CfRuleOp::Less,
@@ -205,6 +215,74 @@ impl CfRuleOp {
         CfRuleOp::ColorScale,
         CfRuleOp::IconSet,
     ];
+    fn category(self) -> CfRuleCategory {
+        match self {
+            CfRuleOp::Greater
+            | CfRuleOp::Less
+            | CfRuleOp::GreaterEq
+            | CfRuleOp::LessEq
+            | CfRuleOp::Between
+            | CfRuleOp::NotBetween
+            | CfRuleOp::Equal
+            | CfRuleOp::NotEqual => CfRuleCategory::Compare,
+            CfRuleOp::TextContains
+            | CfRuleOp::TextNotContains
+            | CfRuleOp::TextBeginsWith
+            | CfRuleOp::TextEndsWith
+            | CfRuleOp::TimePeriod => CfRuleCategory::TextDate,
+            CfRuleOp::TopN
+            | CfRuleOp::BottomN
+            | CfRuleOp::AboveAvg
+            | CfRuleOp::BelowAvg
+            | CfRuleOp::Duplicate
+            | CfRuleOp::Unique
+            | CfRuleOp::Blanks
+            | CfRuleOp::NoBlanks
+            | CfRuleOp::Errors
+            | CfRuleOp::NoErrors => CfRuleCategory::RankSpecial,
+            CfRuleOp::Formula => CfRuleCategory::Formula,
+            CfRuleOp::DataBar | CfRuleOp::ColorScale | CfRuleOp::IconSet => CfRuleCategory::Visual,
+        }
+    }
+    fn ops_in_category(cat: CfRuleCategory) -> &'static [CfRuleOp] {
+        match cat {
+            CfRuleCategory::Compare => &[
+                CfRuleOp::Greater,
+                CfRuleOp::Less,
+                CfRuleOp::GreaterEq,
+                CfRuleOp::LessEq,
+                CfRuleOp::Between,
+                CfRuleOp::NotBetween,
+                CfRuleOp::Equal,
+                CfRuleOp::NotEqual,
+            ],
+            CfRuleCategory::TextDate => &[
+                CfRuleOp::TextContains,
+                CfRuleOp::TextNotContains,
+                CfRuleOp::TextBeginsWith,
+                CfRuleOp::TextEndsWith,
+                CfRuleOp::TimePeriod,
+            ],
+            CfRuleCategory::RankSpecial => &[
+                CfRuleOp::TopN,
+                CfRuleOp::BottomN,
+                CfRuleOp::AboveAvg,
+                CfRuleOp::BelowAvg,
+                CfRuleOp::Duplicate,
+                CfRuleOp::Unique,
+                CfRuleOp::Blanks,
+                CfRuleOp::NoBlanks,
+                CfRuleOp::Errors,
+                CfRuleOp::NoErrors,
+            ],
+            CfRuleCategory::Formula => &[CfRuleOp::Formula],
+            CfRuleCategory::Visual => &[
+                CfRuleOp::DataBar,
+                CfRuleOp::ColorScale,
+                CfRuleOp::IconSet,
+            ],
+        }
+    }
     pub(crate) fn title(self) -> &'static str {
         let tr = crate::i18n::pick;
         match self {
@@ -253,16 +331,154 @@ pub(crate) struct CfRuleDlgState {
     pub top_percent: bool,
     pub period: sheetcore::cf::TimePeriod,
     pub style_idx: u8,
+    pub use_custom_style: bool,
+    pub custom_fill_on: bool,
+    pub custom_fill: [u8; 3],
+    pub custom_color_on: bool,
+    pub custom_color: [u8; 3],
+    pub custom_border_on: bool,
+    pub custom_border_color: [u8; 3],
+    pub custom_border_edited: bool,
+    pub preserved_border: Option<sheetcore::cf::DxfBorder>,
+    pub preserved_font: Option<String>,
+    pub preserved_num_fmt: Option<String>,
     pub bold: bool,
     pub italic: bool,
     pub stop: bool,
     pub bar_color: [u8; 3],
+    pub bar_neg_on: bool,
     pub bar_neg_color: [u8; 3],
+    pub bar_min: sheetcore::cf::Cfvo,
+    pub bar_max: sheetcore::cf::Cfvo,
     pub bar_show_value: bool,
     pub scale_preset: u8,
+    pub scale_points: Vec<(sheetcore::cf::Cfvo, [u8; 3])>,
     pub icon_set: String,
     pub icon_reverse: bool,
     pub icon_show_value: bool,
+    pub icon_thresholds: Vec<sheetcore::cf::Cfvo>,
+}
+
+const CF_ICON_SET_OPTIONS: &[&str] = &[
+    "3TrafficLights1",
+    "3TrafficLights2",
+    "3Arrows",
+    "3ArrowsGray",
+    "4Arrows",
+    "4ArrowsGray",
+    "5Arrows",
+    "5ArrowsGray",
+    "3Flags",
+    "3Symbols",
+    "3Symbols2",
+    "3Signs",
+    "4Rating",
+    "5Rating",
+    "4RedToBlack",
+    "4TrafficLights",
+    "5Quarters",
+    "5Boxes",
+];
+
+fn cf_default_icon_thresholds(set: &str) -> Vec<sheetcore::cf::Cfvo> {
+    let levels = set
+        .chars()
+        .next()
+        .and_then(|c| c.to_digit(10))
+        .unwrap_or(3)
+        .clamp(2, 5) as usize;
+    let mut th = vec![sheetcore::cf::Cfvo::min()];
+    for i in 1..levels {
+        th.push(sheetcore::cf::Cfvo::new(
+            sheetcore::cf::CfvoKind::Percent,
+            (i as f64) * 100.0 / levels as f64,
+        ));
+    }
+    th
+}
+
+fn cf_scale_preset_points(preset: u8) -> Vec<(sheetcore::cf::Cfvo, [u8; 3])> {
+    use sheetcore::cf::{Cfvo, CfvoKind};
+    match preset {
+        1 => vec![
+            (Cfvo::min(), [248, 105, 107]),
+            (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 235, 132]),
+            (Cfvo::max(), [99, 190, 123]),
+        ],
+        2 => vec![
+            (Cfvo::min(), [93, 135, 202]),
+            (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 255, 255]),
+            (Cfvo::max(), [248, 105, 107]),
+        ],
+        3 => vec![
+            (Cfvo::min(), [248, 105, 107]),
+            (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 255, 255]),
+            (Cfvo::max(), [93, 135, 202]),
+        ],
+        4 => vec![
+            (Cfvo::min(), [99, 190, 123]),
+            (Cfvo::max(), [255, 255, 255]),
+        ],
+        5 => vec![
+            (Cfvo::min(), [255, 255, 255]),
+            (Cfvo::max(), [99, 190, 123]),
+        ],
+        _ => vec![
+            (Cfvo::min(), [99, 190, 123]),
+            (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 235, 132]),
+            (Cfvo::max(), [248, 105, 107]),
+        ],
+    }
+}
+
+fn cf_match_scale_preset(points: &[(sheetcore::cf::Cfvo, [u8; 3])]) -> Option<u8> {
+    (0u8..=5).find(|&idx| {
+        let preset = cf_scale_preset_points(idx);
+        preset.len() == points.len()
+            && preset
+                .iter()
+                .zip(points.iter())
+                .all(|((_, a), (_, b))| a == b)
+    })
+}
+
+fn cf_build_dxf_from_dlg(st: &CfRuleDlgState) -> sheetcore::cf::Dxf {
+    if !st.use_custom_style {
+        return preset_cf_dxf(st.style_idx, st.bold, st.italic);
+    }
+    let border = if st.custom_border_on {
+        if !st.custom_border_edited && st.preserved_border.is_some() {
+            st.preserved_border.clone()
+        } else {
+            let side = Some(("thin".to_string(), st.custom_border_color));
+            Some(sheetcore::cf::DxfBorder {
+                sides: [side.clone(), side.clone(), side.clone(), side],
+            })
+        }
+    } else {
+        None
+    };
+    sheetcore::cf::Dxf {
+        bold: st.bold,
+        italic: st.italic,
+        color: st.custom_color_on.then_some(st.custom_color),
+        fill: st.custom_fill_on.then_some(st.custom_fill),
+        font: st.preserved_font.clone(),
+        num_fmt: st.preserved_num_fmt.clone(),
+        border,
+    }
+}
+
+fn cf_sync_custom_from_preset(st: &mut CfRuleDlgState) {
+    let p = preset_cf_dxf(st.style_idx, st.bold, st.italic);
+    st.custom_fill_on = p.fill.is_some();
+    if let Some(f) = p.fill {
+        st.custom_fill = f;
+    }
+    st.custom_color_on = p.color.is_some();
+    if let Some(c) = p.color {
+        st.custom_color = c;
+    }
 }
 
 /// Transient zero-mutation live style preview state stored in `egui::Context` temp data.
@@ -4754,16 +4970,32 @@ impl SheetApp {
             top_percent: false,
             period: sheetcore::cf::TimePeriod::Today,
             style_idx: 0,
+            use_custom_style: false,
+            custom_fill_on: true,
+            custom_fill: [255, 199, 206],
+            custom_color_on: true,
+            custom_color: [156, 0, 6],
+            custom_border_on: false,
+            custom_border_color: [156, 0, 6],
+            custom_border_edited: false,
+            preserved_border: None,
+            preserved_font: None,
+            preserved_num_fmt: None,
             bold: false,
             italic: false,
             stop: false,
             bar_color: [99, 142, 198],
+            bar_neg_on: true,
             bar_neg_color: [220, 53, 69],
+            bar_min: Cfvo::min(),
+            bar_max: Cfvo::max(),
             bar_show_value: true,
             scale_preset: 0,
+            scale_points: cf_scale_preset_points(0),
             icon_set: "3TrafficLights1".into(),
             icon_reverse: false,
             icon_show_value: true,
+            icon_thresholds: cf_default_icon_thresholds("3TrafficLights1"),
         });
     }
 
@@ -4775,20 +5007,7 @@ impl SheetApp {
         let sh = self.wb.sheet(self.sheet_idx);
         let Some(blk) = sh.cf.blocks.get(bi) else { return };
         let Some(rule) = blk.rules.get(ri) else { return };
-        let sqref = blk
-            .ranges
-            .iter()
-            .map(|(r1, c1, r2, c2)| {
-                format!(
-                    "{}{}:{}{}",
-                    sheetcore::model::col_label(*c1),
-                    r1 + 1,
-                    sheetcore::model::col_label(*c2),
-                    r2 + 1
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let sqref = crate::data_dialogs_ui::format_cf_block_ranges(&blk.ranges);
         let mut st = CfRuleDlgState {
             edit_target: Some((bi, ri)),
             sqref,
@@ -4799,30 +5018,77 @@ impl SheetApp {
             top_percent: false,
             period: sheetcore::cf::TimePeriod::Today,
             style_idx: 0,
+            use_custom_style: false,
+            custom_fill_on: true,
+            custom_fill: [255, 199, 206],
+            custom_color_on: true,
+            custom_color: [156, 0, 6],
+            custom_border_on: false,
+            custom_border_color: [156, 0, 6],
+            custom_border_edited: false,
+            preserved_border: None,
+            preserved_font: None,
+            preserved_num_fmt: None,
             bold: false,
             italic: false,
             stop: rule.stop,
             bar_color: [99, 142, 198],
+            bar_neg_on: true,
             bar_neg_color: [220, 53, 69],
+            bar_min: Cfvo::min(),
+            bar_max: Cfvo::max(),
             bar_show_value: true,
             scale_preset: 0,
+            scale_points: cf_scale_preset_points(0),
             icon_set: "3TrafficLights1".into(),
             icon_reverse: false,
             icon_show_value: true,
+            icon_thresholds: cf_default_icon_thresholds("3TrafficLights1"),
         };
         if let Some(dxf_id) = rule.kind.dxf_id()
             && let Some(dxf) = sh.cf.dxfs.get(dxf_id)
         {
             st.bold = dxf.bold;
             st.italic = dxf.italic;
-            st.style_idx = match (dxf.color, dxf.fill) {
-                (Some([156, 101, 0]), Some([255, 235, 156])) => 1,
-                (Some([0, 97, 0]), Some([198, 239, 206])) => 2,
-                (None, Some([255, 199, 206])) => 3,
-                (Some([192, 0, 0]), None) => 4,
-                (Some([31, 78, 121]), Some([217, 225, 242])) => 5,
-                _ => 0,
+            st.custom_fill_on = dxf.fill.is_some();
+            if let Some(f) = dxf.fill {
+                st.custom_fill = f;
+            }
+            st.custom_color_on = dxf.color.is_some();
+            if let Some(c) = dxf.color {
+                st.custom_color = c;
+            }
+            st.preserved_font = dxf.font.clone();
+            st.preserved_num_fmt = dxf.num_fmt.clone();
+            st.preserved_border = dxf.border.clone();
+            if let Some(b) = &dxf.border {
+                st.custom_border_on = b.sides.iter().any(Option::is_some);
+                if let Some((_, col)) = b.sides.iter().flatten().next() {
+                    st.custom_border_color = *col;
+                }
+            }
+            let matched_preset = if dxf.font.is_none()
+                && dxf.num_fmt.is_none()
+                && dxf.border.is_none()
+            {
+                match (dxf.color, dxf.fill) {
+                    (Some([156, 0, 6]), Some([255, 199, 206])) => Some(0),
+                    (Some([156, 101, 0]), Some([255, 235, 156])) => Some(1),
+                    (Some([0, 97, 0]), Some([198, 239, 206])) => Some(2),
+                    (None, Some([255, 199, 206])) => Some(3),
+                    (Some([192, 0, 0]), None) => Some(4),
+                    (Some([31, 78, 121]), Some([217, 225, 242])) => Some(5),
+                    _ => None,
+                }
+            } else {
+                None
             };
+            if let Some(idx) = matched_preset {
+                st.style_idx = idx;
+                st.use_custom_style = false;
+            } else {
+                st.use_custom_style = true;
+            }
         }
         match &rule.kind {
             CfKind::CellIs { op, a, b, .. } => {
@@ -4877,20 +5143,35 @@ impl SheetApp {
                 st.op = CfRuleOp::Formula;
                 st.v1 = formula.clone();
             }
-            CfKind::Bar { color, neg_color, show_value, .. } => {
+            CfKind::Bar { color, neg_color, min, max, show_value } => {
                 st.op = CfRuleOp::DataBar;
                 st.bar_color = *color;
+                st.bar_neg_on = neg_color.is_some();
                 st.bar_neg_color = neg_color.unwrap_or([220, 53, 69]);
+                st.bar_min = min.clone();
+                st.bar_max = max.clone();
                 st.bar_show_value = *show_value;
+                st.stop = false;
             }
-            CfKind::Scale { .. } => {
+            CfKind::Scale { points } => {
                 st.op = CfRuleOp::ColorScale;
+                if points.len() >= 2 {
+                    st.scale_points = points.clone();
+                }
+                st.scale_preset = cf_match_scale_preset(&st.scale_points).unwrap_or(255);
+                st.stop = false;
             }
-            CfKind::IconSet { set, reverse, show_value, .. } => {
+            CfKind::IconSet { set, reverse, thresholds, show_value } => {
                 st.op = CfRuleOp::IconSet;
                 st.icon_set = set.clone();
                 st.icon_reverse = *reverse;
                 st.icon_show_value = *show_value;
+                st.icon_thresholds = if thresholds.is_empty() {
+                    cf_default_icon_thresholds(set)
+                } else {
+                    thresholds.clone()
+                };
+                st.stop = false;
             }
         }
         self.dialogs.cell_sheet.cf_rule_dlg = Some(st);
@@ -4905,6 +5186,12 @@ impl SheetApp {
         let mut open = true;
         let mut apply = false;
         let mut close = false;
+        if !ctx.memory(|m| m.any_popup_open())
+            && !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            close = true;
+        }
         let title = if st.edit_target.is_some() {
             if en {
                 format!("Edit Formatting Rule: {}", st.op.title())
@@ -4928,62 +5215,119 @@ impl SheetApp {
                 | CfRuleOp::Errors
                 | CfRuleOp::NoErrors
         );
+        let sqref_valid = !sheetcore::cf::parse_sqref(&st.sqref).is_empty();
 
-        ui_kit::window(ctx, &title, if en { 520.0_f32 } else { 464.0_f32 })
+        ui_kit::window(ctx, &title, if en { 548.0_f32 } else { 496.0_f32 })
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().interact_size.y = 24.0;
 
-                // 1) 规则类型与应用范围卡片
-                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                let compact_card = || {
+                    ui_kit::dialog_card_frame(pal)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                };
+
+                // 1) 规则分类、类型与应用范围卡片
+                compact_card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     ui_kit::dialog_section_title(ui, tr("规则与范围", "Rule & Scope"));
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(tr("规则类型:", "Rule Type:"))
-                                .size(ui_kit::T_BODY)
-                                .color(pal.text_weak),
-                        );
-                        let op_w = if en { 286.0_f32 } else { 248.0_f32 };
-                        let op_row_w = if en { 274.0_f32 } else { 236.0_f32 };
-                        let _ = ui_kit::combo_box_custom(ui, "cf_rule_op_combo", st.op.title(), op_w, |ui, close| {
-                            for op in CfRuleOp::ALL {
-                                if ui_kit::combo_option_row(ui, op.title(), st.op == op, op_row_w).clicked() {
-                                    st.op = op;
-                                    *close = true;
-                                }
-                            }
+                    let cur_cat = st.op.category();
+                    if let Some(next_cat) = ui_kit::dialog_segmented_pills(
+                        ui,
+                        Some(cur_cat),
+                        &[
+                            (CfRuleCategory::Compare, tr("数值比较", "Compare")),
+                            (CfRuleCategory::TextDate, tr("文本/日期", "Text/Date")),
+                            (CfRuleCategory::RankSpecial, tr("排名/特殊", "Rank/Special")),
+                            (CfRuleCategory::Formula, tr("公式", "Formula")),
+                            (CfRuleCategory::Visual, tr("条/色阶/图标", "Visuals")),
+                        ],
+                    ) && next_cat != cur_cat
+                    {
+                        if let Some(&first_op) = CfRuleOp::ops_in_category(next_cat).first() {
+                            st.op = first_op;
+                        }
+                    }
+                    let ops_in_cat = CfRuleOp::ops_in_category(st.op.category());
+                    if ops_in_cat.len() > 1 {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr("规则类型:", "Rule Type:"))
+                                    .size(ui_kit::T_BODY)
+                                    .color(pal.text_weak),
+                            );
+                            let op_w = if en { 290.0_f32 } else { 256.0_f32 };
+                            let op_row_w = if en { 278.0_f32 } else { 244.0_f32 };
+                            let _ = ui_kit::combo_box_custom(
+                                ui,
+                                "cf_rule_op_combo",
+                                st.op.title(),
+                                op_w,
+                                |ui, close_cb| {
+                                    for &op in ops_in_cat {
+                                        if ui_kit::combo_option_row(
+                                            ui,
+                                            op.title(),
+                                            st.op == op,
+                                            op_row_w,
+                                        )
+                                        .clicked()
+                                        {
+                                            st.op = op;
+                                            *close_cb = true;
+                                        }
+                                    }
+                                },
+                            );
                         });
-                    });
-                    ui.add_space(5.0);
+                    }
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(tr("应用区域:", "Applies to:"))
                                 .size(ui_kit::T_BODY)
                                 .color(pal.text_weak),
                         );
-                        let _ = ui_kit::singleline_input(
+                        let sq_resp = ui_kit::singleline_input(
                             ui,
                             &mut st.sqref,
-                            220.0,
-                            tr("如 A1:D20", "e.g. A1:D20"),
+                            232.0,
+                            tr("如 A1:D20（支持空格分隔多区域）", "e.g. A1:D20"),
                         );
+                        if !sqref_valid {
+                            ui.painter().rect_stroke(
+                                sq_resp.rect,
+                                4.0,
+                                Stroke::new(1.2_f32, pal.err_fg),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         if ui_kit::compact_button(ui, tr("当前选区", "Selection")).clicked() {
                             st.sqref = current_sel_sqref.clone();
                         }
                     });
+                    if !sqref_valid {
+                        ui.label(
+                            RichText::new(tr(
+                                "请输入有效的单元格区域，例如 A1:D20 或 A1:A10 C1:C10",
+                                "Enter a valid range such as A1:D20 or A1:A10 C1:C10.",
+                            ))
+                            .size(ui_kit::T_SMALL)
+                            .color(pal.err_fg),
+                        );
+                    }
                 });
 
                 // 2) 条件参数卡片（仅在需要参数的规则类型展示）
                 if has_param_section {
-                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    compact_card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui_kit::dialog_section_title(ui, tr("条件参数", "Rule Parameters"));
-                        ui.add_space(5.0);
                         match st.op {
                             CfRuleOp::Greater
                             | CfRuleOp::Less
@@ -4998,7 +5342,7 @@ impl SheetApp {
                                             .color(pal.text_weak),
                                     );
                                     let r = ui_kit::singleline_edit(ui, &mut st.v1, |te| {
-                                        te.desired_width(200.0)
+                                        te.desired_width(210.0)
                                     });
                                     ui_kit::autofocus(ui, &r);
                                 });
@@ -5020,7 +5364,7 @@ impl SheetApp {
                                             .color(pal.text_weak),
                                     );
                                     let r = ui_kit::singleline_edit(ui, &mut st.v1, |te| {
-                                        te.desired_width(116.0)
+                                        te.desired_width(120.0)
                                     });
                                     ui_kit::autofocus(ui, &r);
                                     ui.add_space(8.0);
@@ -5030,7 +5374,7 @@ impl SheetApp {
                                             .color(pal.text_weak),
                                     );
                                     let _ = ui_kit::singleline_edit(ui, &mut st.v2, |te| {
-                                        te.desired_width(116.0)
+                                        te.desired_width(120.0)
                                     });
                                 });
                             }
@@ -5045,7 +5389,7 @@ impl SheetApp {
                                             .color(pal.text_weak),
                                     );
                                     let r = ui_kit::singleline_edit(ui, &mut st.v1, |te| {
-                                        te.desired_width(240.0)
+                                        te.desired_width(248.0)
                                     });
                                     ui_kit::autofocus(ui, &r);
                                 });
@@ -5064,7 +5408,7 @@ impl SheetApp {
                                         "cf_time_period_combo",
                                         cf_time_period_label(st.period),
                                         tp_w,
-                                        |ui, close| {
+                                        |ui, close_cb| {
                                             for p in sheetcore::cf::TimePeriod::ALL {
                                                 if ui_kit::combo_option_row(
                                                     ui,
@@ -5075,7 +5419,7 @@ impl SheetApp {
                                                 .clicked()
                                                 {
                                                     st.period = p;
-                                                    *close = true;
+                                                    *close_cb = true;
                                                 }
                                             }
                                         },
@@ -5094,7 +5438,10 @@ impl SheetApp {
                                         st.top_n = n.round().clamp(1.0, 1000.0) as u32;
                                     }
                                     ui.add_space(8.0);
-                                    ui.checkbox(&mut st.top_percent, tr("按百分比 (%)", "% of the selected range"));
+                                    ui.checkbox(
+                                        &mut st.top_percent,
+                                        tr("按百分比 (%)", "% of the selected range"),
+                                    );
                                 });
                             }
                             CfRuleOp::Formula => {
@@ -5105,7 +5452,7 @@ impl SheetApp {
                                             .color(pal.text_weak),
                                     );
                                     let r = ui_kit::singleline_edit(ui, &mut st.v1, |te| {
-                                        te.desired_width(290.0)
+                                        te.desired_width(310.0)
                                     });
                                     ui_kit::autofocus(ui, &r);
                                 });
@@ -5132,83 +5479,207 @@ impl SheetApp {
                                         (tr("橙", "Orange"), [255, 166, 76]),
                                         (tr("紫", "Purple"), [147, 112, 219]),
                                     ] {
-                                        if ui_kit::dialog_chip(ui, st.bar_color == rgb, lbl, false, 23.0, "").clicked() {
+                                        if ui_kit::dialog_chip(
+                                            ui,
+                                            st.bar_color == rgb,
+                                            lbl,
+                                            false,
+                                            23.0,
+                                            "",
+                                        )
+                                        .clicked()
+                                        {
                                             st.bar_color = rgb;
                                         }
                                     }
+                                    ui_kit::color_swatch_picker(
+                                        ui,
+                                        "cf_bar_pos_custom",
+                                        &mut st.bar_color,
+                                        tr("自定义正值数据条颜色", "Custom positive bar color"),
+                                    );
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(tr("负值色:", "Negative:"))
-                                            .size(ui_kit::T_BODY)
-                                            .color(pal.text_weak),
-                                    );
-                                    for (lbl, rgb) in [
-                                        (tr("深红", "Crimson"), [220u8, 53, 69]),
-                                        (tr("珊瑚红", "Coral"), [248, 105, 107]),
-                                        (tr("琥珀", "Amber"), [217, 119, 6]),
-                                    ] {
-                                        if ui_kit::dialog_chip(ui, st.bar_neg_color == rgb, lbl, false, 23.0, "").clicked() {
-                                            st.bar_neg_color = rgb;
+                                    ui.checkbox(&mut st.bar_neg_on, tr("负值色:", "Negative:"));
+                                    ui.add_enabled_ui(st.bar_neg_on, |ui| {
+                                        for (lbl, rgb) in [
+                                            (tr("深红", "Crimson"), [220u8, 53, 69]),
+                                            (tr("珊瑚红", "Coral"), [248, 105, 107]),
+                                            (tr("琥珀", "Amber"), [217, 119, 6]),
+                                        ] {
+                                            if ui_kit::dialog_chip(
+                                                ui,
+                                                st.bar_neg_color == rgb,
+                                                lbl,
+                                                false,
+                                                23.0,
+                                                "",
+                                            )
+                                            .clicked()
+                                            {
+                                                st.bar_neg_color = rgb;
+                                            }
                                         }
-                                    }
+                                        ui_kit::color_swatch_picker(
+                                            ui,
+                                            "cf_bar_neg_custom",
+                                            &mut st.bar_neg_color,
+                                            tr("自定义负值数据条颜色", "Custom negative bar color"),
+                                        );
+                                    });
                                 });
                                 ui.add_space(4.0);
-                                let mut hide_val = !st.bar_show_value;
-                                if ui
-                                    .checkbox(
-                                        &mut hide_val,
-                                        tr("仅显示数据条（隐藏单元格数值）", "Show Bar Only (hide cell values)"),
-                                    )
-                                    .changed()
-                                {
-                                    st.bar_show_value = !hide_val;
-                                }
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width(), 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let mut hide_val = !st.bar_show_value;
+                                        if ui
+                                            .checkbox(
+                                                &mut hide_val,
+                                                tr("仅显示数据条（隐藏单元格数值）", "Show Bar Only (hide cell values)"),
+                                            )
+                                            .changed()
+                                        {
+                                            st.bar_show_value = !hide_val;
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (pr, _) = ui.allocate_exact_size(
+                                                    Vec2::new(96.0, 22.0),
+                                                    Sense::hover(),
+                                                );
+                                                let preview_kind = CfKind::Bar {
+                                                    color: st.bar_color,
+                                                    neg_color: st
+                                                        .bar_neg_on
+                                                        .then_some(st.bar_neg_color),
+                                                    min: st.bar_min.clone(),
+                                                    max: st.bar_max.clone(),
+                                                    show_value: st.bar_show_value,
+                                                };
+                                                crate::data_dialogs_ui::draw_cf_format_preview(
+                                                    ui,
+                                                    pr,
+                                                    &preview_kind,
+                                                    &[],
+                                                    pal,
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
                             }
                             CfRuleOp::ColorScale => {
-                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.spacing_mut().item_spacing.y = 3.0;
                                 let row_w = ui.available_width();
-                                for (idx, lbl, stops) in [
-                                    (0u8, tr("绿-黄-红（高值绿）", "Green - Yellow - Red (High = Green)"), [[99u8, 190, 123], [255, 235, 132], [248, 105, 107]]),
-                                    (1, tr("红-黄-绿（低值绿）", "Red - Yellow - Green (Low = Green)"), [[248, 105, 107], [255, 235, 132], [99, 190, 123]]),
-                                    (2, tr("蓝-白-红", "Blue - White - Red"), [[93, 135, 202], [255, 255, 255], [248, 105, 107]]),
-                                    (3, tr("红-白-蓝", "Red - White - Blue"), [[248, 105, 107], [255, 255, 255], [93, 135, 202]]),
-                                    (4, tr("绿-白 2 色阶", "Green - White (2-Color)"), [[99, 190, 123], [177, 222, 189], [255, 255, 255]]),
-                                    (5, tr("白-绿 2 色阶", "White - Green (2-Color)"), [[255, 255, 255], [177, 222, 189], [99, 190, 123]]),
+                                for (idx, lbl) in [
+                                    (0u8, tr("绿-黄-红（高值绿）", "Green - Yellow - Red (High = Green)")),
+                                    (1, tr("红-黄-绿（低值绿）", "Red - Yellow - Green (Low = Green)")),
+                                    (2, tr("蓝-白-红", "Blue - White - Red")),
+                                    (3, tr("红-白-蓝", "Red - White - Blue")),
+                                    (4, tr("绿-白 2 色阶", "Green - White (2-Color)")),
+                                    (5, tr("白-绿 2 色阶", "White - Green (2-Color)")),
                                 ] {
                                     let selected = st.scale_preset == idx;
-                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 25.0), Sense::click());
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                     ui_kit::paint_dialog_row_bg(ui, rect, &resp, selected, pal);
                                     let bar = Rect::from_center_size(
-                                        egui::pos2(rect.left() + 30.0, rect.center().y),
-                                        Vec2::new(36.0, 12.0),
+                                        egui::pos2(rect.left() + 34.0, rect.center().y),
+                                        Vec2::new(48.0, 14.0),
                                     );
-                                    let seg_w = bar.width() / 3.0;
-                                    for (si, rgb) in stops.iter().enumerate() {
-                                        let sr = Rect::from_min_max(
-                                            egui::pos2(bar.left() + si as f32 * seg_w, bar.top()),
-                                            egui::pos2(bar.left() + (si + 1) as f32 * seg_w, bar.bottom()),
-                                        );
-                                        ui.painter().rect_filled(sr, 0.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                                    }
-                                    ui.painter().rect_stroke(bar, 2.0, Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
+                                    let p_kind = CfKind::Scale {
+                                        points: cf_scale_preset_points(idx),
+                                    };
+                                    crate::data_dialogs_ui::draw_cf_format_preview(
+                                        ui,
+                                        bar,
+                                        &p_kind,
+                                        &[],
+                                        pal,
+                                    );
                                     ui.painter().text(
                                         egui::pos2(bar.right() + 10.0, rect.center().y),
                                         Align2::LEFT_CENTER,
                                         lbl,
-                                        if selected { ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY) } else { FontId::proportional(ui_kit::T_BODY) },
+                                        if selected {
+                                            ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+                                        } else {
+                                            FontId::proportional(ui_kit::T_BODY)
+                                        },
                                         pal.text,
                                     );
                                     ui_kit::focus_ring(ui, &resp, rect, 5.0);
                                     ui_kit::a11y_name(&resp, lbl, ui.is_enabled(), Some(selected));
                                     if resp.clicked() {
                                         st.scale_preset = idx;
+                                        st.scale_points = cf_scale_preset_points(idx);
                                     }
                                 }
+                                ui.add_space(4.0);
+                                ui_kit::hairline(ui);
+                                ui.add_space(4.0);
+                                // 自定义色阶节点颜色（保真展示与微调）
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width(), 26.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(tr("色阶配色:", "Scale Colors:"))
+                                                .size(ui_kit::T_SMALL)
+                                                .color(pal.text_weak),
+                                        );
+                                        let n = st.scale_points.len();
+                                        for (pi, (_, rgb)) in st.scale_points.iter_mut().enumerate()
+                                        {
+                                            let stop_lbl = if pi == 0 {
+                                                tr("低", "Min")
+                                            } else if pi + 1 == n {
+                                                tr("高", "Max")
+                                            } else {
+                                                tr("中", "Mid")
+                                            };
+                                            ui.label(
+                                                RichText::new(stop_lbl)
+                                                    .size(ui_kit::T_SMALL)
+                                                    .color(pal.text_weak),
+                                            );
+                                            if ui_kit::color_swatch_picker(
+                                                ui,
+                                                ("cf_scale_stop", pi),
+                                                rgb,
+                                                stop_lbl,
+                                            ) {
+                                                st.scale_preset = 255;
+                                            }
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (pr, _) = ui.allocate_exact_size(
+                                                    Vec2::new(88.0, 20.0),
+                                                    Sense::hover(),
+                                                );
+                                                let cur_kind = CfKind::Scale {
+                                                    points: st.scale_points.clone(),
+                                                };
+                                                crate::data_dialogs_ui::draw_cf_format_preview(
+                                                    ui,
+                                                    pr,
+                                                    &cur_kind,
+                                                    &[],
+                                                    pal,
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
                             }
                             CfRuleOp::IconSet => {
                                 ui.horizontal(|ui| {
@@ -5218,28 +5689,67 @@ impl SheetApp {
                                             .color(pal.text_weak),
                                     );
                                     let cur_icon_label = cf_icon_set_label(&st.icon_set).to_string();
-                                    let ic_w = if en { 248.0_f32 } else { 204.0_f32 };
-                                    let ic_row_w = if en { 236.0_f32 } else { 192.0_f32 };
-                                    let _ = ui_kit::combo_box_custom(ui, "cf_icon_set_combo", &cur_icon_label, ic_w, |ui, close| {
-                                        for s in [
-                                            "3TrafficLights1",
-                                            "3Arrows",
-                                            "5Arrows",
-                                            "3Flags",
-                                            "3Symbols",
-                                            "4Rating",
-                                            "5Rating",
-                                            "5Quarters",
-                                        ] {
-                                            if ui_kit::combo_option_row(ui, cf_icon_set_label(s), st.icon_set == s, ic_row_w).clicked() {
-                                                st.icon_set = s.to_string();
-                                                *close = true;
+                                    let ic_w = if en { 244.0_f32 } else { 206.0_f32 };
+                                    let ic_row_w = if en { 232.0_f32 } else { 194.0_f32 };
+                                    let _ = ui_kit::combo_box_custom(
+                                        ui,
+                                        "cf_icon_set_combo",
+                                        &cur_icon_label,
+                                        ic_w,
+                                        |ui, close_cb| {
+                                            for &s in CF_ICON_SET_OPTIONS {
+                                                if ui_kit::combo_option_row(
+                                                    ui,
+                                                    cf_icon_set_label(s),
+                                                    st.icon_set == s,
+                                                    ic_row_w,
+                                                )
+                                                .clicked()
+                                                {
+                                                    let old_lv = st
+                                                        .icon_set
+                                                        .chars()
+                                                        .next()
+                                                        .and_then(|c| c.to_digit(10))
+                                                        .unwrap_or(3);
+                                                    let new_lv = s
+                                                        .chars()
+                                                        .next()
+                                                        .and_then(|c| c.to_digit(10))
+                                                        .unwrap_or(3);
+                                                    st.icon_set = s.to_string();
+                                                    if old_lv != new_lv
+                                                        || st.icon_thresholds.len() != new_lv as usize
+                                                    {
+                                                        st.icon_thresholds =
+                                                            cf_default_icon_thresholds(s);
+                                                    }
+                                                    *close_cb = true;
+                                                }
                                             }
-                                        }
-                                    });
+                                        },
+                                    );
+                                    let (pr, _) =
+                                        ui.allocate_exact_size(Vec2::new(104.0, 24.0), Sense::hover());
+                                    let preview_kind = CfKind::IconSet {
+                                        set: st.icon_set.clone(),
+                                        reverse: st.icon_reverse,
+                                        thresholds: st.icon_thresholds.clone(),
+                                        show_value: st.icon_show_value,
+                                    };
+                                    crate::data_dialogs_ui::draw_cf_format_preview(
+                                        ui,
+                                        pr,
+                                        &preview_kind,
+                                        &[],
+                                        pal,
+                                    );
                                 });
                                 ui.add_space(4.0);
-                                ui.checkbox(&mut st.icon_reverse, tr("反转图标次序", "Reverse Icon Order"));
+                                ui.checkbox(
+                                    &mut st.icon_reverse,
+                                    tr("反转图标次序", "Reverse Icon Order"),
+                                );
                                 let mut hide_val = !st.icon_show_value;
                                 if ui
                                     .checkbox(
@@ -5256,104 +5766,205 @@ impl SheetApp {
                     });
                 }
 
-                // 3) 突出显示格式卡片
+                // 3) 突出显示格式卡片（支持快捷预设 + 自定义填充/字体/边框 + 实时预览）
                 if st.op.uses_dxf() {
-                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    compact_card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui_kit::dialog_section_title(ui, tr("突出显示格式", "Format with"));
-                        ui.add_space(5.0);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let row_w = ui.available_width();
-                        for (idx, lbl) in [
-                            (0u8, tr("浅红填充色深红色文本", "Light Red Fill with Dark Red Text")),
-                            (1, tr("黄填充色深黄色文本", "Yellow Fill with Dark Yellow Text")),
-                            (2, tr("绿填充色深绿色文本", "Green Fill with Dark Green Text")),
-                            (3, tr("仅浅红填充", "Light Red Fill")),
-                            (4, tr("仅红色文本", "Red Text")),
-                            (5, tr("浅蓝填充色深蓝色文本", "Light Blue Fill with Dark Blue Text")),
-                        ] {
-                            let selected = st.style_idx == idx;
-                            let dxf = preset_cf_dxf(idx, st.bold, st.italic);
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 25.0), Sense::click());
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui_kit::dialog_section_title(ui, tr("突出显示格式", "Format with"));
+                                ui.add_space(6.0);
+                                if ui_kit::dialog_chip(
+                                    ui,
+                                    !st.use_custom_style,
+                                    tr("快捷预设", "Presets"),
+                                    false,
+                                    22.0,
+                                    "",
+                                )
+                                .clicked()
+                                {
+                                    st.use_custom_style = false;
+                                }
+                                if ui_kit::dialog_chip(
+                                    ui,
+                                    st.use_custom_style,
+                                    tr("自定义", "Custom"),
+                                    false,
+                                    22.0,
+                                    "",
+                                )
+                                .clicked()
+                                {
+                                    st.use_custom_style = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let preview_dxf = cf_build_dxf_from_dlg(&st);
+                                        let preview_kind = CfKind::Blanks { blank: true, dxf: 0 };
+                                        let (pr, _) = ui.allocate_exact_size(
+                                            Vec2::new(88.0, 22.0),
+                                            Sense::hover(),
+                                        );
+                                        crate::data_dialogs_ui::draw_cf_format_preview(
+                                            ui,
+                                            pr,
+                                            &preview_kind,
+                                            &[preview_dxf],
+                                            pal,
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                        if !st.use_custom_style {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let row_w = ui.available_width();
+                            for (idx, lbl) in [
+                                (0u8, tr("浅红填充色深红色文本", "Light Red Fill with Dark Red Text")),
+                                (1, tr("黄填充色深黄色文本", "Yellow Fill with Dark Yellow Text")),
+                                (2, tr("绿填充色深绿色文本", "Green Fill with Dark Green Text")),
+                                (3, tr("仅浅红填充", "Light Red Fill")),
+                                (4, tr("仅红色文本", "Red Text")),
+                                (5, tr("浅蓝填充色深蓝色文本", "Light Blue Fill with Dark Blue Text")),
+                            ] {
+                                let selected = st.style_idx == idx;
+                                let dxf = preset_cf_dxf(idx, st.bold, st.italic);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                ui_kit::paint_dialog_row_bg(ui, rect, &resp, selected, pal);
+                                let sw = Rect::from_center_size(
+                                    egui::pos2(rect.left() + 24.0, rect.center().y),
+                                    Vec2::new(28.0, 16.0),
+                                );
+                                let preview_kind = CfKind::Blanks { blank: true, dxf: 0 };
+                                crate::data_dialogs_ui::draw_cf_format_preview(
+                                    ui,
+                                    sw,
+                                    &preview_kind,
+                                    &[dxf],
+                                    pal,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(sw.right() + 9.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    lbl,
+                                    if selected {
+                                        ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
+                                    } else {
+                                        FontId::proportional(ui_kit::T_BODY)
+                                    },
+                                    pal.text,
+                                );
+                                ui_kit::focus_ring(ui, &resp, rect, 5.0);
+                                ui_kit::a11y_name(&resp, lbl, ui.is_enabled(), Some(selected));
+                                if resp.clicked() {
+                                    st.style_idx = idx;
+                                    cf_sync_custom_from_preset(&mut st);
+                                }
                             }
-                            ui_kit::paint_dialog_row_bg(ui, rect, &resp, selected, pal);
-                            let sw = Rect::from_center_size(
-                                egui::pos2(rect.left() + 24.0, rect.center().y),
-                                Vec2::new(26.0, 16.0),
-                            );
-                            let sw_bg = dxf
-                                .fill
-                                .map_or(pal.grid_bg, |c| Color32::from_rgb(c[0], c[1], c[2]));
-                            let mut sw_fg = dxf.color.map_or(
-                                if dxf.fill.is_some() { Color32::from_rgb(31, 35, 41) } else { pal.text },
-                                |c| Color32::from_rgb(c[0], c[1], c[2]),
-                            );
-                            if dxf.fill.is_none()
-                                && pal.theme.is_dark()
-                                && crate::theme::contrast_ratio(sw_fg, sw_bg) < 4.5
-                            {
-                                sw_fg = pal.err_fg;
-                            }
-                            ui.painter().rect(
-                                sw,
-                                3.0,
-                                sw_bg,
-                                Stroke::new(1.0_f32, pal.card_border),
-                                egui::StrokeKind::Inside,
-                            );
-                            let sw_font = if st.bold {
-                                ui_kit::ui_bold_in(ui.ctx(), 11.0)
-                            } else if st.italic {
-                                ui_kit::ui_italic_in(ui.ctx(), 11.0).unwrap_or_else(|| FontId::proportional(11.0))
-                            } else {
-                                FontId::proportional(11.0)
-                            };
-                            ui.painter().text(sw.center(), Align2::CENTER_CENTER, "Aa", sw_font, sw_fg);
-                            ui.painter().text(
-                                egui::pos2(sw.right() + 9.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                lbl,
-                                if selected { ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY) } else { FontId::proportional(ui_kit::T_BODY) },
-                                pal.text,
-                            );
-                            ui_kit::focus_ring(ui, &resp, rect, 5.0);
-                            ui_kit::a11y_name(&resp, lbl, ui.is_enabled(), Some(selected));
-                            if resp.clicked() {
-                                st.style_idx = idx;
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut st.custom_fill_on, tr("填充色", "Fill"));
+                                ui.add_enabled_ui(st.custom_fill_on, |ui| {
+                                    ui_kit::color_swatch_picker(
+                                        ui,
+                                        "cf_dxf_fill_pick",
+                                        &mut st.custom_fill,
+                                        tr("选择单元格填充色", "Choose fill color"),
+                                    );
+                                });
+                                ui.add_space(10.0);
+                                ui.checkbox(&mut st.custom_color_on, tr("字体色", "Font Color"));
+                                ui.add_enabled_ui(st.custom_color_on, |ui| {
+                                    ui_kit::color_swatch_picker(
+                                        ui,
+                                        "cf_dxf_font_pick",
+                                        &mut st.custom_color,
+                                        tr("选择字体颜色", "Choose font color"),
+                                    );
+                                });
+                                ui.add_space(10.0);
+                                if ui
+                                    .checkbox(&mut st.custom_border_on, tr("外框线", "Border"))
+                                    .changed()
+                                {
+                                    st.custom_border_edited = true;
+                                }
+                                ui.add_enabled_ui(st.custom_border_on, |ui| {
+                                    if ui_kit::color_swatch_picker(
+                                        ui,
+                                        "cf_dxf_border_pick",
+                                        &mut st.custom_border_color,
+                                        tr("选择边框颜色", "Choose border color"),
+                                    ) {
+                                        st.custom_border_edited = true;
+                                    }
+                                });
+                            });
+                            if st.preserved_font.is_some() || st.preserved_num_fmt.is_some() {
+                                ui.add_space(3.0);
+                                let mut kept = Vec::new();
+                                if let Some(f) = &st.preserved_font {
+                                    kept.push(format!("{}: {f}", tr("保留字体", "Preserved font")));
+                                }
+                                if let Some(nf) = &st.preserved_num_fmt {
+                                    kept.push(format!(
+                                        "{}: {nf}",
+                                        tr("保留数字格式", "Preserved format")
+                                    ));
+                                }
+                                ui.label(
+                                    RichText::new(kept.join(" · "))
+                                        .size(ui_kit::T_SMALL)
+                                        .color(pal.text_weak),
+                                );
                             }
                         }
                         ui.add_space(6.0);
                         ui_kit::hairline(ui);
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if ui_kit::dialog_chip(ui, st.bold, tr("加粗", "Bold"), false, 23.0, "").clicked() {
+                            if ui_kit::dialog_chip(ui, st.bold, tr("加粗", "Bold"), false, 23.0, "")
+                                .clicked()
+                            {
                                 st.bold = !st.bold;
                             }
-                            if ui_kit::dialog_chip(ui, st.italic, tr("斜体", "Italic"), false, 23.0, "").clicked() {
+                            if ui_kit::dialog_chip(
+                                ui,
+                                st.italic,
+                                tr("斜体", "Italic"),
+                                false,
+                                23.0,
+                                "",
+                            )
+                            .clicked()
+                            {
                                 st.italic = !st.italic;
                             }
                             ui.add_space(8.0);
-                            ui.checkbox(&mut st.stop, tr("命中此规则后停止后续规则", "Stop If True"));
+                            ui.checkbox(
+                                &mut st.stop,
+                                tr("命中此规则后停止后续规则", "Stop If True"),
+                            );
                         });
                     });
-                } else {
-                    ui_kit::dialog_card_frame(pal)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.checkbox(&mut st.stop, tr("命中此规则后停止后续规则", "Stop If True"));
-                        });
                 }
 
                 let (ok, canc) = ui_kit::footer_ok_cancel(
                     ui,
                     tr("确定", "OK"),
-                    true,
+                    sqref_valid,
                     tr("取消", "Cancel"),
                 );
-                if ok {
+                if ok && sqref_valid {
                     apply = true;
                 }
                 if canc {
@@ -5362,14 +5973,11 @@ impl SheetApp {
             });
 
         if apply {
-            let parsed_ranges = {
-                let r = sheetcore::cf::parse_sqref(&st.sqref);
-                if r.is_empty() { vec![self.sel_rect()] } else { r }
-            };
-            let dxf_spec = st
-                .op
-                .uses_dxf()
-                .then(|| preset_cf_dxf(st.style_idx, st.bold, st.italic));
+            let parsed_ranges = sheetcore::cf::parse_sqref(&st.sqref);
+            if parsed_ranges.is_empty() {
+                return;
+            }
+            let dxf_spec = st.op.uses_dxf().then(|| cf_build_dxf_from_dlg(&st));
             let dxf = 0usize;
             let mut kind = match st.op {
                 CfRuleOp::Greater => CfKind::CellIs { op: CfOp::Greater, a: st.v1.clone(), b: String::new(), dxf },
@@ -5398,38 +6006,33 @@ impl SheetApp {
                 CfRuleOp::Formula => CfKind::Expr { formula: st.v1.clone(), dxf },
                 CfRuleOp::DataBar => CfKind::Bar {
                     color: st.bar_color,
-                    neg_color: Some(st.bar_neg_color),
-                    min: Cfvo::min(),
-                    max: Cfvo::max(),
+                    neg_color: st.bar_neg_on.then_some(st.bar_neg_color),
+                    min: st.bar_min.clone(),
+                    max: st.bar_max.clone(),
                     show_value: st.bar_show_value,
                 },
-                CfRuleOp::ColorScale => {
-                    let points = match st.scale_preset {
-                        1 => vec![(Cfvo::min(), [248, 105, 107]), (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 235, 132]), (Cfvo::max(), [99, 190, 123])],
-                        2 => vec![(Cfvo::min(), [93, 135, 202]), (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 255, 255]), (Cfvo::max(), [248, 105, 107])],
-                        3 => vec![(Cfvo::min(), [248, 105, 107]), (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 255, 255]), (Cfvo::max(), [93, 135, 202])],
-                        4 => vec![(Cfvo::min(), [99, 190, 123]), (Cfvo::max(), [255, 255, 255])],
-                        5 => vec![(Cfvo::min(), [255, 255, 255]), (Cfvo::max(), [99, 190, 123])],
-                        _ => vec![(Cfvo::min(), [99, 190, 123]), (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 235, 132]), (Cfvo::max(), [248, 105, 107])],
-                    };
-                    CfKind::Scale { points }
-                }
-                CfRuleOp::IconSet => {
-                    let levels = st.icon_set.chars().next().and_then(|c| c.to_digit(10)).unwrap_or(3) as usize;
-                    let mut th = vec![Cfvo::min()];
-                    for i in 1..levels {
-                        th.push(Cfvo::new(CfvoKind::Percent, (i as f64) * 100.0 / levels as f64));
-                    }
-                    CfKind::IconSet {
-                        set: st.icon_set.clone(),
-                        reverse: st.icon_reverse,
-                        thresholds: th,
-                        show_value: st.icon_show_value,
-                    }
-                }
+                CfRuleOp::ColorScale => CfKind::Scale {
+                    points: if st.scale_points.len() >= 2 {
+                        st.scale_points.clone()
+                    } else {
+                        cf_scale_preset_points(st.scale_preset)
+                    },
+                },
+                CfRuleOp::IconSet => CfKind::IconSet {
+                    set: st.icon_set.clone(),
+                    reverse: st.icon_reverse,
+                    thresholds: if st.icon_thresholds.is_empty() {
+                        cf_default_icon_thresholds(&st.icon_set)
+                    } else {
+                        st.icon_thresholds.clone()
+                    },
+                    show_value: st.icon_show_value,
+                },
             };
+            let stop_v = if st.op.uses_dxf() { st.stop } else { false };
             if let Some((bi, ri)) = st.edit_target {
-                let stop_v = st.stop;
+                let sh_id = self.wb.sheet(self.sheet_idx).identity;
+                let mut next_sel = Some((bi, ri));
                 if self.mutate_cf(tr("编辑条件格式规则", "Edit Conditional Formatting Rule"), |cf| {
                     if cf
                         .blocks
@@ -5443,24 +6046,54 @@ impl SheetApp {
                         let idx = ensure_cf_dxf(cf, want);
                         kind.remap_dxf(&[idx]);
                     }
-                    let blk = &mut cf.blocks[bi];
-                    blk.ranges = parsed_ranges;
-                    let rule = &mut blk.rules[ri];
-                    rule.kind = kind;
-                    rule.stop = stop_v;
+                    let blk_len = cf.blocks[bi].rules.len();
+                    let range_changed = cf.blocks[bi].ranges != parsed_ranges;
+                    if blk_len > 1 && range_changed {
+                        let pivot = cf.blocks[bi].pivot;
+                        let mut rule = cf.blocks[bi].rules.remove(ri);
+                        rule.kind = kind;
+                        rule.stop = stop_v;
+                        let new_bi = cf.blocks.len();
+                        cf.blocks.push(sheetcore::cf::CfBlock {
+                            ranges: parsed_ranges,
+                            rules: vec![rule],
+                            pivot,
+                        });
+                        next_sel = Some((new_bi, 0));
+                    } else {
+                        let blk = &mut cf.blocks[bi];
+                        blk.ranges = parsed_ranges;
+                        let rule = &mut blk.rules[ri];
+                        rule.kind = kind;
+                        rule.stop = stop_v;
+                    }
                     true
-                }) && self.net.is_none()
-                {
-                    self.status = tr(
-                        "已更新条件格式规则",
-                        "Updated conditional formatting rule",
-                    )
-                    .into();
+                }) {
+                    crate::data_dialogs_ui::set_cf_manager_selected(ctx, sh_id, next_sel);
+                    if self.net.is_none() {
+                        self.status = tr(
+                            "已更新条件格式规则",
+                            "Updated conditional formatting rule",
+                        )
+                        .into();
+                    }
                 }
-            } else if let Some(want) = dxf_spec {
-                self.add_cf_with_dxf_opts(parsed_ranges, want, kind, st.stop);
             } else {
-                self.add_cf_with_opts(parsed_ranges, kind, st.stop);
+                let sh_id = self.wb.sheet(self.sheet_idx).identity;
+                let before_len = self.wb.sheet(self.sheet_idx).cf.blocks.len();
+                if let Some(want) = dxf_spec {
+                    self.add_cf_with_dxf_opts(parsed_ranges, want, kind, stop_v);
+                } else {
+                    self.add_cf_with_opts(parsed_ranges, kind, stop_v);
+                }
+                let after_len = self.wb.sheet(self.sheet_idx).cf.blocks.len();
+                if after_len > before_len {
+                    crate::data_dialogs_ui::set_cf_manager_selected(
+                        ctx,
+                        sh_id,
+                        Some((after_len - 1, 0)),
+                    );
+                }
             }
             close = true;
         }
@@ -6782,5 +7415,24 @@ mod tests {
             }
         }
         crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Light);
+
+        // Verify CfRuleOp::ALL is an exact partition of CfRuleCategory buckets.
+        let grouped: Vec<CfRuleOp> = [
+            CfRuleCategory::Compare,
+            CfRuleCategory::TextDate,
+            CfRuleCategory::RankSpecial,
+            CfRuleCategory::Formula,
+            CfRuleCategory::Visual,
+        ]
+        .into_iter()
+        .flat_map(|cat| {
+            let ops = CfRuleOp::ops_in_category(cat);
+            for &op in ops {
+                assert_eq!(op.category(), cat);
+            }
+            ops.iter().copied()
+        })
+        .collect();
+        assert_eq!(grouped.as_slice(), &CfRuleOp::ALL);
     }
 }
