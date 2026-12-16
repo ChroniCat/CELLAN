@@ -2065,3 +2065,504 @@ fn collab_ux_fix_6c_sheet_protection_dialog_structural_and_meta_enforcement() {
     guest.leave_session();
     host.leave_session();
 }
+
+#[cfg(test)]
+fn connect_shared_drive_delegated_pair(
+    env: &crate::test_env::TestEnv,
+    file_name: &str,
+    wb: sheetcore::Workbook,
+) -> (PathBuf, SheetApp, SheetApp) {
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path(file_name);
+    sheetcore::xlsx::save_atomic(&path, &wb).expect("save baseline shared xlsx");
+
+    let mut host = app();
+    host.workspace.show_start = false;
+    host.app.my_name = "主持人".into();
+    host.wb = sheetcore::xlsx::load(&path).expect("host load baseline");
+    host.start_host_auto(&path);
+    let (Some(addr), secret) = host.active_share_addr_and_secret() else {
+        panic!("host should start listening on shared drive workbook");
+    };
+
+    let mut guest = app();
+    guest.workspace.show_start = false;
+    guest.app.my_name = "协作者".into();
+    guest.wb = sheetcore::xlsx::load(&path).expect("guest load baseline");
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, path.clone()));
+    guest.dialogs.collab_chart_app.join_addr = addr;
+    guest.doc.collab.room_password = secret;
+    guest.join_shared();
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest joins shared-drive host",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    assert!(guest.is_delegated_collab_client());
+    assert!(guest.host_receipt_covers_workbook());
+    (path, host, guest)
+}
+
+#[cfg(test)]
+fn drive_guest_delegated_save(host: &mut SheetApp, guest: &mut SheetApp, stage: &str) {
+    assert!(guest.wb.dirty, "{stage}: guest should be dirty before Ctrl+S");
+    guest.save(false);
+    assert!(
+        guest.doc.collab.delegated_save_pending.is_some(),
+        "{stage}: delegated save should be accepted, status={}",
+        guest.status
+    );
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while host.wb.dirty
+        || guest.wb.dirty
+        || guest.doc.collab.delegated_save_pending.is_some()
+        || !guest.doc.collab.outbox.is_empty()
+    {
+        guest.drain_collab_outbox_frame();
+        host.poll_net();
+        host.poll_save();
+        guest.poll_net();
+        assert!(
+            Instant::now() < deadline,
+            "{stage}: delegated save timed out (host_dirty={} guest_dirty={} pending={} outbox={} status={})",
+            host.wb.dirty,
+            guest.wb.dirty,
+            guest.doc.collab.delegated_save_pending.is_some(),
+            guest.doc.collab.outbox.pending_ops(),
+            guest.status
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(guest.status, "原文件已同步保存", "{stage}: unexpected status");
+    assert!(guest.host_receipt_covers_workbook(), "{stage}: guest should remain covered after save");
+}
+
+#[test]
+fn guest_delegated_save_everyday_edits_undo_redo_and_xlsx_roundtrip() {
+    use sheetcore::dv::{DataValidation, DvKind};
+
+    let env = crate::test_env::TestEnv::new("guest-delegated-save-everyday");
+    let mut wb = book(10.0);
+    {
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 1, Cell { value: Value::Number(20.0), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("alpha".into()), formula: None });
+        sh.set(2, 0, Cell { value: Value::Text("alpha".into()), formula: None });
+        sh.set(3, 0, Cell { value: Value::Number(5.0), formula: None });
+        sh.set(4, 0, Cell { value: Value::Number(7.0), formula: None });
+        sh.set(0, 5, Cell { value: Value::Text("待选".into()), formula: None });
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 5, 0, 5)],
+            kind: DvKind::List,
+            f1: r#""已确认,待复核,驳回""#.into(),
+            ..Default::default()
+        });
+        let wrap_sid = wb.styles.intern(sheetcore::style::CellStyle {
+            wrap: true,
+            ..Default::default()
+        });
+        let sh = wb.sheet_mut(0);
+        sh.set(
+            8,
+            0,
+            Cell {
+                value: Value::Text("这是一段足够长会自动换行的财务备注内容用于验证自动换行行高同步与委托保存".into()),
+                formula: None,
+            },
+        );
+        sh.set_style(8, 0, wrap_sid);
+    }
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "everyday-shared.xlsx", wb);
+    let ctx = egui::Context::default();
+
+    // 1) Ctrl+Enter batch fill (commit_edit_fill_selection)
+    guest.sel = (0, 2);
+    guest.sel_end = (2, 2);
+    guest.begin_edit(Some("123".into()));
+    assert!(guest.commit_edit_fill_selection());
+    assert!(guest.host_receipt_covers_workbook(), "Ctrl+Enter batch fill must stay covered");
+
+    // 2) Copy + Paste + Clear Values + Clear Formats + Clear All
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 2);
+    guest.clip_copy(false, &ctx);
+    guest.sel = (6, 0);
+    guest.sel_end = (6, 0);
+    guest.clip_paste(false, None);
+    assert!(guest.host_receipt_covers_workbook(), "Paste must stay covered");
+
+    guest.sel = (6, 2);
+    guest.sel_end = (6, 2);
+    guest.clear_values();
+    assert!(guest.host_receipt_covers_workbook(), "Clear Values must stay covered");
+
+    guest.sel = (6, 1);
+    guest.sel_end = (6, 1);
+    guest.clear_formats();
+    assert!(guest.host_receipt_covers_workbook(), "Clear Formats must stay covered");
+
+    guest.sel = (6, 0);
+    guest.sel_end = (6, 0);
+    guest.clear_all();
+    assert!(guest.host_receipt_covers_workbook(), "Clear All must stay covered");
+
+    // 3) Fill Down + Fill Right
+    guest.sel = (0, 0);
+    guest.sel_end = (1, 0);
+    guest.fill_cmd(true);
+    assert!(guest.host_receipt_covers_workbook(), "Fill Down must stay covered");
+
+    guest.sel = (3, 0);
+    guest.sel_end = (3, 2);
+    guest.fill_cmd(false);
+    assert!(guest.host_receipt_covers_workbook(), "Fill Right must stay covered");
+
+    // 4) Ctrl+H Replace All
+    guest.find.find = "alpha".into();
+    guest.find.replace = "beta".into();
+    guest.replace_all();
+    assert!(guest.host_receipt_covers_workbook(), "Replace All must stay covered");
+
+    // 5) Data Validation dropdown pick
+    assert!(guest.dv_pick_apply(0, 5, "已确认"));
+    assert!(guest.host_receipt_covers_workbook(), "DV dropdown pick must stay covered");
+
+    // 6) AutoSum (Alt+=), Insert Date (Ctrl+;), Merge Identical, Clear Formulas Keep Values
+    guest.sel = (3, 0);
+    guest.sel_end = (4, 0);
+    guest.auto_func_wps("SUM");
+    assert!(guest.host_receipt_covers_workbook(), "AutoSum must stay covered");
+
+    guest.sel = (5, 0);
+    guest.sel_end = (5, 0);
+    guest.clear_formulas_keep_values();
+    assert!(guest.host_receipt_covers_workbook(), "Clear formulas keep values must stay covered");
+
+    guest.sel = (0, 6);
+    guest.sel_end = (0, 6);
+    guest.insert_current_datetime(false);
+    assert!(guest.host_receipt_covers_workbook(), "Insert Date must stay covered");
+
+    guest.sel = (10, 0);
+    guest.sel_end = (11, 0);
+    guest.begin_edit(Some("同组".into()));
+    assert!(guest.commit_edit_fill_selection());
+    guest.merge_same_cells();
+    assert!(guest.host_receipt_covers_workbook(), "Merge Same Cells must stay covered");
+
+    // 7) Comment add (commit_meta_tx with PreBroadcastMeta) + Hyperlink insert + delete/clear
+    {
+        let note = sheetcore::notes::Note {
+            r: 0,
+            c: 0,
+            author: "协作者".into(),
+            text: "已核对".into(),
+        };
+        guest.wb.sheet_mut(0).notes.insert(sheetcore::CellRef::new(0, 0), note.clone());
+        guest.wb.sheet_mut(0).notes_dirty = true;
+        let _scope = crate::collab_session::scoped_delegated_pre_broadcast_meta();
+        let sent = guest.send_ordered_sheet_meta(
+            0,
+            sheetcore::sync::SheetMetaKind::Note {
+                row: 0,
+                col: 0,
+                author: note.author.clone(),
+                text: Some(note.text.clone()),
+            },
+        );
+        assert!(sent);
+        guest.commit_meta_tx(
+            "编辑批注",
+            (0, 0, 0),
+            sheetcore::undo::MetaEdit {
+                sheet: 0,
+                notes: vec![((0, 0), None, Some(note))],
+                ..Default::default()
+            },
+            sheetcore::tx::RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+    }
+    assert!(guest.host_receipt_covers_workbook(), "Note add must stay covered");
+
+    // Insert Hyperlink (chained txn_end + commit_meta_tx + recalc_and_broadcast under PostCommitSync)
+    {
+        let link = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: "https://cellan.local/spec".into(),
+            tooltip: "文档".into(),
+            ..Default::default()
+        };
+        let txn = guest.txn_begin(&[(0, 4)]);
+        {
+            let sh = guest.wb.sheet_mut(0);
+            sh.set(0, 4, Cell { value: Value::Text("规范链接".into()), formula: None });
+            sh.hyperlinks.insert((0, 4), link.clone());
+            sh.hyperlinks_dirty = true;
+        }
+        let _scope = crate::collab_session::scoped_delegated_post_commit_sync();
+        guest.txn_end("插入超链接文本", txn);
+        guest.commit_meta_tx(
+            "插入超链接",
+            (0, 0, 4),
+            sheetcore::undo::MetaEdit {
+                sheet: 0,
+                hyperlinks: vec![((0, 4), None, Some(link.clone()))],
+                ..Default::default()
+            },
+            sheetcore::tx::RecalcScope::None,
+            false,
+            vec![(
+                0,
+                sheetcore::sync::SheetMetaKind::Hyperlink {
+                    row: 0,
+                    col: 4,
+                    target: Some(link.target.clone()),
+                    tooltip: link.tooltip.clone(),
+                },
+            )],
+        );
+        guest.recalc_and_broadcast(&[(0, 0, 4)]);
+    }
+    assert!(guest.host_receipt_covers_workbook(), "Hyperlink insert must stay covered");
+
+    // 8) Auto-Wrap row height (syncs RowHeights to Host)
+    guest.sel = (8, 0);
+    guest.sel_end = (8, 0);
+    guest.autofit_sel_rows_for_wrap();
+    assert!(guest.host_receipt_covers_workbook(), "Auto-wrap row height must stay covered");
+
+    // 9) Non-edit doc_gen bump (theme/error-check/F9 recalc helper) preserves coverage
+    crate::collab_session::bump_doc_gen_preserving_shared(
+        guest.doc_uid,
+        &mut guest.doc_gen,
+        &guest.wb,
+        &mut guest.doc.collab,
+    );
+    assert!(guest.host_receipt_covers_workbook(), "Non-edit doc_gen bump must preserve coverage");
+
+    // 10) Ctrl+Z Undo & Ctrl+Y Redo (cell, merge, note, hyperlink, row height)
+    guest.do_undo(false);
+    assert!(guest.host_receipt_covers_workbook(), "Undo wrap row height must stay covered");
+    guest.do_undo(true);
+    assert!(guest.host_receipt_covers_workbook(), "Redo wrap row height must stay covered");
+
+    guest.sel = (12, 0);
+    guest.sel_end = (12, 0);
+    guest.begin_edit(Some("999".into()));
+    assert!(guest.commit_edit(None));
+    guest.do_undo(false);
+    assert!(guest.host_receipt_covers_workbook(), "Undo cell edit must stay covered");
+    guest.do_undo(true);
+    assert!(guest.host_receipt_covers_workbook(), "Redo cell edit must stay covered");
+
+    // Wait for Host to receive all live updates, then verify delegated Ctrl+S saves & reloads cleanly.
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "host receives all everyday guest edits",
+        |p| {
+            let hsh = p[0].wb.sheet(0);
+            hsh.value(0, 5) == Value::Text("已确认".into())
+                && hsh.value(2, 0) == Value::Text("beta".into())
+                && hsh.value(5, 0) == Value::Number(12.0)
+                && hsh.value(12, 0) == Value::Number(999.0)
+                && hsh.notes.get(&sheetcore::CellRef::new(0, 0)).is_some_and(|n| n.text == "已核对")
+                && hsh.hyperlinks.get(&(0, 4)).is_some_and(|h| h.target == "https://cellan.local/spec")
+                && hsh.merges.contains(&(10, 0, 11, 0))
+        },
+    );
+    drive_guest_delegated_save(&mut host, &mut guest, "everyday-edits-save");
+
+    // Delete note + clear hyperlink + undo note delete + second delegated save
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.delete_comments_in_selection("删除批注");
+    assert!(guest.host_receipt_covers_workbook(), "Delete comment must stay covered");
+    guest.do_undo(false);
+    assert!(guest.host_receipt_covers_workbook(), "Undo delete comment must stay covered");
+    guest.sel = (0, 4);
+    guest.sel_end = (0, 4);
+    guest.clear_hyperlinks_in_sel();
+    assert!(guest.host_receipt_covers_workbook(), "Clear hyperlink must stay covered");
+    guest.do_undo(false);
+    assert!(guest.host_receipt_covers_workbook(), "Undo clear hyperlink must stay covered");
+    drive_guest_delegated_save(&mut host, &mut guest, "post-undo-meta-save");
+
+    let reloaded = sheetcore::xlsx::load(&path).expect("reload saved shared xlsx");
+    let rsh = reloaded.sheet(0);
+    assert_eq!(rsh.value(0, 5), Value::Text("已确认".into()));
+    assert_eq!(rsh.value(2, 0), Value::Text("beta".into()));
+    assert_eq!(rsh.value(5, 0), Value::Number(12.0));
+    assert_eq!(rsh.value(12, 0), Value::Number(999.0));
+    assert_eq!(
+        rsh.notes.get(&sheetcore::CellRef::new(0, 0)).map(|n| n.text.as_str()),
+        Some("已核对")
+    );
+    assert_eq!(
+        rsh.hyperlinks.get(&(0, 4)).map(|h| h.target.as_str()),
+        Some("https://cellan.local/spec")
+    );
+    assert!(rsh.merges.contains(&(10, 0, 11, 0)));
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn guest_delegated_save_large_multiframe_outbox_drain_and_immediate_ctrl_s() {
+    let env = crate::test_env::TestEnv::new("guest-delegated-save-multiframe");
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "multiframe-shared.xlsx", book(1.0));
+
+    let total_rows = (crate::collab_outbox::COLLAB_OUTBOX_FRAME_BUDGET + 800) as u32;
+    assert!(total_rows as usize > crate::collab_outbox::COLLAB_OUTBOX_FRAME_BUDGET);
+
+    // Phase 1: > 8,192-cell edit spills across frames in CollabOutbox; immediate Ctrl+S drains and succeeds.
+    guest.sel = (0, 0);
+    guest.sel_end = (total_rows - 1, 0);
+    guest.begin_edit(Some("42".into()));
+    assert!(guest.commit_edit_fill_selection());
+    assert!(
+        !guest.doc.collab.outbox.is_empty(),
+        "9,000-cell edit must spill beyond single-frame outbox budget"
+    );
+    assert_ne!(
+        guest.doc.collab.shared_cell_generation,
+        Some((guest.doc_uid, guest.doc_gen)),
+        "M10 invariant: shared_cell_generation must NOT be certified while outbox still holds chunks"
+    );
+    assert!(
+        guest.only_shared_or_pending_outbox_edits(),
+        "pending outbox delegated coverage must be staged"
+    );
+
+    // Immediate Ctrl+S while chunks remain in outbox must auto-drain, promote coverage, and save via Host.
+    drive_guest_delegated_save(&mut host, &mut guest, "immediate-ctrl-s-after-multiframe-edit");
+    assert_eq!(host.wb.sheet(0).value(total_rows - 1, 0), Value::Number(42.0));
+    let reloaded = sheetcore::xlsx::load(&path).expect("reload multiframe xlsx");
+    assert_eq!(reloaded.sheet(0).value(0, 0), Value::Number(42.0));
+    assert_eq!(reloaded.sheet(0).value(total_rows - 1, 0), Value::Number(42.0));
+
+    // Phase 2: Second > 8,192-cell edit drained frame-by-frame with a non-edit doc_gen bump mid-drain.
+    guest.sel = (0, 1);
+    guest.sel_end = (total_rows - 1, 1);
+    guest.begin_edit(Some("77".into()));
+    assert!(guest.commit_edit_fill_selection());
+    assert!(!guest.doc.collab.outbox.is_empty());
+    crate::collab_session::bump_doc_gen_preserving_shared(
+        guest.doc_uid,
+        &mut guest.doc_gen,
+        &guest.wb,
+        &mut guest.doc.collab,
+    );
+    assert!(
+        guest.only_shared_or_pending_outbox_edits(),
+        "non-edit doc_gen bump must keep staged outbox coverage aligned"
+    );
+    let mut frames = 0;
+    while !guest.doc.collab.outbox.is_empty() && frames < 16 {
+        guest.drain_collab_outbox_frame();
+        frames += 1;
+    }
+    assert!(guest.doc.collab.outbox.is_empty());
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "draining outbox to empty must promote staged delegated coverage"
+    );
+    drive_guest_delegated_save(&mut host, &mut guest, "frame-by-frame-drain-save");
+    let reloaded2 = sheetcore::xlsx::load(&path).expect("reload second multiframe xlsx");
+    assert_eq!(reloaded2.sheet(0).value(total_rows - 1, 1), Value::Number(77.0));
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn guest_delegated_save_m10_negative_guards_unsynced_local_and_stale_receipts() {
+    let env = crate::test_env::TestEnv::new("guest-delegated-save-m10-guards");
+    let (_path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "m10-guards-shared.xlsx", book(10.0));
+
+    // 1) Genuinely unsynced local edit (not broadcast) must invalidate receipt coverage.
+    guest.wb.sheet_mut(0).set(2, 2, Cell { value: Value::Number(888.0), formula: None });
+    guest.wb.dirty = true;
+    guest.doc_gen = guest.doc_gen.wrapping_add(1);
+    assert!(!guest.host_receipt_covers_workbook());
+
+    // 2) Subsequent non-edit doc_gen bump MUST NOT falsely certify the unsynced edit.
+    crate::collab_session::bump_doc_gen_preserving_shared(
+        guest.doc_uid,
+        &mut guest.doc_gen,
+        &guest.wb,
+        &mut guest.doc.collab,
+    );
+    assert!(
+        !guest.host_receipt_covers_workbook(),
+        "non-edit doc_gen bump must never certify a previously unsynced edit"
+    );
+
+    // 3) Subsequent synced edit MUST NOT wash away the earlier unsynced edit.
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.begin_edit(Some("55".into()));
+    assert!(guest.commit_edit(None));
+    assert!(
+        !guest.host_receipt_covers_workbook(),
+        "subsequent synced edit must never certify an earlier unsynced edit"
+    );
+    guest.save(false);
+    assert!(guest.doc.collab.delegated_save_pending.is_none());
+    assert!(
+        guest.status.contains("主持人无法确认的本地改动"),
+        "Ctrl+S must refuse delegated save when unsynced local edits exist, got: {}",
+        guest.status
+    );
+
+    // 4) Stale Host Saved receipt (acked_op_ts < required_batch_ack) MUST NOT clear dirty.
+    let (_path2, mut host2, mut guest2) =
+        connect_shared_drive_delegated_pair(&env, "m10-stale-ack.xlsx", book(20.0));
+    guest2.sel = (0, 0);
+    guest2.sel_end = (0, 0);
+    guest2.begin_edit(Some("321".into()));
+    assert!(guest2.commit_edit(None));
+    assert!(guest2.wb.dirty);
+    assert!(guest2.host_receipt_covers_workbook());
+    let peer_clock = guest2.doc.collab.peer.as_ref().unwrap().clock;
+    assert!(peer_clock > 0);
+    // Simulate a stale Host Saved receipt with acked_op_ts below the guest's batch clock.
+    crate::doc_io::save::receive_host_save_with_receipts(
+        &mut guest2,
+        peer_clock - 1,
+        peer_clock,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        guest2.wb.dirty,
+        "stale Host Saved receipt (acked_op_ts < required_batch_ack) must never clear guest dirty"
+    );
+
+    // 5) Disconnected Guest with spilled outbox chunks MUST NOT promote coverage on drain.
+    let total_rows = (crate::collab_outbox::COLLAB_OUTBOX_FRAME_BUDGET + 500) as u32;
+    guest2.sel = (0, 1);
+    guest2.sel_end = (total_rows - 1, 1);
+    guest2.begin_edit(Some("99".into()));
+    assert!(guest2.commit_edit_fill_selection());
+    assert!(!guest2.doc.collab.outbox.is_empty());
+    guest2.doc.collab.room_lost = true;
+    guest2.drain_collab_outbox_frame();
+    assert!(
+        !guest2.host_receipt_covers_workbook(),
+        "disconnected guest must never promote pending outbox coverage"
+    );
+
+    guest.leave_session();
+    host.leave_session();
+    guest2.leave_session();
+    host2.leave_session();
+}

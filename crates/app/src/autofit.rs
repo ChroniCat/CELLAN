@@ -5,6 +5,27 @@ use eframe::egui;
 use sheetcore::{Value, cell_name};
 use std::collections::HashMap;
 
+std::thread_local! {
+    static DEFER_WRAP_ROW_HEIGHT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct DeferWrapRowHeightSyncGuard {
+    prev: bool,
+}
+
+impl DeferWrapRowHeightSyncGuard {
+    fn enter() -> Self {
+        let prev = DEFER_WRAP_ROW_HEIGHT_SYNC.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for DeferWrapRowHeightSyncGuard {
+    fn drop(&mut self) {
+        DEFER_WRAP_ROW_HEIGHT_SYNC.with(|flag| flag.set(self.prev));
+    }
+}
+
 impl SheetApp {
     /// 计算自动换行所需的最小行高（仅在文本实际折成多行且超过当前行高时返回 `Some(needed)`）：
     /// - `only_col = Some(c)` 时仅测算单个单元格，`None` 时测算整行；
@@ -102,10 +123,24 @@ impl SheetApp {
 
     /// 自动换行行高自适应：仅撑高不足的行，不缩窄用户已手动调高的行。
     pub(super) fn autofit_row_for_wrap(&mut self, r: u32) {
+        let si = self.sheet_idx;
+        let layout_ok_before = self.sheet_layout_is_synced(self.wb.sheet(si));
         let cur_h = self.wb.sheet(self.sheet_idx).rows.size(r);
         let needed = self.wrap_needed_row_height(r, None).unwrap_or(cur_h);
         if needed > cur_h + 1.0 {
             self.wb.sheet_mut(self.sheet_idx).rows.set(r, needed);
+            if !DEFER_WRAP_ROW_HEIGHT_SYNC.with(std::cell::Cell::get)
+                && self.net.is_some()
+                && !self.doc.collab.room_lost
+            {
+                let _ = self.enqueue_collab_sheet_meta(
+                    si,
+                    sheetcore::sync::SheetMetaKind::RowHeights(vec![(r, needed)]),
+                );
+                if layout_ok_before {
+                    self.mark_sheet_layout_synced(si, true);
+                }
+            }
         }
     }
 
@@ -128,24 +163,33 @@ impl SheetApp {
             sheet: si,
             ..Default::default()
         };
+        let mut wire_heights: Vec<(u32, f32)> = Vec::new();
+        let _defer = DeferWrapRowHeightSyncGuard::enter();
         for r in rows_seen {
             let before = self.wb.sheet(si).rows.size(r);
             self.autofit_row_for_wrap(r);
             let after = self.wb.sheet(si).rows.size(r);
             if (after - before).abs() > 0.5 {
                 edit.row_heights.push((r, Some(before), Some(after)));
+                wire_heights.push((r, after));
                 changed = true;
             }
         }
+        drop(_defer);
         if changed {
             self.wb.sheet_mut(si).layout_dirty = true;
+            let sync_kinds = if wire_heights.is_empty() {
+                Vec::new()
+            } else {
+                vec![(si, sheetcore::sync::SheetMetaKind::RowHeights(wire_heights))]
+            };
             self.commit_meta_tx(
                 "自动换行调整行高",
                 (si, self.sel.0, self.sel.1),
                 edit,
                 sheetcore::tx::RecalcScope::None,
                 false,
-                Vec::new(),
+                sync_kinds,
             );
         }
     }

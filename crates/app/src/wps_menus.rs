@@ -3490,11 +3490,13 @@ impl SheetApp {
             }
         }
 
+        let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
         self.txn_end("序列填充", txn);
         self.recalc_and_broadcast(&touched);
+        if target_sid != 0 && !touched.is_empty() {
+            self.sync_collab_cell_styles(&touched);
+        }
         self.sel_end = (r2, c2);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
         self.status = if crate::i18n::is_en() {
             format!("Filled series ({} cells)", touched.len())
         } else {
@@ -5955,6 +5957,7 @@ impl SheetApp {
         let deltas = sheetcore::undo::finish(before, self.wb.sheet(si));
         let cleared = deltas.len();
         if cleared > 0 {
+            let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
             self.record_deltas("清除数据(保留公式)", deltas);
             let keys3: Vec<(usize, u32, u32)> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
             self.recalc_and_broadcast(&keys3);
@@ -6042,6 +6045,7 @@ impl SheetApp {
         }
         let deltas = sheetcore::undo::finish(before, self.wb.sheet(si));
         if !deltas.is_empty() {
+            let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
             self.record_deltas("清除公式(仅保留值)", deltas);
             let keys3: Vec<(usize, u32, u32)> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
             self.recalc_and_broadcast(&keys3);
@@ -6104,6 +6108,7 @@ impl SheetApp {
         let deltas = sheetcore::undo::finish(before, self.wb.sheet(si));
         let cleared = deltas.len();
         if cleared > 0 {
+            let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
             self.record_deltas("清除错误值", deltas);
             let keys3: Vec<(usize, u32, u32)> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
             self.recalc_and_broadcast(&keys3);

@@ -418,6 +418,16 @@ pub(crate) fn format_save_error_detail(wb: &Workbook, error: String) -> String {
 /// 邀请码访客（或任意在线协作访客）显式向主持人发送远程保存请求（`Msg::SaveReq`），
 /// 同时保留本地 `Ctrl+S` / 另存为本地副本互不冲突。
 pub(crate) fn request_host_save<H: DocIoHost>(host: &mut H) -> bool {
+    let should_drain = {
+        let (c, _) = host.io_ref();
+        c.net.as_ref().is_some_and(|n| !n.hosting && n.is_live())
+            && !c.doc.collab.room_lost
+            && c.doc.collab.joined_doc
+            && !c.doc.collab.outbox.is_empty()
+    };
+    if should_drain {
+        host.drain_collab_outbox_all();
+    }
     let covers = host.host_receipt_covers_workbook();
     let (can_send, doc_uid) = {
         let (c, _) = host.io_mut();
@@ -483,6 +493,9 @@ pub(crate) fn save_committed<H: DocIoHost>(
         return;
     }
     let delegated = host.is_delegated_collab_client();
+    if !force_dialog && delegated && !host.io_ref().0.doc.collab.outbox.is_empty() {
+        host.drain_collab_outbox_all();
+    }
     let covers = host.host_receipt_covers_workbook();
     let shared_requires_host = host.shared_source_requires_host();
     let (force_dialog, needs_modify_pw, early_return, delegated_send_audit) = {
@@ -2350,6 +2363,12 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
         return;
     }
     let active_delegated = host.is_delegated_collab_client();
+    if idx == active_tab
+        && active_delegated
+        && !host.io_ref().0.doc.collab.outbox.is_empty()
+    {
+        host.drain_collab_outbox_all();
+    }
     let active_covers = host.host_receipt_covers_workbook();
     let active_shared_requires_host = host.shared_source_requires_host();
     enum PreAction {

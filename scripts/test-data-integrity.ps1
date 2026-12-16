@@ -1469,7 +1469,10 @@ try {
         "collaboration::collab_media_room_tests::collab_media_m9_lifecycle_cancel_stale_conn_gen_parked_backfill_and_zero_leaks",
         "collaboration::collab_media_room_tests::collab_media_gen9_gen8_interop_and_gen7_reject",
         "collaboration::collab_media_room_tests::collab_media_dispimg_cell_images_backfill_and_shared_drive_zero_transfer",
-        "collaboration::collab_media_room_tests::collab_media_dispimg_viewport_invalidation_notice_isolation_and_failed_save_guard")
+        "collaboration::collab_media_room_tests::collab_media_dispimg_viewport_invalidation_notice_isolation_and_failed_save_guard",
+        "document_tests::sharing_fixes_tests::guest_delegated_save_everyday_edits_undo_redo_and_xlsx_roundtrip",
+        "document_tests::sharing_fixes_tests::guest_delegated_save_large_multiframe_outbox_drain_and_immediate_ctrl_s",
+        "document_tests::sharing_fixes_tests::guest_delegated_save_m10_negative_guards_unsynced_local_and_stale_receipts")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

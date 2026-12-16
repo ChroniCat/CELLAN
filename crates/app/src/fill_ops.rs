@@ -1220,6 +1220,13 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 sheetcore::tx::RecalcScope::Cells(cell_keys.clone())
             };
             let action = make_fill_action(label, deltas, focus);
+            let delegated_sync_ok = host.has_net()
+                && changed_old_dv.is_none()
+                && rich_notes
+                    .as_ref()
+                    .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
+            let _delegated_scope = delegated_sync_ok
+                .then(crate::collab_session::scoped_delegated_post_commit_sync);
             let committed = if let Some(old_dv) = changed_old_dv {
                 let mut refs = sheetcore::undo::MoveReferences::default();
                 {
@@ -1618,6 +1625,13 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 sheetcore::tx::RecalcScope::Cells(cell_keys.clone())
             };
             let action = make_fill_action(label, deltas, focus);
+            let delegated_sync_ok = host.has_net()
+                && changed_old_dv.is_none()
+                && rich_notes
+                    .as_ref()
+                    .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
+            let _delegated_scope = delegated_sync_ok
+                .then(crate::collab_session::scoped_delegated_post_commit_sync);
             let committed = if let Some(old_dv) = changed_old_dv {
                 let mut refs = sheetcore::undo::MoveReferences::default();
                 {
@@ -2328,6 +2342,13 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
         sheetcore::tx::RecalcScope::Cells(filled_keys.clone())
     };
     let action = make_fill_action(label, changes, focus);
+    let delegated_sync_ok = host.has_net()
+        && changed_old_dv.is_none()
+        && rich_notes
+            .as_ref()
+            .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
+    let _delegated_scope =
+        delegated_sync_ok.then(crate::collab_session::scoped_delegated_post_commit_sync);
     let committed = if let Some(old_dv) = changed_old_dv {
         let mut refs = sheetcore::undo::MoveReferences::default();
         {
@@ -3449,6 +3470,13 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     };
     let note_opt = (!clear_note_edit.is_empty()).then_some(clear_note_edit);
     let action = make_fill_action(what, all_deltas, focus);
+    let delegated_sync_ok = host.has_net()
+        && !dv_changed
+        && note_opt
+            .as_ref()
+            .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
+    let _delegated_scope =
+        delegated_sync_ok.then(crate::collab_session::scoped_delegated_post_commit_sync);
     if dv_changed {
         host.commit_fill_move_references_tx(
             action,
@@ -3719,6 +3747,13 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
         sheetcore::tx::RecalcScope::Cells(cell_keys.clone())
     };
     let action = make_fill_action("填充", deltas, focus);
+    let delegated_sync_ok = host.has_net()
+        && changed_old_dv.is_none()
+        && rich_notes
+            .as_ref()
+            .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
+    let _delegated_scope =
+        delegated_sync_ok.then(crate::collab_session::scoped_delegated_post_commit_sync);
     let committed = if let Some(old_dv) = changed_old_dv {
         let mut refs = sheetcore::undo::MoveReferences::default();
         {
@@ -4601,6 +4636,15 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     };
     let note_opt = (!copy_note_edit.is_empty()).then_some(copy_note_edit);
     let action = make_fill_action("复制单元格", deltas, (si, nr1, nc1));
+    let delegated_sync_ok = host.has_net()
+        && changed_old_dv.is_none()
+        && changed_old_cf.is_none()
+        && !rich_or_links_changed
+        && note_opt
+            .as_ref()
+            .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
+    let _delegated_scope =
+        delegated_sync_ok.then(crate::collab_session::scoped_delegated_post_commit_sync);
     let committed = if changed_old_dv.is_some() || changed_old_cf.is_some() {
         let mut refs = sheetcore::undo::MoveReferences::default();
         {
