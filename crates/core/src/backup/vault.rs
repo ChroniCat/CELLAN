@@ -38,7 +38,12 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 const CAPTURE_BUFFER_LIMIT: u64 = 16 * 1024 * 1024;
 const LARGE_WORKSHEET_BYTES: u64 = 2 * 1024 * 1024;
+const LARGE_MEDIA_BYTES: u64 = 16 * 1024 * 1024;
+const LARGE_MEDIA_PACKAGE_BYTES: u64 = 16 * 1024 * 1024;
 const SMALL_PART_CDC_THRESHOLD: u64 = cdc::AVG_CHUNK_SIZE as u64;
+const MEDIA_CHUNK_BYTES: usize = crypto::MAX_CHUNK_RAW_BYTES;
+const LARGE_CHUNK_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+const MANUAL_PRESAVE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 const DOC_META_INDEX_VERSION: u32 = 1;
 const DOC_META_INDEX_FILE: &str = ".meta-index.json";
 const DOC_META_INDEX_TMP_PREFIX: &str = ".meta-index.json.tmp-";
@@ -120,14 +125,21 @@ pub fn local_package_source_for_path(
     })
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct CaptureOptions {
     expected: Option<[u8; 32]>,
     large_autosave: bool,
+    large_media_first_package: bool,
     non_blocking_locks: bool,
+    lock_timeout: Option<std::time::Duration>,
     low_cpu: bool,
     skip_if_existing_snapshot: bool,
     require_source_digest: Option<[u8; 32]>,
+    read_path_override: Option<PathBuf>,
+}
+
+fn is_local_source_fallback_err(err: &VaultError) -> bool {
+    matches!(err, VaultError::Io(_) | VaultError::Other(_))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -701,38 +713,95 @@ fn parse_snap_ts_us(snap_id: &str) -> u128 {
         .unwrap_or(0)
 }
 
-// Only trade part-level deduplication for a byte-exact first checkpoint when
-// chunking the package will process at most half the worksheet bytes. Retain
-// the ordinary ZIP content checks before publishing any object; when the source
-// bytes match the exact SHA-256 digest already verified by CELLAN's own load/save
-// pipeline (`skip_full_crc`), skip the redundant serial full-ZIP inflation pass.
-fn validate_large_package<R: Read + Seek>(
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish_draining(mut self) -> io::Result<String> {
+        let mut sink = [0u8; 8 * 1024];
+        loop {
+            let n = self.read(&mut sink)?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(crate::audit::hex_encode(&self.hasher.finalize()))
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+fn read_exact_or_eof(reader: &mut impl Read, max_len: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(max_len);
+    let mut scratch = [0u8; 64 * 1024];
+    while out.len() < max_len {
+        let want = (max_len - out.len()).min(scratch.len());
+        match reader.read(&mut scratch[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&scratch[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+fn classify_large_package_headers<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     package_bytes: u64,
-    skip_full_crc: bool,
-) -> Result<bool, VaultError> {
+    allow_large_worksheet: bool,
+    allow_large_media: bool,
+) -> bool {
     let mut worksheet_bytes = 0u64;
+    let mut media_bytes = 0u64;
     for i in 0..zip.len() {
         let Ok(part) = zip.by_index_raw(i) else {
-            return Ok(false);
+            return false;
         };
         if !matches!(
             part.compression(),
             CompressionMethod::Stored | CompressionMethod::Deflated
         ) {
-            return Ok(false);
+            return false;
         }
-        if part.name().starts_with("xl/worksheets/") && part.name().ends_with(".xml") {
+        let name = part.name();
+        if part.is_dir() || name.ends_with('/') {
+            continue;
+        }
+        if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
             worksheet_bytes = worksheet_bytes.saturating_add(part.size());
+        } else if is_incompressible_part(name) {
+            media_bytes = media_bytes.saturating_add(part.size());
         }
     }
-    if worksheet_bytes < LARGE_WORKSHEET_BYTES || package_bytes > worksheet_bytes / 2 {
-        return Ok(false);
-    }
-    if skip_full_crc {
-        return Ok(true);
-    }
+    let worksheet_fast = allow_large_worksheet
+        && worksheet_bytes >= LARGE_WORKSHEET_BYTES
+        && package_bytes <= worksheet_bytes / 2;
+    let media_fast = allow_large_media
+        && package_bytes >= LARGE_MEDIA_PACKAGE_BYTES
+        && ((media_bytes >= LARGE_MEDIA_BYTES && media_bytes >= package_bytes / 2)
+            || (worksheet_bytes >= LARGE_WORKSHEET_BYTES && package_bytes <= worksheet_bytes / 2));
+    worksheet_fast || media_fast
+}
 
+fn verify_zip_all_crcs<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), VaultError> {
     let mut buf = vec![0u8; STREAM_BUF_SIZE];
     for i in 0..zip.len() {
         let mut part = zip
@@ -761,6 +830,34 @@ fn validate_large_package<R: Read + Seek>(
             )));
         }
     }
+    Ok(())
+}
+
+// Trade part-level deduplication for a byte-exact first checkpoint when either:
+// 1. (`allow_large_worksheet`) chunking the package processes at most half the worksheet bytes, or
+// 2. (`allow_large_media`) the package is a >=16 MiB media-heavy (or huge XML) workbook so cold
+//    PreSave never decompresses hundreds of PNG/JPEGs synchronously into thousands of tiny chunks.
+// Retain full ZIP CRC verification unless the source bytes match the exact SHA-256 digest already
+// verified by CELLAN's own load/save pipeline (`skip_full_crc`).
+fn validate_large_package<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    package_bytes: u64,
+    allow_large_worksheet: bool,
+    allow_large_media: bool,
+    skip_full_crc: bool,
+) -> Result<bool, VaultError> {
+    if !classify_large_package_headers(
+        zip,
+        package_bytes,
+        allow_large_worksheet,
+        allow_large_media,
+    ) {
+        return Ok(false);
+    }
+    if skip_full_crc {
+        return Ok(true);
+    }
+    verify_zip_all_crcs(zip)?;
     Ok(true)
 }
 
@@ -812,6 +909,29 @@ impl Vault {
         }
     }
 
+    fn acquire_gc_lock_shared(
+        &self,
+        non_blocking: bool,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<File, VaultError> {
+        if non_blocking {
+            return self.try_gc_lock_shared()?.ok_or(VaultError::Busy);
+        }
+        if let Some(limit) = timeout {
+            let deadline = std::time::Instant::now() + limit;
+            loop {
+                if let Some(lock) = self.try_gc_lock_shared()? {
+                    return Ok(lock);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(VaultError::Busy);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        self.gc_lock_shared()
+    }
+
     fn gc_lock_exclusive(&self) -> Result<File, VaultError> {
         let f = open_lock_file(&self.root.join("locks").join("gc.lock"))?;
         f.lock()?;
@@ -833,6 +953,30 @@ impl Vault {
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => Err(VaultError::Io(e)),
         }
+    }
+
+    fn acquire_doc_lock(
+        &self,
+        doc_id: &str,
+        non_blocking: bool,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<File, VaultError> {
+        if non_blocking {
+            return self.try_doc_lock(doc_id)?.ok_or(VaultError::Busy);
+        }
+        if let Some(limit) = timeout {
+            let deadline = std::time::Instant::now() + limit;
+            loop {
+                if let Some(lock) = self.try_doc_lock(doc_id)? {
+                    return Ok(lock);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(VaultError::Busy);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        self.doc_lock(doc_id)
     }
 
     fn catalog_lock(&self) -> Result<File, VaultError> {
@@ -1299,15 +1443,52 @@ impl Vault {
             req,
             CaptureOptions {
                 expected,
+                large_media_first_package: true,
                 ..Default::default()
             },
             open_capture_source,
         )
     }
 
+    /// Fast `PreSave` entry point for manual saves:
+    /// - Prefers a verified local retained copy (`local_source`) in `%TEMP%` whose digest
+    ///   matches `expected` (eliminating SMB re-reads) and transparently falls back to
+    ///   `req.source_path` on local open/read/digest mismatch;
+    /// - Uses a bounded lock grace window (`MANUAL_PRESAVE_LOCK_TIMEOUT`) so Ctrl+S never
+    ///   stalls indefinitely behind background GC or a prior `PostSave`;
+    /// - Enables the large-package first checkpoint fast path (2 MiB raw chunks, single pass,
+    ///   zero decompression when `expected` matches) for >=16 MiB media/XML workbooks.
+    pub fn capture_before_manual_save(
+        &self,
+        req: CaptureFileRequest,
+        expected: Option<[u8; 32]>,
+        local_source: Option<&LocalPackageSource>,
+    ) -> Result<CaptureOutcome, VaultError> {
+        let base_opts = CaptureOptions {
+            expected,
+            large_media_first_package: true,
+            lock_timeout: Some(MANUAL_PRESAVE_LOCK_TIMEOUT),
+            ..Default::default()
+        };
+        if let (Some(exp), Some(local)) = (expected, local_source)
+            && let Some(local_path) = local.ready_path()
+            && local.ready_digest() == Some(exp)
+        {
+            let mut local_opts = base_opts.clone();
+            local_opts.require_source_digest = Some(exp);
+            local_opts.read_path_override = Some(local_path);
+            match self.capture_with_options(req.clone(), local_opts, open_capture_source) {
+                Ok(outcome) => return Ok(outcome),
+                Err(err) if !is_local_source_fallback_err(&err) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        self.capture_with_options(req, base_opts, open_capture_source)
+    }
+
     /// Like `capture_before_save`, with a byte-exact first checkpoint for
-    /// large, highly compressed worksheets, non-blocking `gc.lock`/`doc.lock`
-    /// acquisition (returns `Err(VaultError::Busy)` rather than stalling
+    /// large, highly compressed worksheets or media-heavy packages, non-blocking
+    /// `gc.lock`/`doc.lock` acquisition (returns `Err(VaultError::Busy)` rather than stalling
     /// `cellan-autosave`), and bounded background chunk parallelism.
     pub fn capture_before_large_autosave(
         &self,
@@ -1319,6 +1500,7 @@ impl Vault {
             CaptureOptions {
                 expected,
                 large_autosave: true,
+                large_media_first_package: true,
                 non_blocking_locks: true,
                 low_cpu: true,
                 ..Default::default()
@@ -1339,18 +1521,44 @@ impl Vault {
         large_autosave: bool,
         own_prior_save: bool,
     ) -> Result<CaptureOutcome, VaultError> {
-        self.capture_with_options(
-            req,
-            CaptureOptions {
-                expected,
-                large_autosave,
-                non_blocking_locks: true,
-                low_cpu: true,
-                skip_if_existing_snapshot: own_prior_save && expected.is_some(),
-                require_source_digest: None,
-            },
-            open_capture_source,
-        )
+        self.capture_before_autosave_with_source(req, expected, large_autosave, own_prior_save, None)
+    }
+
+    /// Like `capture_before_autosave_if_needed`, also preferring a verified local `%TEMP%`
+    /// retained copy (`local_source`) when its digest matches `expected`.
+    pub fn capture_before_autosave_with_source(
+        &self,
+        req: CaptureFileRequest,
+        expected: Option<[u8; 32]>,
+        large_autosave: bool,
+        own_prior_save: bool,
+        local_source: Option<&LocalPackageSource>,
+    ) -> Result<CaptureOutcome, VaultError> {
+        let base_opts = CaptureOptions {
+            expected,
+            large_autosave,
+            large_media_first_package: true,
+            non_blocking_locks: true,
+            lock_timeout: None,
+            low_cpu: true,
+            skip_if_existing_snapshot: own_prior_save && expected.is_some(),
+            require_source_digest: None,
+            read_path_override: None,
+        };
+        if let (Some(exp), Some(local)) = (expected, local_source)
+            && let Some(local_path) = local.ready_path()
+            && local.ready_digest() == Some(exp)
+        {
+            let mut local_opts = base_opts.clone();
+            local_opts.require_source_digest = Some(exp);
+            local_opts.read_path_override = Some(local_path);
+            match self.capture_with_options(req.clone(), local_opts, open_capture_source) {
+                Ok(outcome) => return Ok(outcome),
+                Err(err) if !is_local_source_fallback_err(&err) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        self.capture_with_options(req, base_opts, open_capture_source)
     }
 
     /// Stage an in-memory `Workbook` into a private temporary directory and ingest it.
@@ -1523,10 +1731,13 @@ impl Vault {
             CaptureOptions {
                 expected,
                 large_autosave,
+                large_media_first_package: true,
                 non_blocking_locks: large_autosave,
+                lock_timeout: None,
                 low_cpu: large_autosave,
                 skip_if_existing_snapshot: false,
                 require_source_digest: None,
+                read_path_override: None,
             },
             open,
         )
@@ -1538,27 +1749,13 @@ impl Vault {
         opts: CaptureOptions,
         open: impl FnOnce(&Path) -> io::Result<(R, u64)>,
     ) -> Result<CaptureOutcome, VaultError> {
-        let _gc = if opts.non_blocking_locks {
-            match self.try_gc_lock_shared()? {
-                Some(lock) => lock,
-                None => return Err(VaultError::Busy),
-            }
-        } else {
-            self.gc_lock_shared()?
-        };
+        let _gc = self.acquire_gc_lock_shared(opts.non_blocking_locks, opts.lock_timeout)?;
         let doc_key = match req.doc_key {
             DocKey::Path(p) => DocKey::Path(normalize_doc_path(Path::new(&p))),
             DocKey::Untitled(u) => DocKey::Untitled(u),
         };
         let doc_id = doc_key.doc_id();
-        let _doc_lock = if opts.non_blocking_locks {
-            match self.try_doc_lock(&doc_id)? {
-                Some(lock) => lock,
-                None => return Err(VaultError::Busy),
-            }
-        } else {
-            self.doc_lock(&doc_id)?
-        };
+        let _doc_lock = self.acquire_doc_lock(&doc_id, opts.non_blocking_locks, opts.lock_timeout)?;
 
         let mut existing = self.load_doc_meta_entries_unlocked(&doc_id, true)?;
         let latest_meta = existing
@@ -1577,7 +1774,11 @@ impl Vault {
             return Ok(CaptureOutcome::Unchanged(m_meta.clone()));
         }
 
-        let (mut source, source_len) = open(&req.source_path)?;
+        let open_path = opts
+            .read_path_override
+            .as_deref()
+            .unwrap_or(&req.source_path);
+        let (mut source, source_len) = open(open_path)?;
         let mut latest_manifest: Option<SnapshotManifest> = None;
         let mut use_latest = latest_meta.is_some();
 
@@ -1604,144 +1805,294 @@ impl Vault {
             .map(sanitize_ext)
             .unwrap_or_else(|| "xlsx".to_owned());
         let ooxml_ext = matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm");
-        let first_package = opts.large_autosave
+        let path_matches_doc_key =
+            matches!(&doc_key, DocKey::Path(p) if *p == normalize_doc_path(&req.source_path));
+        let first_package_for_autosave = opts.large_autosave
             && req.trigger == BackupTrigger::PreSave
             && existing.is_empty()
             && ooxml_ext
-            && matches!(&doc_key, DocKey::Path(p) if *p == normalize_doc_path(&req.source_path));
-
-        // Pass 1: Compute full-file SHA-256, exact length, and leading magic bytes.
-        let mut buffered = None;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; STREAM_BUF_SIZE];
-        let mut head = [0u8; 8];
-        let mut head_len = 0usize;
-        let mut logical_bytes = 0u64;
-        loop {
-            let n = source.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            if head_len < head.len() {
-                let take = (head.len() - head_len).min(n);
-                head[head_len..head_len + take].copy_from_slice(&buf[..take]);
-                head_len += take;
-            }
-            if logical_bytes == 0
-                && source_len <= CAPTURE_BUFFER_LIMIT
-                && (req.trigger == BackupTrigger::PostSave
-                    || (first_package && buf[..n].starts_with(b"PK\x03\x04")))
-            {
-                buffered = Some(Vec::with_capacity(source_len as usize));
-            }
-            hasher.update(&buf[..n]);
-            logical_bytes = logical_bytes.saturating_add(n as u64);
-            if logical_bytes > source_len {
-                buffered = None;
-            } else if let Some(bytes) = &mut buffered {
-                bytes.extend_from_slice(&buf[..n]);
-            }
-        }
-        let file_sha256 = crate::audit::hex_encode(&hasher.finalize());
-        if let Some(required) = opts.require_source_digest
-            && file_sha256 != crate::audit::hex_encode(&required)
-        {
-            return Err(VaultError::Other(
-                "本地暂存副本摘要不匹配，将回退至保存路径重新读取".into(),
-            ));
-        }
-        let expected_digest_matches =
-            opts.expected.is_some_and(|exp| file_sha256 == crate::audit::hex_encode(&exp));
-
-        if req.trigger.skips_identical_content()
-            && use_latest
-            && let Some(m_meta) = latest_meta
-            && m_meta.file_sha256 == file_sha256
-        {
-            return Ok(CaptureOutcome::Unchanged(m_meta.clone()));
-        }
-
-        // Reuse exactly the bytes hashed above for format detection and ingestion.
-        // Large workbooks keep streaming through the original handle.
-        let mut cursor = buffered.map(io::Cursor::new);
-        let mut src_file: &mut dyn CaptureReader = match &mut cursor {
-            Some(bytes) => bytes,
-            None => &mut source,
-        };
-
-        let looks_like_zip = head_len >= 4 && &head[..4] == b"PK\x03\x04";
-        let looks_like_cfb = head_len >= 4 && &head[..4] == &[0xD0, 0xCF, 0x11, 0xE0];
-        let mut is_encrypted = false;
-        let mut is_signed = false;
-        if looks_like_cfb {
-            src_file.rewind()?;
-            if let Ok(mut cf) =
-                cfb::CompoundFile::open(BufReader::with_capacity(64 * 1024, &mut src_file))
-            {
-                is_encrypted = crate::crypto::is_cfb_encrypted(&mut cf);
-                if head_len == 8
-                    && head == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
-                {
-                    is_signed = cf.exists("/_signatures") || cf.exists("/_xmlsignatures");
-                }
-            }
-        } else if looks_like_zip {
-            src_file.rewind()?;
-            if let Ok(mut zip) =
-                ZipArchive::new(BufReader::with_capacity(64 * 1024, &mut src_file))
-            {
-                is_signed = crate::document_sign::signed_opc(&mut zip).unwrap_or(false);
-            }
-        }
-        // Only parse the single newest `.snap` payload when we actually need `parent_ooxml`.
-        if use_latest
-            && looks_like_zip
+            && path_matches_doc_key;
+        let first_package_for_media = opts.large_media_first_package
+            && req.trigger == BackupTrigger::PreSave
+            && existing.is_empty()
             && ooxml_ext
-            && !is_encrypted
-            && !is_signed
-            && let Some(m_meta) = latest_meta
-        {
-            latest_manifest = read_manifest(&self.snap_path(&doc_id, &m_meta.snap_id)?).ok();
-        }
-        let parent_ooxml = latest_manifest.as_ref().and_then(|m| match &m.payload {
-            SnapshotPayload::OoxmlParts { entries } => Some(entries.as_slice()),
-            SnapshotPayload::RawChunks { .. } => None,
-        });
-
+            && path_matches_doc_key;
+        let first_package = first_package_for_autosave || first_package_for_media;
         let max_chunk_workers = chunk_worker_cap(req.trigger, opts.low_cpu);
         let mut sheet_names = req.sheet_names;
-        let (payload, content_hash, added_bytes, reused_bytes, added_chunks) =
-            if looks_like_zip && ooxml_ext && !is_encrypted && !is_signed {
-                src_file.rewind()?;
-                match self.ingest_ooxml_parts(
-                    &mut src_file,
-                    parent_ooxml,
-                    &mut sheet_names,
-                    first_package.then_some((logical_bytes, file_sha256.as_str(), expected_digest_matches)),
-                    max_chunk_workers,
-                )? {
-                    Some(res) => res,
-                    None => {
-                        src_file.rewind()?;
-                        self.ingest_raw_chunks(
-                            &mut src_file,
-                            !is_encrypted,
-                            logical_bytes,
-                            &file_sha256,
-                            max_chunk_workers,
-                        )?
+
+        // Single-pass fast path for large (>16 MiB) cold first-checkpoint OOXML PreSaves
+        // with a known expected digest: inspect only the ZIP central directory, then stream
+        // the file ONCE into 2 MiB chunks while computing its SHA-256 in the same pass.
+        // If actual SHA-256 differs from `expected`, enforce full ZIP CRC checks before publishing.
+        let mut single_pass_result: Option<(
+            SnapshotPayload,
+            String,
+            String,
+            u64,
+            u64,
+            u64,
+            usize,
+        )> = None;
+        if first_package
+            && source_len > CAPTURE_BUFFER_LIMIT
+            && let Some(expected_digest) = opts.expected
+        {
+            let mut probe = [0u8; 4];
+            if source.read_exact(&mut probe).is_ok() && &probe == b"PK\x03\x04" {
+                source.rewind()?;
+                let eligible = if let Ok(mut zip) =
+                    ZipArchive::new(BufReader::with_capacity(64 * 1024, &mut source))
+                {
+                    let has_wb = zip.index_for_name("xl/workbook.xml").is_some();
+                    let signed = crate::document_sign::signed_opc(&mut zip).unwrap_or(false);
+                    if has_wb
+                        && !signed
+                        && classify_large_package_headers(
+                            &mut zip,
+                            source_len,
+                            first_package_for_autosave,
+                            first_package_for_media,
+                        )
+                    {
+                        if sheet_names.is_empty() {
+                            sheet_names = extract_ooxml_sheet_names(&mut zip);
+                        }
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                source.rewind()?;
+                if eligible {
+                    let (payload, actual_sha256, total_read, added_bytes, reused_bytes, added_chunks) =
+                        self.ingest_raw_fixed_chunks(
+                            &mut source,
+                            MEDIA_CHUNK_BYTES,
+                            max_chunk_workers,
+                        )?;
+                    if total_read != source_len {
+                        return Err(VaultError::Other(
+                            "备份源文件内容在读取期间发生变化，已中止本次快照".into(),
+                        ));
+                    }
+                    if let Some(required) = opts.require_source_digest
+                        && actual_sha256 != crate::audit::hex_encode(&required)
+                    {
+                        return Err(VaultError::Other(
+                            "本地暂存副本摘要不匹配，将回退至保存路径重新读取".into(),
+                        ));
+                    }
+                    if actual_sha256 != crate::audit::hex_encode(&expected_digest) {
+                        // Source diverged from CELLAN's verified digest: enforce full ZIP CRC check
+                        // fail-closed before publishing any snapshot manifest.
+                        source.rewind()?;
+                        let mut zip = ZipArchive::new(BufReader::with_capacity(
+                            64 * 1024,
+                            &mut source,
+                        ))
+                        .map_err(|e| VaultError::Other(format!("读取 OOXML 部件失败：{e}")))?;
+                        verify_zip_all_crcs(&mut zip)?;
+                    }
+                    let content_hash = actual_sha256.clone();
+                    single_pass_result = Some((
+                        payload,
+                        actual_sha256,
+                        content_hash,
+                        total_read,
+                        added_bytes,
+                        reused_bytes,
+                        added_chunks,
+                    ));
                 }
             } else {
-                src_file.rewind()?;
-                self.ingest_raw_chunks(
-                    &mut src_file,
-                    !is_encrypted,
-                    logical_bytes,
-                    &file_sha256,
-                    max_chunk_workers,
-                )?
+                source.rewind()?;
+            }
+        }
+
+        let (
+            payload,
+            file_sha256,
+            content_hash,
+            logical_bytes,
+            added_bytes,
+            reused_bytes,
+            added_chunks,
+            is_encrypted,
+            is_signed,
+        ) = if let Some((
+            payload,
+            file_sha256,
+            content_hash,
+            logical_bytes,
+            added_bytes,
+            reused_bytes,
+            added_chunks,
+        )) = single_pass_result
+        {
+            (
+                payload,
+                file_sha256,
+                content_hash,
+                logical_bytes,
+                added_bytes,
+                reused_bytes,
+                added_chunks,
+                false,
+                false,
+            )
+        } else {
+            // Pass 1: Compute full-file SHA-256, exact length, and leading magic bytes.
+            let mut buffered = None;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; STREAM_BUF_SIZE];
+            let mut head = [0u8; 8];
+            let mut head_len = 0usize;
+            let mut logical_bytes = 0u64;
+            loop {
+                let n = source.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if head_len < head.len() {
+                    let take = (head.len() - head_len).min(n);
+                    head[head_len..head_len + take].copy_from_slice(&buf[..take]);
+                    head_len += take;
+                }
+                if logical_bytes == 0
+                    && source_len <= CAPTURE_BUFFER_LIMIT
+                    && (req.trigger == BackupTrigger::PostSave
+                        || (first_package && buf[..n].starts_with(b"PK\x03\x04")))
+                {
+                    buffered = Some(Vec::with_capacity(source_len as usize));
+                }
+                hasher.update(&buf[..n]);
+                logical_bytes = logical_bytes.saturating_add(n as u64);
+                if logical_bytes > source_len {
+                    buffered = None;
+                } else if let Some(bytes) = &mut buffered {
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+            }
+            let file_sha256 = crate::audit::hex_encode(&hasher.finalize());
+            if let Some(required) = opts.require_source_digest
+                && file_sha256 != crate::audit::hex_encode(&required)
+            {
+                return Err(VaultError::Other(
+                    "本地暂存副本摘要不匹配，将回退至保存路径重新读取".into(),
+                ));
+            }
+            let expected_digest_matches = opts
+                .expected
+                .is_some_and(|exp| file_sha256 == crate::audit::hex_encode(&exp));
+
+            if req.trigger.skips_identical_content()
+                && use_latest
+                && let Some(m_meta) = latest_meta
+                && m_meta.file_sha256 == file_sha256
+            {
+                return Ok(CaptureOutcome::Unchanged(m_meta.clone()));
+            }
+
+            // Reuse exactly the bytes hashed above for format detection and ingestion.
+            // Large workbooks keep streaming through the original handle.
+            let mut cursor = buffered.map(io::Cursor::new);
+            let mut src_file: &mut dyn CaptureReader = match &mut cursor {
+                Some(bytes) => bytes,
+                None => &mut source,
             };
+
+            let looks_like_zip = head_len >= 4 && &head[..4] == b"PK\x03\x04";
+            let looks_like_cfb = head_len >= 4 && &head[..4] == &[0xD0, 0xCF, 0x11, 0xE0];
+            let mut is_encrypted = false;
+            let mut is_signed = false;
+            if looks_like_cfb {
+                src_file.rewind()?;
+                if let Ok(mut cf) =
+                    cfb::CompoundFile::open(BufReader::with_capacity(64 * 1024, &mut src_file))
+                {
+                    is_encrypted = crate::crypto::is_cfb_encrypted(&mut cf);
+                    if head_len == 8
+                        && head == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+                    {
+                        is_signed = cf.exists("/_signatures") || cf.exists("/_xmlsignatures");
+                    }
+                }
+            } else if looks_like_zip {
+                src_file.rewind()?;
+                if let Ok(mut zip) =
+                    ZipArchive::new(BufReader::with_capacity(64 * 1024, &mut src_file))
+                {
+                    is_signed = crate::document_sign::signed_opc(&mut zip).unwrap_or(false);
+                }
+            }
+            // Only parse the single newest `.snap` payload when we actually need `parent_ooxml`.
+            if use_latest
+                && looks_like_zip
+                && ooxml_ext
+                && !is_encrypted
+                && !is_signed
+                && let Some(m_meta) = latest_meta
+            {
+                latest_manifest = read_manifest(&self.snap_path(&doc_id, &m_meta.snap_id)?).ok();
+            }
+            let parent_ooxml = latest_manifest.as_ref().and_then(|m| match &m.payload {
+                SnapshotPayload::OoxmlParts { entries } => Some(entries.as_slice()),
+                SnapshotPayload::RawChunks { .. } => None,
+            });
+
+            let (payload, content_hash, added_bytes, reused_bytes, added_chunks) =
+                if looks_like_zip && ooxml_ext && !is_encrypted && !is_signed {
+                    src_file.rewind()?;
+                    match self.ingest_ooxml_parts(
+                        &mut src_file,
+                        parent_ooxml,
+                        &mut sheet_names,
+                        first_package.then_some((
+                            logical_bytes,
+                            file_sha256.as_str(),
+                            first_package_for_autosave,
+                            first_package_for_media,
+                            expected_digest_matches,
+                        )),
+                        max_chunk_workers,
+                    )? {
+                        Some(res) => res,
+                        None => {
+                            src_file.rewind()?;
+                            self.ingest_raw_chunks(
+                                &mut src_file,
+                                !is_encrypted,
+                                logical_bytes,
+                                &file_sha256,
+                                max_chunk_workers,
+                            )?
+                        }
+                    }
+                } else {
+                    src_file.rewind()?;
+                    self.ingest_raw_chunks(
+                        &mut src_file,
+                        !is_encrypted,
+                        logical_bytes,
+                        &file_sha256,
+                        max_chunk_workers,
+                    )?
+                };
+            (
+                payload,
+                file_sha256,
+                content_hash,
+                logical_bytes,
+                added_bytes,
+                reused_bytes,
+                added_chunks,
+                is_encrypted,
+                is_signed,
+            )
+        };
 
         if req.trigger.skips_identical_content()
             && use_latest
@@ -1840,7 +2191,7 @@ impl Vault {
         src_file: &mut impl CaptureReader,
         parent_entries: Option<&[ZipPartRef]>,
         sheet_names: &mut Vec<String>,
-        first_package: Option<(u64, &str, bool)>,
+        first_package: Option<(u64, &str, bool, bool, bool)>,
         max_chunk_workers: usize,
     ) -> Result<Option<(SnapshotPayload, String, u64, u64, usize)>, VaultError> {
         let Ok(mut zip) = ZipArchive::new(BufReader::with_capacity(64 * 1024, &mut *src_file))
@@ -1853,11 +2204,21 @@ impl Vault {
         if sheet_names.is_empty() {
             *sheet_names = extract_ooxml_sheet_names(&mut zip);
         }
-        if let Some((len, hash, skip_full_crc)) = first_package
-            && validate_large_package(&mut zip, len, skip_full_crc)?
+        if let Some((len, hash, allow_ws, allow_media, skip_full_crc)) = first_package
+            && validate_large_package(&mut zip, len, allow_ws, allow_media, skip_full_crc)?
         {
             drop(zip);
             src_file.rewind()?;
+            if len >= LARGE_MEDIA_PACKAGE_BYTES {
+                let (payload, actual_sha, total, added, reused, cnt) =
+                    self.ingest_raw_fixed_chunks(src_file, MEDIA_CHUNK_BYTES, max_chunk_workers)?;
+                if total != len || actual_sha != hash {
+                    return Err(VaultError::Other(
+                        "备份源文件内容在读取期间发生变化，已中止本次快照".into(),
+                    ));
+                }
+                return Ok(Some((payload, actual_sha, added, reused, cnt)));
+            }
             return self
                 .ingest_raw_chunks(src_file, false, len, hash, max_chunk_workers)
                 .map(Some);
@@ -1869,15 +2230,154 @@ impl Vault {
             .map(|e| (e.name.as_str(), e))
             .collect();
 
-        let mut entries = Vec::with_capacity(zip.len());
+        let mut entries: Vec<ZipPartRef> = Vec::with_capacity(zip.len());
         let mut added_bytes = 0u64;
         let mut reused_bytes = 0u64;
         let mut added_chunks = 0usize;
         let mut raw_buf = vec![0u8; 64 * 1024];
 
+        // Bounded cross-entry batch so incompressible media parts (<= 2 MiB chunks) and small
+        // parts are hashed, encrypted, and written in parallel across `max_chunk_workers`.
+        let mut pending_batch: Vec<(usize, Vec<u8>, bool)> = Vec::with_capacity(CHUNK_BATCH_SIZE);
+        let mut pending_bytes: usize = 0;
+
+        struct PendingMediaEntry {
+            entry_idx: usize,
+            name: String,
+            method: ZipEntryMethod,
+            crc32: u32,
+            uncompressed_size: u64,
+            raw_bytes: Vec<u8>,
+            parent_candidate: Option<(String, Vec<String>)>,
+        }
+        let mut pending_media: Vec<PendingMediaEntry> = Vec::with_capacity(CHUNK_BATCH_SIZE);
+        let mut pending_media_bytes: usize = 0;
+
+        let flush_pending = |pending: &mut Vec<(usize, Vec<u8>, bool)>,
+                             pending_bytes: &mut usize,
+                             entries: &mut Vec<ZipPartRef>,
+                             added_bytes: &mut u64,
+                             reused_bytes: &mut u64,
+                             added_chunks: &mut usize|
+         -> Result<(), VaultError> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let batch_input: Vec<(Vec<u8>, bool)> = pending
+                .iter_mut()
+                .map(|(_, data, compress)| (std::mem::take(data), *compress))
+                .collect();
+            let (ids, added, reused, cnt) =
+                self.put_chunk_batch(&batch_input, max_chunk_workers)?;
+            *added_bytes = added_bytes.saturating_add(added);
+            *reused_bytes = reused_bytes.saturating_add(reused);
+            *added_chunks += cnt;
+            for ((entry_idx, _, _), id) in pending.drain(..).zip(ids) {
+                entries[entry_idx].chunks.push(id);
+            }
+            *pending_bytes = 0;
+            Ok(())
+        };
+
+        let flush_pending_media = |pending: &mut Vec<PendingMediaEntry>,
+                                   pending_bytes: &mut usize,
+                                   entries: &mut Vec<ZipPartRef>,
+                                   added_bytes: &mut u64,
+                                   reused_bytes: &mut u64,
+                                   added_chunks: &mut usize|
+         -> Result<(), VaultError> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Mutex;
+
+            type MediaOut = Result<(String, Vec<String>, u64, u64, usize), VaultError>;
+            let items = std::mem::take(pending);
+            *pending_bytes = 0;
+            let n = items.len();
+            let cap = max_chunk_workers.max(1);
+            let workers = if n < 2 || cap <= 1 {
+                1
+            } else {
+                crate::formula::pool::max_workers().min(cap).min(n).max(1)
+            };
+            #[cfg(test)]
+            MAX_CHUNK_BATCH_WORKERS.with(|cell| cell.set(cell.get().max(workers)));
+
+            let process_one = |item: &PendingMediaEntry| -> MediaOut {
+                let raw_hint = crate::audit::hex_encode(&Sha256::digest(&item.raw_bytes));
+                if let Some((ref prev_hint, ref prev_chunks)) = item.parent_candidate
+                    && *prev_hint == raw_hint
+                    && prev_chunks
+                        .iter()
+                        .all(|id| self.object_path(id).is_ok_and(|p| p.is_file()))
+                {
+                    return Ok((
+                        raw_hint,
+                        prev_chunks.clone(),
+                        0,
+                        item.uncompressed_size,
+                        0,
+                    ));
+                }
+                let plain: std::borrow::Cow<'_, [u8]> = match item.method {
+                    ZipEntryMethod::Stored => std::borrow::Cow::Borrowed(&item.raw_bytes),
+                    ZipEntryMethod::Deflated => {
+                        let mut dec = flate2::read::DeflateDecoder::new(&item.raw_bytes[..])
+                            .take(item.uncompressed_size.saturating_add(1));
+                        let mut out = Vec::with_capacity(item.uncompressed_size as usize);
+                        dec.read_to_end(&mut out)?;
+                        std::borrow::Cow::Owned(out)
+                    }
+                };
+                let mut crc = flate2::Crc::new();
+                crc.update(&plain);
+                if plain.len() as u64 != item.uncompressed_size || crc.sum() != item.crc32 {
+                    return Err(VaultError::Other(format!(
+                        "OOXML 部件 {} 完整性校验失败，已中止备份",
+                        item.name
+                    )));
+                }
+                let (id, added, reused) = self.put_chunk(&plain, false)?;
+                Ok((raw_hint, vec![id], added, reused, usize::from(added > 0)))
+            };
+
+            let results: Vec<MediaOut> = if workers <= 1 {
+                items.iter().map(process_one).collect()
+            } else {
+                let slots: Vec<Mutex<Option<MediaOut>>> =
+                    (0..n).map(|_| Mutex::new(None)).collect();
+                let next = AtomicUsize::new(0);
+                let items_ref = &items;
+                crate::formula::pool::run_parallel(workers, |_| loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let res = process_one(&items_ref[idx]);
+                    *slots[idx].lock().unwrap() = Some(res);
+                });
+                slots
+                    .into_iter()
+                    .map(|s| s.into_inner().unwrap().expect("media worker slot missing"))
+                    .collect()
+            };
+
+            for (item, res) in items.into_iter().zip(results) {
+                let (raw_hint, chunks, added, reused, cnt) = res?;
+                entries[item.entry_idx].raw_hint_sha256 = raw_hint;
+                entries[item.entry_idx].chunks = chunks;
+                *added_bytes = added_bytes.saturating_add(added);
+                *reused_bytes = reused_bytes.saturating_add(reused);
+                *added_chunks += cnt;
+            }
+            Ok(())
+        };
+
         for i in 0..zip.len() {
-            let (name, method, crc32, uncompressed_size, is_dir, raw_hint_sha256) = {
-                let mut raw = match zip.by_index_raw(i) {
+            let (name, method, crc32, uncompressed_size, compressed_size, is_dir) = {
+                let raw = match zip.by_index_raw(i) {
                     Ok(r) => r,
                     Err(_) => return Ok(None),
                 };
@@ -1889,7 +2389,16 @@ impl Vault {
                 let name = raw.name().to_owned();
                 let crc32 = raw.crc32();
                 let uncompressed_size = raw.size();
+                let compressed_size = raw.compressed_size();
                 let is_dir = raw.is_dir() || name.ends_with('/');
+                (name, method, crc32, uncompressed_size, compressed_size, is_dir)
+            };
+
+            if is_dir {
+                let mut raw = match zip.by_index_raw(i) {
+                    Ok(r) => r,
+                    Err(_) => return Ok(None),
+                };
                 let mut rh = Sha256::new();
                 loop {
                     let n = raw.read(&mut raw_buf)?;
@@ -1899,17 +2408,6 @@ impl Vault {
                     rh.update(&raw_buf[..n]);
                 }
                 let raw_hint_sha256 = crate::audit::hex_encode(&rh.finalize());
-                (
-                    name,
-                    method,
-                    crc32,
-                    uncompressed_size,
-                    is_dir,
-                    raw_hint_sha256,
-                )
-            };
-
-            if is_dir {
                 entries.push(ZipPartRef {
                     name,
                     method,
@@ -1922,99 +2420,320 @@ impl Vault {
                 continue;
             }
 
-            // Fast parent-reuse path: zero decompression if entry metadata + raw compressed bytes match
-            // AND every referenced chunk file still exists on disk.
+            let incompressible = is_incompressible_part(&name);
+
+            // Fast parallel path for incompressible media parts <= 2 MiB (e.g. PNG/JPEG):
+            // read compressed/stored payload sequentially in one pass and offload raw-hint
+            // SHA-256, parent reuse, parallel inflate (for Deflated media), CRC32, and
+            // encryption/persist onto `max_chunk_workers` in bounded <= 16 MiB batches.
+            if incompressible
+                && uncompressed_size > 0
+                && uncompressed_size <= MEDIA_CHUNK_BYTES as u64
+                && compressed_size <= MEDIA_CHUNK_BYTES as u64 + 65536
+            {
+                let mut raw = match zip.by_index_raw(i) {
+                    Ok(r) => r,
+                    Err(_) => return Ok(None),
+                };
+                let mut raw_bytes = Vec::with_capacity(compressed_size as usize);
+                raw.read_to_end(&mut raw_bytes)?;
+                let parent_candidate = parent_map.get(name.as_str()).and_then(|prev| {
+                    (!prev.is_dir
+                        && prev.method == method
+                        && prev.crc32 == crc32
+                        && prev.uncompressed_size == uncompressed_size)
+                        .then(|| (prev.raw_hint_sha256.clone(), prev.chunks.clone()))
+                });
+                let entry_idx = entries.len();
+                entries.push(ZipPartRef {
+                    name: name.clone(),
+                    method,
+                    crc32,
+                    uncompressed_size,
+                    raw_hint_sha256: String::new(),
+                    is_dir: false,
+                    chunks: Vec::new(),
+                });
+                pending_media_bytes = pending_media_bytes.saturating_add(raw_bytes.len());
+                pending_media.push(PendingMediaEntry {
+                    entry_idx,
+                    name,
+                    method,
+                    crc32,
+                    uncompressed_size,
+                    raw_bytes,
+                    parent_candidate,
+                });
+                if pending_media.len() >= CHUNK_BATCH_SIZE
+                    || pending_media_bytes >= LARGE_CHUNK_BATCH_MAX_BYTES
+                {
+                    flush_pending_media(
+                        &mut pending_media,
+                        &mut pending_media_bytes,
+                        &mut entries,
+                        &mut added_bytes,
+                        &mut reused_bytes,
+                        &mut added_chunks,
+                    )?;
+                }
+                continue;
+            }
+
+            // Fast parent-reuse path: only hash raw bytes up front when parent metadata matches
+            // AND every referenced chunk file still exists on disk (zero decompression on hit).
+            let mut known_raw_hint: Option<String> = None;
             if let Some(prev) = parent_map.get(name.as_str())
                 && !prev.is_dir
                 && prev.method == method
                 && prev.crc32 == crc32
                 && prev.uncompressed_size == uncompressed_size
-                && prev.raw_hint_sha256 == raw_hint_sha256
-                && prev.chunks.iter().all(|id| {
-                    self.object_path(id)
-                        .is_ok_and(|p| p.is_file())
-                })
+                && prev
+                    .chunks
+                    .iter()
+                    .all(|id| self.object_path(id).is_ok_and(|p| p.is_file()))
             {
-                reused_bytes = reused_bytes.saturating_add(uncompressed_size);
-                entries.push(ZipPartRef {
-                    name,
-                    method,
-                    crc32,
-                    uncompressed_size,
-                    raw_hint_sha256,
-                    is_dir: false,
-                    chunks: prev.chunks.clone(),
-                });
-                continue;
+                let mut raw = match zip.by_index_raw(i) {
+                    Ok(r) => r,
+                    Err(_) => return Ok(None),
+                };
+                let mut rh = Sha256::new();
+                loop {
+                    let n = raw.read(&mut raw_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    rh.update(&raw_buf[..n]);
+                }
+                let raw_hint_sha256 = crate::audit::hex_encode(&rh.finalize());
+                if prev.raw_hint_sha256 == raw_hint_sha256 {
+                    reused_bytes = reused_bytes.saturating_add(uncompressed_size);
+                    entries.push(ZipPartRef {
+                        name,
+                        method,
+                        crc32,
+                        uncompressed_size,
+                        raw_hint_sha256,
+                        is_dir: false,
+                        chunks: prev.chunks.clone(),
+                    });
+                    continue;
+                }
+                known_raw_hint = Some(raw_hint_sha256);
             }
 
-            let try_compress = method != ZipEntryMethod::Stored && !is_incompressible_part(&name);
-            let mut chunks = Vec::new();
+            let entry_idx = entries.len();
+            entries.push(ZipPartRef {
+                name: name.clone(),
+                method,
+                crc32,
+                uncompressed_size,
+                raw_hint_sha256: String::new(),
+                is_dir: false,
+                chunks: Vec::new(),
+            });
+
+            let try_compress = method != ZipEntryMethod::Stored && !incompressible;
             let mut crc_check = flate2::Crc::new();
 
             if uncompressed_size == 0 {
-                // Empty file entry needs 0 chunks.
-            } else if uncompressed_size < SMALL_PART_CDC_THRESHOLD {
-                let mut entry = zip
-                    .by_index(i)
-                    .map_err(|e| VaultError::Other(format!("读取 OOXML 部件 {name} 失败：{e}")))?;
-                let mut data = Vec::with_capacity(uncompressed_size as usize);
-                entry.read_to_end(&mut data)?;
-                crc_check.update(&data);
-                if data.len() as u64 != uncompressed_size || crc_check.sum() != crc32 {
+                let raw_hint = match known_raw_hint {
+                    Some(h) => h,
+                    None => {
+                        let mut raw = match zip.by_index_raw(i) {
+                            Ok(r) => r,
+                            Err(_) => return Ok(None),
+                        };
+                        let mut rh = Sha256::new();
+                        loop {
+                            let n = raw.read(&mut raw_buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            rh.update(&raw_buf[..n]);
+                        }
+                        crate::audit::hex_encode(&rh.finalize())
+                    }
+                };
+                entries[entry_idx].raw_hint_sha256 = raw_hint;
+            } else if incompressible || uncompressed_size < SMALL_PART_CDC_THRESHOLD {
+                // Single-pass read for incompressible media (up to 2 MiB chunks, avoiding 64 KiB
+                // FastCDC NTFS file storms) and small parts (< 64 KiB), computing `raw_hint_sha256`
+                // and CRC32 in one pass and sealing chunks in parallel batches.
+                let mut total = 0u64;
+                let raw_hint = match method {
+                    ZipEntryMethod::Stored => {
+                        let raw = zip
+                            .by_index_raw(i)
+                            .map_err(|e| VaultError::Other(format!("读取 OOXML 部件 {name} 失败：{e}")))?;
+                        let mut hashing = HashingReader::new(raw);
+                        loop {
+                            let cap = ((uncompressed_size.saturating_add(1).saturating_sub(total))
+                                as usize)
+                                .clamp(1, MEDIA_CHUNK_BYTES);
+                            let chunk = read_exact_or_eof(&mut hashing, cap)?;
+                            if chunk.is_empty() {
+                                break;
+                            }
+                            crc_check.update(&chunk);
+                            total = total.saturating_add(chunk.len() as u64);
+                            if total > uncompressed_size {
+                                break;
+                            }
+                            pending_bytes = pending_bytes.saturating_add(chunk.len());
+                            pending_batch.push((entry_idx, chunk, try_compress));
+                            if pending_batch.len() >= CHUNK_BATCH_SIZE
+                                || pending_bytes >= LARGE_CHUNK_BATCH_MAX_BYTES
+                            {
+                                flush_pending(
+                                    &mut pending_batch,
+                                    &mut pending_bytes,
+                                    &mut entries,
+                                    &mut added_bytes,
+                                    &mut reused_bytes,
+                                    &mut added_chunks,
+                                )?;
+                            }
+                        }
+                        hashing.finish_draining()?
+                    }
+                    ZipEntryMethod::Deflated => {
+                        let raw = zip
+                            .by_index_raw(i)
+                            .map_err(|e| VaultError::Other(format!("读取 OOXML 部件 {name} 失败：{e}")))?;
+                        let mut hashing = HashingReader::new(raw);
+                        {
+                            let mut dec = flate2::read::DeflateDecoder::new(&mut hashing)
+                                .take(uncompressed_size.saturating_add(1));
+                            loop {
+                                let cap = ((uncompressed_size
+                                    .saturating_add(1)
+                                    .saturating_sub(total))
+                                    as usize)
+                                    .clamp(1, MEDIA_CHUNK_BYTES);
+                                let chunk = read_exact_or_eof(&mut dec, cap)?;
+                                if chunk.is_empty() {
+                                    break;
+                                }
+                                crc_check.update(&chunk);
+                                total = total.saturating_add(chunk.len() as u64);
+                                if total > uncompressed_size {
+                                    break;
+                                }
+                                pending_bytes = pending_bytes.saturating_add(chunk.len());
+                                pending_batch.push((entry_idx, chunk, try_compress));
+                                if pending_batch.len() >= CHUNK_BATCH_SIZE
+                                    || pending_bytes >= LARGE_CHUNK_BATCH_MAX_BYTES
+                                {
+                                    flush_pending(
+                                        &mut pending_batch,
+                                        &mut pending_bytes,
+                                        &mut entries,
+                                        &mut added_bytes,
+                                        &mut reused_bytes,
+                                        &mut added_chunks,
+                                    )?;
+                                }
+                            }
+                        }
+                        let computed = hashing.finish_draining()?;
+                        known_raw_hint.unwrap_or(computed)
+                    }
+                };
+                if total != uncompressed_size || crc_check.sum() != crc32 {
                     return Err(VaultError::Other(format!(
                         "OOXML 部件 {name} 完整性校验失败，已中止备份"
                     )));
                 }
-                let (id, added, reused) = self.put_chunk(&data, try_compress)?;
-                added_bytes = added_bytes.saturating_add(added);
-                reused_bytes = reused_bytes.saturating_add(reused);
-                added_chunks += usize::from(added > 0);
-                chunks.push(id);
+                entries[entry_idx].raw_hint_sha256 = raw_hint;
             } else {
-                let entry = zip
-                    .by_index(i)
+                // Compressible large parts (e.g. large worksheet XML) keep 64 KiB FastCDC for
+                // sub-part incremental dedup, while still using a single-pass HashingReader.
+                flush_pending(
+                    &mut pending_batch,
+                    &mut pending_bytes,
+                    &mut entries,
+                    &mut added_bytes,
+                    &mut reused_bytes,
+                    &mut added_chunks,
+                )?;
+                let mut part_chunks = Vec::new();
+                let mut cdc_pending: Vec<(Vec<u8>, bool)> = Vec::with_capacity(CHUNK_BATCH_SIZE);
+                let raw = zip
+                    .by_index_raw(i)
                     .map_err(|e| VaultError::Other(format!("读取 OOXML 部件 {name} 失败：{e}")))?;
-                let mut pending: Vec<(Vec<u8>, bool)> = Vec::with_capacity(CHUNK_BATCH_SIZE);
-                let total = cdc::chunk_stream(entry, |chunk| -> Result<(), VaultError> {
-                    crc_check.update(chunk);
-                    pending.push((chunk.to_vec(), try_compress));
-                    if pending.len() >= CHUNK_BATCH_SIZE {
-                        let (ids, added, reused, cnt) =
-                            self.put_chunk_batch(&pending, max_chunk_workers)?;
-                        added_bytes = added_bytes.saturating_add(added);
-                        reused_bytes = reused_bytes.saturating_add(reused);
-                        added_chunks += cnt;
-                        chunks.extend(ids);
-                        pending.clear();
+                let mut hashing = HashingReader::new(raw);
+                let total = match method {
+                    ZipEntryMethod::Stored => cdc::chunk_stream(
+                        (&mut hashing).take(uncompressed_size.saturating_add(1)),
+                        |chunk| -> Result<(), VaultError> {
+                            crc_check.update(chunk);
+                            cdc_pending.push((chunk.to_vec(), try_compress));
+                            if cdc_pending.len() >= CHUNK_BATCH_SIZE {
+                                let (ids, added, reused, cnt) =
+                                    self.put_chunk_batch(&cdc_pending, max_chunk_workers)?;
+                                added_bytes = added_bytes.saturating_add(added);
+                                reused_bytes = reused_bytes.saturating_add(reused);
+                                added_chunks += cnt;
+                                part_chunks.extend(ids);
+                                cdc_pending.clear();
+                            }
+                            Ok(())
+                        },
+                    )?,
+                    ZipEntryMethod::Deflated => {
+                        let dec = flate2::read::DeflateDecoder::new(&mut hashing)
+                            .take(uncompressed_size.saturating_add(1));
+                        cdc::chunk_stream(dec, |chunk| -> Result<(), VaultError> {
+                            crc_check.update(chunk);
+                            cdc_pending.push((chunk.to_vec(), try_compress));
+                            if cdc_pending.len() >= CHUNK_BATCH_SIZE {
+                                let (ids, added, reused, cnt) =
+                                    self.put_chunk_batch(&cdc_pending, max_chunk_workers)?;
+                                added_bytes = added_bytes.saturating_add(added);
+                                reused_bytes = reused_bytes.saturating_add(reused);
+                                added_chunks += cnt;
+                                part_chunks.extend(ids);
+                                cdc_pending.clear();
+                            }
+                            Ok(())
+                        })?
                     }
-                    Ok(())
-                })?;
-                if !pending.is_empty() {
+                };
+                if !cdc_pending.is_empty() {
                     let (ids, added, reused, cnt) =
-                        self.put_chunk_batch(&pending, max_chunk_workers)?;
+                        self.put_chunk_batch(&cdc_pending, max_chunk_workers)?;
                     added_bytes = added_bytes.saturating_add(added);
                     reused_bytes = reused_bytes.saturating_add(reused);
                     added_chunks += cnt;
-                    chunks.extend(ids);
+                    part_chunks.extend(ids);
                 }
+                let raw_hint = known_raw_hint.unwrap_or(hashing.finish_draining()?);
                 if total != uncompressed_size || crc_check.sum() != crc32 {
                     return Err(VaultError::Other(format!(
                         "OOXML 部件 {name} 流式完整性校验失败，已中止备份"
                     )));
                 }
+                entries[entry_idx].raw_hint_sha256 = raw_hint;
+                entries[entry_idx].chunks = part_chunks;
             }
-
-            entries.push(ZipPartRef {
-                name,
-                method,
-                crc32,
-                uncompressed_size,
-                raw_hint_sha256,
-                is_dir: false,
-                chunks,
-            });
         }
+
+        flush_pending_media(
+            &mut pending_media,
+            &mut pending_media_bytes,
+            &mut entries,
+            &mut added_bytes,
+            &mut reused_bytes,
+            &mut added_chunks,
+        )?;
+        flush_pending(
+            &mut pending_batch,
+            &mut pending_bytes,
+            &mut entries,
+            &mut added_bytes,
+            &mut reused_bytes,
+            &mut added_chunks,
+        )?;
 
         // Canonical content hash independent of ZIP entry timestamps.
         let mut sorted: Vec<&ZipPartRef> = entries.iter().collect();
@@ -2040,6 +2759,62 @@ impl Vault {
             reused_bytes,
             added_chunks,
         )))
+    }
+
+    fn ingest_raw_fixed_chunks(
+        &self,
+        src_file: &mut impl Read,
+        chunk_size: usize,
+        max_chunk_workers: usize,
+    ) -> Result<(SnapshotPayload, String, u64, u64, u64, usize), VaultError> {
+        let chunk_cap = chunk_size.clamp(cdc::AVG_CHUNK_SIZE, crypto::MAX_CHUNK_RAW_BYTES);
+        let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, src_file);
+        let mut chunks = Vec::new();
+        let mut added_bytes = 0u64;
+        let mut reused_bytes = 0u64;
+        let mut added_chunks = 0usize;
+        let mut total = 0u64;
+        let mut hash = Sha256::new();
+        let mut pending: Vec<(Vec<u8>, bool)> = Vec::new();
+        let mut pending_bytes = 0usize;
+
+        loop {
+            let chunk = read_exact_or_eof(&mut reader, chunk_cap)?;
+            if chunk.is_empty() {
+                break;
+            }
+            hash.update(&chunk);
+            total = total.saturating_add(chunk.len() as u64);
+            pending_bytes = pending_bytes.saturating_add(chunk.len());
+            pending.push((chunk, false));
+            if pending.len() >= CHUNK_BATCH_SIZE || pending_bytes >= LARGE_CHUNK_BATCH_MAX_BYTES {
+                let (ids, added, reused, cnt) =
+                    self.put_chunk_batch(&pending, max_chunk_workers)?;
+                added_bytes = added_bytes.saturating_add(added);
+                reused_bytes = reused_bytes.saturating_add(reused);
+                added_chunks += cnt;
+                chunks.extend(ids);
+                pending.clear();
+                pending_bytes = 0;
+            }
+        }
+        if !pending.is_empty() {
+            let (ids, added, reused, cnt) = self.put_chunk_batch(&pending, max_chunk_workers)?;
+            added_bytes = added_bytes.saturating_add(added);
+            reused_bytes = reused_bytes.saturating_add(reused);
+            added_chunks += cnt;
+            chunks.extend(ids);
+        }
+
+        let sha256 = crate::audit::hex_encode(&hash.finalize());
+        Ok((
+            SnapshotPayload::RawChunks { chunks },
+            sha256,
+            total,
+            added_bytes,
+            reused_bytes,
+            added_chunks,
+        ))
     }
 
     fn ingest_raw_chunks(
