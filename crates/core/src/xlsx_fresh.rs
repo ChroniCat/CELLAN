@@ -8787,7 +8787,7 @@ pub(super) fn rebuild_from_base(
             continue;
         }
         if let Some(bytes) = extra_parts.remove(&part) {
-            out.start_file(&part, opts)?;
+            out.start_file(&part, crate::patch::zip_options_for_part(&part, Some(2)))?;
             out.write_all(&bytes)?;
             continue;
         }
@@ -8820,7 +8820,7 @@ pub(super) fn rebuild_from_base(
         keys.sort_unstable();
         for name in keys {
             if let Some(bytes) = audit_new_parts.remove(&name) {
-                out.start_file(&name, opts)?;
+                out.start_file(&name, crate::patch::zip_options_for_part(&name, Some(2)))?;
                 out.write_all(&bytes)?;
             }
         }
