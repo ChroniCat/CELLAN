@@ -577,7 +577,10 @@ mod sheet_tab_tests {
         let (first_text, _, _) = text_rect(&first, name).unwrap();
         let plus = ctx.read_response(egui::Id::new("newsheet")).unwrap().rect;
         assert!((0.0..=20.0).contains(&(plus.left() - first_text.right())));
-        assert!(ctx.read_response(egui::Id::new("sheet_list_button")).is_none());
+        let list_initial = ctx.read_response(egui::Id::new("sheet_list_button")).expect("sheet list button must stay visible even without overflow");
+        assert!(ctx.read_response(egui::Id::new(("tabscroll", 0usize))).is_some());
+        assert!(ctx.read_response(egui::Id::new(("tabscroll", 1usize))).is_some());
+        assert!(list_initial.rect.right() <= first_text.left(), "left nav/list controls must sit cleanly to the left of the first sheet tab");
 
         for i in 1..12 {
             app.wb.sheets.push(sheetcore::Sheet::new(&format!("长表名用于核对不同地区每月收入与支出明细归档工作表{i}")));
@@ -612,6 +615,104 @@ mod sheet_tab_tests {
         frame(&ctx, &mut app, button_event(plus, true));
         frame(&ctx, &mut app, button_event(plus, false));
         assert_eq!(app.wb.sheets.len(), count + 1);
+    }
+
+    #[test]
+    fn sheet_tab_left_controls_stay_visible_when_dragging_splitter_and_hsb() {
+        let env = crate::test_env::TestEnv::new("sheet-tab-left-controls-pinned");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        app.wb.sheets = ["按客户", "按供应商", "销售价格指导", "自营柜", "客户清单", "Sheet1"]
+            .map(sheetcore::Sheet::new)
+            .into();
+        app.wb.sheets[2].tab_color = Some([0xE6, 0xA8, 0x00]);
+        let mut kframe = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut kframe),
+            )
+        };
+        let assert_left_controls_pinned = |out: &egui::FullOutput, expected: &(Rect, Rect, Rect), label: &str| {
+            let l = ctx.read_response(egui::Id::new(("tabscroll", 0usize))).expect("left nav button missing").rect;
+            let r = ctx.read_response(egui::Id::new(("tabscroll", 1usize))).expect("right nav button missing").rect;
+            let list = ctx.read_response(egui::Id::new("sheet_list_button")).expect("sheet list button missing").rect;
+            assert_eq!((l, r, list), *expected, "左侧 < > ... 控件位置不得消失或跳动 ({label})");
+            let (first_tab, _, _) = text_rect(out, "按客户").expect("first sheet tab visible");
+            assert!(
+                first_tab.left() >= list.right(),
+                "首张工作表标签不得覆盖左侧 < > ... 控件 ({label}): tab={first_tab:?}, list={list:?}"
+            );
+        };
+
+        let init = run(&mut app, vec![]);
+        let expected = (
+            ctx.read_response(egui::Id::new(("tabscroll", 0usize))).unwrap().rect,
+            ctx.read_response(egui::Id::new(("tabscroll", 1usize))).unwrap().rect,
+            ctx.read_response(egui::Id::new("sheet_list_button")).unwrap().rect,
+        );
+        let first_tab_x0 = text_rect(&init, "按客户").unwrap().0.left();
+        assert_left_controls_pinned(&init, &expected, "initial wide non-overflow");
+
+        // 1) 拖动中间分割条向左压缩至最小宽度（触发溢出）再向右拉宽（退出溢出）：左侧 < > ... 全程常驻且零跳变
+        let splitter = ctx.read_response(egui::Id::new("sheet_tab_splitter")).unwrap().rect.center();
+        run(&mut app, button_event(splitter, true));
+        let _ = run(&mut app, vec![egui::Event::PointerMoved(egui::pos2(190.0, splitter.y))]);
+        assert!(app.app.sheet_tab_split_ratio <= 0.21, "拖向左端应更新分割比");
+        let narrow = run(&mut app, vec![]);
+        assert_left_controls_pinned(&narrow, &expected, "splitter dragged far left (overflow)");
+        let plus_narrow = ctx.read_response(egui::Id::new("newsheet")).unwrap().rect;
+        let (_, clip_narrow, _) = text_rect(&narrow, "按客户").unwrap();
+        assert!(
+            clip_narrow.right() <= plus_narrow.left() + 0.5,
+            "窄分割位下标签滚动区不得侵入 + 按钮: clip={clip_narrow:?}, plus={plus_narrow:?}"
+        );
+
+        let _ = run(&mut app, vec![egui::Event::PointerMoved(egui::pos2(1040.0, splitter.y))]);
+        assert!(app.app.sheet_tab_split_ratio >= 0.79, "拖向右端应更新分割比");
+        let wide = run(&mut app, button_event(egui::pos2(1040.0, splitter.y), false));
+        let settled = run(&mut app, vec![]);
+        assert_left_controls_pinned(&wide, &expected, "splitter dragged far right (no overflow)");
+        assert_left_controls_pinned(&settled, &expected, "splitter released far right");
+        assert!(
+            (text_rect(&settled, "按客户").unwrap().0.left() - first_tab_x0).abs() < 0.5,
+            "跨越溢出阈值拖动分割条时首张工作表不得左右跳动"
+        );
+
+        // 2) 非溢出状态下点击 ... 仍可正常打开工作表列表弹窗
+        run(&mut app, button_event(expected.2.center(), true));
+        run(&mut app, button_event(expected.2.center(), false));
+        assert!(app.dialogs.cell_sheet.sheet_list_open, "非溢出状态下 ... 工作表列表按钮仍应可点击");
+        app.dialogs.cell_sheet.sheet_list_open = false;
+        run(&mut app, vec![]);
+
+        // 3) 拖动并滚轮滑动右侧横向滚动条：左侧 < > ... 始终常驻不变
+        let hsb = ctx.read_response(egui::Id::new(("scrollbar", "hsb"))).unwrap().rect;
+        run(&mut app, button_event(hsb.center(), true));
+        let after_drag = run(&mut app, vec![egui::Event::PointerMoved(egui::pos2(hsb.right() - 18.0, hsb.center().y))]);
+        run(&mut app, button_event(egui::pos2(hsb.right() - 18.0, hsb.center().y), false));
+        assert!(app.doc.view.scroll.x > 0.0, "拖动右侧横向滚动条应推动网格横向滚动");
+        assert_left_controls_pinned(&after_drag, &expected, "after dragging right horizontal scrollbar");
+
+        let after_wheel = run(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(hsb.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -80.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_left_controls_pinned(&after_wheel, &expected, "after wheel scrolling right horizontal scrollbar");
     }
 
     #[test]
@@ -3804,8 +3905,14 @@ impl SheetApp {
 
                 let content_left = left_rect.left() + 8.0;
                 let content_right = left_rect.right() - 32.0;
-                let tab_space = (content_right - content_left).max(1.0);
-                let label_limit = tab_space.min(192.0);
+                // 左侧 `<`、`>`、`...`（工作表列表）常驻固定槽位，对齐 Excel/WPS，不随分割条拖动或窗口缩放突然消失/跳动。
+                const NAV_WIDTH: f32 = 76.0;
+                let scroll_left = content_left + NAV_WIDTH;
+                let scroll_rect = Rect::from_min_max(
+                    egui::pos2(scroll_left, left_rect.top()),
+                    egui::pos2(content_right.max(scroll_left + 1.0), left_rect.bottom()),
+                );
+                let label_limit = scroll_rect.width().clamp(1.0, 192.0);
                 // Cache shaped sheet-tab galleys across frames so 30–100 sheet workbooks avoid
                 // re-shaping every tab label on every pointer move / frame. Keyed on DPI, theme,
                 // egui font texture atlas identity, and system-font generation so atlas reallocations
@@ -3870,13 +3977,6 @@ impl SheetApp {
                         }
                     })
                     .collect();
-                let total: f32 = sheet_tabs.iter().map(SheetTabLayout::width).sum();
-                let overflow = total > tab_space;
-                let nav_width = if overflow { 76.0 } else { 0.0 };
-                let scroll_rect = Rect::from_min_max(
-                    egui::pos2(content_left + nav_width, left_rect.top()),
-                    egui::pos2(content_right, left_rect.bottom()),
-                );
                 let mut tab_end = 0.0;
                 for tab in &mut sheet_tabs {
                     let sheet = &self.wb.sheets[tab.index];
@@ -3901,6 +4001,7 @@ impl SheetApp {
                     }
                 }
                 let max_tab_scroll = (tab_end - scroll_rect.width()).max(0.0);
+                let overflow = max_tab_scroll > 0.5;
                 self.doc.view.tab_scroll = self.doc.view.tab_scroll.clamp(0.0, max_tab_scroll);
 
                 // 光标悬停在底部工作表标签栏（含左右翻页/列表/新建区）且标签溢出时，滚轮直接横向滚动标签条，对齐右侧横向滚动条交互
@@ -4016,10 +4117,12 @@ impl SheetApp {
                 let mut dragged_source_rect: Option<Rect> = None;
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_rect), |ui| {
+                    ui.set_clip_rect(scroll_rect);
                     let area = egui::ScrollArea::horizontal()
                         .id_salt("sheet_tabs")
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .auto_shrink([false, false])
+                        .min_scrolled_width(0.0)
                         .enable_scrolling(false)
                         .horizontal_scroll_offset(self.doc.view.tab_scroll);
                     let out = area.show(ui, |ui| {
@@ -4220,69 +4323,67 @@ impl SheetApp {
                 }
                 ctx.data_mut(|d| d.insert_temp(sheet_anim_id, sheet_anim));
 
-                if overflow {
-                    for (i, (d, label)) in [
-                        (-1.0, crate::i18n::pick("工作表标签左移", "Scroll sheet tabs left")),
-                        (1.0, crate::i18n::pick("工作表标签右移", "Scroll sheet tabs right")),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let b = Rect::from_min_size(egui::pos2(content_left + i as f32 * 24.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
-                        let can = if d < 0.0 { self.doc.view.tab_scroll > 0.5 } else { self.doc.view.tab_scroll + 0.5 < max_tab_scroll };
-                        let sense = if can { Sense::click() } else { Sense::hover() };
-                        let resp = ui.interact(b, egui::Id::new(("tabscroll", i)), sense);
-                        ui_kit::a11y_name(&resp, label, can, None);
-                        let nav_hov = ui_kit::anim_hover(ctx, resp.id.with("hov"), resp.hovered() && can);
-                        let nav_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, nav_hov);
-                        if nav_bg != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(b.shrink(4.0), 3.0, nav_bg);
-                        }
-                        if resp.clicked() && can {
-                            let boundary = if d < 0.0 {
-                                sheet_tabs.iter().rev().find(|tab| tab.start < self.doc.view.tab_scroll - 0.5)
-                            } else {
-                                sheet_tabs.iter().find(|tab| tab.start > self.doc.view.tab_scroll + 0.5)
-                            };
-                            let edge = if d < 0.0 { 0.0 } else { max_tab_scroll };
-                            self.doc.view.tab_scroll = boundary.map_or(edge, |tab| tab.start).clamp(0.0, max_tab_scroll);
-                            ctx.request_repaint();
-                        }
-                        let c = b.center();
-                        let nav_col = if can {
-                            ui_kit::lerp_color(pal.text_weak, pal.text, nav_hov)
+                for (i, (d, label)) in [
+                    (-1.0, crate::i18n::pick("工作表标签左移", "Scroll sheet tabs left")),
+                    (1.0, crate::i18n::pick("工作表标签右移", "Scroll sheet tabs right")),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let b = Rect::from_min_size(egui::pos2(content_left + i as f32 * 24.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
+                    let can = if d < 0.0 { self.doc.view.tab_scroll > 0.5 } else { self.doc.view.tab_scroll + 0.5 < max_tab_scroll };
+                    let sense = if can { Sense::click() } else { Sense::hover() };
+                    let resp = ui.interact(b, egui::Id::new(("tabscroll", i)), sense);
+                    ui_kit::a11y_name(&resp, label, can, None);
+                    let nav_hov = ui_kit::anim_hover(ctx, resp.id.with("hov"), resp.hovered() && can);
+                    let nav_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, nav_hov);
+                    if nav_bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(b.shrink(4.0), 3.0, nav_bg);
+                    }
+                    if resp.clicked() && can {
+                        let boundary = if d < 0.0 {
+                            sheet_tabs.iter().rev().find(|tab| tab.start < self.doc.view.tab_scroll - 0.5)
                         } else {
-                            pal.text_muted
+                            sheet_tabs.iter().find(|tab| tab.start > self.doc.view.tab_scroll + 0.5)
                         };
-                        if can {
-                            ui_kit::focus_ring(ui, &resp, b.shrink(3.0), 3.0);
-                            resp.on_hover_text(label);
-                        }
-                        if d < 0.0 {
-                            ui_kit::caret_left(ui, c, nav_col);
-                        } else {
-                            ui_kit::caret_right(ui, c, nav_col);
-                        }
+                        let edge = if d < 0.0 { 0.0 } else { max_tab_scroll };
+                        self.doc.view.tab_scroll = boundary.map_or(edge, |tab| tab.start).clamp(0.0, max_tab_scroll);
+                        ctx.request_repaint();
                     }
-                    let list = Rect::from_min_size(egui::pos2(content_left + 48.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
-                    let resp = ui.interact(list, egui::Id::new("sheet_list_button"), Sense::click());
-                    ui_kit::a11y_name(&resp, crate::i18n::pick("工作表列表", "Worksheet list"), true, None);
-                    let list_hov = ui_kit::anim_hover(ctx, resp.id.with("hov"), resp.hovered());
-                    let list_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, list_hov);
-                    if list_bg != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(list.shrink(2.0), 4.0, list_bg);
+                    let c = b.center();
+                    let nav_col = if can {
+                        ui_kit::lerp_color(pal.text_weak, pal.text, nav_hov)
+                    } else {
+                        pal.text_muted
+                    };
+                    if can {
+                        ui_kit::focus_ring(ui, &resp, b.shrink(3.0), 3.0);
+                        resp.on_hover_text(label);
                     }
-                    for dx in [-4.0, 0.0, 4.0] {
-                        ui.painter().circle_filled(list.center() + Vec2::new(dx, 0.0), 1.3, pal.text);
+                    if d < 0.0 {
+                        ui_kit::caret_left(ui, c, nav_col);
+                    } else {
+                        ui_kit::caret_right(ui, c, nav_col);
                     }
-                    ui_kit::focus_ring(ui, &resp, list.shrink(2.0), 4.0);
-                    if resp
-                        .on_hover_text(crate::i18n::pick("打开工作表列表，可搜索表名", "Open worksheet list to search sheets"))
-                        .clicked()
-                    {
-                        self.dialogs.cell_sheet.sheet_list_query.clear();
-                        self.dialogs.cell_sheet.sheet_list_open = true;
-                    }
+                }
+                let list = Rect::from_min_size(egui::pos2(content_left + 48.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
+                let resp = ui.interact(list, egui::Id::new("sheet_list_button"), Sense::click());
+                ui_kit::a11y_name(&resp, crate::i18n::pick("工作表列表", "Worksheet list"), true, None);
+                let list_hov = ui_kit::anim_hover(ctx, resp.id.with("hov"), resp.hovered());
+                let list_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, list_hov);
+                if list_bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(list.shrink(2.0), 4.0, list_bg);
+                }
+                for dx in [-4.0, 0.0, 4.0] {
+                    ui.painter().circle_filled(list.center() + Vec2::new(dx, 0.0), 1.3, pal.text);
+                }
+                ui_kit::focus_ring(ui, &resp, list.shrink(2.0), 4.0);
+                if resp
+                    .on_hover_text(crate::i18n::pick("打开工作表列表，可搜索表名", "Open worksheet list to search sheets"))
+                    .clicked()
+                {
+                    self.dialogs.cell_sheet.sheet_list_query.clear();
+                    self.dialogs.cell_sheet.sheet_list_open = true;
                 }
 
                 let plus_x = (scroll_rect.left() + tab_end).min(content_right);
@@ -4333,6 +4434,7 @@ impl SheetApp {
                 if sresp.dragged() {
                     if let Some(p) = sresp.interact_pointer_pos() {
                         self.app.sheet_tab_split_ratio = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.2, 0.8);
+                        ctx.request_repaint();
                     }
                 }
 
