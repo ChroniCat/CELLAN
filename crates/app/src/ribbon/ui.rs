@@ -461,6 +461,8 @@ struct RibbonFrameCtx<'a> {
     a11y: bool,
     mid: bool,
     style_width: Option<f32>,
+    font_mixed: bool,
+    size_mixed: bool,
 }
 
 /// 当前页签的功能区主体。
@@ -483,6 +485,10 @@ impl<T: crate::frame_pipeline::FramePipelineHost> ActiveRibbonTabHost for T {
 /// 单行精简功能区所需的窄宿主能力接口（遵循 M6 边界约束，只暴露必要的只读状态与受控动作入口）。
 pub trait CompactRibbonHost: ActiveRibbonTabHost {
     fn compact_current_style(&self) -> sheetcore::style::CellStyle;
+    fn compact_font_size_mixed(&self) -> (bool, bool) {
+        (false, false)
+    }
+    fn compact_restore_editor_focus(&mut self) {}
     fn compact_ctl_state(&self, id: &str, cur: &sheetcore::style::CellStyle) -> super::CtlState;
     fn compact_is_frozen(&self) -> bool;
     fn compact_is_ai_open(&self, ctx: &egui::Context) -> bool;
@@ -614,12 +620,15 @@ fn compact_ribbon_color_split(
 #[allow(dead_code)]
 fn compact_ribbon_bar_inner(host: &mut impl CompactRibbonHost, ui: &mut egui::Ui) {
     let cur_style = host.compact_current_style();
+    let (font_mixed, size_mixed) = host.compact_font_size_mixed();
     let a11y_active = ui_kit::is_accesskit_active(ui.ctx());
     let rc = RibbonFrameCtx {
         cur: &cur_style,
         a11y: a11y_active,
         mid: true,
         style_width: None,
+        font_mixed,
+        size_mixed,
     };
     let pal = crate::theme::palette();
     let row_w = ui.available_width().max(120.0);
@@ -1298,7 +1307,7 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         popup(app, ui);
         return;
     }
-    let cur_style = app.current_style();
+    let (cur_style, inline_mixed) = app.ribbon_font_style_and_mixed();
     let a11y_active = ui_kit::is_accesskit_active(ui.ctx());
     let guard = RibbonGuard::new(app);
     let ribbon = &guard.ribbon;
@@ -1351,7 +1360,14 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     if single_line {
         app.chrome.ribbon_compact = false;
         ui_kit::set_group_pad(5.0);
-        let rc = RibbonFrameCtx { cur: &cur_style, a11y: a11y_active, mid: false, style_width: None };
+        let rc = RibbonFrameCtx {
+            cur: &cur_style,
+            a11y: a11y_active,
+            mid: false,
+            style_width: None,
+            font_mixed: inline_mixed.font,
+            size_mixed: inline_mixed.size,
+        };
         single_line_groups(ui, tab, app.chrome.ribbon_tab, |ui, g| group(app, ui, rc, g, false));
         popup(app, ui);
         return;
@@ -1369,6 +1385,8 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         a11y: a11y_active,
         mid: mid_tier,
         style_width: None,
+        font_mixed: inline_mixed.font,
+        size_mixed: inline_mixed.size,
     };
     ui_kit::set_group_pad(if mid_tier || app.chrome.ribbon_compact { 5.0 } else { 8.0 });
     let panel_log = crate::debug_flags::panel_log();
@@ -3990,7 +4008,9 @@ fn font_combo_with_host(
     let fid = egui::Id::new("font_edit");
     // UI-24.2：框里要显示真实的字体名（默认字体时以前是空串，读屏读不到）
     let default_font_disp = crate::i18n::pick("思源黑体", "Source Han Sans");
-    let shown_font: &str = if cur.font.is_empty() {
+    let shown_font: &str = if rc.font_mixed {
+        ""
+    } else if cur.font.is_empty() {
         default_font_disp
     } else {
         cur.font.as_str()
@@ -4000,6 +4020,7 @@ fn font_combo_with_host(
     let mut arrow_clicked = false;
     let font_menu_open;
     let enter_pick: Option<String>;
+    let mut esc_cancelled = false;
     {
         let (font_buf, font_menu, size_menu) = host.compact_font_combo_state_mut();
         if !focused && !ui_kit::text_edit_context_menu_open(ui.ctx(), fid)
@@ -4052,7 +4073,7 @@ fn font_combo_with_host(
                 "Font name, press Enter to apply",
             ));
         }
-        if !focused && font_buf.is_empty() {
+        if !focused && !rc.font_mixed && font_buf.is_empty() {
             ui.painter().text(
                 egui::pos2(text_rect.left(), text_rect.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -4080,14 +4101,27 @@ fn font_combo_with_host(
             *size_menu = false;
         }
         enter_pick = if ui_kit::text_edit_enter_submitted(ui, &fr) {
+            ui.ctx().input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            });
+            ui.memory_mut(|m| m.surrender_focus(fid));
             Some(font_buf.trim().to_string())
         } else {
             None
         };
+        if (focused || fr.lost_focus())
+            && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            ui.memory_mut(|m| m.surrender_focus(fid));
+            *font_menu = false;
+            esc_cancelled = true;
+        }
         font_menu_open = *font_menu;
     }
     if let Some(pick) = enter_pick {
         host.compact_set_font(pick);
+    } else if esc_cancelled {
+        host.compact_restore_editor_focus();
     }
     if font_menu_open {
         let ctx = ui.ctx().clone();
@@ -4121,7 +4155,7 @@ fn font_combo_with_host(
                                     }
                                     _ => preview,
                                 };
-                                if ui_kit::selectable_item(ui, cur.font == *name, preview).clicked() {
+                                if ui_kit::selectable_item(ui, !rc.font_mixed && cur.font == *name, preview).clicked() {
                                     pick = Some(name.to_string());
                                     close = true;
                                 }
@@ -4129,6 +4163,7 @@ fn font_combo_with_host(
                         });
                 });
             });
+        let picked_any = pick.is_some();
         if let Some(p) = pick {
             host.compact_set_font(p);
         }
@@ -4138,9 +4173,13 @@ fn font_combo_with_host(
                 .input(|i| i.pointer.interact_pos())
                 .map(|p| area.response.rect.contains(p))
                 .unwrap_or(false);
-        if close || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if close || outside || esc {
             let (_, font_menu, _) = host.compact_font_combo_state_mut();
             *font_menu = false;
+            if esc && !picked_any {
+                host.compact_restore_editor_focus();
+            }
         }
     }
 }
@@ -4162,13 +4201,20 @@ fn size_combo_with_host(
     let mut arrow_clicked = false;
     let size_menu_open;
     let enter_pick: Option<f32>;
+    let mut esc_cancelled = false;
     {
         let (size_buf, size_menu, font_menu) = host.compact_size_combo_state_mut();
         if !ui.memory(|m| m.has_focus(sid)) && !ui_kit::text_edit_context_menu_open(ui.ctx(), sid) {
-            let want_i = cur.size.round() as i32;
-            if size_buf.parse::<i32>().ok() != Some(want_i) {
-                size_buf.clear();
-                let _ = std::fmt::Write::write_fmt(size_buf, format_args!("{want_i}"));
+            if rc.size_mixed {
+                if !size_buf.is_empty() {
+                    size_buf.clear();
+                }
+            } else {
+                let want_i = cur.size.round() as i32;
+                if size_buf.parse::<i32>().ok() != Some(want_i) {
+                    size_buf.clear();
+                    let _ = std::fmt::Write::write_fmt(size_buf, format_args!("{want_i}"));
+                }
             }
         }
         let pal = crate::theme::palette();
@@ -4234,14 +4280,27 @@ fn size_combo_with_host(
             *font_menu = false;
         }
         enter_pick = if ui_kit::text_edit_enter_submitted(ui, &sr) {
+            ui.ctx().input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            });
+            ui.memory_mut(|m| m.surrender_focus(sid));
             size_buf.trim().parse::<f32>().ok().map(|v| v.clamp(6.0, 72.0))
         } else {
             None
         };
+        if (size_focused || sr.lost_focus())
+            && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            ui.memory_mut(|m| m.surrender_focus(sid));
+            *size_menu = false;
+            esc_cancelled = true;
+        }
         size_menu_open = *size_menu;
     }
     if let Some(v) = enter_pick {
         host.compact_set_font_size(v);
+    } else if esc_cancelled {
+        host.compact_restore_editor_focus();
     }
     if size_menu_open {
         let ctx = ui.ctx().clone();
@@ -4264,7 +4323,7 @@ fn size_combo_with_host(
                                 9.0f32, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0,
                                 36.0, 48.0, 72.0,
                             ] {
-                                if ui_kit::selectable_item(ui, (cur.size - size).abs() < 0.01,
+                                if ui_kit::selectable_item(ui, !rc.size_mixed && (cur.size - size).abs() < 0.01,
                                         format!("{size:.0}"),
                                     )
                                     .clicked()
@@ -4276,6 +4335,7 @@ fn size_combo_with_host(
                         });
                 });
             });
+        let picked_any = pick.is_some();
         if let Some(p) = pick {
             host.compact_set_font_size(p);
         }
@@ -4285,9 +4345,13 @@ fn size_combo_with_host(
                 .input(|i| i.pointer.interact_pos())
                 .map(|p| area.response.rect.contains(p))
                 .unwrap_or(false);
-        if close || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if close || outside || esc {
             let (_, size_menu, _) = host.compact_size_combo_state_mut();
             *size_menu = false;
+            if esc && !picked_any {
+                host.compact_restore_editor_focus();
+            }
         }
     }
 }
@@ -5158,7 +5222,7 @@ mod compact_tests {
                 ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let cur = app.current_style();
-                        let rc = RibbonFrameCtx { cur: &cur, mid: false, a11y: true, style_width: None };
+                        let rc = RibbonFrameCtx { cur: &cur, mid: false, a11y: true, style_width: None, font_mixed: false, size_mixed: false };
                         split(app, ui, rc, &ctl, &menu);
                     });
                 })

@@ -3815,12 +3815,23 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         host.ensure_recent_fns();
                         let fx_id = egui::Id::new("fx_edit");
                         let menu_open = ui_kit::text_edit_context_menu_open(ui.ctx(), fx_id);
+                        let chrome_owns_keys = {
+                            let r = host.ctx();
+                            r.chrome.font_menu
+                                || r.chrome.size_menu
+                                || r.chrome.color_popup.is_some()
+                                || r.chrome.dialog_modal
+                                || ui.ctx().memory(|m| {
+                                    m.has_focus(egui::Id::new("font_edit"))
+                                        || m.has_focus(egui::Id::new("size_edit"))
+                                })
+                        } || host.ctx_mut().dialogs.format.fmt_dlg;
                         let ime_active = host
                             .ctx_mut()
                             .editing
                             .as_mut()
                             .is_some_and(|ed| ed.guard_ime_keys(ui.ctx()));
-                        let keys_blocked = ime_active || menu_open;
+                        let keys_blocked = ime_active || menu_open || chrome_owns_keys;
                         let (alt_enter, shift, ctrl) = ui.input(|i| {
                             (
                                 i.modifiers.alt && i.key_pressed(Key::Enter),
@@ -3962,16 +3973,20 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         {
                             let st = host.ctx_mut();
                             // 在 TextEdit 绘制前始终先同步光标/选区/焦点覆盖（修复点击补全/点选引用/F4 后首键丢焦或落位错乱）
-                            if let Some(ed) = st.editing.as_mut() {
+                            if !chrome_owns_keys
+                                && let Some(ed) = st.editing.as_mut()
+                            {
                                 if let Some((s, e)) = ed.selection_override.take() {
                                     let len = ed.buf.chars().count();
                                     let (s, e) = (s.min(len), e.min(len));
                                     sync_text_edit_cursor(ui.ctx(), fx_id, (s, e));
                                     ed.caret = e;
+                                    ed.text_selection = (s < e).then_some((s, e));
                                 } else if let Some(pos) = ed.caret_override.take() {
                                     let clamped = pos.min(ed.buf.chars().count());
                                     sync_text_edit_cursor(ui.ctx(), fx_id, (clamped, clamped));
                                     ed.caret = clamped;
+                                    ed.text_selection = None;
                                 }
                                 if ed.focus_requested {
                                     ensure_editor_focus_locked(ui.ctx(), fx_id);
@@ -4015,7 +4030,18 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     }
                                 }
                             }
+                            let fx_cell_st = {
+                                let esi = st
+                                    .editor
+                                    .edit_sheet
+                                    .filter(|&s| s < st.wb.sheets.len())
+                                    .unwrap_or(*st.sheet_idx);
+                                let (er, ec) = st.editor.edit_sel.unwrap_or(*st.sel);
+                                let sid = st.wb.sheet(esi).style_of(er, ec);
+                                st.wb.styles.get(sid).clone()
+                            };
                             if let Some(ed) = st.editing.as_mut() {
+                                let prev_caret = ed.caret;
                                 let use_multiline =
                                     st.editor.fx_expanded || ed.buf.contains('\n');
                                 let mut child = ui.new_child(
@@ -4033,7 +4059,8 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     .unwrap_or(ed.caret)
                                     .min(ed.buf.chars().count());
                                 let ed_cache_galley = std::rc::Rc::clone(&ed.cached_galley);
-                                let normal_color = theme::palette().text;
+                                let fx_pal = theme::palette();
+                                let normal_color = fx_pal.text;
                                 let color_key = normal_color.to_array();
                                 let mut layouter =
                                     |ui: &egui::Ui, text: &str, wrap_width: f32| {
@@ -4056,12 +4083,16 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                                 return g.clone();
                                             }
                                         }
-                                        let mut job = rich_edit::text_job(
+                                        let mut job = rich_edit::text_job_with_style(
                                             &ed.rich,
                                             text,
                                             caret_key,
                                             font,
+                                            &fx_cell_st,
+                                            1.0,
                                             normal_color,
+                                            Some(fx_pal.grid_bg),
+                                            fx_pal,
                                         );
                                         job.wrap.max_width = effective_wrap_w;
                                         let g = ui.fonts(|f| f.layout_job(job));
@@ -4075,8 +4106,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         ));
                                         g
                                     };
-                                let mut buffer =
-                                    rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
+                                let mut buffer = rich_edit::RunBuffer::with_typing(
+                                    &mut ed.buf,
+                                    &ed.rich,
+                                    &fx_cell_st,
+                                    &mut ed.typing_style,
+                                    &mut ed.rich_format_changed,
+                                );
                                 let te = if use_multiline {
                                     let edit_wrap_w =
                                         fx_expanded_wrap_width(ed_rect.width(), scroll_alloc_w);
@@ -4106,7 +4142,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         .output(&mut child, &mut buffer, Some(&mut layouter), |edit| edit.frame(false))
                                         .response
                                 };
-                                ed.selection_format_ui(ui.ctx(), &te);
+                                if !chrome_owns_keys {
+                                    ed.selection_format_ui(ui.ctx(), &te, &fx_cell_st);
+                                } else {
+                                    ed.selection_format_rect = None;
+                                }
                                 // UI-24.2：编辑栏在 UIA 里要有名字（值本身由 TextEdit 的 Value 给出）
                                 let _ = ui.ctx().accesskit_node_builder(te.id, |node| {
                                     node.set_label("编辑栏".to_string());
@@ -4143,7 +4183,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     clear_pick_interaction = true;
                                     ed.mode = EditMode::Edit;
                                 }
-                                if picked || ed.caret_override.is_some() {
+                                if !chrome_owns_keys && (picked || ed.caret_override.is_some()) {
                                     let target = ed
                                         .caret_override
                                         .take()
@@ -4152,14 +4192,24 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     sync_text_edit_cursor(ui.ctx(), fx_id, (target, target));
                                     ed.caret = target;
                                     ed.text_selection = None;
+                                    if picked {
+                                        ed.typing_style = None;
+                                    }
                                     ed.focus_requested = true;
-                                } else if let Some((s, e)) = ed.selection_override.take() {
+                                } else if !chrome_owns_keys && let Some((s, e)) = ed.selection_override.take() {
                                     let len = ed.buf.chars().count();
                                     let (s, e) = (s.min(len), e.min(len));
                                     sync_text_edit_cursor(ui.ctx(), fx_id, (s, e));
                                     ed.caret = e;
                                     ed.text_selection = (s < e).then_some((s, e));
-                                } else if let Some(te_st) = egui::TextEdit::load_state(ui.ctx(), fx_id)
+                                } else if !chrome_owns_keys
+                                    && (te.has_focus()
+                                        || te.clicked()
+                                        || te.dragged()
+                                        || te.changed()
+                                        || menu_open
+                                        || te.secondary_clicked())
+                                    && let Some(te_st) = egui::TextEdit::load_state(ui.ctx(), fx_id)
                                 {
                                     if let Some(r) = te_st.cursor.char_range() {
                                         ed.caret = r.primary.index;
@@ -4168,6 +4218,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                             r.primary.index.max(r.secondary.index),
                                         );
                                         ed.text_selection = (lo < hi).then_some((lo, hi));
+                                        if !te.changed()
+                                            && (ed.caret != prev_caret || ed.text_selection.is_some())
+                                        {
+                                            ed.typing_style = None;
+                                        }
                                     }
                                 }
                                 if ed.buf.starts_with('=')
@@ -4178,12 +4233,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     ui.ctx().request_discard("fx_paren_highlight");
                                 }
                                 ed.sync_help_dismissed();
-                                if ed.focus_requested || picked {
+                                if !chrome_owns_keys && (ed.focus_requested || picked) {
                                     ensure_editor_focus_locked(ui.ctx(), fx_id);
                                     ed.focus_requested = picked && tab_pressed_before_help;
                                 }
                                 // 锁定编辑栏输入框的 Tab/方向键/Esc 焦点，防止 egui 在 ↑↓ 选候选/选引用或 Tab 补全时夺走焦点！
-                                if !menu_open && (te.has_focus() || ui.ctx().memory(|m| m.has_focus(fx_id))) {
+                                if !menu_open && !chrome_owns_keys && (te.has_focus() || ui.ctx().memory(|m| m.has_focus(fx_id))) {
                                     ui.ctx().memory_mut(|m| {
                                         m.set_focus_lock_filter(fx_id, FORMULA_EDIT_LOCK_FILTER);
                                     });

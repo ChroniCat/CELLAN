@@ -212,7 +212,14 @@ pub enum ApprovalRule {
     WorkbookSheetWrites { sheet_identity: u64 },
     /// Allow create-only exports targeting an explicitly authorized output folder.
     SandboxExportDir { output_dir: PathBuf },
-    /// Allow a named declarative patch category (e.g. `"set_cells"`, `"style_range"`).
+    /// Current session only, scoped to the exact worksheet and kind of reversible edit.
+    SheetOperation {
+        doc_uid: u64,
+        sheet_identity: u64,
+        category: String,
+        risk: RiskLevel,
+    },
+    /// Legacy unscoped approvals are readable for old transcripts.
     PatchCategory { category: String },
     /// Opaque custom session rule key.
     Custom { key: String },
@@ -385,7 +392,11 @@ pub enum Op {
     /// transcript without duplicating the user message, applying updated
     /// `config` (e.g. toggling `native_tools`) and preserving accumulated
     /// `undo_ids` and `exported_files`.
-    RetryTurn { config: TurnConfig },
+    RetryTurn {
+        config: TurnConfig,
+        #[serde(default)]
+        refresh_reason: Option<String>,
+    },
     /// Inject a mid-turn steering message without cancelling in-flight work.
     Steer {
         text: String,
@@ -493,6 +504,10 @@ pub enum AgentItem {
     CompactionSummary {
         id: ItemId,
         summary_text: String,
+        /// Canonical provider output, kept atomically with the UI summary.
+        /// Older rollouts and deterministic summaries contain only plain text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_window: Option<Vec<JsonValue>>,
         compacted_items: usize,
         estimated_tokens_before: usize,
         estimated_tokens_after: usize,
@@ -609,6 +624,9 @@ pub enum TurnEndStatus {
 /// Sequenced event envelope emitted by `AgentSession` (`EQ` in Codex terminology).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
+    /// Process-local submission identity, never persisted or sent to the provider.
+    #[serde(skip)]
+    pub attempt: u64,
     pub seq: u64,
     pub turn_id: Option<TurnId>,
     pub timestamp_ms: u64,

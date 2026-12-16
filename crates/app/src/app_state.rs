@@ -22,6 +22,7 @@ use crate::comments_panel;
 use crate::csv_import::{self, CsvDlg};
 use crate::diagnostic_cache;
 use crate::doc_session::TabSlot;
+use crate::doc_tab_menu::DocTabMenuState;
 use crate::document_sign_ui;
 use crate::error_opts::ErrorCheckOptions;
 use crate::files::FileTree;
@@ -101,6 +102,14 @@ pub(crate) struct AppWorkspaceState {
     pub(crate) autosave_pace: crate::doc_io::save::AutosavePace,
     /// 顶部文档标签页双击内联重命名会话
     pub(crate) doc_tab_rename: Option<DocTabRenameState>,
+    /// 顶部文档标签页已固定集合（按稳定 `doc_uid` 绑定；固定标签固定在左侧且受批量关闭保护）
+    pub(crate) pinned_tabs: HashSet<u64>,
+    /// 最近关闭的本地已保存文档路径队列（最多 20 条，供「重新打开关闭的标签页 / Ctrl+Shift+T」使用）
+    pub(crate) recently_closed_tabs: VecDeque<PathBuf>,
+    /// 批量关闭标签页（关闭其他/左侧/右侧/全部）的逐一确认队列
+    pub(crate) batch_close_queue: VecDeque<u64>,
+    /// 顶部文档标签页 / 标签栏空白区右键菜单状态
+    pub(crate) doc_tab_menu: Option<DocTabMenuState>,
 }
 
 /// 非 AI 侧边栏唯一槽位标识（全应用仅允许「AI 助手」与最多 1 个此类侧边栏同时打开）。
@@ -1060,6 +1069,8 @@ impl ChromeState {
 /// 8a. 单元格格式对话框状态。
 pub(crate) struct FormatDialogState {
     pub(crate) fmt_dlg: bool,
+    /// 为 true 时，单元格格式对话框处于「格内/编辑栏所选文字字体」模式：仅展示并应用字体页签到当前编辑会话，不改整格样式。
+    pub(crate) rich_edit_mode: bool,
     pub(crate) fmt_merge_pending: Option<bool>,
     pub(crate) fmt_state: FmtState,
     pub(crate) fmt_orig: FmtState,
@@ -1351,6 +1362,7 @@ impl DialogsState {
         self.what_if.dtable_dlg = false;
 
         self.format.fmt_dlg = false;
+        self.format.rich_edit_mode = false;
         self.format.fmt_merge_pending = None;
 
         self.page_setup.page_setup_open = false;

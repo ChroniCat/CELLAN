@@ -487,6 +487,11 @@ impl SheetApp {
                     None => Some(src_r - sr1),
                 }
             };
+            let before_links = self.wb.capture_external_links();
+            let was_shared_links = self.only_shared_cell_edits();
+            let mut cross_book = (!policy.evaluates_formulas_to_values())
+                .then(|| self.cross_book_session_for_deferred(&range))
+                .flatten();
             let mut fill_cache = sheetcore::refs::FillFormulas::default();
             let unfiltered_contiguous = !dest_rows.filtered && vis_map.is_none();
             let src_has_formulas = !policy.evaluates_formulas_to_values() && src_sh.has_formulas();
@@ -526,7 +531,16 @@ impl SheetApp {
                         let mut cell = view.to_cell();
                         let row_shift = rr as i64 - k.row as i64;
                         let has_formula = if let Some(f) = cell.formula.as_deref() {
-                            let nf: std::sync::Arc<str> = if !f.contains('!') {
+                            let nf: std::sync::Arc<str> = if let Some(cb) = cross_book.as_mut() {
+                                cb.translate_and_rewrite(
+                                    f,
+                                    row_shift,
+                                    dc,
+                                    &target_sheet_name,
+                                    &mut fill_cache,
+                                )
+                                .into()
+                            } else if !f.contains('!') {
                                 fill_cache.translate(f, row_shift, dc).into()
                             } else {
                                 sheetcore::refs::translate(f, row_shift, dc, &target_sheet_name).into()
@@ -720,8 +734,14 @@ impl SheetApp {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
             if let Some(original) = room_original {
-                self.submit_room_paste(original, false, false);
+                let submitted = self.submit_room_paste(original, false, false);
+                if submitted && let Some(cb) = cross_book {
+                    self.commit_cross_book_links(cb, before_links, was_shared_links);
+                }
                 return;
+            }
+            if let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
             }
             let label = if policy.evaluates_formulas_to_values() { "粘贴数值" } else { "粘贴" };
             self.commit_cow_batch_tx(
@@ -796,6 +816,11 @@ impl SheetApp {
             dest_rows.clear(self.wb.sheet_mut(si), c, target_rect.3, &policy);
             let target_sheet_name = self.wb.sheet(si).name.clone();
             let mut style_map: HashMap<u16, u16> = HashMap::new();
+            let before_links = self.wb.capture_external_links();
+            let was_shared_links = self.only_shared_cell_edits();
+            let mut cross_book = (!policy.evaluates_formulas_to_values())
+                .then(|| self.cross_book_session_for_deferred(&range))
+                .flatten();
             let mut fill_cache = sheetcore::refs::FillFormulas::default();
             for (rel_r, rel_c, src_r, cell_opt, src_sid) in sparse_entries {
                 let rr = dest_rows.at(rel_r);
@@ -804,7 +829,16 @@ impl SheetApp {
                     if !policy.evaluates_formulas_to_values() {
                         let row_shift = rr as i64 - src_r as i64;
                         if let Some(f) = cell.formula.as_deref() {
-                            let nf: std::sync::Arc<str> = if !f.contains('!') {
+                            let nf: std::sync::Arc<str> = if let Some(cb) = cross_book.as_mut() {
+                                cb.translate_and_rewrite(
+                                    f,
+                                    row_shift,
+                                    dc,
+                                    &target_sheet_name,
+                                    &mut fill_cache,
+                                )
+                                .into()
+                            } else if !f.contains('!') {
                                 fill_cache.translate(f, row_shift, dc).into()
                             } else {
                                 sheetcore::refs::translate(f, row_shift, dc, &target_sheet_name).into()
@@ -844,6 +878,9 @@ impl SheetApp {
             }
             if carry_dv {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
+            }
+            if let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
             }
             let label = if policy.evaluates_formulas_to_values() { "粘贴数值" } else { "粘贴" };
             self.commit_cow_batch_tx(
@@ -1032,6 +1069,12 @@ impl SheetApp {
             }
         }
 
+        let before_links = self.wb.capture_external_links();
+        let was_shared_links = self.only_shared_cell_edits();
+        let mut cross_book = (!policy.evaluates_formulas_to_values() && movement.is_none())
+            .then(|| self.cross_book_session_for_deferred(&range))
+            .flatten();
+        let mut fill_cache = sheetcore::refs::FillFormulas::default();
         let target_sheet_name = self.wb.sheet(si).name.clone();
         let mut style_map: HashMap<u16, u16> = HashMap::new();
         for (rel_r, rel_c, src_r, cell_opt, src_sid) in sparse_entries {
@@ -1043,7 +1086,16 @@ impl SheetApp {
                     if let Some(f) = &cell.formula {
                         let nf = match &movement {
                             Some(m) => m.moved_formula(f),
-                            None => sheetcore::refs::translate(f, row_shift, dc, &target_sheet_name),
+                            None => match cross_book.as_mut() {
+                                Some(cb) => cb.translate_and_rewrite(
+                                    f,
+                                    row_shift,
+                                    dc,
+                                    &target_sheet_name,
+                                    &mut fill_cache,
+                                ),
+                                None => sheetcore::refs::translate(f, row_shift, dc, &target_sheet_name),
+                            },
                         };
                         cell.formula = Some(nf.into());
                     }
@@ -1106,7 +1158,10 @@ impl SheetApp {
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
         deferred_note_edit.links = cut_links;
         if let Some(original) = room_original {
-            self.submit_room_paste_to_cells(original, clip_cut, false, None, target_coord_set);
+            let submitted = self.submit_room_paste_to_cells(original, clip_cut, false, None, target_coord_set);
+            if submitted && let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             return;
         }
         let label = if cut_keys.is_some() {
@@ -1126,6 +1181,9 @@ impl SheetApp {
                 }
                 deltas.extend(changes);
             }
+        }
+        if !deltas.is_empty() && let Some(cb) = cross_book {
+            self.commit_cross_book_links(cb, before_links, was_shared_links);
         }
         let paste_delegated_eligible = self.tasks.saving.is_none()
             && self.is_delegated_or_live_remote_guest()
@@ -1550,6 +1608,10 @@ impl SheetApp {
             (sc.col, sc.row)
         });
 
+        let before_links = self.wb.capture_external_links();
+        let was_shared_links = self.only_shared_cell_edits();
+        let mut xmlss_links = (!policy.evaluates_formulas_to_values())
+            .then(|| self.cross_book_session_for_xmlss());
         for idx in order {
             let sc = &block.cells[idx];
             let r = dest_rows.at(sc.row);
@@ -1557,9 +1619,13 @@ impl SheetApp {
             let formula = if policy.evaluates_formulas_to_values() {
                 None
             } else {
-                sc.r1c1_formula
-                    .as_deref()
-                    .map(|f| sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c))
+                sc.r1c1_formula.as_deref().map(|f| {
+                    let a1 = sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c);
+                    match xmlss_links.as_mut() {
+                        Some(cb) => cb.normalize_xmlss_formula(&a1),
+                        None => a1,
+                    }
+                })
             };
             let mut had_date_fallback = false;
             let text = sc.text.trim();
@@ -1659,11 +1725,17 @@ impl SheetApp {
         }
 
         if let Some(original) = room_original {
-            self.submit_room_paste(original, false, false);
+            let submitted = self.submit_room_paste(original, false, false);
+            if submitted && let Some(cb) = xmlss_links {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             return true;
         }
         self.editor.last_paste = None;
         if let Some(before_sheet) = before_cow {
+            if let Some(cb) = xmlss_links {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             self.commit_cow_batch_tx(
                 label,
                 si,
@@ -1684,6 +1756,9 @@ impl SheetApp {
                 .map(|d| (d.sheet, d.row, d.col))
                 .collect();
             if !touched.is_empty() {
+                if let Some(cb) = xmlss_links {
+                    self.commit_cross_book_links(cb, before_links, was_shared_links);
+                }
                 self.fast_recalc_cells(&touched);
             }
             if self.net.is_some() || self.doc.collab.room_lost {

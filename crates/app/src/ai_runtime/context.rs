@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
@@ -162,7 +163,34 @@ fn hash_tool_definitions(tools: &[ToolDefinition]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Built together under a single registry read lock. Immutable for the lifetime
+/// of a request, including fallback attempts and context compaction.
+#[derive(Debug)]
+pub(super) struct ToolSnapshot {
+    pub(super) definitions: Arc<[ToolDefinition]>,
+    pub(super) tokens: usize,
+    hash: String,
+}
+
+impl ToolSnapshot {
+    pub(super) fn new(definitions: Arc<[ToolDefinition]>) -> Self {
+        Self {
+            tokens: ContextManager::estimate_tool_tokens(&definitions),
+            hash: hash_tool_definitions(&definitions),
+            definitions,
+        }
+    }
+}
+
+// Track actual item work in tests without coupling parallel test threads.
+#[cfg(test)]
+thread_local! {
+    static ITEM_VISITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 fn hash_agent_item(item: &AgentItem) -> String {
+    #[cfg(test)]
+    ITEM_VISITS.with(|v| v.set((v.get().0, v.get().1 + 1)));
     let mut hasher = Sha256::new();
     match serde_json::to_value(item) {
         Ok(val) => update_canonical_json(&val, &mut hasher, false),
@@ -217,8 +245,10 @@ pub struct PromptCacheCheck {
 pub struct PromptCacheGuard {
     system_prompt_sha256: String,
     tools_sha256: Option<String>,
-    last_prefix_len: usize,
-    last_prefix_sha256: String,
+    // The source may only append while its identity is unchanged. A replacement
+    // or fork must compare the entire prefix against the saved hashes again.
+    source: Option<Arc<()>>,
+    last_prefix_sha256: OnceLock<String>,
     last_item_hashes: Vec<String>,
     pending_compaction_reset: bool,
     telemetry: PromptCacheTelemetry,
@@ -230,8 +260,8 @@ impl PromptCacheGuard {
         Self {
             system_prompt_sha256: sha256_hex(system_prompt.as_bytes()),
             tools_sha256: None,
-            last_prefix_len: 0,
-            last_prefix_sha256: String::new(),
+            source: None,
+            last_prefix_sha256: OnceLock::new(),
             last_item_hashes: Vec::new(),
             pending_compaction_reset: false,
             telemetry: PromptCacheTelemetry::default(),
@@ -257,7 +287,10 @@ impl PromptCacheGuard {
 
     #[must_use]
     pub fn last_prefix_hash(&self) -> &str {
-        &self.last_prefix_sha256
+        if self.telemetry.rounds_checked == 0 {
+            return "";
+        }
+        self.last_prefix_sha256.get_or_init(|| hash_item_prefix(&self.last_item_hashes))
     }
 
     #[must_use]
@@ -297,7 +330,7 @@ impl PromptCacheGuard {
     /// Records the latest sent prefix and returns `true` when the previous
     /// static + transcript prefix remained byte-identical (KV cache hit eligible).
     pub fn verify_prefix(&mut self, system_prompt: &str, items: &[AgentItem]) -> bool {
-        self.verify_prefix_detailed(system_prompt, None, items)
+        self.verify_prefix_detailed(system_prompt, None, items, None)
             .cache_hit_eligible
     }
 
@@ -309,14 +342,35 @@ impl PromptCacheGuard {
         tools: &[ToolDefinition],
         items: &[AgentItem],
     ) -> PromptCacheCheck {
-        self.verify_prefix_detailed(system_prompt, Some(tools), items)
+        self.verify_prefix_detailed(system_prompt, Some(&hash_tool_definitions(tools)), items, None)
+    }
+
+    pub(super) fn with_snapshot(system_prompt: &str, tools: &ToolSnapshot) -> Self {
+        let mut guard = Self::new(system_prompt);
+        guard.tools_sha256 = Some(tools.hash.clone());
+        guard
+    }
+
+    pub(super) fn verify_transcript(
+        &mut self,
+        system_prompt: &str,
+        tools: &ToolSnapshot,
+        transcript: &SessionTranscript,
+    ) -> PromptCacheCheck {
+        self.verify_prefix_detailed(
+            system_prompt,
+            Some(&tools.hash),
+            transcript.items(),
+            Some(&transcript.source),
+        )
     }
 
     fn verify_prefix_detailed(
         &mut self,
         system_prompt: &str,
-        tools: Option<&[ToolDefinition]>,
+        tools_hash: Option<&str>,
         items: &[AgentItem],
+        source: Option<&Arc<()>>,
     ) -> PromptCacheCheck {
         self.telemetry.rounds_checked = self.telemetry.rounds_checked.saturating_add(1);
 
@@ -328,45 +382,37 @@ impl PromptCacheGuard {
             current_sys_hash == self.system_prompt_sha256
         };
 
-        let tools_prefix_intact = match tools {
-            Some(defs) => {
-                let current_tools_hash = hash_tool_definitions(defs);
-                match &self.tools_sha256 {
-                    Some(expected) => current_tools_hash == *expected,
-                    None => {
-                        self.tools_sha256 = Some(current_tools_hash);
-                        true
-                    }
-                }
+        let tools_prefix_intact = match (tools_hash, &self.tools_sha256) {
+            (Some(actual), Some(expected)) => actual == expected,
+            (Some(actual), None) => {
+                self.tools_sha256 = Some(actual.to_owned());
+                true
             }
-            None => true,
+            (None, _) => true,
         };
 
-        let current_item_hashes: Vec<String> = items.iter().map(hash_agent_item).collect();
-        let compaction_reset = self.pending_compaction_reset;
-        self.pending_compaction_reset = false;
-
-        let mut first_mismatch: Option<usize> = None;
-        let matched_prefix_items = if compaction_reset || self.last_item_hashes.is_empty() {
-            current_item_hashes.len()
+        let previous_len = self.last_item_hashes.len();
+        let reset = std::mem::take(&mut self.pending_compaction_reset) || previous_len == 0;
+        let append_only = !reset && previous_len <= items.len()
+            && self.source.as_ref().zip(source).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+        let matched_prefix_items = if append_only {
+            self.last_item_hashes.extend(items[previous_len..].iter().map(hash_agent_item));
+            previous_len
         } else {
-            let mut matched = 0usize;
-            for (idx, prev_hash) in self.last_item_hashes.iter().enumerate() {
-                if current_item_hashes.get(idx) == Some(prev_hash) {
-                    matched += 1;
-                } else {
-                    first_mismatch = Some(idx);
-                    break;
-                }
-            }
+            let current: Vec<_> = items.iter().map(hash_agent_item).collect();
+            let matched = if reset {
+                current.len()
+            } else {
+                self.last_item_hashes.iter().zip(&current).take_while(|(a, b)| a == b).count()
+            };
+            self.last_item_hashes = current;
             matched
         };
-
-        let transcript_prefix_intact = if compaction_reset || self.last_item_hashes.is_empty() {
-            true
-        } else {
-            current_item_hashes.len() >= self.last_item_hashes.len() && first_mismatch.is_none()
-        };
+        if !append_only || previous_len != items.len() {
+            self.last_prefix_sha256.take();
+        }
+        self.source = source.cloned();
+        let transcript_prefix_intact = reset || matched_prefix_items == previous_len;
 
         let mut warnings = Vec::new();
         if !static_prefix_intact {
@@ -382,17 +428,18 @@ impl PromptCacheGuard {
             warnings.push("检测到静态工具定义前缀发生变化，已破坏 Prompt Cache 命中".to_owned());
         }
         if !transcript_prefix_intact {
-            if let Some(idx) = first_mismatch {
+            if matched_prefix_items < items.len() {
+                let idx = matched_prefix_items;
                 warnings.push(format!(
                     "检测到历史转录前缀在第 {idx} 项发生非单调改动（上次 {} 项，本次 {} 项），已破坏 Prompt Cache 命中",
-                    self.last_item_hashes.len(),
-                    current_item_hashes.len()
+                    previous_len,
+                    items.len()
                 ));
             } else {
                 warnings.push(format!(
                     "检测到历史转录未经压缩即缩短（上次 {} 项，本次 {} 项），已破坏 Prompt Cache 命中",
-                    self.last_item_hashes.len(),
-                    current_item_hashes.len()
+                    previous_len,
+                    items.len()
                 ));
             }
         }
@@ -404,12 +451,6 @@ impl PromptCacheGuard {
         } else {
             self.telemetry.prefix_breaks = self.telemetry.prefix_breaks.saturating_add(1);
         }
-
-        // Update transcript baseline for subsequent rounds (never overwrite frozen
-        // `system_prompt_sha256` or `tools_sha256`, so static violations remain visible).
-        self.last_prefix_len = current_item_hashes.len();
-        self.last_prefix_sha256 = hash_item_prefix(&current_item_hashes);
-        self.last_item_hashes = current_item_hashes;
 
         let warning = (!warnings.is_empty()).then(|| warnings.join("；"));
         PromptCacheCheck {
@@ -432,18 +473,32 @@ impl PromptCacheGuard {
 ///
 /// Intentionally named `SessionTranscript` (with [`Self::append`]) so callers
 /// never collide with CELLAN's M6 `history.push*` undo-stack lexical guard.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct SessionTranscript {
-    items: Vec<AgentItem>,
+    items: Arc<Vec<AgentItem>>,
     next_item_id: ItemId,
+    tokens: usize,
+    source: Arc<()>,
+}
+
+impl Clone for SessionTranscript {
+    fn clone(&self) -> Self {
+        Self {
+            items: Arc::clone(&self.items),
+            next_item_id: self.next_item_id,
+            tokens: self.tokens,
+            // Clones can grow different tails after the same prefix.
+            source: Arc::new(()),
+        }
+    }
 }
 
 impl SessionTranscript {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            items: Vec::new(),
             next_item_id: 1,
+            ..Self::default()
         }
     }
 
@@ -451,11 +506,9 @@ impl SessionTranscript {
     /// `next_item_id` past every existing item ID.
     #[must_use]
     pub fn from_items(items: Vec<AgentItem>) -> Self {
-        let max_id = items.iter().map(AgentItem::item_id).max().unwrap_or(0);
-        Self {
-            items,
-            next_item_id: max_id.saturating_add(1).max(1),
-        }
+        let mut transcript = Self::new();
+        transcript.replace_items(items);
+        transcript
     }
 
     pub fn allocate_item_id(&mut self) -> ItemId {
@@ -472,7 +525,18 @@ impl SessionTranscript {
         if self.next_item_id < floor {
             self.next_item_id = floor;
         }
-        self.items.push(item);
+        self.tokens = self.tokens.saturating_add(ContextManager::estimate_item_tokens(&item));
+        Arc::make_mut(&mut self.items).push(item);
+    }
+
+    pub(super) fn shared_items(&self) -> Arc<Vec<AgentItem>> {
+        Arc::clone(&self.items)
+    }
+
+    pub(super) fn estimated_tokens(&self, system_prompt: &str, tool_tokens: usize) -> usize {
+        ContextManager::estimate_text_tokens(system_prompt)
+            .saturating_add(tool_tokens)
+            .saturating_add(self.tokens)
     }
 
     #[must_use]
@@ -491,12 +555,19 @@ impl SessionTranscript {
     }
 
     pub fn replace_items(&mut self, items: Vec<AgentItem>) {
+        let tokens = ContextManager::estimate_items(&items);
+        self.replace_with_budget(items, tokens);
+    }
+
+    fn replace_with_budget(&mut self, items: Vec<AgentItem>, tokens: usize) {
         let max_id = items.iter().map(AgentItem::item_id).max().unwrap_or(0);
         let floor = max_id.saturating_add(1).max(1);
         if self.next_item_id < floor {
             self.next_item_id = floor;
         }
-        self.items = items;
+        self.tokens = tokens;
+        self.items = Arc::new(items);
+        self.source = Arc::new(());
     }
 
     /// Returns the most recent primary (non-steered) user goal, falling back to
@@ -528,7 +599,7 @@ impl SessionTranscript {
     #[must_use]
     pub fn collected_exported_files(&self) -> Vec<ExportedFileRecord> {
         let mut exported = Vec::new();
-        for item in &self.items {
+        for item in self.items.iter() {
             if let AgentItem::ToolOutput { exported_files, .. } = item {
                 exported.extend(exported_files.iter().cloned());
             }
@@ -798,7 +869,7 @@ impl TurnLoopGuard {
 pub struct CompactionOptions<'a> {
     pub config: &'a ModelProviderConfig,
     pub system_prompt: &'a str,
-    pub tools: &'a [ToolDefinition],
+    pub tool_tokens: usize,
     pub previous_response_id: Option<&'a str>,
     pub custom_instructions: Option<&'a str>,
     pub force: bool,
@@ -867,6 +938,8 @@ impl ContextManager {
     /// Estimates token weight of a single [`AgentItem`] including structural overhead.
     #[must_use]
     pub fn estimate_item_tokens(item: &AgentItem) -> usize {
+        #[cfg(test)]
+        ITEM_VISITS.with(|v| v.set((v.get().0 + 1, v.get().1)));
         const ITEM_OVERHEAD: usize = 10;
         let body = match item {
             AgentItem::UserMessage {
@@ -926,8 +999,10 @@ impl ContextManager {
                 }
                 t
             }
-            AgentItem::CompactionSummary { summary_text, .. } => {
-                Self::estimate_text_tokens(summary_text)
+            AgentItem::CompactionSummary { summary_text, response_window, .. } => {
+                let summary = Self::estimate_text_tokens(summary_text);
+                response_window.as_ref().and_then(|window| serde_json::to_string(window).ok())
+                    .map_or(summary, |text| summary.max(Self::estimate_text_tokens(&text)))
             }
         };
         body.saturating_add(ITEM_OVERHEAD)
@@ -947,7 +1022,13 @@ impl ContextManager {
         tools: &[ToolDefinition],
         items: &[AgentItem],
     ) -> usize {
-        let mut total = Self::estimate_text_tokens(system_prompt);
+        Self::estimate_text_tokens(system_prompt)
+            .saturating_add(Self::estimate_tool_tokens(tools))
+            .saturating_add(Self::estimate_items(items))
+    }
+
+    fn estimate_tool_tokens(tools: &[ToolDefinition]) -> usize {
+        let mut total = 0usize;
         for def in tools {
             total = total
                 .saturating_add(Self::estimate_text_tokens(&def.name))
@@ -958,10 +1039,11 @@ impl ContextManager {
                 )
                 .saturating_add(8);
         }
-        for item in items {
-            total = total.saturating_add(Self::estimate_item_tokens(item));
-        }
         total
+    }
+
+    fn estimate_items(items: &[AgentItem]) -> usize {
+        items.iter().map(Self::estimate_item_tokens).fold(0, usize::saturating_add)
     }
 
     #[must_use]
@@ -1186,8 +1268,7 @@ impl ContextManager {
         cancel: &CancelToken,
     ) -> Result<Option<CompactionOutcome>, String> {
         cancel.check()?;
-        let tokens_before =
-            self.estimate_tokens_with_tools(opts.system_prompt, opts.tools, transcript.items());
+        let tokens_before = transcript.estimated_tokens(opts.system_prompt, opts.tool_tokens);
         if !opts.force && tokens_before < self.compaction_threshold() {
             return Ok(None);
         }
@@ -1198,8 +1279,8 @@ impl ContextManager {
             return Ok(None);
         }
 
-        let older = transcript.items()[..split_idx].to_vec();
-        let recent = transcript.items()[split_idx..].to_vec();
+        let previous = transcript.shared_items();
+        let (older, recent) = previous.split_at(split_idx);
         let compacted_count = older.len();
 
         let semantic_instructions = build_semantic_compaction_instructions(opts.custom_instructions);
@@ -1210,7 +1291,7 @@ impl ContextManager {
             let compact_req = CompactionRequest {
                 config: opts.config.clone(),
                 system_prompt: opts.system_prompt.to_owned(),
-                items: older.clone(),
+                items: older.to_vec(),
                 previous_response_id: opts.previous_response_id.map(str::to_owned),
                 custom_instructions: Some(semantic_instructions.clone()),
             };
@@ -1231,7 +1312,7 @@ impl ContextManager {
                 if let Ok(Some(resp)) = run_local_llm_compaction(
                     provider,
                     opts.config,
-                    &older,
+                    older,
                     &semantic_instructions,
                     cancel,
                 ) {
@@ -1244,12 +1325,11 @@ impl ContextManager {
         // Tier 3: Deterministic structured fold fallback.
         let response = selected.unwrap_or_else(|| CompactionResponse {
             mode: CompactionMode::DeterministicFallback,
-            summary_text: build_deterministic_summary(&older),
+            summary_text: build_deterministic_summary(older),
             replacement_items: None,
             usage: TokenUsage::default(),
         });
 
-        let summary_id = transcript.allocate_item_id();
         let mut new_items = Vec::new();
         let mut mode = response.mode;
 
@@ -1262,12 +1342,13 @@ impl ContextManager {
                     .any(|it| matches!(it, AgentItem::CompactionSummary { .. }));
                 if !has_summary_item {
                     let preview = if response.summary_text.trim().is_empty() {
-                        build_deterministic_summary(&older)
+                        build_deterministic_summary(older)
                     } else {
                         response.summary_text.clone()
                     };
                     new_items.push(AgentItem::CompactionSummary {
-                        id: summary_id,
+                        id: transcript.allocate_item_id(),
+                        response_window: None,
                         summary_text: preview,
                         compacted_items: compacted_count,
                         estimated_tokens_before: tokens_before,
@@ -1275,16 +1356,37 @@ impl ContextManager {
                         mode,
                     });
                 }
+                // IDs returned by a provider are local to that response. Reusing
+                // them can alias a retained timeline item or another compaction.
+                for item in &mut repl {
+                    let id = match item {
+                        AgentItem::UserMessage { id, .. }
+                        | AgentItem::EnvironmentContext { id, .. }
+                        | AgentItem::Reasoning { id, .. }
+                        | AgentItem::AssistantMessage { id, .. }
+                        | AgentItem::ToolCall { id, .. }
+                        | AgentItem::ToolOutput { id, .. } => id,
+                        AgentItem::CompactionSummary {
+                            id, compacted_items, estimated_tokens_before, ..
+                        } => {
+                            *compacted_items = compacted_count;
+                            *estimated_tokens_before = tokens_before;
+                            id
+                        }
+                    };
+                    *id = transcript.allocate_item_id();
+                }
                 new_items.append(&mut repl);
             } else {
                 let fallback_text = if response.summary_text.trim().is_empty() {
                     mode = CompactionMode::DeterministicFallback;
-                    build_deterministic_summary(&older)
+                    build_deterministic_summary(older)
                 } else {
                     response.summary_text.clone()
                 };
                 new_items.push(AgentItem::CompactionSummary {
-                    id: summary_id,
+                    id: transcript.allocate_item_id(),
+                    response_window: None,
                     summary_text: fallback_text,
                     compacted_items: compacted_count,
                     estimated_tokens_before: tokens_before,
@@ -1295,12 +1397,13 @@ impl ContextManager {
         } else {
             let summary_text = if response.summary_text.trim().is_empty() {
                 mode = CompactionMode::DeterministicFallback;
-                build_deterministic_summary(&older)
+                build_deterministic_summary(older)
             } else {
                 response.summary_text.clone()
             };
             new_items.push(AgentItem::CompactionSummary {
-                id: summary_id,
+                id: transcript.allocate_item_id(),
+                response_window: None,
                 summary_text,
                 compacted_items: compacted_count,
                 estimated_tokens_before: tokens_before,
@@ -1309,10 +1412,12 @@ impl ContextManager {
             });
         }
 
-        new_items.extend(recent);
-
-        let tokens_after =
-            self.estimate_tokens_with_tools(opts.system_prompt, opts.tools, &new_items);
+        new_items.extend_from_slice(recent);
+        // The stamped token counts are local metadata, excluded from estimates.
+        let item_tokens = Self::estimate_items(&new_items);
+        let tokens_after = Self::estimate_text_tokens(opts.system_prompt)
+            .saturating_add(opts.tool_tokens)
+            .saturating_add(item_tokens);
 
         // Stamp final `estimated_tokens_after` on the leading CompactionSummary item.
         let mut emitted_summary_item = None;
@@ -1329,7 +1434,8 @@ impl ContextManager {
         }
 
         let summary_item = emitted_summary_item.unwrap_or_else(|| AgentItem::CompactionSummary {
-            id: summary_id,
+            id: transcript.allocate_item_id(),
+            response_window: None,
             summary_text: response.summary_text.clone(),
             compacted_items: compacted_count,
             estimated_tokens_before: tokens_before,
@@ -1337,7 +1443,7 @@ impl ContextManager {
             mode,
         });
 
-        transcript.replace_items(new_items);
+        transcript.replace_with_budget(new_items, item_tokens);
 
         Ok(Some(CompactionOutcome {
             mode,
@@ -1365,7 +1471,7 @@ impl ContextManager {
             CompactionOptions {
                 config: &default_cfg,
                 system_prompt,
-                tools: &[],
+                tool_tokens: 0,
                 previous_response_id: None,
                 custom_instructions: None,
                 force: true,
@@ -1557,8 +1663,8 @@ fn run_local_llm_compaction(
             text: user_prompt,
             attachments: Vec::new(),
             steered: false,
-        }],
-        tools: Vec::new(),
+        }].into(),
+        tools: Arc::default(),
         parallel_tool_calls: false,
         previous_response_id: None,
         prompt_cache_key: None,
@@ -1584,6 +1690,7 @@ fn run_local_llm_compaction(
         }
         ProviderEvent::ResponseStarted { .. }
         | ProviderEvent::ReasoningDelta(_)
+        | ProviderEvent::ResponseMessages(_)
         | ProviderEvent::ToolCallDelta { .. } => {}
     });
 
@@ -1998,6 +2105,228 @@ mod tests {
         tr
     }
 
+    #[cfg(windows)]
+    fn test_process_peak_working_set_bytes() -> Option<usize> {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut info = PROCESS_MEMORY_COUNTERS { cb: size, ..Default::default() };
+        // SAFETY: the current-process pseudo-handle is valid for this call.
+        // The writable counters buffer is sized from its exact Windows ABI type.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut info, size) };
+        (ok != 0).then_some(info.PeakWorkingSetSize)
+    }
+
+    #[test]
+    fn incremental_context_reuses_immutable_prefix_and_invalidates_replacements() {
+        use crate::ai_runtime::provider::build_responses_request_body;
+        let _env = crate::test_env::TestEnv::new("ai_cache_incremental");
+        let mgr = ContextManager::default();
+        let tools = ToolSnapshot::new(sample_tools().into());
+        let mut fast = PromptCacheGuard::with_snapshot("SYS", &tools);
+        let mut full = PromptCacheGuard::with_tools("SYS", &tools.definitions);
+        let mut tr = SessionTranscript::new();
+        let mut incremental = (0, 0);
+        let mut rescanned = (0, 0);
+        let mut prep = std::time::Duration::ZERO;
+        let mut wire = std::time::Duration::ZERO;
+        let mut total_bytes = 0;
+        for round in 1..=64 {
+            let call = AgentItem::ToolCall {
+                id: (round * 2 - 1) as u64,
+                call_id: format!("read_{round}"),
+                name: "inspect_sheet".to_owned(),
+                arguments: serde_json::json!({"sheet": "Sheet1"}),
+                source: ToolSource::Native,
+            };
+            let output = AgentItem::ToolOutput {
+                id: (round * 2) as u64,
+                call_id: format!("read_{round}"),
+                tool_name: "inspect_sheet".to_owned(),
+                ok: true,
+                output: serde_json::json!({"rows": 128, "data": "table-123".repeat(128)}),
+                summary: format!("read {round}"),
+                is_denied: false,
+                duration_ms: 0,
+                undo_ids: Vec::new(),
+                exported_files: Vec::new(),
+            };
+            ITEM_VISITS.set((0, 0));
+            let start = std::time::Instant::now();
+            tr.append(call);
+            tr.append(output);
+            let budget = tr.estimated_tokens("SYS", tools.tokens);
+            let check = fast.verify_transcript("SYS", &tools, &tr);
+            let req = ProviderRequest {
+                config: ModelProviderConfig::default(),
+                wire_api: WireApi::Responses,
+                system_prompt: "SYS".to_owned(),
+                items: tr.shared_items(),
+                tools: Arc::clone(&tools.definitions),
+                parallel_tool_calls: true,
+                previous_response_id: None,
+                prompt_cache_key: None,
+            };
+            prep += start.elapsed();
+            let (tokens, hashes) = ITEM_VISITS.replace((0, 0));
+            incremental.0 += tokens;
+            incremental.1 += hashes;
+
+            let start = std::time::Instant::now();
+            let body = build_responses_request_body(&req).to_string();
+            wire += start.elapsed();
+            total_bytes += body.len();
+            let copied = ProviderRequest {
+                items: Arc::new(tr.items().to_vec()),
+                tools: sample_tools().into(),
+                ..req.clone()
+            };
+            assert!(Arc::ptr_eq(&req.items, &tr.shared_items()));
+            assert!(Arc::ptr_eq(&req.tools, &tools.definitions));
+            assert_eq!(body, build_responses_request_body(&copied).to_string());
+            assert_eq!(budget, mgr.estimate_tokens_with_tools("SYS", &tools.definitions, tr.items()));
+            assert_eq!(check, full.verify_prefix_with_tools("SYS", &tools.definitions, tr.items()));
+            assert_eq!(fast.last_prefix_hash(), full.last_prefix_hash());
+            let (tokens, hashes) = ITEM_VISITS.get();
+            rescanned.0 += tokens;
+            rescanned.1 += hashes;
+
+            // Only deterministic work is gated. Timing and test-process peak
+            // (including the reference path) are observations for isolated runs.
+            if matches!(round, 1 | 16 | 64) {
+                assert_eq!(incremental, (round * 2, round * 2));
+                assert_eq!(rescanned, (round * (round + 1), round * (round + 1)));
+                #[cfg(windows)]
+                let peak = test_process_peak_working_set_bytes();
+                #[cfg(not(windows))]
+                let peak: Option<usize> = None;
+                eprintln!(
+                    "rounds={round} incremental={incremental:?} full={rescanned:?} prep={prep:?} wire={wire:?} total_bytes={total_bytes} process_peak_bytes={peak:?}"
+                );
+            }
+        }
+
+        // A retained request stays immutable. Two forks can append different
+        // data at the same index, which must force an actual prefix comparison.
+        let old = tr.shared_items();
+        let mut fork = tr.clone();
+        for (t, text) in [(&mut tr, "first"), (&mut fork, "other")] {
+            let id = t.allocate_item_id();
+            t.append(AgentItem::UserMessage {
+                id, text: text.to_owned(), attachments: Vec::new(), steered: false,
+            });
+        }
+        assert_eq!(old.len(), 128);
+        assert!(fast.verify_transcript("SYS", &tools, &tr).cache_hit_eligible);
+        let fork_check = fast.verify_transcript("SYS", &tools, &fork);
+        assert!(!fork_check.transcript_prefix_intact);
+        assert_eq!(fork_check.matched_prefix_items, 128);
+        let mut restored = SessionTranscript::from_items(tr.items().to_vec());
+        assert!(!fast.verify_transcript("SYS", &tools, &restored).transcript_prefix_intact);
+        restored.replace_items(old.to_vec());
+        assert!(!fast.verify_transcript("SYS", &tools, &restored).transcript_prefix_intact);
+        assert_eq!(restored.estimated_tokens("SYS", tools.tokens),
+            mgr.estimate_tokens_with_tools("SYS", &tools.definitions, &old));
+        assert!(!fast.verify_transcript("changed", &tools, &restored).static_prefix_intact);
+    }
+
+    #[test]
+    fn compacted_window_preserves_recent_ids_and_rebuilds_budget() {
+        let _env = crate::test_env::TestEnv::new("ai_cache_compact");
+        let mgr = ContextManager { keep_recent_items: 4, ..ContextManager::default() };
+        let cfg = ModelProviderConfig { wire_api: WireApi::Responses, ..Default::default() };
+        let tools = ToolSnapshot::new(sample_tools().into());
+        let mut tr = sample_transcript_with_pairs();
+        let prior = tr.shared_items();
+        let mut guard = PromptCacheGuard::with_snapshot("SYS", &tools);
+        assert!(guard.verify_transcript("SYS", &tools, &tr).cache_hit_eligible);
+        let prior_max = prior.last().unwrap().item_id();
+        let window = vec![serde_json::json!({
+            "type": "compaction", "encrypted_content": "z".repeat(1024)
+        })];
+        let provider = MockCompactionProvider {
+            remote_response: Some(Ok(CompactionResponse {
+                mode: CompactionMode::RemoteResponses,
+                summary_text: "summary".to_owned(),
+                replacement_items: Some(vec![AgentItem::CompactionSummary {
+                    id: prior_max,
+                    summary_text: "summary".to_owned(),
+                    response_window: Some(window.clone()),
+                    compacted_items: 0,
+                    estimated_tokens_before: 0,
+                    estimated_tokens_after: 0,
+                    mode: CompactionMode::RemoteResponses,
+                }]),
+                usage: TokenUsage::default(),
+            })),
+            stream_summary: None,
+            compact_calls: AtomicUsize::new(0),
+            stream_calls: AtomicUsize::new(0),
+        };
+        let outcome = mgr.maybe_compact(&mut tr, &provider, CompactionOptions {
+            config: &cfg,
+            system_prompt: "SYS",
+            tool_tokens: tools.tokens,
+            previous_response_id: None,
+            custom_instructions: None,
+            force: true,
+            keep_recent_override: None,
+            deterministic_only: false,
+        }, &CancelToken::new()).unwrap().unwrap();
+        assert_eq!(outcome.compacted_items, prior.len() - 4);
+        assert_eq!(&tr.items()[1..], &prior[outcome.compacted_items..]);
+        assert_eq!(tr.items()[0], outcome.summary_item);
+        let AgentItem::CompactionSummary {
+            id, response_window, compacted_items, estimated_tokens_before, estimated_tokens_after, ..
+        } = &outcome.summary_item else { panic!("expected remote summary") };
+        assert!(*id > prior_max);
+        assert_eq!(response_window.as_ref(), Some(&window));
+        assert_eq!(*compacted_items, outcome.compacted_items);
+        assert_eq!(*estimated_tokens_before, outcome.tokens_before);
+        assert_eq!(*estimated_tokens_after, outcome.tokens_after);
+        assert!(ContextManager::estimate_item_tokens(&outcome.summary_item) > 200);
+        assert_eq!(outcome.tokens_after, tr.estimated_tokens("SYS", tools.tokens));
+        assert_eq!(outcome.tokens_after, mgr.estimate_tokens_with_tools("SYS", &tools.definitions, tr.items()));
+        guard.note_compaction();
+        assert!(guard.verify_transcript("SYS", &tools, &tr).cache_hit_eligible);
+        assert_eq!(guard.last_prefix_hash(), hash_item_prefix(
+            &tr.items().iter().map(hash_agent_item).collect::<Vec<_>>()));
+        assert!(tr.validate_tool_pairing().is_ok());
+    }
+
+    #[test]
+    fn tool_snapshots_are_reused_until_registry_changes() {
+        use crate::ai_runtime::skills::SkillRegistry;
+        use crate::ai_runtime::tools::{register_builtin_tools, ToolRouter};
+        let _env = crate::test_env::TestEnv::new("ai_cache_tools");
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let first = router.snapshot();
+        assert!(Arc::ptr_eq(&first, &router.snapshot()));
+        assert!(first.definitions.windows(2).all(|p| p[0].name < p[1].name));
+        let tr = sample_transcript_with_pairs();
+        let mut guard = PromptCacheGuard::with_snapshot("SYS", &first);
+        assert!(guard.verify_transcript("SYS", &first, &tr).cache_hit_eligible);
+        let tool = router.get("inspect_sheet").unwrap();
+        router.register(Arc::clone(&tool));
+        let second = router.snapshot();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first.definitions, second.definitions);
+        assert!(router.unregister("inspect_sheet"));
+        let reduced = router.snapshot();
+        assert_eq!(reduced.definitions.len() + 1, first.definitions.len());
+        assert!(reduced.tokens < first.tokens);
+        assert!(!guard.verify_transcript("SYS", &reduced, &tr).tools_prefix_intact);
+        assert!(Arc::ptr_eq(&reduced, &router.snapshot()));
+        router.register(tool);
+        let restored = router.snapshot();
+        assert_eq!(restored.tokens, first.tokens);
+        assert_eq!(restored.definitions, first.definitions);
+        assert!(guard.verify_transcript("SYS", &restored, &tr).cache_hit_eligible);
+    }
+
     #[test]
     fn prompt_cache_guard_enforces_static_prefix_and_monotonic_tail() {
         let tools = sample_tools();
@@ -2104,7 +2433,7 @@ mod tests {
                 CompactionOptions {
                     config: &cfg,
                     system_prompt: "static",
-                    tools: &[],
+                    tool_tokens: 0,
                     previous_response_id: Some("resp-1"),
                     custom_instructions: None,
                     force: false,
@@ -2139,7 +2468,7 @@ mod tests {
                 CompactionOptions {
                     config: &cfg,
                     system_prompt: "static",
-                    tools: &[],
+                    tool_tokens: 0,
                     previous_response_id: None,
                     custom_instructions: Some("保留发票号"),
                     force: false,
@@ -2169,7 +2498,7 @@ mod tests {
                 CompactionOptions {
                     config: &cfg,
                     system_prompt: "static",
-                    tools: &[],
+                    tool_tokens: 0,
                     previous_response_id: None,
                     custom_instructions: None,
                     force: false,

@@ -3870,4 +3870,63 @@ mod tests {
         assert!(empty_link.refreshed);
         assert!(empty_link.cache.is_empty());
     }
+
+    #[test]
+    fn cross_workbook_vlookup_external_links_sync_evaluate_and_roundtrip() {
+        let mut src = Workbook::new_blank();
+        src.sheets[0].name = "明细".into();
+        src.sheets[0].set(10, 7, crate::model::Cell { value: Value::Text("苹果".into()), formula: None });
+        src.sheets[0].set(10, 8, crate::model::Cell { value: Value::Number(88.0), formula: None });
+        let mut prices = crate::model::Sheet::new("价格表");
+        prices.set(0, 0, crate::model::Cell { value: Value::Text("品名".into()), formula: None });
+        prices.set(0, 1, crate::model::Cell { value: Value::Text("单价".into()), formula: None });
+        prices.set(1, 0, crate::model::Cell { value: Value::Text("苹果".into()), formula: None });
+        prices.set(1, 1, crate::model::Cell { value: Value::Number(12.5), formula: None });
+        let mut spaced = crate::model::Sheet::new("价格 表");
+        spaced.set(1, 0, crate::model::Cell { value: Value::Text("苹果".into()), formula: None });
+        spaced.set(1, 1, crate::model::Cell { value: Value::Number(19.0), formula: None });
+        src.sheets.push(prices);
+        src.sheets.push(spaced);
+
+        let mut dst = Workbook::new_blank();
+        dst.links.push(ExternalBook {
+            index: 1,
+            target: "2026 报价单.xlsx".into(),
+            sheets: src.sheets.iter().map(|s| s.name.clone()).collect(),
+            ..Default::default()
+        });
+        dst.sheets[0].set(1, 0, crate::model::Cell { value: Value::Text("苹果".into()), formula: None });
+        dst.sheets[0].set(1, 1, crate::model::Cell {
+            value: Value::Empty,
+            formula: Some("=VLOOKUP(A2,'[1]价格表'!$A$1:$B$100,2,0)".into()),
+        });
+        dst.sheets[0].set(1, 2, crate::model::Cell {
+            value: Value::Empty,
+            formula: Some("=VLOOKUP(A2,'[1]价格表'!A:B,2,0)".into()),
+        });
+        dst.sheets[0].set(1, 3, crate::model::Cell {
+            value: Value::Empty,
+            formula: Some("=VLOOKUP(A2,'[1]价格 表'!$A$1:$B$100,2,0)".into()),
+        });
+        dst.sheets[0].set(1, 4, crate::model::Cell {
+            value: Value::Empty,
+            formula: Some("=VLOOKUP(A2,'[1]明细'!$H$1:$I$100,2,0)".into()),
+        });
+
+        let filters = build_book_filters(&dst);
+        assert_eq!(filters.len(), 1);
+        assert!(filters[0].any_ref);
+        let mut sync_state = None;
+        assert!(sync_open_link(&mut dst.links[0], &src, &filters[0], &mut sync_state));
+        crate::formula::recalc_all(&mut dst);
+
+        assert_eq!(dst.sheets[0].value(1, 1), Value::Number(12.5));
+        assert_eq!(dst.sheets[0].value(1, 2), Value::Number(12.5));
+        assert_eq!(dst.sheets[0].value(1, 3), Value::Number(19.0));
+        assert_eq!(dst.sheets[0].value(1, 4), Value::Number(88.0));
+
+        let shown = display_formula(&dst, "=VLOOKUP(A2,'[1]价格表'!$A$1:$B$100,2,0)");
+        assert_eq!(shown, "=VLOOKUP(A2,'[2026 报价单.xlsx]价格表'!$A$1:$B$100,2,0)");
+        assert_eq!(raw_formula(&dst, &shown), "=VLOOKUP(A2,'[1]价格表'!$A$1:$B$100,2,0)");
+    }
 }

@@ -177,9 +177,10 @@ impl SheetApp {
             self.ensure_recent_fns();
             let gid = egui::Id::new("grid_edit");
             let ime_active = self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx));
-            // 公式补全和方向键提交早于 TextEdit；菜单打开时先把按键留给菜单。
+            // 公式补全和方向键提交早于 TextEdit；菜单或功能区字体下拉/格式弹窗打开时先把按键留给它们。
             let menu_was_open = ui_kit::text_edit_context_menu_open(ctx, gid);
-            let editor_keys = !ime_active && !menu_was_open;
+            let chrome_owns_keys = self.inline_chrome_owns_keyboard(ctx) || self.chrome.dialog_modal;
+            let editor_keys = !ime_active && !menu_was_open && !chrome_owns_keys;
             let (alt_enter, shift, ctrl, f2_pressed) = ctx.input(|i| (
                 editor_keys && i.modifiers.alt && i.key_pressed(Key::Enter),
                 i.modifiers.shift, i.modifiers.command, editor_keys && i.key_pressed(Key::F2),
@@ -303,7 +304,9 @@ impl SheetApp {
                 return true;
             }
             // 在 TextEdit 绘制前始终先同步光标/选区/焦点覆盖（修复点击补全、F4、点选引用后下一帧首键位置错乱或丢焦）
-            if let Some(ed) = self.editing.as_mut() {
+            if !chrome_owns_keys
+                && let Some(ed) = self.editing.as_mut()
+            {
                 if let Some((s, e)) = ed.selection_override.take() {
                     let len = ed.buf.chars().count();
                     let (s, e) = (s.min(len), e.min(len));
@@ -383,17 +386,28 @@ impl SheetApp {
                 .unwrap_or(self.sel);
             let editor_doc_uid = self.doc_uid;
             let editor_scroll = self.doc.view.scroll;
-            let (cell_halign, cell_valign, cell_is_num, cell_is_bool) = {
+            let (cell_st, cell_halign, cell_valign, cell_is_num, cell_is_bool) = {
                 let sh_ref = self.wb.sheet(ac_sheet_idx);
-                let cst = self.wb.styles.get(sh_ref.style_of(editor_cell.0, editor_cell.1));
+                let cst = self.wb.styles.get(sh_ref.style_of(editor_cell.0, editor_cell.1)).clone();
                 let val = sh_ref.get(editor_cell.0, editor_cell.1);
                 let is_num = val.as_deref().is_some_and(|c| matches!(c.value, Value::Number(_)));
                 let is_bool = val.as_deref().is_some_and(|c| matches!(c.value, Value::Bool(_)));
-                (cst.halign, cst.valign, is_num, is_bool)
+                let ha = cst.halign;
+                let va = cst.valign;
+                (cst, ha, va, is_num, is_bool)
             };
+            let edit_font_scale = self.interaction.paint_scale * self.doc.view.zoom;
             let mut rendered_editor_rect = rect;
             let pal = self.effective_grid_palette();
             let canvas_pal = pal.canvas_ui_palette();
+            let editor_normal_color = super::resolve_cell_text_color(
+                cell_st.color,
+                false,
+                cell_st.color != [0, 0, 0],
+                false,
+                Some(pal.grid_bg),
+                pal,
+            );
             if let Some(ed) = self.editing.as_mut() {
                 // 精致的 Excel/WPS 浮层细胞格：柔和阴影 + 主题网格底 + 0px 锐角 2px 主题内描边
                 let shadow = ui_kit::card_shadow(canvas_pal, 6, 2);
@@ -455,8 +469,9 @@ impl SheetApp {
                     .min(ed.buf.chars().count());
                 let layouter_font = edit_font.clone();
                 let ed_cache_galley = std::rc::Rc::clone(&ed.cached_galley);
-                let normal_color = pal.default_cell_text;
+                let normal_color = editor_normal_color;
                 let color_key = normal_color.to_array();
+                let prev_caret = ed.caret;
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
                     let f_bits = layouter_font.size.to_bits();
                     let w_bits = wrap_width.to_bits();
@@ -471,12 +486,15 @@ impl SheetApp {
                             return g.clone();
                         }
                     }
-                    let mut job = rich_edit::text_job_in(
+                    let mut job = rich_edit::text_job_with_style(
                         &ed.rich,
                         text,
                         caret_key,
                         layouter_font.clone(),
+                        &cell_st,
+                        edit_font_scale,
                         normal_color,
+                        Some(pal.grid_bg),
                         canvas_pal,
                     );
                     job.wrap.max_width = wrap_width;
@@ -488,7 +506,13 @@ impl SheetApp {
                         Some((text.to_owned(), caret_key, color_key, f_bits, w_bits, g.clone()));
                     g
                 };
-                let mut buffer = rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
+                let mut buffer = rich_edit::RunBuffer::with_typing(
+                    &mut ed.buf,
+                    &ed.rich,
+                    &cell_st,
+                    &mut ed.typing_style,
+                    &mut ed.rich_format_changed,
+                );
                 let out = ui_kit::EditField::new(gid)
                     .multiline(multiline)
                     .output(&mut child, &mut buffer, Some(&mut layouter), |edit| {
@@ -506,7 +530,11 @@ impl SheetApp {
                         }
                     });
                 rendered_editor_rect = rect.union(out.response.rect.expand2(Vec2::new(4.0, 2.0)));
-                ed.selection_format_ui(ctx, &out.response);
+                if !chrome_owns_keys {
+                    ed.selection_format_ui(ctx, &out.response, &cell_st);
+                } else {
+                    ed.selection_format_rect = None;
+                }
                 let bg_pressed = bg_resp.is_pointer_button_down_on()
                     && ctx.input(|i| i.pointer.primary_pressed());
                 let bg_interacted = bg_pressed || bg_resp.clicked();
@@ -517,7 +545,7 @@ impl SheetApp {
                 if bg_resp.hovered() && ctx.output(|o| o.cursor_icon) == egui::CursorIcon::Default {
                     ctx.set_cursor_icon(egui::CursorIcon::Text);
                 }
-                if ed.focus_requested || picked {
+                if !chrome_owns_keys && (ed.focus_requested || picked) {
                     ensure_editor_focus_locked(ctx, gid);
                     // 若在首次获焦后立刻按 Tab 补全（egui 首帧尚未锁定 focus_lock_filter），
                     // 保留 focus_requested=true 让下一帧在 TextEdit 前夺回可能被 give_to_next 顺带带走的焦点。
@@ -526,6 +554,7 @@ impl SheetApp {
                 if bg_interacted {
                     clear_pick_interaction = true;
                     ed.mode = EditMode::Edit;
+                    ed.typing_style = None;
                     if let Some(p) = ctx.input(|i| {
                         i.pointer
                             .press_origin()
@@ -549,7 +578,7 @@ impl SheetApp {
                     ed.mode = EditMode::Edit;
                 }
                 // 锁定单行/多行单元格编辑器的 Tab/方向键/Esc 焦点，防止 egui 在 ↑↓ 选引用或 Tab 补全时把键盘焦点移走！
-                if out.response.has_focus() || ctx.memory(|m| m.has_focus(gid)) {
+                if !chrome_owns_keys && (out.response.has_focus() || ctx.memory(|m| m.has_focus(gid))) {
                     ctx.memory_mut(|m| {
                         m.set_focus_lock_filter(gid, FORMULA_EDIT_LOCK_FILTER);
                     });
@@ -559,22 +588,23 @@ impl SheetApp {
                     sync_text_edit_cursor(ctx, gid, (target, target));
                     ed.caret = target;
                     ed.text_selection = None;
+                    ed.typing_style = None;
                     clear_pick = true;
                     if debug_flags::formula_log() {
                         eprintln!("[formula] caret set id={:?} caret={} out_id={:?}", gid, target, out.response.id);
                     }
-                } else if let Some((s, e)) = ed.selection_override.take() {
+                } else if !chrome_owns_keys && let Some((s, e)) = ed.selection_override.take() {
                     let len = ed.buf.chars().count();
                     let (s, e) = (s.min(len), e.min(len));
                     sync_text_edit_cursor(ctx, gid, (s, e));
                     ed.caret = e;
                     ed.text_selection = (s < e).then_some((s, e));
-                } else if let Some(pos) = ed.caret_override.take() {
+                } else if !chrome_owns_keys && let Some(pos) = ed.caret_override.take() {
                     let target = pos.min(ed.buf.chars().count());
                     sync_text_edit_cursor(ctx, gid, (target, target));
                     ed.caret = target;
                     ed.text_selection = None;
-                } else if !bg_interacted {
+                } else if !bg_interacted && !chrome_owns_keys {
                     // 右键菜单在 TextEdit.show 后恢复选区或移动光标，输出快照仍是操作前的范围。
                     let cursor = if menu_was_open || out.response.secondary_clicked() {
                         egui::TextEdit::load_state(ctx, gid)
@@ -587,6 +617,9 @@ impl SheetApp {
                         ed.caret = caret;
                         let (lo, hi) = (caret.min(anchor), caret.max(anchor));
                         ed.text_selection = (lo < hi).then_some((lo, hi));
+                        if !out.response.changed() && (ed.caret != prev_caret || ed.text_selection.is_some()) {
+                            ed.typing_style = None;
+                        }
                     }
                 }
                 // 仅当公式括号配对高亮随光标实际发生变化时才同帧重排，避免每次打字无条件触发双帧 VSync 重绘风暴
@@ -1275,7 +1308,7 @@ impl SheetApp {
         } else {
             12.0
         } * self.doc.view.zoom)
-            .clamp(10.0, 32.0);
+            .clamp(8.0, 128.0);
         let (family, fsz, _) = if cell_st.bold {
             bold_font(cell_st.font.as_str(), edit_fs)
         } else {
@@ -1301,6 +1334,44 @@ impl SheetApp {
         let edit_fs = font.size;
         let multiline = force_multiline || buf.contains('\n');
         let f_bits = edit_fs.to_bits();
+        let has_rich = !buf.starts_with('=')
+            && self
+                .editing
+                .as_ref()
+                .is_some_and(|ed| ed.rich.borrow().is_some());
+        let font_scale = self.interaction.paint_scale * self.doc.view.zoom;
+        let max_avail_w = (max_right - sx - 2.0).max(sw);
+        if has_rich && let Some(ed) = self.editing.as_ref() {
+            let cell_st = self.editing_cell_style();
+            let pal = self.effective_grid_palette();
+            let canvas_pal = pal.canvas_ui_palette();
+            let mut job = rich_edit::text_job_with_style(
+                &ed.rich,
+                buf,
+                None,
+                font.clone(),
+                &cell_st,
+                font_scale,
+                pal.default_cell_text,
+                Some(pal.grid_bg),
+                canvas_pal,
+            );
+            job.wrap.max_width = f32::INFINITY;
+            let raw_size = ctx.fonts(|f| f.layout_job(job.clone()).size());
+            let w = (raw_size.x + 16.0).max(sw).min(max_avail_w);
+            let h = if multiline {
+                job.wrap.max_width = (w - 9.5).max(16.0);
+                let wrapped = ctx.fonts(|f| f.layout_job(job).size());
+                sh.max(wrapped.y + 6.0).max(34.0)
+            } else {
+                sh.max((raw_size.y + 4.0).ceil()).max((edit_fs + 3.0).ceil())
+            };
+            return (
+                Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(w, h)),
+                font,
+                multiline,
+            );
+        }
         let cached_w = self
             .editing
             .as_ref()
@@ -1326,7 +1397,6 @@ impl SheetApp {
             }
             measured
         });
-        let max_avail_w = (max_right - sx - 2.0).max(sw);
         let w = (text_w + 16.0).max(sw).min(max_avail_w);
         let lines = buf.split('\n').count().max(1) as f32;
         let h = if multiline {

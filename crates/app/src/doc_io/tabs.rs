@@ -1790,10 +1790,429 @@ pub(crate) fn tab_uid(host: &impl DocIoHost, idx: usize) -> Option<u64> {
     }
 }
 
-/// 拖拽重排顶部文档标签页（仅调整槽位顺序，不切换当前文档，也不触碰工作簿内容或撤销栈）。
+/// 顶部标签栏批量关闭目标类别（自动保护已固定标签页）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BatchCloseKind {
+    Other(u64),
+    Left(u64),
+    Right(u64),
+    All,
+}
+
+const MAX_RECENTLY_CLOSED_TABS: usize = 20;
+
+/// 判断指定 `doc_uid` 的顶部标签页是否处于已固定状态。
+pub(crate) fn is_tab_pinned(host: &impl DocIoHost, uid: u64) -> bool {
+    host.io_ref().0.workspace.pinned_tabs.contains(&uid)
+}
+
+/// 当前打开标签页中已固定标签页的数量（固定标签恒位于左侧连续前缀）。
+pub(crate) fn pinned_tab_count(host: &impl DocIoHost) -> usize {
+    let (c, _) = host.io_ref();
+    c.workspace
+        .tabs
+        .iter()
+        .filter(|tab| {
+            let uid = match tab {
+                TabSlot::Active => c.doc_uid,
+                TabSlot::Parked(doc) => doc.core.doc_uid,
+            };
+            c.workspace.pinned_tabs.contains(&uid)
+        })
+        .count()
+}
+
+/// 切换指定 `doc_uid` 标签页的固定状态，并将其归位到固定区末尾或非固定区首位。
+pub(crate) fn toggle_pin_tab(host: &mut impl DocIoHost, uid: u64) -> bool {
+    let Some(idx) = find_tab_by_uid(host, uid) else {
+        return false;
+    };
+    let (currently_pinned, pinned_before, tabs_len) = {
+        let (c, _) = host.io_ref();
+        let currently_pinned = c.workspace.pinned_tabs.contains(&uid);
+        let pinned_before = c
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| {
+                let id = match tab {
+                    TabSlot::Active => c.doc_uid,
+                    TabSlot::Parked(doc) => doc.core.doc_uid,
+                };
+                c.workspace.pinned_tabs.contains(&id)
+            })
+            .count();
+        (currently_pinned, pinned_before, c.workspace.tabs.len())
+    };
+    let now_pinned = !currently_pinned;
+    let target = if now_pinned {
+        pinned_before.min(tabs_len.saturating_sub(1))
+    } else {
+        pinned_before.saturating_sub(1).min(tabs_len.saturating_sub(1))
+    };
+    {
+        let (c, _) = host.io_mut();
+        c.workspace.doc_tab_rename = None;
+        if now_pinned {
+            c.workspace.pinned_tabs.insert(uid);
+        } else {
+            c.workspace.pinned_tabs.remove(&uid);
+        }
+        if idx != target {
+            let slot = c.workspace.tabs.remove(idx);
+            let insert_at = target.min(c.workspace.tabs.len());
+            c.workspace.tabs.insert(insert_at, slot);
+            if c.workspace.active_tab == idx {
+                c.workspace.active_tab = insert_at;
+            } else if idx < c.workspace.active_tab && c.workspace.active_tab <= insert_at {
+                c.workspace.active_tab -= 1;
+            } else if insert_at <= c.workspace.active_tab && c.workspace.active_tab < idx {
+                c.workspace.active_tab += 1;
+            }
+        }
+        *c.status = if now_pinned {
+            crate::i18n::pick("已固定标签页", "Tab pinned").into()
+        } else {
+            crate::i18n::pick("已取消固定标签页", "Tab unpinned").into()
+        };
+    }
+    now_pinned
+}
+
+/// 读取指定 `doc_uid` 标签页的本地文件路径（支持后台停放标签，零切页）。
+pub(crate) fn tab_file_path(host: &impl DocIoHost, uid: u64) -> Option<PathBuf> {
+    let idx = find_tab_by_uid(host, uid)?;
+    let (c, _) = host.io_ref();
+    match c.workspace.tabs.get(idx)? {
+        TabSlot::Active => c.wb.path.clone(),
+        TabSlot::Parked(doc) => doc.core.wb.path.clone(),
+    }
+}
+
+/// 读取指定 `doc_uid` 标签页的展示文件名（用于复制文件名或状态反馈）。
+pub(crate) fn tab_display_name(host: &impl DocIoHost, uid: u64) -> Option<String> {
+    let idx = find_tab_by_uid(host, uid)?;
+    Some(tab_title(host, idx))
+}
+
+/// 在指定锚点标签右侧新建空白标签页（保持固定区在最左侧不变量）。
+pub(crate) fn open_new_tab_right_of(host: &mut impl DocIoHost, anchor_uid: u64) {
+    let anchor_idx = find_tab_by_uid(host, anchor_uid);
+    let pinned_cnt = pinned_tab_count(host);
+    open_in_new_tab(host, PathBuf::new());
+    let (new_idx, len) = {
+        let (c, _) = host.io_ref();
+        (c.workspace.active_tab, c.workspace.tabs.len())
+    };
+    if let Some(a_idx) = anchor_idx {
+        let desired = (a_idx + 1).max(pinned_cnt).min(len.saturating_sub(1));
+        if new_idx != desired {
+            move_tab(host, new_idx, desired);
+        }
+    }
+}
+
+/// 收集批量关闭的目标 `doc_uid` 列表（自动跳过已固定标签页）。
+pub(crate) fn collect_batch_close_targets(
+    host: &impl DocIoHost,
+    kind: BatchCloseKind,
+) -> Vec<u64> {
+    let (c, _) = host.io_ref();
+    let uids: Vec<u64> = c
+        .workspace
+        .tabs
+        .iter()
+        .map(|tab| match tab {
+            TabSlot::Active => c.doc_uid,
+            TabSlot::Parked(doc) => doc.core.doc_uid,
+        })
+        .collect();
+    let is_closeable = |uid: u64| !c.workspace.pinned_tabs.contains(&uid);
+    match kind {
+        BatchCloseKind::Other(keep_uid) => uids
+            .into_iter()
+            .filter(|&uid| uid != keep_uid && is_closeable(uid))
+            .collect(),
+        BatchCloseKind::Left(anchor_uid) => {
+            let Some(anchor_idx) = uids.iter().position(|&uid| uid == anchor_uid) else {
+                return Vec::new();
+            };
+            uids[..anchor_idx]
+                .iter()
+                .copied()
+                .filter(|&uid| is_closeable(uid))
+                .collect()
+        }
+        BatchCloseKind::Right(anchor_uid) => {
+            let Some(anchor_idx) = uids.iter().position(|&uid| uid == anchor_uid) else {
+                return Vec::new();
+            };
+            uids[anchor_idx + 1..]
+                .iter()
+                .copied()
+                .filter(|&uid| is_closeable(uid))
+                .collect()
+        }
+        BatchCloseKind::All => uids.into_iter().filter(|&uid| is_closeable(uid)).collect(),
+    }
+}
+
+/// 发起批量关闭（逐一走 `request_close_tab`，保留未保存确认、协作成员校验与后台保存落盘保障）。
+pub(crate) fn request_close_tabs_batch<H: DocIoHost>(host: &mut H, kind: BatchCloseKind) {
+    let targets = collect_batch_close_targets(host, kind);
+    if targets.is_empty() {
+        return;
+    }
+    if let BatchCloseKind::Other(keep_uid) = kind {
+        let active_uid = host.io_ref().0.doc_uid;
+        if active_uid != keep_uid
+            && targets.contains(&active_uid)
+            && let Some(keep_idx) = find_tab_by_uid(host, keep_uid)
+        {
+            switch_tab(host, keep_idx);
+        }
+    }
+    {
+        let (c, _) = host.io_mut();
+        for uid in targets {
+            if !c.workspace.batch_close_queue.contains(&uid) {
+                c.workspace.batch_close_queue.push_back(uid);
+            }
+        }
+    }
+    drain_batch_close_queue(host);
+}
+
+/// 推进批量关闭队列：干净标签立即关闭，遇到脏标签或后台保存时暂停等待确认/落盘完成后继续。
+pub(crate) fn drain_batch_close_queue<H: DocIoHost>(host: &mut H) {
+    loop {
+        let next_uid = {
+            let (c, _) = host.io_mut();
+            if c.workspace.tab_close_confirm.is_some()
+                || !c.workspace.pending_tab_closes.is_empty()
+                || c.workspace.save_all_before_exit
+            {
+                return;
+            }
+            c.workspace.batch_close_queue.pop_front()
+        };
+        let Some(uid) = next_uid else {
+            return;
+        };
+        let Some(idx) = find_tab_by_uid(host, uid) else {
+            continue;
+        };
+        request_close_tab(host, idx);
+        let paused = {
+            let (c, _) = host.io_ref();
+            c.workspace.tab_close_confirm.is_some()
+                || !c.workspace.pending_tab_closes.is_empty()
+                || c.workspace.save_all_before_exit
+        };
+        if paused {
+            return;
+        }
+    }
+}
+
+/// 重新打开最近关闭的本地已保存工作簿（`Ctrl+Shift+T` 或标签右键入口）。
+pub(crate) fn reopen_last_closed_tab(host: &mut impl DocIoHost) -> bool {
+    loop {
+        let popped = host.io_mut().0.workspace.recently_closed_tabs.pop_back();
+        let Some(path) = popped else {
+            *host.io_mut().0.status = crate::i18n::pick(
+                "没有可重新打开的已关闭标签页",
+                "No recently closed tabs to reopen",
+            )
+            .into();
+            return false;
+        };
+        if open::focus_existing_tab_by_path(host, &path) {
+            return true;
+        }
+        if !path.is_file() {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let still_has = !host.io_ref().0.workspace.recently_closed_tabs.is_empty();
+            if still_has {
+                continue;
+            }
+            *host.io_mut().0.status = if crate::i18n::is_en() {
+                format!("Recently closed file no longer exists: {name}")
+            } else {
+                format!("最近关闭的文件已不存在：{name}")
+            };
+            return false;
+        }
+        open_in_new_tab(host, path);
+        return true;
+    }
+}
+
+/// 从磁盘异步重新加载指定 `doc_uid` 标签页（仅在已保存、无未保存改动、非协作且无进行中 I/O 时允许）。
+pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool {
+    let Some(idx) = find_tab_by_uid(host, uid) else {
+        return false;
+    };
+    let unsaved = crate::i18n::pick(
+        "当前有未保存修改，请先保存或关闭后再重新加载",
+        "Save or discard unsaved changes before reloading from disk",
+    );
+    if host.workbook_draft_window(Some(uid)).is_some() {
+        *host.io_mut().0.status = crate::i18n::pick(
+            "请先在独立窗口确认或取消正在编辑的单元格",
+            "Finish or cancel cell editing in the detached window first",
+        )
+        .into();
+        return false;
+    }
+    let check = {
+        let (c, _) = host.io_ref();
+        let (wb, tasks, net, collab) = match &c.workspace.tabs[idx] {
+            TabSlot::Active => (c.wb, c.tasks, c.net.as_ref(), &c.doc.collab),
+            TabSlot::Parked(doc) => (
+                &doc.core.wb,
+                &doc.core.tasks,
+                doc.core.net.as_ref(),
+                &doc.state.collab,
+            ),
+        };
+        if wb.path.is_none() {
+            Err(crate::i18n::pick(
+                "未保存的工作簿尚无磁盘文件，无法重新加载",
+                "Unsaved workbook has no file on disk to reload",
+            ))
+        } else if wb.dirty {
+            Err(unsaved)
+        } else if net.is_some() || collab.joined_doc || collab.room_lost {
+            Err(crate::i18n::pick(
+                "协作中的工作簿暂不支持从磁盘重新加载",
+                "Cannot reload from disk while collaborating",
+            ))
+        } else if tasks.saving.is_some()
+            || tasks.open_rx.is_some()
+            || tasks.open_path.is_some()
+            || tasks.csv_export.is_some()
+            || tasks.reorder.is_some()
+        {
+            Err(crate::i18n::pick(
+                "当前正在执行文件或后台任务，请稍后再重新加载",
+                "Wait for ongoing file or background tasks to finish before reloading",
+            ))
+        } else {
+            Ok(wb.path.clone().unwrap())
+        }
+    };
+    let path = match check {
+        Ok(p) => p,
+        Err(reason) => {
+            *host.io_mut().0.status = reason.into();
+            return false;
+        }
+    };
+    if !path.is_file() {
+        *host.io_mut().0.status = crate::i18n::pick(
+            "磁盘原文件已不存在或已被移动",
+            "Original file no longer exists on disk",
+        )
+        .into();
+        return false;
+    }
+    if idx != host.io_ref().0.workspace.active_tab {
+        switch_tab(host, idx);
+        if host.io_ref().0.doc_uid != uid {
+            return false;
+        }
+    } else if !host.finish_pending_edit() {
+        return false;
+    }
+    // Finishing a cell edit can dirty a workbook that passed the first check.
+    if host.io_ref().0.wb.dirty {
+        *host.io_mut().0.status = unsaved.into();
+        return false;
+    }
+    open::open_path(host, path);
+    true
+}
+
+/// 构造顶部文档标签或标签栏空白区右键菜单所需的只读状态快照（O(tabs) 轻量检查，零磁盘 I/O）。
+pub(crate) fn build_doc_tab_menu_snapshot(
+    host: &impl DocIoHost,
+    target: crate::doc_tab_menu::DocTabMenuTarget,
+) -> crate::doc_tab_menu::DocTabMenuSnapshot {
+    let mut snap = crate::doc_tab_menu::DocTabMenuSnapshot::default();
+    let (c, _) = host.io_ref();
+    snap.can_reopen_closed = !c.workspace.recently_closed_tabs.is_empty();
+    snap.any_dirty_saveable = c.workspace.tabs.iter().any(|tab| match tab {
+        TabSlot::Active => c.wb.dirty && c.tasks.saving.is_none() && c.tasks.open_rx.is_none(),
+        TabSlot::Parked(doc) => {
+            doc.core.wb.dirty && doc.core.tasks.saving.is_none() && doc.core.tasks.open_rx.is_none()
+        }
+    });
+    snap.closeable_all_count = collect_batch_close_targets(host, BatchCloseKind::All).len();
+
+    if let crate::doc_tab_menu::DocTabMenuTarget::Tab(uid) = target
+        && let Some(idx) = find_tab_by_uid(host, uid)
+    {
+        let (wb, tasks, net, collab) = match &c.workspace.tabs[idx] {
+            TabSlot::Active => (c.wb, c.tasks, c.net.as_ref(), &c.doc.collab),
+            TabSlot::Parked(doc) => (
+                &doc.core.wb,
+                &doc.core.tasks,
+                doc.core.net.as_ref(),
+                &doc.state.collab,
+            ),
+        };
+        snap.pinned = c.workspace.pinned_tabs.contains(&uid);
+        snap.has_path = wb.path.is_some();
+        snap.has_unsaved_changes = wb.dirty;
+        snap.saving = tasks.saving.is_some();
+        snap.loading = tasks.open_rx.is_some() || tasks.open_path.is_some();
+        snap.csv_exporting = tasks.csv_export.is_some();
+        snap.collaborating = net.is_some() || collab.joined_doc || collab.room_lost;
+        snap.has_resign = wb.document_signature_source.is_some();
+        snap.rename_disabled_reason = can_rename_tab(host, uid).err();
+        snap.closeable_other_count =
+            collect_batch_close_targets(host, BatchCloseKind::Other(uid)).len();
+        snap.closeable_left_count =
+            collect_batch_close_targets(host, BatchCloseKind::Left(uid)).len();
+        snap.closeable_right_count =
+            collect_batch_close_targets(host, BatchCloseKind::Right(uid)).len();
+    }
+    snap
+}
+
+/// 拖拽重排顶部文档标签页（仅调整槽位顺序，不切换当前文档，也不触碰工作簿内容或撤销栈；保持固定区连续在左侧）。
 pub(crate) fn move_tab(host: &mut impl DocIoHost, from: usize, to: usize) -> bool {
     let (c, _) = host.io_mut();
-    if from == to || from >= c.workspace.tabs.len() || to >= c.workspace.tabs.len() {
+    let len = c.workspace.tabs.len();
+    if from == to || from >= len || to >= len {
+        return false;
+    }
+    let from_uid = match &c.workspace.tabs[from] {
+        TabSlot::Active => *c.doc_uid,
+        TabSlot::Parked(p) => p.core.doc_uid,
+    };
+    let pinned_cnt = c
+        .workspace
+        .tabs
+        .iter()
+        .filter(|tab| {
+            let id = match tab {
+                TabSlot::Active => *c.doc_uid,
+                TabSlot::Parked(p) => p.core.doc_uid,
+            };
+            c.workspace.pinned_tabs.contains(&id)
+        })
+        .count();
+    let to = if c.workspace.pinned_tabs.contains(&from_uid) {
+        to.min(pinned_cnt.saturating_sub(1))
+    } else {
+        to.clamp(pinned_cnt.min(len.saturating_sub(1)), len.saturating_sub(1))
+    };
+    if from == to {
         return false;
     }
     c.workspace.doc_tab_rename = None;
@@ -2038,10 +2457,32 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
         {
             c.workspace.doc_tab_rename = None;
         }
+        if c.workspace
+            .doc_tab_menu
+            .as_ref()
+            .is_some_and(|m| m.target == crate::doc_tab_menu::DocTabMenuTarget::Tab(closing_uid))
+        {
+            c.workspace.doc_tab_menu = None;
+        }
     }
     if host.workbook_draft_window(Some(closing_uid)).is_some() {
         *host.io_mut().0.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
         return;
+    }
+    {
+        let closed_path = tab_file_path(host, closing_uid);
+        let (c, _) = host.io_mut();
+        c.workspace.pinned_tabs.remove(&closing_uid);
+        c.workspace
+            .batch_close_queue
+            .retain(|&uid| uid != closing_uid);
+        if let Some(path) = closed_path {
+            c.workspace.recently_closed_tabs.retain(|p| p != &path);
+            c.workspace.recently_closed_tabs.push_back(path);
+            while c.workspace.recently_closed_tabs.len() > MAX_RECENTLY_CLOSED_TABS {
+                c.workspace.recently_closed_tabs.pop_front();
+            }
+        }
     }
     {
         if host.edit_doc_uid() == Some(closing_uid) {
@@ -2139,6 +2580,9 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             c.workspace.confirm_close_target = None;
             c.workspace.tab_close_confirm = None;
             c.workspace.pending_tab_closes.clear();
+            c.workspace.batch_close_queue.clear();
+            c.workspace.pinned_tabs.clear();
+            c.workspace.doc_tab_menu = None;
             *c.status = "已关闭工作簿".into();
             *c.doc_uid
         };

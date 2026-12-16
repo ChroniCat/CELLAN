@@ -254,6 +254,7 @@ pub(crate) enum EditKeyIntent {
     Escape,
     SwitchTabForRef { backwards: bool },
     CommitAndFlashFill,
+    OpenFormatFont,
     None,
 }
 
@@ -273,6 +274,8 @@ pub(crate) fn classify_editing_key(
         EditKeyIntent::SwitchTabForRef { backwards: m.shift }
     } else if m.command && !m.shift && !m.alt && snap.key_pressed(Key::E) {
         EditKeyIntent::CommitAndFlashFill
+    } else if !ctx.editing_is_formula && m.command && !m.shift && !m.alt && snap.key_pressed(Key::Num1) {
+        EditKeyIntent::OpenFormatFont
     } else {
         EditKeyIntent::None
     }

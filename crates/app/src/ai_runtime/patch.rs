@@ -446,6 +446,10 @@ pub struct WorkbookPatch {
     pub ops: Vec<PatchOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<WorkbookRevision>,
+    /// Canonical names and stable identities from the same snapshot as the preview.
+    /// This binding is runtime authority and must never be supplied by the model.
+    #[serde(skip)]
+    pub bound_sheets: Vec<(String, u64)>,
     #[serde(default)]
     pub allow_private_parts_consent: bool,
 }
@@ -457,6 +461,7 @@ impl WorkbookPatch {
             summary: summary.into(),
             ops,
             expected_revision: None,
+            bound_sheets: Vec::new(),
             allow_private_parts_consent: false,
         }
     }
@@ -539,6 +544,7 @@ pub enum PendingRoomTxKind {
     CanvasObjects,
     Image,
     Structure,
+    Reorder,
 }
 
 /// Collaboration delivery state returned after committing a patch.

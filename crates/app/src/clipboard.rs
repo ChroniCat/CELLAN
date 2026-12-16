@@ -1,6 +1,7 @@
 //! Internal clipboard snapshots, ownership and source selection.
 
 mod copy;
+pub(crate) mod cross_book;
 mod format_access;
 pub(crate) use format_access::projected_style as paste_style;
 mod room_paste;
@@ -606,6 +607,62 @@ impl SheetApp {
         self.clipboard.clip_outline
             .source
             .is_some_and(|(doc, _)| doc != self.doc_uid)
+    }
+
+    pub(crate) fn cross_book_session_for_deferred(
+        &self,
+        range: &office_clipboard::delayed::Range,
+    ) -> Option<cross_book::CrossBookPasteSession> {
+        let target = cross_book::CrossBookTargetView {
+            doc_uid: self.doc_uid,
+            path: self.wb.path.as_deref(),
+            title: self.wb.title(),
+            links: &self.wb.links,
+            tabs: &self.workspace.tabs,
+            xlink_tab_uids: &self.app.xlink_tab_uids,
+            xlink_resolved: &self.app.xlink_resolved,
+        };
+        cross_book::CrossBookPasteSession::for_deferred(
+            target,
+            self.clipboard.clip_outline.source.map(|(doc, _)| doc),
+            range,
+        )
+    }
+
+    pub(crate) fn cross_book_session_for_xmlss(&self) -> cross_book::CrossBookPasteSession {
+        let target = cross_book::CrossBookTargetView {
+            doc_uid: self.doc_uid,
+            path: self.wb.path.as_deref(),
+            title: self.wb.title(),
+            links: &self.wb.links,
+            tabs: &self.workspace.tabs,
+            xlink_tab_uids: &self.app.xlink_tab_uids,
+            xlink_resolved: &self.app.xlink_resolved,
+        };
+        cross_book::CrossBookPasteSession::for_xmlss(target)
+    }
+
+    /// Install staged cross-workbook external links & open-tab bindings, immediately refresh
+    /// referenced caches from parked tabs before recalc, and broadcast collaborative metadata.
+    pub(crate) fn commit_cross_book_links(
+        &mut self,
+        session: cross_book::CrossBookPasteSession,
+        before_links: (Vec<sheetcore::xlinks::ExternalBook>, bool),
+        was_shared: bool,
+    ) -> bool {
+        let Some(commit) = session.into_commit() else {
+            return false;
+        };
+        self.wb.links = commit.links;
+        for (idx, suid) in commit.new_tab_uids {
+            self.app.xlink_tab_uids.insert((self.doc_uid, idx), suid);
+        }
+        for (idx, p) in commit.new_resolved {
+            self.app.xlink_resolved.insert((self.doc_uid, idx), Some(p));
+        }
+        let _ = self.sync_xlinks_from_open_tabs_inline();
+        self.sync_external_links_meta(before_links, was_shared);
+        true
     }
 
     pub(super) fn is_cross_doc_eager_clip(&self) -> bool {

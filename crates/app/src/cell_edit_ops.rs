@@ -276,6 +276,7 @@ pub(crate) fn open_format_dialog_on_tab(host: &mut impl CellStyleHost, tab: u8) 
             )
         };
         ctx.format_dlg.fmt_merge_pending = None;
+        ctx.format_dlg.rich_edit_mode = false;
         ctx.format_dlg.fmt_dlg = true;
     }
 }
@@ -663,6 +664,7 @@ pub(crate) fn format_dialog_sample_with_color(
 /// 取消格式对话框：草稿只存在于 `fmt_state`，不碰文档/撤销/脏标记。
 pub(crate) fn cancel_format_dialog(format_dlg: &mut FormatDialogState) {
     format_dlg.fmt_merge_pending = None;
+    format_dlg.rich_edit_mode = false;
     format_dlg.fmt_dlg = false;
 }
 
@@ -842,6 +844,7 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
     } else {
         *host.ctx_mut().status = "格式未修改".into();
     }
+    host.ctx_mut().format_dlg.rich_edit_mode = false;
     host.ctx_mut().format_dlg.fmt_dlg = false;
     commit_fmt_merge(host);
 }
@@ -3499,6 +3502,7 @@ mod tests {
                 painter_double: false,
                 format_dlg: FormatDialogState {
                     fmt_dlg: false,
+                    rich_edit_mode: false,
                     fmt_merge_pending: None,
                     fmt_state: FmtState::default(),
                     fmt_orig: FmtState::default(),

@@ -2324,14 +2324,168 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
         } else {
             host.io_mut().0.workspace.pending_tab_closes.remove(0);
         }
+    } else if !host.io_ref().0.workspace.batch_close_queue.is_empty() {
+        tabs::drain_batch_close_queue(host);
     }
     let (c, _) = host.io_mut();
     if c.workspace.save_all_before_exit
         || !c.workspace.pending_tab_closes.is_empty()
+        || !c.workspace.batch_close_queue.is_empty()
         || c.tasks.save_after_recalc
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(60));
     }
+}
+
+/// 批量保存所有含未保存修改的已打开工作簿（后台异步保存，跳过需交互另存/重签/输密码的文档并给出清晰状态汇总）。
+pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
+    if !host.finish_pending_edit() {
+        return;
+    }
+    let (orig_uid, orig_show_start, auto_uids, manual_uids) = {
+        let (c, _) = host.io_ref();
+        let orig_uid = c.doc_uid;
+        let orig_show_start = c.workspace.show_start;
+        let mut auto_parked = Vec::new();
+        let mut auto_active = None;
+        let mut manual_uids = Vec::new();
+        for (idx, tab) in c.workspace.tabs.iter().enumerate() {
+            let (uid, is_active, wb, tasks, net, collab, load_diag, parked_pivot) = match tab {
+                TabSlot::Active => (
+                    c.doc_uid,
+                    true,
+                    c.wb,
+                    c.tasks,
+                    c.net.as_ref(),
+                    &c.doc.collab,
+                    c.doc.load.load_diag.as_ref(),
+                    false,
+                ),
+                TabSlot::Parked(doc) => (
+                    doc.core.doc_uid,
+                    false,
+                    &doc.core.wb,
+                    &doc.core.tasks,
+                    doc.core.net.as_ref(),
+                    &doc.state.collab,
+                    doc.state.load.load_diag.as_ref(),
+                    doc.state.calc.parked_pivot.is_some(),
+                ),
+            };
+            if !wb.dirty || tasks.saving.is_some() || tasks.open_rx.is_some() {
+                continue;
+            }
+            let fatal_load_block = load_diag.is_some_and(|d| {
+                d.has_fatal() && !sheetcore::xlsx::can_save_compat_diagnostics(wb, d)
+            });
+            let can_auto_inplace = wb.path.as_deref().is_some_and(|p| {
+                sheetcore::xlsx::can_save_document_to(wb, p)
+            }) && !fatal_load_block
+                && !wb
+                    .file_sharing
+                    .as_ref()
+                    .is_some_and(|f| f.requires_password())
+                && wb.document_signature_source.is_none()
+                && tasks.reorder.is_none()
+                && !parked_pivot
+                && !(is_active && host.pivot_bg_running())
+                && !crate::collab_session::is_doc_delegated_collab_client(
+                    uid,
+                    wb.path.as_ref(),
+                    net,
+                    collab,
+                )
+                && !crate::collab_session::doc_shared_source_requires_host(
+                    uid,
+                    wb.path.as_ref(),
+                    net,
+                    tasks,
+                    collab,
+                )
+                && !(is_active && host.is_delegated_collab_client())
+                && !(is_active && host.shared_source_requires_host())
+                && !host.tab_has_queued_edits(idx);
+            if can_auto_inplace {
+                if is_active {
+                    auto_active = Some(uid);
+                } else {
+                    auto_parked.push(uid);
+                }
+            } else {
+                manual_uids.push(uid);
+            }
+        }
+        // 先保存后台停放标签，最后保存当前活动标签，避免多余切页并保留活动标签的异步重算后自动保存。
+        let mut auto_uids = auto_parked;
+        if let Some(a) = auto_active {
+            auto_uids.push(a);
+        }
+        (orig_uid, orig_show_start, auto_uids, manual_uids)
+    };
+
+    if auto_uids.is_empty() && manual_uids.is_empty() {
+        *host.io_mut().0.status = crate::i18n::pick(
+            "所有已打开工作簿均已保存",
+            "All open workbooks are already saved",
+        )
+        .into();
+        return;
+    }
+
+    if auto_uids.is_empty() {
+        if let Some(&first_manual) = manual_uids.first()
+            && let Some(idx) = tabs::find_tab_by_uid(host, first_manual)
+        {
+            host.io_mut().0.workspace.show_start = false;
+            if idx != host.io_ref().0.workspace.active_tab {
+                tabs::switch_tab(host, idx);
+            }
+            save(host, false);
+        }
+        return;
+    }
+
+    let mut started = 0usize;
+    for uid in auto_uids {
+        let Some(idx) = tabs::find_tab_by_uid(host, uid) else {
+            continue;
+        };
+        if idx != host.io_ref().0.workspace.active_tab {
+            tabs::switch_tab(host, idx);
+        }
+        if host.io_ref().0.doc_uid != uid {
+            continue;
+        }
+        save_committed(host, false, None);
+        let (c, _) = host.io_ref();
+        if c.tasks.saving.is_some() || c.tasks.save_after_recalc || !c.wb.dirty {
+            started += 1;
+        }
+    }
+
+    if host.io_ref().0.doc_uid != orig_uid
+        && let Some(orig_idx) = tabs::find_tab_by_uid(host, orig_uid)
+    {
+        tabs::switch_tab(host, orig_idx);
+    }
+    host.io_mut().0.workspace.show_start = orig_show_start;
+
+    let remaining_manual = manual_uids.len();
+    *host.io_mut().0.status = if remaining_manual > 0 {
+        if crate::i18n::is_en() {
+            format!(
+                "Saving {started} workbook(s); {remaining_manual} unsaved or restricted workbook(s) need manual Save"
+            )
+        } else {
+            format!(
+                "已发起保存 {started} 个工作簿；另有 {remaining_manual} 个未命名或受限工作簿需单独保存"
+            )
+        }
+    } else if crate::i18n::is_en() {
+        format!("Saving {started} workbook(s)…")
+    } else {
+        format!("正在保存 {started} 个工作簿…")
+    };
 }
 
 pub(crate) fn save_closing_document<H: DocIoHost>(

@@ -1,0 +1,975 @@
+//! Production session + loopback HTTP + actual SheetApp host. Never auto-answer
+//! approvals in these tests. A prompt and a committed write are distinct outcomes.
+use super::tests::{MockLlmServer as Llm, number, poll_until_done, runtime_app};
+use super::*;
+use crate::ai_runtime::WireApi;
+use crate::test_env::TestEnv;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod fixtures {
+    use super::*;
+
+    pub(super) fn run_to(
+        app: &mut SheetApp,
+        ctx: &egui::Context,
+        check: impl Fn(&SheetApp) -> bool,
+    ) {
+        let start = Instant::now();
+        loop {
+            app.poll_ai(ctx);
+            if check(app) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "timeout {}",
+                app.ai.status_hint
+            );
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+    pub(super) fn edits(n: u32) -> JsonValue {
+        JsonValue::Array(
+            (1..=n)
+                .map(|r| json!({"cell":format!("A{r}"),"value":77}))
+                .collect(),
+        )
+    }
+    pub(super) fn typed(app: &mut SheetApp, col: u32, val: &str) {
+        app.sel = (0, col);
+        app.sel_end = app.sel;
+        app.begin_edit(Some(val.to_owned()));
+        assert!(app.commit_edit(None));
+    }
+    pub(super) fn done(server: &Llm, app: &mut SheetApp, ctx: &egui::Context) {
+        let (s, _) = server.accept(app, ctx);
+        Llm::send_text(s, "完成");
+        poll_until_done(app, ctx);
+    }
+    pub(super) fn start(
+        server: &Llm,
+        app: &mut SheetApp,
+        ctx: &egui::Context,
+        name: &str,
+        args: JsonValue,
+    ) {
+        app.start_ai_prompt("修改表格".into());
+        let (s, _) = server.accept(app, ctx);
+        Llm::send_tool_call(s, "edit", name, &args);
+    }
+    pub(super) fn wait_for_approval(app: &mut SheetApp, ctx: &egui::Context, overwrites: usize) {
+        run_to(app, ctx, |a| a.ai.pending_approval.is_some() || !a.ai.busy);
+        let req = app.ai.pending_approval.as_ref().expect("missing approval");
+        assert_eq!(
+            req.preview.as_ref().unwrap().overwritten_non_blank_cells,
+            overwrites
+        );
+    }
+    // Hold exactly one queued production RPC between frames. No changes to the request or handler.
+    pub(super) fn pause_at_commit(
+        app: &mut SheetApp,
+        ctx: &egui::Context,
+    ) -> (CancelToken, mpsc::Receiver<HostRpcRequest>) {
+        for _ in 0..20 {
+            let orig = app.ai.runtime_rpc_rx.take().unwrap();
+            let req = orig.recv_timeout(Duration::from_secs(5)).expect("RPC");
+            let (tx, rx) = mpsc::channel();
+            let token = if let HostRpcOp::CommitPatch { cancel, patch, .. } = &req.op {
+                assert!(patch.expected_revision.is_some());
+                Some(cancel.clone())
+            } else if let HostRpcOp::CommitStagedSandboxPatch {
+                cancel,
+                expected_revision,
+                ..
+            } = &req.op
+            {
+                assert!(expected_revision.is_some());
+                Some(cancel.clone())
+            } else {
+                None
+            };
+            tx.send(req).unwrap();
+            app.ai.runtime_rpc_rx = Some(rx);
+            if let Some(tok) = token {
+                return (tok, orig);
+            }
+            app.drain_ai_host_rpc(ctx);
+            app.ai.runtime_rpc_rx = Some(orig);
+        }
+        panic!("no commit")
+    }
+}
+
+use fixtures::*;
+
+#[test]
+fn switch_then_write_binds_preview_commit_undo_and_overwrite_threshold() {
+    let env = TestEnv::new("switch_then_write");
+    for (n, explicit) in [(49, false), (50, false), (51, false), (50, true)] {
+        let ctx = egui::Context::default();
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.add_sheet();
+        app.sheet_idx = 0;
+        let second = app.wb.sheet(1).name.clone();
+        for r in 0..n {
+            app.wb.sheet_mut(1).set(r, 0, number(16.));
+        }
+        let mut write = json!({"op":"set_cells","edits":edits(n)});
+        if explicit {
+            write["sheet"] = json!(second)
+        }
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        let checkpoint = app.undo.checkpoint();
+        start(
+            &server,
+            &mut app,
+            &ctx,
+            "apply_workbook_patch",
+            json!({"summary":"不含目标信息的摘要","ops":[{"op":"manage_sheet","action":"switch","name":second},write]}),
+        );
+        if n >= 50 {
+            wait_for_approval(&mut app, &ctx, n as usize);
+            let req = app.ai.pending_approval.as_ref().unwrap();
+            assert!(req.summary.contains(&second));
+            assert!(
+                req.preview
+                    .as_ref()
+                    .unwrap()
+                    .sheet_previews
+                    .iter()
+                    .any(|sh| sh.sheet_idx == 1
+                        && sh.cells.iter().any(|cell| cell.row == 0 && cell.col == 0))
+            );
+            assert!(app.undo.ids_since(checkpoint).is_empty());
+            assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(16.));
+            app.answer_ai_confirmation(true, &ctx);
+        }
+        done(&server, &mut app, &ctx);
+        assert!((0..n).all(|r| app.wb.sheet(0).value(r, 0) == Value::Empty
+            && app.wb.sheet(1).value(r, 0) == Value::Number(77.)));
+        let path = env.path(&format!("verified-{n}-{explicit}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let loaded = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(loaded.sheet(1).value(n - 1, 0), Value::Number(77.));
+        app.undo_last_ai_change();
+        assert!((0..n).all(|r| app.wb.sheet(1).value(r, 0) == Value::Number(16.)));
+    }
+}
+
+#[test]
+fn remembered_single_write_never_authorizes_bulk_overwrite() {
+    let _env = TestEnv::new("remember_then_bulk");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    for r in 0..50 {
+        app.wb.sheet_mut(0).set(r, 0, number(16.));
+    }
+    start(
+        &server,
+        &mut app,
+        &ctx,
+        "set_cells",
+        json!({"edits":edits(1)}),
+    );
+    wait_for_approval(&mut app, &ctx, 1);
+    let rule = app
+        .ai
+        .pending_approval
+        .as_ref()
+        .unwrap()
+        .suggested_session_rule
+        .clone()
+        .unwrap();
+    app.resolve_ai_approval(ApprovalDecision::ApproveForSession { rule }, &ctx);
+    done(&server, &mut app, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(77.));
+    app.set_ai_execution_mode_with_persist(AiExecutionMode::Auto, false, &ctx);
+    start(
+        &server,
+        &mut app,
+        &ctx,
+        "set_cells",
+        json!({"edits":edits(50)}),
+    );
+    wait_for_approval(&mut app, &ctx, 50);
+    assert_eq!(app.wb.sheet(0).value(49, 0), Value::Number(16.));
+    app.answer_ai_confirmation(false, &ctx);
+    done(&server, &mut app, &ctx);
+    assert!(app.ai.messages.last().unwrap().undo_ids.is_empty());
+}
+
+#[test]
+fn tightening_mode_while_waiting_applies_to_current_turn() {
+    let _env = TestEnv::new("manual_while_waiting");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.wb.sheet_mut(0).set(0, 0, number(16.));
+    app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    app.start_ai_prompt("填写 A1".into());
+    let (s, _) = server.accept(&mut app, &ctx);
+    app.set_ai_execution_mode(AiExecutionMode::Confirm, &ctx);
+    Llm::send_tool_call(s, "edit", "set_cells", &json!({"edits":edits(1)}));
+    wait_for_approval(&mut app, &ctx, 1);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(16.));
+    app.answer_ai_confirmation(false, &ctx);
+    done(&server, &mut app, &ctx);
+    assert!(!app.undo.can_undo());
+}
+
+#[test]
+fn conflicting_coordinates_reject_entire_patch_without_approval() {
+    let _env = TestEnv::new("ambiguous_coord");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    app.ai.cfg.confirm_blank_writes = true;
+    let rev = app.ai_calc_revision();
+    start(
+        &server,
+        &mut app,
+        &ctx,
+        "set_cells",
+        json!({"edits":[{"cell":"C1","value":1},{"cell":"A1","coord":[1,1],"value":77}]}),
+    );
+    let (s, req) = server.accept(&mut app, &ctx);
+    let tool = req["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let output: JsonValue = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+    assert_eq!(output["ok"], false);
+    Llm::send_text(s, "已拒绝");
+    poll_until_done(&mut app, &ctx);
+    assert_eq!(app.ai_calc_revision(), rev);
+    assert!(!app.undo.can_undo());
+    assert!(app.wb.sheet(0).used_bounds().is_none());
+}
+
+#[test]
+fn retry_keeps_original_sheet_and_requires_fresh_source_after_change() {
+    let _env = TestEnv::new("retry_changed_source");
+    for (changed, reread) in [(true, false), (true, true), (false, false)] {
+        let ctx = egui::Context::default();
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.add_sheet();
+        app.sheet_idx = 0;
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        app.wb.sheet_mut(0).set(0, 0, number(100.));
+        start(
+            &server,
+            &mut app,
+            &ctx,
+            "inspect_sheet",
+            json!({"range":"A1"}),
+        );
+        let (s, req) = server.accept(&mut app, &ctx);
+        assert!(!app.ai.runtime_turn_reads.is_empty());
+        Llm::send_sse(s, json!({"error":{"message":"failure in follow-up"}}));
+        poll_until_done(&mut app, &ctx);
+        assert!(app.can_retry_ai_round());
+        typed(&mut app, if changed { 0 } else { 2 }, "120");
+        app.switch_sheet_view(1);
+        let checkpoint = app.undo.checkpoint();
+        app.retry_failed_ai_round();
+        let (s, retry) = server.accept(&mut app, &ctx);
+        assert_eq!(retry["messages"] != req["messages"], changed);
+        let s = if reread {
+            Llm::send_tool_call(s, "refresh", "inspect_sheet", &json!({"range":"A1"}));
+            let (s, req) = server.accept(&mut app, &ctx);
+            assert!(
+                req["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "tool" && m["content"].to_string().contains("120"))
+            );
+            s
+        } else {
+            s
+        };
+        let n = if reread { 120 } else { 100 };
+        Llm::send_tool_call(
+            s,
+            "write",
+            "set_cells",
+            &json!({"edits":[{"cell":"B1","value":n}]}),
+        );
+        if changed && !reread {
+            poll_until_done(&mut app, &ctx);
+            assert!(app.undo.ids_since(checkpoint).is_empty());
+            assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        } else {
+            done(&server, &mut app, &ctx);
+            assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(f64::from(n)));
+        }
+        assert_eq!(app.wb.sheet(1).value(0, 1), Value::Empty);
+    }
+}
+
+#[test]
+fn stop_or_policy_revocation_blocks_queued_patch_and_sandbox_commit() {
+    let _env = TestEnv::new("stop_queue");
+    for (python, stop) in [(false, true), (true, true), (false, false)] {
+        let ctx = egui::Context::default();
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        app.start_ai_prompt("hello".into());
+        done(&server, &mut app, &ctx);
+        let rev = app.ai_calc_revision();
+        if python {
+            start(
+                &server,
+                &mut app,
+                &ctx,
+                "run_python",
+                json!({"summary":"写入","code":"wb_set_cells([{'row':1,'col':1,'value':77}])"}),
+            );
+        } else {
+            start(
+                &server,
+                &mut app,
+                &ctx,
+                "set_cells",
+                json!({"edits":edits(1)}),
+            );
+        }
+        let (token, queue) = pause_at_commit(&mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        if stop {
+            app.stop_ai_generation();
+            assert!(!app.ai.busy);
+        } else {
+            app.set_ai_execution_mode(AiExecutionMode::Confirm, &ctx);
+            app.set_ai_execution_mode(AiExecutionMode::Auto, &ctx);
+        }
+        assert!(token.is_cancelled());
+        app.poll_ai(&ctx);
+        app.ai.runtime_rpc_rx = Some(queue);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert!(!app.undo.can_undo());
+        assert_eq!(app.ai_calc_revision(), rev);
+        if stop {
+            app.start_ai_prompt("continue".into());
+            done(&server, &mut app, &ctx);
+            assert_eq!(app.ai.messages.last().unwrap().content, "完成");
+        } else {
+            app.stop_ai_generation();
+        }
+    }
+}
+
+#[test]
+fn disk_reload_rejects_queued_ai_commits_before_workbook_replacement() {
+    let env = TestEnv::new("reload_ai_commit");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (tool, args) in [
+        ("set_cells", json!({"edits":edits(1)})),
+        (
+            "run_python",
+            json!({"summary":"写入","code":"wb_set_cells([{'row':1,'col':1,'value':77}])"}),
+        ),
+    ] {
+        let ctx = egui::Context::default();
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        let path = env.path(&format!("{tool}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        app.wb = sheetcore::xlsx::load(&path).unwrap();
+        start(&server, &mut app, &ctx, tool, args);
+        let (_, queue) = pause_at_commit(&mut app, &ctx);
+        let rev = app.ai_calc_revision();
+        let uid = app.doc_uid;
+        assert!(app.reload_doc_tab_from_disk(uid), "{}", app.status);
+        assert!(app.tasks.busy && app.tasks.open_rx.is_some());
+        assert_eq!(app.ai_calc_revision(), rev);
+        // The worker can finish, but only poll_open can install its workbook.
+        app.drain_ai_host_rpc(&ctx);
+        app.ai.runtime_rpc_rx = Some(queue);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty, "{tool}");
+        assert!(!app.wb.dirty && !app.undo.can_undo());
+        assert_eq!(app.ai_calc_revision(), rev);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.tasks.open_rx.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_open();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        app.poll_ai(&ctx);
+        assert_ne!(app.doc_uid, uid);
+        assert!(!app.ai.busy && !app.undo.can_undo());
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+    }
+}
+
+#[test]
+fn disk_reload_keeps_the_cell_just_committed_by_the_editor() {
+    let env = TestEnv::new("reload_editor");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    let path = env.path("editing.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    start(&server, &mut app, &ctx, "set_cells", json!({"edits":edits(1)}));
+    let (_, queue) = pause_at_commit(&mut app, &ctx);
+    app.begin_edit(Some("120".to_owned()));
+    assert!(!app.wb.dirty);
+    assert!(!app.reload_doc_tab_from_disk(app.doc_uid));
+    assert!(app.tasks.open_rx.is_none());
+    let edit = app.undo.next_undo_id().expect("manual edit committed");
+    app.drain_ai_host_rpc(&ctx);
+    app.ai.runtime_rpc_rx = Some(queue);
+    done(&server, &mut app, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(120.));
+    assert!(app.wb.dirty && app.undo.can_undo());
+    assert_eq!(app.undo.next_undo_id(), Some(edit));
+    assert!(app.ai.messages.last().unwrap().undo_ids.is_empty());
+}
+
+#[test]
+fn manual_edit_after_preflight_wins_at_actual_commit() {
+    let _env = TestEnv::new("approval_past_check");
+    for mode in [AiExecutionMode::Confirm, AiExecutionMode::Auto] {
+        let ctx = egui::Context::default();
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = mode;
+        app.wb.sheet_mut(0).set(0, 0, number(16.));
+        start(
+            &server,
+            &mut app,
+            &ctx,
+            "set_cells",
+            json!({"edits":edits(1)}),
+        );
+        if mode == AiExecutionMode::Confirm {
+            wait_for_approval(&mut app, &ctx, 1);
+            app.answer_ai_confirmation(true, &ctx);
+        }
+        let (token, queue) = pause_at_commit(&mut app, &ctx);
+        typed(&mut app, 0, "120");
+        let rev = app.ai_calc_revision();
+        let id = app.undo.next_undo_id();
+        assert!(!token.is_cancelled());
+        app.drain_ai_host_rpc(&ctx);
+        app.ai.runtime_rpc_rx = Some(queue);
+        done(&server, &mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(120.));
+        assert_eq!(app.undo.next_undo_id(), id);
+        assert_eq!(rev, app.ai_calc_revision());
+        assert!(app.ai.messages.last().unwrap().undo_ids.is_empty());
+    }
+}
+#[test]
+fn restored_rollout_cannot_undo_manual_edit_with_reused_number() {
+    let env = TestEnv::new("restart_undo");
+    if let Ok(mode) = std::env::var("CELLAN_TEST_UNDO_MODE") {
+        let ctx = egui::Context::default();
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        let base = std::path::PathBuf::from(std::env::var_os("CELLAN_TEST_UNDO_BASE").unwrap());
+        assert!(base.starts_with(crate::test_env::run_root()));
+        let log = base.join("history.jsonl");
+        let book = base.join("book.xlsx");
+        app.wb.path = Some(book.clone());
+        app.ai.cfg.enable_rollout = true;
+        app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+        app.ai.cfg.confirm_blank_writes = true;
+        if mode == "write" {
+            start(
+                &server,
+                &mut app,
+                &ctx,
+                "set_cells",
+                json!({"edits":edits(1)}),
+            );
+            wait_for_approval(&mut app, &ctx, 0);
+            let rule = app
+                .ai
+                .pending_approval
+                .as_ref()
+                .unwrap()
+                .suggested_session_rule
+                .clone()
+                .unwrap();
+            app.resolve_ai_approval(ApprovalDecision::ApproveForSession { rule }, &ctx);
+            done(&server, &mut app, &ctx);
+            let last = app.ai.messages.last().unwrap();
+            assert_eq!(last.undo_ids.len(), 1);
+            std::fs::write(base.join("id"), last.undo_ids[0].to_string()).unwrap();
+            sheetcore::xlsx::save_atomic(&book, &app.wb).unwrap();
+            std::fs::copy(&app.list_ai_rollouts()[0], log).unwrap();
+        } else {
+            app.wb = sheetcore::xlsx::load(&book).unwrap();
+            typed(&mut app, 1, "200");
+            let id = app.undo.next_undo_id().unwrap();
+            assert_eq!(
+                id.to_string(),
+                std::fs::read_to_string(base.join("id")).unwrap()
+            );
+            let path = env.path("resume.jsonl");
+            std::fs::copy(&log, &path).unwrap();
+            app.resume_ai_rollout(&path).unwrap();
+            assert_eq!(app.ai.session_approval_count, 0);
+            assert!(app.ai.messages.iter().all(|m| m.undo_ids.is_empty()));
+            app.undo_last_ai_change();
+            assert_eq!(app.undo.next_undo_id(), Some(id));
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(77.));
+            assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(200.));
+        }
+        return;
+    }
+    for phase in ["write", "read"] {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::restored_rollout_cannot_undo_manual_edit_with_reused_number"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                "--test-threads=1",
+            ])
+            .env("CELLAN_TEST_UNDO_MODE", phase)
+            .env("CELLAN_TEST_UNDO_BASE", env.root())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && out.contains("1 passed"),
+            "{out} {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+}
+#[test]
+fn responses_followup_preserves_final_answer_phase() {
+    let _env = TestEnv::new("response_phase");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.wire_api = WireApi::Responses;
+    app.start_ai_prompt("hello".into());
+    let (s, _) = server.accept(&mut app, &ctx);
+    let response = json!({"type":"response.completed","response":{"id":"resp_review","output":[{"id":"msg_review","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"OK"}]}]}});
+    Llm::send_sse(s, response.clone());
+    poll_until_done(&mut app, &ctx);
+    app.start_ai_prompt("continue".into());
+    let (s, req) = server.accept(&mut app, &ctx);
+    let msg = req["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["role"] == "assistant")
+        .unwrap();
+
+    Llm::send_sse(s, response);
+    poll_until_done(&mut app, &ctx);
+    assert_eq!(msg["phase"], "final_answer");
+}
+#[test]
+fn markdown_example_in_native_mode_is_never_a_call() {
+    let _env = TestEnv::new("markdown_example");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.wire_api = WireApi::ChatCompletions;
+    app.ai.cfg.native_tools = true;
+    app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    app.start_ai_prompt("Example only".into());
+    let (s, req) = server.accept(&mut app, &ctx);
+    assert!(req["tools"].is_array());
+    let example = "示例如下，不执行。\n~~~xml\n<tool_call>{\"name\":\"set_cells\",\"arguments\":{\"edits\":[{\"cell\":\"A1\",\"value\":77}]}}</tool_call>\n~~~";
+    Llm::send_sse(
+        s,
+        json!({"choices":[{"delta":{"content":example},"finish_reason":"stop"}]}),
+    );
+
+    poll_until_done(&mut app, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert!(!app.undo.can_undo());
+    assert!(
+        app.ai
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("<tool_call>")
+    );
+}
+#[test]
+fn remote_compaction_survives_rollout_resume() {
+    use std::io::Write;
+    let _env = TestEnv::new("remote_compaction");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.wire_api = WireApi::Responses;
+    app.ai.cfg.enable_rollout = true;
+    let response = json!({"type":"response.completed","response":{"id":"resp_review","output":[{"id":"msg_review","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"OK"}]}]}});
+    for i in 0..3 {
+        app.start_ai_prompt(format!("first {i}"));
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_sse(s, response.clone());
+        poll_until_done(&mut app, &ctx);
+    }
+    app.compact_ai_session();
+    let (mut s, req) = server.accept(&mut app, &ctx);
+    assert!(req["input"].is_array());
+    let payload=json!({"object":"response.compaction","output":[{"type":"message","role":"user","content":[{"type":"input_text","text":"RETAINED_NOTE_314"}]},{"type":"compaction","encrypted_content":"opaque_compaction_abc"}]}).to_string();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    s.write_all(reply.as_bytes()).unwrap();
+    s.flush().unwrap();
+    drop(s);
+    run_to(&mut app, &ctx, |a| a.ai.last_compaction_notice.is_some());
+    app.start_ai_prompt("before reopen".to_owned());
+    let (s, before) = server.accept(&mut app, &ctx);
+    Llm::send_sse(s, response.clone());
+    poll_until_done(&mut app, &ctx);
+    let rollouts = app.list_ai_rollouts();
+    app.new_ai_chat();
+    app.resume_ai_rollout(&rollouts[0]).unwrap();
+    app.start_ai_prompt("after reopen".to_owned());
+    let (s, after) = server.accept(&mut app, &ctx);
+    Llm::send_sse(s, response.clone());
+    poll_until_done(&mut app, &ctx);
+    for marker in ["opaque_compaction_abc", "RETAINED_NOTE_314"] {
+        let found_before = before["input"].to_string().contains(marker);
+        let found_after = after["input"].to_string().contains(marker);
+
+        assert!(found_before && found_after);
+    }
+}
+
+#[test]
+fn cross_sheet_approval_pages_show_actual_ranges_and_apply_together() {
+    let _env = TestEnv::new("approval_pages");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.add_sheet();
+    app.sheet_idx = 0;
+    app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    let names = [app.wb.sheet(0).name.clone(), app.wb.sheet(1).name.clone()];
+    typed(&mut app, 0, "100");
+    start(
+        &server,
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({
+            "summary":"模型的摘要遗漏全部坐标",
+            "ops":[{"op":"set_cells","sheet":names[0],"edits":edits(1)},
+                   {"op":"set_cells","sheet":names[1],"edits":[{"cell":"B2","value":88}]}]
+        }),
+    );
+    wait_for_approval(&mut app, &ctx, 1);
+    let label = app.ai.confirmation_label.as_ref().unwrap();
+    assert!(label.contains(&format!("{}!A1", names[0])), "{label}");
+    assert!(label.contains(&format!("{}!B2", names[1])), "{label}");
+    for (page, at) in [(0, 0), (1, 1), (0, 0)] {
+        app.ai.select_approval_preview(page);
+        let view = app.ai.pending_preview.as_ref().unwrap();
+        assert_eq!(view.sheet_idx, page);
+        assert_eq!(view.rects, vec![(at, at, at, at)]);
+        assert_eq!(view.cells[0].3, if page == 0 { "77" } else { "88" });
+    }
+    app.answer_ai_confirmation(true, &ctx);
+    done(&server, &mut app, &ctx);
+    assert_eq!(app.wb.sheet(1).value(1, 1), Value::Number(88.));
+    app.undo_last_ai_change();
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(100.));
+    assert_eq!(app.wb.sheet(1).value(1, 1), Value::Empty);
+}
+
+#[test]
+fn evicting_an_already_stale_source_never_advances_its_revision() {
+    let _env = TestEnv::new("oldest_read");
+    let ctx = egui::Context::default();
+    let mut app = runtime_app(&ctx, &Llm::bind().base_url);
+    typed(&mut app, 0, "10");
+    let id = app.wb.sheet(0).identity;
+    let read = |app: &mut SheetApp, r: u32| {
+        app.record_runtime_read_obs(
+            Some(PendingReadObsSpec::Range(
+                RuntimeReadKind::InspectSheet,
+                id,
+                (r, 0, r, 0),
+            )),
+            &json!({"ok":true}),
+        );
+    };
+    for r in 0..64 {
+        read(&mut app, r);
+    }
+    assert!(app.check_runtime_read_drift().is_none());
+    typed(&mut app, 0, "11");
+    for r in 64..130 {
+        read(&mut app, r);
+        assert_eq!(app.ai.runtime_turn_reads.len(), 64);
+        assert!(app.check_runtime_read_drift().is_some());
+    }
+}
+
+#[test]
+fn python_and_search_results_remain_dependencies_across_retry() {
+    let _env = TestEnv::new("python_read_sources");
+    for python in [true, false] {
+        let ctx = egui::Context::default();
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        typed(&mut app, 0, "100");
+        if python {
+            let code = format!("wb_read_range('{}', 'A1:A1')", app.wb.sheet(0).name);
+            start(
+                &server,
+                &mut app,
+                &ctx,
+                "run_python",
+                json!({
+                    "summary":"读取 A1", "allow_workbook_writes":false, "code":code
+                }),
+            );
+        } else {
+            start(
+                &server,
+                &mut app,
+                &ctx,
+                "search_cells",
+                json!({"query":"100"}),
+            );
+        }
+        let (s, _) = server.accept(&mut app, &ctx);
+        assert!(!app.ai.runtime_turn_reads.is_empty(), "python={python}");
+        Llm::send_sse(s, json!({"error":{"message":"transient failure"}}));
+        poll_until_done(&mut app, &ctx);
+        typed(&mut app, 0, "120");
+        assert!(app.check_runtime_read_drift().is_some());
+        let checkpoint = app.undo.checkpoint();
+        app.retry_failed_ai_round();
+        let (s, _) = server.accept(&mut app, &ctx);
+        Llm::send_tool_call(
+            s,
+            "stale",
+            "set_cells",
+            &json!({"edits":[{"cell":"B1","value":100}]}),
+        );
+        poll_until_done(&mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        assert!(app.undo.ids_since(checkpoint).is_empty());
+    }
+}
+
+#[test]
+fn stopping_after_the_ui_commit_keeps_exactly_its_undo_ids() {
+    let _env = TestEnv::new("stop_after_commit");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    typed(&mut app, 1, "23");
+    let checkpoint = app.undo.checkpoint();
+    start(
+        &server,
+        &mut app,
+        &ctx,
+        "set_cells",
+        json!({"edits":edits(1)}),
+    );
+    let (_, queue) = pause_at_commit(&mut app, &ctx);
+    app.drain_ai_host_rpc(&ctx);
+    app.ai.runtime_rpc_rx = Some(queue);
+    let ids = app.undo.ids_since(checkpoint);
+    assert!(!ids.is_empty());
+    app.stop_ai_generation();
+    assert_eq!(app.ai.messages.last().unwrap().undo_ids, ids);
+    app.undo_last_ai_change();
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(23.));
+}
+
+#[test]
+fn sandbox_bulk_overwrite_requires_approval_before_cells_change() {
+    let _env = TestEnv::new("sandbox_threshold");
+    for n in [49, 50, 51] {
+        let ctx = egui::Context::default();
+        let server = Llm::bind();
+        let mut app = runtime_app(&ctx, &server.base_url);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+        for r in 0..n {
+            app.wb.sheet_mut(0).set(r, 0, number(1.0));
+        }
+        let code =
+            format!("wb_set_cells([{{'row': i+1, 'col': 1, 'value': 77}} for i in range({n})])");
+        start(
+            &server,
+            &mut app,
+            &ctx,
+            "run_python",
+            json!({"summary":"批量写入","code":code}),
+        );
+        if n >= 50 {
+            run_to(&mut app, &ctx, |a| {
+                a.ai.pending_approval.is_some() || !a.ai.busy
+            });
+            let req = app.ai.pending_approval.as_ref().unwrap();
+            assert!(req.suggested_session_rule.is_none());
+            assert!(req.risk >= crate::ai_runtime::protocol::RiskLevel::BulkOrStructural);
+            assert!(!app.undo.can_undo());
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.));
+            app.answer_ai_confirmation(n == 50, &ctx);
+        }
+        done(&server, &mut app, &ctx);
+        let expected = if n == 51 { 1. } else { 77. };
+        assert!((0..n).all(|r| app.wb.sheet(0).value(r, 0) == Value::Number(expected)));
+        assert_eq!(app.undo.can_undo(), n != 51);
+    }
+}
+
+#[test]
+fn embedded_image_overwrites_are_counted_once_in_host_preview() {
+    let _env = TestEnv::new("embedded_image_approval");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    let mut items = Vec::new();
+    for r in 1..=51 {
+        app.wb.sheet_mut(0).set(r - 1, 0, number(2.0));
+        items.push(json!({"cell":format!("A{r}"),"fit":if r == 51 {"contain"} else {"embed"},"virtual_path":"/input/image.png"}));
+    }
+    items.push(items[0].clone());
+    start(
+        &server,
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({"ops":[{"op":"insert_images","items":items}]}),
+    );
+    wait_for_approval(&mut app, &ctx, 50);
+    assert_eq!(app.ai.pending_preview.as_ref().unwrap().cells.len(), 50);
+    app.answer_ai_confirmation(false, &ctx);
+    done(&server, &mut app, &ctx);
+    assert!(!app.undo.can_undo());
+}
+
+#[test]
+fn whole_sheet_observation_tracks_appended_rows_and_own_formula_commits() {
+    let _env = TestEnv::new("sheet_growth");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    typed(&mut app, 0, "100");
+    start(&server, &mut app, &ctx, "inspect_sheet", json!({}));
+    let (s, _) = server.accept(&mut app, &ctx);
+    assert!(app.check_runtime_read_drift().is_none());
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    app.begin_edit(Some("120".to_owned()));
+    assert!(app.commit_edit(None));
+    assert!(app.check_runtime_read_drift().is_some());
+    Llm::send_tool_call(s, "reread", "inspect_sheet", &json!({}));
+    let (s, _) = server.accept(&mut app, &ctx);
+    assert!(app.check_runtime_read_drift().is_none());
+    Llm::send_tool_call(s, "overview", "inspect_workbook", &json!({}));
+    let (s, _) = server.accept(&mut app, &ctx);
+    Llm::send_tool_call(
+        s,
+        "formula",
+        "fill_formula_range",
+        &json!({
+            "range":"B1:B2","top_left_formula":"=A1*2"
+        }),
+    );
+    let (s, _) = server.accept(&mut app, &ctx);
+    assert!(app.check_runtime_read_drift().is_none());
+    assert!(
+        app.wb
+            .sheet(0)
+            .get(1, 1)
+            .is_some_and(|c| c.formula.is_some())
+    );
+    Llm::send_tool_call(
+        s,
+        "write",
+        "set_cells",
+        &json!({"edits":[{"cell":"C1","value":220}]}),
+    );
+    done(&server, &mut app, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(220.));
+}
+
+#[test]
+fn retry_cannot_consume_a_fresh_read_in_the_same_model_response() {
+    let _env = TestEnv::new("retry_mixed_response");
+    let ctx = egui::Context::default();
+    let server = Llm::bind();
+    let mut app = runtime_app(&ctx, &server.base_url);
+    app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    typed(&mut app, 0, "100");
+    start(
+        &server,
+        &mut app,
+        &ctx,
+        "inspect_sheet",
+        json!({"range":"A1"}),
+    );
+    let (s, _) = server.accept(&mut app, &ctx);
+    Llm::send_sse(s, json!({"error":{"message":"transient failure"}}));
+    poll_until_done(&mut app, &ctx);
+    typed(&mut app, 0, "120");
+    let checkpoint = app.undo.checkpoint();
+    app.retry_failed_ai_round();
+    let (s, _) = server.accept(&mut app, &ctx);
+    Llm::send_sse(
+        s,
+        json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"id":"refresh","type":"function","function":{
+            "name":"inspect_sheet","arguments":json!({"range":"A1"}).to_string()}},
+        {"index":1,"id":"stale","type":"function","function":{
+            "name":"set_cells","arguments":json!({"edits":[{"cell":"B1","value":100}]}).to_string()}}
+    ]},"finish_reason":"tool_calls"}]}),
+    );
+    let (s, req) = server.accept(&mut app, &ctx);
+    assert!(app.undo.ids_since(checkpoint).is_empty());
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+    let msgs = req["messages"].as_array().unwrap();
+    assert!(msgs[msgs.len() - 2]["content"].to_string().contains("120"));
+    assert!(
+        msgs.last().unwrap()["content"]
+            .to_string()
+            .contains("source_refreshed")
+    );
+    Llm::send_tool_call(
+        s,
+        "updated",
+        "set_cells",
+        &json!({"edits":[{"cell":"B1","value":120}]}),
+    );
+    done(&server, &mut app, &ctx);
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(120.));
+}

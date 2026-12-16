@@ -201,6 +201,19 @@ impl StagedWorkbookPatch {
         &self.exported_files
     }
 
+    /// Compare the final, deduplicated content edits with the immutable input
+    /// snapshot. Style-only edits and cells in newly created sheets are excluded.
+    pub(crate) fn overwritten_non_blank_cells(&self, snapshot: &Workbook) -> usize {
+        self.cell_edits.iter().map(|(&si, edits)| {
+            let Some(sheet) = snapshot.sheets.get(si) else {
+                return 0;
+            };
+            edits.iter().filter(|&(&(r, c), edit)| {
+                edit.cell.is_some() && sheet.get(r, c).is_some_and(|cell| !cell.is_blank())
+            }).count()
+        }).sum()
+    }
+
     pub(crate) fn requires_room_receipt(&self) -> bool {
         !self.sheet_ops.is_empty()
             || self.pictures.values().any(|pics| !pics.is_empty())
@@ -1024,7 +1037,6 @@ impl WorkbookBridge {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn range_reads(&self) -> impl Iterator<Item = (usize, (u32, u32, u32, u32), u64)> + '_ {
         self.range_reads.iter().map(|(&(si, rect), &hash)| (si, rect, hash))
     }
@@ -3100,6 +3112,30 @@ names
         assert_eq!(info["width"], 48);
         assert_eq!(info["height"], 24);
         assert_eq!(info["format"], "png");
+    }
+
+    #[test]
+    fn staged_overwrite_count_uses_original_cells_and_deduplicated_content_edits() {
+        let mut wb = Workbook::new_blank();
+        for row in 0..51 {
+            wb.sheet_mut(0).set(row, 0, Cell { value: Value::Number(9.0), formula: None });
+        }
+        let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &[], None).unwrap();
+        let edits: Vec<_> = (1..=50).map(|row| json!({
+            "row": row, "col": 1, "value": 1
+        })).collect();
+        unwrap_ok(bridge.handle_call(req("wb_set_cells", vec![json!(edits)], vec![])));
+        // Repeated content writes, newly populated blanks and styles don't add overwrites.
+        for row in [1, 52, 52] {
+            unwrap_ok(bridge.handle_call(req(
+                "wb_set_cell", vec![json!(row), json!(1), json!(2)], vec![],
+            )));
+        }
+        bridge.apply_staged_cell(0, 50, 0, StagedCellEdit {
+            bold: Some(true), ..Default::default()
+        });
+        assert_eq!(bridge.into_patch().overwritten_non_blank_cells(&wb), 50);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(9.0));
     }
 
     #[test]

@@ -255,6 +255,7 @@ impl SheetApp {
             sheetcore::display::normalize_cell_line_breaks(&mut txt, st.wrap);
             if !txt.is_empty() {
                 let cf_bold = ov.map(|o| o.bold).unwrap_or(false);
+                let cf_italic = ov.is_some_and(|o| o.italic);
                 let fmt_color = sheetcore::style::format_color(&cell.value, &st.format);
                 let mut base_color = ov.and_then(|o| o.color).or(fmt_color).unwrap_or(st.color);
                 let mut explicit_color = ov.and_then(|o| o.color).is_some()
@@ -413,66 +414,111 @@ impl SheetApp {
                     .sheet(self.sheet_idx)
                     .rich
                     .get(&(r, c));
-                // 竖排必须走普通文本路径；富文本分支按 run 横排，会吞掉 textRotation=255。
-                if let Some(runs) = rich_runs.filter(|_| !multiline && !st.vertical_text) {
-                    // 富文本：逐段排版、按段推进 x（Excel 的 run 顺序就是显示顺序）
-                    let fonts: Vec<(FontId, Color32)> = runs
-                        .iter()
-                        .map(|run| {
-                            let size = (run.size.unwrap_or(st.size) * 4.0 / 3.0
-                                * self.interaction.paint_scale
-                                * self.doc.view.zoom)
-                                .max(5.0);
-                            let run_name = run.font.as_deref().unwrap_or(font_name);
-                            // 富文本 run 没写 b 时继承单元格字重（Excel 的语义），
-                            // 只认 run.bold 的话整格粗体会在富文本路径里丢掉
-                            let rb = run.bold || st.bold;
-                            let (fam, fsz, synth) = if rb {
-                                bold_font(run_name, size)
-                            } else {
-                                (cell_family(run_name), size, false)
-                            };
-                            let _ = synth;
-                            (
-                                FontId::new(fsz, fam),
-                                run.color
-                                    .map(|c| {
-                                        super::retained::resolve_cell_text_color(
-                                            c,
-                                            false,
-                                            c != [0, 0, 0],
-                                            false,
-                                            effective_bg,
-                                            pal,
-                                        )
-                                    })
-                                    .unwrap_or(color),
-                            )
-                        })
-                        .collect();
-                    let galleys: Vec<_> = runs
-                        .iter()
-                        .zip(fonts.iter())
-                        .map(|(run, (f, c))| {
-                            let mut text = run.text.clone();
-                            sheetcore::display::normalize_cell_line_breaks(&mut text, st.wrap);
-                            Self::layout_cell_galley(
-                                painter, text, f.clone(), *c, run.italic || italic,
-                                run.vert_align, None, egui::Align::Min,
-                            )
-                        })
-                        .collect();
-                    let total: f32 = galleys.iter().map(|g| g.size().x).sum();
-                    let mut x = match align {
-                        Align2::CENTER_CENTER => {
-                            let raw = center_x - total / 2.0;
-                            if icon_shift > 0.0 { raw.max(usable_left) } else { raw }
-                        }
-                        Align2::RIGHT_CENTER => rect.max.x - right_pad - total,
-                        // Excel 的缩进 1 级约 3 个字符宽，按字号折算成像素
-                        _ => usable_left + indent_px,
+                // 竖排/旋转走普通文本路径；单行与自动换行/Alt+Enter 多行富文本统一按 LayoutJob 逐段排版。
+                if let Some(runs) = rich_runs.filter(|_| !st.vertical_text && st.rotation == 0 && !showing_formula) {
+                    let max_w = (rect.width() - 6.0 - right_pad - icon_shift - indent_px).max(8.0);
+                    let job_halign = match align {
+                        Align2::CENTER_CENTER => egui::Align::Center,
+                        Align2::RIGHT_CENTER => egui::Align::Max,
+                        _ => egui::Align::Min,
                     };
-                    let mut spill = if self.app.text_spill {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.halign = job_halign;
+                    job.wrap.max_width = if multiline { max_w } else { f32::INFINITY };
+                    for run in runs {
+                        let plain = run.is_plain();
+                        let eff_va = if plain { st.vert_align } else { run.vert_align };
+                        let base_rsz = (run.size.unwrap_or(st.size) * 4.0 / 3.0
+                            * self.interaction.paint_scale
+                            * self.doc.view.zoom)
+                            .max(5.0);
+                        let rsz = if eff_va != 0 {
+                            (base_rsz * 0.70).max(5.0)
+                        } else {
+                            base_rsz
+                        };
+                        let run_name = run.font.as_deref().filter(|f| !f.is_empty()).unwrap_or(font_name);
+                        let rb = (if plain { st.bold } else { run.bold })
+                            || cf_bold
+                            || table_header
+                            || pivot_vis.is_some_and(|pv| pv.bold);
+                        let ri = (if plain { st.italic } else { run.italic }) || cf_italic;
+                        let ru = if plain {
+                            st.underline && !st.accounting_underline
+                        } else {
+                            run.underline
+                        };
+                        let rstrike = if plain {
+                            st.strikethrough
+                        } else {
+                            run.strikethrough
+                        };
+                        let (rfam, rfsz, _) = if rb {
+                            bold_font(run_name, rsz)
+                        } else {
+                            (cell_family(run_name), rsz, false)
+                        };
+                        let rc_col = run
+                            .color
+                            .map(|c| {
+                                super::retained::resolve_cell_text_color(
+                                    c,
+                                    false,
+                                    c != [0, 0, 0],
+                                    false,
+                                    effective_bg,
+                                    pal,
+                                )
+                            })
+                            .unwrap_or(color);
+                        job.append(
+                            &run.text,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: FontId::new(rfsz, rfam),
+                                color: rc_col,
+                                italics: ri,
+                                underline: if ru {
+                                    Stroke::new(1.0_f32, rc_col)
+                                } else {
+                                    Stroke::NONE
+                                },
+                                strikethrough: if rstrike {
+                                    Stroke::new(1.0_f32, rc_col)
+                                } else {
+                                    Stroke::NONE
+                                },
+                                valign: match eff_va {
+                                    1 => egui::Align::TOP,
+                                    2 => egui::Align::BOTTOM,
+                                    _ => egui::Align::Center,
+                                },
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    sheetcore::display::normalize_cell_line_breaks(&mut job.text, st.wrap);
+                    let galley = painter.layout_job(job);
+                    let gh = galley.size().y;
+                    let grect = galley.rect;
+                    let x = match align {
+                        Align2::CENTER_CENTER => {
+                            let raw = center_x - (grect.min.x + grect.width() * 0.5);
+                            if icon_shift > 0.0 { raw.max(usable_left - grect.min.x) } else { raw }
+                        }
+                        Align2::RIGHT_CENTER => rect.max.x - right_pad - grect.max.x,
+                        _ => usable_left + indent_px - grect.min.x,
+                    };
+                    let y = if st.valign == 1 {
+                        rect.min.y + 3.0
+                    } else if st.valign == 3 {
+                        let base = rect.max.y - 3.0 - gh;
+                        if multiline { base.max(rect.min.y + 2.0) } else { base }
+                    } else {
+                        let base = rect.center().y - gh * 0.5;
+                        if multiline { base.max(rect.min.y + 2.0) } else { base }
+                    };
+                    let mut spill = if !multiline && self.app.text_spill {
                         self.spill_clip_indexed(r, c, rect, align, &self.caches.paint_merges, pane_clip)
                     } else {
                         text_cell_rect
@@ -487,35 +533,7 @@ impl SheetApp {
                             r, c, spill.min.x, spill.max.x, rect.min.x, rect.max.x
                         ));
                     }
-                    for (g, (_, c)) in galleys.into_iter().zip(fonts.iter()) {
-                        let w = g.size().x;
-                        let gh = g.size().y;
-                        let vpad = ((rect.height() - gh) * 0.5).clamp(1.0, 3.0);
-                        let y = if st.valign == 1 {
-                            rect.min.y + vpad
-                        } else if st.valign == 3 {
-                            rect.max.y - vpad - gh
-                        } else {
-                            rect.center().y - gh / 2.0
-                        };
-
-                        clipped.galley(egui::pos2(x, y), g.clone(), *c);
-                        if st.underline && !st.accounting_underline {
-                            let uy = y + gh - 1.0;
-                            clipped.line_segment(
-                                [egui::pos2(x, uy), egui::pos2(x + w, uy)],
-                                Stroke::new(1.0_f32, color),
-                            );
-                            if st.double_underline {
-                                let uy2 = uy + 2.0;
-                                clipped.line_segment(
-                                    [egui::pos2(x, uy2), egui::pos2(x + w, uy2)],
-                                    Stroke::new(1.0_f32, color),
-                                );
-                            }
-                        }
-                        x += w;
-                    }
+                    clipped.galley(egui::pos2(x, y), galley, color);
                 } else if multiline && !st.vertical_text {
                     let max_w = (rect.width() - 6.0 - right_pad - icon_shift - indent_px).max(8.0);
                     let galley = Self::layout_cell_galley(

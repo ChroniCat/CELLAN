@@ -33,11 +33,20 @@ pub(crate) enum CtxAct {
     InsertCols,
     InsertRowsCount(u32),
     InsertColsCount(u32),
+    InsertRowsBelow,
+    InsertRowsBelowCount(u32),
+    InsertColsRight,
+    InsertColsRightCount(u32),
+    InsertInterleavedRows,
+    InsertInterleavedCols,
+    InsertCopiedRows,
+    InsertCopiedCols,
     DeleteShiftLeft,
     DeleteShiftUp,
     DeleteRows,
     DeleteCols,
     DeleteEmptyRows,
+    DeleteEmptyCols,
     ClearContents,
     ClearAll,
     ClearFormats,
@@ -75,6 +84,18 @@ pub(crate) enum CtxAct {
     UnhideRows,
     HideCols,
     UnhideCols,
+    FreezeToRow,
+    FreezeToCol,
+    UnfreezePanes,
+    GroupRows,
+    UngroupRows,
+    GroupCols,
+    UngroupCols,
+    ClearOutline,
+    HeadSortAsc,
+    HeadSortDesc,
+    HeadCopyStat { is_col: bool, bit: u8 },
+    HeadStatFormula(HeadStatTarget, HeadStatFunc),
     // 工作表标签
     InsertSheet,
     DeleteSheet,
@@ -123,14 +144,123 @@ pub(crate) enum CtxAct {
     PivotDelete,
 }
 
-/// 行内数量输入类型（用于右键菜单「插入 [N] 行/列」）
+/// 行内数量输入类型（用于右键菜单「上方/下方插入 [N] 行」「左侧/右侧插入 [N] 列」）
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CtxInlineCount {
     Rows,
+    RowsBelow,
     Cols,
+    ColsRight,
 }
 
-/// 一行菜单项；`strip` 为真的行画粘贴选项图标条
+/// 行统计 / 列统计支持的聚合函数。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HeadStatFunc {
+    Sum,
+    Average,
+    Count,
+    Max,
+    Min,
+}
+
+impl HeadStatFunc {
+    pub(crate) fn excel_name(self) -> &'static str {
+        match self {
+            Self::Sum => "SUM",
+            Self::Average => "AVERAGE",
+            Self::Count => "COUNT",
+            Self::Max => "MAX",
+            Self::Min => "MIN",
+        }
+    }
+
+    pub(crate) fn subtotal_code(self) -> u8 {
+        match self {
+            Self::Sum => 109,
+            Self::Average => 101,
+            Self::Count => 102,
+            Self::Max => 104,
+            Self::Min => 105,
+        }
+    }
+
+    pub(crate) fn zh_label(self) -> &'static str {
+        match self {
+            Self::Sum => "合计",
+            Self::Average => "平均值",
+            Self::Count => "计数",
+            Self::Max => "最大值",
+            Self::Min => "最小值",
+        }
+    }
+
+    pub(crate) fn en_label(self) -> &'static str {
+        match self {
+            Self::Sum => "Total",
+            Self::Average => "Average",
+            Self::Count => "Count",
+            Self::Max => "Max",
+            Self::Min => "Min",
+        }
+    }
+
+    pub(crate) fn menu_title(self) -> &'static str {
+        let p = crate::i18n::pick;
+        match self {
+            Self::Sum => p("求和 (SUM)", "Sum (SUM)"),
+            Self::Average => p("平均值 (AVERAGE)", "Average (AVERAGE)"),
+            Self::Count => p("计数 (COUNT)", "Count (COUNT)"),
+            Self::Max => p("最大值 (MAX)", "Max (MAX)"),
+            Self::Min => p("最小值 (MIN)", "Min (MIN)"),
+        }
+    }
+}
+
+/// 行统计 / 列统计生成汇总公式的目标位置。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HeadStatTarget {
+    /// 在所选行下方插入一行汇总行（对各数值列按所选行汇总）。
+    InsertSummaryRowBelow,
+    /// 在所选行数据右侧空白列写入每行汇总公式。
+    AppendRowSummaryRight,
+    /// 在所选列右侧插入一列汇总列（对各数据行按所选列汇总）。
+    InsertSummaryColRight,
+    /// 在所选列数据下方空白行写入每列汇总公式。
+    AppendColSummaryBelow,
+}
+
+/// 剪贴板中可用于「插入已复制/已剪切的行或列」的整轴快照摘要。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HeadClipInsertKind {
+    CopiedRows(u32),
+    CutRows(u32),
+    CopiedCols(u32),
+    CutCols(u32),
+}
+
+/// 行号 / 列标右键菜单使用的选中统计摘要（只读快照，复用 `selection_stats` 缓存与后台统计）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeadSelectionSummary {
+    pub(crate) total_selected: u32,
+    pub(crate) interval_count: usize,
+    pub(crate) visible_selected: u32,
+    pub(crate) hidden_selected: u32,
+    pub(crate) calculating: bool,
+    pub(crate) items: Vec<crate::selection_stats::StatusStatItem>,
+    pub(crate) copy_all: String,
+}
+
+/// 行号 / 列标右键菜单内的多选实时统计卡片条（支持点击快捷复制）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeadStatStrip {
+    pub(crate) is_col: bool,
+    pub(crate) header_text: String,
+    pub(crate) calculating: bool,
+    /// 可单击复制的统计芯片 `(标签, 展示值, 复制原值, 动作)`。
+    pub(crate) chips: Vec<(String, String, String, CtxAct)>,
+}
+
+/// 一行菜单项；`strip` 为真的行画粘贴选项图标条；`stat_strip` 为 `Some` 的行画多选行列统计卡片条。
 pub(crate) struct CtxRow {
     pub(crate) label: Cow<'static, str>,
     pub(crate) icon: Option<Icon>,
@@ -138,9 +268,11 @@ pub(crate) struct CtxRow {
     pub(crate) act: Option<CtxAct>,
     pub(crate) children: Vec<CtxRow>,
     pub(crate) strip: bool,
+    /// 行号/列标多选时的快捷统计摘要条
+    pub(crate) stat_strip: Option<HeadStatStrip>,
     /// 颜色块（标签颜色子菜单用）
     pub(crate) swatch: Option<[u8; 3]>,
-    /// 行内插入数量输入框（行号/列标右键「插入」与单元格「插入 > 工作表行/列」）
+    /// 行内插入数量输入框（行号/列标右键「上方/下方插入」与单元格「插入 > 工作表行/列」）
     pub(crate) inline_count: Option<CtxInlineCount>,
     pub(crate) enabled: bool,
     pub(crate) checked: bool,
@@ -160,6 +292,7 @@ impl CtxRow {
             act: Some(act),
             children: Vec::new(),
             strip: false,
+            stat_strip: None,
             swatch: None,
             inline_count: None,
             enabled: true,
@@ -179,6 +312,7 @@ impl CtxRow {
             act: None,
             children,
             strip: false,
+            stat_strip: None,
             swatch: None,
             inline_count: None,
             enabled: true,
@@ -200,6 +334,23 @@ impl CtxRow {
             act: Some(act),
             children,
             strip: false,
+            stat_strip: None,
+            swatch: None,
+            inline_count: None,
+            enabled: true,
+            checked: false,
+        }
+    }
+
+    pub(crate) fn stat_strip(strip: HeadStatStrip) -> Self {
+        Self {
+            label: Cow::Borrowed(""),
+            icon: None,
+            shortcut: "",
+            act: None,
+            children: Vec::new(),
+            strip: false,
+            stat_strip: Some(strip),
             swatch: None,
             inline_count: None,
             enabled: true,
@@ -230,6 +381,7 @@ impl CtxRow {
             act: None,
             children: Vec::new(),
             strip: false,
+            stat_strip: None,
             swatch: None,
             inline_count: None,
             enabled: false,
@@ -245,6 +397,7 @@ impl CtxRow {
             act: None,
             children: Vec::new(),
             strip: true,
+            stat_strip: None,
             swatch: None,
             inline_count: None,
             enabled: true,
@@ -253,7 +406,7 @@ impl CtxRow {
     }
 
     pub(crate) fn is_sep(&self) -> bool {
-        self.label.is_empty() && !self.strip
+        self.label.is_empty() && !self.strip && self.stat_strip.is_none()
     }
 
     pub(crate) fn is_split(&self) -> bool {
@@ -302,6 +455,7 @@ pub(crate) const TAB_COLORS: [(&str, [u8; 3]); 8] = [
 pub(crate) const CTX_W: f32 = 246.0;
 pub(crate) const CTX_ROW_H: f32 = 26.0;
 pub(crate) const CTX_STRIP_H: f32 = 50.0;
+pub(crate) const CTX_STAT_STRIP_H: f32 = 48.0;
 
 // ============================================================================
 // 2. Pure Menu Row Builders & Focus Navigation Helpers
@@ -327,47 +481,9 @@ pub(crate) fn ctx_clear_children() -> Vec<CtxRow> {
     ]
 }
 
-/// 行号 / 列标菜单（Excel 365 / WPS 行头与列头菜单，条目一致，只是「行高/列宽」互换）
+/// 行号 / 列标默认菜单快照（对齐 WPS 表格增强版：上方/下方插行、左侧/右侧插列、行统计/列统计、冻结、组合、列标排序筛选）
 pub(crate) fn ctx_head_rows(is_col: bool) -> Vec<CtxRow> {
-    let p = crate::i18n::pick;
-    let size_label = if is_col { p("列宽…", "Column Width…") } else { p("行高…", "Row Height…") };
-    let fit_label = if is_col { p("最适合的列宽", "AutoFit Column Width") } else { p("最适合的行高", "AutoFit Row Height") };
-    let size_act = if is_col { CtxAct::SetColWidth } else { CtxAct::SetRowHeight };
-    let fit_act = if is_col { CtxAct::AutofitCols } else { CtxAct::AutofitRows };
-    let hide_act = if is_col { CtxAct::HideCols } else { CtxAct::HideRows };
-    let unhide_act = if is_col { CtxAct::UnhideCols } else { CtxAct::UnhideRows };
-    let ins = if is_col { CtxAct::InsertCols } else { CtxAct::InsertRows };
-    let del = if is_col { CtxAct::DeleteCols } else { CtxAct::DeleteRows };
-    vec![
-        CtxRow::item(p("剪切", "Cut"), Some(Icon::Cut), "Ctrl+X", CtxAct::Cut),
-        CtxRow::item(p("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
-        CtxRow::item(p("粘贴", "Paste"), Some(Icon::Paste), "Ctrl+V", CtxAct::Paste),
-        CtxRow::paste_strip(),
-        CtxRow::sep(),
-        CtxRow::item(p("选择性粘贴…", "Paste Special…"), None, "Ctrl+Alt+V", CtxAct::PasteSpecial),
-        CtxRow::sep(),
-        CtxRow::item(p("插入", "Insert"), Some(Icon::Plus), "", ins)
-            .with_inline_count(if is_col {
-                CtxInlineCount::Cols
-            } else {
-                CtxInlineCount::Rows
-            }),
-        CtxRow::item(p("删除", "Delete"), Some(Icon::DeleteCell), "", del),
-        CtxRow::split(
-            p("清除内容", "Clear Contents"),
-            Some(Icon::Eraser),
-            "Delete",
-            CtxAct::ClearContents,
-            ctx_clear_children(),
-        ),
-        CtxRow::sep(),
-        CtxRow::item(size_label, None, "", size_act),
-        CtxRow::item(fit_label, None, "", fit_act),
-        CtxRow::item(p("隐藏", "Hide"), None, "", hide_act),
-        CtxRow::item(p("取消隐藏", "Unhide"), None, "", unhide_act),
-        CtxRow::sep(),
-        CtxRow::item(p("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
-    ]
+    build_head_ctx_menu_rows(&HeadCtxMenuInput::default_for(is_col))
 }
 
 /// 工作表标签菜单
@@ -493,6 +609,8 @@ pub(crate) fn ctx_menu_height(rows: &[CtxRow]) -> f32 {
     for r in rows {
         h += if r.strip {
             CTX_STRIP_H
+        } else if r.stat_strip.is_some() {
+            CTX_STAT_STRIP_H
         } else if r.is_sep() {
             8.0
         } else {
@@ -504,7 +622,13 @@ pub(crate) fn ctx_menu_height(rows: &[CtxRow]) -> f32 {
 
 pub(crate) fn ctx_row_focusable(rows: &[CtxRow], i: usize) -> bool {
     rows.get(i)
-        .map(|r| r.enabled && !r.is_sep() && !r.strip && (r.act.is_some() || !r.children.is_empty()))
+        .map(|r| {
+            r.enabled
+                && !r.is_sep()
+                && !r.strip
+                && r.stat_strip.is_none()
+                && (r.act.is_some() || !r.children.is_empty())
+        })
         .unwrap_or(false)
 }
 
@@ -530,6 +654,8 @@ pub(crate) fn ctx_row_top(rows: &[CtxRow], idx: usize, start: f32) -> f32 {
     for r in rows.iter().take(idx) {
         y += if r.strip {
             CTX_STRIP_H
+        } else if r.stat_strip.is_some() {
+            CTX_STAT_STRIP_H
         } else if r.is_sep() {
             8.0
         } else {
@@ -689,10 +815,156 @@ pub(crate) fn build_cell_ctx_menu_rows(
     rows
 }
 
-/// 行号 / 列标右键菜单灰态计算所需的只读上下文快照。
-#[derive(Clone, Copy, Debug)]
+/// 提取选区在行轴或列轴上的去重、有序、相邻合并后的闭区间列表。
+pub(crate) fn selected_axis_intervals(
+    rects: &[(u32, u32, u32, u32)],
+    is_col: bool,
+) -> Vec<(u32, u32)> {
+    let mut intervals: Vec<(u32, u32)> = rects
+        .iter()
+        .map(|&(r1, c1, r2, c2)| {
+            if is_col {
+                (c1.min(c2), c1.max(c2))
+            } else {
+                (r1.min(r2), r1.max(r2))
+            }
+        })
+        .collect();
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged
+}
+
+/// 统计已选行/列区间中的总数、区间数、可见数与隐藏数（O(intervals + hidden_intervals)，不逐行扫描百万行）。
+pub(crate) fn compute_head_selection_metrics(
+    sh: &sheetcore::Sheet,
+    rects: &[(u32, u32, u32, u32)],
+    is_col: bool,
+) -> (u32, usize, u32, u32) {
+    let intervals = selected_axis_intervals(rects, is_col);
+    let interval_count = intervals.len();
+    let total: u64 = intervals
+        .iter()
+        .map(|&(lo, hi)| u64::from(hi - lo) + 1)
+        .sum();
+    let axis = if is_col { &sh.cols } else { &sh.rows };
+    let count_zero_in = |lo: u32, hi: u32| -> u64 {
+        let mut z = 0u64;
+        if axis.default_size() > 0.0 {
+            let spans = axis.spans();
+            let k = spans.partition_point(|s| s.end < lo);
+            for sp in &spans[k..] {
+                if sp.start > hi {
+                    break;
+                }
+                if sp.size <= 0.0 {
+                    z += u64::from(sp.end.min(hi) - sp.start.max(lo)) + 1;
+                }
+            }
+        } else {
+            let mut cur = lo;
+            let spans = axis.spans();
+            let k = spans.partition_point(|s| s.end < lo);
+            for sp in &spans[k..] {
+                if sp.start > hi {
+                    break;
+                }
+                if sp.start > cur {
+                    z += u64::from(sp.start - cur);
+                }
+                let s = sp.start.max(lo);
+                let e = sp.end.min(hi);
+                if sp.size <= 0.0 {
+                    z += u64::from(e - s) + 1;
+                }
+                if e >= hi {
+                    cur = hi.saturating_add(1);
+                    break;
+                }
+                cur = e.saturating_add(1);
+            }
+            if cur <= hi {
+                z += u64::from(hi - cur) + 1;
+            }
+        }
+        z
+    };
+    let mut hidden: u64 = 0;
+    for &(lo, hi) in &intervals {
+        if is_col {
+            // 隐藏列 = hidden_cols ∪ zero-width cols（避免双计：仅在 complement_in 内计 0 宽列）
+            let vis_after_flag = sh.hidden_cols.complement_in(lo, hi);
+            let vis_flag_cnt: u64 = vis_after_flag
+                .iter()
+                .map(|&(a, b)| u64::from(b - a) + 1)
+                .sum();
+            let flag_hidden = (u64::from(hi - lo) + 1).saturating_sub(vis_flag_cnt);
+            let zero_hidden: u64 = vis_after_flag
+                .iter()
+                .map(|&(a, b)| count_zero_in(a, b))
+                .sum();
+            hidden += flag_hidden + zero_hidden;
+        } else {
+            let after_filter = sh.hidden_rows.complement_in(lo, hi);
+            let mut vis_after_flags = Vec::with_capacity(after_filter.len());
+            if sh.hidden_rows_user.is_empty() {
+                vis_after_flags = after_filter;
+            } else {
+                for (a, b) in after_filter {
+                    vis_after_flags.extend(sh.hidden_rows_user.complement_in(a, b));
+                }
+            }
+            let vis_flag_cnt: u64 = vis_after_flags
+                .iter()
+                .map(|&(a, b)| u64::from(b - a) + 1)
+                .sum();
+            let flag_hidden = (u64::from(hi - lo) + 1).saturating_sub(vis_flag_cnt);
+            let zero_hidden: u64 = vis_after_flags
+                .iter()
+                .map(|&(a, b)| count_zero_in(a, b))
+                .sum();
+            hidden += flag_hidden + zero_hidden;
+        }
+    }
+    let total_u32 = total.min(u64::from(u32::MAX)) as u32;
+    let hidden_u32 = hidden.min(total).min(u64::from(u32::MAX)) as u32;
+    let visible_u32 = total_u32.saturating_sub(hidden_u32);
+    (total_u32, interval_count, visible_u32, hidden_u32)
+}
+
+/// 计算当前选区在行/列轴上的分级显示能力：`(所选区间是否含分级, 当前表是否存在任何分级)`。
+pub(crate) fn head_selection_outline_caps(
+    sh: &sheetcore::Sheet,
+    rects: &[(u32, u32, u32, u32)],
+    is_col: bool,
+) -> (bool, bool) {
+    let has_any = !sh.row_levels.is_empty() || !sh.col_levels.is_empty();
+    let levels = if is_col { &sh.col_levels } else { &sh.row_levels };
+    if levels.is_empty() {
+        return (false, has_any);
+    }
+    let intervals = selected_axis_intervals(rects, is_col);
+    let has_sel = levels.keys().any(|&k| {
+        let pos = intervals.partition_point(|&(_, hi)| hi < k);
+        intervals.get(pos).is_some_and(|&(lo, hi)| k >= lo && k <= hi)
+    });
+    (has_sel, has_any)
+}
+
+/// 行号 / 列标右键菜单灰态与动态条目计算所需的只读上下文快照。
+#[derive(Clone, Debug)]
 pub(crate) struct HeadCtxMenuInput {
     pub(crate) is_col: bool,
+    pub(crate) clicked_idx: u32,
     pub(crate) blocked: bool,
     pub(crate) paste_ok: bool,
     pub(crate) del_note_ok: bool,
@@ -701,60 +973,576 @@ pub(crate) struct HeadCtxMenuInput {
     pub(crate) del_obj_ok: bool,
     pub(crate) can_hide: bool,
     pub(crate) can_unhide: bool,
+    pub(crate) clip_insert: Option<HeadClipInsertKind>,
+    pub(crate) current_freeze: Option<(u32, u32)>,
+    pub(crate) has_filter: bool,
+    pub(crate) filter_has_criteria: bool,
+    pub(crate) has_selected_outline: bool,
+    pub(crate) has_any_outline: bool,
+    pub(crate) can_insert_after: bool,
+    pub(crate) summary: HeadSelectionSummary,
 }
 
-/// 计算当前行/列选区是否允许执行「隐藏」与「取消隐藏」。
+impl HeadCtxMenuInput {
+    pub(crate) fn default_for(is_col: bool) -> Self {
+        Self {
+            is_col,
+            clicked_idx: 0,
+            blocked: false,
+            paste_ok: true,
+            del_note_ok: false,
+            del_dv_ok: false,
+            del_link_ok: false,
+            del_obj_ok: false,
+            can_hide: true,
+            can_unhide: false,
+            clip_insert: None,
+            current_freeze: None,
+            has_filter: false,
+            filter_has_criteria: false,
+            has_selected_outline: false,
+            has_any_outline: false,
+            can_insert_after: true,
+            summary: HeadSelectionSummary {
+                total_selected: 1,
+                interval_count: 1,
+                visible_selected: 1,
+                hidden_selected: 0,
+                calculating: false,
+                items: Vec::new(),
+                copy_all: String::new(),
+            },
+        }
+    }
+}
+
+/// 计算当前行/列单选区是否允许执行「隐藏」与「取消隐藏」。
 pub(crate) fn compute_head_hide_caps(
     sh: &sheetcore::Sheet,
     sel_rect: (u32, u32, u32, u32),
     is_col: bool,
     blocked: bool,
 ) -> (bool, bool) {
-    let (r1, c1, r2, c2) = sel_rect;
-    let can_hide = if is_col {
-        !blocked
-            && (c2 - c1 + 1) < 16_384
-            && sh.hidden_cols.len() + (c2 - c1 + 1) as usize <= 16_383
+    compute_head_hide_caps_multi(sh, &[sel_rect], is_col, blocked)
+}
+
+/// 计算多选区（含 Ctrl 不连续多选）下是否允许执行「隐藏」与「取消隐藏」。
+pub(crate) fn compute_head_hide_caps_multi(
+    sh: &sheetcore::Sheet,
+    rects: &[(u32, u32, u32, u32)],
+    is_col: bool,
+    blocked: bool,
+) -> (bool, bool) {
+    let intervals = selected_axis_intervals(rects, is_col);
+    if intervals.is_empty() {
+        return (false, false);
+    }
+    let limit: usize = if is_col { 16_384 } else { 1_048_576 };
+    let max_idx: u32 = if is_col { 16_383 } else { 1_048_575 };
+    let mut newly_hidden: usize = 0;
+    let mut total_selected: usize = 0;
+    for &(lo, hi) in &intervals {
+        total_selected = total_selected.saturating_add((hi - lo) as usize + 1);
+        let vis = if is_col {
+            sh.hidden_cols.complement_in(lo, hi)
+        } else {
+            sh.hidden_rows_user.complement_in(lo, hi)
+        };
+        for (a, b) in vis {
+            newly_hidden = newly_hidden.saturating_add((b - a) as usize + 1);
+        }
+    }
+    let cur_hidden = if is_col {
+        sh.hidden_cols.len()
     } else {
-        !blocked
-            && (r2 - r1 + 1) < 1_048_576
-            && sh.hidden_rows_user.len() + (r2 - r1 + 1) as usize <= 1_048_575
+        sh.hidden_rows_user.len()
     };
-    let can_unhide = if is_col {
-        let lo = c1.saturating_sub(1);
-        let hi = c2.saturating_add(1).min(16_383);
-        !blocked
-            && (sh.hidden_cols.intersects_range(lo, hi)
-                || axis_has_zero_in_range(&sh.cols, lo, hi))
-    } else {
-        let lo = r1.saturating_sub(1);
-        let hi = r2.saturating_add(1).min(1_048_575);
-        !blocked
-            && (sh.hidden_rows_user.intersects_range(lo, hi)
-                || axis_has_zero_in_range(&sh.rows, lo, hi))
-    };
+    let can_hide = !blocked
+        && total_selected < limit
+        && cur_hidden.saturating_add(newly_hidden) < limit;
+    let can_unhide = !blocked
+        && intervals.iter().any(|&(a, b)| {
+            let lo = a.saturating_sub(1);
+            let hi = b.saturating_add(1).min(max_idx);
+            if is_col {
+                sh.hidden_cols.intersects_range(lo, hi)
+                    || axis_has_zero_in_range(&sh.cols, lo, hi)
+            } else {
+                sh.hidden_rows_user.intersects_range(lo, hi)
+                    || axis_has_zero_in_range(&sh.rows, lo, hi)
+            }
+        });
     (can_hide, can_unhide)
 }
 
-/// 动态计算行号/列标右键菜单各行灰态
+fn format_head_selection_caption(is_col: bool, summary: &HeadSelectionSummary) -> String {
+    let en = crate::i18n::is_en();
+    let total = summary.total_selected.max(1);
+    let vis = summary.visible_selected;
+    let hid = summary.hidden_selected;
+    let areas = summary.interval_count;
+    if en {
+        let unit = if is_col {
+            if total == 1 { "col" } else { "cols" }
+        } else if total == 1 {
+            "row"
+        } else {
+            "rows"
+        };
+        let prefix = if areas > 1 {
+            format!("{areas} areas · {total} {unit}")
+        } else {
+            format!("Selected {total} {unit}")
+        };
+        if hid > 0 {
+            format!("{prefix} ({vis} vis, {hid} hidden)")
+        } else {
+            prefix
+        }
+    } else {
+        let unit = if is_col { "列" } else { "行" };
+        let prefix = if areas > 1 {
+            format!("已选 {areas} 处，共 {total} {unit}")
+        } else {
+            format!("已选 {total} {unit}")
+        };
+        if hid > 0 {
+            format!("{prefix}（可见 {vis}，隐藏 {hid}）")
+        } else {
+            prefix
+        }
+    }
+}
+
+fn build_head_stat_strip(is_col: bool, summary: &HeadSelectionSummary) -> HeadStatStrip {
+    let p = crate::i18n::pick;
+    let title = if is_col {
+        p("列统计", "Column Stats")
+    } else {
+        p("行统计", "Row Stats")
+    };
+    let caption = format_head_selection_caption(is_col, summary);
+    let header_text = format!("{title} · {caption}");
+    // 芯片按高频优先顺序选取最多 3 项：求和(8)、平均值(1)、计数(2)
+    let mut chips = Vec::new();
+    if !summary.calculating {
+        for wanted_bit in [8u8, 1u8, 2u8] {
+            if let Some(item) = summary.items.iter().find(|it| it.bit == wanted_bit) {
+                chips.push((
+                    item.label.to_string(),
+                    item.display_value.clone(),
+                    item.copy_value.clone(),
+                    CtxAct::HeadCopyStat {
+                        is_col,
+                        bit: item.bit,
+                    },
+                ));
+            }
+        }
+    }
+    HeadStatStrip {
+        is_col,
+        header_text,
+        calculating: summary.calculating,
+        chips,
+    }
+}
+
+fn build_head_stats_children(input: &HeadCtxMenuInput) -> Vec<CtxRow> {
+    let p = crate::i18n::pick;
+    let is_col = input.is_col;
+    let mut kids = Vec::new();
+    let count_caption = format_head_selection_caption(is_col, &input.summary);
+    kids.push(CtxRow::item(
+        count_caption,
+        Some(Icon::Sum),
+        p("复制", "Copy"),
+        CtxAct::HeadCopyStat { is_col, bit: 0 },
+    ));
+    if input.summary.calculating {
+        kids.push(
+            CtxRow::item(
+                p("统计计算中…", "Calculating stats…"),
+                None,
+                "",
+                CtxAct::HeadCopyStat { is_col, bit: 0 },
+            )
+            .with_enabled(false),
+        );
+    } else {
+        // 统一展示顺序：求和 / 平均值 / 计数 / 数值计数 / 最大值 / 最小值
+        for bit in [8u8, 1u8, 2u8, 4u8, 32u8, 16u8] {
+            if let Some(item) = input.summary.items.iter().find(|it| it.bit == bit) {
+                kids.push(CtxRow::item(
+                    format!("{}: {}", item.label, item.display_value),
+                    None,
+                    p("复制", "Copy"),
+                    CtxAct::HeadCopyStat { is_col, bit },
+                ));
+            }
+        }
+        if !input.summary.copy_all.is_empty() {
+            kids.push(CtxRow::item(
+                p("复制全部统计结果", "Copy All Stats"),
+                Some(Icon::Copy),
+                "",
+                CtxAct::HeadCopyStat { is_col, bit: 255 },
+            ));
+        }
+    }
+    kids.push(CtxRow::sep());
+    let (primary_target, primary_prefix, secondary_target, secondary_prefix) = if is_col {
+        (
+            HeadStatTarget::InsertSummaryColRight,
+            p("右侧插入汇总列", "Insert Summary Col"),
+            HeadStatTarget::AppendColSummaryBelow,
+            p("底部添加列汇总", "Append Col Summary"),
+        )
+    } else {
+        (
+            HeadStatTarget::InsertSummaryRowBelow,
+            p("下方插入汇总行", "Insert Summary Row"),
+            HeadStatTarget::AppendRowSummaryRight,
+            p("右侧添加行汇总", "Append Row Summary"),
+        )
+    };
+    for func in [
+        HeadStatFunc::Sum,
+        HeadStatFunc::Average,
+        HeadStatFunc::Count,
+        HeadStatFunc::Max,
+        HeadStatFunc::Min,
+    ] {
+        kids.push(CtxRow::item(
+            format!("{primary_prefix} · {}", func.menu_title()),
+            Some(Icon::Fx),
+            "",
+            CtxAct::HeadStatFormula(primary_target, func),
+        ));
+    }
+    kids.push(CtxRow::sep());
+    for func in [HeadStatFunc::Sum, HeadStatFunc::Average] {
+        kids.push(CtxRow::item(
+            format!("{secondary_prefix} · {}", func.menu_title()),
+            Some(Icon::Sum),
+            "",
+            CtxAct::HeadStatFormula(secondary_target, func),
+        ));
+    }
+    kids
+}
+
+fn build_head_freeze_row(input: &HeadCtxMenuInput) -> CtxRow {
+    let p = crate::i18n::pick;
+    let en = crate::i18n::is_en();
+    let idx = input.clicked_idx;
+    let max_axis = if input.is_col {
+        sheetcore::sync::MAX_COLS
+    } else {
+        sheetcore::sync::MAX_ROWS
+    };
+    let target = idx.saturating_add(1);
+    let can_freeze = target < max_axis;
+    let freeze_act = if input.is_col {
+        CtxAct::FreezeToCol
+    } else {
+        CtxAct::FreezeToRow
+    };
+    let freeze_label: Cow<'static, str> = if input.is_col {
+        let col = sheetcore::model::col_label(idx);
+        if en {
+            Cow::Owned(format!("Freeze through Col {col}"))
+        } else {
+            Cow::Owned(format!("冻结至 {col} 列"))
+        }
+    } else if en {
+        Cow::Owned(format!("Freeze through Row {target}"))
+    } else {
+        Cow::Owned(format!("冻结至第 {target} 行"))
+    };
+    let unfreeze_label = p("取消冻结窗格", "Unfreeze Panes");
+    let exact_same_freeze = if input.is_col {
+        input.current_freeze == Some((0, target))
+    } else {
+        input.current_freeze == Some((target, 0))
+    };
+    if exact_same_freeze {
+        CtxRow::item(unfreeze_label, Some(Icon::Pin), "", CtxAct::UnfreezePanes)
+    } else if input.current_freeze.is_some() {
+        CtxRow::split(
+            freeze_label.clone(),
+            Some(Icon::Pin),
+            "",
+            freeze_act,
+            vec![
+                CtxRow::item(freeze_label, Some(Icon::Pin), "", freeze_act)
+                    .with_enabled(can_freeze),
+                CtxRow::item(unfreeze_label, None, "", CtxAct::UnfreezePanes),
+            ],
+        )
+        .with_enabled(can_freeze || input.current_freeze.is_some())
+    } else {
+        CtxRow::item(freeze_label, Some(Icon::Pin), "", freeze_act).with_enabled(can_freeze)
+    }
+}
+
+/// 动态构建行号 / 列标右键菜单与各行灰态（对齐 WPS 表格增强体验）
 pub(crate) fn build_head_ctx_menu_rows(input: &HeadCtxMenuInput) -> Vec<CtxRow> {
+    let p = crate::i18n::pick;
+    let en = crate::i18n::is_en();
+    let is_col = input.is_col;
+    let size_label = if is_col { p("列宽…", "Column Width…") } else { p("行高…", "Row Height…") };
+    let fit_label = if is_col { p("最适合的列宽", "AutoFit Column Width") } else { p("最适合的行高", "AutoFit Row Height") };
+    let size_act = if is_col { CtxAct::SetColWidth } else { CtxAct::SetRowHeight };
+    let fit_act = if is_col { CtxAct::AutofitCols } else { CtxAct::AutofitRows };
+    let hide_act = if is_col { CtxAct::HideCols } else { CtxAct::HideRows };
+    let unhide_act = if is_col { CtxAct::UnhideCols } else { CtxAct::UnhideRows };
+    let ins_before_act = if is_col { CtxAct::InsertCols } else { CtxAct::InsertRows };
+    let ins_after_act = if is_col { CtxAct::InsertColsRight } else { CtxAct::InsertRowsBelow };
+    let del_act = if is_col { CtxAct::DeleteCols } else { CtxAct::DeleteRows };
+    let del_empty_act = if is_col { CtxAct::DeleteEmptyCols } else { CtxAct::DeleteEmptyRows };
+    let group_act = if is_col { CtxAct::GroupCols } else { CtxAct::GroupRows };
+    let ungroup_act = if is_col { CtxAct::UngroupCols } else { CtxAct::UngroupRows };
+
+    let mut rows = vec![
+        CtxRow::item(p("剪切", "Cut"), Some(Icon::Cut), "Ctrl+X", CtxAct::Cut),
+        CtxRow::item(p("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+        CtxRow::item(p("粘贴", "Paste"), Some(Icon::Paste), "Ctrl+V", CtxAct::Paste),
+        CtxRow::paste_strip(),
+        CtxRow::sep(),
+        CtxRow::item(p("选择性粘贴…", "Paste Special…"), None, "Ctrl+Alt+V", CtxAct::PasteSpecial),
+    ];
+
+    if let Some(clip_kind) = input.clip_insert {
+        let (label, act): (Cow<'static, str>, CtxAct) = match clip_kind {
+            HeadClipInsertKind::CopiedRows(n) => (
+                if n > 1 {
+                    if en { Cow::Owned(format!("Insert Copied {n} Rows")) } else { Cow::Owned(format!("插入已复制的 {n} 行")) }
+                } else {
+                    Cow::Borrowed(p("插入已复制的行", "Insert Copied Row"))
+                },
+                CtxAct::InsertCopiedRows,
+            ),
+            HeadClipInsertKind::CutRows(n) => (
+                if n > 1 {
+                    if en { Cow::Owned(format!("Insert Cut {n} Rows")) } else { Cow::Owned(format!("插入已剪切的 {n} 行")) }
+                } else {
+                    Cow::Borrowed(p("插入已剪切的行", "Insert Cut Row"))
+                },
+                CtxAct::InsertCopiedRows,
+            ),
+            HeadClipInsertKind::CopiedCols(n) => (
+                if n > 1 {
+                    if en { Cow::Owned(format!("Insert Copied {n} Cols")) } else { Cow::Owned(format!("插入已复制的 {n} 列")) }
+                } else {
+                    Cow::Borrowed(p("插入已复制的列", "Insert Copied Column"))
+                },
+                CtxAct::InsertCopiedCols,
+            ),
+            HeadClipInsertKind::CutCols(n) => (
+                if n > 1 {
+                    if en { Cow::Owned(format!("Insert Cut {n} Cols")) } else { Cow::Owned(format!("插入已剪切的 {n} 列")) }
+                } else {
+                    Cow::Borrowed(p("插入已剪切的列", "Insert Cut Column"))
+                },
+                CtxAct::InsertCopiedCols,
+            ),
+        };
+        rows.push(CtxRow::item(label, Some(Icon::Paste), "", act));
+    }
+
+    rows.push(CtxRow::sep());
+    rows.push(
+        CtxRow::item(
+            if is_col { p("在左侧插入", "Insert Left") } else { p("在上方插入", "Insert Above") },
+            Some(Icon::Plus),
+            "",
+            ins_before_act,
+        )
+        .with_inline_count(if is_col {
+            CtxInlineCount::Cols
+        } else {
+            CtxInlineCount::Rows
+        }),
+    );
+    rows.push(
+        CtxRow::item(
+            if is_col { p("在右侧插入", "Insert Right") } else { p("在下方插入", "Insert Below") },
+            Some(Icon::Plus),
+            "",
+            ins_after_act,
+        )
+        .with_inline_count(if is_col {
+            CtxInlineCount::ColsRight
+        } else {
+            CtxInlineCount::RowsBelow
+        }),
+    );
+    let max_axis = if is_col {
+        sheetcore::sync::MAX_COLS
+    } else {
+        sheetcore::sync::MAX_ROWS
+    };
+    if input.summary.total_selected >= 2 && input.summary.total_selected < max_axis {
+        rows.push(CtxRow::item(
+            if is_col {
+                p("隔列插入空列", "Insert Blank Col Between")
+            } else {
+                p("隔行插入空行", "Insert Blank Row Between")
+            },
+            Some(Icon::Plus),
+            "",
+            if is_col {
+                CtxAct::InsertInterleavedCols
+            } else {
+                CtxAct::InsertInterleavedRows
+            },
+        ));
+    }
+    rows.push(CtxRow::split(
+        p("删除", "Delete"),
+        Some(Icon::DeleteCell),
+        "",
+        del_act,
+        vec![
+            CtxRow::item(
+                if is_col { p("删除所选列", "Delete Selected Columns") } else { p("删除所选行", "Delete Selected Rows") },
+                Some(Icon::DeleteCell),
+                "",
+                del_act,
+            ),
+            CtxRow::item(
+                if is_col { p("删除空列", "Delete Blank Columns") } else { p("删除空行", "Delete Blank Rows") },
+                Some(Icon::Eraser),
+                "",
+                del_empty_act,
+            ),
+        ],
+    ));
+    rows.push(CtxRow::split(
+        p("清除内容", "Clear Contents"),
+        Some(Icon::Eraser),
+        "Delete",
+        CtxAct::ClearContents,
+        ctx_clear_children(),
+    ));
+
+    rows.push(CtxRow::sep());
+    if input.summary.total_selected >= 2 {
+        rows.push(CtxRow::stat_strip(build_head_stat_strip(is_col, &input.summary)));
+    }
+    rows.push(CtxRow::parent(
+        if is_col { p("列统计", "Column Stats") } else { p("行统计", "Row Stats") },
+        Some(Icon::Sum),
+        build_head_stats_children(input),
+    ));
+
+    if is_col {
+        rows.push(CtxRow::sep());
+        rows.push(CtxRow::parent(
+            p("排序", "Sort"),
+            Some(Icon::SortAsc),
+            vec![
+                CtxRow::item(p("升序", "Sort A to Z"), Some(Icon::SortAsc), "", CtxAct::HeadSortAsc),
+                CtxRow::item(p("降序", "Sort Z to A"), Some(Icon::SortDesc), "", CtxAct::HeadSortDesc),
+                CtxRow::item(p("自定义排序…", "Custom Sort…"), None, "", CtxAct::SortCustom),
+            ],
+        ));
+        if input.has_filter {
+            rows.push(CtxRow::parent(
+                p("筛选", "Filter"),
+                Some(Icon::Filter),
+                vec![
+                    CtxRow::item(p("清除筛选条件", "Clear Filter"), None, "", CtxAct::ClearFilter),
+                    CtxRow::item(p("重新应用", "Reapply"), None, "", CtxAct::ReapplyFilter),
+                    CtxRow::item(p("关闭筛选", "Turn Off Filter"), None, "", CtxAct::DisableFilter),
+                ],
+            ));
+        } else {
+            rows.push(CtxRow::item(
+                p("筛选", "Filter"),
+                Some(Icon::Filter),
+                "Ctrl+Shift+L",
+                CtxAct::ToggleFilter,
+            ));
+        }
+    }
+
+    rows.push(CtxRow::sep());
+    rows.push(CtxRow::item(size_label, None, "", size_act));
+    rows.push(CtxRow::item(fit_label, None, "", fit_act));
+    rows.push(CtxRow::item(p("隐藏", "Hide"), Some(Icon::EyeOff), "", hide_act));
+    rows.push(CtxRow::item(p("取消隐藏", "Unhide"), Some(Icon::Eye), "", unhide_act));
+    rows.push(build_head_freeze_row(input));
+    rows.push(CtxRow::split(
+        if is_col { p("组合列", "Group Columns") } else { p("组合行", "Group Rows") },
+        Some(Icon::GroupRows),
+        "",
+        group_act,
+        vec![
+            CtxRow::item(
+                if is_col { p("组合列", "Group Columns") } else { p("组合行", "Group Rows") },
+                Some(Icon::GroupRows),
+                "",
+                group_act,
+            ),
+            CtxRow::item(
+                if is_col { p("取消组合列", "Ungroup Columns") } else { p("取消组合行", "Ungroup Rows") },
+                Some(Icon::UngroupRows),
+                "",
+                ungroup_act,
+            ),
+            CtxRow::item(
+                p("清除分级显示", "Clear Outline"),
+                None,
+                "",
+                CtxAct::ClearOutline,
+            ),
+        ],
+    ));
+    rows.push(CtxRow::sep());
+    rows.push(CtxRow::item(
+        p("设置单元格格式…", "Format Cells…"),
+        Some(Icon::FontColor),
+        "Ctrl+1",
+        CtxAct::FormatCells,
+    ));
+
     let apply_act = |act: CtxAct| -> bool {
         match act {
-            CtxAct::Copy => true,
+            CtxAct::Copy | CtxAct::HeadCopyStat { .. } => true,
             CtxAct::Paste | CtxAct::PasteValuesVisible | CtxAct::PasteSpecial => input.paste_ok,
+            CtxAct::InsertRowsBelow
+            | CtxAct::InsertRowsBelowCount(_)
+            | CtxAct::InsertColsRight
+            | CtxAct::InsertColsRightCount(_) => !input.blocked && input.can_insert_after,
+            CtxAct::InsertInterleavedRows => {
+                !input.blocked
+                    && input.summary.total_selected >= 2
+                    && input.summary.total_selected <= 50_000
+            }
+            CtxAct::InsertInterleavedCols => {
+                !input.blocked
+                    && input.summary.total_selected >= 2
+                    && input.summary.total_selected <= 16_000
+            }
             CtxAct::HideCols | CtxAct::HideRows => input.can_hide,
             CtxAct::UnhideCols | CtxAct::UnhideRows => input.can_unhide,
+            CtxAct::UngroupRows | CtxAct::UngroupCols => !input.blocked && input.has_selected_outline,
+            CtxAct::ClearOutline => !input.blocked && input.has_any_outline,
             CtxAct::ClearComments => input.del_note_ok,
             CtxAct::ClearValidation => input.del_dv_ok,
             CtxAct::ClearHyperlinks => input.del_link_ok,
             CtxAct::DeletePicturesAndTextBoxes => input.del_obj_ok,
+            CtxAct::ClearFilter | CtxAct::ReapplyFilter => {
+                input.filter_has_criteria && !input.blocked
+            }
             _ => !input.blocked,
         }
     };
 
-    let mut rows = ctx_head_rows(input.is_col);
     for row in &mut rows {
-        if row.is_sep() {
+        if row.is_sep() || row.stat_strip.is_some() {
             continue;
         }
         if row.strip {
@@ -767,14 +1555,14 @@ pub(crate) fn build_head_ctx_menu_rows(input: &HeadCtxMenuInput) -> Vec<CtxRow> 
                     continue;
                 }
                 if let Some(a) = kid.act {
-                    kid.enabled = apply_act(a);
+                    kid.enabled = kid.enabled && apply_act(a);
                 }
             }
             let kids_ok = row.children.iter().any(|k| !k.is_sep() && k.enabled);
             let main_ok = row.act.is_some_and(apply_act);
-            row.enabled = !input.blocked && (main_ok || kids_ok);
+            row.enabled = row.enabled && (main_ok || kids_ok);
         } else if let Some(a) = row.act {
-            row.enabled = apply_act(a);
+            row.enabled = row.enabled && apply_act(a);
         }
     }
     rows
@@ -840,9 +1628,14 @@ pub(crate) enum CtxHostOp {
     PasteValuesVisible,
     PasteAsPicture,
     Structural(sheetcore::structural::Structural),
+    InsertAxisMulti { is_col: bool, after: bool, count: Option<u32> },
+    InsertInterleavedAxis { is_col: bool },
+    InsertCopiedAxis { is_col: bool },
     ShiftCells { insert: bool, shift_left: bool },
     DeleteRowsRange { r1: u32, r2: u32 },
+    DeleteAxisIntervals { is_col: bool, intervals: Vec<(u32, u32)> },
     DeleteEmptyRowsInSel,
+    DeleteEmptyColsInSel,
     ClearValues,
     ClearAll,
     ClearFormats,
@@ -872,6 +1665,14 @@ pub(crate) enum CtxHostOp {
     AutofitSelCols,
     SetRowsHiddenUndoable { r1: u32, r2: u32, hidden: bool },
     SetColsHiddenUndoable { c1: u32, c2: u32, hidden: bool },
+    SetAxisHiddenIntervals { is_col: bool, intervals: Vec<(u32, u32)>, hidden: bool },
+    FreezeToAxis { is_col: bool, idx: u32 },
+    UnfreezePanes,
+    GroupAxis { is_col: bool },
+    UngroupAxis { is_col: bool },
+    ClearOutline,
+    HeadCopyStat { is_col: bool, bit: u8 },
+    HeadStatFormula { target: HeadStatTarget, func: HeadStatFunc },
     AddSheet,
     DeleteSheet(usize),
     DuplicateSheet(usize),
@@ -897,6 +1698,9 @@ pub(crate) enum CtxHostOp {
 pub(crate) trait CtxMenuHost {
     fn ctx_mut(&mut self) -> CtxMenuCtx<'_>;
     fn sel_rect(&self) -> (u32, u32, u32, u32);
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+        vec![self.sel_rect()]
+    }
     fn switch_sheet_view(&mut self, idx: usize) -> bool;
     fn exec_op(&mut self, op: CtxHostOp, ctx: &egui::Context);
     fn commit_peer_eq_meta(
@@ -915,7 +1719,9 @@ pub(crate) fn run_ctx_menu_action(
     ctx: &egui::Context,
 ) {
     let (r1, c1, r2, c2) = host.sel_rect();
-    let n_rows = r2 - r1 + 1;
+    let rects = host.sel_rects();
+    let row_intervals = selected_axis_intervals(&rects, false);
+    let col_intervals = selected_axis_intervals(&rects, true);
     let n_cols = c2 - c1 + 1;
     match act {
         CtxAct::Cut => host.exec_op(CtxHostOp::ClipCopy { cut: true }, ctx),
@@ -972,34 +1778,206 @@ pub(crate) fn run_ctx_menu_action(
                 choice: 1,
             });
         }
-        CtxAct::InsertRows => host.exec_op(
-            CtxHostOp::Structural(sheetcore::structural::Structural::InsertRows {
-                at: r1,
-                n: n_rows,
-            }),
-            ctx,
-        ),
-        CtxAct::InsertCols => host.exec_op(
-            CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols {
-                at: c1,
-                n: n_cols,
-            }),
-            ctx,
-        ),
-        CtxAct::InsertRowsCount(n) => host.exec_op(
-            CtxHostOp::Structural(sheetcore::structural::Structural::InsertRows {
-                at: r1,
-                n: n.clamp(1, 1_048_576),
-            }),
-            ctx,
-        ),
-        CtxAct::InsertColsCount(n) => host.exec_op(
-            CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols {
-                at: c1,
-                n: n.clamp(1, 16_384),
-            }),
-            ctx,
-        ),
+        CtxAct::InsertRows => {
+            if row_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::InsertAxisMulti {
+                        is_col: false,
+                        after: false,
+                        count: None,
+                    },
+                    ctx,
+                );
+            } else {
+                let (lo, hi) = row_intervals.first().copied().unwrap_or((r1, r2));
+                host.exec_op(
+                    CtxHostOp::Structural(sheetcore::structural::Structural::InsertRows {
+                        at: lo,
+                        n: hi - lo + 1,
+                    }),
+                    ctx,
+                );
+            }
+        }
+        CtxAct::InsertCols => {
+            if col_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::InsertAxisMulti {
+                        is_col: true,
+                        after: false,
+                        count: None,
+                    },
+                    ctx,
+                );
+            } else {
+                let (lo, hi) = col_intervals.first().copied().unwrap_or((c1, c2));
+                host.exec_op(
+                    CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols {
+                        at: lo,
+                        n: hi - lo + 1,
+                    }),
+                    ctx,
+                );
+            }
+        }
+        CtxAct::InsertRowsCount(n) => {
+            let clamped = n.clamp(1, sheetcore::sync::MAX_ROWS);
+            if row_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::InsertAxisMulti {
+                        is_col: false,
+                        after: false,
+                        count: Some(clamped),
+                    },
+                    ctx,
+                );
+            } else {
+                let lo = row_intervals.first().map_or(r1, |&(a, _)| a);
+                host.exec_op(
+                    CtxHostOp::Structural(sheetcore::structural::Structural::InsertRows {
+                        at: lo,
+                        n: clamped,
+                    }),
+                    ctx,
+                );
+            }
+        }
+        CtxAct::InsertColsCount(n) => {
+            let clamped = n.clamp(1, sheetcore::sync::MAX_COLS);
+            if col_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::InsertAxisMulti {
+                        is_col: true,
+                        after: false,
+                        count: Some(clamped),
+                    },
+                    ctx,
+                );
+            } else {
+                let lo = col_intervals.first().map_or(c1, |&(a, _)| a);
+                host.exec_op(
+                    CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols {
+                        at: lo,
+                        n: clamped,
+                    }),
+                    ctx,
+                );
+            }
+        }
+        CtxAct::InsertRowsBelow => {
+            if row_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::InsertAxisMulti {
+                        is_col: false,
+                        after: true,
+                        count: None,
+                    },
+                    ctx,
+                );
+            } else {
+                let (lo, hi) = row_intervals.first().copied().unwrap_or((r1, r2));
+                if let Some(at) = hi.checked_add(1).filter(|&v| v < sheetcore::sync::MAX_ROWS) {
+                    host.exec_op(
+                        CtxHostOp::Structural(sheetcore::structural::Structural::InsertRows {
+                            at,
+                            n: hi - lo + 1,
+                        }),
+                        ctx,
+                    );
+                } else {
+                    *host.ctx_mut().status = "已到达工作表底部边界，无法在下方插入行".into();
+                }
+            }
+        }
+        CtxAct::InsertRowsBelowCount(n) => {
+            let clamped = n.clamp(1, sheetcore::sync::MAX_ROWS);
+            if row_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::InsertAxisMulti {
+                        is_col: false,
+                        after: true,
+                        count: Some(clamped),
+                    },
+                    ctx,
+                );
+            } else {
+                let hi = row_intervals.first().map_or(r2, |&(_, b)| b);
+                if let Some(at) = hi.checked_add(1).filter(|&v| v < sheetcore::sync::MAX_ROWS) {
+                    host.exec_op(
+                        CtxHostOp::Structural(sheetcore::structural::Structural::InsertRows {
+                            at,
+                            n: clamped,
+                        }),
+                        ctx,
+                    );
+                } else {
+                    *host.ctx_mut().status = "已到达工作表底部边界，无法在下方插入行".into();
+                }
+            }
+        }
+        CtxAct::InsertColsRight => {
+            if col_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::InsertAxisMulti {
+                        is_col: true,
+                        after: true,
+                        count: None,
+                    },
+                    ctx,
+                );
+            } else {
+                let (lo, hi) = col_intervals.first().copied().unwrap_or((c1, c2));
+                if let Some(at) = hi.checked_add(1).filter(|&v| v < sheetcore::sync::MAX_COLS) {
+                    host.exec_op(
+                        CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols {
+                            at,
+                            n: hi - lo + 1,
+                        }),
+                        ctx,
+                    );
+                } else {
+                    *host.ctx_mut().status = "已到达工作表右侧边界，无法在右侧插入列".into();
+                }
+            }
+        }
+        CtxAct::InsertColsRightCount(n) => {
+            let clamped = n.clamp(1, sheetcore::sync::MAX_COLS);
+            if col_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::InsertAxisMulti {
+                        is_col: true,
+                        after: true,
+                        count: Some(clamped),
+                    },
+                    ctx,
+                );
+            } else {
+                let hi = col_intervals.first().map_or(c2, |&(_, b)| b);
+                if let Some(at) = hi.checked_add(1).filter(|&v| v < sheetcore::sync::MAX_COLS) {
+                    host.exec_op(
+                        CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols {
+                            at,
+                            n: clamped,
+                        }),
+                        ctx,
+                    );
+                } else {
+                    *host.ctx_mut().status = "已到达工作表右侧边界，无法在右侧插入列".into();
+                }
+            }
+        }
+        CtxAct::InsertInterleavedRows => {
+            host.exec_op(CtxHostOp::InsertInterleavedAxis { is_col: false }, ctx)
+        }
+        CtxAct::InsertInterleavedCols => {
+            host.exec_op(CtxHostOp::InsertInterleavedAxis { is_col: true }, ctx)
+        }
+        CtxAct::InsertCopiedRows => {
+            host.exec_op(CtxHostOp::InsertCopiedAxis { is_col: false }, ctx)
+        }
+        CtxAct::InsertCopiedCols => {
+            host.exec_op(CtxHostOp::InsertCopiedAxis { is_col: true }, ctx)
+        }
         CtxAct::DeleteShiftLeft => host.exec_op(
             CtxHostOp::ShiftCells {
                 insert: false,
@@ -1014,15 +1992,40 @@ pub(crate) fn run_ctx_menu_action(
             },
             ctx,
         ),
-        CtxAct::DeleteRows => host.exec_op(CtxHostOp::DeleteRowsRange { r1, r2 }, ctx),
-        CtxAct::DeleteCols => host.exec_op(
-            CtxHostOp::Structural(sheetcore::structural::Structural::DeleteCols {
-                at: c1,
-                n: n_cols,
-            }),
-            ctx,
-        ),
+        CtxAct::DeleteRows => {
+            if row_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::DeleteAxisIntervals {
+                        is_col: false,
+                        intervals: row_intervals,
+                    },
+                    ctx,
+                );
+            } else {
+                host.exec_op(CtxHostOp::DeleteRowsRange { r1, r2 }, ctx);
+            }
+        }
+        CtxAct::DeleteCols => {
+            if col_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::DeleteAxisIntervals {
+                        is_col: true,
+                        intervals: col_intervals,
+                    },
+                    ctx,
+                );
+            } else {
+                host.exec_op(
+                    CtxHostOp::Structural(sheetcore::structural::Structural::DeleteCols {
+                        at: c1,
+                        n: n_cols,
+                    }),
+                    ctx,
+                );
+            }
+        }
         CtxAct::DeleteEmptyRows => host.exec_op(CtxHostOp::DeleteEmptyRowsInSel, ctx),
+        CtxAct::DeleteEmptyCols => host.exec_op(CtxHostOp::DeleteEmptyColsInSel, ctx),
         CtxAct::ClearContents => host.exec_op(CtxHostOp::ClearValues, ctx),
         CtxAct::ClearAll => host.exec_op(CtxHostOp::ClearAll, ctx),
         CtxAct::ClearFormats => host.exec_op(CtxHostOp::ClearFormats, ctx),
@@ -1076,16 +2079,100 @@ pub(crate) fn run_ctx_menu_action(
         CtxAct::AutofitRows => host.exec_op(CtxHostOp::AutofitSelRows, ctx),
         CtxAct::AutofitCols => host.exec_op(CtxHostOp::AutofitSelCols, ctx),
         CtxAct::HideRows => {
-            host.exec_op(CtxHostOp::SetRowsHiddenUndoable { r1, r2, hidden: true }, ctx)
+            if row_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::SetAxisHiddenIntervals {
+                        is_col: false,
+                        intervals: row_intervals,
+                        hidden: true,
+                    },
+                    ctx,
+                );
+            } else {
+                host.exec_op(CtxHostOp::SetRowsHiddenUndoable { r1, r2, hidden: true }, ctx);
+            }
         }
         CtxAct::UnhideRows => {
-            host.exec_op(CtxHostOp::SetRowsHiddenUndoable { r1, r2, hidden: false }, ctx)
+            if row_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::SetAxisHiddenIntervals {
+                        is_col: false,
+                        intervals: row_intervals,
+                        hidden: false,
+                    },
+                    ctx,
+                );
+            } else {
+                host.exec_op(CtxHostOp::SetRowsHiddenUndoable { r1, r2, hidden: false }, ctx);
+            }
         }
         CtxAct::HideCols => {
-            host.exec_op(CtxHostOp::SetColsHiddenUndoable { c1, c2, hidden: true }, ctx)
+            if col_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::SetAxisHiddenIntervals {
+                        is_col: true,
+                        intervals: col_intervals,
+                        hidden: true,
+                    },
+                    ctx,
+                );
+            } else {
+                host.exec_op(CtxHostOp::SetColsHiddenUndoable { c1, c2, hidden: true }, ctx);
+            }
         }
         CtxAct::UnhideCols => {
-            host.exec_op(CtxHostOp::SetColsHiddenUndoable { c1, c2, hidden: false }, ctx)
+            if col_intervals.len() > 1 {
+                host.exec_op(
+                    CtxHostOp::SetAxisHiddenIntervals {
+                        is_col: true,
+                        intervals: col_intervals,
+                        hidden: false,
+                    },
+                    ctx,
+                );
+            } else {
+                host.exec_op(CtxHostOp::SetColsHiddenUndoable { c1, c2, hidden: false }, ctx);
+            }
+        }
+        CtxAct::FreezeToRow => host.exec_op(
+            CtxHostOp::FreezeToAxis {
+                is_col: false,
+                idx: idx as u32,
+            },
+            ctx,
+        ),
+        CtxAct::FreezeToCol => host.exec_op(
+            CtxHostOp::FreezeToAxis {
+                is_col: true,
+                idx: idx as u32,
+            },
+            ctx,
+        ),
+        CtxAct::UnfreezePanes => host.exec_op(CtxHostOp::UnfreezePanes, ctx),
+        CtxAct::GroupRows => host.exec_op(CtxHostOp::GroupAxis { is_col: false }, ctx),
+        CtxAct::UngroupRows => host.exec_op(CtxHostOp::UngroupAxis { is_col: false }, ctx),
+        CtxAct::GroupCols => host.exec_op(CtxHostOp::GroupAxis { is_col: true }, ctx),
+        CtxAct::UngroupCols => host.exec_op(CtxHostOp::UngroupAxis { is_col: true }, ctx),
+        CtxAct::ClearOutline => host.exec_op(CtxHostOp::ClearOutline, ctx),
+        CtxAct::HeadSortAsc => host.exec_op(
+            CtxHostOp::RequestSort {
+                col: idx as u32,
+                asc: true,
+            },
+            ctx,
+        ),
+        CtxAct::HeadSortDesc => host.exec_op(
+            CtxHostOp::RequestSort {
+                col: idx as u32,
+                asc: false,
+            },
+            ctx,
+        ),
+        CtxAct::HeadCopyStat { is_col, bit } => {
+            host.exec_op(CtxHostOp::HeadCopyStat { is_col, bit }, ctx)
+        }
+        CtxAct::HeadStatFormula(target, func) => {
+            host.exec_op(CtxHostOp::HeadStatFormula { target, func }, ctx)
         }
         CtxAct::InsertSheet => host.exec_op(CtxHostOp::AddSheet, ctx),
         CtxAct::DeleteSheet => host.exec_op(CtxHostOp::DeleteSheet(idx), ctx),
@@ -1305,6 +2392,7 @@ mod tests {
         sheet_idx: usize,
         sel: (u32, u32),
         sel_end: (u32, u32),
+        extra_rects: Vec<(u32, u32, u32, u32)>,
         doc_gen: u64,
         status: String,
         cell_sheet: CellSheetDialogsState,
@@ -1324,6 +2412,7 @@ mod tests {
                 sheet_idx: 0,
                 sel: (1, 2),
                 sel_end: (3, 4),
+                extra_rects: Vec::new(),
                 doc_gen: 10,
                 status: String::new(),
                 cell_sheet: empty_cell_sheet_dialogs(),
@@ -1356,6 +2445,12 @@ mod tests {
                 self.sel.0.max(self.sel_end.0),
                 self.sel.1.max(self.sel_end.1),
             )
+        }
+
+        fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+            let mut out = vec![self.sel_rect()];
+            out.extend_from_slice(&self.extra_rects);
+            out
         }
 
         fn switch_sheet_view(&mut self, idx: usize) -> bool {
@@ -1496,14 +2591,10 @@ mod tests {
         assert!(can_unhide);
         let head_rows = build_head_ctx_menu_rows(&HeadCtxMenuInput {
             is_col: false,
-            blocked: false,
             paste_ok: false,
-            del_note_ok: false,
-            del_dv_ok: false,
-            del_link_ok: false,
-            del_obj_ok: false,
             can_hide,
             can_unhide,
+            ..HeadCtxMenuInput::default_for(false)
         });
         assert!(find_row(&head_rows, CtxAct::HideRows).unwrap().enabled);
         assert!(find_row(&head_rows, CtxAct::UnhideRows).unwrap().enabled);
@@ -1595,6 +2686,165 @@ mod tests {
         assert_eq!(
             find_row(&cell_rows, CtxAct::InsertCols).and_then(|r| r.inline_count),
             Some(CtxInlineCount::Cols)
+        );
+    }
+
+    #[test]
+    fn head_ctx_wps_metrics_menu_structure_and_dispatch() {
+        // 1) selected_axis_intervals sorts & merges adjacent/overlapping disjoint rects
+        let rects = vec![(5, 3, 6, 4), (1, 0, 2, 1), (3, 5, 3, 5), (10, 1, 10, 2)];
+        assert_eq!(selected_axis_intervals(&rects, false), vec![(1, 3), (5, 6), (10, 10)]);
+        assert_eq!(selected_axis_intervals(&rects, true), vec![(0, 5)]);
+
+        // 2) compute_head_selection_metrics avoids double-counting filter + manual + zero-size
+        let mut sh = sheetcore::Sheet::new("S1");
+        sh.hidden_rows.insert_range(1, 2); // rows 1, 2 filtered
+        sh.hidden_rows_user.insert_range(2, 3); // row 2 overlaps filter, row 3 manual
+        sh.rows.set(3, 0.0); // row 3 overlaps manual
+        sh.rows.set(4, 0.0); // row 4 zero-height only
+        // Selected rows 0..=5 -> total 6, hidden = {1,2,3,4} = 4, visible = 2
+        assert_eq!(
+            compute_head_selection_metrics(&sh, &[(0, 0, 5, 0)], false),
+            (6, 1, 2, 4)
+        );
+        sh.hidden_cols.insert_range(1, 2);
+        sh.cols.set(2, 0.0); // overlap with hidden_cols
+        sh.cols.set(4, 0.0); // zero-width only
+        assert_eq!(
+            compute_head_selection_metrics(&sh, &[(0, 0, 0, 2), (0, 4, 0, 5)], true),
+            (5, 2, 2, 3)
+        );
+
+        // 3) Outline caps across disjoint selections
+        sh.row_levels.insert(6, 1);
+        assert_eq!(head_selection_outline_caps(&sh, &[(0, 0, 2, 0)], false), (false, true));
+        assert_eq!(
+            head_selection_outline_caps(&sh, &[(0, 0, 2, 0), (5, 0, 7, 0)], false),
+            (true, true)
+        );
+
+        // 4) build_head_ctx_menu_rows dynamic entries: multi-select stat strip, clip insert, freeze, blocked mode
+        let mut input = HeadCtxMenuInput::default_for(false);
+        input.clicked_idx = 2;
+        input.clip_insert = Some(HeadClipInsertKind::CopiedRows(2));
+        input.current_freeze = Some((3, 0));
+        input.summary = HeadSelectionSummary {
+            total_selected: 3,
+            interval_count: 2,
+            visible_selected: 2,
+            hidden_selected: 1,
+            calculating: false,
+            items: vec![
+                crate::selection_stats::StatusStatItem { bit: 8, label: "求和", display_value: "30".into(), copy_value: "30".into() },
+                crate::selection_stats::StatusStatItem { bit: 1, label: "平均值", display_value: "15".into(), copy_value: "15".into() },
+                crate::selection_stats::StatusStatItem { bit: 2, label: "计数", display_value: "2".into(), copy_value: "2".into() },
+            ],
+            copy_all: "求和: 30".into(),
+        };
+        let rows = build_head_ctx_menu_rows(&input);
+        assert!(rows.iter().any(|r| r.stat_strip.is_some()), "multi-select must include live stat strip");
+        assert!(find_row(&rows, CtxAct::InsertRowsBelow).is_some());
+        assert_eq!(
+            find_row(&rows, CtxAct::InsertRowsBelow).and_then(|r| r.inline_count),
+            Some(CtxInlineCount::RowsBelow)
+        );
+        assert!(find_row(&rows, CtxAct::InsertInterleavedRows).is_some());
+        assert!(find_row(&rows, CtxAct::InsertCopiedRows).is_some());
+        assert!(find_row(&rows, CtxAct::DeleteEmptyRows).is_some());
+        assert!(find_row(&rows, CtxAct::UnfreezePanes).is_some(), "matching freeze flips to UnfreezePanes");
+        assert!(find_row(&rows, CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum)).is_some());
+        assert!(find_row(&rows, CtxAct::HeadStatFormula(HeadStatTarget::AppendRowSummaryRight, HeadStatFunc::Sum)).is_some());
+
+        // Blocked mode disables edits & formula generation, keeps read-only stats copyable
+        let mut blocked_in = input.clone();
+        blocked_in.blocked = true;
+        let blocked_rows = build_head_ctx_menu_rows(&blocked_in);
+        assert!(!find_row(&blocked_rows, CtxAct::InsertRows).unwrap().enabled);
+        assert!(!find_row(&blocked_rows, CtxAct::InsertRowsBelow).unwrap().enabled);
+        assert!(!find_row(&blocked_rows, CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Sum)).unwrap().enabled);
+        assert!(find_row(&blocked_rows, CtxAct::HeadCopyStat { is_col: false, bit: 8 }).unwrap().enabled);
+        let stats_parent = blocked_rows.iter().find(|r| r.label == "行统计").unwrap();
+        assert!(stats_parent.enabled, "stats submenu stays openable in read-only/blocked mode");
+
+        // 5) run_ctx_menu_action dispatches directional, multi-interval, freeze, outline, sort, and stat ops
+        let ctx = egui::Context::default();
+        let mut host = MockCtxHost::new(); // sel = (1,2)..(3,4)
+        run_ctx_menu_action(&mut host, CtxAct::InsertRowsBelow, 1, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::Structural(sheetcore::structural::Structural::InsertRows { at: 4, n: 3 }))
+        );
+        run_ctx_menu_action(&mut host, CtxAct::InsertRowsBelowCount(5), 1, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::Structural(sheetcore::structural::Structural::InsertRows { at: 4, n: 5 }))
+        );
+        run_ctx_menu_action(&mut host, CtxAct::InsertColsRight, 2, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols { at: 5, n: 3 }))
+        );
+        run_ctx_menu_action(&mut host, CtxAct::InsertColsRightCount(4), 2, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols { at: 5, n: 4 }))
+        );
+        run_ctx_menu_action(&mut host, CtxAct::FreezeToRow, 2, &ctx);
+        assert_eq!(host.ops.last(), Some(&CtxHostOp::FreezeToAxis { is_col: false, idx: 2 }));
+        run_ctx_menu_action(&mut host, CtxAct::FreezeToCol, 3, &ctx);
+        assert_eq!(host.ops.last(), Some(&CtxHostOp::FreezeToAxis { is_col: true, idx: 3 }));
+        run_ctx_menu_action(&mut host, CtxAct::UnfreezePanes, 0, &ctx);
+        assert_eq!(host.ops.last(), Some(&CtxHostOp::UnfreezePanes));
+        run_ctx_menu_action(&mut host, CtxAct::HeadSortAsc, 4, &ctx);
+        assert_eq!(host.ops.last(), Some(&CtxHostOp::RequestSort { col: 4, asc: true }));
+        run_ctx_menu_action(&mut host, CtxAct::HeadCopyStat { is_col: false, bit: 8 }, 0, &ctx);
+        assert_eq!(host.ops.last(), Some(&CtxHostOp::HeadCopyStat { is_col: false, bit: 8 }));
+        run_ctx_menu_action(
+            &mut host,
+            CtxAct::HeadStatFormula(HeadStatTarget::InsertSummaryRowBelow, HeadStatFunc::Average),
+            0,
+            &ctx,
+        );
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::HeadStatFormula {
+                target: HeadStatTarget::InsertSummaryRowBelow,
+                func: HeadStatFunc::Average,
+            })
+        );
+
+        // Multi-interval dispatch with Ctrl disjoint selection
+        host.extra_rects = vec![(7, 8, 8, 9)];
+        run_ctx_menu_action(&mut host, CtxAct::InsertRowsBelow, 1, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::InsertAxisMulti {
+                is_col: false,
+                after: true,
+                count: None,
+            })
+        );
+        run_ctx_menu_action(&mut host, CtxAct::DeleteCols, 2, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::DeleteAxisIntervals {
+                is_col: true,
+                intervals: vec![(2, 4), (8, 9)],
+            })
+        );
+        run_ctx_menu_action(&mut host, CtxAct::HideRows, 1, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::SetAxisHiddenIntervals {
+                is_col: false,
+                intervals: vec![(1, 3), (7, 8)],
+                hidden: true,
+            })
+        );
+        run_ctx_menu_action(&mut host, CtxAct::InsertInterleavedRows, 1, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::InsertInterleavedAxis { is_col: false })
         );
     }
 }

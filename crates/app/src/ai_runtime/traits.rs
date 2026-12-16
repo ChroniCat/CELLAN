@@ -23,7 +23,8 @@ use super::patch::{
     CellRect, PatchCommitReceipt, PatchPreview, PendingRoomTxKind, WorkbookPatch,
 };
 use super::protocol::{
-    AgentItem, ApprovalPolicy, ApprovalRule, AttachmentRef, CallId, CompactionMode,
+    AgentItem, ApprovalDecision, ApprovalId, ApprovalPolicy, ApprovalRequest, ApprovalRule,
+    AttachmentRef, CallId, CompactionMode,
     ExportedFileRecord, ModelProviderConfig, RiskLevel, TokenUsage, ToolSource, TurnId, WireApi,
     WorkbookRevision,
 };
@@ -33,6 +34,12 @@ use super::protocol::{
 // ============================================================================
 
 struct CancelInner {
+    // The attempt is distinct even on RetryTurn, which keeps the model's turn id.
+    attempt: u64,
+    // Low two bits hold the current policy. Tightening increments the epoch so
+    // switching back cannot revive work prepared under a more permissive grant.
+    approval: std::sync::atomic::AtomicU64,
+    refreshed_sources: AtomicBool,
     stopped: AtomicBool,
     interrupts: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
@@ -42,6 +49,7 @@ struct CancelInner {
 #[derive(Clone)]
 pub struct CancelToken {
     inner: Arc<CancelInner>,
+    tool_grant: Option<u64>,
 }
 
 impl Default for CancelToken {
@@ -62,11 +70,77 @@ impl CancelToken {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            tool_grant: None,
             inner: Arc::new(CancelInner {
+                attempt: {
+                    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                },
+                approval: std::sync::atomic::AtomicU64::new(0),
+                refreshed_sources: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
                 interrupts: Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    pub(crate) fn attempt(&self) -> u64 {
+        self.inner.attempt
+    }
+
+    pub(crate) fn update_policy(&self, policy: ApprovalPolicy) {
+        let value = match policy {
+            ApprovalPolicy::Never => 1,
+            ApprovalPolicy::OnRequest => 2,
+            ApprovalPolicy::AskEveryMutation => 3,
+        };
+        let _ = self.inner.approval.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            let previous = old & 3;
+            let bump = previous != 0 && value > previous;
+            Some((old & !3).wrapping_add(if bump { 4 } else { 0 }) | value)
+        });
+    }
+
+    // Calls in one model response were all planned before any of their
+    // observations existed. A refreshed stale result must reach the model
+    // before it can supply a new write, including on retry.
+    pub(crate) fn begin_response(&self) {
+        self.inner.refreshed_sources.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn note_source_refresh(&self) {
+        self.inner.refreshed_sources.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn needs_new_response(&self) -> bool {
+        self.inner.refreshed_sources.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn for_tool(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            tool_grant: Some(self.inner.approval.load(Ordering::Acquire)),
+        }
+    }
+
+    pub(crate) fn effective_policy(&self, fallback: ApprovalPolicy) -> ApprovalPolicy {
+        match self.tool_grant.unwrap_or_else(|| self.inner.approval.load(Ordering::Acquire)) & 3 {
+            1 => ApprovalPolicy::Never,
+            2 => ApprovalPolicy::OnRequest,
+            3 => ApprovalPolicy::AskEveryMutation,
+            _ => fallback,
+        }
+    }
+
+    // A receipt reports a transaction that has already left the UI thread.
+    // Its outcome must survive a policy change while waiting for the host.
+    pub(crate) fn for_receipt(&self) -> Self {
+        Self { inner: self.inner.clone(), tool_grant: None }
+    }
+
+    // Set synchronously by the UI. Blocking interrupt hooks run on the dispatcher.
+    pub(crate) fn request_stop(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
     }
 
     /// Signals cancellation and invokes all registered interrupt hooks immediately.
@@ -84,6 +158,9 @@ impl CancelToken {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.stopped.load(Ordering::Acquire)
+            || self.tool_grant.is_some_and(|grant| {
+                grant >> 2 != self.inner.approval.load(Ordering::Acquire) >> 2
+            })
     }
 
     pub fn check(&self) -> Result<(), String> {
@@ -136,8 +213,8 @@ pub struct ProviderRequest {
     pub system_prompt: String,
     /// Append-only structured transcript items (environment deltas live here,
     /// never mutating `system_prompt`).
-    pub items: Vec<AgentItem>,
-    pub tools: Vec<ToolDefinition>,
+    pub items: Arc<Vec<AgentItem>>,
+    pub tools: Arc<[ToolDefinition]>,
     pub parallel_tool_calls: bool,
     /// Optional OpenAI Responses API `previous_response_id` for stateful chaining.
     pub previous_response_id: Option<String>,
@@ -161,6 +238,8 @@ pub enum ProviderEvent {
     },
     ReasoningDelta(String),
     TextDelta(String),
+    /// Ordered per-message snapshots, separate from the stream's finish reason.
+    ResponseMessages(Vec<(String, Option<String>)>),
     ToolCallDelta {
         call_id: CallId,
         name: Option<String>,
@@ -364,6 +443,7 @@ impl SandboxSnapshot {
 /// in production) passed back to [`WorkbookHostPort::commit_staged_sandbox_patch`].
 pub struct StagedSandboxPatchBox {
     pub summary_lines: Vec<String>,
+    pub overwritten_non_blank_cells: usize,
     pub requires_room_receipt: bool,
     payload: Box<dyn Any + Send>,
 }
@@ -382,10 +462,12 @@ impl StagedSandboxPatchBox {
     pub fn new<T: Any + Send + 'static>(
         summary_lines: Vec<String>,
         requires_room_receipt: bool,
+        overwritten_non_blank_cells: usize,
         payload: T,
     ) -> Self {
         Self {
             summary_lines,
+            overwritten_non_blank_cells,
             requires_room_receipt,
             payload: Box::new(payload),
         }
@@ -394,11 +476,13 @@ impl StagedSandboxPatchBox {
     pub fn downcast<T: Any + 'static>(self) -> Result<Box<T>, Self> {
         let Self {
             summary_lines,
+            overwritten_non_blank_cells,
             requires_room_receipt,
             payload,
         } = self;
         payload.downcast::<T>().map_err(|payload| Self {
             summary_lines,
+            overwritten_non_blank_cells,
             requires_room_receipt,
             payload,
         })
@@ -444,6 +528,16 @@ pub trait WorkbookHostPort: Send + Sync {
         require_calculated: bool,
         cancel: &CancelToken,
     ) -> Result<SandboxSnapshot, String>;
+
+    /// Record the sandbox's observed cells before exposing its result to the model.
+    fn record_sandbox_reads(
+        &self,
+        _revision: WorkbookRevision,
+        _reads: Vec<(usize, CellRect, u64)>,
+        _cancel: &CancelToken,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Atomically commits a staged sandbox patch (from Monty or OS Python bridge).
     fn commit_staged_sandbox_patch(
@@ -558,6 +652,38 @@ impl ToolExecutionResult {
     }
 }
 
+/// Blocking callback provided by `AgentSession` to prompt the UI for approval
+/// and await `Op::ResolveApproval`.
+pub trait ApprovalPrompter: Send + Sync {
+    fn request_approval(&self, request: ApprovalRequest) -> Result<ApprovalDecision, String>;
+
+    fn next_approval_id(&self) -> ApprovalId;
+}
+
+/// A staged script may reveal a bulk write only after it has run.
+pub enum ToolRunError {
+    Denied(String),
+    Failed(String),
+}
+
+impl From<String> for ToolRunError {
+    fn from(err: String) -> Self {
+        Self::Failed(err)
+    }
+}
+
+/// The approval and the single-use action are constructed together. Dropping a denied
+/// or stale request also drops its plan. The action cannot outlive its turn context.
+pub struct PreparedTool<'a> {
+    pub approval: ApprovalRequirement,
+    pub run: Box<dyn FnOnce(&dyn ApprovalPrompter) -> Result<ToolExecutionResult, ToolRunError> + 'a>,
+}
+
+pub enum PreparationError {
+    InvalidArguments(String),
+    Preflight(String),
+}
+
 /// Uniform tool contract implemented by native spreadsheet tools, `apply_workbook_patch`,
 /// `run_python`, skill discovery tools, and bridged MCP tools.
 pub trait ToolRuntime: Send + Sync {
@@ -594,12 +720,28 @@ pub trait ToolRuntime: Send + Sync {
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<ApprovalRequirement, String>;
 
-    /// Executes the validated (and approved, if required) tool call.
+    /// Tools with stateful preflight override this to capture their validated arguments.
+    fn prepare<'a>(
+        &'a self,
+        invocation: &'a ToolInvocation,
+        ctx: &'a ToolExecutionContext<'_>,
+    ) -> Result<PreparedTool<'a>, PreparationError> {
+        self.validate_arguments(&invocation.arguments).map_err(PreparationError::InvalidArguments)?;
+        let approval = self.assess_approval(invocation, ctx).map_err(PreparationError::Preflight)?;
+        Ok(PreparedTool {
+            approval,
+            run: Box::new(move |_| self.execute(invocation, ctx).map_err(ToolRunError::Failed)),
+        })
+    }
+
+    /// Direct dispatch for stateless tools only. Writers must consume the prepared action.
     fn execute(
         &self,
-        invocation: &ToolInvocation,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<ToolExecutionResult, String>;
+        _invocation: &ToolInvocation,
+        _ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ToolExecutionResult, String> {
+        Err("此工具必须通过已预检的执行计划调用".to_owned())
+    }
 }
 
 // ============================================================================
@@ -642,6 +784,9 @@ pub struct SliceSpec {
 /// Request passed to [`CodeExecutionBackend::execute`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodeExecRequest {
+    /// Runtime-only approval fence; never accept a revision from a script payload.
+    #[serde(skip)]
+    pub expected_revision: Option<WorkbookRevision>,
     pub code: String,
     pub summary: String,
     #[serde(default)]
@@ -662,6 +807,20 @@ pub struct CodeExecRequest {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub max_memory_bytes: Option<usize>,
+}
+
+impl CodeExecRequest {
+    pub(super) fn capture_snapshot(
+        &self,
+        host: &dyn WorkbookHostPort,
+        cancel: &CancelToken,
+    ) -> Result<SandboxSnapshot, String> {
+        let snapshot = host.capture_sandbox_snapshot(true, cancel)?;
+        if self.expected_revision.is_some_and(|rev| rev != snapshot.revision) {
+            return Err("Python 执行前工作簿已变更，请核对已完成的操作后重新提交".to_owned());
+        }
+        Ok(snapshot)
+    }
 }
 
 const fn default_true() -> bool {

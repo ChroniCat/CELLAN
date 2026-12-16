@@ -222,15 +222,26 @@ impl SheetApp {
         });
         true
     }
+    /// Identify the synchronous submission made by a single UI operation.
+    pub(crate) fn last_forward_paste_tx(&self) -> Option<u64> {
+        self.doc.collab.shift_intro.conditional_queue.back()
+            .filter(|item| item.doc == self.doc_uid && item.phase == CellShiftPhase::Forward)
+            .map(|item| item.id)
+    }
+
     /// Tool results must refer to an accepted room transaction, never the latest
     /// unrelated local edit. A rejected AI request is retired before the tool can retry.
     pub(crate) fn poll_sandbox_image_receipt(&mut self, id: u64) -> Option<Result<u64, String>> {
+        self.poll_conditional_paste_receipt(id, "图片")
+    }
+
+    pub(crate) fn poll_conditional_paste_receipt(&mut self, id: u64, label: &str) -> Option<Result<u64, String>> {
         if let Some(undo_id) = self.undo.room_tx_undo_id(id) {
             return Some(Ok(undo_id));
         }
         let queue = &mut self.doc.collab.shift_intro.conditional_queue;
         let Some(index) = queue.iter().position(|item| item.id == id && item.phase == CellShiftPhase::Forward) else {
-            return Some(Err("未获得本次协作图片的确认，请先核对工作簿再重试".into()));
+            return Some(Err(format!("未获得本次协作{label}的确认，请先核对工作簿再重试")));
         };
         if let State::Conflict(reason) = &queue[index].state {
             let reason = reason.clone();
