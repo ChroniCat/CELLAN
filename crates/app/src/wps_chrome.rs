@@ -420,12 +420,27 @@ struct SheetTabLayout {
     index: usize,
     label: std::sync::Arc<egui::Galley>,
     start: f32,
+    extra: f32,
 }
 
 impl SheetTabLayout {
     fn width(&self) -> f32 {
-        self.label.size().x + tokens::size::SHEET_TAB_PAD
+        self.label.size().x + tokens::size::SHEET_TAB_PAD + self.extra
     }
+}
+
+/// 将底栏区域（工作表标签栏 / 横向滚动条）上的滚轮增量转换为横向偏移增量：
+/// - 横向滚轮或 Shift+滚轮优先使用 `-d.x`；
+/// - 常规纵向滚轮向下（`d.y < 0`）向右滚动（正增量），向上（`d.y > 0`）向左滚动（负增量），与 WPS 横向滚动条一致。
+fn bottom_bar_wheel_scroll_delta(d: Vec2) -> Option<f32> {
+    if d.x.abs() <= 0.1 && d.y.abs() <= 0.1 {
+        return None;
+    }
+    Some(if d.x.abs() > d.y.abs() {
+        -d.x
+    } else {
+        -d.y * 1.8
+    })
 }
 
 /// Use one description in the tab, overflow list and accessibility tree.
@@ -597,6 +612,234 @@ mod sheet_tab_tests {
         frame(&ctx, &mut app, button_event(plus, true));
         frame(&ctx, &mut app, button_event(plus, false));
         assert_eq!(app.wb.sheets.len(), count + 1);
+    }
+
+    #[test]
+    fn sheet_tab_wheel_scrolls_overflowing_tabs_without_grid_bleed_or_double_scroll() {
+        let env = crate::test_env::TestEnv::new("sheet-tab-wheel-scroll");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        let mut kframe = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut run = |app: &mut SheetApp, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut kframe),
+            )
+        };
+        let wheel = |pos: egui::Pos2, delta: Vec2, modifiers: egui::Modifiers| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    modifiers,
+                },
+            ]
+        };
+
+        // 1) 未溢出时，在工作表标签上滚轮不应改变 tab_scroll 或推动网格滚动
+        let init = run(&mut app, vec![], egui::Modifiers::NONE);
+        let (first_tab, _, _) = text_rect(&init, &app.wb.sheets[0].name).expect("Sheet1 tab visible");
+        run(&mut app, wheel(first_tab.center(), Vec2::new(0.0, -80.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        assert_eq!(app.doc.view.tab_scroll, 0.0);
+        assert_eq!(app.doc.view.scroll, Vec2::ZERO);
+
+        // 2) 创建大量工作表（含自定义标签底色，确保额外色块宽度计入滚动上限）
+        app.wb.sheets[0].name = "总表00".into();
+        for i in 1..=18 {
+            let mut sh = sheetcore::Sheet::new(&format!("财务明细工作表{i:02}"));
+            if i % 3 == 0 {
+                sh.tab_color = Some([0x21, 0x73, 0x46]);
+            }
+            app.wb.sheets.push(sh);
+        }
+        let before = run(&mut app, vec![], egui::Modifiers::NONE);
+        let (tab0_rect, tab0_clip, _) = text_rect(&before, "总表00").expect("first tab visible");
+        assert!(tab0_clip.contains_rect(tab0_rect));
+        assert_eq!(app.doc.view.tab_scroll, 0.0);
+        assert_eq!(app.sheet_idx, 0);
+
+        // 3) 鼠标悬停在工作表标签上向下滚轮：当帧向右滚动标签条，不切换活动表，不滚动网格
+        let tab_hover = tab0_rect.center();
+        let after_down = run(&mut app, wheel(tab_hover, Vec2::new(0.0, -80.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        let expected_after_down = 80.0 * 1.8;
+        assert!(
+            (app.doc.view.tab_scroll - expected_after_down).abs() < 0.5,
+            "向下滚轮应按横向滚动条同等步进右移标签条: got={}, expected={expected_after_down}",
+            app.doc.view.tab_scroll
+        );
+        assert_eq!(app.sheet_idx, 0, "滚轮浏览标签不应切换当前活动表");
+        assert_eq!(app.doc.view.scroll, Vec2::ZERO, "标签栏滚轮不得穿透滚动表格网格");
+        let (tab0_after, _, _) = text_rect(&after_down, "总表00").expect("tab0 still laid out");
+        assert!(
+            tab0_after.left() < tab0_rect.left() - 100.0,
+            "当帧绘制的标签位置必须同步左移: before={}, after={}",
+            tab0_rect.left(),
+            tab0_after.left()
+        );
+
+        // 下一空闲帧保留手动滚动位置，不回弹也不漂移
+        let pinned = app.doc.view.tab_scroll;
+        run(&mut app, vec![], egui::Modifiers::NONE);
+        assert_eq!(app.doc.view.tab_scroll, pinned, "手动滚轮浏览结果应在后续帧保留");
+
+        // 4) 悬停在左侧翻页箭头区域滚轮同样生效
+        let nav_pos = ctx.read_response(egui::Id::new(("tabscroll", 0usize))).unwrap().rect.center();
+        run(&mut app, wheel(nav_pos, Vec2::new(0.0, -40.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        assert!(
+            app.doc.view.tab_scroll > pinned + 50.0,
+            "悬停在左右翻页区滚轮也应推动标签条滚动: before={pinned}, after={}",
+            app.doc.view.tab_scroll
+        );
+
+        // 5) Shift+滚轮 / 横向滚轮只应用单倍步进，不得被 ScrollArea 双重叠加或在后续帧继续漂移
+        let before_shift = app.doc.view.tab_scroll;
+        run(&mut app, wheel(tab_hover, Vec2::new(0.0, -60.0), egui::Modifiers::SHIFT), egui::Modifiers::SHIFT);
+        let after_shift = app.doc.view.tab_scroll;
+        assert!(
+            ((after_shift - before_shift) - 60.0).abs() < 0.5,
+            "Shift+滚轮应仅移动单倍增量 60.0，避免双倍滚动: delta={}",
+            after_shift - before_shift
+        );
+        for _ in 0..5 {
+            run(&mut app, vec![], egui::Modifiers::NONE);
+            assert_eq!(
+                app.doc.view.tab_scroll, after_shift,
+                "横向/Shift 滚轮后不得因 ScrollArea 残留平滑增量继续漂移"
+            );
+        }
+
+        // 6) Ctrl+滚轮留给缩放，不得滚动标签条
+        let before_ctrl = app.doc.view.tab_scroll;
+        let zoom_before = app.doc.view.zoom;
+        run(&mut app, wheel(tab_hover, Vec2::new(0.0, -80.0), egui::Modifiers::COMMAND), egui::Modifiers::COMMAND);
+        assert_eq!(app.doc.view.tab_scroll, before_ctrl, "Ctrl+滚轮不得滚动工作表标签条");
+        assert!(app.doc.view.zoom < zoom_before, "Ctrl+滚轮应继续触发视图缩放");
+
+        // 7) 滚到底部：最后一张带底色工作表必须完整落入可见裁剪区，且继续向下滚轮保持钳位
+        let at_end = run(&mut app, wheel(tab_hover, Vec2::new(0.0, -5000.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        let max_scroll = app.doc.view.tab_scroll;
+        assert!(max_scroll > before_ctrl);
+        let last_name = app.wb.sheets.last().unwrap().name.clone();
+        let (last_rect, last_clip, _) = text_rect(&at_end, &last_name).expect("last colored tab visible");
+        assert!(
+            last_clip.contains_rect(last_rect),
+            "滚到最右端时最后一张带底色表必须完整可见: text={last_rect:?}, clip={last_clip:?}"
+        );
+        run(&mut app, wheel(tab_hover, Vec2::new(0.0, -500.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        assert_eq!(app.doc.view.tab_scroll, max_scroll, "右端越界滚轮应钳位在最大偏移");
+
+        // 8) 反向向上滚轮回到最左端 0.0
+        let back_home = run(&mut app, wheel(tab_hover, Vec2::new(0.0, 5000.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        assert_eq!(app.doc.view.tab_scroll, 0.0);
+        let (home_rect, home_clip, _) = text_rect(&back_home, "总表00").expect("first tab visible again");
+        assert!(home_clip.contains_rect(home_rect));
+
+        // 9) 悬停右侧横向滚动条滚轮只推动网格 scroll.x，不干扰 tab_scroll
+        let hsb_pos = egui::pos2(screen.right() - 180.0, tab_hover.y);
+        run(&mut app, wheel(hsb_pos, Vec2::new(0.0, -80.0), egui::Modifiers::NONE), egui::Modifiers::NONE);
+        assert!(app.doc.view.scroll.x > 100.0, "右侧横向滚动条滚轮仍应推动网格横向滚动");
+        assert_eq!(app.doc.view.tab_scroll, 0.0, "右侧横向滚动条滚轮不得影响工作表标签条");
+    }
+
+    #[test]
+    fn sheet_tab_wheel_respects_modals_context_menu_backstage_and_covering_windows() {
+        let env = crate::test_env::TestEnv::new("sheet-tab-wheel-guards");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.new_document();
+        for i in 1..=16 {
+            app.wb.sheets.push(sheetcore::Sheet::new(&format!("分区汇总表{i:02}")));
+        }
+        let mut kframe = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 640.0));
+        let mut run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut kframe),
+            )
+        };
+        let wheel = |pos: egui::Pos2, dy: f32| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, dy),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let init = run(&mut app, vec![]);
+        let (tab0, _, _) = text_rect(&init, &app.wb.sheets[0].name).expect("first tab visible");
+        let tab_pos = tab0.center();
+
+        // 正常状态先滚离 0 点
+        run(&mut app, wheel(tab_pos, -80.0));
+        let baseline = app.doc.view.tab_scroll;
+        assert!(baseline > 100.0);
+
+        // 1) 工作表列表弹窗（ui_kit::window 遮罩）打开时阻止穿透滚动底栏
+        app.dialogs.cell_sheet.sheet_list_open = true;
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        run(&mut app, wheel(tab_pos, -80.0));
+        assert_eq!(app.doc.view.tab_scroll, baseline, "打开工作表列表弹窗时不得穿透滚动标签条");
+        app.dialogs.cell_sheet.sheet_list_open = false;
+        run(&mut app, vec![]);
+
+        // 2) 右键菜单打开时阻止滚动
+        app.interaction.ctx_menu = Some(CtxMenuState {
+            pos: tab_pos,
+            frame: ctx.cumulative_pass_nr(),
+            sub: None,
+            kind: CtxKind::Tab,
+            idx: 0,
+            key: 0,
+            sub_key: 0,
+        });
+        run(&mut app, wheel(tab_pos, -80.0));
+        assert_eq!(app.doc.view.tab_scroll, baseline, "右键菜单打开时不得滚动标签条");
+        app.interaction.ctx_menu = None;
+        run(&mut app, vec![]);
+
+        // 3) 模态对话框打开时阻止滚动
+        app.dialogs.format.fmt_dlg = true;
+        run(&mut app, vec![]);
+        run(&mut app, wheel(tab_pos, -80.0));
+        assert_eq!(app.doc.view.tab_scroll, baseline, "模态对话框打开时不得滚动标签条");
+        app.dialogs.format.fmt_dlg = false;
+        run(&mut app, vec![]);
+
+        // 4) Backstage 视图打开时阻止滚动
+        app.app.backstage = true;
+        run(&mut app, vec![]);
+        run(&mut app, wheel(tab_pos, -80.0));
+        assert_eq!(app.doc.view.tab_scroll, baseline, "Backstage 打开时不得滚动标签条");
+        app.app.backstage = false;
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+
+        // 全部关闭后恢复正常滚轮滚动
+        run(&mut app, wheel(tab_pos, 80.0));
+        assert!(
+            app.doc.view.tab_scroll < baseline - 100.0,
+            "关闭遮挡层后应恢复标签条滚轮滚动: before={baseline}, after={}",
+            app.doc.view.tab_scroll
+        );
     }
 
     #[test]
@@ -3617,10 +3860,14 @@ impl SheetApp {
                 };
                 let mut sheet_tabs: Vec<_> = self.wb.sheets.iter().enumerate()
                     .filter(|(_, sheet)| !sheet.hidden)
-                    .map(|(index, sheet)| SheetTabLayout {
-                        index,
-                        label: cached_tab_label(ui, sheet.identity, &sheet.name, index == self.sheet_idx, label_limit),
-                        start: 0.0,
+                    .map(|(index, sheet)| {
+                        let extra = if sheet.tab_color.is_some() { 10.0 } else { 0.0 };
+                        SheetTabLayout {
+                            index,
+                            label: cached_tab_label(ui, sheet.identity, &sheet.name, index == self.sheet_idx, (label_limit - extra).max(1.0)),
+                            start: 0.0,
+                            extra,
+                        }
                     })
                     .collect();
                 let total: f32 = sheet_tabs.iter().map(SheetTabLayout::width).sum();
@@ -3635,7 +3882,7 @@ impl SheetApp {
                     let sheet = &self.wb.sheets[tab.index];
                     let active = tab.index == self.sheet_idx;
                     if tab.width() > scroll_rect.width() {
-                        tab.label = cached_tab_label(ui, sheet.identity, &sheet.name, active, scroll_rect.width());
+                        tab.label = cached_tab_label(ui, sheet.identity, &sheet.name, active, (scroll_rect.width() - tab.extra).max(1.0));
                     }
                     tab.start = tab_end;
                     tab_end += tab.width();
@@ -3655,6 +3902,25 @@ impl SheetApp {
                 }
                 let max_tab_scroll = (tab_end - scroll_rect.width()).max(0.0);
                 self.doc.view.tab_scroll = self.doc.view.tab_scroll.clamp(0.0, max_tab_scroll);
+
+                // 光标悬停在底部工作表标签栏（含左右翻页/列表/新建区）且标签溢出时，滚轮直接横向滚动标签条，对齐右侧横向滚动条交互
+                let hover_tab_bar = max_tab_scroll > 0.0
+                    && !self.chrome.dialog_modal
+                    && !self.app.backstage
+                    && self.interaction.ctx_menu.is_none()
+                    && ui.rect_contains_pointer(left_rect);
+                if hover_tab_bar {
+                    let (ctrl, d) = ui.input(|ip| (ip.modifiers.command, ip.raw_scroll_delta));
+                    if !ctrl {
+                        if let Some(delta) = bottom_bar_wheel_scroll_delta(d) {
+                            let next = (self.doc.view.tab_scroll + delta).clamp(0.0, max_tab_scroll);
+                            if (next - self.doc.view.tab_scroll).abs() > 0.01 {
+                                self.doc.view.tab_scroll = next;
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
 
                 // 底栏工作表标签拖拽微动效状态：兄弟标签弹簧让位 + 悬浮拖拽胶囊 + 松手丝滑落位
                 // 保持“松手才提交一次 swap_sheet_positions”的不变量，不破坏撤销栈与局域网协同协议。
@@ -3754,6 +4020,7 @@ impl SheetApp {
                         .id_salt("sheet_tabs")
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .auto_shrink([false, false])
+                        .enable_scrolling(false)
                         .horizontal_scroll_offset(self.doc.view.tab_scroll);
                     let out = area.show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -4077,14 +4344,11 @@ impl SheetApp {
                         .input(|ip| ip.pointer.hover_pos().is_some_and(|p| hsb_rect.contains(p)));
                 if hover_hsb {
                     let (ctrl, d) = ui.input(|ip| (ip.modifiers.command, ip.raw_scroll_delta));
-                    if !ctrl && (d.x.abs() > 0.1 || d.y.abs() > 0.1) {
-                        let delta = if d.x.abs() > d.y.abs() {
-                            -d.x
-                        } else {
-                            -d.y * 1.8
-                        };
-                        sx = (sx + delta).clamp(0.0, hard_max_x);
-                        ctx.request_repaint();
+                    if !ctrl {
+                        if let Some(delta) = bottom_bar_wheel_scroll_delta(d) {
+                            sx = (sx + delta).clamp(0.0, hard_max_x);
+                            ctx.request_repaint();
+                        }
                     }
                 }
                 let total_w = calc_total_w(self, sx);

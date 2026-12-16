@@ -1345,6 +1345,8 @@ try {
         "wps_chrome::sheet_tab_tests::doc_tab_double_click_inline_renames_untitled_and_respects_ime_escape_and_blur",
         "wps_chrome::sheet_tab_tests::doc_tab_double_click_renames_saved_file_on_disk_and_blocks_conflicts_and_collab",
         "wps_chrome::sheet_tab_tests::doc_tab_double_click_rename_keeps_accesskit_focus_valid_for_unnamed_and_saved_tabs",
+        "wps_chrome::sheet_tab_tests::sheet_tab_wheel_scrolls_overflowing_tabs_without_grid_bleed_or_double_scroll",
+        "wps_chrome::sheet_tab_tests::sheet_tab_wheel_respects_modals_context_menu_backstage_and_covering_windows",
         "frame_pipeline::tests::dangling_accesskit_focus_guard_prevents_tree_validation_panic",
         "clipboard::regression_tests::paste_values_visible_skips_filter_manual_rows_hidden_cols_preserves_styles_and_roundtrips",
         "clipboard::regression_tests::paste_values_visible_rejections_noop_and_protection_preserve_redo_and_skip_hidden_locks",
