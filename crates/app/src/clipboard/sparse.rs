@@ -1127,6 +1127,29 @@ impl SheetApp {
                 deltas.extend(changes);
             }
         }
+        let paste_delegated_eligible = self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_or_pending_outbox_edits()
+            && !carry_cf
+            && !carry_dv
+            && !names_changed
+            && move_refs.is_empty()
+            && deferred_note_edit
+                .rich
+                .iter()
+                .all(|(_, _, _, after)| after.is_none());
+        let paste_note_for_cov = (paste_delegated_eligible && !deferred_note_edit.is_empty())
+            .then(|| deferred_note_edit.clone());
+        let paste_rec_cov_before = if let Some(ref ne) = paste_note_for_cov {
+            let mut sheets = vec![si];
+            sheets.extend(ne.notes.iter().map(|(s, ..)| *s));
+            sheets.extend(ne.threads.iter().map(|(s, ..)| *s));
+            sheets.extend(ne.links.iter().map(|(s, ..)| *s));
+            sheets.extend(ne.rich.iter().map(|(s, ..)| *s));
+            self.capture_record_meta_coverage(&sheets)
+        } else {
+            Vec::new()
+        };
         if self.net.is_some() || self.doc.collab.room_lost {
             let styles: Vec<_> = deltas
                 .iter()
@@ -1173,6 +1196,12 @@ impl SheetApp {
         }
         if committed.is_some() && !touched.is_empty() {
             self.broadcast_cells(&touched);
+        }
+        if committed.is_some() && paste_delegated_eligible {
+            if let Some(ref ne) = paste_note_for_cov {
+                self.mark_note_undo_edit_record_metadata_synced(ne, &paste_rec_cov_before);
+            }
+            let _ = self.certify_delegated_edit(!touched.is_empty());
         }
         self.editor.last_paste = None;
         self.status = format!("已粘贴 {h} 行 × {w} 列");
@@ -1645,6 +1674,9 @@ impl SheetApp {
             );
             std::thread::spawn(move || drop(before_sheet));
         } else {
+            let paste_delegated_eligible = self.tasks.saving.is_none()
+                && self.is_delegated_or_live_remote_guest()
+                && self.only_shared_or_pending_outbox_edits();
             let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
             let touched: Vec<(usize, u32, u32)> = deltas
                 .iter()
@@ -1662,9 +1694,13 @@ impl SheetApp {
                     .collect();
                 self.broadcast_cell_styles(&style_keys);
             }
+            let before_id = self.undo.top_undo_id();
             before_runs.record_with_merges(self, label, deltas, merge_edit);
-            if !touched.is_empty() {
+            if self.undo.top_undo_id() != before_id && !touched.is_empty() {
                 self.broadcast_cells(&touched);
+            }
+            if self.undo.top_undo_id() != before_id && paste_delegated_eligible {
+                let _ = self.certify_delegated_edit(!touched.is_empty());
             }
         }
         self.sel_end = (target_rect.2, target_rect.3);

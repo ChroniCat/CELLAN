@@ -237,6 +237,7 @@ pub(crate) trait DocIoHost {
 
     fn is_delegated_collab_client(&self) -> bool;
     fn host_receipt_covers_workbook(&self) -> bool;
+    fn drain_collab_outbox_all(&mut self) {}
     fn shared_source_requires_host(&self) -> bool;
     fn guest_send_audit_attest_before_save(&mut self);
     fn leave_session_at(&mut self, source: Option<&Path>);

@@ -1858,6 +1858,13 @@ impl recalc_sched::RecalcSchedHost for SheetApp {
         SheetApp::is_delegated_collab_client(self)
     }
 
+    fn advance_pending_outbox_coverage_gen(&mut self, prev_gen: u64, next_gen: u64) {
+        self.doc
+            .collab
+            .outbox
+            .advance_pending_delegated_coverage_gen(self.doc_uid, prev_gen, next_gen);
+    }
+
     fn sync_xlinks_from_open_tabs_inline(&mut self) -> Vec<String> {
         SheetApp::sync_xlinks_from_open_tabs_inline(self)
     }
@@ -5801,6 +5808,9 @@ impl SheetApp {
             formula: None,
         };
         let key = (self.sheet_idx, dr, dc);
+        let delegated_eligible = self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_or_pending_outbox_edits();
         let txn = self.txn_begin(&[(dr, dc)]);
         self.wb.sheet_mut(self.sheet_idx).set(dr, dc, cell.clone());
         if let Some((new_sid, _)) = &style_update {
@@ -5815,6 +5825,9 @@ impl SheetApp {
             let _ = self.enqueue_collab_cell_ops(&[key]);
             if let Some((_, st)) = style_update {
                 let _ = self.enqueue_collab_styles(self.sheet_idx, vec![(dr, dc, st)]);
+            }
+            if delegated_eligible {
+                let _ = self.certify_delegated_edit(true);
             }
         }
         self.status = format!("已选择 {v}");
@@ -10740,6 +10753,10 @@ impl SheetApp {
             .collect();
         let removed = removed_cells.len();
         if removed > 0 {
+            let _delegated_scope = self
+                .net
+                .is_some()
+                .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
             self.broadcast_comment_diffs(si, &note_diffs, &thread_diffs);
             self.commit_meta_tx(
                 label,
@@ -12421,7 +12438,12 @@ impl SheetApp {
                 }
                 backstage_ui::OptionsAction::SaveErrorCheck => {
                     self.app.ec.save();
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
+                    crate::collab_session::bump_doc_gen_preserving_shared(
+                        self.doc_uid,
+                        &mut self.doc_gen,
+                        &self.wb,
+                        &mut self.doc.collab,
+                    );
                 }
                 backstage_ui::OptionsAction::CalcSettingsChanged => {
                     let after_calc = self.wb.capture_calc_settings();
@@ -15597,6 +15619,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
             sheet_idx: &mut self.sheet_idx,
             sel: &mut self.sel,
             sel_end: &mut self.sel_end,
+            doc_uid: self.doc_uid,
             doc_gen: &mut self.doc_gen,
             tasks: &mut self.tasks,
             net: &self.net,
@@ -16597,6 +16620,17 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     }
     fn only_shared_cell_edits(&self) -> bool {
         SheetApp::only_shared_cell_edits(self)
+    }
+    fn preserve_shared_gen_after_doc_gen_bump(&mut self, prev_gen: u64) {
+        if self.doc.collab.shared_cell_generation == Some((self.doc_uid, prev_gen))
+            && self.wb.dirty
+        {
+            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+        }
+        self.doc
+            .collab
+            .outbox
+            .advance_pending_delegated_coverage_gen(self.doc_uid, prev_gen, self.doc_gen);
     }
     fn sync_legacy_arrays_meta(
         &mut self,
@@ -18227,6 +18261,7 @@ impl doc_io::DocIoHost for SheetApp {
 
     fn is_delegated_collab_client(&self) -> bool { SheetApp::is_delegated_collab_client(self) }
     fn host_receipt_covers_workbook(&self) -> bool { SheetApp::host_receipt_covers_workbook(self) }
+    fn drain_collab_outbox_all(&mut self) { let _ = SheetApp::drain_collab_outbox_all(self); }
     fn shared_source_requires_host(&self) -> bool { SheetApp::shared_source_requires_host(self) }
     fn guest_send_audit_attest_before_save(&mut self) { SheetApp::guest_send_audit_attest_before_save(self); }
     fn leave_session_at(&mut self, source: Option<&std::path::Path>) { SheetApp::leave_session_at(self, source); }

@@ -1663,6 +1663,8 @@ pub(crate) fn apply_note_dialog_actions(
                                     text = first.text.clone();
                                 }
                             }
+                            let _delegated_scope =
+                                crate::collab_session::scoped_delegated_pre_broadcast_meta_verified();
                             host.commit_meta_tx(
                                 tr("回复批注线程", "Reply to Comment"),
                                 (target_sheet, r, c),
@@ -1734,6 +1736,8 @@ pub(crate) fn apply_note_dialog_actions(
                         let thread_diffs = old_thread
                             .map(|tc| vec![((r, c), Some(tc), None)])
                             .unwrap_or_default();
+                        let _delegated_scope =
+                            crate::collab_session::scoped_delegated_pre_broadcast_meta();
                         host.broadcast_comment_diffs(target_sheet, &note_diffs, &thread_diffs);
                         host.commit_meta_tx(
                             tr("删除批注", "Delete Comment"),
@@ -1819,6 +1823,8 @@ pub(crate) fn apply_note_dialog_actions(
                             }
                         };
                         if let Some(rm_thread) = removed {
+                            let _delegated_scope =
+                                crate::collab_session::scoped_delegated_pre_broadcast_meta();
                             if rm_thread {
                                 host.broadcast_thread_change(
                                     target_sheet,
@@ -1899,6 +1905,8 @@ pub(crate) fn apply_note_dialog_actions(
                                 // 与批注角标渲染缓存均依赖该版本号感知批注正文或存在性变更。
                                 sheet.bump_display_style_revision();
                             }
+                            let _delegated_scope =
+                                crate::collab_session::scoped_delegated_pre_broadcast_meta();
                             if changed_thread {
                                 host.broadcast_thread_change(
                                     target_sheet,

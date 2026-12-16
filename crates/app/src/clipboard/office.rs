@@ -480,6 +480,9 @@ impl SheetApp {
             );
             std::thread::spawn(move || drop(before_sheet));
         } else {
+            let paste_delegated_eligible = self.tasks.saving.is_none()
+                && self.is_delegated_or_live_remote_guest()
+                && self.only_shared_or_pending_outbox_edits();
             self.fast_recalc_cells(&touched);
             let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
             if self.net.is_some() || self.doc.collab.room_lost {
@@ -491,6 +494,9 @@ impl SheetApp {
             before_runs.record_with_merges(self, "从 Excel 粘贴", deltas, merge_edit);
             if self.undo.top_undo_id() != before_id && !touched.is_empty() {
                 self.broadcast_cells(&touched);
+            }
+            if self.undo.top_undo_id() != before_id && paste_delegated_eligible {
+                let _ = self.certify_delegated_edit(!touched.is_empty());
             }
         }
         self.editor.last_paste = None;

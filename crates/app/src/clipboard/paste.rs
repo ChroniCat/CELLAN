@@ -1482,6 +1482,29 @@ impl SheetApp {
                 deltas.extend(changes);
             }
         }
+        let paste_delegated_eligible = self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_or_pending_outbox_edits()
+            && !carry_cf
+            && !carry_dv
+            && !names_changed
+            && move_refs.is_empty()
+            && paste_note_edit
+                .rich
+                .iter()
+                .all(|(_, _, _, after)| after.is_none());
+        let paste_note_for_cov = (paste_delegated_eligible && !paste_note_edit.is_empty())
+            .then(|| paste_note_edit.clone());
+        let paste_rec_cov_before = if let Some(ref ne) = paste_note_for_cov {
+            let mut sheets = vec![si];
+            sheets.extend(ne.notes.iter().map(|(s, ..)| *s));
+            sheets.extend(ne.threads.iter().map(|(s, ..)| *s));
+            sheets.extend(ne.links.iter().map(|(s, ..)| *s));
+            sheets.extend(ne.rich.iter().map(|(s, ..)| *s));
+            self.capture_record_meta_coverage(&sheets)
+        } else {
+            Vec::new()
+        };
         if self.net.is_some() || self.doc.collab.room_lost {
             let styles: Vec<_> = deltas.iter().filter(|d| d.before_style != d.after_style)
                 .map(|d| (d.sheet, d.row, d.col)).collect();
@@ -1519,6 +1542,12 @@ impl SheetApp {
         }
         if committed.is_some() && !touched.is_empty() {
             self.broadcast_cells(&touched);
+        }
+        if committed.is_some() && paste_delegated_eligible {
+            if let Some(ref ne) = paste_note_for_cov {
+                self.mark_note_undo_edit_record_metadata_synced(ne, &paste_rec_cov_before);
+            }
+            let _ = self.certify_delegated_edit(!touched.is_empty());
         }
         self.editor.last_paste = badge;
         self.status = format!("已粘贴 {h} 行 × {w} 列");

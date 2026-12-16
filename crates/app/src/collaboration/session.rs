@@ -316,6 +316,33 @@ impl crate::doc_session::DocCollabState {
     }
 }
 
+fn promote_drained_delegated_coverage(
+    doc_uid: u64,
+    doc_gen: u64,
+    net: Option<&net::Net>,
+    room_lost: bool,
+    outbox: &mut collab_outbox::CollabOutbox,
+    shared_cell_generation: &mut Option<(u64, u64)>,
+    report: &DrainStepReport,
+) {
+    if report.stopped_by_transport || !outbox.is_empty() || room_lost {
+        return;
+    }
+    let Some(net) = net.filter(|n| !n.hosting && n.is_live()) else {
+        return;
+    };
+    let session_id = net.outbox_session_id();
+    if let Some((covered_gen, ack_clock)) =
+        outbox.take_completed_delegated_coverage(doc_uid, &session_id)
+        && covered_gen == doc_gen
+    {
+        if let Some(clock) = ack_clock {
+            outbox.require_batch_ack(clock);
+        }
+        *shared_cell_generation = Some((doc_uid, doc_gen));
+    }
+}
+
 fn drain_doc_collab_outbox(
     doc_uid: u64,
     outbox: &mut collab_outbox::CollabOutbox,
@@ -511,14 +538,24 @@ impl SheetApp {
     }
 
     fn drain_current_outbox(&mut self, share: usize) -> DrainStepReport {
-        drain_doc_collab_outbox(
+        let report = drain_doc_collab_outbox(
             self.doc_uid,
             &mut self.doc.collab.outbox,
             self.net.as_ref(),
             self.doc.collab.room_lost,
             Some((share, COLLAB_OUTBOX_FRAME_BUDGET)),
             None,
-        )
+        );
+        promote_drained_delegated_coverage(
+            self.doc_uid,
+            self.doc_gen,
+            self.net.as_ref(),
+            self.doc.collab.room_lost,
+            &mut self.doc.collab.outbox,
+            &mut self.doc.collab.shared_cell_generation,
+            &report,
+        );
+        report
     }
 
     /// One outbound allowance per window pass. Reserve half for the foreground
@@ -564,6 +601,15 @@ impl SheetApp {
                 Some((share, remaining)),
                 None,
             );
+            promote_drained_delegated_coverage(
+                doc.core.doc_uid,
+                doc.core.doc_gen,
+                doc.core.net.as_ref(),
+                doc.state.collab.room_lost,
+                &mut doc.state.collab.outbox,
+                &mut doc.state.collab.shared_cell_generation,
+                &sent,
+            );
             remaining -= sent.dispatched_ops;
         }
         active_report
@@ -571,14 +617,37 @@ impl SheetApp {
 
     /// 全量排空当前文档 `CollabOutbox` 中匹配当前 `(doc_uid, session_id)` 的分片（用于停放/切标签前排空）。
     pub(crate) fn drain_collab_outbox_all(&mut self) -> DrainStepReport {
-        drain_doc_collab_outbox(
+        let report = drain_doc_collab_outbox(
             self.doc_uid,
             &mut self.doc.collab.outbox,
             self.net.as_ref(),
             self.doc.collab.room_lost,
             None,
             None,
-        )
+        );
+        promote_drained_delegated_coverage(
+            self.doc_uid,
+            self.doc_gen,
+            self.net.as_ref(),
+            self.doc.collab.room_lost,
+            &mut self.doc.collab.outbox,
+            &mut self.doc.collab.shared_cell_generation,
+            &report,
+        );
+        report
+    }
+
+    pub(crate) fn promote_completed_outbox_delegated_coverage(&mut self) {
+        let empty = DrainStepReport::default();
+        promote_drained_delegated_coverage(
+            self.doc_uid,
+            self.doc_gen,
+            self.net.as_ref(),
+            self.doc.collab.room_lost,
+            &mut self.doc.collab.outbox,
+            &mut self.doc.collab.shared_cell_generation,
+            &empty,
+        );
     }
 
     pub(crate) fn stop_parked_doc_session(doc: &mut DocSession) {

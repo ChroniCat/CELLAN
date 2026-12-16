@@ -1245,14 +1245,13 @@ pub(crate) fn convert_text_cells_to_numbers<H: ReviewSecurityHost>(
     if converted.is_empty() {
         return 0;
     }
+    let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
     host.txn_end(tr("转换为数字", "Convert to Number"), txn);
     if !style_wire.is_empty() {
         host.broadcast_style(si, style_wire);
     }
     host.recalc_and_broadcast(&converted);
     let ctx = host.ctx_mut();
-    ctx.wb.dirty = true;
-    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
     *ctx.last_edit = Some(Instant::now());
     *ctx.error_badge_open = false;
     *ctx.status = if en {
@@ -2917,6 +2916,8 @@ mod tests {
             sheetcore::undo::capture(self.wb.sheet(self.sheet_idx), self.sheet_idx, keys)
         }
         fn txn_end(&mut self, label: &str, _before: Vec<sheetcore::undo::CellDelta>) {
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
             self.txn_labels.push(label.to_string());
         }
         fn broadcast_style(

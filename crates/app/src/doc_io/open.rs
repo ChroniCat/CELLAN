@@ -1231,7 +1231,12 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     replace_deps(&mut c.doc.calc.deps, deps.into());
                     c.doc.calc.pending_dep_updates.clear();
                     c.doc.calc.deps_built = true;
-                    *c.doc_gen = c.doc_gen.wrapping_add(1);
+                    crate::collab_session::bump_doc_gen_preserving_shared(
+                        *c.doc_uid,
+                        c.doc_gen,
+                        c.wb,
+                        &mut c.doc.collab,
+                    );
                     *c.status = if c.doc.calc.manual_calc {
                         "重算完成（仍为手动计算模式）".into()
                     } else {
@@ -2001,7 +2006,12 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             }
                             doc.state.calc.deps = deps.into();
                             doc.state.calc.deps_built = true;
-                            doc.core.doc_gen = doc.core.doc_gen.wrapping_add(1);
+                            crate::collab_session::bump_doc_gen_preserving_shared(
+                                doc.core.doc_uid,
+                                &mut doc.core.doc_gen,
+                                &doc.core.wb,
+                                &mut doc.state.collab,
+                            );
                         }
                         doc.core.tasks.busy = false;
                         parked_done = true;

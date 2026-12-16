@@ -3325,11 +3325,10 @@ pub(crate) fn fill_table_calculated_column(host: &mut impl StructuralOpsHost) {
         *host.ctx_mut().status = format!("列 {col_name} 没有可复制的公式");
         return;
     }
+    let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
     host.txn_end("填充计算列", txn);
     {
         let ctx = host.ctx_mut();
-        ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
         *ctx.status = format!("已填充 {n} 个计算列单元格");
     }
     let keys: Vec<(usize, u32, u32)> = keys.into_iter().map(|(r, c)| (si, r, c)).collect();
@@ -4358,7 +4357,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         applied,
         undo_entry_id,
         prev_sheet_id,
+        was_shared_or_outbox,
         layout_ok_before_by_sheet,
+        record_meta_before_by_sheet,
         meta_sync,
         meta_recalc,
         permutation,
@@ -4366,6 +4367,14 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         pivot_undo_snapshot,
     ) = {
         let ctx = host.ctx_mut();
+        let was_shared_or_outbox = was_shared_only
+            || crate::collab_session::doc_only_shared_or_pending_outbox_edits(
+                ctx.doc_uid,
+                *ctx.doc_gen,
+                ctx.wb,
+                ctx.net,
+                ctx.collab,
+            );
         let changes_dv = ctx.undo.next_changes_pasted_validation(redo);
         if changes_dv && (ctx.net.is_some() || ctx.collab.room_lost) {
             drop(ctx);
@@ -4548,6 +4557,20 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 (sh.identity, ok)
             })
             .collect();
+        let record_meta_before_by_sheet: Vec<(u64, bool, bool, bool)> = ctx
+            .wb
+            .sheets
+            .iter()
+            .map(|sh| {
+                let (notes_ok, rich_ok, links_ok) =
+                    crate::collab_session::sheet_record_metadata_covered(
+                        ctx.doc_uid,
+                        sh,
+                        ctx.collab,
+                    );
+                (sh.identity, notes_ok, rich_ok, links_ok)
+            })
+            .collect();
         let prev_sheet_id = ctx.wb.sheets.get(*ctx.sheet_idx).map(|s| s.identity);
         let applied = if redo {
             ctx.undo.redo_workbook(ctx.wb, guard)
@@ -4608,7 +4631,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             applied,
             undo_entry_id,
             prev_sheet_id,
+            was_shared_or_outbox,
             layout_ok_before_by_sheet,
+            record_meta_before_by_sheet,
             meta_sync,
             meta_recalc,
             permutation,
@@ -4753,6 +4778,16 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         };
         host.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
     } else {
+        let peer_clock_before = host
+            .ctx_mut()
+            .collab
+            .peer
+            .as_ref()
+            .map_or(0, |p| p.clock);
+        let mut used_sort_perm = false;
+        let had_direct_broadcast = !applied.touched.is_empty()
+            || !applied.style_changes.is_empty()
+            || !applied.merge_changes.is_empty();
         if applied.skipped == 0
             && let Some(order) = permutation
         {
@@ -4769,6 +4804,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 .map(|k| (k.1, k.2, styles.contains(k)))
                 .collect();
             if let Some(ts) = host.broadcast_line_permutation(sheet, order, cells) {
+                used_sort_perm = true;
                 host.ctx_mut().undo.track_sort(ts, Some(redo));
             }
         } else {
@@ -4795,6 +4831,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 }
             }
         }
+        let mut all_meta_sent = true;
+        let mut any_meta_sent = false;
+        let mut any_layout_meta_sent = false;
         for (sheet, kind) in meta_sync {
             if matches!(&kind, SheetMetaKind::CalcSettings { .. }) {
                 let ctx = host.ctx_mut();
@@ -4802,6 +4841,22 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             }
             let is_sheet_filter = matches!(&kind, SheetMetaKind::SheetFilter { .. });
             let is_peer_eq = kind.is_peer_eq_meta() || matches!(&kind, SheetMetaKind::Freeze(_));
+            let is_layout_meta = matches!(
+                &kind,
+                SheetMetaKind::ColWidths(_)
+                    | SheetMetaKind::RowHeights(_)
+                    | SheetMetaKind::HiddenRows(_)
+                    | SheetMetaKind::HiddenCols(_)
+            );
+            let is_note_meta = matches!(
+                &kind,
+                SheetMetaKind::Note { .. }
+                    | SheetMetaKind::Thread { .. }
+                    | SheetMetaKind::ThreadChange { .. }
+                    | SheetMetaKind::ThreadReply { .. }
+                    | SheetMetaKind::ThreadResolve { .. }
+            );
+            let is_hyperlink_meta = matches!(&kind, SheetMetaKind::Hyperlink { .. });
             let table = match &kind {
                 SheetMetaKind::TableFilter { name, range, .. } => Some((name.clone(), *range)),
                 _ => None,
@@ -4812,12 +4867,53 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, sheet, kind)
             });
             if sent {
-                let is_table_filter = if let Some((name, range)) = table {
+                any_meta_sent = true;
+                if let Some((name, range)) = table {
                     host.mark_table_filter_synced(sheet, &name, range);
-                    true
                 } else {
                     if is_sheet_filter {
                         host.mark_sheet_filter_synced(sheet);
+                    }
+                    if is_layout_meta {
+                        any_layout_meta_sent = true;
+                        let ctx = host.ctx_mut();
+                        if let Some(sh) = ctx.wb.sheets.get(sheet) {
+                            let layout_ok_before = layout_ok_before_by_sheet
+                                .iter()
+                                .find(|&&(id, _)| id == sh.identity)
+                                .is_none_or(|&(_, ok)| ok);
+                            if layout_ok_before {
+                                ctx.collab.synced_layout_revs.insert(
+                                    (ctx.doc_uid, sh.identity),
+                                    crate::collab_session::sheet_layout_revs(sh),
+                                );
+                            }
+                        }
+                    }
+                    if is_note_meta || is_hyperlink_meta {
+                        let ctx = host.ctx_mut();
+                        if let Some(sh) = ctx.wb.sheets.get(sheet) {
+                            let (notes_ok_before, links_ok_before) = record_meta_before_by_sheet
+                                .iter()
+                                .find(|&&(id, _, _, _)| id == sh.identity)
+                                .map_or((true, true), |&(_, n, _, l)| (n, l));
+                            if is_note_meta {
+                                crate::collab_session::mark_sheet_notes_synced(
+                                    ctx.doc_uid,
+                                    sh,
+                                    ctx.collab,
+                                    notes_ok_before,
+                                );
+                            }
+                            if is_hyperlink_meta {
+                                crate::collab_session::mark_sheet_hyperlinks_synced(
+                                    ctx.doc_uid,
+                                    sh,
+                                    ctx.collab,
+                                    links_ok_before,
+                                );
+                            }
+                        }
                     }
                     if let Some(ref k) = kind_for_mark {
                         let layout_ok_before = {
@@ -4831,15 +4927,31 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                         };
                         host.mark_peer_eq_meta_synced(sheet, k, layout_ok_before);
                     }
-                    false
-                };
-                if (is_table_filter || is_sheet_filter || is_peer_eq)
-                    && was_shared_only
-                    && delegated
-                {
-                    let ctx = host.ctx_mut();
-                    ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
                 }
+            } else {
+                all_meta_sent = false;
+            }
+        }
+        {
+            let ctx = host.ctx_mut();
+            let peer_clock_after = ctx.collab.peer.as_ref().map_or(0, |p| p.clock);
+            let sent_cell_ops = !used_sort_perm && peer_clock_after > peer_clock_before;
+            let structural_ok = !applied.structural || (pure_size_undo && any_layout_meta_sent);
+            if was_shared_or_outbox
+                && all_meta_sent
+                && structural_ok
+                && applied.refresh_sizes.is_none()
+                && (had_direct_broadcast || any_meta_sent)
+                && ctx.tasks.saving.is_none()
+                && (delegated || ctx.wb.path.is_none())
+            {
+                let _ = crate::collab_session::certify_delegated_edit(
+                    ctx.doc_uid,
+                    *ctx.doc_gen,
+                    ctx.net,
+                    ctx.collab,
+                    sent_cell_ops,
+                );
             }
         }
     }
@@ -6342,6 +6454,8 @@ mod tests {
         fn txn_end(&mut self, label: &str, before: Vec<CellDelta>) {
             let deltas = sheetcore::undo::finish(before, self.wb.sheet(self.sheet_idx));
             if !deltas.is_empty() {
+                self.wb.dirty = true;
+                self.doc_gen = self.doc_gen.wrapping_add(1);
                 self.undo.push(sheetcore::undo::Action {
                     label: label.to_string(),
                     merges: None,
