@@ -1157,9 +1157,30 @@ impl SheetApp {
         } else {
             sheetcore::undo::NoteUndoEdit::default()
         };
+        let special_delegated_eligible = !comments_only
+            && before_rules.is_none()
+            && !policy.is_metadata_only()
+            && self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_or_pending_outbox_edits()
+            && pasted_all_note_edit
+                .rich
+                .iter()
+                .all(|(_, _, _, after)| after.is_none());
+        let special_note_for_cov = (special_delegated_eligible && !pasted_all_note_edit.is_empty())
+            .then(|| pasted_all_note_edit.clone());
+        let special_rec_cov_before = if special_delegated_eligible {
+            self.capture_record_meta_coverage(&[si_cur])
+        } else {
+            Vec::new()
+        };
         let undo_id_before = self.undo.top_undo_id();
         if comments_only {
             if !note_undo.is_empty() || !thread_undo.is_empty() {
+                let _delegated_scope = self
+                    .net
+                    .is_some()
+                    .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
                 self.broadcast_comment_diffs(si_cur, &note_undo, &thread_undo);
                 self.commit_meta_tx(
                     "粘贴批注",
@@ -1232,7 +1253,8 @@ impl SheetApp {
         }
         let committed = self.undo.top_undo_id() != undo_id_before;
         if committed {
-            if !policy.writes_cells() && policy.writes_styles() && !wire_styles.is_empty() {
+            let sent_owners = !policy.writes_cells() && policy.writes_styles() && !wire_styles.is_empty();
+            if sent_owners {
                 // Per-cell undo ownership follows the cell operation, including format-only edits.
                 let owners: Vec<_> = wire_styles.iter().map(|(r, c, _)| (si_cur, *r, *c)).collect();
                 self.broadcast_cells(&owners);
@@ -1240,6 +1262,12 @@ impl SheetApp {
             self.queue_or_broadcast_style(si_cur, wire_styles);
             if !touched.is_empty() {
                 self.recalc_and_broadcast(&touched);
+            }
+            if special_delegated_eligible {
+                if let Some(ref ne) = special_note_for_cov {
+                    self.mark_note_undo_edit_record_metadata_synced(ne, &special_rec_cov_before);
+                }
+                let _ = self.certify_delegated_edit(sent_owners || !touched.is_empty());
             }
         }
         self.editor.last_paste = None;

@@ -1108,6 +1108,7 @@ impl SheetApp {
                 },
             );
         }
+        let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
         self.txn_end("规划求解", txn);
         self.recalc_and_broadcast(&keys.iter().map(|&(r, c)| (sheet, r, c)).collect::<Vec<_>>());
         Ok(())

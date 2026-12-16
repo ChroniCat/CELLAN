@@ -2139,19 +2139,17 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 2),
     ("crates/app/src/document_tasks.rs", 1),
-    ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
     ("crates/app/src/main.rs", 3),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
     ("crates/app/src/small_dialogs/cell_sheet.rs", 2),
-    ("crates/app/src/small_dialogs/review_security.rs", 6),
-    ("crates/app/src/small_dialogs/what_if_formula.rs", 4),
-    ("crates/app/src/structural_ops.rs", 8),
+    ("crates/app/src/small_dialogs/review_security.rs", 5),
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 3),
+    ("crates/app/src/structural_ops.rs", 7),
     ("crates/app/src/table_growth.rs", 1),
-    ("crates/app/src/wps_menus.rs", 2),
-    ("crates/app/src/wps_tools.rs", 4),
+    ("crates/app/src/wps_menus.rs", 1),
 ];
 
 /// `crates/app/src` 中生产 `wb.sheet_mut(` 存量基线（M5 收官压降至 405 处，含 5 处跨行 `self.wb\n .sheet_mut(`；

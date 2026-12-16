@@ -77,6 +77,7 @@ pub(crate) trait WhatIfFormulaHost {
     fn only_shared_cell_edits(&self) -> bool {
         false
     }
+    fn preserve_shared_gen_after_doc_gen_bump(&mut self, _prev_gen: u64) {}
     fn sync_legacy_arrays_meta(
         &mut self,
         _sheet: usize,
@@ -422,6 +423,7 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
         };
         if reverted {
             host.recalc_all_and_deps_adaptive();
+            let prev_gen = *host.ctx_mut().doc_gen;
             let ctx = host.ctx_mut();
             *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
             ctx.what_if.goal_msg = tr(
@@ -434,6 +436,7 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                 "Goal Seek canceled and original value restored",
             )
             .into();
+            host.preserve_shared_gen_after_doc_gen_bump(prev_gen);
         }
         if !open {
             let ctx = host.ctx_mut();
@@ -1080,12 +1083,8 @@ pub(crate) fn show_scenario<H: WhatIfFormulaHost>(host: &mut H, index: usize) {
     };
     if !deltas.is_empty() {
         let changed: Vec<_> = deltas.iter().map(|d| (sheet_index, d.row, d.col)).collect();
+        let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
         host.record_deltas(tr("显示方案", "Show scenario"), deltas);
-        {
-            let ctx = host.ctx_mut();
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            ctx.wb.dirty = true;
-        }
         host.recalc_and_broadcast(&changed);
     }
     let ctx = host.ctx_mut();
@@ -2945,7 +2944,12 @@ mod tests {
         fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
             sheetcore::undo::capture(self.wb.sheet(self.sheet_idx), self.sheet_idx, keys)
         }
-        fn record_deltas(&mut self, _label: &str, _deltas: Vec<sheetcore::undo::CellDelta>) {}
+        fn record_deltas(&mut self, _label: &str, deltas: Vec<sheetcore::undo::CellDelta>) {
+            if !deltas.is_empty() {
+                self.wb.dirty = true;
+                self.doc_gen = self.doc_gen.wrapping_add(1);
+            }
+        }
         fn recalc_and_broadcast(&mut self, _keys: &[(usize, u32, u32)]) {}
         fn recalc_all_and_deps_adaptive(&mut self) {
             self.adaptive_recalc_calls += 1;

@@ -2022,6 +2022,7 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 sh.hyperlinks.insert((r, c), new_link.clone());
                 sh.hyperlinks_dirty = true;
             }
+            let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
             host.txn_end(tr("插入超链接文本", "Insert hyperlink text"), txn);
             host.commit_meta_tx(
                 tr("插入超链接", "Insert hyperlink"),

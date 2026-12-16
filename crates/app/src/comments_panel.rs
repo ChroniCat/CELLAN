@@ -1203,6 +1203,10 @@ impl SheetApp {
             self.status = err.clone();
             return Err(err);
         }
+        let _delegated_scope = self
+            .net
+            .is_some()
+            .then(crate::collab_session::scoped_delegated_pre_broadcast_meta_verified);
         self.commit_meta_tx(
             if old_note.is_some() || old_thread.is_some() {
                 "编辑批注"
@@ -1360,6 +1364,10 @@ impl SheetApp {
             return Err(err);
         }
         let count = new_tc.entries.len();
+        let _delegated_scope = self
+            .net
+            .is_some()
+            .then(crate::collab_session::scoped_delegated_pre_broadcast_meta_verified);
         self.commit_meta_tx(
             "回复批注线程",
             (sheet, r, c),
@@ -1476,6 +1484,10 @@ impl SheetApp {
             self.status = err.clone();
             return Err(err);
         }
+        let _delegated_scope = self
+            .net
+            .is_some()
+            .then(crate::collab_session::scoped_delegated_pre_broadcast_meta_verified);
         self.commit_meta_tx(
             if resolved {
                 "标记批注已解决"
@@ -1589,6 +1601,10 @@ impl SheetApp {
             if !thread_diffs.is_empty() {
                 total_changed += thread_diffs.len();
                 let focus = (si, coords[0].0, coords[0].1);
+                let _delegated_scope = self
+                    .net
+                    .is_some()
+                    .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
                 for (r, c, seed_root) in bcast_resolves {
                     let _ = self.broadcast_thread_resolve_meta(si, r, c, seed_root, resolved);
                 }
@@ -1682,6 +1698,10 @@ impl SheetApp {
                 }
             }
             if !note_diffs.is_empty() || !thread_diffs.is_empty() {
+                let _delegated_scope = self
+                    .net
+                    .is_some()
+                    .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
                 self.broadcast_comment_diffs(si, &note_diffs, &thread_diffs);
                 let focus = (si, coords[0].0, coords[0].1);
                 self.commit_meta_tx(
@@ -1842,6 +1862,10 @@ impl SheetApp {
             self.status = err.clone();
             return Err(err);
         }
+        let _delegated_scope = self
+            .net
+            .is_some()
+            .then(crate::collab_session::scoped_delegated_pre_broadcast_meta_verified);
         self.commit_meta_tx(
             "替换批注",
             (sheet, r, c),
@@ -1962,6 +1986,10 @@ impl SheetApp {
             }
             if let Some(focus) = focus {
                 self.wb.sheet_mut(si).bump_display_style_revision();
+                let _delegated_scope = self
+                    .net
+                    .is_some()
+                    .then(crate::collab_session::scoped_delegated_pre_broadcast_meta_verified);
                 self.commit_meta_tx(
                     "全部替换批注", focus, edit, sheetcore::tx::RecalcScope::None, false, Vec::new(),
                 );
