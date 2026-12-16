@@ -4405,6 +4405,303 @@ pub(crate) fn quoted_end(b: &[u8], start: usize, quote: u8) -> usize {
     i
 }
 
+/// Target mapping for a workbook/sheet qualifier during cross-workbook formula paste or export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrossBookQualifierTarget {
+    /// Rewrite to an external workbook link index (`'[idx]Sheet'!` or `[idx]!`).
+    ExternalIndex(usize),
+    /// Rewrite to an external workbook display name (`'[Book.xlsx]Sheet'!` or `'[Book.xlsx]'!`).
+    ExternalName(String),
+    /// Unqualify back to a local sheet reference in the target workbook.
+    LocalSheet,
+    /// Leave the original qualifier untouched.
+    KeepOriginal,
+}
+
+fn format_external_qualifier(book: &str, sheet_part: &str, numeric_book: bool) -> String {
+    if sheet_part.is_empty() {
+        if numeric_book {
+            format!("[{book}]!")
+        } else {
+            format!("'[{}]'!", book.replace('\'', "''"))
+        }
+    } else {
+        format!(
+            "'[{}]{}'!",
+            book.replace('\'', "''"),
+            sheet_part.replace('\'', "''")
+        )
+    }
+}
+
+fn is_unquoted_local_sheet(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_') {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+    {
+        return false;
+    }
+    // Avoid unquoted names that look like A1 cell refs or R1C1 tokens (e.g. `R1C1`, `A1`).
+    if crate::formula::parse_a1(name).is_some()
+        || name.eq_ignore_ascii_case("TRUE")
+        || name.eq_ignore_ascii_case("FALSE")
+    {
+        return false;
+    }
+    true
+}
+
+fn format_local_sheet_qualifier(sheet_part: &str) -> String {
+    if sheet_part.is_empty() {
+        return String::new();
+    }
+    if let Some((a, z)) = sheet_part.split_once(':') {
+        if is_unquoted_local_sheet(a) && is_unquoted_local_sheet(z) {
+            format!("{a}:{z}!")
+        } else {
+            whole_3d_quote(a, z)
+        }
+    } else if is_unquoted_local_sheet(sheet_part) {
+        format!("{sheet_part}!")
+    } else {
+        format!("'{}'!", sheet_part.replace('\'', "''"))
+    }
+}
+
+fn unquote_sheet_endpoint(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        raw[1..raw.len() - 1].replace("''", "'")
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn split_unquoted_ext_sheet_part(rest: &str) -> String {
+    if rest.is_empty() {
+        return String::new();
+    }
+    let bytes = rest.as_bytes();
+    let end_first = if bytes[0] == b'\'' {
+        quoted_end(bytes, 0, b'\'')
+    } else {
+        let mut k = 0;
+        while k < bytes.len() && bytes[k] != b':' {
+            k += 1;
+        }
+        k
+    };
+    let first = unquote_sheet_endpoint(&rest[..end_first]);
+    if bytes.get(end_first) == Some(&b':') {
+        let second = unquote_sheet_endpoint(&rest[end_first + 1..]);
+        format!("{first}:{second}")
+    } else {
+        first
+    }
+}
+
+fn emit_cross_book_target(
+    out: &mut Vec<u8>,
+    original: &[u8],
+    sheet_part: &str,
+    target: CrossBookQualifierTarget,
+) {
+    match target {
+        CrossBookQualifierTarget::ExternalIndex(idx) => {
+            let s = format_external_qualifier(&idx.to_string(), sheet_part, true);
+            out.extend_from_slice(s.as_bytes());
+        }
+        CrossBookQualifierTarget::ExternalName(name) => {
+            let s = format_external_qualifier(&name, sheet_part, false);
+            out.extend_from_slice(s.as_bytes());
+        }
+        CrossBookQualifierTarget::LocalSheet => {
+            let s = format_local_sheet_qualifier(sheet_part);
+            out.extend_from_slice(s.as_bytes());
+        }
+        CrossBookQualifierTarget::KeepOriginal => {
+            out.extend_from_slice(original);
+        }
+    }
+}
+
+/// Rewrite sheet qualifiers and external-workbook qualifiers inside `formula` when copying
+/// from a source workbook into a different workbook (or exporting cross-workbook XMLSS).
+///
+/// - Unqualified local references (`A1`, `$B$2:C10`) stay untouched.
+/// - Double-quoted string literals (`"Sheet2!A1"`), structured table selectors (`Table1[Col]`),
+///   and error literals (`#REF!`) stay untouched.
+/// - Existing external qualifiers (`[1]Sheet!`, `'[1]Sheet 1'!`, `'[Book.xlsx]S1:S3'!`,
+///   `'[1]'!Name`, and unbracketed `'Book.xlsx'!Name` recognized by `is_source_external_unbracketed`)
+///   call `resolve_book(Some(book_token))`.
+/// - Source-workbook sheet qualifiers (`Sheet2!`, `'Sheet 2'!`, `Sheet1:Sheet3!`, `'S 1:S 3'!`)
+///   call `resolve_book(None)`.
+pub fn rewrite_cross_workbook_qualifiers(
+    formula: &str,
+    source_sheets: &[String],
+    mut resolve_book: impl FnMut(Option<&str>) -> CrossBookQualifierTarget,
+    is_source_external_unbracketed: impl Fn(&str) -> bool,
+) -> String {
+    let b = formula.as_bytes();
+    if !b.contains(&b'!') {
+        return formula.to_owned();
+    }
+    let has_source_sheet = |name: &str| {
+        source_sheets
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(name))
+    };
+    let mut out = Vec::with_capacity(b.len() + 16);
+    let mut i = 0usize;
+    while i < b.len() {
+        let start = i;
+        if b[i] == b'"' {
+            i = quoted_end(b, i, b'"');
+            out.extend_from_slice(&b[start..i]);
+            continue;
+        }
+        if let Some(after_bang) = consume_quoted_ext_qualifier(b, formula, i) {
+            let qe = quoted_end(b, i, b'\'');
+            let inner = formula[i + 1..qe - 1].replace("''", "'");
+            if let Some(close) = inner.rfind(']')
+                && let Some(open) = inner[..close].rfind('[')
+            {
+                let book_tok = if open > 0 {
+                    format!("{}{}", &inner[..open], &inner[open + 1..close])
+                } else {
+                    inner[open + 1..close].to_owned()
+                };
+                let sheet1 = &inner[close + 1..];
+                let sheet_part = if b.get(qe) == Some(&b':') {
+                    let second = unquote_sheet_endpoint(&formula[qe + 1..after_bang - 1]);
+                    format!("{sheet1}:{second}")
+                } else {
+                    sheet1.to_owned()
+                };
+                let target = resolve_book(Some(&book_tok));
+                emit_cross_book_target(&mut out, &b[start..after_bang], &sheet_part, target);
+            } else {
+                out.extend_from_slice(&b[start..after_bang]);
+            }
+            i = after_bang;
+            continue;
+        }
+        if let Some(after_bang) = consume_ext_qualifier(b, i) {
+            // Find matching `]` for `[book]`.
+            let mut j = i;
+            let mut depth = 0usize;
+            while j < after_bang {
+                if b[j] == b'[' {
+                    depth += 1;
+                } else if b[j] == b']' {
+                    depth -= 1;
+                }
+                j += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            if depth == 0 && j > i + 1 {
+                let book_tok = &formula[i + 1..j - 1];
+                let rest = &formula[j..after_bang - 1];
+                let sheet_part = split_unquoted_ext_sheet_part(rest);
+                let target = resolve_book(Some(book_tok));
+                emit_cross_book_target(&mut out, &b[start..after_bang], &sheet_part, target);
+            } else {
+                out.extend_from_slice(&b[start..after_bang]);
+            }
+            i = after_bang;
+            continue;
+        }
+        if b[i] == b'[' {
+            // Structured table selector (e.g. `Table1[Amount]`, `Table1[[#This Row],[Price]]`).
+            let mut depth = 1usize;
+            i += 1;
+            while i < b.len() && depth != 0 {
+                match b[i] {
+                    b'\'' if i + 1 < b.len() => i += 1,
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            out.extend_from_slice(&b[start..i]);
+            continue;
+        }
+        if let Some((after_bang, a, z, _qe)) = scan_quoted_3d(b, formula, i) {
+            let sheet_part = format!("{a}:{z}");
+            let target = resolve_book(None);
+            emit_cross_book_target(&mut out, &b[start..after_bang], &sheet_part, target);
+            i = after_bang;
+            continue;
+        }
+        if (start == 0 || !matches!(b[start - 1], b'!' | b':' | b'#'))
+            && let Some((after_bang, a, z, _ea, _ez)) = scan_3d(b, formula, i)
+            && (crate::formula::parse_a1(&a).is_none() || has_source_sheet(&a))
+        {
+            let sheet_part = format!("{a}:{z}");
+            let target = resolve_book(None);
+            emit_cross_book_target(&mut out, &b[start..after_bang], &sheet_part, target);
+            i = after_bang;
+            continue;
+        }
+        let name = if b[i] == b'\'' {
+            i = quoted_end(b, i, b'\'');
+            if i > start + 1 && b[i - 1] == b'\'' {
+                Some((formula[start + 1..i - 1].replace("''", "'"), true))
+            } else {
+                None
+            }
+        } else if is_ident_byte(b[i]) {
+            while b.get(i).is_some_and(|c| is_ident_byte(*c)) {
+                i += 1;
+            }
+            let raw = &formula[start..i];
+            if !raw.bytes().all(|c| c.is_ascii_digit()) {
+                Some((raw.to_owned(), false))
+            } else {
+                None
+            }
+        } else {
+            if b[i] >= 0x80 {
+                let ch = formula[i..].chars().next().expect("valid UTF-8");
+                let n = ch.len_utf8();
+                out.extend_from_slice(&b[i..i + n]);
+                i += n;
+                continue;
+            }
+            i += 1;
+            None
+        };
+        if b.get(i) == Some(&b'!')
+            && (start == 0 || b[start - 1] != b'#')
+            && let Some((sheet_name, _was_quoted)) = name
+        {
+            let after_bang = i + 1;
+            if !has_source_sheet(&sheet_name) && is_source_external_unbracketed(&sheet_name) {
+                let target = resolve_book(Some(&sheet_name));
+                emit_cross_book_target(&mut out, &b[start..after_bang], "", target);
+            } else {
+                let target = resolve_book(None);
+                emit_cross_book_target(&mut out, &b[start..after_bang], &sheet_name, target);
+            }
+            i = after_bang;
+        } else {
+            out.extend_from_slice(&b[start..i]);
+        }
+    }
+    String::from_utf8(out).expect("cross-workbook reference rewriting preserves UTF-8")
+}
+
 /// 整行引用 1:3
 pub fn rewrite_row_range(text: &str, sh: &Shift) -> String {
     // 只处理形如 "3:7" 的裸行区间（放在 rewrite 之后兜底用）
@@ -4970,6 +5267,107 @@ mod cell_shift_tests {
         assert_eq!(
             rewrite(f, &sh),
             "=IF(SUMIF(A:A,A3,F:F)=0,\u{201D}\u{201D},A3+foo?A2+bar\\B2)"
+        );
+    }
+
+    #[test]
+    fn cross_workbook_qualifier_rewriting_covers_sheets_3d_external_and_literals() {
+        let sheets = vec![
+            "明细".to_string(),
+            "价格表".to_string(),
+            "价格 表".to_string(),
+            "Bob's".to_string(),
+            "Sheet2".to_string(),
+            "Sheet4".to_string(),
+        ];
+        let rewrite_idx = |f: &str| {
+            rewrite_cross_workbook_qualifiers(
+                f,
+                &sheets,
+                |book| match book {
+                    None => CrossBookQualifierTarget::ExternalIndex(1),
+                    Some("1" | "外部库.xlsx") => CrossBookQualifierTarget::ExternalIndex(2),
+                    Some("2" | "目标簿.xlsx") => CrossBookQualifierTarget::LocalSheet,
+                    Some(_) => CrossBookQualifierTarget::KeepOriginal,
+                },
+                |unbracketed| unbracketed.eq_ignore_ascii_case("外部库.xlsx"),
+            )
+        };
+
+        // Cross-sheet absolute, whole-column, quoted, apostrophe, and explicit self-sheet VLOOKUP
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,价格表!$A$1:$B$100,2,0)"),
+            "=VLOOKUP(A2,'[1]价格表'!$A$1:$B$100,2,0)"
+        );
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,价格表!A:B,2,0)"),
+            "=VLOOKUP(A2,'[1]价格表'!A:B,2,0)"
+        );
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,'价格 表'!$A$1:$B$100,2,0)"),
+            "=VLOOKUP(A2,'[1]价格 表'!$A$1:$B$100,2,0)"
+        );
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,'Bob''s'!$A$1:$B$100,2,0)"),
+            "=VLOOKUP(A2,'[1]Bob''s'!$A$1:$B$100,2,0)"
+        );
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,明细!$E$1:$F$100,2,0)"),
+            "=VLOOKUP(A2,'[1]明细'!$E$1:$F$100,2,0)"
+        );
+
+        // 3D sheet refs and colon-separated qualified ranges
+        assert_eq!(
+            rewrite_idx("=SUM(Sheet2:Sheet4!$A$1)"),
+            "=SUM('[1]Sheet2:Sheet4'!$A$1)"
+        );
+        assert_eq!(
+            rewrite_idx("=SUM('价格 表:Sheet4'!$A$1)"),
+            "=SUM('[1]价格 表:Sheet4'!$A$1)"
+        );
+        assert_eq!(
+            rewrite_idx("=SUM(价格表!A1:价格表!B2)"),
+            "=SUM('[1]价格表'!A1:'[1]价格表'!B2)"
+        );
+        assert_eq!(
+            rewrite_idx("=SUM('价格 表'!A1:'价格 表'!B2)"),
+            "=SUM('[1]价格 表'!A1:'[1]价格 表'!B2)"
+        );
+
+        // Existing external links remap index; link pointing to target workbook unqualifies locally
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,[1]报价!$A$1:$B$100,2,0)"),
+            "=VLOOKUP(A2,'[2]报价'!$A$1:$B$100,2,0)"
+        );
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,'[1]报价 单'!A:B,2,0)"),
+            "=VLOOKUP(A2,'[2]报价 单'!A:B,2,0)"
+        );
+        assert_eq!(
+            rewrite_idx("=SUM('[1]一月':'三月'!A1)"),
+            "=SUM('[2]一月:三月'!A1)"
+        );
+        assert_eq!(
+            rewrite_idx("=[1]!GlobalRate+'外部库.xlsx'!Tax"),
+            "=[2]!GlobalRate+[2]!Tax"
+        );
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,'[2]Sheet2'!$A$1:$B$100,2,0)"),
+            "=VLOOKUP(A2,Sheet2!$A$1:$B$100,2,0)"
+        );
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,'[2]价格 表'!$A$1:$B$100,2,0)"),
+            "=VLOOKUP(A2,'价格 表'!$A$1:$B$100,2,0)"
+        );
+
+        // Untouched: unqualified local refs, strings, structured table refs, and error literals
+        assert_eq!(
+            rewrite_idx("=VLOOKUP(A2,$E$1:$F$100,2,0)"),
+            "=VLOOKUP(A2,$E$1:$F$100,2,0)"
+        );
+        assert_eq!(
+            rewrite_idx("=IFERROR(VLOOKUP(A2,价格表!$A$1:$B$100,2,0)+\"价格表!A1\"+Table1[金额],#REF!)"),
+            "=IFERROR(VLOOKUP(A2,'[1]价格表'!$A$1:$B$100,2,0)+\"价格表!A1\"+Table1[金额],#REF!)"
         );
     }
 }

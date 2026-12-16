@@ -350,6 +350,33 @@ impl SheetApp {
                 }
             }
         }
+        let before_links = self.wb.capture_external_links();
+        let was_shared_links = self.only_shared_cell_edits();
+        let mut xmlss_links = self.cross_book_session_for_xmlss();
+        let normalized_block = block
+            .rows
+            .iter()
+            .any(|row| {
+                row.iter().any(|c| {
+                    c.formula
+                        .as_deref()
+                        .is_some_and(sheetcore::xlinks::is_external_formula)
+                })
+            })
+            .then(|| {
+                let mut cloned = block.clone();
+                for row in &mut cloned.rows {
+                    for c in row {
+                        if let Some(f) = c.formula.as_deref()
+                            && sheetcore::xlinks::is_external_formula(f)
+                        {
+                            c.formula = Some(xmlss_links.normalize_xmlss_formula(f));
+                        }
+                    }
+                }
+                cloned
+            });
+        let block = normalized_block.as_ref().unwrap_or(block);
         let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, Option<u16>> =
             std::collections::HashMap::new();
         let parse_office_num = |s: &str| -> Result<f64, std::num::ParseFloatError> {
@@ -465,11 +492,15 @@ impl SheetApp {
         }
 
         if let Some(original) = room_original {
-            self.submit_room_paste(original, false, false);
+            let submitted = self.submit_room_paste(original, false, false);
+            if submitted {
+                self.commit_cross_book_links(xmlss_links, before_links, was_shared_links);
+            }
             return true;
         }
         // Constants are precedents too. Replacing a formula also removes its old edges.
         if let Some(before_sheet) = before_cow {
+            self.commit_cross_book_links(xmlss_links, before_links, was_shared_links);
             self.commit_cow_batch_tx(
                 "从 Excel 粘贴",
                 si,
@@ -483,6 +514,9 @@ impl SheetApp {
             let paste_delegated_eligible = self.tasks.saving.is_none()
                 && self.is_delegated_or_live_remote_guest()
                 && self.only_shared_or_pending_outbox_edits();
+            if !touched.is_empty() {
+                self.commit_cross_book_links(xmlss_links, before_links, was_shared_links);
+            }
             self.fast_recalc_cells(&touched);
             let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
             if self.net.is_some() || self.doc.collab.room_lost {

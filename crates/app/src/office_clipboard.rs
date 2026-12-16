@@ -1716,7 +1716,8 @@ pub fn build_xmlss_rows(
             expected_col = c + span_cols;
 
             if let Some(f) = formula_opt {
-                let r1c1 = sheetcore::clipboard_xmlss::a1_to_r1c1(f, r, c);
+                let prepared = sheetcore::clipboard_xmlss::prepare_formula_for_xmlss(wb, f);
+                let r1c1 = sheetcore::clipboard_xmlss::a1_to_r1c1(prepared.as_ref(), r, c);
                 body.push_str(" ss:Formula=\"");
                 xml_escape_into(&mut body, &r1c1);
                 body.push('"');

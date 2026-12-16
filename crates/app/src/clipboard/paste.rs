@@ -209,7 +209,10 @@ impl SheetApp {
                             }
                     })
                 };
-                if (clip_has_merges || target_has_merges || col_defaults_differ)
+                if (clip_has_merges
+                    || target_has_merges
+                    || col_defaults_differ
+                    || self.is_cross_doc_clip())
                     && !target_has_arrays
                 {
                     if self.edit_blocked() {

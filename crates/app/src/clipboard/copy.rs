@@ -643,14 +643,23 @@ impl SheetApp {
             None => area,
         };
         if full_columns || (effective_area > 1_024 && !eager_debug) {
+            let (link_tab_uids, link_resolved) = super::cross_book::capture_source_link_bindings(
+                self.doc_uid,
+                &self.wb.links,
+                &self.app.xlink_tab_uids,
+                &self.app.xlink_resolved,
+            );
             let (range, source_rows, merges, status_msg) = if let Some(visible_rows) = precomputed_visible {
                 let visible_count = visible_rows.len();
-                let range = std::sync::Arc::new(office_clipboard::delayed::Range::new_filtered(
-                    &self.wb,
-                    si,
-                    rect,
-                    visible_rows.clone(),
-                ));
+                let range = std::sync::Arc::new(
+                    office_clipboard::delayed::Range::new_filtered(
+                        &self.wb,
+                        si,
+                        rect,
+                        visible_rows.clone(),
+                    )
+                    .with_link_bindings(link_tab_uids, link_resolved),
+                );
                 let status = format!(
                     "已{}可见行（{} 行 × {} 列；筛选隐藏 {} 行）",
                     if cut { "剪切" } else { "复制" },
@@ -660,7 +669,10 @@ impl SheetApp {
                 );
                 (range, Some(visible_rows), compact_merges, status)
             } else {
-                let range = std::sync::Arc::new(office_clipboard::delayed::Range::new(&self.wb, si, rect));
+                let range = std::sync::Arc::new(
+                    office_clipboard::delayed::Range::new(&self.wb, si, rect)
+                        .with_link_bindings(link_tab_uids, link_resolved),
+                );
                 let merges = self
                     .wb
                     .sheet(si)
@@ -725,13 +737,33 @@ impl SheetApp {
             cells.push(row);
         }
         if filtered_copy {
-            // XMLSS/HTML 不能表达非连续行；筛选复制先按 Excel 的可见单元格语义
-            // 压紧成纯文本，保证粘贴不把隐藏行带回来，也不让 Excel 误用带隐藏行的块。
-            ctx.copy_text(tsv.clone());
+            // 筛选复制按 Excel 的可见单元格语义压紧输出 XMLSS / HTML / TSV，
+            // 既不带回隐藏行，也在跨工作簿/跨程序粘贴时保留样式与跨簿外部公式引用。
+            let xmlss = office_clipboard::selection_xmlss_filtered(
+                &self.wb,
+                si,
+                (r1, c1, r2, c2),
+                &visible_rows,
+            );
+            let html = Self::clipboard_html_filtered(
+                &self.wb,
+                si,
+                (r1, c1, r2, c2),
+                Some(&visible_rows),
+            );
+            let rich_ok = office_clipboard::write_office_clipboard(&xmlss, &html, &tsv);
+            if !rich_ok {
+                ctx.copy_text(tsv.clone());
+            }
             self.retire_previous_clipboard();
             self.clipboard.clip_stamp = Some(tsv);
-            self.clipboard.clip_seq = None;
-            self.clipboard.clip_seq_pending_sync = true;
+            if rich_ok {
+                self.clipboard.clip_seq = current_os_clipboard_seq();
+                self.clipboard.clip_seq_pending_sync = false;
+            } else {
+                self.clipboard.clip_seq = None;
+                self.clipboard.clip_seq_pending_sync = true;
+            }
             self.clipboard.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
             self.clipboard.clip_copied_at = Some(std::time::Instant::now());
             let visible_count = visible_rows.len();
