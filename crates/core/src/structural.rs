@@ -4248,6 +4248,423 @@ pub fn delete_row_intervals_wb(
     wb.bump_coord_epoch();
 }
 
+/// Result of unhiding one or more row/column intervals on a sheet.
+#[derive(Clone, Debug)]
+pub struct HiddenAxisUnhideResult {
+    pub removed: Vec<u32>,
+    pub restored_sizes: Vec<(u32, Option<f32>, Option<f32>)>,
+    pub fallback_size: f32,
+    pub total: usize,
+}
+
+impl crate::model::Workbook {
+    /// Replace `hidden_rows_user` on `sheet_idx` and mark layout dirty.
+    pub fn apply_hidden_rows_user(&mut self, sheet_idx: usize, candidate: crate::layout::HiddenIndices) {
+        if let Some(sh) = self.sheets.get_mut(sheet_idx) {
+            sh.hidden_rows_user = candidate;
+            sh.layout_dirty = true;
+        }
+    }
+
+    /// Replace `hidden_cols` on `sheet_idx` and mark layout dirty.
+    pub fn apply_hidden_cols(&mut self, sheet_idx: usize, candidate: crate::layout::HiddenIndices) {
+        if let Some(sh) = self.sheets.get_mut(sheet_idx) {
+            sh.hidden_cols = candidate;
+            sh.layout_dirty = true;
+        }
+    }
+
+    /// Unhide manually hidden or zero-height rows covering `coalesced` intervals (expanding to
+    /// adjacent hidden runs when a selected interval contains no hidden rows itself).
+    pub fn unhide_row_intervals(
+        &mut self,
+        sheet_idx: usize,
+        coalesced: &[(u32, u32)],
+        has_net: bool,
+    ) -> Result<HiddenAxisUnhideResult, &'static str> {
+        let Some(sh) = self.sheets.get_mut(sheet_idx) else {
+            return Err("目标工作表不存在");
+        };
+        let fallback_h = if sh.rows.default_size() > 0.0 {
+            sh.rows.default_size()
+        } else {
+            crate::layout::DEFAULT_ROW_H
+        };
+        let count_in = |lo: u32, hi: u32, sh: &crate::model::Sheet| -> (usize, usize) {
+            let mut hid_n = 0usize;
+            for &(a, b) in sh.hidden_rows_user.intervals() {
+                if b < lo {
+                    continue;
+                }
+                if a > hi {
+                    break;
+                }
+                hid_n += (b.min(hi) - a.max(lo)) as usize + 1;
+            }
+            let mut zero_n = 0usize;
+            for sp in sh.rows.spans() {
+                if sp.size > 0.0 || sp.end < lo {
+                    continue;
+                }
+                if sp.start > hi {
+                    break;
+                }
+                let s = sp.start.max(lo);
+                let e = sp.end.min(hi);
+                for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
+                    zero_n += (c_hi - c_lo) as usize + 1;
+                }
+            }
+            (hid_n, zero_n)
+        };
+        let mut raw_ranges: Vec<(u32, u32)> = Vec::new();
+        for &(r1, r2) in coalesced {
+            let (h0, z0) = count_in(r1, r2, sh);
+            if h0 > 0 || z0 > 0 {
+                raw_ranges.push((r1, r2));
+            } else {
+                let is_manual_or_zero = |r: u32| -> bool {
+                    sh.hidden_rows_user.contains(&r)
+                        || (sh.rows.size(r) <= 0.0 && !sh.hidden_rows.contains(&r))
+                };
+                let mut rr = r1;
+                while rr > 0 && is_manual_or_zero(rr - 1) {
+                    rr -= 1;
+                }
+                if rr < r1 {
+                    raw_ranges.push((rr, r1 - 1));
+                }
+                let mut rr2 = r2;
+                while rr2 < crate::sync::MAX_ROWS - 1 && is_manual_or_zero(rr2 + 1) {
+                    rr2 += 1;
+                }
+                if rr2 > r2 {
+                    raw_ranges.push((r2 + 1, rr2));
+                }
+            }
+        }
+        raw_ranges.sort_unstable();
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(raw_ranges.len());
+        for (lo, hi) in raw_ranges {
+            if let Some(last) = ranges.last_mut()
+                && lo <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                ranges.push((lo, hi));
+            }
+        }
+        let mut total_hid = 0usize;
+        let mut total_zero = 0usize;
+        for &(lo, hi) in &ranges {
+            let (h, z) = count_in(lo, hi, sh);
+            total_hid += h;
+            total_zero += z;
+        }
+        if total_hid == 0 && total_zero == 0 {
+            return Err("所选区域没有隐藏行");
+        }
+        let est_total = total_hid.saturating_add(total_zero);
+        if has_net && est_total > 100_000 {
+            return Err("协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作");
+        }
+        let mut hid_rows: Vec<u32> = Vec::new();
+        let mut zero_rows: Vec<u32> = Vec::new();
+        let track_detail = est_total <= 200_000;
+        for &(lo, hi) in &ranges {
+            if track_detail {
+                for &(a, b) in sh.hidden_rows_user.intervals() {
+                    if b < lo {
+                        continue;
+                    }
+                    if a > hi {
+                        break;
+                    }
+                    hid_rows.extend(a.max(lo)..=b.min(hi));
+                }
+            }
+            for sp in sh.rows.spans() {
+                if sp.size > 0.0 || sp.end < lo {
+                    continue;
+                }
+                if sp.start > hi {
+                    break;
+                }
+                let s = sp.start.max(lo);
+                let e = sp.end.min(hi);
+                for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
+                    zero_rows.extend(c_lo..=c_hi);
+                }
+            }
+        }
+        for &(lo, hi) in &ranges {
+            sh.hidden_rows_user.remove_range(lo, hi);
+        }
+        zero_rows.sort_unstable();
+        zero_rows.dedup();
+        let mut restored_heights: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+        for &r in &zero_rows {
+            let cur = sh.rows.size(r);
+            if cur <= 0.0 {
+                restored_heights.push((r, Some(cur), Some(fallback_h)));
+            }
+        }
+        if !restored_heights.is_empty() {
+            sh.rows
+                .set_many(restored_heights.iter().map(|&(r, _, _)| (r, fallback_h)));
+        }
+        sh.layout_dirty = true;
+        let total = if track_detail {
+            let mut uniq: Vec<u32> = hid_rows
+                .iter()
+                .copied()
+                .chain(zero_rows.iter().copied())
+                .collect();
+            uniq.sort_unstable();
+            uniq.dedup();
+            uniq.len()
+        } else {
+            total_hid.max(total_zero)
+        };
+        Ok(HiddenAxisUnhideResult {
+            removed: hid_rows,
+            restored_sizes: restored_heights,
+            fallback_size: fallback_h,
+            total,
+        })
+    }
+
+    /// Unhide hidden or zero-width columns covering `coalesced` intervals (expanding to
+    /// adjacent hidden runs when a selected interval contains no hidden columns itself).
+    pub fn unhide_col_intervals(
+        &mut self,
+        sheet_idx: usize,
+        coalesced: &[(u32, u32)],
+    ) -> Result<HiddenAxisUnhideResult, &'static str> {
+        let Some(sh) = self.sheets.get_mut(sheet_idx) else {
+            return Err("目标工作表不存在");
+        };
+        let fallback_w = if sh.cols.default_size() > 0.0 {
+            sh.cols.default_size()
+        } else {
+            crate::layout::DEFAULT_COL_W
+        };
+        let collect_in = |lo: u32, hi: u32, sh: &crate::model::Sheet| -> (Vec<u32>, Vec<u32>) {
+            let mut hid = Vec::new();
+            for &(a, b) in sh.hidden_cols.intervals() {
+                if b < lo {
+                    continue;
+                }
+                if a > hi {
+                    break;
+                }
+                hid.extend(a.max(lo)..=b.min(hi));
+            }
+            let mut zeros = Vec::new();
+            for sp in sh.cols.spans() {
+                if sp.size > 0.0 || sp.end < lo {
+                    continue;
+                }
+                if sp.start > hi {
+                    break;
+                }
+                zeros.extend(sp.start.max(lo)..=sp.end.min(hi));
+            }
+            (hid, zeros)
+        };
+        let mut raw_ranges: Vec<(u32, u32)> = Vec::new();
+        for &(c1, c2) in coalesced {
+            let (h0, z0) = collect_in(c1, c2, sh);
+            if !h0.is_empty() || !z0.is_empty() {
+                raw_ranges.push((c1, c2));
+            } else {
+                let is_hidden_or_zero = |c: u32| -> bool {
+                    sh.hidden_cols.contains(&c) || sh.cols.size(c) <= 0.0
+                };
+                let mut cc = c1;
+                while cc > 0 && is_hidden_or_zero(cc - 1) {
+                    cc -= 1;
+                }
+                if cc < c1 {
+                    raw_ranges.push((cc, c1 - 1));
+                }
+                let mut cc2 = c2;
+                while cc2 < crate::sync::MAX_COLS - 1 && is_hidden_or_zero(cc2 + 1) {
+                    cc2 += 1;
+                }
+                if cc2 > c2 {
+                    raw_ranges.push((c2 + 1, cc2));
+                }
+            }
+        }
+        raw_ranges.sort_unstable();
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(raw_ranges.len());
+        for (lo, hi) in raw_ranges {
+            if let Some(last) = ranges.last_mut()
+                && lo <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                ranges.push((lo, hi));
+            }
+        }
+        let mut hid_cols = Vec::new();
+        let mut zero_cols = Vec::new();
+        for &(lo, hi) in &ranges {
+            let (h, z) = collect_in(lo, hi, sh);
+            hid_cols.extend(h);
+            zero_cols.extend(z);
+        }
+        hid_cols.sort_unstable();
+        hid_cols.dedup();
+        zero_cols.sort_unstable();
+        zero_cols.dedup();
+        if hid_cols.is_empty() && zero_cols.is_empty() {
+            return Err("所选区域没有隐藏列");
+        }
+        let mut all_unhidden: Vec<u32> = hid_cols
+            .iter()
+            .copied()
+            .chain(zero_cols.iter().copied())
+            .collect();
+        all_unhidden.sort_unstable();
+        all_unhidden.dedup();
+        for &(lo, hi) in &ranges {
+            sh.hidden_cols.remove_range(lo, hi);
+        }
+        let mut restored_widths: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+        for &c in &all_unhidden {
+            let cur = sh.cols.size(c);
+            if cur <= 0.0 {
+                restored_widths.push((c, Some(cur), Some(fallback_w)));
+            }
+        }
+        if !restored_widths.is_empty() {
+            sh.cols
+                .set_many(restored_widths.iter().map(|&(c, _, _)| (c, fallback_w)));
+        }
+        sh.layout_dirty = true;
+        Ok(HiddenAxisUnhideResult {
+            removed: hid_cols,
+            restored_sizes: restored_widths,
+            fallback_size: fallback_w,
+            total: all_unhidden.len(),
+        })
+    }
+}
+
+/// Apply custom row heights (`is_col == false`) or column widths (`is_col == true`)
+/// to `wb.sheets[sheet_idx]` and mark layout dirty.
+pub fn apply_axis_sizes(
+    wb: &mut crate::model::Workbook,
+    sheet_idx: usize,
+    is_col: bool,
+    sizes: &[(u32, f32)],
+) {
+    if sizes.is_empty() {
+        return;
+    }
+    let Some(sheet) = wb.sheets.get_mut(sheet_idx) else {
+        return;
+    };
+    if is_col {
+        sheet.cols.set_many(sizes.iter().copied());
+    } else {
+        sheet.rows.set_many(sizes.iter().copied());
+    }
+    sheet.layout_dirty = true;
+}
+
+/// Validate strictly ascending, non-overlapping closed `(lo, hi)` column deletion intervals
+/// and return adjacent-coalesced intervals after checking sheet protection, pivot partial-slice,
+/// CSE array partial-slice, and Excel table partial-slice rules.
+pub fn validate_delete_col_intervals_on_workbook(
+    wb: &crate::model::Workbook,
+    sheet: usize,
+    intervals: &[(u32, u32)],
+) -> Result<Vec<(u32, u32)>, String> {
+    let sh = wb
+        .sheets
+        .get(sheet)
+        .ok_or_else(|| "目标工作表不存在".to_string())?;
+    if intervals.is_empty() {
+        return Err("无效的批量删列区间".to_string());
+    }
+    let mut prev_hi: Option<u32> = None;
+    let mut total: u64 = 0;
+    let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for &(lo, hi) in intervals {
+        if lo > hi || hi >= crate::sync::MAX_COLS {
+            return Err("无效的批量删列区间".to_string());
+        }
+        if let Some(p) = prev_hi
+            && lo <= p
+        {
+            return Err("无效的批量删列区间".to_string());
+        }
+        total = total.saturating_add(u64::from(hi - lo) + 1);
+        prev_hi = Some(hi);
+        if let Some(last) = coalesced.last_mut()
+            && lo == last.1.saturating_add(1)
+        {
+            last.1 = hi;
+        } else {
+            coalesced.push((lo, hi));
+        }
+    }
+    if total == 0 || total >= u64::from(crate::sync::MAX_COLS) {
+        return Err("不能删除工作表中的所有列".to_string());
+    }
+    if let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet)
+        && !prot.can(crate::protection::ProtOp::DeleteColumns)
+    {
+        return Err("工作表已受保护，不允许删除列".to_string());
+    }
+    let del = RowDeleteMap::from_intervals(&coalesced)
+        .ok_or_else(|| "无效的批量删列区间".to_string())?;
+    let pivot_partial = wb
+        .pivots
+        .iter()
+        .any(|p| p.target_sheet == sheet && del.partially_slices_span(p.rect.1, p.rect.3))
+        || wb
+            .external_pivots
+            .iter()
+            .any(|p| p.sheet_id == sh.identity && del.partially_slices_span(p.rect.1, p.rect.3));
+    if pivot_partial {
+        return Err("不能更改数据透视表的该部分（请整体移动或删除透视表）".to_string());
+    }
+    let array_partial = sh
+        .arrays
+        .iter()
+        .any(|&(_, (_, c1, _, c2))| del.partially_slices_span(c1, c2));
+    if array_partial {
+        return Err("不能更改数组公式的一部分".to_string());
+    }
+    Ok(coalesced)
+}
+
+/// Workbook-level deletion of multiple closed column intervals `[(c1, c2), ...]`
+/// in right-to-left order so earlier column coordinates remain invariant across steps.
+pub fn delete_col_intervals_wb(
+    wb: &mut crate::model::Workbook,
+    sheet_idx: usize,
+    intervals: &[(u32, u32)],
+) {
+    let Ok(coalesced) = validate_delete_col_intervals_on_workbook(wb, sheet_idx, intervals) else {
+        return;
+    };
+    for &(lo, hi) in coalesced.iter().rev() {
+        apply_structural_wb(
+            wb,
+            sheet_idx,
+            &Structural::DeleteCols {
+                at: lo,
+                n: hi - lo + 1,
+            },
+        );
+    }
+}
+
 
 #[cfg(test)]
 mod wave5_structural_tests {

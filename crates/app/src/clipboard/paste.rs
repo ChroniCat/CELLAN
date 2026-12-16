@@ -2282,6 +2282,487 @@ impl SheetApp {
     pub(crate) fn parse_clip_text(text: &str) -> Vec<Vec<(sheetcore::model::Cell, u16)>> {
         Self::parse_tsv(text)
     }
+
+    /// 判断当前内部剪贴板是否包含可直接「插入已复制/已剪切的行或列」的整行/整列快照。
+    pub(crate) fn head_clip_insert_kind(
+        &self,
+        is_col: bool,
+    ) -> Option<crate::ctx_menu_ops::HeadClipInsertKind> {
+        use crate::ctx_menu_ops::HeadClipInsertKind;
+        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+        let clip = self.clipboard.clip.as_ref()?;
+        if self.is_cross_doc_clip() {
+            return None;
+        }
+        if self.deferred_clip_current() == Some(false) {
+            return None;
+        }
+        if self.clipboard_seq_changed_now(current_os_clipboard_seq()) {
+            return None;
+        }
+        let (sr1, sc1, sr2, sc2) = clip.rect;
+        let full_sheet = sr1 == 0 && sr2 >= MAX_ROWS - 1 && sc1 == 0 && sc2 >= MAX_COLS - 1;
+        if full_sheet {
+            return None;
+        }
+        if is_col {
+            if sr1 == 0 && sr2 >= MAX_ROWS - 1 {
+                let n = clip
+                    .source_cols
+                    .as_ref()
+                    .map_or(sc2.saturating_sub(sc1).saturating_add(1), |v| v.len() as u32);
+                if n > 0 {
+                    return Some(if clip.cut {
+                        HeadClipInsertKind::CutCols(n)
+                    } else {
+                        HeadClipInsertKind::CopiedCols(n)
+                    });
+                }
+            }
+        } else if sc1 == 0 && sc2 >= MAX_COLS - 1 {
+            let n = clip
+                .source_rows
+                .as_ref()
+                .map_or(sr2.saturating_sub(sr1).saturating_add(1), |v| v.len() as u32);
+            if n > 0 {
+                return Some(if clip.cut {
+                    HeadClipInsertKind::CutRows(n)
+                } else {
+                    HeadClipInsertKind::CopiedRows(n)
+                });
+            }
+        }
+        None
+    }
+
+    /// 行号 / 列标右键「插入已复制/已剪切的行（或列）」：
+    /// - 同表整行/整列剪切：复用 `move_axis_headers`（离线与协作均走原子 `AxisPermute`，单步撤销）；
+    /// - 复制整行/整列或跨表剪切：离线通过 `commit_structure_tx` 原子完成「插入新行/列 + 粘贴 + 同步行高/列宽」，单步 `Ctrl+Z` 撤销。
+    pub(crate) fn insert_copied_axis(&mut self, is_col: bool) {
+        use sheetcore::protection::ProtOp;
+        use sheetcore::structural::Structural;
+        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+
+        let Some(kind) = self.head_clip_insert_kind(is_col) else {
+            self.status = if is_col {
+                "剪贴板中没有可插入的整列内容".into()
+            } else {
+                "剪贴板中没有可插入的整行内容".into()
+            };
+            return;
+        };
+        if self.edit_blocked() {
+            return;
+        }
+        if self.doc.calc.deps_pending {
+            self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return;
+        }
+        if !self.finish_pending_edit() {
+            return;
+        }
+
+        let si = self.sheet_idx;
+        let intervals = crate::ctx_menu_ops::selected_axis_intervals(&self.sel_rects(), is_col);
+        let target = intervals.first().map_or(
+            if is_col { self.sel.1 } else { self.sel.0 },
+            |&(lo, _)| lo,
+        );
+        let (clip_rect, clip_cut, src_sheet_opt, has_sparse_axis, count) = {
+            let Some(clip) = self.clipboard.clip.as_ref() else {
+                return;
+            };
+            let n = match kind {
+                crate::ctx_menu_ops::HeadClipInsertKind::CopiedRows(n)
+                | crate::ctx_menu_ops::HeadClipInsertKind::CutRows(n)
+                | crate::ctx_menu_ops::HeadClipInsertKind::CopiedCols(n)
+                | crate::ctx_menu_ops::HeadClipInsertKind::CutCols(n) => n,
+            };
+            (
+                clip.rect,
+                clip.cut,
+                clip.live_sheet_index(&self.wb),
+                clip.source_rows.is_some() || clip.source_cols.is_some(),
+                n,
+            )
+        };
+
+        // 1) 同表连续整行/整列剪切：直接走原子轴移动（离线/协作一致，单步撤销）
+        if clip_cut && !has_sparse_axis && src_sheet_opt == Some(si) {
+            let (src_lo, src_hi) = if is_col {
+                (clip_rect.1, clip_rect.3)
+            } else {
+                (clip_rect.0, clip_rect.2)
+            };
+            let n = src_hi - src_lo + 1;
+            let (ins_perm, del_perm, what) = if is_col {
+                (ProtOp::InsertColumns, ProtOp::DeleteColumns, "插入已剪切的列")
+            } else {
+                (ProtOp::InsertRows, ProtOp::DeleteRows, "插入已剪切的行")
+            };
+            if self.prot_denied(ins_perm, what) || self.prot_denied(del_perm, what) {
+                return;
+            }
+            if target >= src_lo && target <= src_hi.saturating_add(1) {
+                self.status = if is_col {
+                    "剪切的列已在当前位置".into()
+                } else {
+                    "剪切的行已在当前位置".into()
+                };
+                return;
+            }
+            let moved = crate::structural_ops::move_axis_headers(self, !is_col, src_lo, n, target);
+            if moved {
+                self.clipboard.clip = None;
+                self.clipboard.eager_cut_source = None;
+                self.clipboard.clip_outline = Default::default();
+                let final_lo = if target > src_lo {
+                    target.saturating_sub(n)
+                } else {
+                    target
+                };
+                let final_hi = final_lo.saturating_add(n.saturating_sub(1));
+                if is_col {
+                    self.sel = (0, final_lo);
+                    self.sel_end = (MAX_ROWS - 1, final_hi);
+                } else {
+                    self.sel = (final_lo, 0);
+                    self.sel_end = (final_hi, MAX_COLS - 1);
+                }
+                self.doc.view.extra_sel.clear();
+            }
+            return;
+        }
+
+        // 2) 复制整行/整列（或跨表/筛选剪切）：先校验权限与协作限制
+        let (ins_perm, what) = if is_col {
+            (ProtOp::InsertColumns, "插入已复制的列")
+        } else {
+            (ProtOp::InsertRows, "插入已复制的行")
+        };
+        if self.prot_denied(ins_perm, what) {
+            return;
+        }
+        if self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet)
+        {
+            self.status = "工作表受保护，无法在插入的行列中写入内容".into();
+            return;
+        }
+        if self.net.is_some() || self.doc.collab.room_lost {
+            self.status =
+                "当前协作会话不能原子提交插入已复制的行列，请先插入空行/空列后再粘贴".into();
+            return;
+        }
+        let op = if is_col {
+            Structural::InsertCols {
+                at: target,
+                n: count,
+            }
+        } else {
+            Structural::InsertRows {
+                at: target,
+                n: count,
+            }
+        };
+        if self.structural_partially_slices_pivot(si, &op) {
+            self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
+            return;
+        }
+        let target_sheet_name = self.wb.sheet(si).name.clone();
+        let (cells, merges, axis_sizes, axis_styles, clear_source) = {
+            let Some(clip) = self.clipboard.clip.as_ref() else {
+                return;
+            };
+            let src_indices: Vec<u32> = if is_col {
+                clip.source_cols
+                    .clone()
+                    .unwrap_or_else(|| (clip_rect.1..=clip_rect.3).collect())
+            } else {
+                clip.source_rows
+                    .clone()
+                    .unwrap_or_else(|| (clip_rect.0..=clip_rect.2).collect())
+            };
+            let src_indices: Vec<u32> = src_indices.into_iter().take(count as usize).collect();
+            let idx_map: std::collections::HashMap<u32, u32> = src_indices
+                .iter()
+                .enumerate()
+                .map(|(off, &src)| (src, target + off as u32))
+                .collect();
+
+            let mut out_cells: Vec<sheetcore::tx::StyledCellWrite> = Vec::new();
+            let mut out_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
+            let mut out_sizes: Vec<(u32, f32)> = Vec::new();
+            let mut out_axis_styles: Vec<(u32, sheetcore::style::CellStyle)> = Vec::new();
+
+            if let Some(range) = clip.deferred.as_ref() {
+                let src_book = range.book();
+                let src_sh = src_book.sheet(0);
+                let src_styles = &src_book.styles;
+                // 1) 行高/列宽与整行/整列默认样式
+                for &src in &src_indices {
+                    let dst = idx_map[&src];
+                    if is_col {
+                        let w = src_sh.cols.size(src);
+                        if w > 0.0 && (w - src_sh.cols.default_size()).abs() > 0.01 {
+                            out_sizes.push((dst, w));
+                        }
+                        if let Some(&sid) = src_sh.col_styles.get(&src)
+                            && sid != 0
+                        {
+                            out_axis_styles.push((dst, src_styles.get(sid).clone()));
+                        }
+                    } else {
+                        let h = src_sh.rows.size(src);
+                        if h > 0.0 && (h - src_sh.rows.default_size()).abs() > 0.01 {
+                            out_sizes.push((dst, h));
+                        }
+                        if let Some(&sid) = src_sh.row_styles.get(&src)
+                            && sid != 0
+                        {
+                            out_axis_styles.push((dst, src_styles.get(sid).clone()));
+                        }
+                    }
+                }
+                // 2) 稀疏单元格与单元格级样式
+                let mut cell_map: std::collections::BTreeMap<(u32, u32), sheetcore::tx::StyledCellWrite> =
+                    std::collections::BTreeMap::new();
+                if let Some((ur1, uc1, ur2, uc2)) = src_sh.used_bounds() {
+                    let r_lo = ur1.max(clip_rect.0);
+                    let r_hi = ur2.min(clip_rect.2);
+                    let c_lo = uc1.max(clip_rect.1);
+                    let c_hi = uc2.min(clip_rect.3);
+                    if r_lo <= r_hi && c_lo <= c_hi {
+                        for (cr, view) in src_sh.iter_rect_views((r_lo, c_lo, r_hi, c_hi)) {
+                            let (dst_r, dst_c) = if is_col {
+                                let Some(&dc) = idx_map.get(&cr.col) else { continue };
+                                (cr.row, dc)
+                            } else {
+                                let Some(&dr) = idx_map.get(&cr.row) else { continue };
+                                (dr, cr.col)
+                            };
+                            let mut cell = view.to_cell();
+                            if !clip_cut
+                                && let Some(ref f) = cell.formula
+                            {
+                                let dr = i64::from(dst_r) - i64::from(cr.row);
+                                let dc = i64::from(dst_c) - i64::from(cr.col);
+                                if dr != 0 || dc != 0 {
+                                    cell.formula = Some(
+                                        sheetcore::refs::translate(f, dr, dc, &target_sheet_name)
+                                            .into(),
+                                    );
+                                }
+                            }
+                            let sid = src_sh.style_of(cr.row, cr.col);
+                            let style = (sid != 0).then(|| src_styles.get(sid).clone());
+                            cell_map.insert(
+                                (dst_r, dst_c),
+                                sheetcore::tx::StyledCellWrite {
+                                    row: dst_r,
+                                    col: dst_c,
+                                    cell: Some(cell),
+                                    style,
+                                },
+                            );
+                        }
+                    }
+                }
+                for (cr, sid) in src_sh.styles.iter_rect(clip_rect) {
+                    if sid == 0 {
+                        continue;
+                    }
+                    let (dst_r, dst_c) = if is_col {
+                        let Some(&dc) = idx_map.get(&cr.col) else { continue };
+                        (cr.row, dc)
+                    } else {
+                        let Some(&dr) = idx_map.get(&cr.row) else { continue };
+                        (dr, cr.col)
+                    };
+                    cell_map
+                        .entry((dst_r, dst_c))
+                        .and_modify(|e| {
+                            if e.style.is_none() {
+                                e.style = Some(src_styles.get(sid).clone());
+                            }
+                        })
+                        .or_insert_with(|| sheetcore::tx::StyledCellWrite {
+                            row: dst_r,
+                            col: dst_c,
+                            cell: None,
+                            style: Some(src_styles.get(sid).clone()),
+                        });
+                }
+                out_cells.extend(cell_map.into_values());
+                // 3) 完整落在所选行/列内的合并单元格
+                for &(a, b, c, d) in &src_sh.merges {
+                    if is_col {
+                        if let (Some(&nb), Some(&nd)) = (idx_map.get(&b), idx_map.get(&d))
+                            && nb <= nd
+                            && (nd - nb) == (d - b)
+                        {
+                            out_merges.push((a, nb, c, nd));
+                        }
+                    } else if let (Some(&na), Some(&nc)) = (idx_map.get(&a), idx_map.get(&c))
+                        && na <= nc
+                        && (nc - na) == (c - a)
+                    {
+                        out_merges.push((na, b, nc, d));
+                    }
+                }
+            } else {
+                // 常规小剪贴板回退（例如筛选后可见行 <= 1024 格）
+                if let Some(src_sh) = src_sheet_opt.and_then(|idx| self.wb.sheets.get(idx)) {
+                    for &src in &src_indices {
+                        let dst = idx_map[&src];
+                        if is_col {
+                            let w = src_sh.cols.size(src);
+                            if w > 0.0 && (w - src_sh.cols.default_size()).abs() > 0.01 {
+                                out_sizes.push((dst, w));
+                            }
+                            if let Some(&sid) = src_sh.col_styles.get(&src)
+                                && sid != 0
+                            {
+                                out_axis_styles.push((dst, self.wb.styles.get(sid).clone()));
+                            }
+                        } else {
+                            let h = src_sh.rows.size(src);
+                            if h > 0.0 && (h - src_sh.rows.default_size()).abs() > 0.01 {
+                                out_sizes.push((dst, h));
+                            }
+                            if let Some(&sid) = src_sh.row_styles.get(&src)
+                                && sid != 0
+                            {
+                                out_axis_styles.push((dst, self.wb.styles.get(sid).clone()));
+                            }
+                        }
+                    }
+                }
+                for (r_off, row_vec) in clip.cells.iter().enumerate() {
+                    let src_r = clip
+                        .source_rows
+                        .as_ref()
+                        .and_then(|v| v.get(r_off).copied())
+                        .unwrap_or(clip_rect.0 + r_off as u32);
+                    for (c_off, (raw_cell, sid)) in row_vec.iter().enumerate() {
+                        if raw_cell.is_blank() && *sid == 0 {
+                            continue;
+                        }
+                        let src_c = clip
+                            .source_cols
+                            .as_ref()
+                            .and_then(|v| v.get(c_off).copied())
+                            .unwrap_or(clip_rect.1 + c_off as u32);
+                        let (dst_r, dst_c) = if is_col {
+                            let Some(&dc) = idx_map.get(&src_c) else { continue };
+                            (src_r, dc)
+                        } else {
+                            let Some(&dr) = idx_map.get(&src_r) else { continue };
+                            (dr, src_c)
+                        };
+                        let mut cell = raw_cell.clone();
+                        if !clip_cut
+                            && let Some(ref f) = cell.formula
+                        {
+                            let dr = i64::from(dst_r) - i64::from(src_r);
+                            let dc = i64::from(dst_c) - i64::from(src_c);
+                            if dr != 0 || dc != 0 {
+                                cell.formula = Some(
+                                    sheetcore::refs::translate(f, dr, dc, &target_sheet_name).into(),
+                                );
+                            }
+                        }
+                        out_cells.push(sheetcore::tx::StyledCellWrite {
+                            row: dst_r,
+                            col: dst_c,
+                            cell: (!cell.is_blank()).then_some(cell),
+                            style: (*sid != 0).then(|| self.wb.styles.get(*sid).clone()),
+                        });
+                    }
+                }
+                for &(a, b, c, d) in &clip.merges {
+                    if is_col {
+                        if let (Some(&nb), Some(&nd)) = (idx_map.get(&b), idx_map.get(&d))
+                            && nb <= nd
+                            && (nd - nb) == (d - b)
+                        {
+                            out_merges.push((a, nb, c, nd));
+                        }
+                    } else if let (Some(&na), Some(&nc)) = (idx_map.get(&a), idx_map.get(&c))
+                        && na <= nc
+                        && (nc - na) == (c - a)
+                    {
+                        out_merges.push((na, b, nc, d));
+                    }
+                }
+            }
+            let clear_src = if clip_cut
+                && let Some(src_si) = src_sheet_opt
+                && src_si != si
+            {
+                Some((src_si, src_indices))
+            } else {
+                None
+            };
+            (out_cells, out_merges, out_sizes, out_axis_styles, clear_src)
+        };
+
+        let label = match kind {
+            crate::ctx_menu_ops::HeadClipInsertKind::CopiedRows(n) => {
+                format!("插入已复制的 {n} 行")
+            }
+            crate::ctx_menu_ops::HeadClipInsertKind::CutRows(n) => {
+                format!("插入已剪切的 {n} 行")
+            }
+            crate::ctx_menu_ops::HeadClipInsertKind::CopiedCols(n) => {
+                format!("插入已复制的 {n} 列")
+            }
+            crate::ctx_menu_ops::HeadClipInsertKind::CutCols(n) => {
+                format!("插入已剪切的 {n} 列")
+            }
+        };
+        let focus = if is_col {
+            (si, 0, target)
+        } else {
+            (si, target, 0)
+        };
+        let intent = sheetcore::tx::TxIntent::InsertCopiedAxis(
+            sheetcore::tx::InsertCopiedAxisIntent {
+                sheet: si,
+                is_col,
+                target,
+                count,
+                cells,
+                merges,
+                axis_sizes,
+                axis_styles,
+                clear_source,
+            },
+        );
+        if let Err(err) = self.execute_local_tx(intent, Some(label.clone()), focus) {
+            self.status = err.message().into();
+            return;
+        }
+        if is_col {
+            self.sel = (0, target);
+            self.sel_end = (MAX_ROWS - 1, target + count - 1);
+        } else {
+            self.sel = (target, 0);
+            self.sel_end = (target + count - 1, MAX_COLS - 1);
+        }
+        self.doc.view.extra_sel.clear();
+        if clip_cut {
+            self.clipboard.clip = None;
+            self.clipboard.eager_cut_source = None;
+            self.clipboard.clip_outline = Default::default();
+        }
+        self.editor.last_paste = None;
+        self.status = format!("已{label}（可 Ctrl+Z 撤销）");
+    }
 }
 
 #[cfg(test)]

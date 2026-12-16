@@ -201,6 +201,35 @@ impl CellBatchIntent {
     }
 }
 
+/// Single styled cell payload used by atomic offline structural+cell transactions
+/// (`TxIntent::StructuralWithCells` and `TxIntent::InsertCopiedAxis`).
+///
+/// Storing [`crate::style::CellStyle`] directly ensures style interning only runs inside
+/// `WorkbookTx::execute` after preflight passes, preserving strict zero-mutation rejection.
+#[derive(Clone, Debug)]
+pub struct StyledCellWrite {
+    pub row: u32,
+    pub col: u32,
+    pub cell: Option<Cell>,
+    pub style: Option<crate::style::CellStyle>,
+}
+
+/// Atomic offline payload for inserting copied or cross-sheet-cut whole rows/columns,
+/// including cell values/formulas, styles, merges, row heights / col widths, axis default
+/// styles, and optional cross-sheet source clearing.
+#[derive(Clone, Debug)]
+pub struct InsertCopiedAxisIntent {
+    pub sheet: usize,
+    pub is_col: bool,
+    pub target: u32,
+    pub count: u32,
+    pub cells: Vec<StyledCellWrite>,
+    pub merges: Vec<(u32, u32, u32, u32)>,
+    pub axis_sizes: Vec<(u32, f32)>,
+    pub axis_styles: Vec<(u32, crate::style::CellStyle)>,
+    pub clear_source: Option<(usize, Vec<u32>)>,
+}
+
 /// Unified high-level workbook transaction intent covering coordinate
 /// transformations, sheet-tab operations, defined names, and cell batches.
 #[derive(Clone, Debug)]
@@ -212,6 +241,16 @@ pub enum TxIntent {
     /// Single-sheet value batch that explicitly strips target character-level rich text runs
     /// (`Sheet::rich`) even when plain text is unchanged (e.g. Paste Values to Visible Cells).
     CellBatchStripRich(CellBatchIntent),
+    /// Atomic offline structural insert paired with styled cell writes in a single
+    /// `StructureHistory` step (e.g. WPS header right-click "Insert Summary Row/Col").
+    StructuralWithCells {
+        sheet: usize,
+        op: Structural,
+        writes: Vec<StyledCellWrite>,
+    },
+    /// Atomic offline insertion of copied or cross-sheet-cut whole rows/columns
+    /// (single `StructureHistory` undo/redo step).
+    InsertCopiedAxis(InsertCopiedAxisIntent),
     /// Atomic data table write: updates the `{=TABLE(...)}` output cells and registers
     /// `(CellRef::new(r1, c1), out_rect)` in `Sheet::arrays` within one single undoable transaction.
     DataTable {
@@ -229,6 +268,11 @@ pub enum TxIntent {
     Table(TableIntent),
     /// Offline batched discontiguous row deletion (closed `(lo, hi)` intervals, 1-step undoable).
     DeleteRowIntervals {
+        sheet: usize,
+        intervals: Vec<(u32, u32)>,
+    },
+    /// Offline batched discontiguous column deletion (closed `(lo, hi)` intervals, 1-step undoable).
+    DeleteColIntervals {
         sheet: usize,
         intervals: Vec<(u32, u32)>,
     },
@@ -353,6 +397,10 @@ impl TxIntent {
         Self::DeleteRowIntervals { sheet, intervals }
     }
 
+    pub fn from_delete_col_intervals(sheet: usize, intervals: Vec<(u32, u32)>) -> Self {
+        Self::DeleteColIntervals { sheet, intervals }
+    }
+
     pub fn from_delete_row_intervals_patch(patch: Arc<DeleteRowIntervalsPatch>) -> Self {
         Self::ApplyDeleteRowIntervalsPatch { patch }
     }
@@ -434,10 +482,19 @@ impl TxIntent {
                 DefinedNameIntent::ReplaceAll { .. } => "更新名称".into(),
             },
             Self::CellBatch(_) | Self::CellBatchStripRich(_) => "批量写入".into(),
+            Self::StructuralWithCells { op, .. } => op.label().into(),
+            Self::InsertCopiedAxis(intent) => {
+                if intent.is_col {
+                    format!("插入已复制的 {} 列", intent.count)
+                } else {
+                    format!("插入已复制的 {} 行", intent.count)
+                }
+            }
             Self::DataTable { .. } => "模拟运算表".into(),
             Self::CanvasObjects { patch, .. } => patch.label().into(),
             Self::Table(table) => table.default_label(),
             Self::DeleteRowIntervals { .. } => "批量删除行".into(),
+            Self::DeleteColIntervals { .. } => "批量删除列".into(),
             Self::ApplyDeleteRowIntervalsPatch { patch } => patch.label().into(),
             Self::AxisStructuralPatch { patch, .. } => patch.label().into(),
             Self::CommittedRoomAxisStructural { patch, .. } => patch.label().into(),
@@ -959,7 +1016,10 @@ impl TxPatch {
             TxIntent::ApplySubtotalPatch { patch, .. } => Some(Self::Subtotal((**patch).clone())),
             TxIntent::CellBatch(_)
             | TxIntent::CellBatchStripRich(_)
-            | TxIntent::DataTable { .. } => None,
+            | TxIntent::StructuralWithCells { .. }
+            | TxIntent::InsertCopiedAxis(_)
+            | TxIntent::DataTable { .. }
+            | TxIntent::DeleteColIntervals { .. } => None,
         }
     }
 
@@ -2961,6 +3021,88 @@ impl WorkbookTx {
                     Err(_) => Err(TxError::InvalidCellCoord),
                 }
             }
+            TxIntent::StructuralWithCells { sheet, op, writes } => {
+                let Some(sh) = wb.sheets.get(*sheet) else {
+                    return Err(TxError::InvalidSheet);
+                };
+                if sh.protection.as_ref().is_some_and(|p| p.sheet) {
+                    return Err(TxError::WriteBlocked);
+                }
+                let tx = CoordTransform::from_structural(*sheet, op);
+                if tx.is_noop() {
+                    return Err(TxError::NoOp);
+                }
+                tx.preflight(wb)?;
+                for w in writes {
+                    if w.row >= crate::sync::MAX_ROWS || w.col >= crate::sync::MAX_COLS {
+                        return Err(TxError::InvalidCellCoord);
+                    }
+                }
+                Ok(())
+            }
+            TxIntent::InsertCopiedAxis(intent) => {
+                let Some(sh) = wb.sheets.get(intent.sheet) else {
+                    return Err(TxError::InvalidSheet);
+                };
+                if intent.count == 0 {
+                    return Err(TxError::NoOp);
+                }
+                if sh.protection.as_ref().is_some_and(|p| p.sheet) {
+                    return Err(TxError::WriteBlocked);
+                }
+                let op = if intent.is_col {
+                    Structural::InsertCols {
+                        at: intent.target,
+                        n: intent.count,
+                    }
+                } else {
+                    Structural::InsertRows {
+                        at: intent.target,
+                        n: intent.count,
+                    }
+                };
+                CoordTransform::from_structural(intent.sheet, &op).preflight(wb)?;
+                for w in &intent.cells {
+                    if w.row >= crate::sync::MAX_ROWS || w.col >= crate::sync::MAX_COLS {
+                        return Err(TxError::InvalidCellCoord);
+                    }
+                }
+                if let Some((src_si, _)) = &intent.clear_source {
+                    let Some(src_sh) = wb.sheets.get(*src_si) else {
+                        return Err(TxError::InvalidSheet);
+                    };
+                    if src_sh.protection.as_ref().is_some_and(|p| p.sheet) {
+                        return Err(TxError::WriteBlocked);
+                    }
+                }
+                Ok(())
+            }
+            TxIntent::DeleteColIntervals { sheet, intervals } => {
+                let Some(sh) = wb.sheets.get(*sheet) else {
+                    return Err(TxError::InvalidSheet);
+                };
+                if intervals.is_empty() {
+                    return Err(TxError::NoOp);
+                }
+                if let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet)
+                    && !prot.can(crate::protection::ProtOp::DeleteColumns)
+                {
+                    return Err(TxError::WriteBlocked);
+                }
+                match crate::structural::validate_delete_col_intervals_on_workbook(
+                    wb, *sheet, intervals,
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(msg) if msg.contains("透视表") => {
+                        Err(TxError::Conflict(CellShiftConflict::Pivot))
+                    }
+                    Err(msg) if msg.contains("数组公式") => {
+                        Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill))
+                    }
+                    Err(msg) if msg.contains("受保护") => Err(TxError::WriteBlocked),
+                    Err(_) => Err(TxError::InvalidCellCoord),
+                }
+            }
             TxIntent::ApplyDeleteRowIntervalsPatch { patch } => {
                 if !patch.can_install(wb) {
                     return Err(TxError::CollabRejected);
@@ -3160,6 +3302,15 @@ impl WorkbookTx {
             TxIntent::Table(table) => Self::execute_table(wb, table, label, focus),
             TxIntent::DeleteRowIntervals { sheet, intervals } => {
                 Self::execute_delete_row_intervals(wb, sheet, intervals, label, focus)
+            }
+            TxIntent::StructuralWithCells { sheet, op, writes } => {
+                Self::execute_structural_with_cells(wb, sheet, op, writes, label, focus)
+            }
+            TxIntent::InsertCopiedAxis(intent) => {
+                Self::execute_insert_copied_axis(wb, intent, label, focus)
+            }
+            TxIntent::DeleteColIntervals { sheet, intervals } => {
+                Self::execute_delete_col_intervals(wb, sheet, intervals, label, focus)
             }
             TxIntent::ApplyDeleteRowIntervalsPatch { patch } => {
                 Self::execute_delete_row_intervals_patch(wb, patch, label, focus)
@@ -3509,6 +3660,266 @@ impl WorkbookTx {
         };
         let before = crate::undo::snapshot_structure(wb, sheet_idx, &summary_op);
         crate::structural::delete_row_intervals_wb(wb, sheet_idx, patch.intervals());
+        wb.dirty = true;
+        let detached_sources = before.detached_source(wb);
+        let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);
+        let after = before.capture_after(wb);
+        let history = StructureHistory::record(before, after);
+        Ok(TxCommit {
+            label,
+            focus,
+            delta: TxDelta::Structure(history),
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: RecalcScope::Full,
+                invalidate_deps: true,
+                invalidate_render_caches: true,
+                coord_changed: true,
+                structural: true,
+                detached_sources,
+                revision_deltas: Default::default(),
+                touched_sheets,
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        })
+    }
+
+    fn execute_structural_with_cells(
+        wb: &mut Workbook,
+        sheet_idx: usize,
+        op: Structural,
+        writes: Vec<StyledCellWrite>,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let before = crate::undo::snapshot_structure(wb, sheet_idx, &op);
+        crate::structural::apply_structural_wb(wb, sheet_idx, &op);
+        let interned: Vec<(u32, u32, Option<Cell>, Option<u16>)> = writes
+            .into_iter()
+            .map(|w| {
+                let sid = w.style.map(|st| wb.styles.intern(st));
+                (w.row, w.col, w.cell, sid)
+            })
+            .collect();
+        {
+            let sh = wb.sheet_mut(sheet_idx);
+            for (r, c, cell_opt, sid_opt) in interned {
+                if let Some(cell) = cell_opt {
+                    sh.set(r, c, cell);
+                }
+                if let Some(sid) = sid_opt {
+                    sh.set_style(r, c, sid);
+                }
+            }
+        }
+        wb.dirty = true;
+        let detached_sources = before.detached_source(wb);
+        let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);
+        let after = before.capture_after(wb);
+        let history = StructureHistory::record(before, after);
+        Ok(TxCommit {
+            label,
+            focus,
+            delta: TxDelta::Structure(history),
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: RecalcScope::Full,
+                invalidate_deps: true,
+                invalidate_render_caches: true,
+                coord_changed: true,
+                structural: true,
+                detached_sources,
+                revision_deltas: Default::default(),
+                touched_sheets,
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        })
+    }
+
+    fn execute_insert_copied_axis(
+        wb: &mut Workbook,
+        intent: InsertCopiedAxisIntent,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let InsertCopiedAxisIntent {
+            sheet: sheet_idx,
+            is_col,
+            target,
+            count,
+            cells,
+            merges,
+            axis_sizes,
+            axis_styles,
+            clear_source,
+        } = intent;
+        let op = if is_col {
+            Structural::InsertCols {
+                at: target,
+                n: count,
+            }
+        } else {
+            Structural::InsertRows {
+                at: target,
+                n: count,
+            }
+        };
+        let mut before = crate::undo::snapshot_structure(wb, sheet_idx, &op);
+        if let Some((src_si, _)) = &clear_source
+            && *src_si != sheet_idx
+        {
+            before.include_extra_sheet(wb, *src_si);
+        }
+        crate::structural::apply_structural_wb(wb, sheet_idx, &op);
+        let interned_axis_styles: Vec<(u32, u16)> = axis_styles
+            .into_iter()
+            .map(|(idx, st)| (idx, wb.styles.intern(st)))
+            .collect();
+        let interned_cells: Vec<(u32, u32, Option<Cell>, Option<u16>)> = cells
+            .into_iter()
+            .map(|w| {
+                let sid = w.style.map(|st| wb.styles.intern(st));
+                (w.row, w.col, w.cell, sid)
+            })
+            .collect();
+        {
+            let sh = wb.sheet_mut(sheet_idx);
+            for (idx, sid) in interned_axis_styles {
+                if sid != 0 {
+                    if is_col {
+                        sh.col_styles.insert(idx, sid);
+                    } else {
+                        sh.row_styles.insert(idx, sid);
+                    }
+                    sh.styles_dirty = true;
+                }
+            }
+            for (r, c, cell_opt, sid_opt) in interned_cells {
+                if let Some(cell) = cell_opt {
+                    sh.set(r, c, cell);
+                }
+                if let Some(sid) = sid_opt {
+                    sh.set_style(r, c, sid);
+                }
+            }
+            for (r1, c1, r2, c2) in merges {
+                if r1 <= r2
+                    && c1 <= c2
+                    && r2 < crate::sync::MAX_ROWS
+                    && c2 < crate::sync::MAX_COLS
+                    && (r1 < r2 || c1 < c2)
+                {
+                    sh.merge_range(r1, c1, r2, c2);
+                }
+            }
+        }
+        crate::structural::apply_axis_sizes(wb, sheet_idx, is_col, &axis_sizes);
+
+        if let Some((src_si, src_indices)) = clear_source
+            && src_si != sheet_idx
+            && let Some(src_sh) = wb.sheets.get_mut(src_si)
+        {
+            let idx_set: std::collections::HashSet<u32> = src_indices.iter().copied().collect();
+            if let Some((ur1, uc1, ur2, uc2)) = src_sh.used_bounds() {
+                let mut to_clear = Vec::new();
+                if is_col {
+                    for &sc in &src_indices {
+                        if sc < uc1 || sc > uc2 {
+                            continue;
+                        }
+                        for (cr, _) in src_sh.iter_rect_views((ur1, sc, ur2, sc)) {
+                            to_clear.push((cr.row, cr.col));
+                        }
+                    }
+                } else {
+                    for &sr in &src_indices {
+                        if sr < ur1 || sr > ur2 {
+                            continue;
+                        }
+                        for (cr, _) in src_sh.iter_rect_views((sr, uc1, sr, uc2)) {
+                            to_clear.push((cr.row, cr.col));
+                        }
+                    }
+                }
+                for (r, c) in to_clear {
+                    src_sh.remove(r, c);
+                    src_sh.set_style(r, c, 0);
+                }
+            }
+            for &idx in &src_indices {
+                if is_col {
+                    src_sh.col_styles.remove(&idx);
+                } else {
+                    src_sh.row_styles.remove(&idx);
+                }
+            }
+            let prev_merges = src_sh.merges.len();
+            src_sh.merges.retain(|&(a, b, c, d)| {
+                if is_col {
+                    !(b..=d).any(|col| idx_set.contains(&col))
+                } else {
+                    !(a..=c).any(|row| idx_set.contains(&row))
+                }
+            });
+            if src_sh.merges.len() != prev_merges {
+                src_sh.merges_dirty = true;
+            }
+            src_sh.styles_dirty = true;
+        }
+
+        wb.dirty = true;
+        let detached_sources = before.detached_source(wb);
+        let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);
+        let after = before.capture_after(wb);
+        let history = StructureHistory::record(before, after);
+        Ok(TxCommit {
+            label,
+            focus,
+            delta: TxDelta::Structure(history),
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
+            effects: TxEffects {
+                recalc: RecalcScope::Full,
+                invalidate_deps: true,
+                invalidate_render_caches: true,
+                coord_changed: true,
+                structural: true,
+                detached_sources,
+                revision_deltas: Default::default(),
+                touched_sheets,
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        })
+    }
+
+    fn execute_delete_col_intervals(
+        wb: &mut Workbook,
+        sheet_idx: usize,
+        intervals: Vec<(u32, u32)>,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let coalesced =
+            crate::structural::validate_delete_col_intervals_on_workbook(wb, sheet_idx, &intervals)
+                .map_err(|_| TxError::InvalidCellCoord)?;
+        let min_col = coalesced.first().map_or(0, |&(lo, _)| lo);
+        let total_cols: u32 = coalesced
+            .iter()
+            .fold(0u32, |acc, &(lo, hi)| acc.saturating_add(hi - lo + 1));
+        let summary_op = Structural::DeleteCols {
+            at: min_col,
+            n: total_cols,
+        };
+        let before = crate::undo::snapshot_structure(wb, sheet_idx, &summary_op);
+        crate::structural::delete_col_intervals_wb(wb, sheet_idx, &coalesced);
         wb.dirty = true;
         let detached_sources = before.detached_source(wb);
         let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);
@@ -6089,5 +6500,139 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tx_delete_col_intervals_and_structural_with_cells_atomic_undo_redo_and_guards() {
+        // 1) DeleteColIntervals: disjoint columns [1..=1, 3..=4], cross-sheet formula rewrite, 1-step undo/redo
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets.push(Sheet::new("Ref"));
+        for c in 0..6u32 {
+            wb.sheets[0].set(
+                0,
+                c,
+                Cell {
+                    value: Value::Number((c + 1) as f64 * 10.0),
+                    formula: None,
+                },
+            );
+        }
+        wb.sheets[1].set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=Data!C1+Data!F1".into()),
+            },
+        );
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(90.0)); // 30 + 60
+
+        let mut undo = crate::undo::UndoStack::default();
+        let intent = TxIntent::from_delete_col_intervals(0, vec![(1, 1), (3, 4)]);
+        let commit = WorkbookTx::execute(&mut wb, intent, (0, 0, 1)).expect("delete col intervals");
+        undo.push_tx(commit);
+        crate::formula::recalc_all_force(&mut wb);
+
+        // Surviving original cols: A(0)->0(10), C(2)->1(30), F(5)->2(60)
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(10.0));
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(30.0));
+        assert_eq!(wb.sheets[0].value(0, 2), Value::Number(60.0));
+        assert_eq!(wb.sheets[0].value(0, 3), Value::Empty);
+        assert_eq!(wb.sheets[1].formula_of(0, 0), Some("=Data!B1+Data!C1"));
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(90.0));
+
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(0, 5), Value::Number(60.0));
+        assert_eq!(wb.sheets[1].formula_of(0, 0), Some("=Data!C1+Data!F1"));
+
+        assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(0, 2), Value::Number(60.0));
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+
+        // Guards: full-sheet delete, protected sheet, CSE array partial-slice
+        assert!(WorkbookTx::preflight(
+            &wb,
+            &TxIntent::from_delete_col_intervals(0, vec![(0, crate::sync::MAX_COLS - 1)])
+        )
+        .is_err());
+
+        wb.sheets[0].arrays.push((crate::model::CellRef::new(2, 1), (2, 1, 2, 3)));
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::from_delete_col_intervals(0, vec![(2, 2)])),
+            Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill))
+        );
+        wb.sheets[0].arrays.clear();
+
+        let mut prot = crate::protection::SheetProtection::default();
+        prot.sheet = true;
+        wb.sheets[0].protection = Some(prot);
+        assert_eq!(
+            WorkbookTx::preflight(&wb, &TxIntent::from_delete_col_intervals(0, vec![(1, 1)])),
+            Err(TxError::WriteBlocked)
+        );
+
+        // 2) StructuralWithCells: protected sheet rejects with zero style/cell mutation
+        let styles_before = wb.styles.len();
+        let mut bold = crate::style::CellStyle::default();
+        bold.bold = true;
+        let swc = TxIntent::StructuralWithCells {
+            sheet: 0,
+            op: Structural::InsertRows { at: 1, n: 1 },
+            writes: vec![StyledCellWrite {
+                row: 1,
+                col: 0,
+                cell: Some(Cell {
+                    value: Value::Empty,
+                    formula: Some("=SUM(A1:F1)".into()),
+                }),
+                style: Some(bold.clone()),
+            }],
+        };
+        assert_eq!(WorkbookTx::preflight(&wb, &swc), Err(TxError::WriteBlocked));
+        assert_eq!(wb.styles.len(), styles_before);
+
+        wb.sheets[0].protection = None;
+        let commit = WorkbookTx::execute(&mut wb, swc, (0, 1, 0)).expect("structural with cells");
+        undo.push_tx(commit);
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].formula_of(1, 0), Some("=SUM(A1:F1)"));
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(210.0));
+        assert!(wb.styles.get(wb.sheets[0].style_of(1, 0)).bold);
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Empty);
+
+        // 3) InsertCopiedAxis: cross-sheet cut + custom height + merge + 1-step undo restores both sheets
+        wb.sheets[0].rows.set(0, 36.0);
+        let copy_intent = TxIntent::InsertCopiedAxis(InsertCopiedAxisIntent {
+            sheet: 1,
+            is_col: false,
+            target: 0,
+            count: 1,
+            cells: vec![StyledCellWrite {
+                row: 0,
+                col: 0,
+                cell: Some(Cell {
+                    value: Value::Number(10.0),
+                    formula: None,
+                }),
+                style: Some(bold),
+            }],
+            merges: vec![(0, 1, 0, 2)],
+            axis_sizes: vec![(0, 36.0)],
+            axis_styles: Vec::new(),
+            clear_source: Some((0, vec![0])),
+        });
+        let commit = WorkbookTx::execute(&mut wb, copy_intent, (1, 0, 0)).expect("insert copied axis");
+        undo.push_tx(commit);
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(10.0));
+        assert!((wb.sheets[1].rows.size(0) - 36.0).abs() < 0.01);
+        assert!(wb.sheets[1].merges.contains(&(0, 1, 0, 2)));
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Empty, "cross-sheet cut should clear source row");
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Number(10.0), "1-step undo must restore source sheet");
+        assert!(!wb.sheets[1].merges.contains(&(0, 1, 0, 2)));
     }
 }

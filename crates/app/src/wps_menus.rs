@@ -6276,6 +6276,126 @@ impl SheetApp {
         }
     }
 
+    /// 删除空列：扫描选区（单列或单格选区自动扫描当前表数据区 0..=末列），删除无数据的整空列。
+    /// 自动保留跨列合并单元格涉及列及透视表区域列，单人模式下合并为单步 Undo。
+    pub(crate) fn delete_empty_cols_in_sel(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        if self.doc.calc.deps_pending {
+            self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return;
+        }
+        if self.prot_denied(sheetcore::protection::ProtOp::DeleteColumns, "删除空列") {
+            return;
+        }
+        if !self.finish_pending_edit() {
+            return;
+        }
+        let idx = self.sheet_idx;
+        let Some((_, _, _, used_c2)) = self.wb.sheet(idx).used_bounds() else {
+            self.status = "当前工作表没有数据，无需删除空列".into();
+            return;
+        };
+        let rects = self.sel_rects();
+        let scan_ranges: Vec<(u32, u32)> =
+            if rects.len() == 1 && rects[0].1 == rects[0].3 {
+                vec![(0, used_c2)]
+            } else {
+                let mut v: Vec<(u32, u32)> = rects
+                    .iter()
+                    .filter_map(|&(_, c1, _, c2)| {
+                        let hi = c2.min(used_c2);
+                        (c1 <= hi).then_some((c1, hi))
+                    })
+                    .collect();
+                v.sort_unstable();
+                let mut merged: Vec<(u32, u32)> = Vec::new();
+                for (lo, hi) in v {
+                    if let Some(last) = merged.last_mut()
+                        && lo <= last.1.saturating_add(1)
+                    {
+                        last.1 = last.1.max(hi);
+                        continue;
+                    }
+                    merged.push((lo, hi));
+                }
+                merged
+            };
+        if scan_ranges.is_empty() {
+            self.status = "所选范围内没有可删除的空列".into();
+            return;
+        }
+        let max_scan_c = scan_ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
+        let intervals: Vec<(u32, u32)> = {
+            let sh = self.wb.sheet(idx);
+            let mut occupied = std::collections::HashSet::<u32>::new();
+            for (cr, cell) in sh.iter() {
+                if cr.col <= max_scan_c && (cell.formula.is_some() || !cell.is_blank()) {
+                    occupied.insert(cr.col);
+                }
+            }
+            // 保护跨列合并单元格，避免删除中间空列破坏横向合并结构
+            for &(_, mc1, _, mc2) in &sh.merges {
+                if mc2 > mc1 && mc1 <= max_scan_c {
+                    for c in mc1..=mc2.min(max_scan_c) {
+                        occupied.insert(c);
+                    }
+                }
+            }
+            // 保护透视表区域列
+            for p in &self.wb.pivots {
+                if p.target_sheet == idx && p.rect.1 <= max_scan_c {
+                    for c in p.rect.1..=p.rect.3.min(max_scan_c) {
+                        occupied.insert(c);
+                    }
+                }
+            }
+            let sid = sh.identity;
+            for ep in &self.wb.external_pivots {
+                if ep.sheet_id == sid && ep.rect.1 <= max_scan_c {
+                    for c in ep.rect.1..=ep.rect.3.min(max_scan_c) {
+                        occupied.insert(c);
+                    }
+                }
+            }
+            let mut out: Vec<(u32, u32)> = Vec::new();
+            for (lo, hi) in scan_ranges {
+                let mut cur: Option<(u32, u32)> = None;
+                for c in lo..=hi {
+                    if !occupied.contains(&c) {
+                        match &mut cur {
+                            Some((_, end)) => *end = c,
+                            None => cur = Some((c, c)),
+                        }
+                    } else if let Some(iv) = cur.take() {
+                        out.push(iv);
+                    }
+                }
+                if let Some(iv) = cur.take() {
+                    out.push(iv);
+                }
+            }
+            out
+        };
+        if intervals.is_empty() {
+            self.status = "所选范围内没有可删除的空列".into();
+            return;
+        }
+        let total_deleted: u32 = intervals.iter().map(|&(lo, hi)| hi - lo + 1).sum();
+        let gen_before = self.doc_gen;
+        crate::structural_ops::delete_axis_intervals(self, true, intervals);
+        if self.doc_gen != gen_before {
+            if self.net.is_some() {
+                self.set_status_info(format!(
+                    "已删除 {total_deleted} 个空列（协作期间不支持结构撤销）"
+                ));
+            } else {
+                self.set_status_info(format!("已删除 {total_deleted} 个空列（可 Ctrl+Z 撤销）"));
+            }
+        }
+    }
+
     /// 删除图片及文本框：多格选区删除与选区重叠的对象，单格选区删除当前工作表全部图片与文本框（单步可撤销）。
     pub(crate) fn delete_pictures_and_textboxes_in_sel(&mut self) {
         if !self.object_edit_allowed("删除图片及文本框") {
