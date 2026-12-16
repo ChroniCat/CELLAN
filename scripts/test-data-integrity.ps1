@@ -222,6 +222,8 @@ try {
         "xlsx::tests::chart_layout_receipt_clears_unchanged_snapshot",
         "refs::tests::cut_whole_axes_follow_only_complete_moves_and_keep_other_qualifiers",
         "refs::tests::cut_repeated_sheet_endpoints_are_one_range_and_not_a_3d_span",
+        "refs::cell_shift_tests::cross_workbook_qualifier_rewriting_covers_sheets_3d_external_and_literals",
+        "xlinks::tests::cross_workbook_vlookup_external_links_sync_evaluate_and_roundtrip",
         "data_tools::tests::sort_moves_dynamic_declarations_even_when_formula_and_cache_match",
         "data_tools::tests::horizontal_sort_preserves_distinct_declared_formulas_and_compact_history",
         "backup::vault::tests::multi_sheet_and_media_xlsx_incremental_dedup_and_roundtrip",
@@ -399,6 +401,7 @@ try {
         "xlsx::binary::native::tests::xlsb_native_verify_staged_patches_catches_corruption",
         "external::tests::csv_parallel_import_key_limit_skips_keys_and_preserves_exact_data",
         "clipboard_xmlss::tests::sparse_xmlss_preserves_column_styles_and_default_overrides",
+        "clipboard_xmlss::tests::a1_formula_converts_to_relative_r1c1",
         "wire_lz4::tests::wire_lz4_roundtrip_vectors_edge_lengths_and_incompressible",
         "wire_lz4::tests::wire_lz4_rejects_truncated_corrupt_and_oom_length_header",
         "wire::tests::wire_v3_lz4_flag_roundtrip_tamper_replay_and_dual_flag_rejection",
@@ -1584,7 +1587,10 @@ try {
         "edit_regression_tests::in_cell_typing_style_and_formula_bar_partial_format_keep_distinct_runs",
         "edit_regression_tests::styled_cell_partial_override_multiline_render_and_ctrl1_font_dialog",
         "edit_regression_tests::in_cell_rich_edit_protection_rejection_and_rich_dialog_font_size_selection",
-        "data_reorder::cell_shift_room_tests::in_cell_rich_edit_collab_tcp_sync_preserves_multi_font_runs")
+        "data_reorder::cell_shift_room_tests::in_cell_rich_edit_collab_tcp_sync_preserves_multi_font_runs",
+        "clipboard::regression_tests::filtered_select_all_cross_workbook_paste_preserves_vlookup_links_and_roundtrips",
+        "clipboard::regression_tests::cross_workbook_paste_special_wps_variants_xmlss_and_guards",
+        "clipboard::regression_tests::cross_workbook_filtered_paste_syncs_external_links_and_cells_in_collab_room")
     Invoke-RequiredTests @("-p", "epaint", "--lib") @(
         "shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation",
         "shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants",

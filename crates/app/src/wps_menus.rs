@@ -1869,8 +1869,8 @@ impl SheetApp {
             self.status = "粘贴范围过大（单次最多支持 20 万个单元格）".into();
             return;
         }
-        if let Some(range) = deferred_remap {
-            Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, &range);
+        if let Some(range) = deferred_remap.as_ref() {
+            Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, range);
         }
         let si = self.sheet_idx;
         let (r0, c0) = self.sel;
@@ -2087,6 +2087,17 @@ impl SheetApp {
         let before_rules = (carry_cf || carry_dv || change_widths).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&keys);
         let mut before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
+        let before_links = self.wb.capture_external_links();
+        let was_shared_links = self.only_shared_cell_edits();
+        let mut cross_book = if !values_only_rich && mode != PasteMode::Formats {
+            deferred_remap
+                .as_ref()
+                .and_then(|range| self.cross_book_session_for_deferred(range))
+                .or_else(|| xmlss_formulas.then(|| self.cross_book_session_for_xmlss()))
+        } else {
+            None
+        };
+        let mut fill_cache = sheetcore::refs::FillFormulas::default();
         let mut wire_styles = Vec::new();
         let mut touched_cells = Vec::new();
         for (i, row) in matrix.iter_mut().enumerate() {
@@ -2095,10 +2106,22 @@ impl SheetApp {
                 if let Some(f) = &src.formula {
                     if let Some(co) = &coords {
                         let (sr, sc) = co[i][j];
-                        src.formula = Some(sheetcore::refs::translate(f, i64::from(r) - i64::from(sr),
-                            i64::from(c) - i64::from(sc), &target_sheet_name).into());
+                        let dr = i64::from(r) - i64::from(sr);
+                        let dc = i64::from(c) - i64::from(sc);
+                        let nf = if let Some(cb) = cross_book.as_mut() {
+                            cb.translate_and_rewrite(f, dr, dc, &target_sheet_name, &mut fill_cache)
+                        } else {
+                            sheetcore::refs::translate(f, dr, dc, &target_sheet_name)
+                        };
+                        src.formula = Some(nf.into());
                     } else if xmlss_formulas {
-                        src.formula = Some(sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c).into());
+                        let a1 = sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c);
+                        let nf = if let Some(cb) = cross_book.as_mut() {
+                            cb.normalize_xmlss_formula(&a1)
+                        } else {
+                            a1
+                        };
+                        src.formula = Some(nf.into());
                     }
                 }
                 let dst_sid = self.wb.sheet(si).style_of(r, c);
@@ -2211,7 +2234,10 @@ impl SheetApp {
             popup_open: false,
         });
         if let Some(original) = room_original {
-            self.submit_room_paste_with_badge(original, false, false, badge);
+            let submitted = self.submit_room_paste_with_badge(original, false, false, badge);
+            if submitted && let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             return;
         }
         let undo_id_before = self.undo.top_undo_id();
@@ -2238,6 +2264,9 @@ impl SheetApp {
             before_runs.record(self,label,changes);
         }
         if self.undo.top_undo_id() != undo_id_before {
+            if let Some(cb) = cross_book {
+                self.commit_cross_book_links(cb, before_links, was_shared_links);
+            }
             if !wire_styles.is_empty() {
                 self.queue_or_broadcast_style(si, wire_styles);
             }
