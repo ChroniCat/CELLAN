@@ -1225,7 +1225,12 @@ fn show_compact_find_bar(
                                 let edit_w = (ui.available_width() - clear_reserve).max(72.0);
                                 let margin = egui::Margin::symmetric(4, 3);
                                 let shape = ui.painter().add(egui::Shape::Noop);
-                                let mut r = ui_kit::singleline_edit(ui, &mut ui_ctx.find.find, |te| {
+                                let compact_input_id = area_id.with("find_compact_input");
+                                let mut r = ui_kit::singleline_edit_with_id(
+                                    ui,
+                                    compact_input_id,
+                                    &mut ui_ctx.find.find,
+                                    |te| {
                                     te.frame(false)
                                         .margin(margin)
                                         .min_size(Vec2::new(edit_w, 26.0))
@@ -4058,5 +4063,196 @@ mod tests {
         // Toggle back to full dialog mode
         assert!(!toggle_compact_find_bar(&ctx));
         assert!(!is_compact_find_bar(&ctx));
+    }
+
+    #[test]
+    fn copy_cell_ctrl_f_ctrl_v_pastes_clean_query_and_matches_cell() {
+        let _env = crate::test_env::TestEnv::new("copy-cell-ctrl-f-ctrl-v-clean");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets[0].set(
+            2,
+            1,
+            Cell {
+                value: Value::Text("愉悦-F6789".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("r1c1".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Text("r1c2".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            1,
+            0,
+            Cell {
+                value: Value::Text("r2c1".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheets[0].set(
+            1,
+            1,
+            Cell {
+                value: Value::Text("r2c2".into()),
+                formula: None,
+            },
+        );
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 1.0_f64;
+        let mut step = |app: &mut crate::SheetApp,
+                        events: Vec<egui::Event>,
+                        modifiers: egui::Modifiers|
+         -> egui::FullOutput {
+            time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut frame),
+            )
+        };
+
+        for _ in 0..2 {
+            let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        }
+
+        // 1) Copy cell B3 ("愉悦-F6789") -> clipboard TSV ends with '\n'.
+        app.sel = (2, 1);
+        app.sel_end = (2, 1);
+        app.clip_copy(false, &ctx);
+        let copied_tsv = app
+            .clipboard
+            .clip_stamp
+            .clone()
+            .expect("clip_copy must populate clip_stamp");
+        assert_eq!(copied_tsv, "愉悦-F6789\n");
+
+        // Move away to D6, press Ctrl+F, settle focus on "查找内容".
+        app.sel = (5, 3);
+        app.sel_end = (5, 3);
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            egui::Modifiers::COMMAND,
+        );
+        assert!(app.find.open, "Ctrl+F must open Find & Replace dialog");
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+
+        // 2) Ctrl+V (egui-winit emits Event::Paste with trailing '\n') into Find & Replace dialog.
+        let out_paste = step(
+            &mut app,
+            vec![egui::Event::Paste(copied_tsv)],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(
+            app.find.find, "愉悦-F6789",
+            "Find query must strip trailing newline from copied cell instead of rendering a square glyph"
+        );
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::epaint::Shape::Vec(v) => collect_texts(v, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut rendered = Vec::new();
+        for cs in &out_paste.shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut rendered);
+        }
+        assert!(
+            rendered.iter().any(|t| t == "愉悦-F6789"),
+            "Find input must render clean '愉悦-F6789' without trailing newline"
+        );
+        assert!(
+            !rendered.iter().any(|t| t.contains("愉悦-F6789\n")),
+            "Rendered shapes must not contain '愉悦-F6789\\n'"
+        );
+
+        // Press Enter -> must jump to matching cell B3 (2, 1), not 0 matches.
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.sel, (2, 1), "Find Next must hit cell B3 after pasting copied cell");
+
+        // 3) Compact Find bar with CRLF clipboard (as produced by Excel/WPS).
+        set_compact_find_bar(&ctx, true);
+        app.find.find.clear();
+        app.sel = (5, 3);
+        app.sel_end = (5, 3);
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Paste("愉悦-F6789\r\n".into())],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(app.find.find, "愉悦-F6789");
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.sel, (2, 1), "Compact Find bar must also hit B3 after pasting CRLF cell");
+
+        // 4) Close Find and verify multi-row grid Event::Paste still receives untouched TSV
+        //    even though unfocused singleline inputs (e.g. Name Box) rendered earlier in the frame.
+        app.find.open = false;
+        set_compact_find_bar(&ctx, false);
+        let _ = step(&mut app, vec![], egui::Modifiers::NONE);
+        app.sel = (8, 0);
+        app.sel_end = (8, 0);
+        let _ = step(
+            &mut app,
+            vec![egui::Event::Paste("x1\tx2\ny1\ty2\n".into())],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(app.wb.sheet(0).value(8, 0), Value::Text("x1".into()));
+        assert_eq!(app.wb.sheet(0).value(8, 1), Value::Text("x2".into()));
+        assert_eq!(app.wb.sheet(0).value(9, 0), Value::Text("y1".into()));
+        assert_eq!(app.wb.sheet(0).value(9, 1), Value::Text("y2".into()));
     }
 }
