@@ -8,11 +8,8 @@ pub(crate) enum AiToolOutput {
     Ready(String, JsonValue),
     Calculating(AiToolCalculation),
     Reordering {
-        sheet_id: u64,
         op_desc: String,
         range_lbl: String,
-        undo_checkpoint: u64,
-        before_gen: u64,
     },
 }
 

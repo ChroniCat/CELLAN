@@ -974,6 +974,14 @@ impl Operation {
 
 pub(crate) const ASYNC_REORDER_CELLS: u64 = 20_000;
 
+/// The result of this operation only, independent of later UI status or edits.
+pub(crate) enum ReorderResult {
+    Applied,
+    Unchanged,
+    Queued(u64),
+    Rejected,
+}
+
 pub(crate) struct Pending {
     sheet: usize,
     target: super::sheet_edit_target::SheetEditTarget,
@@ -981,11 +989,27 @@ pub(crate) struct Pending {
     rect: Rect,
     declared_header: bool,
     conditional_format_gen: Option<u64>,
+    ai_ticket: Option<std::sync::Weak<()>>,
     operation: std::sync::Arc<Operation>,
     rx: Receiver<Result<(Sheet, Sheet, PreparedChanges), String>>,
 }
 
 impl Pending {
+    /// Dropping the waiting operation (including chat reset) revokes its grant.
+    pub(crate) fn bind_ai_reorder(&mut self) -> std::sync::Arc<()> {
+        let ticket = std::sync::Arc::new(());
+        self.ai_ticket = Some(std::sync::Arc::downgrade(&ticket));
+        ticket
+    }
+
+    fn check_caller(&self, app: &SheetApp) -> Result<(), String> {
+        if let Some(ticket) = &self.ai_ticket {
+            let active = ticket.upgrade().ok_or_else(|| "数据操作已取消".to_owned())?;
+            app.check_ai_reorder(&active)?;
+        }
+        Ok(())
+    }
+
     fn color_sort_inputs_match(&self, live: &sheetcore::Workbook, generation: u64) -> bool {
         use sheetcore::cf::CfBlock;
         let Some(start) = self.conditional_format_gen else { return true };
@@ -1464,6 +1488,7 @@ impl SheetApp {
             rect,
             declared_header,
             conditional_format_gen,
+            ai_ticket: None,
             operation: op,
             rx,
         });
@@ -1473,20 +1498,25 @@ impl SheetApp {
         let Some(pending) = &self.tasks.reorder else {
             return;
         };
-        let result = match pending.rx.try_recv() {
-            Err(TryRecvError::Empty) => return,
-            result => result,
+        let result = match pending.check_caller(self) {
+            Err(reason) => Err(reason),
+            Ok(()) => match pending.rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err("数据操作未完成，请重试".to_owned()),
+                Ok(result) => Ok(result),
+            },
         };
         let pending = self.tasks.reorder.take().unwrap();
+        let checkpoint = self.undo.checkpoint();
         let (source, mut prepared, changes) = match result {
+            Err(reason) => {
+                self.status = reason;
+                return self.settle_reorder(&pending, ReorderResult::Rejected, None);
+            }
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 self.report_reorder_error(&pending.operation, error);
-                return;
-            }
-            Err(_) => {
-                self.status = "数据操作未完成，请重试".into();
-                return;
+                return self.settle_reorder(&pending, ReorderResult::Rejected, None);
             }
         };
         if pending.gate.matches_sheet(self.doc_uid, &self.wb) != Some(pending.sheet)
@@ -1494,7 +1524,7 @@ impl SheetApp {
         {
             self.status = "目标表或协作状态已改变，请重新执行数据操作".into();
             std::thread::spawn(move || drop((source, prepared)));
-            return;
+            return self.settle_reorder(&pending, ReorderResult::Rejected, None);
         }
         let current = self.wb.sheet(pending.sheet);
         let whole_snapshot_matches = current.matches_reorder_source(&source)
@@ -1504,10 +1534,15 @@ impl SheetApp {
             || (!whole_snapshot_matches && !current.same_sort_region(&source, pending.rect))
         {
             self.status = "排序区域已变更，请重新执行数据操作".into();
-            return;
+            return self.settle_reorder(&pending, ReorderResult::Rejected, None);
         }
         let focus = (pending.sheet, pending.target.at.0, pending.target.at.1);
-        if self.preflight_reorder(pending.sheet, pending.rect, &pending.operation) {
+        let outcome = if self.preflight_reorder(pending.sheet, pending.rect, &pending.operation) {
+            // Preflight may flush waiting changes. Recheck the approved revision.
+            if let Err(reason) = pending.check_caller(self) {
+                self.status = reason;
+                return self.settle_reorder(&pending, ReorderResult::Rejected, None);
+            }
             if !whole_snapshot_matches {
                 self.wb.sheet(pending.sheet).rebase_reorder_changes(&source, &mut prepared, pending.rect);
             }
@@ -1517,19 +1552,28 @@ impl SheetApp {
                         self.clear_notice_tag("reorder_err");
                         self.status = pending.operation.completed(0);
                         std::thread::spawn(move || drop((source, prepared)));
-                        return;
+                        return self.settle_reorder(&pending, ReorderResult::Unchanged, None);
                     }
                     let mut draft = self.wb.clone();
                     draft.take_reorder_changes(pending.sheet, &mut prepared);
-                    self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,count);
+                    self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,count)
                 }
                 PreparedChanges::Cells(changes) if self.net.is_some() || self.doc.collab.room_lost => {
                     let mut draft = self.wb.clone();
                     draft.take_reorder_changes(pending.sheet, &mut prepared);
-                    self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,changes.count);
+                    self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,changes.count)
                 }
                 PreparedChanges::Cells(changes) => {
+                    let changed = !changes.deltas.is_empty() || !changes.notes.is_empty();
                     self.finish_reorder(&pending.operation, Ok(changes), Some(&mut prepared), focus);
+                    if !changed {
+                        ReorderResult::Unchanged
+                    } else if self.undo.ids_since(checkpoint).is_empty() {
+                        // The transaction host refused the requested edit.
+                        ReorderResult::Rejected
+                    } else {
+                        ReorderResult::Applied
+                    }
                 }
                 PreparedChanges::CowSort {
                     order_perm,
@@ -1543,7 +1587,7 @@ impl SheetApp {
                     self.status = operation.completed(moved_lines);
                     if total == 0 && batch.is_none() {
                         std::thread::spawn(move || drop((source, prepared)));
-                        return;
+                        return self.settle_reorder(&pending, ReorderResult::Unchanged, None);
                     }
                     self.wb.take_reorder_changes(pending.sheet, &mut prepared);
                     let recalc = {
@@ -1588,8 +1632,24 @@ impl SheetApp {
                         }
                     }
                     std::thread::spawn(move || drop((source, prepared)));
+                    ReorderResult::Applied
                 }
             }
+        } else {
+            ReorderResult::Rejected
+        };
+        self.settle_reorder(&pending, outcome, Some(checkpoint));
+    }
+
+    // This scheduler runs outside the AI event pump. Settle on the same UI
+    // stack as the operation, before a later edit can appear in its receipt.
+    fn settle_reorder(&mut self, pending: &Pending, outcome: ReorderResult, checkpoint: Option<u64>) {
+        if let Some(ticket) = pending.ai_ticket.as_ref().and_then(|weak| weak.upgrade()) {
+            let ids = match (&outcome, checkpoint) {
+                (ReorderResult::Applied, Some(mark)) => self.undo.ids_since(mark),
+                _ => Vec::new(),
+            };
+            self.complete_ai_reorder(&ticket, outcome, ids);
         }
     }
 
@@ -1612,16 +1672,16 @@ impl SheetApp {
         self.finish_reorder(&op,changes,None,(self.sheet_idx,self.sel.0,self.sel.1));
     }
 
-    fn submit_shared_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation, draft: sheetcore::Workbook, count: usize) {
+    fn submit_shared_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation, draft: sheetcore::Workbook, count: usize) -> ReorderResult {
         use sheetcore::{cell_shift_patch::ConditionalPastePatch, sync::CellShiftPhase, tx::RoomTxPatch};
         let Some(mut patch) = ConditionalPastePatch::between_reorder(&self.wb, &draft, sheet, rect,
             matches!(operation, Operation::Dedup { .. })) else {
             self.status = "数据重排超出协作事务范围，未写入".into();
-            return;
+            return ReorderResult::Rejected;
         };
         if patch.is_empty() {
             self.status = operation.completed(count);
-            return;
+            return ReorderResult::Unchanged;
         }
         if let Operation::Multi { keys, horizontal, .. } = operation
             && operation.uses_sort_formatting()
@@ -1629,9 +1689,9 @@ impl SheetApp {
                 keys.iter().filter(|k| Operation::format_key(k)).map(|k| k.col).collect())
         {
             self.status = "无法核对本次排序依赖的条件格式，协作工作簿未修改".into();
-            return;
+            return ReorderResult::Rejected;
         }
-        let Ok(id) = getrandom::u64() else { self.status = "无法创建协作事务，请重试".into(); return; };
+        let Ok(id) = getrandom::u64() else { self.status = "无法创建协作事务，请重试".into(); return ReorderResult::Rejected; };
         let can_precache = self.net.is_some()
             && !operation.uses_sort_formatting()
             && self.wb.sheets.iter().all(|s| s.spilled.is_empty())
@@ -1649,6 +1709,7 @@ impl SheetApp {
         if !(can_precache && queued && host_submit_now) {
             self.clear_host_validated_room_tx_cache();
         }
+        if queued { ReorderResult::Queued(id) } else { ReorderResult::Rejected }
     }
 
     fn finish_reorder(
