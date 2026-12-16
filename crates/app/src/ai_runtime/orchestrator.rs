@@ -5,27 +5,38 @@
 //! Execution pipeline for every model tool batch:
 //! 1. **Partition**: Contiguous slices of `is_read_only() && supports_parallel()`
 //!    invocations execute concurrently via `std::thread::scope` (when
-//!    `enable_parallel_reads` is set); mutating tools act as strict sequential
-//!    barriers so workbook revisions, previews, and undo checkpoints stay ordered.
-//! 2. **Validate & Assess Approval**: Checks tool argument schema, checks
-//!    [`SessionApprovalStore`] rule matches, and queries
-//!    [`ToolRuntime::assess_approval`] (building unified grid diff previews).
+//!    `enable_parallel_reads` is set), preserving exact original call order;
+//!    mutating or non-parallel tools act as strict sequential barriers so
+//!    workbook revisions, previews, and undo checkpoints stay ordered.
+//! 2. **Validate & Assess Approval**: Checks tool argument schema, evaluates
+//!    [`ToolRuntime::assess_approval`] (building unified grid diff previews),
+//!    and checks [`SessionApprovalStore`] / [`ApprovalPolicy`].
 //! 3. **Prompt / Non-Fatal Deny**: When approval is required, delegates to
 //!    [`ApprovalPrompter`]. On [`ApprovalDecision::ApproveForSession`], records
 //!    the rule in [`SessionApprovalStore`]. On [`ApprovalDecision::Deny`],
-//!    returns a structured denied [`ToolExecutionResult`] WITHOUT killing the
-//!    turn so the model can adjust its plan.
-//! 4. **Anti-Drift Re-Check & Execute**: Verifies `WorkbookRevision` staleness
-//!    before committing mutations so edits never land on drifted sheets.
+//!    returns a structured denied [`ToolExecutionResult`] (`denied: true` +
+//!    `reason`) WITHOUT killing the turn so the model can adjust its plan.
+//! 4. **Anti-Drift Re-Check & Bounded Output**: Verifies `WorkbookRevision`
+//!    staleness before executing approved mutations and enforces per-tool
+//!    head+tail output byte caps.
 
 use std::collections::HashSet;
 use std::sync::RwLock;
 
+use serde_json::{Value as JsonValue, json};
+
 use super::protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRule, CallId, RiskLevel,
+    ApprovalDecision, ApprovalId, ApprovalPolicy, ApprovalRequest, ApprovalRule, CallId, RiskLevel,
 };
 use super::tools::ToolRouter;
-use super::traits::{ToolExecutionContext, ToolExecutionResult, ToolInvocation};
+use super::traits::{
+    ApprovalRequirement, ToolExecutionContext, ToolExecutionResult, ToolInvocation,
+};
+
+/// Default per-tool serialized JSON output cap (64 KiB).
+pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+/// Default maximum concurrent worker threads spawned for a single parallel read run.
+pub const DEFAULT_MAX_PARALLEL_READS: usize = 8;
 
 /// Session-scoped memory of user-approved [`ApprovalRule`] entries.
 #[derive(Default)]
@@ -49,12 +60,46 @@ impl SessionApprovalStore {
         guard.clear();
     }
 
-    /// Returns `true` if `rule` or a matching wildcard rule is already approved
+    #[must_use]
+    pub fn len(&self) -> usize {
+        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        guard.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a cloned snapshot of all currently remembered session rules
+    /// (for rollout persistence or diagnostics).
+    #[must_use]
+    pub fn snapshot_rules(&self) -> Vec<ApprovalRule> {
+        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    }
+
+    /// Restores previously persisted session rules (e.g. when resuming a session).
+    pub fn restore_rules(&self, rules: impl IntoIterator<Item = ApprovalRule>) {
+        let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        guard.extend(rules);
+    }
+
+    /// Returns `true` if `rule` or a covering prefix rule is already approved
     /// in this session.
     #[must_use]
     pub fn matches_rule(&self, rule: &ApprovalRule) -> bool {
         let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
-        guard.contains(rule)
+        if guard.contains(rule) {
+            return true;
+        }
+        match rule {
+            ApprovalRule::ToolName { tool } => guard.iter().any(|stored| match stored {
+                ApprovalRule::ToolPrefix { prefix } => tool.starts_with(prefix),
+                _ => false,
+            }),
+            _ => false,
+        }
     }
 
     /// Checks whether a tool invocation is covered by any stored session rule.
@@ -63,17 +108,23 @@ impl SessionApprovalStore {
         &self,
         tool_name: &str,
         suggested: Option<&ApprovalRule>,
-        _risk: RiskLevel,
+        risk: RiskLevel,
     ) -> bool {
         let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(rule) = suggested
-            && guard.contains(rule)
-        {
-            return true;
+        if let Some(rule) = suggested {
+            // Sheet-scoped write rules explicitly cover non-destructive mutations only.
+            let allowed_for_risk = !matches!(rule, ApprovalRule::WorkbookSheetWrites { .. })
+                || risk < RiskLevel::DestructiveOrExternal;
+            if allowed_for_risk && guard.contains(rule) {
+                return true;
+            }
         }
-        guard.iter().any(|rule| match rule {
+        guard.iter().any(|stored| match stored {
             ApprovalRule::ToolName { tool } => tool == tool_name,
             ApprovalRule::ToolPrefix { prefix } => tool_name.starts_with(prefix),
+            ApprovalRule::PatchCategory { category } => {
+                category == tool_name && risk < RiskLevel::DestructiveOrExternal
+            }
             _ => false,
         })
     }
@@ -97,17 +148,46 @@ pub struct OrchestratedCallOutcome {
     pub result: ToolExecutionResult,
 }
 
-/// Coordinates validation, approval gating, parallel read fan-out, and
-/// sequential mutation barriers across a batch of tool calls.
-#[derive(Default)]
+/// Coordinates validation, approval gating, parallel read fan-out, sequential
+/// mutation barriers, anti-drift re-checks, and output truncation across a batch
+/// of tool calls.
 pub struct ToolOrchestrator {
     approvals: SessionApprovalStore,
+    max_output_bytes: usize,
+    max_parallel_reads: usize,
+}
+
+impl Default for ToolOrchestrator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ToolOrchestrator {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            approvals: SessionApprovalStore::new(),
+            max_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+            max_parallel_reads: DEFAULT_MAX_PARALLEL_READS,
+        }
+    }
+
+    #[must_use]
+    pub fn with_max_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_output_bytes = max_bytes.max(256);
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_parallel_reads(mut self, max_parallel: usize) -> Self {
+        self.max_parallel_reads = max_parallel.max(1);
+        self
+    }
+
+    #[must_use]
+    pub const fn max_output_bytes(&self) -> usize {
+        self.max_output_bytes
     }
 
     #[must_use]
@@ -116,7 +196,8 @@ impl ToolOrchestrator {
     }
 
     /// Executes a batch of tool invocations in order, parallelizing contiguous
-    /// read-only slices when `enable_parallel_reads` is `true`.
+    /// read-only slices when `enable_parallel_reads` is `true` while treating
+    /// every mutating or non-parallel tool as a strict serial barrier.
     pub fn execute_batch(
         &self,
         invocations: &[ToolInvocation],
@@ -125,19 +206,1062 @@ impl ToolOrchestrator {
         prompter: &dyn ApprovalPrompter,
         enable_parallel_reads: bool,
     ) -> Vec<OrchestratedCallOutcome> {
-        let _ = (router, ctx, prompter, enable_parallel_reads);
-        invocations
-            .iter()
-            .map(|inv| OrchestratedCallOutcome {
+        if invocations.is_empty() {
+            return Vec::new();
+        }
+
+        let runs = partition_execution_runs(invocations, router, enable_parallel_reads);
+        let mut outcomes = Vec::with_capacity(invocations.len());
+
+        for run in runs {
+            match run {
+                ExecutionRun::Serial(idx) => {
+                    let inv = &invocations[idx];
+                    outcomes.push(self.execute_single(inv, router, ctx, prompter));
+                }
+                ExecutionRun::ParallelReads(start, end) => {
+                    let slice = &invocations[start..end];
+                    if slice.len() <= 1 || ctx.cancel.is_cancelled() {
+                        for inv in slice {
+                            outcomes.push(self.execute_single(inv, router, ctx, prompter));
+                        }
+                        continue;
+                    }
+                    let chunk_size = self.max_parallel_reads.max(1);
+                    for chunk in slice.chunks(chunk_size) {
+                        if ctx.cancel.is_cancelled() {
+                            for inv in chunk {
+                                outcomes.push(cancelled_outcome(inv));
+                            }
+                            continue;
+                        }
+                        let mut chunk_outcomes = std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(chunk.len());
+                            for inv in chunk {
+                                let handle = scope
+                                    .spawn(move || self.execute_single(inv, router, ctx, prompter));
+                                handles.push((inv, handle));
+                            }
+                            let mut ordered = Vec::with_capacity(handles.len());
+                            for (inv, handle) in handles {
+                                match handle.join() {
+                                    Ok(outcome) => ordered.push(outcome),
+                                    Err(_) => ordered.push(OrchestratedCallOutcome {
+                                        call_id: inv.call_id.clone(),
+                                        tool_name: inv.name.clone(),
+                                        is_denied: false,
+                                        result: ToolExecutionResult::failure(
+                                            format!("只读工具 {} 并发执行异常终止", inv.name),
+                                            "tool_panic",
+                                            "并行工具工作线程发生内部错误",
+                                        ),
+                                    }),
+                                }
+                            }
+                            ordered
+                        });
+                        outcomes.append(&mut chunk_outcomes);
+                    }
+                }
+            }
+        }
+
+        outcomes
+    }
+
+    /// Executes a single invocation through the full validate -> assess approval
+    /// -> prompt/session-store -> anti-drift -> execute -> truncate pipeline.
+    pub fn execute_single(
+        &self,
+        inv: &ToolInvocation,
+        router: &ToolRouter,
+        ctx: &ToolExecutionContext<'_>,
+        prompter: &dyn ApprovalPrompter,
+    ) -> OrchestratedCallOutcome {
+        if ctx.cancel.is_cancelled() {
+            return cancelled_outcome(inv);
+        }
+
+        let Some(tool) = router.get(&inv.name) else {
+            return OrchestratedCallOutcome {
                 call_id: inv.call_id.clone(),
                 tool_name: inv.name.clone(),
                 is_denied: false,
                 result: ToolExecutionResult::failure(
-                    format!("工具 {} 尚未实现调度器", inv.name),
-                    "not_implemented",
-                    "ToolOrchestrator scaffold stub",
+                    format!("未知工具：{}", inv.name),
+                    "unknown_tool",
+                    format!("未注册工具 `{}`，请检查工具名称或改用已提供的工具。", inv.name),
                 ),
+            };
+        };
+
+        if let Err(err) = tool.validate_arguments(&inv.arguments) {
+            return OrchestratedCallOutcome {
+                call_id: inv.call_id.clone(),
+                tool_name: inv.name.clone(),
+                is_denied: false,
+                result: ToolExecutionResult::failure(
+                    format!("工具 {} 参数校验失败", inv.name),
+                    "invalid_arguments",
+                    err,
+                ),
+            };
+        }
+
+        let assessment = match tool.assess_approval(inv, ctx) {
+            Ok(req) => req,
+            Err(err) => {
+                let code = if ctx.cancel.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "preflight_failed"
+                };
+                return OrchestratedCallOutcome {
+                    call_id: inv.call_id.clone(),
+                    tool_name: inv.name.clone(),
+                    is_denied: false,
+                    result: ToolExecutionResult::failure(
+                        format!("工具 {} 预检查失败", inv.name),
+                        code,
+                        err,
+                    ),
+                };
+            }
+        };
+
+        let mut revision_to_verify = None;
+
+        match assessment {
+            ApprovalRequirement::Approved => {}
+            ApprovalRequirement::Forbidden { reason } => {
+                return OrchestratedCallOutcome {
+                    call_id: inv.call_id.clone(),
+                    tool_name: inv.name.clone(),
+                    is_denied: false,
+                    result: ToolExecutionResult {
+                        ok: false,
+                        output: json!({
+                            "ok": false,
+                            "forbidden": true,
+                            "error_code": "forbidden",
+                            "error": reason,
+                            "tool": inv.name,
+                        }),
+                        summary: format!("策略禁止执行 {}：{}", inv.name, reason),
+                        undo_ids: Vec::new(),
+                        exported_files: Vec::new(),
+                        mutated_workbook: false,
+                        warnings: Vec::new(),
+                    },
+                };
+            }
+            ApprovalRequirement::NeedsApproval {
+                risk,
+                summary,
+                detail,
+                suggested_rule,
+                preview,
+                captured_revision,
+            } => {
+                revision_to_verify = captured_revision;
+                let auto_approved = ctx.approval_policy == ApprovalPolicy::Never
+                    || self
+                        .approvals
+                        .is_tool_approved(&inv.name, suggested_rule.as_ref(), risk);
+
+                if !auto_approved {
+                    if ctx.cancel.is_cancelled() {
+                        return cancelled_outcome(inv);
+                    }
+                    let approval_id = prompter.next_approval_id();
+                    let request = ApprovalRequest {
+                        approval_id,
+                        turn_id: inv.turn_id,
+                        call_id: inv.call_id.clone(),
+                        tool_name: inv.name.clone(),
+                        risk,
+                        summary,
+                        detail,
+                        suggested_session_rule: suggested_rule,
+                        preview,
+                        captured_revision,
+                    };
+                    match prompter.request_approval(request) {
+                        Ok(ApprovalDecision::Approve) => {}
+                        Ok(ApprovalDecision::ApproveForSession { rule }) => {
+                            self.approvals.remember(rule);
+                        }
+                        Ok(ApprovalDecision::Deny { reason }) => {
+                            let reason_clean = if reason.trim().is_empty() {
+                                "用户拒绝了本次操作".to_owned()
+                            } else {
+                                reason.trim().to_owned()
+                            };
+                            return OrchestratedCallOutcome {
+                                call_id: inv.call_id.clone(),
+                                tool_name: inv.name.clone(),
+                                is_denied: true,
+                                result: ToolExecutionResult {
+                                    ok: false,
+                                    output: json!({
+                                        "ok": false,
+                                        "denied": true,
+                                        "error_code": "approval_denied",
+                                        "reason": reason_clean,
+                                        "tool": inv.name,
+                                        "hint": "用户拒绝了本次调用，请结合原因调整方案或向用户说明，不要盲目重复相同操作。",
+                                    }),
+                                    summary: format!(
+                                        "用户已拒绝 {}：{}",
+                                        inv.name, reason_clean
+                                    ),
+                                    undo_ids: Vec::new(),
+                                    exported_files: Vec::new(),
+                                    mutated_workbook: false,
+                                    warnings: Vec::new(),
+                                },
+                            };
+                        }
+                        Err(err) => {
+                            let code = if ctx.cancel.is_cancelled() {
+                                "cancelled"
+                            } else {
+                                "approval_error"
+                            };
+                            return OrchestratedCallOutcome {
+                                call_id: inv.call_id.clone(),
+                                tool_name: inv.name.clone(),
+                                is_denied: false,
+                                result: ToolExecutionResult::failure(
+                                    format!("工具 {} 审批流程中断", inv.name),
+                                    code,
+                                    err,
+                                ),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        if ctx.cancel.is_cancelled() {
+            return cancelled_outcome(inv);
+        }
+
+        // Anti-drift re-check: verify workbook revision did not change while awaiting approval.
+        if !tool.is_read_only()
+            && let Some(expected_rev) = revision_to_verify
+        {
+            match ctx.host.check_staleness(expected_rev) {
+                Ok(stale) if stale.is_stale => {
+                    let detail = stale
+                        .reason
+                        .unwrap_or_else(|| "等待确认期间工作簿已发生变更".to_owned());
+                    return OrchestratedCallOutcome {
+                        call_id: inv.call_id.clone(),
+                        tool_name: inv.name.clone(),
+                        is_denied: false,
+                        result: ToolExecutionResult {
+                            ok: false,
+                            output: json!({
+                                "ok": false,
+                                "error_code": "stale_revision",
+                                "error": detail,
+                                "expected_revision": expected_rev,
+                                "current_revision": stale.current_revision,
+                                "hint": "工作簿状态已变化，请先重新查看受影响区域后再重新规划修改。",
+                            }),
+                            summary: format!("工具 {} 因工作簿状态已变更而中止提交", inv.name),
+                            undo_ids: Vec::new(),
+                            exported_files: Vec::new(),
+                            mutated_workbook: false,
+                            warnings: Vec::new(),
+                        },
+                    };
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return OrchestratedCallOutcome {
+                        call_id: inv.call_id.clone(),
+                        tool_name: inv.name.clone(),
+                        is_denied: false,
+                        result: ToolExecutionResult::failure(
+                            format!("工具 {} 版本校验失败", inv.name),
+                            "stale_check_failed",
+                            err,
+                        ),
+                    };
+                }
+            }
+        }
+
+        match tool.execute(inv, ctx) {
+            Ok(mut result) => {
+                let (bounded_output, was_truncated) =
+                    truncate_tool_output(result.output, self.max_output_bytes);
+                result.output = bounded_output;
+                if was_truncated {
+                    result.warnings.push(format!(
+                        "工具 {} 输出超过 {} 字节上限，已按首尾截断",
+                        inv.name, self.max_output_bytes
+                    ));
+                }
+                OrchestratedCallOutcome {
+                    call_id: inv.call_id.clone(),
+                    tool_name: inv.name.clone(),
+                    is_denied: false,
+                    result,
+                }
+            }
+            Err(err) => {
+                let code = if ctx.cancel.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "execution_failed"
+                };
+                OrchestratedCallOutcome {
+                    call_id: inv.call_id.clone(),
+                    tool_name: inv.name.clone(),
+                    is_denied: false,
+                    result: ToolExecutionResult::failure(
+                        format!("工具 {} 执行失败", inv.name),
+                        code,
+                        err,
+                    ),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecutionRun {
+    ParallelReads(usize, usize),
+    Serial(usize),
+}
+
+fn partition_execution_runs(
+    invocations: &[ToolInvocation],
+    router: &ToolRouter,
+    enable_parallel_reads: bool,
+) -> Vec<ExecutionRun> {
+    let mut runs = Vec::new();
+    let mut idx = 0usize;
+    while idx < invocations.len() {
+        if enable_parallel_reads && is_parallel_read_eligible(&invocations[idx], router) {
+            let start = idx;
+            while idx < invocations.len() && is_parallel_read_eligible(&invocations[idx], router) {
+                idx += 1;
+            }
+            runs.push(ExecutionRun::ParallelReads(start, idx));
+        } else {
+            runs.push(ExecutionRun::Serial(idx));
+            idx += 1;
+        }
+    }
+    runs
+}
+
+fn is_parallel_read_eligible(inv: &ToolInvocation, router: &ToolRouter) -> bool {
+    router
+        .get(&inv.name)
+        .is_some_and(|tool| tool.is_read_only() && tool.supports_parallel())
+}
+
+fn cancelled_outcome(inv: &ToolInvocation) -> OrchestratedCallOutcome {
+    OrchestratedCallOutcome {
+        call_id: inv.call_id.clone(),
+        tool_name: inv.name.clone(),
+        is_denied: false,
+        result: ToolExecutionResult::failure(
+            format!("工具 {} 已取消执行", inv.name),
+            "cancelled",
+            "已停止生成",
+        ),
+    }
+}
+
+/// Enforces a strict UTF-8-safe byte cap on a JSON tool output, preserving
+/// structured head + tail context and exact truncation metadata when oversized.
+#[must_use]
+pub fn truncate_tool_output(value: JsonValue, max_bytes: usize) -> (JsonValue, bool) {
+    let serialized = serde_json::to_string(&value).unwrap_or_default();
+    if serialized.len() <= max_bytes {
+        return (value, false);
+    }
+
+    let preserved_ok = value.get("ok").and_then(JsonValue::as_bool);
+    let preserved_code = value
+        .get("error_code")
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned);
+
+    // Reserve space for the JSON envelope and escaped quote overhead.
+    let envelope_overhead = 280usize;
+    let content_budget = max_bytes.saturating_sub(envelope_overhead);
+    let head_budget = (content_budget.saturating_mul(60)) / 100;
+    let tail_budget = content_budget.saturating_sub(head_budget);
+
+    let head_end = floor_char_boundary(&serialized, head_budget.min(serialized.len()));
+    let tail_start = ceil_char_boundary(
+        &serialized,
+        serialized
+            .len()
+            .saturating_sub(tail_budget)
+            .max(head_end),
+    );
+
+    let head = &serialized[..head_end];
+    let tail = &serialized[tail_start..];
+    let omitted_bytes = serialized
+        .len()
+        .saturating_sub(head.len().saturating_add(tail.len()));
+
+    let mut obj = serde_json::Map::new();
+    if let Some(ok) = preserved_ok {
+        obj.insert("ok".to_owned(), JsonValue::Bool(ok));
+    }
+    if let Some(code) = preserved_code {
+        obj.insert("error_code".to_owned(), JsonValue::String(code));
+    }
+    obj.insert("truncated".to_owned(), JsonValue::Bool(true));
+    obj.insert("original_bytes".to_owned(), json!(serialized.len()));
+    obj.insert("max_bytes".to_owned(), json!(max_bytes));
+    obj.insert("omitted_bytes".to_owned(), json!(omitted_bytes));
+    obj.insert("head".to_owned(), JsonValue::String(head.to_owned()));
+    obj.insert("tail".to_owned(), JsonValue::String(tail.to_owned()));
+    obj.insert(
+        "notice".to_owned(),
+        JsonValue::String(
+            "工具输出超过字节上限，已保留首尾片段；如需完整结果请缩小查询范围或分页读取。"
+                .to_owned(),
+        ),
+    );
+
+    (JsonValue::Object(obj), true)
+}
+
+fn floor_char_boundary(s: &str, max_idx: usize) -> usize {
+    let mut idx = max_idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, min_idx: usize) -> usize {
+    let mut idx = min_idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use super::*;
+    use crate::ai_runtime::patch::{
+        CollabDeliveryStatus, PatchCommitReceipt, PatchCommitStats, PatchPreview,
+        PendingRoomTxKind, WorkbookPatch,
+    };
+    use crate::ai_runtime::protocol::WorkbookRevision;
+    use crate::ai_runtime::traits::{
+        CancelToken, ReadQuery, SandboxSnapshot, StagedSandboxPatchBox, StaleCheckResult,
+        ToolDefinition, ToolRuntime, WorkbookEnvSnapshot, WorkbookHostPort,
+    };
+
+    struct DummyHost {
+        revision: Mutex<WorkbookRevision>,
+    }
+
+    impl DummyHost {
+        fn new(rev: WorkbookRevision) -> Self {
+            Self {
+                revision: Mutex::new(rev),
+            }
+        }
+
+        fn bump_epoch(&self) {
+            let mut g = self.revision.lock().unwrap();
+            g.wb_epoch += 1;
+        }
+    }
+
+    impl WorkbookHostPort for DummyHost {
+        fn current_revision(&self) -> Result<WorkbookRevision, String> {
+            Ok(*self.revision.lock().unwrap())
+        }
+
+        fn environment_snapshot(&self) -> Result<WorkbookEnvSnapshot, String> {
+            Ok(WorkbookEnvSnapshot::default())
+        }
+
+        fn check_staleness(&self, expected: WorkbookRevision) -> Result<StaleCheckResult, String> {
+            let current = *self.revision.lock().unwrap();
+            Ok(StaleCheckResult {
+                is_stale: current != expected,
+                current_revision: current,
+                reason: (current != expected).then(|| "revision drifted".to_owned()),
             })
-            .collect()
+        }
+
+        fn execute_read(
+            &self,
+            _query: ReadQuery,
+            _cancel: &CancelToken,
+        ) -> Result<JsonValue, String> {
+            Ok(json!({ "ok": true }))
+        }
+
+        fn preview_patch(
+            &self,
+            patch: &WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchPreview, String> {
+            Ok(PatchPreview {
+                summary: patch.summary.clone(),
+                risk: patch.max_risk_hint(),
+                overwritten_non_blank_cells: 0,
+                requires_private_parts_consent: false,
+                sheet_previews: Vec::new(),
+                captured_revision: *self.revision.lock().unwrap(),
+                notes: Vec::new(),
+            })
+        }
+
+        fn commit_patch(
+            &self,
+            patch: WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            let mut g = self.revision.lock().unwrap();
+            g.wb_epoch += 1;
+            Ok(PatchCommitReceipt {
+                summary: patch.summary,
+                mutated_workbook: true,
+                undo_ids: vec![1],
+                collab: CollabDeliveryStatus::LocalCommitted,
+                revision_after: *g,
+                active_sheet: "Sheet1".to_owned(),
+                stats: PatchCommitStats::default(),
+                details: json!({ "ok": true }),
+            })
+        }
+
+        fn capture_sandbox_snapshot(
+            &self,
+            _require_calculated: bool,
+            _cancel: &CancelToken,
+        ) -> Result<SandboxSnapshot, String> {
+            Err("unused".to_owned())
+        }
+
+        fn commit_staged_sandbox_patch(
+            &self,
+            _patch: StagedSandboxPatchBox,
+            _expected_revision: Option<WorkbookRevision>,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Err("unused".to_owned())
+        }
+
+        fn await_room_receipt(
+            &self,
+            _room_tx_id: u64,
+            _kind: PendingRoomTxKind,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    struct ScriptedPrompter {
+        next_id: AtomicU64,
+        decisions: Mutex<VecDeque<ApprovalDecision>>,
+        seen_requests: Mutex<Vec<ApprovalRequest>>,
+        on_prompt: Option<Arc<dyn Fn(&ApprovalRequest) + Send + Sync>>,
+    }
+
+    impl ScriptedPrompter {
+        fn new(decisions: Vec<ApprovalDecision>) -> Self {
+            Self {
+                next_id: AtomicU64::new(1),
+                decisions: Mutex::new(decisions.into()),
+                seen_requests: Mutex::new(Vec::new()),
+                on_prompt: None,
+            }
+        }
+
+        fn with_hook(
+            decisions: Vec<ApprovalDecision>,
+            hook: impl Fn(&ApprovalRequest) + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                next_id: AtomicU64::new(1),
+                decisions: Mutex::new(decisions.into()),
+                seen_requests: Mutex::new(Vec::new()),
+                on_prompt: Some(Arc::new(hook)),
+            }
+        }
+
+        fn prompt_count(&self) -> usize {
+            self.seen_requests.lock().unwrap().len()
+        }
+    }
+
+    impl ApprovalPrompter for ScriptedPrompter {
+        fn request_approval(&self, request: ApprovalRequest) -> Result<ApprovalDecision, String> {
+            if let Some(hook) = &self.on_prompt {
+                hook(&request);
+            }
+            self.seen_requests.lock().unwrap().push(request);
+            self.decisions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "no scripted approval decision".to_owned())
+        }
+
+        fn next_approval_id(&self) -> ApprovalId {
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        }
+    }
+
+    struct BarrierReadTool {
+        tool_name: String,
+        barrier: Arc<Barrier>,
+        in_flight: Arc<AtomicUsize>,
+        peak_in_flight: Arc<AtomicUsize>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ToolRuntime for BarrierReadTool {
+        fn name(&self) -> &str {
+            &self.tool_name
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.tool_name.clone(),
+                description: "parallel read probe".to_owned(),
+                parameters: json!({"type": "object", "properties": {}}),
+                strict: false,
+            }
+        }
+
+        fn is_read_only(&self) -> bool {
+            true
+        }
+
+        fn assess_approval(
+            &self,
+            _invocation: &ToolInvocation,
+            _ctx: &ToolExecutionContext<'_>,
+        ) -> Result<ApprovalRequirement, String> {
+            Ok(ApprovalRequirement::Approved)
+        }
+
+        fn execute(
+            &self,
+            invocation: &ToolInvocation,
+            _ctx: &ToolExecutionContext<'_>,
+        ) -> Result<ToolExecutionResult, String> {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(now, Ordering::SeqCst);
+            // Synchronize all threads in the parallel run: if execution were
+            // sequential this barrier would deadlock, proving real parallelism.
+            self.barrier.wait();
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("read:{}", invocation.call_id));
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(ToolExecutionResult::success(
+                format!("read {}", invocation.call_id),
+                json!({ "ok": true, "call_id": invocation.call_id }),
+            ))
+        }
+    }
+
+    struct RecordingMutTool {
+        tool_name: String,
+        risk: RiskLevel,
+        suggested_rule: Option<ApprovalRule>,
+        forbidden_reason: Option<String>,
+        in_flight_reads: Arc<AtomicUsize>,
+        log: Arc<Mutex<Vec<String>>>,
+        payload_bytes: usize,
+    }
+
+    impl ToolRuntime for RecordingMutTool {
+        fn name(&self) -> &str {
+            &self.tool_name
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.tool_name.clone(),
+                description: "mutating probe".to_owned(),
+                parameters: json!({"type": "object", "properties": {}}),
+                strict: false,
+            }
+        }
+
+        fn is_read_only(&self) -> bool {
+            false
+        }
+
+        fn assess_approval(
+            &self,
+            _invocation: &ToolInvocation,
+            ctx: &ToolExecutionContext<'_>,
+        ) -> Result<ApprovalRequirement, String> {
+            if let Some(reason) = &self.forbidden_reason {
+                return Ok(ApprovalRequirement::Forbidden {
+                    reason: reason.clone(),
+                });
+            }
+            if ctx.approval_policy == ApprovalPolicy::Never {
+                return Ok(ApprovalRequirement::Approved);
+            }
+            Ok(ApprovalRequirement::NeedsApproval {
+                risk: self.risk,
+                summary: format!("execute {}", self.tool_name),
+                detail: None,
+                suggested_rule: self.suggested_rule.clone(),
+                preview: None,
+                captured_revision: ctx.host.current_revision().ok(),
+            })
+        }
+
+        fn execute(
+            &self,
+            invocation: &ToolInvocation,
+            _ctx: &ToolExecutionContext<'_>,
+        ) -> Result<ToolExecutionResult, String> {
+            // Strict serial barrier invariant: zero parallel reads may be running.
+            assert_eq!(
+                self.in_flight_reads.load(Ordering::SeqCst),
+                0,
+                "mutating tool ran concurrently with read-only tools"
+            );
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("write:{}", invocation.call_id));
+            let body = if self.payload_bytes > 0 {
+                json!({
+                    "ok": true,
+                    "call_id": invocation.call_id,
+                    "blob": "数据".repeat(self.payload_bytes / 6 + 1),
+                })
+            } else {
+                json!({ "ok": true, "call_id": invocation.call_id })
+            };
+            let mut res = ToolExecutionResult::success("mutated", body);
+            res.mutated_workbook = true;
+            res.undo_ids = vec![7];
+            Ok(res)
+        }
+    }
+
+    fn make_ctx<'a>(
+        host: &'a dyn WorkbookHostPort,
+        cancel: &'a CancelToken,
+        policy: ApprovalPolicy,
+    ) -> ToolExecutionContext<'a> {
+        ToolExecutionContext {
+            host,
+            code_backend: None,
+            approval_policy: policy,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel,
+            progress_sink: None,
+        }
+    }
+
+    fn inv(call_id: &str, name: &str) -> ToolInvocation {
+        ToolInvocation {
+            turn_id: 1,
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            arguments: json!({}),
+        }
+    }
+
+    #[test]
+    fn parallel_reads_execute_concurrently_preserve_order_and_respect_mutation_barrier() {
+        let host = DummyHost::new(WorkbookRevision::new(1, 1, 1));
+        let cancel = CancelToken::new();
+        let router = ToolRouter::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        // First parallel run has 3 reads, then 1 write barrier, then 2 reads.
+        let barrier_a = Arc::new(Barrier::new(3));
+        let barrier_b = Arc::new(Barrier::new(2));
+
+        router.register(Arc::new(BarrierReadTool {
+            tool_name: "read_a".to_owned(),
+            barrier: barrier_a,
+            in_flight: Arc::clone(&in_flight),
+            peak_in_flight: Arc::clone(&peak),
+            log: Arc::clone(&log),
+        }));
+        router.register(Arc::new(BarrierReadTool {
+            tool_name: "read_b".to_owned(),
+            barrier: barrier_b,
+            in_flight: Arc::clone(&in_flight),
+            peak_in_flight: Arc::clone(&peak),
+            log: Arc::clone(&log),
+        }));
+        router.register(Arc::new(RecordingMutTool {
+            tool_name: "write_x".to_owned(),
+            risk: RiskLevel::ReversibleWrite,
+            suggested_rule: None,
+            forbidden_reason: None,
+            in_flight_reads: Arc::clone(&in_flight),
+            log: Arc::clone(&log),
+            payload_bytes: 0,
+        }));
+
+        let batch = vec![
+            inv("c1", "read_a"),
+            inv("c2", "read_a"),
+            inv("c3", "read_a"),
+            inv("c4", "write_x"),
+            inv("c5", "read_b"),
+            inv("c6", "read_b"),
+        ];
+
+        let orch = ToolOrchestrator::new();
+        let prompter = ScriptedPrompter::new(vec![ApprovalDecision::Approve]);
+        let ctx = make_ctx(&host, &cancel, ApprovalPolicy::AskEveryMutation);
+
+        let outcomes = orch.execute_batch(&batch, &router, &ctx, &prompter, true);
+        let ids: Vec<&str> = outcomes.iter().map(|o| o.call_id.as_str()).collect();
+        assert_eq!(ids, vec!["c1", "c2", "c3", "c4", "c5", "c6"]);
+        assert!(outcomes.iter().all(|o| o.result.ok && !o.is_denied));
+        assert!(
+            peak.load(Ordering::SeqCst) >= 3,
+            "expected >=3 concurrent reads, got {}",
+            peak.load(Ordering::SeqCst)
+        );
+
+        // Verify strict ordering around the serial mutation barrier: all 3 reads
+        // of batch A finished before write c4, and both reads of batch B ran after c4.
+        let events = log.lock().unwrap();
+        let write_pos = events
+            .iter()
+            .position(|e| e == "write:c4")
+            .expect("write recorded");
+        assert_eq!(write_pos, 3, "write must occur strictly after first 3 reads: {events:?}");
+        assert!(events[..3].iter().all(|e| e.starts_with("read:c1")
+            || e.starts_with("read:c2")
+            || e.starts_with("read:c3")));
+        assert!(events[4..].iter().all(|e| e == "read:c5" || e == "read:c6"));
+    }
+
+    #[test]
+    fn approval_decisions_support_approve_session_rule_and_non_fatal_deny() {
+        let host = DummyHost::new(WorkbookRevision::new(1, 1, 1));
+        let cancel = CancelToken::new();
+        let router = ToolRouter::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let zero_reads = Arc::new(AtomicUsize::new(0));
+
+        router.register(Arc::new(RecordingMutTool {
+            tool_name: "patch_tool".to_owned(),
+            risk: RiskLevel::ReversibleWrite,
+            suggested_rule: Some(ApprovalRule::PatchCategory {
+                category: "set_cells".to_owned(),
+            }),
+            forbidden_reason: None,
+            in_flight_reads: Arc::clone(&zero_reads),
+            log: Arc::clone(&log),
+            payload_bytes: 0,
+        }));
+        router.register(Arc::new(RecordingMutTool {
+            tool_name: "blocked_tool".to_owned(),
+            risk: RiskLevel::DestructiveOrExternal,
+            suggested_rule: None,
+            forbidden_reason: Some("未授权输出目录".to_owned()),
+            in_flight_reads: Arc::clone(&zero_reads),
+            log: Arc::clone(&log),
+            payload_bytes: 0,
+        }));
+
+        let orch = ToolOrchestrator::new();
+        let prompter = ScriptedPrompter::new(vec![
+            ApprovalDecision::Deny {
+                reason: "请先不要修改汇总列".to_owned(),
+            },
+            ApprovalDecision::ApproveForSession {
+                rule: ApprovalRule::PatchCategory {
+                    category: "set_cells".to_owned(),
+                },
+            },
+        ]);
+        let ctx = make_ctx(&host, &cancel, ApprovalPolicy::AskEveryMutation);
+
+        // Call 1: Denied -> non-fatal structured denial output, turn continues!
+        // Call 2: ApproveForSession -> prompts once, records rule, executes.
+        // Call 3: Reuses remembered session rule -> zero additional prompts!
+        // Call 4: Forbidden -> structured forbidden error without prompting.
+        let batch = vec![
+            inv("d1", "patch_tool"),
+            inv("d2", "patch_tool"),
+            inv("d3", "patch_tool"),
+            inv("d4", "blocked_tool"),
+        ];
+        let outcomes = orch.execute_batch(&batch, &router, &ctx, &prompter, true);
+        assert_eq!(outcomes.len(), 4);
+
+        assert!(outcomes[0].is_denied);
+        assert!(!outcomes[0].result.ok);
+        assert_eq!(outcomes[0].result.output["denied"], json!(true));
+        assert_eq!(outcomes[0].result.output["reason"], json!("请先不要修改汇总列"));
+
+        assert!(!outcomes[1].is_denied);
+        assert!(outcomes[1].result.ok);
+        assert!(!outcomes[2].is_denied);
+        assert!(outcomes[2].result.ok);
+        assert_eq!(
+            prompter.prompt_count(),
+            2,
+            "third call should reuse session rule without prompting"
+        );
+
+        assert!(!outcomes[3].is_denied);
+        assert!(!outcomes[3].result.ok);
+        assert_eq!(outcomes[3].result.output["error_code"], json!("forbidden"));
+        assert_eq!(outcomes[3].result.output["forbidden"], json!(true));
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["write:d2".to_owned(), "write:d3".to_owned()]
+        );
+    }
+
+    #[test]
+    fn anti_drift_recheck_blocks_stale_mutation_after_approval() {
+        let host = Arc::new(DummyHost::new(WorkbookRevision::new(10, 2, 1)));
+        let cancel = CancelToken::new();
+        let router = ToolRouter::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        router.register(Arc::new(RecordingMutTool {
+            tool_name: "patch_tool".to_owned(),
+            risk: RiskLevel::ReversibleWrite,
+            suggested_rule: None,
+            forbidden_reason: None,
+            in_flight_reads: Arc::new(AtomicUsize::new(0)),
+            log: Arc::clone(&log),
+            payload_bytes: 0,
+        }));
+
+        let host_for_hook = Arc::clone(&host);
+        let prompter = ScriptedPrompter::with_hook(vec![ApprovalDecision::Approve], move |_| {
+            // Simulate concurrent user or collaboration edit arriving during approval wait.
+            host_for_hook.bump_epoch();
+        });
+
+        let orch = ToolOrchestrator::new();
+        let ctx = make_ctx(host.as_ref(), &cancel, ApprovalPolicy::AskEveryMutation);
+        let outcome = orch.execute_single(&inv("s1", "patch_tool"), &router, &ctx, &prompter);
+        assert!(!outcome.result.ok);
+        assert!(!outcome.is_denied);
+        assert_eq!(outcome.result.output["error_code"], json!("stale_revision"));
+        assert!(log.lock().unwrap().is_empty(), "stale tool must not execute");
+    }
+
+    #[test]
+    fn bounded_output_truncation_preserves_utf8_head_tail_and_metadata() {
+        let host = DummyHost::new(WorkbookRevision::new(1, 1, 1));
+        let cancel = CancelToken::new();
+        let router = ToolRouter::new();
+        router.register(Arc::new(RecordingMutTool {
+            tool_name: "big_out".to_owned(),
+            risk: RiskLevel::ReversibleWrite,
+            suggested_rule: None,
+            forbidden_reason: None,
+            in_flight_reads: Arc::new(AtomicUsize::new(0)),
+            log: Arc::new(Mutex::new(Vec::new())),
+            payload_bytes: 4096,
+        }));
+
+        let orch = ToolOrchestrator::new().with_max_output_bytes(600);
+        let prompter = ScriptedPrompter::new(vec![]);
+        let ctx = make_ctx(&host, &cancel, ApprovalPolicy::Never);
+        let outcome = orch.execute_single(&inv("t1", "big_out"), &router, &ctx, &prompter);
+        assert!(outcome.result.ok);
+        assert_eq!(outcome.result.output["truncated"], json!(true));
+        assert!(
+            outcome.result.output["original_bytes"].as_u64().unwrap() > 600,
+            "original size should be recorded"
+        );
+        assert!(
+            outcome.result.output["omitted_bytes"].as_u64().unwrap() > 0,
+            "omitted bytes should be positive"
+        );
+        assert!(!outcome.result.output["head"].as_str().unwrap().is_empty());
+        assert!(!outcome.result.output["tail"].as_str().unwrap().is_empty());
+        assert!(!outcome.result.warnings.is_empty());
+    }
+
+    #[test]
+    fn session_approval_store_respects_sheet_rule_risk_and_prefix_matching() {
+        let store = SessionApprovalStore::new();
+        store.remember(ApprovalRule::WorkbookSheetWrites { sheet_identity: 42 });
+        store.remember(ApprovalRule::ToolPrefix {
+            prefix: "mcp__erp__".to_owned(),
+        });
+        store.remember(ApprovalRule::SandboxExportDir {
+            output_dir: PathBuf::from("C:/out"),
+        });
+
+        let sheet_rule = ApprovalRule::WorkbookSheetWrites { sheet_identity: 42 };
+        assert!(store.is_tool_approved(
+            "apply_workbook_patch",
+            Some(&sheet_rule),
+            RiskLevel::ReversibleWrite
+        ));
+        assert!(
+            !store.is_tool_approved(
+                "apply_workbook_patch",
+                Some(&sheet_rule),
+                RiskLevel::DestructiveOrExternal
+            ),
+            "sheet write rule must never auto-approve destructive operations"
+        );
+
+        assert!(store.is_tool_approved(
+            "mcp__erp__query_invoices",
+            None,
+            RiskLevel::DestructiveOrExternal
+        ));
+        assert!(store.matches_rule(&ApprovalRule::ToolName {
+            tool: "mcp__erp__query_invoices".to_owned(),
+        }));
+        assert!(!store.is_tool_approved(
+            "mcp__other__delete",
+            None,
+            RiskLevel::DestructiveOrExternal
+        ));
+        assert!(store.is_tool_approved(
+            "run_python",
+            Some(&ApprovalRule::SandboxExportDir {
+                output_dir: PathBuf::from("C:/out"),
+            }),
+            RiskLevel::DestructiveOrExternal
+        ));
     }
 }

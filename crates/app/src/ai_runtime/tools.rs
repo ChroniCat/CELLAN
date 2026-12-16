@@ -3,23 +3,49 @@
 //! Owned by Wave-2 worker `tools-orch`.
 //!
 //! Built-in tool families:
-//! - Read-only tools (eligible for parallel execution): `inspect_workbook`,
-//!   `inspect_sheet`, `profile_columns`, `search_cells`, `eval_preview`,
-//!   `inspect_comments`, `verify_workbook_result`, `list_skills`, `activate_skill`.
-//! - Unified transactional write tool: `apply_workbook_patch`, plus thin
-//!   backward-compatible aliases (`set_cells`, `fill_formula_range`,
-//!   `style_range`, `manage_sheet`, `data_operation`, `manage_comments`,
-//!   `manage_chart`, `manage_pivot`, `set_filter`, `set_conditional_format`,
-//!   `set_validation`, `edit_structure`) that ALL lower into [`WorkbookPatch`].
-//! - Sandboxed code execution tool: `run_python` (delegates to
-//!   [`CodeExecutionBackend`]).
-//! - Dynamic MCP tools registered from [`McpToolBridge`] at session startup.
+//! - Read-only parallel-safe tools: `inspect_workbook`, `inspect_sheet`,
+//!   `profile_columns`, `search_cells`, `eval_preview`, `inspect_comments`,
+//!   `verify_workbook_result`, `list_skills`, `load_skill`.
+//! - Unified transactional write tool: `apply_workbook_patch`, plus 12 thin
+//!   compatibility adapters (`set_cells`, `fill_formula_range`, `style_range`,
+//!   `manage_sheet`, `data_operation`, `manage_comments`, `manage_chart`,
+//!   `manage_pivot`, `set_filter`, `set_conditional_format`, `set_validation`,
+//!   `edit_structure`) that ALL compile directly into [`WorkbookPatch`] and share
+//!   one preview / approval / commit / room-receipt path.
+//! - Sandboxed code execution tool: `run_python` (concise schema with optional
+//!   declarative `slice`, delegating execution to [`CodeExecutionBackend`]).
+//! - Dynamic MCP tools mounted from [`McpToolBridge`] in deterministic sorted
+//!   tool-definition order for KV Prompt Cache stability.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+use serde_json::{Value as JsonValue, json};
+
+use super::patch::{
+    BorderPreset, CellInputValue, CellPatch, ChartOpSpec, CollabDeliveryStatus, CommentActionKind,
+    CommentPatchOp, ConditionalFormatSpec, DataOpKind, FilterCompareOp, FilterOpSpec,
+    HorizontalAlign, ImageFitMode, ImageInsertSpec, PatchCommitReceipt, PatchOp, PatchPreview,
+    PivotOpSpec, SheetOpKind, StructureOpKind, StylePatch, ValidationSpec, WorkbookPatch,
+};
+use super::protocol::{
+    ApprovalPolicy, ApprovalRule, RiskLevel, ToolSource, WorkbookRevision,
+};
 use super::skills::SkillRegistry;
-use super::traits::{ToolDefinition, ToolRuntime};
+use super::traits::{
+    ApprovalRequirement, CancelToken, CodeExecRequest, McpToolBridge, McpToolSpec, ReadQuery,
+    SandboxBackendKind, SliceMode, SliceSpec, ToolDefinition, ToolExecutionContext,
+    ToolExecutionResult, ToolInvocation, ToolRuntime,
+};
+
+/// Overwrite count threshold at which `ApprovalPolicy::OnRequest` escalates
+/// reversible cell writes to `BulkOrStructural` confirmation.
+pub const BULK_OVERWRITE_CONFIRM_THRESHOLD: usize = 50;
+
+// ============================================================================
+// ToolRouter + Dynamic MCP Bridge Mounting
+// ============================================================================
 
 /// Thread-safe registry mapping tool names to [`ToolRuntime`] implementations.
 #[derive(Default)]
@@ -52,12 +78,42 @@ impl ToolRouter {
         guard.get(name).cloned()
     }
 
+    /// Returns all registered tool names in deterministic lexicographic order.
+    #[must_use]
+    pub fn tool_names(&self) -> Vec<String> {
+        let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
+        guard.keys().cloned().collect()
+    }
+
     /// Returns all tool JSON-schema definitions in deterministic sorted order
-    /// (preserving KV prompt cache stability across rounds).
+    /// (preserving KV Prompt Cache prefix stability across rounds).
     #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
         guard.values().map(|tool| tool.definition()).collect()
+    }
+
+    /// Discovers tools from an [`McpToolBridge`] and registers them into the
+    /// router in deterministic sorted order.
+    pub fn register_mcp_bridge(
+        &self,
+        bridge: Arc<dyn McpToolBridge>,
+        cancel: &CancelToken,
+    ) -> Result<usize, String> {
+        let mut specs = bridge.list_tools(cancel)?;
+        specs.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
+        let mut count = 0usize;
+        for spec in specs {
+            if spec.qualified_name.trim().is_empty() {
+                continue;
+            }
+            self.register(Arc::new(BridgedMcpTool {
+                spec,
+                bridge: Arc::clone(&bridge),
+            }));
+            count += 1;
+        }
+        Ok(count)
     }
 
     #[must_use]
@@ -72,6 +128,3185 @@ impl ToolRouter {
     }
 }
 
-/// Registers CELLAN's built-in read, unified patch, alias, skill, and `run_python`
-/// tools into `router`.
-pub fn register_builtin_tools(_router: &ToolRouter, _skills: Arc<SkillRegistry>) {}
+struct BridgedMcpTool {
+    spec: McpToolSpec,
+    bridge: Arc<dyn McpToolBridge>,
+}
+
+impl ToolRuntime for BridgedMcpTool {
+    fn name(&self) -> &str {
+        &self.spec.qualified_name
+    }
+
+    fn source(&self) -> ToolSource {
+        ToolSource::Mcp {
+            server: self.spec.server_name.clone(),
+        }
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        let parameters = if self.spec.input_schema.is_object() {
+            self.spec.input_schema.clone()
+        } else {
+            json!({ "type": "object", "properties": {} })
+        };
+        ToolDefinition {
+            name: self.spec.qualified_name.clone(),
+            description: self.spec.description.clone(),
+            parameters,
+            strict: false,
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.spec.read_only_hint && !self.spec.destructive_hint
+    }
+
+    fn assess_approval(
+        &self,
+        _invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ApprovalRequirement, String> {
+        if self.is_read_only() || ctx.approval_policy == ApprovalPolicy::Never {
+            return Ok(ApprovalRequirement::Approved);
+        }
+        Ok(ApprovalRequirement::NeedsApproval {
+            risk: RiskLevel::DestructiveOrExternal,
+            summary: format!(
+                "调用外部 MCP 工具 {}/{}",
+                self.spec.server_name, self.spec.tool_name
+            ),
+            detail: (!self.spec.description.trim().is_empty())
+                .then(|| self.spec.description.clone()),
+            suggested_rule: Some(ApprovalRule::ToolName {
+                tool: self.spec.qualified_name.clone(),
+            }),
+            preview: None,
+            captured_revision: None,
+        })
+    }
+
+    fn execute(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ToolExecutionResult, String> {
+        let call_res = self.bridge.call_tool(
+            &self.spec.server_name,
+            &self.spec.tool_name,
+            invocation.arguments.clone(),
+            ctx.cancel,
+        )?;
+        Ok(ToolExecutionResult {
+            ok: !call_res.is_error,
+            output: call_res.content,
+            summary: if call_res.text_summary.trim().is_empty() {
+                format!("MCP {} 执行完成", self.spec.qualified_name)
+            } else {
+                call_res.text_summary
+            },
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+            mutated_workbook: false,
+            warnings: Vec::new(),
+        })
+    }
+}
+
+/// Registers CELLAN's built-in read, skill, unified patch, compatibility
+/// adapter, and `run_python` tools into `router`.
+pub fn register_builtin_tools(router: &ToolRouter, skills: Arc<SkillRegistry>) {
+    // 1. Read-only parallel-safe workbook query tools (7)
+    for kind in [
+        ReadOnlyToolKind::InspectWorkbook,
+        ReadOnlyToolKind::InspectSheet,
+        ReadOnlyToolKind::SearchCells,
+        ReadOnlyToolKind::ProfileColumns,
+        ReadOnlyToolKind::EvalPreview,
+        ReadOnlyToolKind::InspectComments,
+        ReadOnlyToolKind::VerifyWorkbookResult,
+    ] {
+        router.register(Arc::new(ReadOnlyWorkbookTool { kind }));
+    }
+
+    // 2. Read-only progressive-disclosure skill tools (2)
+    router.register(Arc::new(ListSkillsTool {
+        skills: Arc::clone(&skills),
+    }));
+    router.register(Arc::new(LoadSkillTool { skills }));
+
+    // 3. Unified apply_workbook_patch + 12 thin compatibility adapters (13)
+    for kind in [
+        PatchToolKind::ApplyWorkbookPatch,
+        PatchToolKind::SetCells,
+        PatchToolKind::FillFormulaRange,
+        PatchToolKind::StyleRange,
+        PatchToolKind::ManageSheet,
+        PatchToolKind::DataOperation,
+        PatchToolKind::ManageComments,
+        PatchToolKind::ManageChart,
+        PatchToolKind::ManagePivot,
+        PatchToolKind::SetFilter,
+        PatchToolKind::SetConditionalFormat,
+        PatchToolKind::SetValidation,
+        PatchToolKind::EditStructure,
+    ] {
+        router.register(Arc::new(PatchTool { kind }));
+    }
+
+    // 4. Sandboxed Python execution tool (1)
+    router.register(Arc::new(RunPythonTool));
+}
+
+// ============================================================================
+// Read-Only Workbook Tools
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadOnlyToolKind {
+    InspectWorkbook,
+    InspectSheet,
+    SearchCells,
+    ProfileColumns,
+    EvalPreview,
+    InspectComments,
+    VerifyWorkbookResult,
+}
+
+struct ReadOnlyWorkbookTool {
+    kind: ReadOnlyToolKind,
+}
+
+impl ReadOnlyWorkbookTool {
+    fn build_query(&self, args: &JsonValue) -> Result<ReadQuery, String> {
+        let obj = expect_object_or_null(args)?;
+        match self.kind {
+            ReadOnlyToolKind::InspectWorkbook => Ok(ReadQuery::InspectWorkbook),
+            ReadOnlyToolKind::InspectSheet => Ok(ReadQuery::InspectSheet {
+                sheet: opt_non_empty_str(obj, "sheet")?,
+                range: opt_non_empty_str(obj, "range")?,
+            }),
+            ReadOnlyToolKind::SearchCells => Ok(ReadQuery::SearchCells {
+                query: req_non_empty_str(obj, "query")?,
+                sheet: opt_non_empty_str(obj, "sheet")?,
+            }),
+            ReadOnlyToolKind::ProfileColumns => {
+                let range = req_non_empty_str(obj, "range")?;
+                let mode = opt_non_empty_str(obj, "mode")?;
+                let exact = match mode.as_deref() {
+                    None | Some("sample") => false,
+                    Some("exact") => true,
+                    Some(other) => {
+                        return Err(format!("mode 仅支持 sample 或 exact，收到：{other}"));
+                    }
+                };
+                let header = opt_bool(obj, "header")?.unwrap_or(true);
+                Ok(ReadQuery::ProfileColumns {
+                    sheet: opt_non_empty_str(obj, "sheet")?,
+                    range,
+                    exact,
+                    header,
+                })
+            }
+            ReadOnlyToolKind::EvalPreview => Ok(ReadQuery::EvalPreview {
+                formula: req_non_empty_str(obj, "formula")?,
+                sheet: opt_non_empty_str(obj, "sheet")?,
+            }),
+            ReadOnlyToolKind::InspectComments => {
+                let status = opt_non_empty_str(obj, "status")?;
+                if let Some(ref s) = status
+                    && !matches!(
+                        s.as_str(),
+                        "all" | "open" | "resolved" | "threaded" | "legacy"
+                    )
+                {
+                    return Err(format!("无效批注状态 status：{s}"));
+                }
+                let limit = opt_usize(obj, "limit")?;
+                if limit == Some(0) {
+                    return Err("limit 必须大于 0".to_owned());
+                }
+                Ok(ReadQuery::InspectComments {
+                    sheet: opt_non_empty_str(obj, "sheet")?,
+                    status,
+                    author: opt_non_empty_str(obj, "author")?,
+                    query: opt_non_empty_str(obj, "query")?,
+                    limit,
+                })
+            }
+            ReadOnlyToolKind::VerifyWorkbookResult => {
+                let _range = req_non_empty_str(obj, "range")?;
+                if obj
+                    .get("expected_amount")
+                    .is_some_and(|v| !v.is_null())
+                    && obj.get("amount_col").is_none_or(JsonValue::is_null)
+                {
+                    return Err("指定 expected_amount 时必须同时提供 amount_col".to_owned());
+                }
+                for key in [
+                    "expected_rows",
+                    "expected_data_cells",
+                    "expected_image_rows",
+                ] {
+                    if let Some(val) = obj.get(key)
+                        && !val.is_null()
+                        && val.as_u64().is_none()
+                    {
+                        return Err(format!("{key} 必须是非负整数"));
+                    }
+                }
+                Ok(ReadQuery::VerifyWorkbookResult { args: args.clone() })
+            }
+        }
+    }
+}
+
+impl ToolRuntime for ReadOnlyWorkbookTool {
+    fn name(&self) -> &str {
+        match self.kind {
+            ReadOnlyToolKind::InspectWorkbook => "inspect_workbook",
+            ReadOnlyToolKind::InspectSheet => "inspect_sheet",
+            ReadOnlyToolKind::SearchCells => "search_cells",
+            ReadOnlyToolKind::ProfileColumns => "profile_columns",
+            ReadOnlyToolKind::EvalPreview => "eval_preview",
+            ReadOnlyToolKind::InspectComments => "inspect_comments",
+            ReadOnlyToolKind::VerifyWorkbookResult => "verify_workbook_result",
+        }
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        let str_schema = json!({"type": "string"});
+        let bool_schema = json!({"type": "boolean"});
+        match self.kind {
+            ReadOnlyToolKind::InspectWorkbook => ToolDefinition {
+                name: self.name().to_owned(),
+                description: "只读获取工作簿全部工作表列表、当前选区和基础样本预览。".to_owned(),
+                parameters: json!({"type": "object", "properties": {}, "required": []}),
+                strict: false,
+            },
+            ReadOnlyToolKind::InspectSheet => ToolDefinition {
+                name: self.name().to_owned(),
+                description: "只读检查指定工作表或 A1 区域的单元格值、公式与数字格式。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"sheet": str_schema, "range": str_schema},
+                    "required": []
+                }),
+                strict: false,
+            },
+            ReadOnlyToolKind::SearchCells => ToolDefinition {
+                name: self.name().to_owned(),
+                description: "只读检索匹配文本、错误值或公式片段的单元格位置。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"query": str_schema, "sheet": str_schema},
+                    "required": ["query"]
+                }),
+                strict: false,
+            },
+            ReadOnlyToolKind::ProfileColumns => ToolDefinition {
+                name: self.name().to_owned(),
+                description: "只读按列统计类型、空值、合计、均值与极值（最多 64 列）。sample 抽样前 4000 行，exact 全量扫描；财务对账请用 exact。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "mode": {"type": "string", "enum": ["sample", "exact"]},
+                        "header": bool_schema
+                    },
+                    "required": ["range"]
+                }),
+                strict: false,
+            },
+            ReadOnlyToolKind::EvalPreview => ToolDefinition {
+                name: self.name().to_owned(),
+                description: "无副作用试算单个 Excel 公式并返回计算结果。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"formula": str_schema, "sheet": str_schema},
+                    "required": ["formula"]
+                }),
+                strict: false,
+            },
+            ReadOnlyToolKind::InspectComments => ToolDefinition {
+                name: self.name().to_owned(),
+                description: "只读查询传统批注与线程会话，可按状态、作者或关键词筛选。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "status": {"type": "string", "enum": ["all", "open", "resolved", "threaded", "legacy"]},
+                        "author": str_schema,
+                        "query": str_schema,
+                        "limit": {"type": "integer", "minimum": 1}
+                    },
+                    "required": []
+                }),
+                strict: false,
+            },
+            ReadOnlyToolKind::VerifyWorkbookResult => ToolDefinition {
+                name: self.name().to_owned(),
+                description: "只读核对已写入区域的行数、图片行数或金额（按分核对），返回 actual、matched 与差异样本。expected_amount 须配 amount_col。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "header": bool_schema,
+                        "image_col": {"type": ["integer", "string"]},
+                        "amount_col": {"type": ["integer", "string"]},
+                        "expected_rows": {"type": "integer", "minimum": 0},
+                        "expected_data_cells": {"type": "integer", "minimum": 0},
+                        "expected_image_rows": {"type": "integer", "minimum": 0},
+                        "expected_amount": {"type": ["number", "string"]}
+                    },
+                    "required": ["range"]
+                }),
+                strict: false,
+            },
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn validate_arguments(&self, args: &JsonValue) -> Result<(), String> {
+        self.build_query(args).map(|_| ())
+    }
+
+    fn assess_approval(
+        &self,
+        _invocation: &ToolInvocation,
+        _ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ApprovalRequirement, String> {
+        Ok(ApprovalRequirement::Approved)
+    }
+
+    fn execute(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ToolExecutionResult, String> {
+        let query = self.build_query(&invocation.arguments)?;
+        let output = ctx.host.execute_read(query, ctx.cancel)?;
+        let ok = output
+            .get("ok")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let summary = if ok {
+            format!("已完成只读查询 {}", self.name())
+        } else {
+            format!("只读查询 {} 返回异常", self.name())
+        };
+        Ok(ToolExecutionResult {
+            ok,
+            output,
+            summary,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+            mutated_workbook: false,
+            warnings: Vec::new(),
+        })
+    }
+}
+
+// ============================================================================
+// Progressive-Disclosure Skill Tools (`list_skills`, `load_skill`)
+// ============================================================================
+
+struct ListSkillsTool {
+    skills: Arc<SkillRegistry>,
+}
+
+impl ToolRuntime for ListSkillsTool {
+    fn name(&self) -> &str {
+        "list_skills"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "list_skills".to_owned(),
+            description: "列出所有可用的领域操作手册（名称与触发说明），用于按需加载专业规则。".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+            strict: false,
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn assess_approval(
+        &self,
+        _invocation: &ToolInvocation,
+        _ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ApprovalRequirement, String> {
+        Ok(ApprovalRequirement::Approved)
+    }
+
+    fn execute(
+        &self,
+        _invocation: &ToolInvocation,
+        _ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ToolExecutionResult, String> {
+        let catalog = self.skills.catalog();
+        let count = catalog.len();
+        Ok(ToolExecutionResult::success(
+            format!("已列出 {count} 项可用领域技能"),
+            json!({
+                "ok": true,
+                "count": count,
+                "skills": catalog,
+            }),
+        ))
+    }
+}
+
+struct LoadSkillTool {
+    skills: Arc<SkillRegistry>,
+}
+
+impl LoadSkillTool {
+    fn extract_skill_id(args: &JsonValue) -> Result<String, String> {
+        let obj = expect_object(args)?;
+        for key in ["skill_id", "id", "name"] {
+            if let Some(val) = opt_non_empty_str(obj, key)? {
+                return Ok(val);
+            }
+        }
+        Err("缺少必填参数 skill_id".to_owned())
+    }
+}
+
+impl ToolRuntime for LoadSkillTool {
+    fn name(&self) -> &str {
+        "load_skill"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "load_skill".to_owned(),
+            description: "按 skill_id 加载指定领域技能的完整操作手册与核验清单（渐进式披露）。".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "skill_id": {
+                        "type": "string",
+                        "description": "要加载的技能 ID，例如 ledger_reconcile、table_combine、image_batch_insert、sheet_split_export、data_clean_dedup、formula_audit"
+                    }
+                },
+                "required": ["skill_id"]
+            }),
+            strict: false,
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn validate_arguments(&self, args: &JsonValue) -> Result<(), String> {
+        Self::extract_skill_id(args).map(|_| ())
+    }
+
+    fn assess_approval(
+        &self,
+        _invocation: &ToolInvocation,
+        _ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ApprovalRequirement, String> {
+        Ok(ApprovalRequirement::Approved)
+    }
+
+    fn execute(
+        &self,
+        invocation: &ToolInvocation,
+        _ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ToolExecutionResult, String> {
+        let requested = Self::extract_skill_id(&invocation.arguments)?;
+        let Some(doc) = self.skills.get(&requested) else {
+            let available: Vec<&str> = self
+                .skills
+                .catalog()
+                .into_iter()
+                .map(|m| m.id.as_str())
+                .collect();
+            return Ok(ToolExecutionResult {
+                ok: false,
+                output: json!({
+                    "ok": false,
+                    "error_code": "skill_not_found",
+                    "error": format!("未找到技能 `{requested}`"),
+                    "available_skills": available,
+                }),
+                summary: format!("未找到技能 {requested}"),
+                undo_ids: Vec::new(),
+                exported_files: Vec::new(),
+                mutated_workbook: false,
+                warnings: Vec::new(),
+            });
+        };
+
+        Ok(ToolExecutionResult::success(
+            format!("已加载技能 {}", doc.meta.id),
+            json!({
+                "ok": true,
+                "skill": {
+                    "id": doc.meta.id,
+                    "name": doc.meta.name,
+                    "description": doc.meta.description,
+                    "recommended_tools": doc.meta.recommended_tools,
+                    "instructions": doc.instructions,
+                }
+            }),
+        ))
+    }
+}
+
+// ============================================================================
+// Unified `apply_workbook_patch` + 12 Thin Compatibility Adapters
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatchToolKind {
+    ApplyWorkbookPatch,
+    SetCells,
+    FillFormulaRange,
+    StyleRange,
+    ManageSheet,
+    DataOperation,
+    ManageComments,
+    ManageChart,
+    ManagePivot,
+    SetFilter,
+    SetConditionalFormat,
+    SetValidation,
+    EditStructure,
+}
+
+struct PatchTool {
+    kind: PatchToolKind,
+}
+
+impl PatchTool {
+    fn compile_patch(&self, args: &JsonValue) -> Result<WorkbookPatch, String> {
+        match self.kind {
+            PatchToolKind::ApplyWorkbookPatch => parse_workbook_patch(args),
+            PatchToolKind::SetCells => {
+                let obj = expect_object(args)?;
+                let op = parse_set_cells_op(obj)?;
+                let count = match &op {
+                    PatchOp::SetCells { edits, .. } => edits.len(),
+                    _ => 0,
+                };
+                Ok(WorkbookPatch::single(
+                    format!("批量写入 {count} 个单元格"),
+                    op,
+                ))
+            }
+            PatchToolKind::FillFormulaRange => {
+                let obj = expect_object(args)?;
+                let op = parse_fill_formula_op(obj)?;
+                let range = req_non_empty_str(obj, "range")?;
+                Ok(WorkbookPatch::single(format!("在 {range} 填充公式"), op))
+            }
+            PatchToolKind::StyleRange => {
+                let obj = expect_object(args)?;
+                let op = parse_style_range_op(obj)?;
+                let range = req_non_empty_str(obj, "range")?;
+                Ok(WorkbookPatch::single(format!("设置区域 {range} 样式"), op))
+            }
+            PatchToolKind::ManageSheet => {
+                let obj = expect_object(args)?;
+                let op = parse_manage_sheet_op(obj)?;
+                let name = req_non_empty_str(obj, "name")?;
+                Ok(WorkbookPatch::single(format!("工作表操作：{name}"), op))
+            }
+            PatchToolKind::DataOperation => {
+                let obj = expect_object(args)?;
+                let op = parse_data_operation_op(obj)?;
+                let range = req_non_empty_str(obj, "range")?;
+                Ok(WorkbookPatch::single(format!("数据操作：{range}"), op))
+            }
+            PatchToolKind::ManageComments => {
+                let obj = expect_object(args)?;
+                let op = parse_comments_op(obj)?;
+                let count = match &op {
+                    PatchOp::Comments { ops, .. } => ops.len(),
+                    _ => 0,
+                };
+                Ok(WorkbookPatch::single(format!("处理 {count} 条批注"), op))
+            }
+            PatchToolKind::ManageChart => {
+                let obj = expect_object(args)?;
+                let op = parse_chart_op(obj)?;
+                let range = req_non_empty_str(obj, "range")?;
+                Ok(WorkbookPatch::single(format!("图表操作：{range}"), op))
+            }
+            PatchToolKind::ManagePivot => {
+                let obj = expect_object(args)?;
+                let op = parse_pivot_op(obj)?;
+                let range = req_non_empty_str(obj, "range")?;
+                Ok(WorkbookPatch::single(format!("透视表操作：{range}"), op))
+            }
+            PatchToolKind::SetFilter => {
+                let obj = expect_object(args)?;
+                let op = parse_filter_op(obj)?;
+                let range = req_non_empty_str(obj, "range")?;
+                Ok(WorkbookPatch::single(format!("筛选操作：{range}"), op))
+            }
+            PatchToolKind::SetConditionalFormat => {
+                let obj = expect_object(args)?;
+                let op = parse_cf_op(obj)?;
+                let range = req_non_empty_str(obj, "range")?;
+                Ok(WorkbookPatch::single(format!("条件格式操作：{range}"), op))
+            }
+            PatchToolKind::SetValidation => {
+                let obj = expect_object(args)?;
+                let op = parse_validation_op(obj)?;
+                let range = req_non_empty_str(obj, "range")?;
+                Ok(WorkbookPatch::single(format!("数据验证操作：{range}"), op))
+            }
+            PatchToolKind::EditStructure => {
+                let obj = expect_object(args)?;
+                let op = parse_structure_op(obj)?;
+                let range = req_non_empty_str(obj, "range")?;
+                Ok(WorkbookPatch::single(format!("结构变更：{range}"), op))
+            }
+        }
+    }
+}
+
+impl ToolRuntime for PatchTool {
+    fn name(&self) -> &str {
+        match self.kind {
+            PatchToolKind::ApplyWorkbookPatch => "apply_workbook_patch",
+            PatchToolKind::SetCells => "set_cells",
+            PatchToolKind::FillFormulaRange => "fill_formula_range",
+            PatchToolKind::StyleRange => "style_range",
+            PatchToolKind::ManageSheet => "manage_sheet",
+            PatchToolKind::DataOperation => "data_operation",
+            PatchToolKind::ManageComments => "manage_comments",
+            PatchToolKind::ManageChart => "manage_chart",
+            PatchToolKind::ManagePivot => "manage_pivot",
+            PatchToolKind::SetFilter => "set_filter",
+            PatchToolKind::SetConditionalFormat => "set_conditional_format",
+            PatchToolKind::SetValidation => "set_validation",
+            PatchToolKind::EditStructure => "edit_structure",
+        }
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        let str_schema = json!({"type": "string"});
+        let bool_schema = json!({"type": "boolean"});
+        match self.kind {
+            PatchToolKind::ApplyWorkbookPatch => ToolDefinition {
+                name: "apply_workbook_patch".to_owned(),
+                description: "以声明式原子补丁（WorkbookPatch）一次性提交多个工作簿修改：批量单元格/公式写入、区域样式、工作表管理、行高列宽、批注、插删行列、筛选、条件格式、数据验证、图表、透视表与插图。全部共享统一差异预览、权限预检与单步撤销。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "summary": {"type": "string", "description": "简明中文变更说明"},
+                        "allow_private_parts_consent": {"type": "boolean"},
+                        "ops": {
+                            "type": "array",
+                            "minItems": 1,
+                            "description": "按顺序执行的原子补丁操作列表，每项必须包含 op 字段（set_cells | fill_formula_range | style_range | manage_sheet | data_operation | comments | structure | filter | conditional_format | validation | chart | pivot | layout | insert_images）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "op": {
+                                        "type": "string",
+                                        "enum": [
+                                            "set_cells", "fill_formula_range", "style_range",
+                                            "manage_sheet", "data_operation", "comments",
+                                            "structure", "filter", "conditional_format",
+                                            "validation", "chart", "pivot", "layout", "insert_images"
+                                        ]
+                                    }
+                                },
+                                "required": ["op"]
+                            }
+                        }
+                    },
+                    "required": ["ops"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::SetCells => ToolDefinition {
+                name: "set_cells".to_owned(),
+                description: "批量写入单元格值、公式、数字格式或样式（兼容入口，底层编译为 WorkbookPatch）。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "cell": str_schema,
+                                    "value": {"description": "数字写入数值，布尔写入逻辑值，字符串按纯文本原样写入，null 清空"},
+                                    "formula": str_schema,
+                                    "format": str_schema,
+                                    "fill_hex": str_schema,
+                                    "font_hex": str_schema,
+                                    "bold": bool_schema,
+                                    "italic": bool_schema,
+                                    "halign": {"type": "string", "enum": ["general", "left", "center", "right", "justify"]},
+                                    "borders": {"type": "string", "enum": ["all", "outer", "none"]}
+                                },
+                                "required": ["cell"]
+                            }
+                        }
+                    },
+                    "required": ["edits"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::FillFormulaRange => ToolDefinition {
+                name: "fill_formula_range".to_owned(),
+                description: "按相对引用批量填充公式区域（兼容入口，底层编译为 WorkbookPatch）。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "top_left_formula": str_schema,
+                        "format": str_schema
+                    },
+                    "required": ["range", "top_left_formula"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::StyleRange => ToolDefinition {
+                name: "style_range".to_owned(),
+                description: "批量设置单元格区域字体、填充、对齐、边框与数字格式。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "bold": bool_schema,
+                        "italic": bool_schema,
+                        "fill_hex": str_schema,
+                        "font_hex": str_schema,
+                        "format": str_schema,
+                        "halign": {"type": "string", "enum": ["general", "left", "center", "right", "justify"]},
+                        "borders": {"type": "string", "enum": ["all", "outer", "none"]}
+                    },
+                    "required": ["range"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::ManageSheet => ToolDefinition {
+                name: "manage_sheet".to_owned(),
+                description: "新建、切换或重命名工作表。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "op": {"type": "string", "enum": ["create", "switch", "rename"]},
+                        "name": str_schema,
+                        "new_name": str_schema
+                    },
+                    "required": ["op", "name"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::DataOperation => ToolDefinition {
+                name: "data_operation".to_owned(),
+                description: "在指定区域执行排序、标记重复、去重、合并同类或清空内容。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "key_column": str_schema,
+                        "op": {
+                            "type": "string",
+                            "enum": ["sort_asc", "sort_desc", "highlight_duplicates", "deduplicate", "merge_same", "clear_contents"]
+                        }
+                    },
+                    "required": ["op", "range"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::ManageComments => ToolDefinition {
+                name: "manage_comments".to_owned(),
+                description: "批量新建、修改、回复、标记已解决/重新打开或删除批注与线程会话。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "ops": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "action": {"type": "string", "enum": ["set", "reply", "resolve", "reopen", "delete"]},
+                                    "cell": str_schema,
+                                    "text": str_schema,
+                                    "author": str_schema,
+                                    "threaded": bool_schema
+                                },
+                                "required": ["action", "cell"]
+                            }
+                        }
+                    },
+                    "required": ["ops"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::ManageChart => ToolDefinition {
+                name: "manage_chart".to_owned(),
+                description: "创建、更新或删除工作表图表。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "operation": {"type": "string", "enum": ["create", "update", "delete"]},
+                        "kind": {"type": "string", "enum": ["column", "bar", "line", "area", "pie", "scatter"]},
+                        "title": str_schema,
+                        "target": str_schema
+                    },
+                    "required": ["sheet", "range", "operation"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::ManagePivot => ToolDefinition {
+                name: "manage_pivot".to_owned(),
+                description: "创建、刷新或删除可刷新透视表。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "operation": {"type": "string", "enum": ["create", "refresh", "delete"]},
+                        "group_column": {"type": "integer", "minimum": 1},
+                        "value_column": {"type": "integer", "minimum": 1},
+                        "aggregation": {
+                            "type": "string",
+                            "enum": ["sum", "count", "average", "min", "max", "product", "count_numbers", "stddev", "stddevp", "var", "varp"]
+                        },
+                        "destination": str_schema
+                    },
+                    "required": ["sheet", "range", "operation"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::SetFilter => ToolDefinition {
+                name: "set_filter".to_owned(),
+                description: "按绝对列字母设置或移除工作表自动筛选。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "operation": {"type": "string", "enum": ["values", "compare", "clear_column", "remove"]},
+                        "column": str_schema,
+                        "values": {"type": "array", "items": str_schema},
+                        "operator": {
+                            "type": "string",
+                            "enum": ["equal", "not_equal", "greater", "greater_equal", "less", "less_equal", "contains", "begins", "ends", "between"]
+                        },
+                        "value": str_schema,
+                        "second": str_schema
+                    },
+                    "required": ["sheet", "range", "operation"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::SetConditionalFormat => ToolDefinition {
+                name: "set_conditional_format".to_owned(),
+                description: "在指定区域添加色阶、数据条或清除条件格式（颜色为 #RRGGBB）。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "operation": {"type": "string", "enum": ["color_scale", "data_bar", "clear"]},
+                        "low_color": str_schema,
+                        "mid_color": str_schema,
+                        "high_color": str_schema
+                    },
+                    "required": ["sheet", "range", "operation"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::SetValidation => ToolDefinition {
+                name: "set_validation".to_owned(),
+                description: "设置或清除区域的数据验证规则。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "kind": {"type": "string", "enum": ["list", "whole", "decimal", "date", "time", "textLength", "custom", "clear"]},
+                        "operator": {"type": "string", "enum": ["between", "notBetween", "equal", "notEqual", "greaterThan", "lessThan", "greaterThanOrEqual", "lessThanOrEqual"]},
+                        "formula1": str_schema,
+                        "formula2": str_schema,
+                        "items": {"type": "array", "items": str_schema},
+                        "allow_blank": bool_schema,
+                        "multi_select": bool_schema
+                    },
+                    "required": ["sheet", "range", "kind"]
+                }),
+                strict: false,
+            },
+            PatchToolKind::EditStructure => ToolDefinition {
+                name: "edit_structure".to_owned(),
+                description: "插入或删除整行/整列，并自动调整关联公式与引用。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "operation": {"type": "string", "enum": ["insert_rows", "delete_rows", "insert_columns", "delete_columns"]}
+                    },
+                    "required": ["sheet", "range", "operation"]
+                }),
+                strict: false,
+            },
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn validate_arguments(&self, args: &JsonValue) -> Result<(), String> {
+        self.compile_patch(args).map(|_| ())
+    }
+
+    fn assess_approval(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ApprovalRequirement, String> {
+        let patch = self.compile_patch(&invocation.arguments)?;
+        assess_workbook_patch(&patch, self.name(), ctx)
+    }
+
+    fn execute(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ToolExecutionResult, String> {
+        let patch = self.compile_patch(&invocation.arguments)?;
+        commit_workbook_patch(patch, ctx)
+    }
+}
+
+/// Shared approval assessment for `apply_workbook_patch` and all 12 compat adapters.
+fn assess_workbook_patch(
+    patch: &WorkbookPatch,
+    tool_name: &str,
+    ctx: &ToolExecutionContext<'_>,
+) -> Result<ApprovalRequirement, String> {
+    if patch.is_empty() {
+        return Err("补丁操作列表 ops 不能为空".to_owned());
+    }
+    let preview: PatchPreview = ctx.host.preview_patch(patch, ctx.cancel)?;
+    let mut risk = patch.max_risk_hint().max(preview.risk);
+    if preview.overwritten_non_blank_cells >= BULK_OVERWRITE_CONFIRM_THRESHOLD
+        && risk < RiskLevel::BulkOrStructural
+    {
+        risk = RiskLevel::BulkOrStructural;
+    }
+
+    let is_pure_cell_or_formula_write = patch
+        .ops
+        .iter()
+        .all(|op| matches!(op, PatchOp::SetCells { .. } | PatchOp::FillFormulaRange { .. }));
+
+    let needs_prompt = match ctx.approval_policy {
+        ApprovalPolicy::Never => false,
+        ApprovalPolicy::OnRequest => {
+            risk >= RiskLevel::BulkOrStructural
+                || preview.overwritten_non_blank_cells >= BULK_OVERWRITE_CONFIRM_THRESHOLD
+                || preview.requires_private_parts_consent
+        }
+        ApprovalPolicy::AskEveryMutation => {
+            if !ctx.confirm_blank_writes
+                && is_pure_cell_or_formula_write
+                && risk == RiskLevel::ReversibleWrite
+                && preview.overwritten_non_blank_cells == 0
+                && !preview.requires_private_parts_consent
+            {
+                false
+            } else {
+                true
+            }
+        }
+    };
+
+    if !needs_prompt {
+        return Ok(ApprovalRequirement::Approved);
+    }
+
+    let mut detail_parts = Vec::new();
+    if preview.overwritten_non_blank_cells > 0 {
+        detail_parts.push(format!(
+            "将覆盖 {} 个非空单元格",
+            preview.overwritten_non_blank_cells
+        ));
+    }
+    if preview.requires_private_parts_consent {
+        detail_parts.push("涉及工作簿原生 Office 扩展部件修改".to_owned());
+    }
+    for note in &preview.notes {
+        if !note.trim().is_empty() {
+            detail_parts.push(note.trim().to_owned());
+        }
+    }
+    let detail = (!detail_parts.is_empty()).then(|| detail_parts.join("；"));
+
+    let categories: BTreeSet<&'static str> = patch.ops.iter().map(PatchOp::category_name).collect();
+    let suggested_rule = if categories.len() == 1 && risk < RiskLevel::DestructiveOrExternal {
+        categories
+            .into_iter()
+            .next()
+            .map(|cat| ApprovalRule::PatchCategory {
+                category: cat.to_owned(),
+            })
+    } else {
+        Some(ApprovalRule::ToolName {
+            tool: tool_name.to_owned(),
+        })
+    };
+
+    let summary = if preview.summary.trim().is_empty() {
+        patch.summary.clone()
+    } else {
+        preview.summary.clone()
+    };
+    let captured_revision = Some(preview.captured_revision);
+
+    Ok(ApprovalRequirement::NeedsApproval {
+        risk,
+        summary,
+        detail,
+        suggested_rule,
+        preview: Some(preview),
+        captured_revision,
+    })
+}
+
+/// Shared atomic commit + collaboration receipt handling for all patch tools.
+fn commit_workbook_patch(
+    patch: WorkbookPatch,
+    ctx: &ToolExecutionContext<'_>,
+) -> Result<ToolExecutionResult, String> {
+    let initial_receipt = ctx.host.commit_patch(patch, ctx.cancel)?;
+    let receipt = settle_room_receipt(initial_receipt, ctx)?;
+    match receipt {
+        Ok(receipt) => Ok(receipt_to_tool_result(receipt)),
+        Err(reason) => Ok(ToolExecutionResult::failure(
+            format!("协作房间拒绝了本次修改：{reason}"),
+            "collab_rejected",
+            reason,
+        )),
+    }
+}
+
+fn settle_room_receipt(
+    receipt: PatchCommitReceipt,
+    ctx: &ToolExecutionContext<'_>,
+) -> Result<Result<PatchCommitReceipt, String>, String> {
+    match receipt.collab {
+        CollabDeliveryStatus::PendingRoomEcho { room_tx_id, kind } => {
+            let settled = ctx.host.await_room_receipt(room_tx_id, kind, ctx.cancel)?;
+            match settled.collab {
+                CollabDeliveryStatus::RejectedByRoom { reason } => Ok(Err(reason)),
+                _ => Ok(Ok(settled)),
+            }
+        }
+        CollabDeliveryStatus::RejectedByRoom { reason } => Ok(Err(reason)),
+        CollabDeliveryStatus::LocalCommitted | CollabDeliveryStatus::ConfirmedByHost { .. } => {
+            Ok(Ok(receipt))
+        }
+    }
+}
+
+fn receipt_to_tool_result(receipt: PatchCommitReceipt) -> ToolExecutionResult {
+    let output = json!({
+        "ok": true,
+        "summary": receipt.summary,
+        "mutated_workbook": receipt.mutated_workbook,
+        "active_sheet": receipt.active_sheet,
+        "revision_after": receipt.revision_after,
+        "stats": receipt.stats,
+        "collab": receipt.collab,
+        "undo_ids": receipt.undo_ids,
+        "details": receipt.details,
+    });
+    ToolExecutionResult {
+        ok: true,
+        output,
+        summary: receipt.summary,
+        undo_ids: receipt.undo_ids,
+        exported_files: Vec::new(),
+        mutated_workbook: receipt.mutated_workbook,
+        warnings: Vec::new(),
+    }
+}
+
+// ============================================================================
+// Sandboxed `run_python` Tool (Concise Schema + Declarative Slice)
+// ============================================================================
+
+struct RunPythonTool;
+
+impl RunPythonTool {
+    fn parse_request(
+        args: &JsonValue,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<CodeExecRequest, String> {
+        let obj = expect_object(args)?;
+        let code = req_non_empty_str(obj, "code")?;
+        let summary = req_non_empty_str(obj, "summary")?;
+
+        let backend = match opt_non_empty_str(obj, "backend")?.as_deref() {
+            None | Some("monty") => SandboxBackendKind::Monty,
+            Some("os_python") => SandboxBackendKind::OsPython,
+            Some(other) => {
+                return Err(format!(
+                    "backend 仅支持 monty 或 os_python，收到：{other}"
+                ));
+            }
+        };
+
+        let slice = match obj.get("slice") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => Some(parse_slice_spec(val)?),
+        };
+
+        let allow_workbook_writes = opt_bool(obj, "allow_workbook_writes")?.unwrap_or(true);
+        let explicit_export = opt_bool(obj, "allow_disk_exports")?;
+        let slice_is_export = slice
+            .as_ref()
+            .is_some_and(|s| s.mode == SliceMode::Export);
+        let allow_disk_exports = match (explicit_export, slice_is_export) {
+            (Some(false), true) => {
+                return Err(
+                    "slice.mode 为 export 时不能将 allow_disk_exports 设为 false".to_owned(),
+                );
+            }
+            (Some(flag), _) => flag,
+            (None, true) => true,
+            (None, false) => false,
+        };
+
+        let warm_session = opt_bool(obj, "warm_session")?.unwrap_or(true);
+        let timeout_ms = opt_u64(obj, "timeout_ms")?;
+        if timeout_ms == Some(0) {
+            return Err("timeout_ms 必须大于 0".to_owned());
+        }
+
+        // Only mount output_dir into the backend request when disk export is
+        // explicitly requested AND authorized on the session context.
+        let output_dir = if allow_disk_exports {
+            ctx.output_dir.map(Path::to_path_buf)
+        } else {
+            None
+        };
+
+        Ok(CodeExecRequest {
+            code,
+            summary,
+            backend,
+            mounts: ctx.mounts.to_vec(),
+            output_dir,
+            slice,
+            warm_session,
+            allow_workbook_writes,
+            allow_disk_exports,
+            timeout_ms,
+            max_memory_bytes: None,
+        })
+    }
+}
+
+impl ToolRuntime for RunPythonTool {
+    fn name(&self) -> &str {
+        "run_python"
+    }
+
+    fn source(&self) -> ToolSource {
+        ToolSource::PythonSandbox
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "run_python".to_owned(),
+            description: concat!(
+                "在隔离 Python 沙箱中执行数据处理、跨表核销、批量插图或新建导出脚本（热会话保留变量，工作簿写入通过暂存补丁原子提交并支持一键撤销）。",
+                "挂载文件位于只读 /files 或 /input，新建导出需将 allow_disk_exports 设为 true 并仅通过宿主 export_* / report 函数写入 /output。",
+                "复杂批量任务可传 slice 参数由后端自动分片并回报进度；专业财务对账、多表汇总、批量插图与分组拆分请先调用 load_skill 获取操作手册。"
+            )
+            .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Python 3 脚本源码"},
+                    "summary": {"type": "string", "description": "简明中文说明脚本读取来源、写入目标或导出文件"},
+                    "backend": {
+                        "type": "string",
+                        "enum": ["monty", "os_python"],
+                        "description": "执行引擎，默认 monty（内置零依赖沙箱）"
+                    },
+                    "allow_workbook_writes": {
+                        "type": "boolean",
+                        "description": "是否允许修改当前工作簿（纯只读分析建议设为 false）"
+                    },
+                    "allow_disk_exports": {
+                        "type": "boolean",
+                        "description": "是否允许向已授权 /output 目录新建导出文件（仅新建，不可覆盖）"
+                    },
+                    "warm_session": {
+                        "type": "boolean",
+                        "description": "是否复用热会话变量（默认 true）"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "可选单次执行超时（毫秒）"
+                    },
+                    "slice": {
+                        "type": "object",
+                        "description": "可选声明式分批参数，由后端自动注入 0-based batch_start / batch_end 并按批次提交与回报进度",
+                        "properties": {
+                            "total": {"type": "integer", "minimum": 1, "maximum": 1_000_000},
+                            "batch_size": {"type": "integer", "minimum": 1, "maximum": 10_000},
+                            "mode": {"type": "string", "enum": ["workbook", "export"]},
+                            "unit": {"type": "string"},
+                            "bytes_per_item": {"type": "integer", "minimum": 0}
+                        },
+                        "required": ["total", "batch_size"]
+                    }
+                },
+                "required": ["code", "summary"]
+            }),
+            strict: false,
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn validate_arguments(&self, args: &JsonValue) -> Result<(), String> {
+        let obj = expect_object(args)?;
+        let _ = req_non_empty_str(obj, "code")?;
+        let _ = req_non_empty_str(obj, "summary")?;
+        if let Some(backend) = opt_non_empty_str(obj, "backend")?
+            && !matches!(backend.as_str(), "monty" | "os_python")
+        {
+            return Err(format!("无效 backend：{backend}"));
+        }
+        let slice = match obj.get("slice") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => Some(parse_slice_spec(val)?),
+        };
+        let explicit_export = opt_bool(obj, "allow_disk_exports")?;
+        let _ = opt_bool(obj, "allow_workbook_writes")?;
+        let _ = opt_bool(obj, "warm_session")?;
+        if opt_u64(obj, "timeout_ms")? == Some(0) {
+            return Err("timeout_ms 必须大于 0".to_owned());
+        }
+        if explicit_export == Some(false)
+            && slice
+                .as_ref()
+                .is_some_and(|s| s.mode == SliceMode::Export)
+        {
+            return Err("slice.mode 为 export 时不能将 allow_disk_exports 设为 false".to_owned());
+        }
+        Ok(())
+    }
+
+    fn assess_approval(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ApprovalRequirement, String> {
+        let Some(backend) = ctx.code_backend else {
+            return Ok(ApprovalRequirement::Forbidden {
+                reason: "当前会话未配置 Python 沙箱执行后端".to_owned(),
+            });
+        };
+
+        let req = Self::parse_request(&invocation.arguments, ctx)?;
+
+        // Always run side-effect-free preflight before prompting the user.
+        backend.preflight(&req.code)?;
+
+        // Real structural export policy check (never fragile substring matching).
+        if req.allow_disk_exports && ctx.output_dir.is_none() {
+            return Ok(ApprovalRequirement::Forbidden {
+                reason: "脚本请求向 /output 导出文件，但当前会话尚未授权输出目录；请先请用户选择输出目录。"
+                    .to_owned(),
+            });
+        }
+
+        let risk = if req.backend == SandboxBackendKind::OsPython || req.allow_disk_exports {
+            RiskLevel::DestructiveOrExternal
+        } else if req.allow_workbook_writes {
+            RiskLevel::ReversibleWrite
+        } else {
+            RiskLevel::ReadOnly
+        };
+
+        let needs_prompt = match ctx.approval_policy {
+            ApprovalPolicy::Never => false,
+            ApprovalPolicy::OnRequest => risk >= RiskLevel::DestructiveOrExternal,
+            ApprovalPolicy::AskEveryMutation => true,
+        };
+
+        if !needs_prompt {
+            return Ok(ApprovalRequirement::Approved);
+        }
+
+        let suggested_rule = if req.allow_disk_exports {
+            ctx.output_dir.map(|dir| ApprovalRule::SandboxExportDir {
+                output_dir: dir.to_path_buf(),
+            })
+        } else if req.backend == SandboxBackendKind::OsPython {
+            Some(ApprovalRule::Custom {
+                key: "run_python:os_python".to_owned(),
+            })
+        } else if req.allow_workbook_writes {
+            Some(ApprovalRule::Custom {
+                key: "run_python:workbook".to_owned(),
+            })
+        } else {
+            Some(ApprovalRule::Custom {
+                key: "run_python:readonly".to_owned(),
+            })
+        };
+
+        let mut detail_parts = vec![format!(
+            "引擎：{}",
+            match req.backend {
+                SandboxBackendKind::Monty => "内置 Monty 沙箱",
+                SandboxBackendKind::OsPython => "本机隔离 Python（OS 沙箱）",
+            }
+        )];
+        if req.allow_disk_exports {
+            detail_parts.push("允许向 /output 仅新建导出文件".to_owned());
+        } else if req.allow_workbook_writes {
+            detail_parts.push("仅表内暂存写入（不写外盘，支持一键撤销）".to_owned());
+        } else {
+            detail_parts.push("只读分析（不修改工作簿，不写外盘）".to_owned());
+        }
+        if let Some(ref slice) = req.slice {
+            detail_parts.push(format!(
+                "分批调度：共 {} 项，每批 {} 项",
+                slice.total, slice.batch_size
+            ));
+        }
+
+        let captured_revision = if req.allow_workbook_writes {
+            ctx.host.current_revision().ok()
+        } else {
+            None
+        };
+
+        Ok(ApprovalRequirement::NeedsApproval {
+            risk,
+            summary: req.summary,
+            detail: Some(detail_parts.join("；")),
+            suggested_rule,
+            preview: None,
+            captured_revision,
+        })
+    }
+
+    fn execute(
+        &self,
+        invocation: &ToolInvocation,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<ToolExecutionResult, String> {
+        let Some(backend) = ctx.code_backend else {
+            return Ok(ToolExecutionResult::failure(
+                "Python 沙箱不可用",
+                "backend_unavailable",
+                "当前会话未配置 Python 沙箱执行后端",
+            ));
+        };
+
+        let req = Self::parse_request(&invocation.arguments, ctx)?;
+        if req.allow_disk_exports && ctx.output_dir.is_none() {
+            return Ok(ToolExecutionResult::failure(
+                "未授权 /output 导出目录",
+                "export_dir_unauthorized",
+                "脚本请求向 /output 导出文件，但当前会话未授权输出目录",
+            ));
+        }
+
+        let expected_rev = ctx.host.current_revision().ok();
+        let summary_label = req.summary.clone();
+        let mut progress_cb = |ev| {
+            if let Some(sink) = ctx.progress_sink {
+                sink(ev);
+            }
+        };
+
+        let outcome = backend.execute(req, ctx.host, ctx.cancel, &mut progress_cb)?;
+
+        let mut undo_ids = Vec::new();
+        let mut mutated_workbook = false;
+        let mut commit_json = JsonValue::Null;
+
+        if outcome.ok
+            && let Some(staged_patch) = outcome.staged_patch
+        {
+            let initial_receipt =
+                ctx.host
+                    .commit_staged_sandbox_patch(staged_patch, expected_rev, ctx.cancel)?;
+            match settle_room_receipt(initial_receipt, ctx)? {
+                Ok(receipt) => {
+                    undo_ids = receipt.undo_ids.clone();
+                    mutated_workbook = receipt.mutated_workbook;
+                    commit_json = json!({
+                        "summary": receipt.summary,
+                        "mutated_workbook": receipt.mutated_workbook,
+                        "active_sheet": receipt.active_sheet,
+                        "revision_after": receipt.revision_after,
+                        "stats": receipt.stats,
+                        "collab": receipt.collab,
+                        "undo_ids": receipt.undo_ids,
+                    });
+                }
+                Err(reason) => {
+                    return Ok(ToolExecutionResult {
+                        ok: false,
+                        output: json!({
+                            "ok": false,
+                            "error_code": "collab_rejected",
+                            "error": reason,
+                            "exported_files": outcome.exported_files,
+                            "session_reset": outcome.session_reset,
+                        }),
+                        summary: format!("协作房间拒绝提交 Python 暂存修改：{reason}"),
+                        undo_ids: Vec::new(),
+                        exported_files: outcome.exported_files,
+                        mutated_workbook: false,
+                        warnings: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        let summary = if outcome.ok {
+            format!("Python 脚本执行完成：{summary_label}")
+        } else if let Some(ref err) = outcome.error {
+            format!("Python 脚本执行失败：{err}")
+        } else {
+            format!("Python 脚本执行失败：{summary_label}")
+        };
+
+        let output = json!({
+            "ok": outcome.ok,
+            "value": outcome.value,
+            "stdout": outcome.stdout,
+            "error": outcome.error,
+            "error_code": outcome.error_code,
+            "steering_hint": outcome.steering_hint,
+            "elapsed_ms": outcome.elapsed_ms,
+            "host_elapsed_ms": outcome.host_elapsed_ms,
+            "session_reset": outcome.session_reset,
+            "exported_files": outcome.exported_files,
+            "slice_report": outcome.slice_report,
+            "commit": commit_json,
+            "extra_metadata": outcome.extra_metadata,
+        });
+
+        Ok(ToolExecutionResult {
+            ok: outcome.ok,
+            output,
+            summary,
+            undo_ids,
+            exported_files: outcome.exported_files,
+            mutated_workbook,
+            warnings: Vec::new(),
+        })
+    }
+}
+
+// ============================================================================
+// Declarative WorkbookPatch Parsing Helpers (Canonical + Ergonomic Flat JSON)
+// ============================================================================
+
+fn parse_workbook_patch(args: &JsonValue) -> Result<WorkbookPatch, String> {
+    let obj = expect_object(args)?;
+    let ops_arr = obj
+        .get("ops")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "缺少必填数组参数 ops".to_owned())?;
+    if ops_arr.is_empty() {
+        return Err("ops 不能为空".to_owned());
+    }
+
+    let mut ops = Vec::with_capacity(ops_arr.len());
+    for (idx, item) in ops_arr.iter().enumerate() {
+        let op = parse_patch_op(item).map_err(|e| format!("ops[{}] 无效：{e}", idx))?;
+        ops.push(op);
+    }
+
+    let summary = opt_non_empty_str(obj, "summary")?.unwrap_or_else(|| {
+        if ops.len() == 1 {
+            format!("执行工作簿补丁（{}）", ops[0].category_name())
+        } else {
+            format!("执行复合工作簿补丁（{} 项操作）", ops.len())
+        }
+    });
+
+    let expected_revision = match obj.get("expected_revision") {
+        None | Some(JsonValue::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value::<WorkbookRevision>(val.clone())
+                .map_err(|e| format!("expected_revision 格式无效：{e}"))?,
+        ),
+    };
+    let allow_private_parts_consent =
+        opt_bool(obj, "allow_private_parts_consent")?.unwrap_or(false);
+
+    Ok(WorkbookPatch {
+        summary,
+        ops,
+        expected_revision,
+        allow_private_parts_consent,
+    })
+}
+
+fn parse_patch_op(val: &JsonValue) -> Result<PatchOp, String> {
+    let obj = expect_object(val)?;
+    let tag = req_non_empty_str(obj, "op")?;
+    match tag.as_str() {
+        "set_cells" => parse_set_cells_op(obj),
+        "fill_formula_range" => parse_fill_formula_op(obj),
+        "style_range" => parse_style_range_op(obj),
+        "manage_sheet" => parse_manage_sheet_op(obj),
+        "data_operation" => parse_data_operation_op(obj),
+        "comments" | "manage_comments" => parse_comments_op(obj),
+        "structure" | "edit_structure" => parse_structure_op(obj),
+        "filter" | "set_filter" => parse_filter_op(obj),
+        "conditional_format" | "set_conditional_format" => parse_cf_op(obj),
+        "validation" | "set_validation" => parse_validation_op(obj),
+        "chart" | "manage_chart" => parse_chart_op(obj),
+        "pivot" | "manage_pivot" => parse_pivot_op(obj),
+        "layout" => parse_layout_op(obj),
+        "insert_images" => parse_insert_images_op(obj),
+        other => Err(format!("未知补丁操作类型：{other}")),
+    }
+}
+
+fn parse_set_cells_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let raw_edits = obj
+        .get("edits")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "缺少必填数组参数 edits".to_owned())?;
+    if raw_edits.is_empty() {
+        return Err("edits 不能为空".to_owned());
+    }
+    let mut edits = Vec::with_capacity(raw_edits.len());
+    for (idx, item) in raw_edits.iter().enumerate() {
+        let cell_patch =
+            parse_cell_patch(item).map_err(|e| format!("edits[{}] 无效：{e}", idx))?;
+        edits.push(cell_patch);
+    }
+    Ok(PatchOp::SetCells { sheet, edits })
+}
+
+fn parse_cell_patch(val: &JsonValue) -> Result<CellPatch, String> {
+    let obj = expect_object(val)?;
+    let cell = req_non_empty_str(obj, "cell")?;
+    let coord = match obj.get("coord") {
+        None | Some(JsonValue::Null) => None,
+        Some(c) => Some(
+            serde_json::from_value::<(u32, u32)>(c.clone())
+                .map_err(|e| format!("coord 格式无效：{e}"))?,
+        ),
+    };
+
+    let value = match obj.get("value") {
+        None => None,
+        Some(v) => Some(parse_cell_input_value(v)?),
+    };
+    let formula = opt_non_empty_str(obj, "formula")?;
+    if formula.is_some()
+        && matches!(
+            value,
+            Some(CellInputValue::Bool(_) | CellInputValue::Number(_) | CellInputValue::Text(_))
+        )
+    {
+        return Err("同一单元格不能同时指定非空 value 和 formula".to_owned());
+    }
+
+    let style = if let Some(style_val) = obj.get("style") {
+        if style_val.is_null() {
+            StylePatch::default()
+        } else {
+            parse_style_patch(expect_object(style_val)?)?
+        }
+    } else {
+        parse_style_patch(obj)?
+    };
+
+    let embed_image_id = opt_non_empty_str(obj, "embed_image_id")?;
+
+    Ok(CellPatch {
+        cell,
+        coord,
+        value,
+        formula,
+        style,
+        embed_image_id,
+    })
+}
+
+fn parse_cell_input_value(v: &JsonValue) -> Result<CellInputValue, String> {
+    match v {
+        JsonValue::Null => Ok(CellInputValue::Empty),
+        JsonValue::Bool(b) => Ok(CellInputValue::Bool(*b)),
+        JsonValue::Number(n) => {
+            let f = n
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| "单元格数值超出有效范围".to_owned())?;
+            Ok(CellInputValue::Number(f))
+        }
+        JsonValue::String(s) => Ok(CellInputValue::Text(s.clone())),
+        JsonValue::Object(map) if map.contains_key("kind") => {
+            serde_json::from_value::<CellInputValue>(v.clone())
+                .map_err(|e| format!("单元格值格式无效：{e}"))
+        }
+        _ => Err("单元格 value 仅支持 null、布尔、数值、字符串或带 kind 的值对象".to_owned()),
+    }
+}
+
+fn parse_style_patch(obj: &serde_json::Map<String, JsonValue>) -> Result<StylePatch, String> {
+    let bold = opt_bool(obj, "bold")?;
+    let italic = opt_bool(obj, "italic")?;
+    let format = opt_non_empty_str(obj, "format")?;
+
+    let fill_rgb = if let Some(val) = obj.get("fill_rgb") {
+        Some(parse_optional_rgb_clearable(val, "fill_rgb")?)
+    } else if let Some(val) = obj.get("fill_hex") {
+        Some(parse_optional_rgb_clearable(val, "fill_hex")?)
+    } else {
+        None
+    };
+
+    let font_rgb = if let Some(val) = obj.get("font_rgb")
+        && !val.is_null()
+    {
+        Some(parse_rgb_value(val, "font_rgb")?)
+    } else if let Some(val) = obj.get("font_hex")
+        && !val.is_null()
+    {
+        Some(parse_rgb_value(val, "font_hex")?)
+    } else {
+        None
+    };
+
+    let halign = match opt_non_empty_str(obj, "halign")?.as_deref() {
+        None => None,
+        Some("general") => Some(HorizontalAlign::General),
+        Some("left") => Some(HorizontalAlign::Left),
+        Some("center") => Some(HorizontalAlign::Center),
+        Some("right") => Some(HorizontalAlign::Right),
+        Some("justify") => Some(HorizontalAlign::Justify),
+        Some(other) => return Err(format!("无效水平对齐方式 halign：{other}")),
+    };
+
+    let borders = match opt_non_empty_str(obj, "borders")?.as_deref() {
+        None => None,
+        Some("all") => Some(BorderPreset::All),
+        Some("outer") => Some(BorderPreset::Outer),
+        Some("none") => Some(BorderPreset::None),
+        Some(other) => return Err(format!("无效边框预设 borders：{other}")),
+    };
+
+    Ok(StylePatch {
+        bold,
+        italic,
+        fill_rgb,
+        font_rgb,
+        format,
+        halign,
+        borders,
+    })
+}
+
+fn parse_fill_formula_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let range = req_non_empty_str(obj, "range")?;
+    let top_left_formula = req_non_empty_str(obj, "top_left_formula")?;
+    let format = opt_non_empty_str(obj, "format")?;
+    Ok(PatchOp::FillFormulaRange {
+        sheet,
+        range,
+        top_left_formula,
+        format,
+    })
+}
+
+fn parse_style_range_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let range = req_non_empty_str(obj, "range")?;
+    let style = if let Some(style_val) = obj.get("style") {
+        parse_style_patch(expect_object(style_val)?)?
+    } else {
+        parse_style_patch(obj)?
+    };
+    if style.is_empty() {
+        return Err("style_range 至少需要指定一项样式属性".to_owned());
+    }
+    Ok(PatchOp::StyleRange {
+        sheet,
+        range,
+        style,
+    })
+}
+
+fn parse_manage_sheet_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let action_str = opt_non_empty_str(obj, "action")?
+        .or(opt_non_empty_str(obj, "op")?)
+        .filter(|s| s != "manage_sheet")
+        .ok_or_else(|| "缺少工作表操作 action/op（create | switch | rename）".to_owned())?;
+    let action = match action_str.as_str() {
+        "create" => SheetOpKind::Create,
+        "switch" => SheetOpKind::Switch,
+        "rename" => SheetOpKind::Rename,
+        other => return Err(format!("无效工作表操作：{other}")),
+    };
+    let name = req_non_empty_str(obj, "name")?;
+    let new_name = opt_non_empty_str(obj, "new_name")?;
+    if action == SheetOpKind::Rename && new_name.is_none() {
+        return Err("重命名工作表时必须提供 new_name".to_owned());
+    }
+    Ok(PatchOp::ManageSheet {
+        action,
+        name,
+        new_name,
+    })
+}
+
+fn parse_data_operation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let range = req_non_empty_str(obj, "range")?;
+    let key_column = opt_non_empty_str(obj, "key_column")?;
+    let action_str = opt_non_empty_str(obj, "action")?
+        .or(opt_non_empty_str(obj, "op")?)
+        .filter(|s| s != "data_operation")
+        .ok_or_else(|| "缺少数据操作 action/op".to_owned())?;
+    let action = match action_str.as_str() {
+        "sort_asc" => DataOpKind::SortAsc,
+        "sort_desc" => DataOpKind::SortDesc,
+        "highlight_duplicates" => DataOpKind::HighlightDuplicates,
+        "deduplicate" => DataOpKind::Deduplicate,
+        "merge_same" => DataOpKind::MergeSame,
+        "clear_contents" => DataOpKind::ClearContents,
+        other => return Err(format!("无效数据操作：{other}")),
+    };
+    Ok(PatchOp::DataOperation {
+        sheet,
+        range,
+        action,
+        key_column,
+    })
+}
+
+fn parse_comments_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let arr = obj
+        .get("ops")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "缺少批注操作数组 ops".to_owned())?;
+    if arr.is_empty() {
+        return Err("批注操作 ops 不能为空".to_owned());
+    }
+    let mut ops = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let m = expect_object(item).map_err(|e| format!("ops[{idx}]：{e}"))?;
+        let action_str = req_non_empty_str(m, "action")?;
+        let action = match action_str.as_str() {
+            "set" => CommentActionKind::Set,
+            "reply" => CommentActionKind::Reply,
+            "resolve" => CommentActionKind::Resolve,
+            "reopen" => CommentActionKind::Reopen,
+            "delete" => CommentActionKind::Delete,
+            other => return Err(format!("ops[{idx}] 无效批注操作：{other}")),
+        };
+        let cell = req_non_empty_str(m, "cell")?;
+        let text = opt_non_empty_str(m, "text")?;
+        if matches!(action, CommentActionKind::Set | CommentActionKind::Reply) && text.is_none() {
+            return Err(format!("ops[{idx}] 新建或回复批注时必须提供 text"));
+        }
+        let author = opt_non_empty_str(m, "author")?;
+        let threaded = opt_bool(m, "threaded")?.unwrap_or(false);
+        ops.push(CommentPatchOp {
+            action,
+            cell,
+            text,
+            author,
+            threaded,
+        });
+    }
+    Ok(PatchOp::Comments { sheet, ops })
+}
+
+fn parse_structure_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = req_non_empty_str(obj, "sheet")?;
+    let range = req_non_empty_str(obj, "range")?;
+    let action_str = opt_non_empty_str(obj, "action")?
+        .or(opt_non_empty_str(obj, "operation")?)
+        .ok_or_else(|| "缺少结构操作 action/operation".to_owned())?;
+    let action = match action_str.as_str() {
+        "insert_rows" => StructureOpKind::InsertRows,
+        "delete_rows" => StructureOpKind::DeleteRows,
+        "insert_columns" => StructureOpKind::InsertColumns,
+        "delete_columns" => StructureOpKind::DeleteColumns,
+        other => return Err(format!("无效结构操作：{other}")),
+    };
+    Ok(PatchOp::Structure {
+        sheet,
+        range,
+        action,
+    })
+}
+
+fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = req_non_empty_str(obj, "sheet")?;
+    let range = req_non_empty_str(obj, "range")?;
+    let spec_obj = match obj.get("spec") {
+        Some(v) => expect_object(v)?,
+        None => obj,
+    };
+    let operation = req_non_empty_str(spec_obj, "operation")?;
+    let spec = match operation.as_str() {
+        "values" => {
+            let column = req_non_empty_str(spec_obj, "column")?;
+            let values = req_string_array(spec_obj, "values")?;
+            FilterOpSpec::Values { column, values }
+        }
+        "compare" => {
+            let column = req_non_empty_str(spec_obj, "column")?;
+            let operator = match req_non_empty_str(spec_obj, "operator")?.as_str() {
+                "equal" => FilterCompareOp::Equal,
+                "not_equal" => FilterCompareOp::NotEqual,
+                "greater" => FilterCompareOp::Greater,
+                "greater_equal" => FilterCompareOp::GreaterEqual,
+                "less" => FilterCompareOp::Less,
+                "less_equal" => FilterCompareOp::LessEqual,
+                "contains" => FilterCompareOp::Contains,
+                "begins" => FilterCompareOp::Begins,
+                "ends" => FilterCompareOp::Ends,
+                "between" => FilterCompareOp::Between,
+                other => return Err(format!("无效筛选比较运算符：{other}")),
+            };
+            let value = req_str_allow_empty(spec_obj, "value")?;
+            let second = opt_non_empty_str(spec_obj, "second")?;
+            if operator == FilterCompareOp::Between && second.is_none() {
+                return Err("between 筛选必须提供 second".to_owned());
+            }
+            FilterOpSpec::Compare {
+                column,
+                operator,
+                value,
+                second,
+            }
+        }
+        "clear_column" => FilterOpSpec::ClearColumn {
+            column: req_non_empty_str(spec_obj, "column")?,
+        },
+        "remove" => FilterOpSpec::Remove,
+        other => return Err(format!("无效筛选操作：{other}")),
+    };
+    Ok(PatchOp::Filter { sheet, range, spec })
+}
+
+fn parse_cf_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = req_non_empty_str(obj, "sheet")?;
+    let range = req_non_empty_str(obj, "range")?;
+    let spec_obj = match obj.get("spec") {
+        Some(v) => expect_object(v)?,
+        None => obj,
+    };
+    let operation = req_non_empty_str(spec_obj, "operation")?;
+    let spec = match operation.as_str() {
+        "color_scale" => ConditionalFormatSpec::ColorScale {
+            low_color: opt_rgb_field(spec_obj, "low_color")?,
+            mid_color: opt_rgb_field(spec_obj, "mid_color")?,
+            high_color: opt_rgb_field(spec_obj, "high_color")?,
+        },
+        "data_bar" => ConditionalFormatSpec::DataBar {
+            high_color: opt_rgb_field(spec_obj, "high_color")?,
+        },
+        "clear" => ConditionalFormatSpec::Clear,
+        other => return Err(format!("无效条件格式操作：{other}")),
+    };
+    Ok(PatchOp::ConditionalFormat { sheet, range, spec })
+}
+
+fn parse_validation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = req_non_empty_str(obj, "sheet")?;
+    let range = req_non_empty_str(obj, "range")?;
+    let spec_obj = match obj.get("spec") {
+        Some(v) => expect_object(v)?,
+        None => obj,
+    };
+    let kind = req_non_empty_str(spec_obj, "kind")?;
+    if !matches!(
+        kind.as_str(),
+        "list" | "whole" | "decimal" | "date" | "time" | "textLength" | "custom" | "clear"
+    ) {
+        return Err(format!("无效数据验证类型 kind：{kind}"));
+    }
+    let items = match spec_obj.get("items") {
+        None | Some(JsonValue::Null) => None,
+        Some(_) => Some(req_string_array(spec_obj, "items")?),
+    };
+    let spec = ValidationSpec {
+        kind,
+        operator: opt_non_empty_str(spec_obj, "operator")?,
+        formula1: opt_non_empty_str(spec_obj, "formula1")?,
+        formula2: opt_non_empty_str(spec_obj, "formula2")?,
+        items,
+        allow_blank: opt_bool(spec_obj, "allow_blank")?,
+        multi_select: opt_bool(spec_obj, "multi_select")?,
+    };
+    Ok(PatchOp::Validation { sheet, range, spec })
+}
+
+fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = req_non_empty_str(obj, "sheet")?;
+    let range = req_non_empty_str(obj, "range")?;
+    let spec_obj = match obj.get("spec") {
+        Some(v) => expect_object(v)?,
+        None => obj,
+    };
+    let operation = req_non_empty_str(spec_obj, "operation")?;
+    let spec = match operation.as_str() {
+        "create" => {
+            let kind = req_non_empty_str(spec_obj, "kind")?;
+            if !matches!(
+                kind.as_str(),
+                "column" | "bar" | "line" | "area" | "pie" | "scatter"
+            ) {
+                return Err(format!("无效图表类型 kind：{kind}"));
+            }
+            ChartOpSpec::Create {
+                kind,
+                title: opt_non_empty_str(spec_obj, "title")?,
+            }
+        }
+        "update" => {
+            let target = req_non_empty_str(spec_obj, "target")?;
+            let kind = opt_non_empty_str(spec_obj, "kind")?;
+            if let Some(ref k) = kind
+                && !matches!(
+                    k.as_str(),
+                    "column" | "bar" | "line" | "area" | "pie" | "scatter"
+                )
+            {
+                return Err(format!("无效图表类型 kind：{k}"));
+            }
+            ChartOpSpec::Update {
+                target,
+                kind,
+                title: opt_non_empty_str(spec_obj, "title")?,
+            }
+        }
+        "delete" => ChartOpSpec::Delete {
+            target: req_non_empty_str(spec_obj, "target")?,
+        },
+        other => return Err(format!("无效图表操作：{other}")),
+    };
+    Ok(PatchOp::Chart { sheet, range, spec })
+}
+
+fn parse_pivot_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = req_non_empty_str(obj, "sheet")?;
+    let range = req_non_empty_str(obj, "range")?;
+    let spec_obj = match obj.get("spec") {
+        Some(v) => expect_object(v)?,
+        None => obj,
+    };
+    let operation = req_non_empty_str(spec_obj, "operation")?;
+    let spec = match operation.as_str() {
+        "create" => {
+            let group_column = opt_usize(spec_obj, "group_column")?
+                .filter(|&v| v >= 1)
+                .ok_or_else(|| "创建透视表必须提供从 1 开始的 group_column".to_owned())?;
+            let value_column = opt_usize(spec_obj, "value_column")?
+                .filter(|&v| v >= 1)
+                .ok_or_else(|| "创建透视表必须提供从 1 开始的 value_column".to_owned())?;
+            let destination = req_non_empty_str(spec_obj, "destination")?;
+            let aggregation = opt_non_empty_str(spec_obj, "aggregation")?;
+            if let Some(ref agg) = aggregation
+                && !matches!(
+                    agg.as_str(),
+                    "sum"
+                        | "count"
+                        | "average"
+                        | "min"
+                        | "max"
+                        | "product"
+                        | "count_numbers"
+                        | "stddev"
+                        | "stddevp"
+                        | "var"
+                        | "varp"
+                )
+            {
+                return Err(format!("无效透视表聚合方式：{agg}"));
+            }
+            PivotOpSpec::Create {
+                group_column,
+                value_column,
+                aggregation,
+                destination,
+            }
+        }
+        "refresh" => PivotOpSpec::Refresh,
+        "delete" => PivotOpSpec::Delete,
+        other => return Err(format!("无效透视表操作：{other}")),
+    };
+    Ok(PatchOp::Pivot { sheet, range, spec })
+}
+
+fn parse_layout_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let row_heights = parse_axis_sizes(obj.get("row_heights"), "row", "row_heights")?;
+    let col_widths = parse_axis_sizes(obj.get("col_widths"), "col", "col_widths")?;
+    if row_heights.is_empty() && col_widths.is_empty() {
+        return Err("layout 至少需要提供 row_heights 或 col_widths".to_owned());
+    }
+    Ok(PatchOp::Layout {
+        sheet,
+        row_heights,
+        col_widths,
+    })
+}
+
+fn parse_axis_sizes(
+    val: Option<&JsonValue>,
+    index_key: &str,
+    field: &str,
+) -> Result<Vec<(u32, f32)>, String> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{field} 必须是数组"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        if let Some(pair) = item.as_array()
+            && pair.len() == 2
+        {
+            let idx = pair[0]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format!("{field}[{i}] 索引无效"))?;
+            let px = pair[1]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0_f64)
+                .ok_or_else(|| format!("{field}[{i}] 像素尺寸必须为正数"))?;
+            out.push((idx, px as f32));
+        } else if let Some(map) = item.as_object() {
+            let idx = map
+                .get(index_key)
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format!("{field}[{i}] 缺少有效 {index_key}"))?;
+            let px = map
+                .get("px")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0_f64)
+                .ok_or_else(|| format!("{field}[{i}] 缺少有效正数 px"))?;
+            out.push((idx, px as f32));
+        } else {
+            return Err(format!("{field}[{i}] 需要 [index, px] 或对象格式"));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_insert_images_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let arr = obj
+        .get("items")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "insert_images 缺少 items 数组".to_owned())?;
+    if arr.is_empty() {
+        return Err("insert_images.items 不能为空".to_owned());
+    }
+    let mut items = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let m = expect_object(item).map_err(|e| format!("items[{i}]：{e}"))?;
+        let cell = req_non_empty_str(m, "cell")?;
+        let virtual_path = opt_non_empty_str(m, "virtual_path")?
+            .or(opt_non_empty_str(m, "path")?)
+            .ok_or_else(|| format!("items[{i}] 缺少 virtual_path"))?;
+        let fit = match opt_non_empty_str(m, "fit")?.as_deref() {
+            None | Some("contain") => ImageFitMode::Contain,
+            Some("embed") => ImageFitMode::Embed,
+            Some("stretch") => ImageFitMode::Stretch,
+            Some(other) => return Err(format!("items[{i}] 无效插图模式 fit：{other}")),
+        };
+        let max_dim_px = match m.get("max_dim_px") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n >= 16)
+                    .ok_or_else(|| format!("items[{i}] max_dim_px 无效"))?,
+            ),
+        };
+        items.push(ImageInsertSpec {
+            cell,
+            virtual_path,
+            fit,
+            max_dim_px,
+        });
+    }
+    Ok(PatchOp::InsertImages { sheet, items })
+}
+
+fn parse_slice_spec(val: &JsonValue) -> Result<SliceSpec, String> {
+    let obj = expect_object(val)?;
+    let total = opt_usize(obj, "total")?
+        .filter(|&n| (1..=1_000_000).contains(&n))
+        .ok_or_else(|| "slice.total 必须在 1..=1_000_000 范围内".to_owned())?;
+    let batch_size = opt_usize(obj, "batch_size")?
+        .filter(|&n| (1..=10_000).contains(&n))
+        .ok_or_else(|| "slice.batch_size 必须在 1..=10_000 范围内".to_owned())?;
+    let mode = match opt_non_empty_str(obj, "mode")?.as_deref() {
+        None | Some("workbook") => SliceMode::Workbook,
+        Some("export") => SliceMode::Export,
+        Some(other) => return Err(format!("slice.mode 仅支持 workbook 或 export，收到：{other}")),
+    };
+    let unit = opt_non_empty_str(obj, "unit")?;
+    let bytes_per_item = opt_usize(obj, "bytes_per_item")?.unwrap_or(0);
+    Ok(SliceSpec {
+        total,
+        batch_size,
+        mode,
+        unit,
+        bytes_per_item,
+    })
+}
+
+// ============================================================================
+// Small JSON Validation Primitives
+// ============================================================================
+
+fn expect_object(val: &JsonValue) -> Result<&serde_json::Map<String, JsonValue>, String> {
+    val.as_object()
+        .ok_or_else(|| "工具参数必须是 JSON 对象".to_owned())
+}
+
+fn expect_object_or_null(val: &JsonValue) -> Result<&serde_json::Map<String, JsonValue>, String> {
+    static EMPTY: std::sync::OnceLock<serde_json::Map<String, JsonValue>> =
+        std::sync::OnceLock::new();
+    match val {
+        JsonValue::Object(map) => Ok(map),
+        JsonValue::Null => Ok(EMPTY.get_or_init(serde_json::Map::new)),
+        _ => Err("工具参数必须是 JSON 对象".to_owned()),
+    }
+}
+
+fn req_non_empty_str(
+    obj: &serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Result<String, String> {
+    opt_non_empty_str(obj, key)?.ok_or_else(|| format!("缺少必填非空字符串参数 {key}"))
+}
+
+fn req_str_allow_empty(
+    obj: &serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Result<String, String> {
+    obj.get(key)
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("缺少必填字符串参数 {key}"))
+}
+
+fn opt_non_empty_str(
+    obj: &serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Some(_) => Err(format!("参数 {key} 必须是字符串")),
+    }
+}
+
+fn opt_bool(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Result<Option<bool>, String> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("参数 {key} 必须是布尔值")),
+    }
+}
+
+fn opt_usize(
+    obj: &serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Result<Option<usize>, String> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("参数 {key} 必须是非负整数")),
+    }
+}
+
+fn opt_u64(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Result<Option<u64>, String> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("参数 {key} 必须是非负整数")),
+    }
+}
+
+fn req_string_array(
+    obj: &serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let arr = obj
+        .get(key)
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| format!("参数 {key} 必须是字符串数组"))?;
+    arr.iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("参数 {key} 数组元素必须为字符串"))
+        })
+        .collect()
+}
+
+fn opt_rgb_field(
+    obj: &serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Result<Option<[u8; 3]>, String> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(val) => parse_rgb_value(val, key).map(Some),
+    }
+}
+
+fn parse_optional_rgb_clearable(val: &JsonValue, key: &str) -> Result<Option<[u8; 3]>, String> {
+    match val {
+        JsonValue::Null => Ok(None),
+        JsonValue::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                Ok(None)
+            } else {
+                parse_hex_rgb(trimmed, key).map(Some)
+            }
+        }
+        other => parse_rgb_value(other, key).map(Some),
+    }
+}
+
+fn parse_rgb_value(val: &JsonValue, key: &str) -> Result<[u8; 3], String> {
+    match val {
+        JsonValue::String(s) => parse_hex_rgb(s.trim(), key),
+        JsonValue::Array(arr) if arr.len() == 3 => {
+            let mut rgb = [0u8; 3];
+            for (i, elem) in arr.iter().enumerate() {
+                let byte = elem
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| format!("{key} RGB 分量必须在 0..=255"))?;
+                rgb[i] = byte;
+            }
+            Ok(rgb)
+        }
+        _ => Err(format!("{key} 应为 #RRGGBB 字符串或 [r, g, b] 数组")),
+    }
+}
+
+fn parse_hex_rgb(raw: &str, key: &str) -> Result<[u8; 3], String> {
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{key} 应为 #RRGGBB 颜色值"));
+    }
+    let packed = u32::from_str_radix(hex, 16).map_err(|_| format!("{key} 颜色值无效"))?;
+    Ok([
+        ((packed >> 16) & 0xFF) as u8,
+        ((packed >> 8) & 0xFF) as u8,
+        (packed & 0xFF) as u8,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::ai_runtime::orchestrator::{ApprovalPrompter, ToolOrchestrator};
+    use crate::ai_runtime::patch::{PatchCommitStats, PendingRoomTxKind, SheetPatchPreview};
+    use crate::ai_runtime::protocol::{
+        ApprovalDecision, ApprovalId, ApprovalRequest, ExportedFileRecord,
+    };
+    use crate::ai_runtime::traits::{
+        CodeExecOutcome, CodeExecutionBackend, McpCallResult, SandboxProgressEvent,
+        SandboxSnapshot, StagedSandboxPatchBox, StaleCheckResult, WorkbookEnvSnapshot,
+        WorkbookHostPort,
+    };
+
+    struct MockHost {
+        revision: Mutex<WorkbookRevision>,
+        overwritten_cells: usize,
+        last_patch: Mutex<Option<WorkbookPatch>>,
+        committed_patches: Mutex<Vec<WorkbookPatch>>,
+        committed_sandbox_patches: Mutex<usize>,
+        room_echo_pending: bool,
+    }
+
+    impl MockHost {
+        fn new() -> Self {
+            Self {
+                revision: Mutex::new(WorkbookRevision::new(7, 1, 1)),
+                overwritten_cells: 0,
+                last_patch: Mutex::new(None),
+                committed_patches: Mutex::new(Vec::new()),
+                committed_sandbox_patches: Mutex::new(0),
+                room_echo_pending: false,
+            }
+        }
+    }
+
+    impl WorkbookHostPort for MockHost {
+        fn current_revision(&self) -> Result<WorkbookRevision, String> {
+            Ok(*self.revision.lock().unwrap())
+        }
+
+        fn environment_snapshot(&self) -> Result<WorkbookEnvSnapshot, String> {
+            Ok(WorkbookEnvSnapshot::default())
+        }
+
+        fn check_staleness(&self, expected: WorkbookRevision) -> Result<StaleCheckResult, String> {
+            let cur = *self.revision.lock().unwrap();
+            Ok(StaleCheckResult {
+                is_stale: cur != expected,
+                current_revision: cur,
+                reason: None,
+            })
+        }
+
+        fn execute_read(
+            &self,
+            query: ReadQuery,
+            _cancel: &CancelToken,
+        ) -> Result<JsonValue, String> {
+            Ok(json!({ "ok": true, "query": query }))
+        }
+
+        fn preview_patch(
+            &self,
+            patch: &WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchPreview, String> {
+            *self.last_patch.lock().unwrap() = Some(patch.clone());
+            Ok(PatchPreview {
+                summary: patch.summary.clone(),
+                risk: patch.max_risk_hint(),
+                overwritten_non_blank_cells: self.overwritten_cells,
+                requires_private_parts_consent: false,
+                sheet_previews: vec![SheetPatchPreview {
+                    sheet_idx: 0,
+                    sheet_name: "Sheet1".to_owned(),
+                    rects: vec![(0, 0, 1, 1)],
+                    cells: Vec::new(),
+                }],
+                captured_revision: *self.revision.lock().unwrap(),
+                notes: Vec::new(),
+            })
+        }
+
+        fn commit_patch(
+            &self,
+            patch: WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            self.committed_patches.lock().unwrap().push(patch.clone());
+            let mut rev = self.revision.lock().unwrap();
+            rev.wb_epoch += 1;
+            let collab = if self.room_echo_pending {
+                CollabDeliveryStatus::PendingRoomEcho {
+                    room_tx_id: 99,
+                    kind: PendingRoomTxKind::SheetTab,
+                }
+            } else {
+                CollabDeliveryStatus::LocalCommitted
+            };
+            Ok(PatchCommitReceipt {
+                summary: patch.summary,
+                mutated_workbook: true,
+                undo_ids: vec![42],
+                collab,
+                revision_after: *rev,
+                active_sheet: "Sheet1".to_owned(),
+                stats: PatchCommitStats {
+                    cells_written: 2,
+                    ..PatchCommitStats::default()
+                },
+                details: json!({ "applied_ops": patch.ops.len() }),
+            })
+        }
+
+        fn capture_sandbox_snapshot(
+            &self,
+            _require_calculated: bool,
+            _cancel: &CancelToken,
+        ) -> Result<SandboxSnapshot, String> {
+            Ok(SandboxSnapshot::new(
+                *self.revision.lock().unwrap(),
+                true,
+                0,
+                (),
+            ))
+        }
+
+        fn commit_staged_sandbox_patch(
+            &self,
+            _patch: StagedSandboxPatchBox,
+            _expected_revision: Option<WorkbookRevision>,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            *self.committed_sandbox_patches.lock().unwrap() += 1;
+            let mut rev = self.revision.lock().unwrap();
+            rev.wb_epoch += 1;
+            Ok(PatchCommitReceipt {
+                summary: "sandbox commit".to_owned(),
+                mutated_workbook: true,
+                undo_ids: vec![101],
+                collab: CollabDeliveryStatus::LocalCommitted,
+                revision_after: *rev,
+                active_sheet: "Sheet1".to_owned(),
+                stats: PatchCommitStats {
+                    cells_written: 10,
+                    ..PatchCommitStats::default()
+                },
+                details: json!({ "source": "sandbox" }),
+            })
+        }
+
+        fn await_room_receipt(
+            &self,
+            room_tx_id: u64,
+            _kind: PendingRoomTxKind,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Ok(PatchCommitReceipt {
+                summary: "confirmed room tx".to_owned(),
+                mutated_workbook: true,
+                undo_ids: vec![88],
+                collab: CollabDeliveryStatus::ConfirmedByHost { room_tx_id },
+                revision_after: *self.revision.lock().unwrap(),
+                active_sheet: "Sheet1".to_owned(),
+                stats: PatchCommitStats::default(),
+                details: json!({ "room_confirmed": true }),
+            })
+        }
+    }
+
+    struct MockCodeBackend {
+        preflight_err: Option<String>,
+        captured_requests: Mutex<Vec<CodeExecRequest>>,
+        emit_staged_patch: bool,
+    }
+
+    impl CodeExecutionBackend for MockCodeBackend {
+        fn kind(&self) -> SandboxBackendKind {
+            SandboxBackendKind::Monty
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn capabilities_summary(&self) -> String {
+            "mock-monty".to_owned()
+        }
+
+        fn preflight(&self, _code: &str) -> Result<(), String> {
+            if let Some(err) = &self.preflight_err {
+                Err(err.clone())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn execute(
+            &self,
+            req: CodeExecRequest,
+            _host: &dyn WorkbookHostPort,
+            _cancel: &CancelToken,
+            on_progress: &mut dyn FnMut(SandboxProgressEvent),
+        ) -> Result<CodeExecOutcome, String> {
+            self.captured_requests.lock().unwrap().push(req.clone());
+            on_progress(SandboxProgressEvent {
+                elapsed_ms: 12,
+                cells_written: 10,
+                label: "running".to_owned(),
+                ..SandboxProgressEvent::default()
+            });
+            let exported_files = if req.allow_disk_exports {
+                vec![ExportedFileRecord {
+                    host_path: PathBuf::from("C:/out/report.xlsx"),
+                    display_name: "report.xlsx".to_owned(),
+                    virtual_path: "/output/report.xlsx".to_owned(),
+                    bytes_written: 2048,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(CodeExecOutcome {
+                ok: true,
+                value: json!({ "rows": 10 }),
+                stdout: "done\n".to_owned(),
+                error: None,
+                error_code: None,
+                steering_hint: None,
+                elapsed_ms: 15,
+                host_elapsed_ms: 3,
+                session_reset: false,
+                staged_patch: self
+                    .emit_staged_patch
+                    .then(|| StagedSandboxPatchBox::new(vec!["write 10 cells".to_owned()], false, ())),
+                exported_files,
+                slice_report: req.slice.map(|s| json!({ "total": s.total, "batch_size": s.batch_size })),
+                extra_metadata: json!({}),
+            })
+        }
+
+        fn reset_session(&self) {}
+    }
+
+    struct MockMcpBridge;
+
+    impl McpToolBridge for MockMcpBridge {
+        fn list_tools(&self, _cancel: &CancelToken) -> Result<Vec<McpToolSpec>, String> {
+            Ok(vec![
+                McpToolSpec {
+                    server_name: "erp".to_owned(),
+                    tool_name: "post_voucher".to_owned(),
+                    qualified_name: "mcp__erp__post_voucher".to_owned(),
+                    description: "过账财务凭证".to_owned(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    read_only_hint: false,
+                    destructive_hint: true,
+                },
+                McpToolSpec {
+                    server_name: "erp".to_owned(),
+                    tool_name: "query_ledger".to_owned(),
+                    qualified_name: "mcp__erp__query_ledger".to_owned(),
+                    description: "只读查询总账".to_owned(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    read_only_hint: true,
+                    destructive_hint: false,
+                },
+            ])
+        }
+
+        fn call_tool(
+            &self,
+            server_name: &str,
+            tool_name: &str,
+            arguments: JsonValue,
+            _cancel: &CancelToken,
+        ) -> Result<McpCallResult, String> {
+            Ok(McpCallResult {
+                is_error: false,
+                content: json!({ "server": server_name, "tool": tool_name, "args": arguments }),
+                text_summary: format!("{server_name}/{tool_name} ok"),
+            })
+        }
+
+        fn close_all(&self) {}
+    }
+
+    struct AutoApprovePrompter {
+        next: AtomicU64,
+        count: AtomicU64,
+    }
+
+    impl AutoApprovePrompter {
+        fn new() -> Self {
+            Self {
+                next: AtomicU64::new(1),
+                count: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl ApprovalPrompter for AutoApprovePrompter {
+        fn request_approval(&self, _request: ApprovalRequest) -> Result<ApprovalDecision, String> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            Ok(ApprovalDecision::Approve)
+        }
+
+        fn next_approval_id(&self) -> ApprovalId {
+            self.next.fetch_add(1, Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn builtin_tools_and_mcp_definitions_have_deterministic_sorted_order() {
+        let router = ToolRouter::new();
+        let skills = Arc::new(SkillRegistry::with_builtins());
+        register_builtin_tools(&router, skills);
+
+        let cancel = CancelToken::new();
+        let added = router
+            .register_mcp_bridge(Arc::new(MockMcpBridge), &cancel)
+            .unwrap();
+        assert_eq!(added, 2);
+
+        let defs_a = router.definitions();
+        let defs_b = router.definitions();
+        assert_eq!(defs_a, defs_b, "definitions must be byte-deterministic");
+        let names: Vec<&str> = defs_a.iter().map(|d| d.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "definitions must stay lexicographically sorted");
+
+        // Verify all expected built-in families are registered.
+        for required in [
+            "apply_workbook_patch",
+            "data_operation",
+            "edit_structure",
+            "eval_preview",
+            "fill_formula_range",
+            "inspect_comments",
+            "inspect_sheet",
+            "inspect_workbook",
+            "list_skills",
+            "load_skill",
+            "manage_chart",
+            "manage_comments",
+            "manage_pivot",
+            "manage_sheet",
+            "mcp__erp__post_voucher",
+            "mcp__erp__query_ledger",
+            "profile_columns",
+            "run_python",
+            "search_cells",
+            "set_cells",
+            "set_conditional_format",
+            "set_filter",
+            "set_validation",
+            "style_range",
+            "verify_workbook_result",
+        ] {
+            assert!(
+                router.get(required).is_some(),
+                "expected tool `{required}` to be registered"
+            );
+        }
+
+        // Verify read-only vs mutating flags for parallel scheduling.
+        assert!(router.get("inspect_sheet").unwrap().is_read_only());
+        assert!(router.get("load_skill").unwrap().is_read_only());
+        assert!(router.get("mcp__erp__query_ledger").unwrap().is_read_only());
+        assert!(!router.get("mcp__erp__post_voucher").unwrap().is_read_only());
+        assert!(!router.get("apply_workbook_patch").unwrap().is_read_only());
+        assert!(!router.get("run_python").unwrap().is_read_only());
+    }
+
+    #[test]
+    fn load_skill_and_list_skills_provide_progressive_disclosure() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let host = MockHost::new();
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = AutoApprovePrompter::new();
+        let ctx = ToolExecutionContext {
+            host: &host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::AskEveryMutation,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+
+        let batch = vec![
+            ToolInvocation {
+                turn_id: 1,
+                call_id: "ls".to_owned(),
+                name: "list_skills".to_owned(),
+                arguments: json!({}),
+            },
+            ToolInvocation {
+                turn_id: 1,
+                call_id: "ld".to_owned(),
+                name: "load_skill".to_owned(),
+                arguments: json!({ "skill_id": "ledger_reconcile" }),
+            },
+            ToolInvocation {
+                turn_id: 1,
+                call_id: "missing".to_owned(),
+                name: "load_skill".to_owned(),
+                arguments: json!({ "skill_id": "unknown_playbook" }),
+            },
+        ];
+
+        let out = orch.execute_batch(&batch, &router, &ctx, &prompter, true);
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 0);
+        assert!(out[0].result.ok);
+        assert_eq!(out[0].result.output["count"], json!(6));
+
+        assert!(out[1].result.ok);
+        assert_eq!(
+            out[1].result.output["skill"]["id"],
+            json!("ledger_reconcile")
+        );
+        assert!(
+            out[1].result.output["skill"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("reconcile_ledgers")
+        );
+
+        assert!(!out[2].result.ok);
+        assert_eq!(out[2].result.output["error_code"], json!("skill_not_found"));
+    }
+
+    #[test]
+    fn apply_workbook_patch_and_compat_adapters_share_unified_preview_and_commit() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let mut host = MockHost::new();
+        host.room_echo_pending = true;
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = AutoApprovePrompter::new();
+        let ctx = ToolExecutionContext {
+            host: &host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+
+        // 1. Unified multi-op apply_workbook_patch (reversible write -> auto-approved under OnRequest).
+        let patch_call = ToolInvocation {
+            turn_id: 1,
+            call_id: "p1".to_owned(),
+            name: "apply_workbook_patch".to_owned(),
+            arguments: json!({
+                "summary": "写入表头并设置样式与列宽",
+                "ops": [
+                    {
+                        "op": "set_cells",
+                        "sheet": "Sheet1",
+                        "edits": [
+                            { "cell": "A1", "value": "单号", "bold": true, "fill_hex": "#EEF5FF" },
+                            { "cell": "B1", "value": 120.5_f64, "format": "0.00" }
+                        ]
+                    },
+                    {
+                        "op": "style_range",
+                        "sheet": "Sheet1",
+                        "range": "A1:B1",
+                        "borders": "outer",
+                        "halign": "center"
+                    },
+                    {
+                        "op": "layout",
+                        "sheet": "Sheet1",
+                        "col_widths": [[0, 120.0_f64]]
+                    }
+                ]
+            }),
+        };
+        let res = orch.execute_single(&patch_call, &router, &ctx, &prompter);
+        assert!(res.result.ok, "patch failed: {:?}", res.result);
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 0);
+        // Room echo receipt was awaited cleanly and returned confirmed undo_ids.
+        assert_eq!(res.result.undo_ids, vec![88]);
+
+        // 2. Compat adapter `set_cells` lowers into WorkbookPatch::SetCells.
+        let set_cells_call = ToolInvocation {
+            turn_id: 1,
+            call_id: "p2".to_owned(),
+            name: "set_cells".to_owned(),
+            arguments: json!({
+                "sheet": "Sheet1",
+                "edits": [
+                    { "cell": "A2", "value": "000123" },
+                    { "cell": "B2", "formula": "=SUM(B1:B1)" }
+                ]
+            }),
+        };
+        let res2 = orch.execute_single(&set_cells_call, &router, &ctx, &prompter);
+        assert!(res2.result.ok);
+
+        // 3. Destructive compat adapter `edit_structure` (delete_rows) prompts even under OnRequest.
+        let del_rows_call = ToolInvocation {
+            turn_id: 1,
+            call_id: "p3".to_owned(),
+            name: "edit_structure".to_owned(),
+            arguments: json!({
+                "sheet": "Sheet1",
+                "range": "A5:A6",
+                "operation": "delete_rows"
+            }),
+        };
+        let res3 = orch.execute_single(&del_rows_call, &router, &ctx, &prompter);
+        assert!(res3.result.ok);
+        assert_eq!(
+            prompter.count.load(Ordering::SeqCst),
+            1,
+            "delete_rows must require confirmation under OnRequest"
+        );
+
+        let committed = host.committed_patches.lock().unwrap();
+        assert_eq!(committed.len(), 3);
+        assert_eq!(committed[0].ops.len(), 3);
+        assert!(matches!(committed[1].ops[0], PatchOp::SetCells { .. }));
+        assert!(matches!(
+            committed[2].ops[0],
+            PatchOp::Structure {
+                action: StructureOpKind::DeleteRows,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn all_twelve_compat_adapters_compile_cleanly_into_workbook_patch() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+
+        let samples = vec![
+            (
+                "set_cells",
+                json!({"edits": [{"cell": "A1", "value": "hello"}]}),
+            ),
+            (
+                "fill_formula_range",
+                json!({"range": "C2:C10", "top_left_formula": "=A2*B2", "format": "0.00"}),
+            ),
+            (
+                "style_range",
+                json!({"range": "A1:C1", "bold": true, "fill_hex": "#112233", "halign": "center"}),
+            ),
+            (
+                "manage_sheet",
+                json!({"op": "rename", "name": "Sheet1", "new_name": "汇总"}),
+            ),
+            (
+                "data_operation",
+                json!({"range": "A1:D20", "op": "sort_desc", "key_column": "D"}),
+            ),
+            (
+                "manage_comments",
+                json!({"ops": [{"action": "set", "cell": "A1", "text": "待核对", "threaded": true}]}),
+            ),
+            (
+                "manage_chart",
+                json!({"sheet": "Sheet1", "range": "A1:B10", "operation": "create", "kind": "column", "title": "月度趋势"}),
+            ),
+            (
+                "manage_pivot",
+                json!({"sheet": "Sheet1", "range": "A1:D50", "operation": "create", "group_column": 1, "value_column": 4, "aggregation": "sum", "destination": "F1"}),
+            ),
+            (
+                "set_filter",
+                json!({"sheet": "Sheet1", "range": "A1:D50", "operation": "compare", "column": "D", "operator": "between", "value": "100", "second": "500"}),
+            ),
+            (
+                "set_conditional_format",
+                json!({"sheet": "Sheet1", "range": "D2:D50", "operation": "color_scale", "low_color": "#FF0000", "high_color": "#00FF00"}),
+            ),
+            (
+                "set_validation",
+                json!({"sheet": "Sheet1", "range": "B2:B50", "kind": "list", "items": ["已核销", "待复核"]}),
+            ),
+            (
+                "edit_structure",
+                json!({"sheet": "Sheet1", "range": "A3:A4", "operation": "insert_rows"}),
+            ),
+        ];
+
+        for (name, args) in samples {
+            let tool = router.get(name).unwrap_or_else(|| panic!("missing {name}"));
+            tool.validate_arguments(&args)
+                .unwrap_or_else(|e| panic!("adapter `{name}` rejected valid args: {e}"));
+        }
+    }
+
+    #[test]
+    fn run_python_evaluates_export_policy_preflight_slice_and_commits_staged_patch() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let host = MockHost::new();
+        let backend = MockCodeBackend {
+            preflight_err: None,
+            captured_requests: Mutex::new(Vec::new()),
+            emit_staged_patch: true,
+        };
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = AutoApprovePrompter::new();
+
+        // 1. Export without authorized output_dir is structurally Forbidden (no prompt).
+        let ctx_no_out = ToolExecutionContext {
+            host: &host,
+            code_backend: Some(&backend),
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let export_inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "py1".to_owned(),
+            name: "run_python".to_owned(),
+            arguments: json!({
+                "code": "export_new_xlsx('report.xlsx', {'Sheet1': [['a']]})",
+                "summary": "导出对账报告",
+                "allow_disk_exports": true
+            }),
+        };
+        let forbidden = orch.execute_single(&export_inv, &router, &ctx_no_out, &prompter);
+        assert!(!forbidden.result.ok);
+        assert_eq!(forbidden.result.output["error_code"], json!("forbidden"));
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 0);
+
+        // 2. With authorized output_dir under OnRequest, export prompts once and succeeds.
+        let out_dir = PathBuf::from("C:/out");
+        let ctx_with_out = ToolExecutionContext {
+            host: &host,
+            code_backend: Some(&backend),
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: Some(&out_dir),
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let exported = orch.execute_single(&export_inv, &router, &ctx_with_out, &prompter);
+        assert!(exported.result.ok);
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 1);
+        assert_eq!(exported.result.exported_files.len(), 1);
+        assert_eq!(exported.result.undo_ids, vec![101]);
+        assert_eq!(*host.committed_sandbox_patches.lock().unwrap(), 1);
+
+        // 3. In-workbook Monty script with declarative `slice` runs automatically under OnRequest.
+        let slice_inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "py2".to_owned(),
+            name: "run_python".to_owned(),
+            arguments: json!({
+                "code": "wb_set_cells([{'cell': 'A1', 'value': batch_start}])",
+                "summary": "分批写入数据",
+                "slice": { "total": 200, "batch_size": 50, "mode": "workbook", "unit": "rows" }
+            }),
+        };
+        let sliced = orch.execute_single(&slice_inv, &router, &ctx_no_out, &prompter);
+        assert!(sliced.result.ok);
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 1, "in-workbook slice auto-runs in OnRequest");
+        assert_eq!(sliced.result.output["slice_report"]["total"], json!(200));
+
+        // 4. Preflight errors fail BEFORE approval prompt!
+        let bad_backend = MockCodeBackend {
+            preflight_err: Some("syntax error on line 1".to_owned()),
+            captured_requests: Mutex::new(Vec::new()),
+            emit_staged_patch: false,
+        };
+        let ctx_bad = ToolExecutionContext {
+            host: &host,
+            code_backend: Some(&bad_backend),
+            approval_policy: ApprovalPolicy::AskEveryMutation,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let preflight_fail = orch.execute_single(&slice_inv, &router, &ctx_bad, &prompter);
+        assert!(!preflight_fail.result.ok);
+        assert_eq!(
+            preflight_fail.result.output["error_code"],
+            json!("preflight_failed")
+        );
+        assert_eq!(
+            prompter.count.load(Ordering::SeqCst),
+            1,
+            "preflight failure must never trigger an approval prompt"
+        );
+    }
+
+    #[test]
+    fn bulk_overwrite_escalates_on_request_and_blank_write_policy_honored() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = AutoApprovePrompter::new();
+
+        // 1. Overwriting >= 50 non-blank cells escalates even under OnRequest.
+        let mut bulk_host = MockHost::new();
+        bulk_host.overwritten_cells = BULK_OVERWRITE_CONFIRM_THRESHOLD;
+        let ctx_bulk = ToolExecutionContext {
+            host: &bulk_host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let call = ToolInvocation {
+            turn_id: 1,
+            call_id: "b1".to_owned(),
+            name: "set_cells".to_owned(),
+            arguments: json!({ "edits": [{ "cell": "A1", "value": 1 }] }),
+        };
+        let res_bulk = orch.execute_single(&call, &router, &ctx_bulk, &prompter);
+        assert!(res_bulk.result.ok);
+        assert_eq!(
+            prompter.count.load(Ordering::SeqCst),
+            1,
+            "bulk overwrite >=50 must prompt under OnRequest"
+        );
+
+        // 2. AskEveryMutation with confirm_blank_writes=false skips prompt for blank writes only.
+        let blank_host = MockHost::new();
+        let ctx_blank = ToolExecutionContext {
+            host: &blank_host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::AskEveryMutation,
+            confirm_blank_writes: false,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let res_blank = orch.execute_single(&call, &router, &ctx_blank, &prompter);
+        assert!(res_blank.result.ok);
+        assert_eq!(
+            prompter.count.load(Ordering::SeqCst),
+            1,
+            "blank write with confirm_blank_writes=false should not prompt"
+        );
+    }
+
+    #[test]
+    fn read_only_tools_validate_arguments_and_dispatch_typed_queries() {
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+        let host = MockHost::new();
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = AutoApprovePrompter::new();
+        let ctx = ToolExecutionContext {
+            host: &host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::AskEveryMutation,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+
+        // Invalid verify_workbook_result (expected_amount without amount_col) rejected before host call.
+        let bad_verify = ToolInvocation {
+            turn_id: 1,
+            call_id: "r1".to_owned(),
+            name: "verify_workbook_result".to_owned(),
+            arguments: json!({ "range": "A1:D10", "expected_amount": "100.50" }),
+        };
+        let bad_res = orch.execute_single(&bad_verify, &router, &ctx, &prompter);
+        assert!(!bad_res.result.ok);
+        assert_eq!(bad_res.result.output["error_code"], json!("invalid_arguments"));
+
+        // Valid batch of read tools runs in parallel with 0 prompts and preserves order.
+        let reads = vec![
+            ToolInvocation {
+                turn_id: 1,
+                call_id: "q1".to_owned(),
+                name: "inspect_workbook".to_owned(),
+                arguments: json!({}),
+            },
+            ToolInvocation {
+                turn_id: 1,
+                call_id: "q2".to_owned(),
+                name: "profile_columns".to_owned(),
+                arguments: json!({ "sheet": "Sheet1", "range": "A1:D100", "mode": "exact", "header": true }),
+            },
+            ToolInvocation {
+                turn_id: 1,
+                call_id: "q3".to_owned(),
+                name: "eval_preview".to_owned(),
+                arguments: json!({ "formula": "=SUM(B2:B10)" }),
+            },
+            ToolInvocation {
+                turn_id: 1,
+                call_id: "q4".to_owned(),
+                name: "inspect_comments".to_owned(),
+                arguments: json!({ "status": "open", "limit": 20 }),
+            },
+            ToolInvocation {
+                turn_id: 1,
+                call_id: "q5".to_owned(),
+                name: "search_cells".to_owned(),
+                arguments: json!({ "query": "#REF!" }),
+            },
+        ];
+        let outcomes = orch.execute_batch(&reads, &router, &ctx, &prompter, true);
+        assert_eq!(outcomes.len(), 5);
+        assert!(outcomes.iter().all(|o| o.result.ok));
+        assert_eq!(prompter.count.load(Ordering::SeqCst), 0);
+        assert_eq!(outcomes[1].result.output["query"]["exact"], json!(true));
+        assert_eq!(outcomes[4].result.output["query"]["query"], json!("#REF!"));
+    }
+}

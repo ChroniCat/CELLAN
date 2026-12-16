@@ -3,32 +3,591 @@
 //! Owned by Wave-2 worker `runtime-core`.
 //!
 //! Security & test-isolation invariants:
-//! - Never writes API keys or secret headers into rollout files.
+//! - Never writes API keys, bearer tokens, or secret headers into rollout files.
 //! - Always respects isolated `%LOCALAPPDATA%` under `TestEnv` (never writes to
-//!   the developer's real profile during tests).
+//!   the developer's real profile or repository during tests).
 //! - Each line is a self-contained [`RolloutRecord`] JSON object so partial
 //!   writes or crashes leave all prior lines readable.
+//! - Uses a dedicated background writer thread with buffered I/O, explicit
+//!   [`RolloutRecorder::flush`], bounded retention / size rotation, and clean
+//!   [`RolloutRecorder::close`] / [`RolloutRecorder::stop`] teardown.
 
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::SystemTime;
 
-use super::protocol::{RolloutPayload, RolloutRecord, SessionId, now_unix_ms};
+use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256};
 
-/// Append-only JSONL rollout logger bound to a single session file.
+use super::context::SessionTranscript;
+use super::protocol::{
+    AgentItem, ApprovalDecision, ApprovalRule, ROLLOUT_SCHEMA_VERSION, RolloutPayload,
+    RolloutRecord, SessionId, TurnId, now_unix_ms,
+};
+
+/// Default per-file rotation limit (8 MiB).
+pub const DEFAULT_MAX_ROLLOUT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Default maximum number of rollout files kept per document directory.
+pub const DEFAULT_MAX_SESSIONS_PER_DOC: usize = 20;
+/// Default aggregate byte budget per document rollout directory (64 MiB).
+pub const DEFAULT_MAX_TOTAL_BYTES_PER_DOC: u64 = 64 * 1024 * 1024;
+/// Auto-flush buffer threshold inside the writer thread (8 KiB).
+const WRITER_FLUSH_THRESHOLD_BYTES: usize = 8 * 1024;
+
+/// Bounded retention and file-size rotation settings for [`RolloutRecorder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RolloutRetentionPolicy {
+    pub max_file_bytes: u64,
+    pub max_sessions_per_doc: usize,
+    pub max_total_bytes_per_doc: u64,
+}
+
+impl Default for RolloutRetentionPolicy {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: DEFAULT_MAX_ROLLOUT_FILE_BYTES,
+            max_sessions_per_doc: DEFAULT_MAX_SESSIONS_PER_DOC,
+            max_total_bytes_per_doc: DEFAULT_MAX_TOTAL_BYTES_PER_DOC,
+        }
+    }
+}
+
+/// Reconstructed runtime state loaded from an existing JSONL rollout file.
+#[derive(Clone, Debug, Default)]
+pub struct ResumedSessionState {
+    pub session_id: SessionId,
+    pub transcript: SessionTranscript,
+    pub approval_rules: Vec<ApprovalRule>,
+    pub last_seq: u64,
+    pub last_turn_id: TurnId,
+    pub skipped_corrupt_lines: usize,
+}
+
+// ============================================================================
+// Path Isolation & Doc-Key Helpers
+// ============================================================================
+
+/// Sanitizes an arbitrary identifier into a safe ASCII filename/directory segment.
+#[must_use]
+pub fn sanitize_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "default".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Computes a stable, filesystem-safe `<doc-key>` directory name for a workbook.
+#[must_use]
+pub fn doc_key_for_workbook(workbook_path: Option<&Path>, doc_uid: Option<u64>) -> String {
+    if let Some(path) = workbook_path {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let normalized = abs
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        let stripped = if let Some(unc) = normalized.strip_prefix("//?/unc/") {
+            format!("//{unc}")
+        } else {
+            normalized
+                .strip_prefix("//?/")
+                .unwrap_or(&normalized)
+                .to_owned()
+        };
+        let digest = hex::encode(Sha256::digest(stripped.as_bytes()));
+        return format!("wb-{}", &digest[..32]);
+    }
+    if let Some(uid) = doc_uid {
+        return format!("unsaved-{uid:016x}");
+    }
+    "scratch".to_owned()
+}
+
+fn check_safe_storage_dir(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return Err(format!("会话日志目录不能是重解析点: {}", path.display()));
+                }
+            }
+            if !meta.is_dir() {
+                return Err(format!("会话日志路径不是有效目录: {}", path.display()));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("检查会话日志目录失败 {}: {e}", path.display())),
+    }
+}
+
+/// Resolves `%LOCALAPPDATA%\CELLAN\ai_rollouts\<doc-key>\` strictly from the
+/// live `LOCALAPPDATA` environment variable (honoring `TestEnv` isolation).
+pub fn resolve_rollout_dir(doc_key: &str) -> Result<PathBuf, String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .ok_or_else(|| "无法定位有效的 LOCALAPPDATA 目录".to_owned())?;
+
+    let cellan_dir = local_app_data.join("CELLAN");
+    let rollouts_root = cellan_dir.join("ai_rollouts");
+    let doc_dir = rollouts_root.join(sanitize_path_segment(doc_key));
+
+    for dir in [&cellan_dir, &rollouts_root, &doc_dir] {
+        check_safe_storage_dir(dir)?;
+    }
+    fs::create_dir_all(&doc_dir)
+        .map_err(|e| format!("创建会话日志目录失败 {}: {e}", doc_dir.display()))?;
+    Ok(doc_dir)
+}
+
+// ============================================================================
+// Credential / Secret Redaction
+// ============================================================================
+
+fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "input_tokens"
+            | "cached_input_tokens"
+            | "output_tokens"
+            | "reasoning_tokens"
+            | "total_tokens"
+            | "tokens_before"
+            | "tokens_after"
+            | "max_context_tokens"
+            | "estimated_tokens_before"
+            | "estimated_tokens_after"
+    ) {
+        return false;
+    }
+    [
+        "api_key",
+        "apikey",
+        "authorization",
+        "password",
+        "passwd",
+        "secret",
+        "private_key",
+        "access_token",
+        "refresh_token",
+        "x-api-key",
+        "x_api_key",
+        "set-cookie",
+        "cookie",
+        "bearer",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn scrub_prefixed_token(input: &str, prefix: &str, min_tail: usize, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let token_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.'))
+            .count();
+        if token_len >= min_tail {
+            out.push_str(replacement);
+            rest = &after[token_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_bearer_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "bearer ";
+    if !lower.contains(needle) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(needle) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        let after_idx = start + needle.len();
+        let after = &input[after_idx..];
+        let tok_len = after
+            .bytes()
+            .take_while(|b| !b.is_ascii_whitespace() && !matches!(*b, b'"' | b'\'' | b',' | b'}'))
+            .count();
+        if tok_len >= 8 {
+            out.push_str("Bearer [REDACTED]");
+            cursor = after_idx + tok_len;
+        } else {
+            out.push_str(&input[start..after_idx]);
+            cursor = after_idx;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn scrub_inline_kv_secrets(input: &str) -> String {
+    let mut result = input.to_owned();
+    for key in ["api_key=", "apikey=", "password=", "secret="] {
+        let lower = result.to_ascii_lowercase();
+        if !lower.contains(key) {
+            continue;
+        }
+        let mut rebuilt = String::with_capacity(result.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(key) {
+            let start = cursor + rel;
+            rebuilt.push_str(&result[cursor..start + key.len()]);
+            let val_start = start + key.len();
+            let val_len = result[val_start..]
+                .bytes()
+                .take_while(|b| !b.is_ascii_whitespace() && !matches!(*b, b'&' | b'"' | b'\'' | b',' | b'}'))
+                .count();
+            if val_len > 0 {
+                rebuilt.push_str("[REDACTED]");
+                cursor = val_start + val_len;
+            } else {
+                cursor = val_start;
+            }
+        }
+        rebuilt.push_str(&result[cursor..]);
+        result = rebuilt;
+    }
+    result
+}
+
+fn sanitize_string(raw: &str) -> String {
+    let s1 = scrub_bearer_tokens(raw);
+    let s2 = scrub_prefixed_token(&s1, "sk-proj-", 12, "sk-[REDACTED]");
+    let s3 = scrub_prefixed_token(&s2, "sk-", 16, "sk-[REDACTED]");
+    let s4 = scrub_prefixed_token(&s3, "ghp_", 16, "[REDACTED]");
+    let s5 = scrub_prefixed_token(&s4, "AKIA", 14, "[REDACTED]");
+    scrub_inline_kv_secrets(&s5)
+}
+
+fn sanitize_json_value(val: &mut JsonValue) {
+    match val {
+        JsonValue::String(s) => {
+            let cleaned = sanitize_string(s);
+            if cleaned != *s {
+                *s = cleaned;
+            }
+        }
+        JsonValue::Array(arr) => {
+            for item in arr {
+                sanitize_json_value(item);
+            }
+        }
+        JsonValue::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if is_secret_key(key) {
+                    *child = JsonValue::String("[REDACTED]".to_owned());
+                } else {
+                    sanitize_json_value(child);
+                }
+            }
+        }
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+    }
+}
+
+fn serialize_sanitized_record(record: &RolloutRecord) -> Result<(RolloutRecord, String), String> {
+    let mut val =
+        serde_json::to_value(record).map_err(|e| format!("序列化会话日志失败: {e}"))?;
+    sanitize_json_value(&mut val);
+    let sanitized: RolloutRecord = serde_json::from_value(val.clone())
+        .map_err(|e| format!("校验脱敏会话日志失败: {e}"))?;
+    let line =
+        serde_json::to_string(&val).map_err(|e| format!("编码 JSONL 会话日志失败: {e}"))?;
+    Ok((sanitized, line))
+}
+
+// ============================================================================
+// Background Writer Thread & Size Rotation / Retention
+// ============================================================================
+
+enum WriterCmd {
+    Append {
+        line: String,
+        flush_now: bool,
+    },
+    Flush(mpsc::Sender<Result<(), String>>),
+    Close(mpsc::Sender<Result<(), String>>),
+}
+
+struct RolloutWriterLoop {
+    path: PathBuf,
+    policy: RolloutRetentionPolicy,
+    writer: BufWriter<File>,
+    file_bytes: u64,
+    buffered_bytes: usize,
+    rotation_index: u32,
+}
+
+impl RolloutWriterLoop {
+    fn open(path: PathBuf, policy: RolloutRetentionPolicy) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建会话日志目录失败 {}: {e}", parent.display()))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("打开会话日志文件失败 {}: {e}", path.display()))?;
+        let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            policy,
+            writer: BufWriter::new(file),
+            file_bytes,
+            buffered_bytes: 0,
+            rotation_index: 0,
+        })
+    }
+
+    fn write_line(&mut self, line: &str, flush_now: bool) -> Result<(), String> {
+        let incoming_len = (line.len() + 1) as u64;
+        if self.policy.max_file_bytes > 0
+            && self.file_bytes > 0
+            && self.file_bytes.saturating_add(incoming_len) > self.policy.max_file_bytes
+        {
+            self.rotate_file()?;
+        }
+
+        self.writer
+            .write_all(line.as_bytes())
+            .and_then(|()| self.writer.write_all(b"\n"))
+            .map_err(|e| format!("写入会话日志失败: {e}"))?;
+        self.file_bytes = self.file_bytes.saturating_add(incoming_len);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(line.len() + 1);
+
+        if flush_now || self.buffered_bytes >= WRITER_FLUSH_THRESHOLD_BYTES {
+            self.flush_inner()?;
+        }
+        Ok(())
+    }
+
+    fn flush_inner(&mut self) -> Result<(), String> {
+        self.writer
+            .flush()
+            .map_err(|e| format!("刷新会话日志缓冲区失败: {e}"))?;
+        self.buffered_bytes = 0;
+        Ok(())
+    }
+
+    fn rotate_file(&mut self) -> Result<(), String> {
+        self.flush_inner()?;
+        let parent = self
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session");
+        self.rotation_index = self.rotation_index.saturating_add(1);
+        let rotated_name = format!("{stem}.rot-{}-{}.jsonl", now_unix_ms(), self.rotation_index);
+        let rotated_path = parent.join(rotated_name);
+
+        // Close current writer before renaming on Windows (open handle blocks rename).
+        let placeholder_path = parent.join(format!(".{stem}.tmp-open"));
+        let placeholder = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&placeholder_path)
+            .map_err(|e| format!("轮转会话日志临时句柄失败: {e}"))?;
+        let old_writer = std::mem::replace(&mut self.writer, BufWriter::new(placeholder));
+        drop(old_writer);
+
+        if let Err(err) = fs::rename(&self.path, &rotated_path) {
+            // Re-open original file if rename failed.
+            let _ = fs::remove_file(&placeholder_path);
+            let reopened = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .map_err(|e| format!("轮转回退重开日志失败: {e}"))?;
+            self.writer = BufWriter::new(reopened);
+            return Err(format!("轮转会话日志重命名失败: {err}"));
+        }
+
+        let fresh = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("创建轮转后新会话日志失败: {e}"))?;
+        let old_placeholder = std::mem::replace(&mut self.writer, BufWriter::new(fresh));
+        drop(old_placeholder);
+        let _ = fs::remove_file(&placeholder_path);
+
+        self.file_bytes = 0;
+        self.buffered_bytes = 0;
+
+        let _ = enforce_retention(&parent, &self.policy, Some(&self.path));
+        Ok(())
+    }
+}
+
+/// Enforces `max_sessions_per_doc` and `max_total_bytes_per_doc` inside `dir`,
+/// deleting oldest `*.jsonl` files while preserving `preserve` (active session).
+pub fn enforce_retention(
+    dir: &Path,
+    policy: &RolloutRetentionPolicy,
+    preserve: Option<&Path>,
+) -> Result<usize, String> {
+    let files = RolloutRecorder::list_sessions(dir)?;
+    if files.is_empty() {
+        return Ok(0);
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut entries: Vec<(PathBuf, u64)> = Vec::with_capacity(files.len());
+    for file in files {
+        let len = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(len);
+        entries.push((file, len));
+    }
+
+    let mut removed = 0usize;
+    let mut kept_count = entries.len();
+    // `entries` is sorted newest-first, so remove from the tail (oldest first).
+    while let Some((path, size)) = entries.pop() {
+        let over_count =
+            policy.max_sessions_per_doc > 0 && kept_count > policy.max_sessions_per_doc;
+        let over_bytes =
+            policy.max_total_bytes_per_doc > 0 && total_bytes > policy.max_total_bytes_per_doc;
+        if !over_count && !over_bytes {
+            break;
+        }
+        if preserve.is_some_and(|p| p == path.as_path()) {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed = removed.saturating_add(1);
+            kept_count = kept_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(size);
+        }
+    }
+    Ok(removed)
+}
+
+// ============================================================================
+// RolloutRecorder Public API
+// ============================================================================
+
+/// Append-only buffered JSONL rollout logger bound to a single session file.
 #[derive(Debug)]
 pub struct RolloutRecorder {
     session_id: SessionId,
     path: PathBuf,
     next_seq: u64,
+    policy: RolloutRetentionPolicy,
+    tx: Option<mpsc::Sender<WriterCmd>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl RolloutRecorder {
-    /// Opens or creates a JSONL rollout file at `path`.
+    /// Opens or creates a JSONL rollout file at `path` using default retention.
     pub fn open(session_id: impl Into<SessionId>, path: PathBuf) -> Result<Self, String> {
+        Self::open_with_policy(session_id, path, RolloutRetentionPolicy::default())
+    }
+
+    /// Opens or creates a JSONL rollout file at `path` with explicit retention policy.
+    pub fn open_with_policy(
+        session_id: impl Into<SessionId>,
+        path: PathBuf,
+        policy: RolloutRetentionPolicy,
+    ) -> Result<Self, String> {
+        let session_id = session_id.into();
+        let next_seq = if path.is_file() {
+            Self::load_session(&path)
+                .ok()
+                .and_then(|recs| recs.iter().map(|r| r.seq).max())
+                .map_or(1, |s| s.saturating_add(1))
+        } else {
+            1
+        };
+
+        let mut writer_loop = RolloutWriterLoop::open(path.clone(), policy)?;
+        if let Some(parent) = path.parent() {
+            let _ = enforce_retention(parent, &policy, Some(&path));
+        }
+
+        let (tx, rx) = mpsc::channel::<WriterCmd>();
+        let worker = thread::Builder::new()
+            .name(format!("cellan-rollout-{}", sanitize_path_segment(&session_id)))
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WriterCmd::Append { line, flush_now } => {
+                            let _ = writer_loop.write_line(&line, flush_now);
+                        }
+                        WriterCmd::Flush(ack) => {
+                            let _ = ack.send(writer_loop.flush_inner());
+                        }
+                        WriterCmd::Close(ack) => {
+                            let res = writer_loop.flush_inner();
+                            let _ = ack.send(res);
+                            break;
+                        }
+                    }
+                }
+                let _ = writer_loop.flush_inner();
+            })
+            .map_err(|e| format!("启动会话日志后台写入线程失败: {e}"))?;
+
         Ok(Self {
-            session_id: session_id.into(),
+            session_id,
             path,
-            next_seq: 1,
+            next_seq,
+            policy,
+            tx: Some(tx),
+            worker: Some(worker),
         })
+    }
+
+    /// Creates a new JSONL rollout file under `%LOCALAPPDATA%\CELLAN\ai_rollouts\<doc-key>\`.
+    pub fn open_for_doc(
+        session_id: impl Into<SessionId>,
+        doc_key: &str,
+        policy: RolloutRetentionPolicy,
+    ) -> Result<Self, String> {
+        let session_id = session_id.into();
+        let dir = resolve_rollout_dir(doc_key)?;
+        let safe_session = sanitize_path_segment(&session_id);
+        let file_name = format!("rollout-{}-{}.jsonl", now_unix_ms(), safe_session);
+        let path = dir.join(file_name);
+        Self::open_with_policy(session_id, path, policy)
     }
 
     #[must_use]
@@ -41,20 +600,459 @@ impl RolloutRecorder {
         &self.session_id
     }
 
-    /// Appends one [`RolloutPayload`] entry as a single JSONL line.
-    pub fn record(&mut self, payload: RolloutPayload) -> Result<RolloutRecord, String> {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
-        Ok(RolloutRecord::new(seq, now_unix_ms(), self.session_id.clone(), payload))
+    #[must_use]
+    pub fn retention_policy(&self) -> RolloutRetentionPolicy {
+        self.policy
     }
 
-    /// Loads all valid [`RolloutRecord`] entries from an existing JSONL rollout file.
-    pub fn load_session(_path: &Path) -> Result<Vec<RolloutRecord>, String> {
-        Ok(Vec::new())
+    /// Appends one [`RolloutPayload`] entry as a single sanitized JSONL line.
+    pub fn record(&mut self, payload: RolloutPayload) -> Result<RolloutRecord, String> {
+        let Some(tx) = &self.tx else {
+            return Err("会话日志记录器已关闭".to_owned());
+        };
+        let flush_now = matches!(
+            payload,
+            RolloutPayload::SessionMeta { .. }
+                | RolloutPayload::Approval { .. }
+                | RolloutPayload::PatchCommitted { .. }
+                | RolloutPayload::Compaction { .. }
+                | RolloutPayload::TurnFinished { .. }
+        );
+        let seq = self.next_seq;
+        let raw_record =
+            RolloutRecord::new(seq, now_unix_ms(), self.session_id.clone(), payload);
+        let (sanitized, line) = serialize_sanitized_record(&raw_record)?;
+        tx.send(WriterCmd::Append { line, flush_now })
+            .map_err(|_| "会话日志写入线程已退出".to_owned())?;
+        self.next_seq = self.next_seq.saturating_add(1);
+        Ok(sanitized)
+    }
+
+    /// Flushes all queued JSONL records synchronously to disk.
+    pub fn flush(&mut self) -> Result<(), String> {
+        let Some(tx) = &self.tx else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(WriterCmd::Flush(ack_tx))
+            .map_err(|_| "会话日志写入线程已退出".to_owned())?;
+        ack_rx
+            .recv()
+            .map_err(|_| "等待会话日志刷新回执失败".to_owned())?
+    }
+
+    /// Flushes pending lines and cleanly closes the background writer thread.
+    pub fn close(&mut self) -> Result<(), String> {
+        let mut flush_res = Ok(());
+        if let Some(tx) = self.tx.take() {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if tx.send(WriterCmd::Close(ack_tx)).is_ok() {
+                if let Ok(res) = ack_rx.recv() {
+                    flush_res = res;
+                }
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        flush_res
+    }
+
+    /// Alias for [`Self::close`].
+    pub fn stop(&mut self) -> Result<(), String> {
+        self.close()
+    }
+
+    /// Loads all valid [`RolloutRecord`] entries from an existing JSONL rollout
+    /// file, tolerating a truncated or corrupted trailing line after crashes.
+    pub fn load_session(path: &Path) -> Result<Vec<RolloutRecord>, String> {
+        let (records, _) = load_session_with_diagnostics(path)?;
+        Ok(records)
+    }
+
+    /// Reconstructs transcript items and session approval rules from a JSONL
+    /// rollout file for session resume.
+    pub fn resume_session(path: &Path) -> Result<ResumedSessionState, String> {
+        let (records, skipped_corrupt_lines) = load_session_with_diagnostics(path)?;
+        let mut session_id = String::new();
+        let mut replayed_items: Vec<AgentItem> = Vec::new();
+        let mut approval_rules: Vec<ApprovalRule> = Vec::new();
+        let mut seen_rules: HashSet<ApprovalRule> = HashSet::new();
+        let mut last_seq = 0_u64;
+        let mut last_turn_id = 0_u64;
+
+        for rec in records {
+            if session_id.is_empty() {
+                session_id = rec.session_id.clone();
+            }
+            if rec.seq > last_seq {
+                last_seq = rec.seq;
+            }
+            match rec.payload {
+                RolloutPayload::TurnStarted { turn_id, .. }
+                | RolloutPayload::TurnFinished { turn_id, .. }
+                | RolloutPayload::PatchCommitted { turn_id, .. }
+                | RolloutPayload::Compaction { turn_id, .. } => {
+                    if turn_id > last_turn_id {
+                        last_turn_id = turn_id;
+                    }
+                }
+                RolloutPayload::Approval {
+                    decision: ApprovalDecision::ApproveForSession { rule },
+                    ..
+                } => {
+                    if seen_rules.insert(rule.clone()) {
+                        approval_rules.push(rule);
+                    }
+                }
+                RolloutPayload::Item(item) => {
+                    if let AgentItem::CompactionSummary { compacted_items, .. } = &item {
+                        let drop_count = (*compacted_items).min(replayed_items.len());
+                        if drop_count > 0 {
+                            replayed_items.drain(0..drop_count);
+                        }
+                        replayed_items.insert(0, item);
+                    } else {
+                        replayed_items.push(item);
+                    }
+                }
+                RolloutPayload::SessionMeta { .. } | RolloutPayload::Approval { .. } => {}
+            }
+        }
+
+        Ok(ResumedSessionState {
+            session_id,
+            transcript: SessionTranscript::from_items(replayed_items),
+            approval_rules,
+            last_seq,
+            last_turn_id,
+            skipped_corrupt_lines,
+        })
     }
 
     /// Lists available session rollout files inside `dir`, newest first.
-    pub fn list_sessions(_dir: &Path) -> Result<Vec<PathBuf>, String> {
-        Ok(Vec::new())
+    pub fn list_sessions(dir: &Path) -> Result<Vec<PathBuf>, String> {
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let read_dir = fs::read_dir(dir)
+            .map_err(|e| format!("列举会话日志目录失败 {}: {e}", dir.display()))?;
+        let mut found: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+        for entry in read_dir {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let is_jsonl = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+            if !is_jsonl || !path.is_file() {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            found.push((modified, name, path));
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        Ok(found.into_iter().map(|(_, _, p)| p).collect())
+    }
+}
+
+impl Drop for RolloutRecorder {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn load_session_with_diagnostics(path: &Path) -> Result<(Vec<RolloutRecord>, usize), String> {
+    let file = File::open(path)
+        .map_err(|e| format!("打开会话日志文件失败 {}: {e}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut records = Vec::new();
+    let mut skipped_corrupt = 0usize;
+
+    for line_res in reader.lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => {
+                skipped_corrupt = skipped_corrupt.saturating_add(1);
+                continue;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<RolloutRecord>(trimmed) {
+            Ok(rec) if rec.schema_version <= ROLLOUT_SCHEMA_VERSION => {
+                records.push(rec);
+            }
+            _ => {
+                skipped_corrupt = skipped_corrupt.saturating_add(1);
+            }
+        }
+    }
+
+    Ok((records, skipped_corrupt))
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_runtime::protocol::{
+        ApprovalPolicy, CompactionMode, RiskLevel, TokenUsage, ToolSource, TurnEndStatus, WireApi,
+    };
+    use crate::test_env::TestEnv;
+
+    #[test]
+    fn rollout_writes_flushes_reloads_and_respects_test_env_isolation() {
+        let env = TestEnv::new("ai-rollout-iso");
+        let doc_key = doc_key_for_workbook(Some(&env.path("books/ledger.xlsx")), Some(42));
+        let mut rec = RolloutRecorder::open_for_doc(
+            "sess-alpha",
+            &doc_key,
+            RolloutRetentionPolicy::default(),
+        )
+        .expect("open_for_doc");
+
+        // Must strictly live under the isolated TestEnv LOCALAPPDATA profile!
+        assert!(
+            rec.path().starts_with(env.profile().join("CELLAN").join("ai_rollouts")),
+            "rollout path {} must stay under TestEnv profile {}",
+            rec.path().display(),
+            env.profile().display()
+        );
+
+        rec.record(RolloutPayload::SessionMeta {
+            doc_uid: Some(42),
+            model: "gpt-5".to_owned(),
+            provider_id: "openai".to_owned(),
+            wire_api: WireApi::Responses,
+        })
+        .unwrap();
+        rec.record(RolloutPayload::TurnStarted {
+            turn_id: 1,
+            approval_policy: ApprovalPolicy::OnRequest,
+        })
+        .unwrap();
+        rec.record(RolloutPayload::Item(AgentItem::UserMessage {
+            id: 1,
+            text: "请汇总本月费用".to_owned(),
+            attachments: Vec::new(),
+            steered: false,
+        }))
+        .unwrap();
+        rec.record(RolloutPayload::Item(AgentItem::ToolCall {
+            id: 2,
+            call_id: "call_1".to_owned(),
+            name: "inspect_sheet".to_owned(),
+            arguments: serde_json::json!({"sheet": "Sheet1"}),
+            source: ToolSource::Native,
+        }))
+        .unwrap();
+        rec.record(RolloutPayload::Item(AgentItem::ToolOutput {
+            id: 3,
+            call_id: "call_1".to_owned(),
+            tool_name: "inspect_sheet".to_owned(),
+            ok: true,
+            output: serde_json::json!({"ok": true, "rows": 12}),
+            summary: "12 rows".to_owned(),
+            is_denied: false,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        }))
+        .unwrap();
+        let rule = ApprovalRule::ToolName {
+            tool: "apply_workbook_patch".to_owned(),
+        };
+        rec.record(RolloutPayload::Approval {
+            approval_id: 7,
+            tool_name: "apply_workbook_patch".to_owned(),
+            risk: RiskLevel::ReversibleWrite,
+            decision: ApprovalDecision::ApproveForSession { rule: rule.clone() },
+        })
+        .unwrap();
+        rec.record(RolloutPayload::TurnFinished {
+            turn_id: 1,
+            status: TurnEndStatus::Completed,
+            usage: TokenUsage {
+                input_tokens: 50,
+                cached_input_tokens: 20,
+                output_tokens: 15,
+                reasoning_tokens: 0,
+                total_tokens: 65,
+            },
+        })
+        .unwrap();
+
+        let path = rec.path().to_path_buf();
+        rec.flush().unwrap();
+        rec.close().unwrap();
+
+        let records = RolloutRecorder::load_session(&path).unwrap();
+        assert_eq!(records.len(), 7);
+        assert_eq!(records[0].seq, 1);
+        assert_eq!(records[6].seq, 7);
+
+        let resumed = RolloutRecorder::resume_session(&path).unwrap();
+        assert_eq!(resumed.session_id, "sess-alpha");
+        assert_eq!(resumed.last_seq, 7);
+        assert_eq!(resumed.last_turn_id, 1);
+        assert_eq!(resumed.transcript.len(), 3);
+        assert_eq!(resumed.approval_rules, vec![rule]);
+        assert_eq!(resumed.skipped_corrupt_lines, 0);
+
+        let dir = path.parent().unwrap();
+        let listed = RolloutRecorder::list_sessions(dir).unwrap();
+        assert_eq!(listed, vec![path]);
+    }
+
+    #[test]
+    fn rollout_redacts_secrets_and_tolerates_corrupt_trailing_line() {
+        let env = TestEnv::new("ai-rollout-redact");
+        let path = env.path("rollouts/session.jsonl");
+        let mut rec = RolloutRecorder::open("sess-sec", path.clone()).unwrap();
+
+        rec.record(RolloutPayload::Item(AgentItem::UserMessage {
+            id: 1,
+            text: "Authorization: Bearer supersecret_token_987654321 and sk-1234567890abcdefghij"
+                .to_owned(),
+            attachments: Vec::new(),
+            steered: false,
+        }))
+        .unwrap();
+        rec.record(RolloutPayload::Item(AgentItem::ToolOutput {
+            id: 2,
+            call_id: "c1".to_owned(),
+            tool_name: "inspect_sheet".to_owned(),
+            ok: true,
+            output: serde_json::json!({
+                "api_key": "my-live-key-value",
+                "authorization": "Bearer xyz987654321",
+                "total_tokens": 123,
+                "normal": "safe_value"
+            }),
+            summary: "ok".to_owned(),
+            is_denied: false,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        }))
+        .unwrap();
+        rec.close().unwrap();
+
+        let raw_disk = fs::read_to_string(&path).unwrap();
+        assert!(!raw_disk.contains("supersecret_token_987654321"));
+        assert!(!raw_disk.contains("sk-1234567890abcdefghij"));
+        assert!(!raw_disk.contains("my-live-key-value"));
+        assert!(!raw_disk.contains("xyz987654321"));
+        assert!(raw_disk.contains("[REDACTED]"));
+        assert!(raw_disk.contains("\"total_tokens\":123"));
+        assert!(raw_disk.contains("safe_value"));
+
+        // Simulate power-loss crash leaving a truncated JSON line at EOF.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"schema_version\":1,\"seq\":99,\"trunc").unwrap();
+        drop(file);
+
+        let resumed = RolloutRecorder::resume_session(&path).unwrap();
+        assert_eq!(resumed.transcript.len(), 2);
+        assert_eq!(resumed.skipped_corrupt_lines, 1);
+    }
+
+    #[test]
+    fn rollout_resumes_compacted_transcript_and_enforces_rotation_retention() {
+        let env = TestEnv::new("ai-rollout-rotate");
+        let dir = env.path("doc_rollouts");
+        let path = dir.join("active.jsonl");
+
+        // Test compaction replay semantics.
+        {
+            let mut rec = RolloutRecorder::open("sess-compact", path.clone()).unwrap();
+            for id in 1..=4_u64 {
+                rec.record(RolloutPayload::Item(AgentItem::UserMessage {
+                    id,
+                    text: format!("msg {id}"),
+                    attachments: Vec::new(),
+                    steered: false,
+                }))
+                .unwrap();
+            }
+            rec.record(RolloutPayload::Compaction {
+                turn_id: 2,
+                mode: CompactionMode::DeterministicFallback,
+                tokens_before: 1000,
+                tokens_after: 300,
+            })
+            .unwrap();
+            rec.record(RolloutPayload::Item(AgentItem::CompactionSummary {
+                id: 5,
+                summary_text: "compacted 2 oldest items".to_owned(),
+                compacted_items: 2,
+                estimated_tokens_before: 1000,
+                estimated_tokens_after: 300,
+                mode: CompactionMode::DeterministicFallback,
+            }))
+            .unwrap();
+            rec.record(RolloutPayload::Item(AgentItem::UserMessage {
+                id: 6,
+                text: "msg 6".to_owned(),
+                attachments: Vec::new(),
+                steered: true,
+            }))
+            .unwrap();
+            rec.close().unwrap();
+
+            let resumed = RolloutRecorder::resume_session(&path).unwrap();
+            assert_eq!(resumed.transcript.len(), 4);
+            assert!(matches!(
+                resumed.transcript.items()[0],
+                AgentItem::CompactionSummary { id: 5, .. }
+            ));
+            assert_eq!(resumed.transcript.items()[1].item_id(), 3);
+            assert_eq!(resumed.transcript.items()[2].item_id(), 4);
+            assert_eq!(resumed.transcript.items()[3].item_id(), 6);
+        }
+
+        // Test bounded size rotation & max_sessions_per_doc retention.
+        let rot_dir = env.path("rot_dir");
+        let rot_path = rot_dir.join("rollout-main.jsonl");
+        let policy = RolloutRetentionPolicy {
+            max_file_bytes: 512,
+            max_sessions_per_doc: 3,
+            max_total_bytes_per_doc: 4096,
+        };
+        let mut rec = RolloutRecorder::open_with_policy("sess-rot", rot_path.clone(), policy)
+            .expect("open_with_policy");
+        for i in 1..=10_u64 {
+            rec.record(RolloutPayload::Item(AgentItem::UserMessage {
+                id: i,
+                text: format!("record-{i}-{}", "x".repeat(220)),
+                attachments: Vec::new(),
+                steered: false,
+            }))
+            .unwrap();
+        }
+        rec.flush().unwrap();
+        rec.close().unwrap();
+
+        let files = RolloutRecorder::list_sessions(&rot_dir).unwrap();
+        assert!(files.contains(&rot_path));
+        assert!(
+            files.len() <= policy.max_sessions_per_doc,
+            "expected <= {} files after rotation/retention, got {}",
+            policy.max_sessions_per_doc,
+            files.len()
+        );
     }
 }

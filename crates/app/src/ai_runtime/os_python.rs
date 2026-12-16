@@ -1,26 +1,267 @@
 //! Optional Windows OS-sandboxed local Python execution backend
-//! (`OsPythonBackend`), using Windows Restricted Token + Job Object isolation.
+//! (`OsPythonBackend`), using Windows Restricted Token + Job Object + UI
+//! restriction isolation and a framed stdio JSON-lines bridge to CELLAN's
+//! [`WorkbookBridge`].
 //!
 //! Owned by Wave-2 worker `sandbox-mcp`.
 //!
-//! Security model (opt-in, always requires approval unless `ApprovalPolicy::Never`):
-//! - Discovers a vetted local `python.exe` (or user-configured interpreter path).
-//! - Spawns with `CREATE_NO_WINDOW`, stripped environment, a Windows Job Object
-//!   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, commit memory ceiling, process cap),
-//!   and a Windows Restricted Token (`CreateRestrictedToken` with
-//!   `DISABLE_MAX_PRIVILEGE` + low-integrity/minimal privileges) via `windows-sys`.
-//! - Stages read-only input snapshots / virtual paths and enforces create-only
-//!   output staging so existing user files can never be overwritten or deleted.
-//! - Degrades gracefully (`is_available() == false`) when no interpreter is found.
+//! Security & reliability model:
+//! - Auto-detects or validates an explicit local Python 3.8+ runtime (skipping
+//!   Windows Store app execution aliases).
+//! - Spawns every execution under a Windows Job Object enforcing:
+//!   * `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (zero orphan processes on exit/drop),
+//!   * hard per-process & job commit memory ceiling + IOCP OOM notification,
+//!   * `ActiveProcessLimit`,
+//!   * `JobObjectBasicUIRestrictions` (blocks clipboard, desktop, window handles),
+//!   * `CREATE_NO_WINDOW`.
+//! - Attempts Windows Restricted Token (`OpenProcessToken` + `CreateRestrictedToken`
+//!   with `DISABLE_MAX_PRIVILEGE` + `CreateProcessAsUserW` with `CREATE_SUSPENDED`
+//!   -> `AssignProcessToJobObject` -> `ResumeThread`), falling back cleanly with
+//!   explicit diagnostic metadata if the current account lacks token-assignment
+//!   privilege while ALWAYS enforcing Job Object + scrubbed environment + isolated
+//!   empty working directory.
+//! - Runs all CELLAN workbook/file/export host calls over framed JSON-lines stdio
+//!   into the parent's [`WorkbookBridge`] and create-only `fs_guard`, so every
+//!   workbook write still lands as an atomic [`StagedWorkbookPatch`].
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value as JsonValue, json};
 
+use crate::ai_sandbox::fs_guard::{OutputDirSpec, ReadOnlyMounts};
+use crate::ai_sandbox::host_ops::WorkbookBridge;
+use crate::ai_sandbox::protocol::{
+    DEFAULT_IDLE_TIMEOUT_MS, HostExcType, HostRequest, HostResponse, MAX_IPC_LINE_BYTES,
+    SandboxProgress,
+};
+use crate::ai_sandbox::SandboxHost;
+
+use super::sandbox_backend::{
+    GuardedSandboxHost, InternalizedSliceRunner, SliceAttemptOutcome, box_staged_patch,
+    build_sandbox_limits, exported_records_from_created, is_image_limit_error, link_sandbox_cancel,
+    mount_specs_from_attachments, sanitize_json_with_mounts, workbook_from_snapshot,
+};
 use super::traits::{
     CancelToken, CodeExecOutcome, CodeExecRequest, CodeExecutionBackend, SandboxBackendKind,
     SandboxProgressEvent, WorkbookHostPort,
 };
+
+const OS_PY_FRAME_PREFIX: &str = "\x1eCELLAN_OSPY1 ";
+const OS_PY_MAX_CODE_BYTES: usize = 2 * 1024 * 1024;
+const OS_PY_MAX_STDOUT_BYTES: usize = 64 * 1024;
+const OS_PY_MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
+const OS_PY_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const OS_PY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const OS_PY_MIN_PYTHON_MINOR: u32 = 8;
+
+const KILL_NONE: u8 = 0;
+const KILL_CANCELLED: u8 = 1;
+const KILL_WALL_TIMEOUT: u8 = 2;
+const KILL_IDLE_TIMEOUT: u8 = 3;
+const KILL_OOM: u8 = 4;
+
+static ISOLATED_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const PYTHON_LOADER_ONE_LINER: &str =
+    "import sys,json; exec(compile(json.loads(sys.stdin.readline()), '<cellan_shim>', 'exec'))";
+
+/// Self-contained Python bootstrap shim streamed over stdin line 0.
+///
+/// Saves real IPC pipes (`_ipc_in`, `_ipc_out`), redirects user `sys.stdout` to
+/// a bounded buffer and `sys.stdin` to empty, registers all CELLAN host bridge
+/// callables, executes user code with trailing-expression value capture, and
+/// replies over framed JSON-lines.
+const PYTHON_BOOTSTRAP_SHIM: &str = r#"
+import ast
+import datetime
+import decimal
+import io
+import json
+import os
+import sys
+import traceback
+
+_PREFIX = "\x1eCELLAN_OSPY1 "
+_ipc_in = sys.stdin
+_ipc_out = sys.stdout
+_MAX_JSON_DEPTH = 32
+
+class _BoundedOut(io.StringIO):
+    def __init__(self, limit):
+        super().__init__()
+        self._limit = max(1024, int(limit))
+        self._written = 0
+        self._truncated = False
+
+    def write(self, s):
+        if not isinstance(s, str):
+            s = str(s)
+        if self._truncated:
+            return len(s)
+        rem = self._limit - self._written
+        if len(s) <= rem:
+            self._written += len(s)
+            return super().write(s)
+        if rem > 0:
+            super().write(s[:rem])
+            self._written += rem
+        super().write("\n... [stdout truncated]")
+        self._truncated = True
+        return len(s)
+
+def _json_safe(obj, depth=0):
+    if depth > _MAX_JSON_DEPTH:
+        return "<max depth>"
+    if obj is None or isinstance(obj, (bool, int)):
+        return obj
+    if isinstance(obj, float):
+        if obj != obj or obj == float("inf") or obj == float("-inf"):
+            return None
+        return obj
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, decimal.Decimal):
+        if obj.is_nan() or obj.is_infinite():
+            return None
+        return float(obj)
+    if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
+        return obj.isoformat()
+    if isinstance(obj, bytes):
+        return f"<bytes len={len(obj)}>"
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_json_safe(x, depth + 1) for x in obj]
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v, depth + 1) for k, v in obj.items()}
+    return str(obj)
+
+def _send(msg):
+    line = _PREFIX + json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n"
+    _ipc_out.write(line)
+    _ipc_out.flush()
+
+def _recv():
+    while True:
+        raw = _ipc_in.readline()
+        if not raw:
+            return None
+        if raw.startswith(_PREFIX):
+            return json.loads(raw[len(_PREFIX):])
+
+_EXC_MAP = {
+    "ValueError": ValueError,
+    "TypeError": TypeError,
+    "PermissionError": PermissionError,
+    "FileNotFoundError": FileNotFoundError,
+    "FileExistsError": FileExistsError,
+    "RuntimeError": RuntimeError,
+    "IndexError": IndexError,
+    "KeyError": KeyError,
+    "OSError": OSError,
+    "NameError": NameError,
+}
+
+_next_call_id = 0
+
+def _ipc_host_call(name, args, kwargs):
+    global _next_call_id
+    _next_call_id += 1
+    cid = _next_call_id
+    _send({
+        "type": "host_call",
+        "id": cid,
+        "name": name,
+        "args": _json_safe(list(args)),
+        "kwargs": _json_safe(dict(kwargs)),
+    })
+    reply = _recv()
+    if reply is None:
+        raise RuntimeError("CELLAN host IPC closed")
+    if reply.get("type") != "host_reply" or reply.get("id") != cid:
+        raise RuntimeError("CELLAN host IPC protocol mismatch")
+    if reply.get("status") == "ok":
+        return reply.get("value")
+    exc_cls = _EXC_MAP.get(reply.get("exc_type", "RuntimeError"), RuntimeError)
+    raise exc_cls(reply.get("message", "host call failed"))
+
+def _make_host_fn(fn_name):
+    def _fn(*args, **kwargs):
+        return _ipc_host_call(fn_name, args, kwargs)
+    _fn.__name__ = fn_name
+    return _fn
+
+def _run():
+    _send({
+        "type": "ready",
+        "pid": os.getpid(),
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+    })
+    req = _recv()
+    if req is None or req.get("type") != "exec":
+        return
+    code = req.get("code", "")
+    host_fns = req.get("host_functions", [])
+    max_stdout = req.get("max_stdout_bytes", 65536)
+
+    out_buf = _BoundedOut(max_stdout)
+    sys.stdout = out_buf
+    sys.stdin = io.StringIO("")
+
+    ns = {"__name__": "__main__", "__builtins__": __builtins__}
+    for fn_name in host_fns:
+        ns[fn_name] = _make_host_fn(fn_name)
+
+    try:
+        tree = ast.parse(code, "<cellan_script>", "exec")
+        last_expr = None
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            last_expr = ast.Expression(body=tree.body.pop().value)
+            ast.fix_missing_locations(last_expr)
+        if tree.body:
+            exec(compile(tree, "<cellan_script>", "exec"), ns, ns)
+        val = eval(compile(last_expr, "<cellan_script>", "eval"), ns, ns) if last_expr is not None else None
+        _send({
+            "type": "finished",
+            "ok": True,
+            "value": _json_safe(val),
+            "stdout": out_buf.getvalue(),
+            "error": None,
+            "error_type": None,
+        })
+    except MemoryError as exc:
+        _send({
+            "type": "finished",
+            "ok": False,
+            "value": None,
+            "stdout": out_buf.getvalue(),
+            "error": f"MemoryError: {exc}",
+            "error_type": "MemoryError",
+        })
+    except BaseException as exc:
+        tb = traceback.format_exc(limit=8)
+        _send({
+            "type": "finished",
+            "ok": False,
+            "value": None,
+            "stdout": out_buf.getvalue(),
+            "error": f"{type(exc).__name__}: {exc}\n{tb}".strip(),
+            "error_type": type(exc).__name__,
+        })
+
+_run()
+"#;
+
+// ============================================================================
+// Public Configuration & Runtime Discovery
+// ============================================================================
 
 /// Configuration for [`OsPythonBackend`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,20 +287,1543 @@ impl Default for OsPythonConfig {
     }
 }
 
+/// Verified local Python 3 runtime discovered by [`detect_python_runtime`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedPythonRuntime {
+    pub executable: PathBuf,
+    pub version: String,
+    pub source: String,
+}
+
+/// Diagnostic details describing which OS-level isolation primitives applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IsolationDiagnostics {
+    pub job_object_applied: bool,
+    pub ui_restrictions_applied: bool,
+    pub restricted_token_applied: bool,
+    pub restricted_token_fallback_reason: Option<String>,
+    pub memory_limit_bytes: usize,
+    pub active_process_limit: u32,
+    pub isolated_cwd_used: bool,
+    pub scrubbed_env_count: usize,
+}
+
+/// Returns `true` when `key` represents a sensitive credential, proxy, or host
+/// profile variable that must NEVER be passed into an isolated Python child.
+#[must_use]
+pub fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    const SENSITIVE_SUBSTRINGS: &[&str] = &[
+        "API_KEY",
+        "APIKEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+        "AUTH",
+        "PROXY",
+        "COOKIE",
+        "SESSION",
+        "ACCESS_KEY",
+    ];
+    if SENSITIVE_SUBSTRINGS.iter().any(|pat| upper.contains(pat)) {
+        return true;
+    }
+    const SENSITIVE_EXACT_OR_PREFIX: &[&str] = &[
+        "USERPROFILE",
+        "HOME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERNAME",
+        "USERDOMAIN",
+        "COMPUTERNAME",
+        "OPENAI_",
+        "DEEPSEEK_",
+        "ANTHROPIC_",
+        "GEMINI_",
+        "AZURE_",
+        "AWS_",
+        "GCP_",
+        "GOOGLE_",
+        "CELLAN_",
+    ];
+    SENSITIVE_EXACT_OR_PREFIX
+        .iter()
+        .any(|pat| upper == *pat || (pat.ends_with('_') && upper.starts_with(pat)))
+}
+
+/// Builds a strictly allowlisted, scrubbed environment map for the child Python
+/// process, ensuring zero sensitive variables leak from the host environment.
+#[must_use]
+pub fn build_scrubbed_env(
+    parent_env: &[(String, String)],
+    isolated_temp_dir: &Path,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    const ALLOWED_OS_KEYS: &[&str] = &[
+        "SYSTEMROOT",
+        "WINDIR",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    ];
+    for (k, v) in parent_env {
+        if is_sensitive_env_key(k) {
+            continue;
+        }
+        let upper = k.to_ascii_uppercase();
+        if ALLOWED_OS_KEYS.contains(&upper.as_str()) {
+            out.insert(upper, v.clone());
+        }
+    }
+    let temp_str = isolated_temp_dir.to_string_lossy().into_owned();
+    out.insert("TEMP".to_owned(), temp_str.clone());
+    out.insert("TMP".to_owned(), temp_str);
+    out.insert("PYTHONNOUSERSITE".to_owned(), "1".to_owned());
+    out.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    out.insert("PYTHONUTF8".to_owned(), "1".to_owned());
+    out.insert("PYTHONIOENCODING".to_owned(), "utf-8".to_owned());
+    out.insert("PYTHONHASHSEED".to_owned(), "0".to_owned());
+    out
+}
+
+fn current_parent_env() -> Vec<(String, String)> {
+    std::env::vars().collect()
+}
+
+fn is_windows_store_alias(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\windowsapps\\") || lower.contains("/windowsapps/")
+}
+
+/// Probes `exe` to verify it is a working Python 3.8+ interpreter.
+fn probe_python_version(exe: &Path) -> Option<String> {
+    if !exe.is_file() || is_windows_store_alias(exe) {
+        return None;
+    }
+    let isolated_dir = IsolatedRunDir::create("probe").ok()?;
+    let env = build_scrubbed_env(&current_parent_env(), isolated_dir.path());
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "-I",
+        "-c",
+        "import sys; v=sys.version_info; print(f'{v.major}.{v.minor}.{v.micro}')",
+    ])
+    .current_dir(isolated_dir.path())
+    .env_clear()
+    .envs(&env)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + OS_PY_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(mut pipe) = child.stdout.take() {
+                    let _ = pipe.read_to_string(&mut stdout);
+                }
+                let ver = stdout.trim();
+                let mut parts = ver.split('.');
+                let major: u32 = parts.next()?.parse().ok()?;
+                let minor: u32 = parts.next()?.parse().ok()?;
+                if major == 3 && minor >= OS_PY_MIN_PYTHON_MINOR {
+                    return Some(ver.to_owned());
+                }
+                return None;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Auto-detects or validates a local/intranet Python 3.8+ executable.
+///
+/// Skips Microsoft Store `WindowsApps` app execution aliases and verifies
+/// version >= 3.8 using an isolated probe subprocess.
+#[must_use]
+pub fn detect_python_runtime(explicit: Option<&Path>) -> Option<DetectedPythonRuntime> {
+    if let Some(path) = explicit {
+        let version = probe_python_version(path)?;
+        return Some(DetectedPythonRuntime {
+            executable: path.to_path_buf(),
+            version,
+            source: "explicit".to_owned(),
+        });
+    }
+
+    // 1. Probe PATH entries (skipping WindowsApps store stub).
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for bin in ["python.exe", "python3.exe", "python3", "python"] {
+                let candidate = dir.join(bin);
+                if let Some(version) = probe_python_version(&candidate) {
+                    return Some(DetectedPythonRuntime {
+                        executable: candidate,
+                        version,
+                        source: "PATH".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Probe standard Windows Python 3 installation folders (newest first).
+    let mut standard_roots: Vec<PathBuf> = Vec::new();
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        standard_roots.push(PathBuf::from(local_app_data).join("Programs").join("Python"));
+    }
+    standard_roots.push(PathBuf::from(r"C:\Program Files"));
+    standard_roots.push(PathBuf::from(r"C:\"));
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in standard_roots {
+        let Ok(rd) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            if lower.starts_with("python3") {
+                let exe = entry.path().join("python.exe");
+                if exe.is_file() {
+                    candidates.push(exe);
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.reverse();
+    for candidate in candidates {
+        if let Some(version) = probe_python_version(&candidate) {
+            return Some(DetectedPythonRuntime {
+                executable: candidate,
+                version,
+                source: "standard_install".to_owned(),
+            });
+        }
+    }
+
+    // 3. Last resort: Windows Python Launcher (`py.exe -3`).
+    #[cfg(windows)]
+    {
+        let py_launcher = Path::new(r"C:\Windows\py.exe");
+        if py_launcher.is_file() {
+            let mut cmd = Command::new(py_launcher);
+            cmd.args(["-3", "-c", "import sys; print(sys.executable)"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            {
+                use std::os::windows::process::CommandExt;
+                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(output) = cmd.output()
+                && output.status.success()
+            {
+                let exe_str = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                if !exe_str.is_empty() {
+                    let exe = PathBuf::from(exe_str);
+                    if let Some(version) = probe_python_version(&exe) {
+                        return Some(DetectedPythonRuntime {
+                            executable: exe,
+                            version,
+                            source: "py_launcher".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+// ============================================================================
+// Isolated Per-Run Temporary Directory (RAII)
+// ============================================================================
+
+struct IsolatedRunDir {
+    path: PathBuf,
+}
+
+impl IsolatedRunDir {
+    fn create(tag: &str) -> Result<Self, String> {
+        let seq = ISOLATED_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cellan-ospy-{}-{}-{}",
+            std::process::id(),
+            seq,
+            tag
+        ));
+        fs::create_dir_all(&dir).map_err(|e| format!("无法创建隔离运行目录：{e}"))?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedRunDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+// ============================================================================
+// Framed Stdio IPC Protocol (Generic over Read/Write for full unit-testability)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OsPyParentMsg {
+    Exec {
+        code: String,
+        host_functions: Vec<String>,
+        max_stdout_bytes: usize,
+    },
+    HostReply {
+        id: u64,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<JsonValue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exc_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OsPyWorkerMsg {
+    Ready {
+        pid: u32,
+        #[serde(default)]
+        python_version: String,
+    },
+    HostCall {
+        id: u64,
+        name: String,
+        #[serde(default)]
+        args: Vec<JsonValue>,
+        #[serde(default)]
+        kwargs: BTreeMap<String, JsonValue>,
+    },
+    Finished {
+        ok: bool,
+        #[serde(default)]
+        value: JsonValue,
+        #[serde(default)]
+        stdout: String,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        error_type: Option<String>,
+    },
+}
+
+fn write_ospy_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Result<()> {
+    let payload = serde_json::to_vec(msg).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("IPC encode failed: {e}"))
+    })?;
+    if OS_PY_FRAME_PREFIX.len() + payload.len() + 1 > MAX_IPC_LINE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("IPC frame too large (> {MAX_IPC_LINE_BYTES} bytes)"),
+        ));
+    }
+    writer.write_all(OS_PY_FRAME_PREFIX.as_bytes())?;
+    writer.write_all(&payload)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+fn read_ospy_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<OsPyWorkerMsg>> {
+    loop {
+        let mut line = Vec::new();
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if line.len().saturating_add(take) > MAX_IPC_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("IPC line exceeded {MAX_IPC_LINE_BYTES} bytes"),
+                    ));
+                }
+                line.extend_from_slice(&available[..take]);
+                reader.consume(take);
+                break;
+            }
+            let n = available.len();
+            if line.len().saturating_add(n) > MAX_IPC_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("IPC line exceeded {MAX_IPC_LINE_BYTES} bytes"),
+                ));
+            }
+            line.extend_from_slice(available);
+            reader.consume(n);
+        }
+
+        let text = String::from_utf8(line)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("UTF-8 error: {e}")))?;
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if let Some(json_part) = trimmed.strip_prefix(OS_PY_FRAME_PREFIX) {
+            let msg: OsPyWorkerMsg = serde_json::from_str(json_part).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("IPC decode failed: {e}"))
+            })?;
+            return Ok(Some(msg));
+        }
+        // Ignore stray non-protocol lines before framed messages.
+    }
+}
+
+fn exc_type_name(exc: HostExcType) -> &'static str {
+    match exc {
+        HostExcType::ValueError => "ValueError",
+        HostExcType::TypeError => "TypeError",
+        HostExcType::PermissionError => "PermissionError",
+        HostExcType::FileNotFoundError => "FileNotFoundError",
+        HostExcType::FileExistsError => "FileExistsError",
+        HostExcType::RuntimeError => "RuntimeError",
+        HostExcType::IndexError => "IndexError",
+        HostExcType::KeyError => "KeyError",
+        HostExcType::OSError => "OSError",
+        HostExcType::NameError => "NameError",
+    }
+}
+
+struct ProtocolRunOutcome {
+    ok: bool,
+    value: JsonValue,
+    stdout: String,
+    error: Option<String>,
+    error_type: Option<String>,
+    host_elapsed_ms: u64,
+    python_version: String,
+}
+
+fn run_os_python_protocol<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    code: &str,
+    host: &mut dyn SandboxHost,
+    mounts: &ReadOnlyMounts,
+    progress: &SandboxProgress,
+    cancel: &CancelToken,
+    wall_timeout: Duration,
+    idle_timeout_ms: u64,
+    started: Instant,
+) -> Result<ProtocolRunOutcome, io::Error> {
+    let mut host_elapsed = Duration::ZERO;
+    let python_version = match read_ospy_frame(reader)? {
+        Some(OsPyWorkerMsg::Ready { python_version, .. }) => {
+            progress.touch_activity();
+            python_version
+        }
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected Ready handshake from OS Python worker",
+            ));
+        }
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "OS Python worker exited before Ready",
+            ));
+        }
+    };
+
+    write_ospy_frame(
+        writer,
+        &OsPyParentMsg::Exec {
+            code: code.to_owned(),
+            host_functions: host.exported_functions(),
+            max_stdout_bytes: OS_PY_MAX_STDOUT_BYTES,
+        },
+    )?;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if started.elapsed() >= wall_timeout {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "wall timeout"));
+        }
+        if idle_timeout_ms > 0 && progress.idle_elapsed_ms() >= idle_timeout_ms {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"));
+        }
+
+        let Some(msg) = read_ospy_frame(reader)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "OS Python worker exited before sending Finished",
+            ));
+        };
+
+        match msg {
+            OsPyWorkerMsg::HostCall {
+                id,
+                name,
+                args,
+                kwargs,
+            } => {
+                progress.inc_host_calls();
+                let call_started = Instant::now();
+                let resp = host.handle_call(HostRequest { name, args, kwargs });
+                host_elapsed += call_started.elapsed();
+                progress.touch_activity();
+
+                let reply = match resp {
+                    HostResponse::Ok { mut value } => {
+                        sanitize_json_with_mounts(&mut value, mounts);
+                        OsPyParentMsg::HostReply {
+                            id,
+                            status: "ok".to_owned(),
+                            value: Some(value),
+                            exc_type: None,
+                            message: None,
+                        }
+                    }
+                    HostResponse::RangeData(data) => {
+                        let mut value = data.into_json();
+                        sanitize_json_with_mounts(&mut value, mounts);
+                        OsPyParentMsg::HostReply {
+                            id,
+                            status: "ok".to_owned(),
+                            value: Some(value),
+                            exc_type: None,
+                            message: None,
+                        }
+                    }
+                    HostResponse::Err { exc_type, message } => OsPyParentMsg::HostReply {
+                        id,
+                        status: "err".to_owned(),
+                        value: None,
+                        exc_type: Some(exc_type_name(exc_type).to_owned()),
+                        message: Some(mounts.sanitize_error(&message)),
+                    },
+                };
+
+                if let Err(e) = write_ospy_frame(writer, &reply) {
+                    if e.kind() == io::ErrorKind::InvalidInput {
+                        write_ospy_frame(
+                            writer,
+                            &OsPyParentMsg::HostReply {
+                                id,
+                                status: "err".to_owned(),
+                                value: None,
+                                exc_type: Some("ValueError".to_owned()),
+                                message: Some(format!(
+                                    "host call reply exceeded IPC frame limit ({e})"
+                                )),
+                            },
+                        )?;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+            OsPyWorkerMsg::Finished {
+                ok,
+                mut value,
+                stdout,
+                error,
+                error_type,
+            } => {
+                progress.touch_activity();
+                sanitize_json_with_mounts(&mut value, mounts);
+                let sanitized_stdout = mounts.sanitize_error(&stdout);
+                let sanitized_error = error.map(|e| mounts.sanitize_error(&e));
+                return Ok(ProtocolRunOutcome {
+                    ok,
+                    value,
+                    stdout: sanitized_stdout,
+                    error: sanitized_error,
+                    error_type,
+                    host_elapsed_ms: u64::try_from(host_elapsed.as_millis()).unwrap_or(u64::MAX),
+                    python_version,
+                });
+            }
+            OsPyWorkerMsg::Ready { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected duplicate Ready frame",
+                ));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Windows OS-Level Isolation (Job Object + UI Restrictions + Restricted Token)
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobWaitOutcome {
+    MemoryLimitExceeded,
+    Stopped,
+    Timeout,
+    Other,
+}
+
+#[cfg(windows)]
+const OSPY_JOB_KEY: usize = 0x4F53_5059;
+#[cfg(windows)]
+const OSPY_STOP_KEY: usize = 0x4F53_5354;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreatePipe(
+        hreadpipe: *mut windows_sys::Win32::Foundation::HANDLE,
+        hwritepipe: *mut windows_sys::Win32::Foundation::HANDLE,
+        lppipeattributes: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        nsize: u32,
+    ) -> i32;
+    fn CreateIoCompletionPort(
+        file_handle: windows_sys::Win32::Foundation::HANDLE,
+        existing_completion_port: windows_sys::Win32::Foundation::HANDLE,
+        completion_key: usize,
+        number_of_concurrent_threads: u32,
+    ) -> windows_sys::Win32::Foundation::HANDLE;
+    fn GetQueuedCompletionStatus(
+        completion_port: windows_sys::Win32::Foundation::HANDLE,
+        number_of_bytes_transferred: *mut u32,
+        completion_key: *mut usize,
+        overlapped: *mut *mut std::ffi::c_void,
+        milliseconds: u32,
+    ) -> i32;
+    fn PostQueuedCompletionStatus(
+        completion_port: windows_sys::Win32::Foundation::HANDLE,
+        number_of_bytes_transferred: u32,
+        completion_key: usize,
+        overlapped: *const std::ffi::c_void,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+struct OsPythonJobGuard {
+    job_handle: Mutex<usize>,
+    iocp_handle: usize,
+    oom_violated: AtomicBool,
+    ui_restrictions_applied: bool,
+}
+
+#[cfg(windows)]
+impl OsPythonJobGuard {
+    fn create(max_memory_bytes: usize, max_active_processes: u32) -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+            JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS,
+            JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+            JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+            JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
+            JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: Anonymous Job Object creation with null security attributes & null name.
+        let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("CreateJobObjectW failed (win32 error {err})"));
+        }
+
+        // SAFETY: Zero-initialized Win32 POD struct.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.BasicLimitInformation.ActiveProcessLimit = max_active_processes.max(1);
+        if max_memory_bytes > 0 {
+            flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.ProcessMemoryLimit = max_memory_bytes;
+            info.JobMemoryLimit = max_memory_bytes;
+        }
+        info.BasicLimitInformation.LimitFlags = flags;
+
+        let ok_set = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok_set == 0 {
+            let err = unsafe { GetLastError() };
+            unsafe { CloseHandle(job) };
+            return Err(format!("SetInformationJobObject failed (win32 error {err})"));
+        }
+
+        // Apply UI restrictions so isolated Python cannot access clipboard, desktop, or UI handles.
+        let ui_restrict = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | JOB_OBJECT_UILIMIT_HANDLES
+                | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        };
+        let ui_restrictions_applied = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectBasicUIRestrictions,
+                (&ui_restrict as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            ) != 0
+        };
+
+        let iocp: HANDLE =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+        if !iocp.is_null() {
+            let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: OSPY_JOB_KEY as *mut std::ffi::c_void,
+                CompletionPort: iocp,
+            };
+            let ok_assoc = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectAssociateCompletionPortInformation,
+                    (&assoc as *const JOBOBJECT_ASSOCIATE_COMPLETION_PORT).cast(),
+                    std::mem::size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+                )
+            };
+            if ok_assoc == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    CloseHandle(iocp);
+                    CloseHandle(job);
+                }
+                return Err(format!(
+                    "SetInformationJobObject(IOCP) failed (win32 error {err})"
+                ));
+            }
+        }
+
+        Ok(Self {
+            job_handle: Mutex::new(job as usize),
+            iocp_handle: iocp as usize,
+            oom_violated: AtomicBool::new(false),
+            ui_restrictions_applied,
+        })
+    }
+
+    fn assign_raw_process(&self, proc_handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        let guard = self.job_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == 0 {
+            return Err("Job Object handle already closed".to_owned());
+        }
+        let ok = unsafe { AssignProcessToJobObject(*guard as HANDLE, proc_handle) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!("AssignProcessToJobObject failed (win32 error {err})"));
+        }
+        Ok(())
+    }
+
+    fn wait_for_job_event(&self, timeout: Duration) -> JobWaitOutcome {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::SystemServices::{
+            JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT,
+        };
+        if self.iocp_handle == 0 {
+            thread::sleep(timeout);
+            return JobWaitOutcome::Timeout;
+        }
+        let mut msg_id = 0u32;
+        let mut key = 0usize;
+        let mut overlapped: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let ok = unsafe {
+            GetQueuedCompletionStatus(
+                self.iocp_handle as HANDLE,
+                &mut msg_id,
+                &mut key,
+                &mut overlapped,
+                ms,
+            )
+        };
+        if ok == 0 {
+            return JobWaitOutcome::Timeout;
+        }
+        if key == OSPY_STOP_KEY {
+            return JobWaitOutcome::Stopped;
+        }
+        if key == OSPY_JOB_KEY
+            && matches!(
+                msg_id,
+                JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT | JOB_OBJECT_MSG_JOB_MEMORY_LIMIT
+            )
+        {
+            self.oom_violated.store(true, Ordering::SeqCst);
+            return JobWaitOutcome::MemoryLimitExceeded;
+        }
+        JobWaitOutcome::Other
+    }
+
+    fn drain_oom_events(&self) {
+        if self.iocp_handle == 0 {
+            return;
+        }
+        for _ in 0..64 {
+            match self.wait_for_job_event(Duration::ZERO) {
+                JobWaitOutcome::Timeout | JobWaitOutcome::MemoryLimitExceeded => break,
+                JobWaitOutcome::Stopped | JobWaitOutcome::Other => continue,
+            }
+        }
+    }
+
+    fn wake_watchdog(&self) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        if self.iocp_handle != 0 {
+            unsafe {
+                let _ = PostQueuedCompletionStatus(
+                    self.iocp_handle as HANDLE,
+                    0,
+                    OSPY_STOP_KEY,
+                    std::ptr::null(),
+                );
+            }
+        }
+    }
+
+    fn is_oom_violated(&self) -> bool {
+        self.oom_violated.load(Ordering::SeqCst)
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        let guard = self.job_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != 0 {
+            unsafe {
+                let _ = TerminateJobObject(*guard as HANDLE, 1);
+            }
+        }
+    }
+
+    fn peak_memory_bytes(&self) -> Option<usize> {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject,
+        };
+        let guard = self.job_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == 0 {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                *guard as HANDLE,
+                JobObjectExtendedLimitInformation,
+                (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            None
+        } else {
+            Some(info.PeakProcessMemoryUsed.max(info.PeakJobMemoryUsed))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OsPythonJobGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        let mut guard = self.job_handle.lock().unwrap_or_else(|e| e.into_inner());
+        let raw_job = *guard;
+        *guard = 0;
+        drop(guard);
+        if raw_job != 0 {
+            unsafe {
+                let _ = CloseHandle(raw_job as HANDLE);
+            }
+        }
+        if self.iocp_handle != 0 {
+            let raw_iocp = self.iocp_handle;
+            self.iocp_handle = 0;
+            unsafe {
+                let _ = CloseHandle(raw_iocp as HANDLE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct OsPythonJobGuard {
+    ui_restrictions_applied: bool,
+}
+
+#[cfg(not(windows))]
+impl OsPythonJobGuard {
+    fn create(_max_memory_bytes: usize, _max_active_processes: u32) -> Result<Self, String> {
+        Ok(Self {
+            ui_restrictions_applied: false,
+        })
+    }
+    fn wait_for_job_event(&self, timeout: Duration) -> JobWaitOutcome {
+        thread::sleep(timeout);
+        JobWaitOutcome::Timeout
+    }
+    fn drain_oom_events(&self) {}
+    fn wake_watchdog(&self) {}
+    fn is_oom_violated(&self) -> bool {
+        false
+    }
+    fn terminate(&self) {}
+    fn peak_memory_bytes(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// Process handle abstracting either a Win32 Restricted-Token `CreateProcessAsUserW`
+/// child or a standard `std::process::Child` fallback.
+enum ManagedChild {
+    Std(Child),
+    #[cfg(windows)]
+    Win32Handle {
+        handle: usize,
+        pid: u32,
+    },
+}
+
+impl ManagedChild {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Std(c) => c.id(),
+            #[cfg(windows)]
+            Self::Win32Handle { pid, .. } => *pid,
+        }
+    }
+
+    fn kill_and_wait(&mut self, job: &OsPythonJobGuard) -> Option<i32> {
+        job.terminate();
+        match self {
+            Self::Std(c) => {
+                let _ = c.kill();
+                c.wait().ok().and_then(|s: ExitStatus| s.code())
+            }
+            #[cfg(windows)]
+            Self::Win32Handle { handle, .. } => {
+                use windows_sys::Win32::Foundation::HANDLE;
+                use windows_sys::Win32::System::Threading::{
+                    GetExitCodeProcess, INFINITE, TerminateProcess, WaitForSingleObject,
+                };
+                if *handle == 0 {
+                    return None;
+                }
+                let h = *handle as HANDLE;
+                unsafe {
+                    let _ = TerminateProcess(h, 1);
+                    let _ = WaitForSingleObject(h, INFINITE);
+                    let mut code: u32 = 0;
+                    if GetExitCodeProcess(h, &mut code) != 0 {
+                        Some(code as i32)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait_briefly_then_kill(&mut self, job: &OsPythonJobGuard) -> Option<i32> {
+        match self {
+            Self::Std(c) => {
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < deadline {
+                    if let Ok(Some(status)) = c.try_wait() {
+                        return status.code();
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                self.kill_and_wait(job)
+            }
+            #[cfg(windows)]
+            Self::Win32Handle { handle, .. } => {
+                use windows_sys::Win32::Foundation::HANDLE;
+                use windows_sys::Win32::System::Threading::{
+                    GetExitCodeProcess, WaitForSingleObject,
+                };
+                if *handle == 0 {
+                    return None;
+                }
+                let h = *handle as HANDLE;
+                let wait_res = unsafe { WaitForSingleObject(h, 250) };
+                if wait_res == 0 {
+                    let mut code: u32 = 0;
+                    if unsafe { GetExitCodeProcess(h, &mut code) } != 0 {
+                        return Some(code as i32);
+                    }
+                }
+                self.kill_and_wait(job)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        if let Self::Win32Handle { handle, .. } = self {
+            let h = *handle;
+            *handle = 0;
+            if h != 0 {
+                unsafe {
+                    let _ = CloseHandle(h as HANDLE);
+                }
+            }
+        }
+    }
+}
+
+struct SpawnedPythonProcess {
+    child: ManagedChild,
+    job: Arc<OsPythonJobGuard>,
+    stdin: fs::File,
+    stdout: fs::File,
+    stderr: fs::File,
+    diagnostics: IsolationDiagnostics,
+}
+
+#[cfg(windows)]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"', '\n', '\r']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn build_unicode_env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut entries: Vec<(&String, &String)> = env.iter().collect();
+    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let mut block = Vec::new();
+    for (k, v) in entries {
+        let pair = format!("{k}={v}");
+        block.extend(std::ffi::OsStr::new(&pair).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+#[cfg(windows)]
+fn spawn_with_restricted_token(
+    exe: &Path,
+    args: &[&str],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    job: Arc<OsPythonJobGuard>,
+    max_memory_bytes: usize,
+    max_active_processes: u32,
+) -> Result<SpawnedPythonProcess, String> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    use windows_sys::Win32::Security::{
+        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, SECURITY_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+        GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION, ResumeThread,
+        STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    };
+
+    let mut cur_token: HANDLE = std::ptr::null_mut();
+    let ok_open = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY,
+            &mut cur_token,
+        )
+    };
+    if ok_open == 0 || cur_token.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!("OpenProcessToken failed (win32 error {err})"));
+    }
+
+    let mut restricted_token: HANDLE = std::ptr::null_mut();
+    let ok_restrict = unsafe {
+        CreateRestrictedToken(
+            cur_token,
+            DISABLE_MAX_PRIVILEGE,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &mut restricted_token,
+        )
+    };
+    unsafe { CloseHandle(cur_token) };
+    if ok_restrict == 0 || restricted_token.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!("CreateRestrictedToken failed (win32 error {err})"));
+    }
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+
+    let mut stdin_r: HANDLE = std::ptr::null_mut();
+    let mut stdin_w: HANDLE = std::ptr::null_mut();
+    let mut stdout_r: HANDLE = std::ptr::null_mut();
+    let mut stdout_w: HANDLE = std::ptr::null_mut();
+    let mut stderr_r: HANDLE = std::ptr::null_mut();
+    let mut stderr_w: HANDLE = std::ptr::null_mut();
+
+    let pipes_ok = unsafe {
+        CreatePipe(&mut stdin_r, &mut stdin_w, &sa, 0) != 0
+            && CreatePipe(&mut stdout_r, &mut stdout_w, &sa, 0) != 0
+            && CreatePipe(&mut stderr_r, &mut stderr_w, &sa, 0) != 0
+            && SetHandleInformation(stdin_w, HANDLE_FLAG_INHERIT, 0) != 0
+            && SetHandleInformation(stdout_r, HANDLE_FLAG_INHERIT, 0) != 0
+            && SetHandleInformation(stderr_r, HANDLE_FLAG_INHERIT, 0) != 0
+    };
+    if !pipes_ok {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            for h in [stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w, restricted_token] {
+                if !h.is_null() {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+        return Err(format!("CreatePipe/SetHandleInformation failed (win32 error {err})"));
+    }
+
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = stdin_r;
+    startup.hStdOutput = stdout_w;
+    startup.hStdError = stderr_w;
+
+    let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let exe_str = exe.to_string_lossy();
+    let app_w = to_wide_null(&exe_str);
+    let mut cmd_parts = vec![quote_windows_arg(&exe_str)];
+    for arg in args {
+        cmd_parts.push(quote_windows_arg(arg));
+    }
+    let mut cmdline_w = to_wide_null(&cmd_parts.join(" "));
+    let cwd_w = to_wide_null(&cwd.to_string_lossy());
+    let env_block = build_unicode_env_block(env);
+
+    let ok_create = unsafe {
+        CreateProcessAsUserW(
+            restricted_token,
+            app_w.as_ptr(),
+            cmdline_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // inherit std handles
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr().cast(),
+            cwd_w.as_ptr(),
+            &startup,
+            &mut proc_info,
+        )
+    };
+
+    // Parent must ALWAYS close child-side pipe ends and token right away.
+    unsafe {
+        let _ = CloseHandle(restricted_token);
+        let _ = CloseHandle(stdin_r);
+        let _ = CloseHandle(stdout_w);
+        let _ = CloseHandle(stderr_w);
+    }
+
+    if ok_create == 0 {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = CloseHandle(stdin_w);
+            let _ = CloseHandle(stdout_r);
+            let _ = CloseHandle(stderr_r);
+        }
+        return Err(format!("CreateProcessAsUserW failed (win32 error {err})"));
+    }
+
+    // Assign suspended child process into Job Object BEFORE resuming its main thread.
+    if let Err(err) = job.assign_raw_process(proc_info.hProcess) {
+        unsafe {
+            let _ = TerminateProcess(proc_info.hProcess, 1);
+            let _ = CloseHandle(proc_info.hThread);
+            let _ = CloseHandle(proc_info.hProcess);
+            let _ = CloseHandle(stdin_w);
+            let _ = CloseHandle(stdout_r);
+            let _ = CloseHandle(stderr_r);
+        }
+        return Err(err);
+    }
+
+    let resume_res = unsafe { ResumeThread(proc_info.hThread) };
+    unsafe {
+        let _ = CloseHandle(proc_info.hThread);
+    }
+    if resume_res == u32::MAX {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = TerminateProcess(proc_info.hProcess, 1);
+            let _ = CloseHandle(proc_info.hProcess);
+            let _ = CloseHandle(stdin_w);
+            let _ = CloseHandle(stdout_r);
+            let _ = CloseHandle(stderr_r);
+        }
+        return Err(format!("ResumeThread failed (win32 error {err})"));
+    }
+
+    // SAFETY: Parent exclusively owns these three pipe handles.
+    let stdin = unsafe { fs::File::from_raw_handle(stdin_w.cast()) };
+    let stdout = unsafe { fs::File::from_raw_handle(stdout_r.cast()) };
+    let stderr = unsafe { fs::File::from_raw_handle(stderr_r.cast()) };
+
+    let diagnostics = IsolationDiagnostics {
+        job_object_applied: true,
+        ui_restrictions_applied: job.ui_restrictions_applied,
+        restricted_token_applied: true,
+        restricted_token_fallback_reason: None,
+        memory_limit_bytes: max_memory_bytes,
+        active_process_limit: max_active_processes,
+        isolated_cwd_used: true,
+        scrubbed_env_count: env.len(),
+    };
+
+    Ok(SpawnedPythonProcess {
+        child: ManagedChild::Win32Handle {
+            handle: proc_info.hProcess as usize,
+            pid: proc_info.dwProcessId,
+        },
+        job,
+        stdin,
+        stdout,
+        stderr,
+        diagnostics,
+    })
+}
+
+fn spawn_isolated_python(
+    exe: &Path,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    max_memory_bytes: usize,
+    max_active_processes: u32,
+) -> Result<SpawnedPythonProcess, String> {
+    let args = ["-I", "-u", "-X", "utf8", "-c", PYTHON_LOADER_ONE_LINER];
+    let job = Arc::new(OsPythonJobGuard::create(
+        max_memory_bytes,
+        max_active_processes,
+    )?);
+
+    #[cfg(windows)]
+    let fallback_reason = match spawn_with_restricted_token(
+        exe,
+        &args,
+        cwd,
+        env,
+        Arc::clone(&job),
+        max_memory_bytes,
+        max_active_processes,
+    ) {
+        Ok(proc) => return Ok(proc),
+        Err(reason) => Some(reason),
+    };
+    #[cfg(not(windows))]
+    let fallback_reason = Some("non-Windows host; restricted token unavailable".to_owned());
+
+    // Fallback: ALWAYS enforce Job Object + UI restrictions + scrubbed env + isolated cwd.
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动本机隔离 Python 进程：{e}"))?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        if let Err(err) = job.assign_raw_process(child.as_raw_handle() as HANDLE) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    }
+
+    let stdin_pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| "OS Python stdin pipe missing".to_owned())?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "OS Python stdout pipe missing".to_owned())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "OS Python stderr pipe missing".to_owned())?;
+
+    let (stdin, stdout, stderr) = convert_child_pipes_to_files(stdin_pipe, stdout_pipe, stderr_pipe);
+
+    let diagnostics = IsolationDiagnostics {
+        job_object_applied: cfg!(windows),
+        ui_restrictions_applied: job.ui_restrictions_applied,
+        restricted_token_applied: false,
+        restricted_token_fallback_reason: fallback_reason,
+        memory_limit_bytes: max_memory_bytes,
+        active_process_limit: max_active_processes,
+        isolated_cwd_used: true,
+        scrubbed_env_count: env.len(),
+    };
+
+    Ok(SpawnedPythonProcess {
+        child: ManagedChild::Std(child),
+        job,
+        stdin,
+        stdout,
+        stderr,
+        diagnostics,
+    })
+}
+
+#[cfg(windows)]
+fn convert_child_pipes_to_files(
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    stderr: std::process::ChildStderr,
+) -> (fs::File, fs::File, fs::File) {
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    // SAFETY: Ownership transfers directly from std child pipes into std::fs::File.
+    unsafe {
+        (
+            fs::File::from_raw_handle(stdin.into_raw_handle()),
+            fs::File::from_raw_handle(stdout.into_raw_handle()),
+            fs::File::from_raw_handle(stderr.into_raw_handle()),
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn convert_child_pipes_to_files(
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    stderr: std::process::ChildStderr,
+) -> (fs::File, fs::File, fs::File) {
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    unsafe {
+        (
+            fs::File::from_raw_fd(stdin.into_raw_fd()),
+            fs::File::from_raw_fd(stdout.into_raw_fd()),
+            fs::File::from_raw_fd(stderr.into_raw_fd()),
+        )
+    }
+}
+
+fn capture_bounded_stderr(mut stderr: fs::File) -> String {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < OS_PY_MAX_STDERR_CAPTURE_BYTES {
+                    let take = (OS_PY_MAX_STDERR_CAPTURE_BYTES - captured.len()).min(n);
+                    captured.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&captured).into_owned()
+}
+
+fn record_kill_reason(slot: &AtomicU8, reason: u8) {
+    let _ = slot.compare_exchange(KILL_NONE, reason, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_ospy_watchdog(
+    job: Arc<OsPythonJobGuard>,
+    cancel: CancelToken,
+    started: Instant,
+    wall_timeout: Duration,
+    idle_timeout_ms: u64,
+    progress: Arc<SandboxProgress>,
+    done_flag: Arc<AtomicBool>,
+    kill_reason: Arc<AtomicU8>,
+) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("ai-ospy-watchdog".into())
+        .spawn(move || {
+            while !done_flag.load(Ordering::SeqCst) {
+                if cancel.is_cancelled() {
+                    record_kill_reason(&kill_reason, KILL_CANCELLED);
+                    job.terminate();
+                    break;
+                }
+                if started.elapsed() >= wall_timeout {
+                    record_kill_reason(&kill_reason, KILL_WALL_TIMEOUT);
+                    job.terminate();
+                    break;
+                }
+                if idle_timeout_ms > 0 && progress.idle_elapsed_ms() >= idle_timeout_ms {
+                    record_kill_reason(&kill_reason, KILL_IDLE_TIMEOUT);
+                    job.terminate();
+                    break;
+                }
+                let wall_rem = wall_timeout.saturating_sub(started.elapsed());
+                let mut wait = wall_rem.min(OS_PY_WATCHDOG_POLL_INTERVAL);
+                if idle_timeout_ms > 0 {
+                    let idle_rem = idle_timeout_ms.saturating_sub(progress.idle_elapsed_ms());
+                    wait = wait.min(Duration::from_millis(idle_rem));
+                }
+                let wait = wait.max(Duration::from_millis(1));
+                match job.wait_for_job_event(wait) {
+                    JobWaitOutcome::MemoryLimitExceeded => {
+                        record_kill_reason(&kill_reason, KILL_OOM);
+                        job.terminate();
+                        break;
+                    }
+                    JobWaitOutcome::Stopped if done_flag.load(Ordering::SeqCst) => break,
+                    _ => {}
+                }
+            }
+        })
+        .ok()
+}
+
+// ============================================================================
+// OsPythonBackend
+// ============================================================================
+
 /// Optional Windows OS-sandboxed Python backend implementing [`CodeExecutionBackend`].
 #[derive(Clone, Debug)]
 pub struct OsPythonBackend {
     config: OsPythonConfig,
-    detected_exe: Option<PathBuf>,
+    detected: Option<DetectedPythonRuntime>,
 }
 
 impl OsPythonBackend {
+    /// Creates an [`OsPythonBackend`], validating `config.python_exe` when provided
+    /// or auto-detecting a local Python 3.8+ runtime otherwise.
     #[must_use]
     pub fn new(config: OsPythonConfig) -> Self {
-        let detected_exe = config.python_exe.clone();
+        let detected = detect_python_runtime(config.python_exe.as_deref());
+        Self { config, detected }
+    }
+
+    /// Creates an [`OsPythonBackend`] without probing the host filesystem (marks unavailable).
+    #[must_use]
+    pub fn unavailable(config: OsPythonConfig) -> Self {
         Self {
             config,
-            detected_exe,
+            detected: None,
         }
     }
 
@@ -70,7 +1834,436 @@ impl OsPythonBackend {
 
     #[must_use]
     pub fn detected_executable(&self) -> Option<&PathBuf> {
-        self.detected_exe.as_ref()
+        self.detected.as_ref().map(|d| &d.executable)
+    }
+
+    #[must_use]
+    pub fn detected_runtime(&self) -> Option<&DetectedPythonRuntime> {
+        self.detected.as_ref()
+    }
+
+    fn execute_single_attempt(
+        &self,
+        req: &CodeExecRequest,
+        host: &dyn WorkbookHostPort,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(SandboxProgressEvent),
+    ) -> Result<SliceAttemptOutcome, String> {
+        let started = Instant::now();
+        let Some(runtime) = &self.detected else {
+            return Err("未配置或未找到可用的本机 Python 解释器".to_owned());
+        };
+        if req.code.trim().is_empty() || req.code.len() > OS_PY_MAX_CODE_BYTES {
+            return Err(format!(
+                "脚本为空或超过最大长度限制（{} 字节）",
+                OS_PY_MAX_CODE_BYTES
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Ok(ospy_cancelled_attempt(0));
+        }
+
+        let mount_specs = mount_specs_from_attachments(&req.mounts);
+        let mounts = ReadOnlyMounts::from_specs(&mount_specs)
+            .map_err(|e| format!("初始化沙箱挂载失败：{e}"))?;
+        let output_spec = if req.allow_disk_exports {
+            req.output_dir.clone().map(OutputDirSpec::new_lazy)
+        } else {
+            None
+        };
+
+        let snapshot = host.capture_sandbox_snapshot(true, cancel)?;
+        let snapshot_revision = snapshot.revision;
+        let wb = workbook_from_snapshot(&snapshot)?;
+
+        let sbx_cancel = link_sandbox_cancel(cancel);
+        let progress = Arc::new(SandboxProgress::new());
+        let bridge = WorkbookBridge::from_workbook(
+            wb,
+            snapshot.active_sheet_idx,
+            &mount_specs,
+            output_spec,
+        )
+        .map_err(|e| format!("初始化工作簿桥接失败：{e}"))?
+        .with_progress(Arc::clone(&progress))
+        .with_cancel(sbx_cancel);
+
+        let mut guarded_host = GuardedSandboxHost::new(
+            bridge,
+            req.allow_workbook_writes,
+            req.allow_disk_exports,
+            Arc::clone(&progress),
+            if req.summary.trim().is_empty() {
+                "执行本机隔离 Python 脚本"
+            } else {
+                req.summary.as_str()
+            },
+            None,
+            None,
+            on_progress,
+        );
+
+        let isolated_dir = IsolatedRunDir::create("run")?;
+        let scrubbed_env = build_scrubbed_env(&current_parent_env(), isolated_dir.path());
+        let limits = build_sandbox_limits(req);
+        let wall_timeout_ms = req
+            .timeout_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or(self.config.wall_timeout_ms)
+            .max(100);
+        let wall_timeout = Duration::from_millis(wall_timeout_ms);
+        let idle_timeout_ms = DEFAULT_IDLE_TIMEOUT_MS.min(wall_timeout_ms);
+        let max_mem = req
+            .max_memory_bytes
+            .filter(|&m| m > 0)
+            .unwrap_or(self.config.max_memory_bytes)
+            .min(self.config.max_memory_bytes.max(limits.max_process_memory_bytes));
+
+        let mut spawned = spawn_isolated_python(
+            &runtime.executable,
+            isolated_dir.path(),
+            &scrubbed_env,
+            max_mem,
+            self.config.max_active_processes,
+        )?;
+        let worker_pid = spawned.child.pid();
+
+        // Register preemptive Weak interrupt so cancel.cancel() terminates Job Object instantly.
+        let job_weak: Weak<OsPythonJobGuard> = Arc::downgrade(&spawned.job);
+        cancel.register_interrupt(move || {
+            if let Some(job) = job_weak.upgrade() {
+                job.terminate();
+            }
+        });
+
+        let stderr_handle = thread::Builder::new()
+            .name("ai-ospy-stderr".into())
+            .spawn(move || capture_bounded_stderr(spawned.stderr))
+            .ok();
+
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let kill_reason = Arc::new(AtomicU8::new(KILL_NONE));
+        let watchdog = spawn_ospy_watchdog(
+            Arc::clone(&spawned.job),
+            cancel.clone(),
+            started,
+            wall_timeout,
+            idle_timeout_ms,
+            Arc::clone(&progress),
+            Arc::clone(&done_flag),
+            Arc::clone(&kill_reason),
+        );
+
+        // Stream bootstrap shim on line 0, then enter framed JSON-lines IPC loop.
+        let mut child_stdin = spawned.stdin;
+        let mut child_stdout = BufReader::new(spawned.stdout);
+        let protocol_res = (|| -> Result<ProtocolRunOutcome, io::Error> {
+            let shim_line = serde_json::to_string(PYTHON_BOOTSTRAP_SHIM)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            child_stdin.write_all(shim_line.as_bytes())?;
+            child_stdin.write_all(b"\n")?;
+            child_stdin.flush()?;
+
+            run_os_python_protocol(
+                &mut child_stdout,
+                &mut child_stdin,
+                &req.code,
+                &mut guarded_host,
+                &mounts,
+                &progress,
+                cancel,
+                wall_timeout,
+                idle_timeout_ms,
+                started,
+            )
+        })();
+
+        done_flag.store(true, Ordering::SeqCst);
+        spawned.job.wake_watchdog();
+        if let Some(handle) = watchdog {
+            let _ = handle.join();
+        }
+        drop(child_stdin);
+        drop(child_stdout);
+
+        spawned.job.drain_oom_events();
+        let oom_violated = spawned.job.is_oom_violated();
+        let peak_mem = spawned.job.peak_memory_bytes().unwrap_or(0);
+        let reason = kill_reason.load(Ordering::SeqCst);
+        let exit_code = if protocol_res.is_ok() && reason == KILL_NONE && !oom_violated {
+            spawned.child.wait_briefly_then_kill(&spawned.job)
+        } else {
+            spawned.child.kill_and_wait(&spawned.job)
+        };
+        let captured_stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let sanitized_stderr = mounts.sanitize_error(&captured_stderr);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let bridge = guarded_host.into_bridge();
+        let host_stats = bridge.stats().clone();
+        let image_payload_bytes = bridge.image_payload_bytes();
+        let file_verification = bridge.file_verification();
+        let output_root = bridge.output_root().map(Path::to_path_buf);
+        let exported_files =
+            exported_records_from_created(output_root.as_deref(), bridge.exported_files());
+        let diagnostics = spawned.diagnostics;
+
+        if reason == KILL_CANCELLED || cancel.is_cancelled() {
+            return Ok(SliceAttemptOutcome {
+                exec: CodeExecOutcome {
+                    ok: false,
+                    value: JsonValue::Null,
+                    stdout: String::new(),
+                    error: Some("本机隔离 Python 执行已取消。".to_owned()),
+                    error_code: Some("cancelled".to_owned()),
+                    steering_hint: Some("执行已按用户请求终止，无未提交的工作簿修改。".to_owned()),
+                    elapsed_ms,
+                    host_elapsed_ms: 0,
+                    session_reset: true,
+                    staged_patch: None,
+                    exported_files,
+                    slice_report: None,
+                    extra_metadata: json!({
+                        "backend": "os_python",
+                        "worker_pid": worker_pid,
+                        "isolation": diagnostics,
+                    }),
+                },
+                snapshot_revision: Some(snapshot_revision),
+                peak_memory_bytes: peak_mem,
+                image_payload_bytes,
+                cells_written: host_stats.cells_written,
+                images_inserted: host_stats.images_inserted,
+                host_calls: host_stats.host_calls,
+            });
+        }
+
+        if reason == KILL_OOM || oom_violated {
+            let limit_mb = (max_mem / (1024 * 1024)).max(1);
+            return Ok(SliceAttemptOutcome {
+                exec: CodeExecOutcome {
+                    ok: false,
+                    value: JsonValue::Null,
+                    stdout: String::new(),
+                    error: Some(format!(
+                        "MemoryError: 本机隔离 Python 子进程超出内存上限（{limit_mb} MB），已安全终止"
+                    )),
+                    error_code: Some("memory_limit".to_owned()),
+                    steering_hint: Some("请缩小 batch_size 或使用 slice 参数分批处理。".to_owned()),
+                    elapsed_ms,
+                    host_elapsed_ms: 0,
+                    session_reset: true,
+                    staged_patch: None,
+                    exported_files,
+                    slice_report: None,
+                    extra_metadata: json!({
+                        "backend": "os_python",
+                        "worker_pid": worker_pid,
+                        "peak_process_memory_bytes": peak_mem,
+                        "isolation": diagnostics,
+                    }),
+                },
+                snapshot_revision: Some(snapshot_revision),
+                peak_memory_bytes: peak_mem,
+                image_payload_bytes,
+                cells_written: host_stats.cells_written,
+                images_inserted: host_stats.images_inserted,
+                host_calls: host_stats.host_calls,
+            });
+        }
+
+        if reason == KILL_WALL_TIMEOUT || reason == KILL_IDLE_TIMEOUT {
+            let kind_str = if reason == KILL_IDLE_TIMEOUT {
+                "空闲超时"
+            } else {
+                "总时长超时"
+            };
+            return Ok(SliceAttemptOutcome {
+                exec: CodeExecOutcome {
+                    ok: false,
+                    value: JsonValue::Null,
+                    stdout: String::new(),
+                    error: Some(format!(
+                        "TimeoutError: 本机隔离 Python {kind_str}（已耗时 {elapsed_ms} ms），子进程已安全终止"
+                    )),
+                    error_code: Some("timeout".to_owned()),
+                    steering_hint: Some("请缩小批大小或使用 slice 分批执行。".to_owned()),
+                    elapsed_ms,
+                    host_elapsed_ms: 0,
+                    session_reset: true,
+                    staged_patch: None,
+                    exported_files,
+                    slice_report: None,
+                    extra_metadata: json!({
+                        "backend": "os_python",
+                        "worker_pid": worker_pid,
+                        "isolation": diagnostics,
+                    }),
+                },
+                snapshot_revision: Some(snapshot_revision),
+                peak_memory_bytes: peak_mem,
+                image_payload_bytes,
+                cells_written: host_stats.cells_written,
+                images_inserted: host_stats.images_inserted,
+                host_calls: host_stats.host_calls,
+            });
+        }
+
+        match protocol_res {
+            Ok(outcome) if outcome.ok => {
+                let patch = bridge.into_patch();
+                let staged_patch = box_staged_patch(patch);
+                Ok(SliceAttemptOutcome {
+                    exec: CodeExecOutcome {
+                        ok: true,
+                        value: outcome.value,
+                        stdout: outcome.stdout,
+                        error: None,
+                        error_code: None,
+                        steering_hint: None,
+                        elapsed_ms,
+                        host_elapsed_ms: outcome.host_elapsed_ms,
+                        session_reset: true,
+                        staged_patch,
+                        exported_files,
+                        slice_report: None,
+                        extra_metadata: json!({
+                            "backend": "os_python",
+                            "python_version": outcome.python_version,
+                            "worker_pid": worker_pid,
+                            "stats": host_stats,
+                            "peak_process_memory_bytes": peak_mem,
+                            "file_verification": file_verification,
+                            "isolation": diagnostics,
+                        }),
+                    },
+                    snapshot_revision: Some(snapshot_revision),
+                    peak_memory_bytes: peak_mem,
+                    image_payload_bytes,
+                    cells_written: host_stats.cells_written,
+                    images_inserted: host_stats.images_inserted,
+                    host_calls: host_stats.host_calls,
+                })
+            }
+            Ok(outcome) => {
+                let message = outcome
+                    .error
+                    .unwrap_or_else(|| "Python 脚本运行出错".to_owned());
+                let err_code = if outcome.error_type.as_deref() == Some("MemoryError") {
+                    "memory_limit"
+                } else if is_image_limit_error(&message) {
+                    "image_limit"
+                } else {
+                    "script_error"
+                };
+                Ok(SliceAttemptOutcome {
+                    exec: CodeExecOutcome {
+                        ok: false,
+                        value: JsonValue::Null,
+                        stdout: outcome.stdout,
+                        error: Some(message),
+                        error_code: Some(err_code.to_owned()),
+                        steering_hint: Some(
+                            "本机隔离 Python 脚本报错，工作簿未发生写入，请根据错误信息修正脚本。".to_owned(),
+                        ),
+                        elapsed_ms,
+                        host_elapsed_ms: outcome.host_elapsed_ms,
+                        session_reset: true,
+                        staged_patch: None,
+                        exported_files,
+                        slice_report: None,
+                        extra_metadata: json!({
+                            "backend": "os_python",
+                            "python_version": outcome.python_version,
+                            "error_type": outcome.error_type,
+                            "worker_pid": worker_pid,
+                            "stats": host_stats,
+                            "peak_process_memory_bytes": peak_mem,
+                            "isolation": diagnostics,
+                        }),
+                    },
+                    snapshot_revision: Some(snapshot_revision),
+                    peak_memory_bytes: peak_mem,
+                    image_payload_bytes,
+                    cells_written: host_stats.cells_written,
+                    images_inserted: host_stats.images_inserted,
+                    host_calls: host_stats.host_calls,
+                })
+            }
+            Err(io_err) => {
+                let mut detail = format!("本机隔离 Python 进程通信中断：{io_err}");
+                if !sanitized_stderr.trim().is_empty() {
+                    detail.push_str(&format!("; stderr: {}", sanitized_stderr.trim()));
+                } else if let Some(code) = exit_code {
+                    detail.push_str(&format!(" (exit code {code})"));
+                }
+                let is_oom_stderr = sanitized_stderr.to_ascii_lowercase().contains("memoryerror")
+                    || (max_mem > 0 && peak_mem.saturating_mul(4) >= max_mem.saturating_mul(3));
+                Ok(SliceAttemptOutcome {
+                    exec: CodeExecOutcome {
+                        ok: false,
+                        value: JsonValue::Null,
+                        stdout: String::new(),
+                        error: Some(detail),
+                        error_code: Some(if is_oom_stderr {
+                            "memory_limit".to_owned()
+                        } else {
+                            "worker_failed".to_owned()
+                        }),
+                        steering_hint: Some(
+                            "子进程异常退出，工作簿未受影响，请检查脚本或缩小处理规模。".to_owned(),
+                        ),
+                        elapsed_ms,
+                        host_elapsed_ms: 0,
+                        session_reset: true,
+                        staged_patch: None,
+                        exported_files,
+                        slice_report: None,
+                        extra_metadata: json!({
+                            "backend": "os_python",
+                            "worker_pid": worker_pid,
+                            "exit_code": exit_code,
+                            "peak_process_memory_bytes": peak_mem,
+                            "isolation": diagnostics,
+                        }),
+                    },
+                    snapshot_revision: Some(snapshot_revision),
+                    peak_memory_bytes: peak_mem,
+                    image_payload_bytes,
+                    cells_written: host_stats.cells_written,
+                    images_inserted: host_stats.images_inserted,
+                    host_calls: host_stats.host_calls,
+                })
+            }
+        }
+    }
+}
+
+fn ospy_cancelled_attempt(elapsed_ms: u64) -> SliceAttemptOutcome {
+    SliceAttemptOutcome {
+        exec: CodeExecOutcome {
+            ok: false,
+            value: JsonValue::Null,
+            stdout: String::new(),
+            error: Some("本机隔离 Python 执行已取消。".to_owned()),
+            error_code: Some("cancelled".to_owned()),
+            steering_hint: Some("执行已取消，无未提交修改。".to_owned()),
+            elapsed_ms,
+            host_elapsed_ms: 0,
+            session_reset: true,
+            staged_patch: None,
+            exported_files: Vec::new(),
+            slice_report: None,
+            extra_metadata: json!({"backend": "os_python"}),
+        },
+        snapshot_revision: None,
+        peak_memory_bytes: 0,
+        image_payload_bytes: 0,
+        cells_written: 0,
+        images_inserted: 0,
+        host_calls: 0,
     }
 }
 
@@ -80,34 +2273,490 @@ impl CodeExecutionBackend for OsPythonBackend {
     }
 
     fn is_available(&self) -> bool {
-        self.detected_exe
+        self.detected
             .as_ref()
-            .is_some_and(|path| path.is_file())
+            .is_some_and(|rt| rt.executable.is_file())
     }
 
     fn capabilities_summary(&self) -> String {
-        match &self.detected_exe {
-            Some(path) => format!("Windows OS-sandboxed Python ({})", path.display()),
+        match &self.detected {
+            Some(rt) => format!(
+                "Windows OS-sandboxed Python {} ({}, source={}; Restricted Token + Job Object + WorkbookBridge IPC)",
+                rt.version,
+                rt.executable.display(),
+                rt.source
+            ),
             None => "Windows OS-sandboxed Python (unavailable)".to_owned(),
         }
     }
 
-    fn preflight(&self, _code: &str) -> Result<(), String> {
+    fn preflight(&self, code: &str) -> Result<(), String> {
         if !self.is_available() {
             return Err("未配置或未找到可用的本机 Python 解释器".to_owned());
         }
-        Ok(())
+        if code.trim().is_empty() || code.len() > OS_PY_MAX_CODE_BYTES {
+            return Err("脚本为空或超过允许的最大长度".to_owned());
+        }
+        ruff_python_parser::parse_module(code)
+            .map(drop)
+            .map_err(|e| format!("Python 语法错误：{e}"))
     }
 
     fn execute(
         &self,
-        _req: CodeExecRequest,
-        _host: &dyn WorkbookHostPort,
-        _cancel: &CancelToken,
-        _on_progress: &mut dyn FnMut(SandboxProgressEvent),
+        req: CodeExecRequest,
+        host: &dyn WorkbookHostPort,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(SandboxProgressEvent),
     ) -> Result<CodeExecOutcome, String> {
-        Err("OsPythonBackend::execute scaffold stub".to_owned())
+        if !self.is_available() {
+            return Err("未配置或未找到可用的本机 Python 解释器".to_owned());
+        }
+        if let Some(spec) = req.slice.clone() {
+            self.preflight(&req.code)?;
+            return InternalizedSliceRunner::execute(
+                &req,
+                &spec,
+                host,
+                cancel,
+                on_progress,
+                |slice_req, _start, _end, progress_cb| {
+                    self.execute_single_attempt(&slice_req, host, cancel, progress_cb)
+                },
+            );
+        }
+        let attempt = self.execute_single_attempt(&req, host, cancel, on_progress)?;
+        Ok(attempt.exec)
     }
 
-    fn reset_session(&self) {}
+    fn reset_session(&self) {
+        // OsPythonBackend runs each invocation in a fresh isolated OS process.
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use sheetcore::model::{Cell, Sheet, Value, Workbook};
+
+    use super::*;
+    use crate::ai_runtime::patch::{
+        CollabDeliveryStatus, PatchCommitReceipt, PatchCommitStats, PatchPreview,
+        PendingRoomTxKind, WorkbookPatch,
+    };
+    use crate::ai_runtime::protocol::{AttachmentRef, WorkbookRevision};
+    use crate::ai_runtime::traits::{
+        ReadQuery, SandboxSnapshot, StagedSandboxPatchBox, StaleCheckResult, WorkbookEnvSnapshot,
+    };
+    use crate::ai_sandbox::host_ops::StagedWorkbookPatch;
+    use crate::test_env::TestEnv;
+
+    struct SimpleHost {
+        wb: Workbook,
+    }
+
+    impl SimpleHost {
+        fn new() -> Self {
+            let mut wb = Workbook::new_blank();
+            let mut sh = Sheet::new("Ledger");
+            sh.set(0, 0, Cell { value: Value::Text("Account".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Balance".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("Cash".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(1250.5_f64), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("Receivable".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(749.5_f64), formula: None });
+            wb.sheets = vec![sh];
+            Self { wb }
+        }
+    }
+
+    impl WorkbookHostPort for SimpleHost {
+        fn current_revision(&self) -> Result<WorkbookRevision, String> {
+            Ok(WorkbookRevision::new(7, 1, 1))
+        }
+        fn environment_snapshot(&self) -> Result<WorkbookEnvSnapshot, String> {
+            Ok(WorkbookEnvSnapshot::default())
+        }
+        fn check_staleness(&self, expected: WorkbookRevision) -> Result<StaleCheckResult, String> {
+            Ok(StaleCheckResult {
+                is_stale: expected != WorkbookRevision::new(7, 1, 1),
+                current_revision: WorkbookRevision::new(7, 1, 1),
+                reason: None,
+            })
+        }
+        fn execute_read(
+            &self,
+            _query: ReadQuery,
+            _cancel: &CancelToken,
+        ) -> Result<JsonValue, String> {
+            Ok(json!({}))
+        }
+        fn preview_patch(
+            &self,
+            _patch: &WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchPreview, String> {
+            Err("unused".to_owned())
+        }
+        fn commit_patch(
+            &self,
+            _patch: WorkbookPatch,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Err("unused".to_owned())
+        }
+        fn capture_sandbox_snapshot(
+            &self,
+            _require_calculated: bool,
+            _cancel: &CancelToken,
+        ) -> Result<SandboxSnapshot, String> {
+            Ok(SandboxSnapshot::new(
+                WorkbookRevision::new(7, 1, 1),
+                true,
+                0,
+                self.wb.clone(),
+            ))
+        }
+        fn commit_staged_sandbox_patch(
+            &self,
+            patch: StagedSandboxPatchBox,
+            _expected_revision: Option<WorkbookRevision>,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            let boxed = patch
+                .downcast::<StagedWorkbookPatch>()
+                .map_err(|_| "expected StagedWorkbookPatch".to_owned())?;
+            Ok(PatchCommitReceipt {
+                summary: boxed.summary_lines().join("；"),
+                mutated_workbook: !boxed.is_empty(),
+                undo_ids: vec![42],
+                collab: CollabDeliveryStatus::LocalCommitted,
+                revision_after: WorkbookRevision::new(7, 2, 1),
+                active_sheet: "Ledger".to_owned(),
+                stats: PatchCommitStats {
+                    cells_written: boxed.stats().cells_written,
+                    ..PatchCommitStats::default()
+                },
+                details: json!({}),
+            })
+        }
+        fn await_room_receipt(
+            &self,
+            _room_tx_id: u64,
+            _kind: PendingRoomTxKind,
+            _cancel: &CancelToken,
+        ) -> Result<PatchCommitReceipt, String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    #[test]
+    fn env_scrubbing_strips_all_sensitive_vars_and_sets_python_isolation_vars() {
+        let env_dir = Path::new(r"C:\Temp\cellan-isolated");
+        let parent = vec![
+            ("SYSTEMROOT".to_owned(), r"C:\Windows".to_owned()),
+            ("WINDIR".to_owned(), r"C:\Windows".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("DEEPSEEK_TOKEN".to_owned(), "tok-123".to_owned()),
+            ("MY_SECRET_VALUE".to_owned(), "s3cr3t".to_owned()),
+            ("HTTPS_PROXY".to_owned(), "http://user:pass@proxy:8080".to_owned()),
+            ("USERPROFILE".to_owned(), r"C:\Users\Alice".to_owned()),
+            ("LOCALAPPDATA".to_owned(), r"C:\Users\Alice\AppData\Local".to_owned()),
+            ("CELLAN_PRIVATE_KEY".to_owned(), "priv".to_owned()),
+            ("RANDOM_EXTRA".to_owned(), "dropme".to_owned()),
+        ];
+
+        let scrubbed = build_scrubbed_env(&parent, env_dir);
+        assert_eq!(scrubbed.get("SYSTEMROOT").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(scrubbed.get("PYTHONNOUSERSITE").map(String::as_str), Some("1"));
+        assert_eq!(scrubbed.get("PYTHONDONTWRITEBYTECODE").map(String::as_str), Some("1"));
+        assert_eq!(scrubbed.get("PYTHONUTF8").map(String::as_str), Some("1"));
+        assert_eq!(scrubbed.get("PYTHONIOENCODING").map(String::as_str), Some("utf-8"));
+        assert_eq!(
+            scrubbed.get("TEMP").map(String::as_str),
+            Some(r"C:\Temp\cellan-isolated")
+        );
+        for forbidden in [
+            "OPENAI_API_KEY",
+            "DEEPSEEK_TOKEN",
+            "MY_SECRET_VALUE",
+            "HTTPS_PROXY",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "CELLAN_PRIVATE_KEY",
+            "RANDOM_EXTRA",
+        ] {
+            assert!(
+                !scrubbed.contains_key(forbidden),
+                "sensitive/unlisted env var {forbidden} leaked"
+            );
+        }
+    }
+
+    #[test]
+    fn framed_stdio_ipc_bridge_protocol_roundtrips_workbook_bridge_in_memory() {
+        let host = SimpleHost::new();
+        let mounts = ReadOnlyMounts::from_specs(&[]).unwrap();
+        let mut bridge = WorkbookBridge::from_workbook(&host.wb, 0, &[], None).unwrap();
+        let progress = SandboxProgress::new();
+        let cancel = CancelToken::new();
+
+        // Simulate a worker sending Ready -> HostCall(wb_sheets) -> HostCall(wb_set_cell) -> Finished.
+        let mut incoming = String::new();
+        incoming.push_str(&format!(
+            "{OS_PY_FRAME_PREFIX}{}\n",
+            json!({"type": "ready", "pid": 9999, "python_version": "3.13.0"})
+        ));
+        incoming.push_str(&format!(
+            "{OS_PY_FRAME_PREFIX}{}\n",
+            json!({"type": "host_call", "id": 1, "name": "wb_sheets", "args": [], "kwargs": {}})
+        ));
+        incoming.push_str(&format!(
+            "{OS_PY_FRAME_PREFIX}{}\n",
+            json!({"type": "host_call", "id": 2, "name": "wb_set_cell", "args": [4, 2, 2000.0_f64], "kwargs": {"sheet": "Ledger"}})
+        ));
+        incoming.push_str(&format!(
+            "{OS_PY_FRAME_PREFIX}{}\n",
+            json!({"type": "finished", "ok": true, "value": {"total": 2000}, "stdout": "done\n", "error": null, "error_type": null})
+        ));
+
+        let mut reader = BufReader::new(Cursor::new(incoming.into_bytes()));
+        let mut writer = Vec::<u8>::new();
+        let outcome = run_os_python_protocol(
+            &mut reader,
+            &mut writer,
+            "wb_sheets()",
+            &mut bridge,
+            &mounts,
+            &progress,
+            &cancel,
+            Duration::from_secs(10),
+            10_000,
+            Instant::now(),
+        )
+        .expect("protocol run");
+
+        assert!(outcome.ok);
+        assert_eq!(outcome.value, json!({"total": 2000}));
+        assert_eq!(outcome.stdout, "done\n");
+        assert_eq!(bridge.stats().cells_written, 1);
+
+        // Verify parent sent Exec + 2 HostReply frames.
+        let sent_text = String::from_utf8(writer).unwrap();
+        let frames: Vec<JsonValue> = sent_text
+            .lines()
+            .filter_map(|l| l.strip_prefix(OS_PY_FRAME_PREFIX))
+            .map(|j| serde_json::from_str(j).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["type"], json!("exec"));
+        assert_eq!(frames[1]["type"], json!("host_reply"));
+        assert_eq!(frames[1]["status"], json!("ok"));
+        assert_eq!(frames[2]["type"], json!("host_reply"));
+        assert_eq!(frames[2]["status"], json!("ok"));
+
+        let patch = bridge.into_patch();
+        assert!(!patch.is_empty());
+        assert_eq!(patch.stats().cells_written, 1);
+    }
+
+    #[test]
+    fn os_python_real_subprocess_isolation_bridge_and_cancellation() {
+        let env = TestEnv::new("os-python-real");
+        let backend = OsPythonBackend::new(OsPythonConfig::default());
+        if !backend.is_available() {
+            // Gracefully skip subprocess smoke on hosts without local Python 3.8+.
+            return;
+        }
+
+        let host = SimpleHost::new();
+        let cancel = CancelToken::new();
+        let out_dir = env.path("exports");
+
+        // 1. Verify full Python stdlib (decimal, itertools, yield) + WorkbookBridge + scrubbed env + /output export.
+        let req = CodeExecRequest {
+            code: r#"
+import os
+from decimal import Decimal
+
+def gen_vals(rows):
+    for r in rows:
+        yield Decimal(str(r[1]))
+
+data = wb_read_range('Ledger', 'A2:B3')
+total = sum(gen_vals(data['values']))
+wb_set_cell(4, 1, 'Total', sheet='Ledger', bold=True)
+wb_set_cell(4, 2, float(total), sheet='Ledger')
+export_new_xlsx('summary.xlsx', {'Summary': [['Total', float(total)]]})
+print('ospy-ok', total)
+{
+    'total': float(total),
+    'has_secret': 'OPENAI_API_KEY' in os.environ,
+    'has_userprofile': 'USERPROFILE' in os.environ,
+    'py_utf8': os.environ.get('PYTHONUTF8'),
+}
+"#
+            .to_owned(),
+            summary: "os python smoke".to_owned(),
+            backend: SandboxBackendKind::OsPython,
+            mounts: Vec::new(),
+            output_dir: Some(out_dir.clone()),
+            slice: None,
+            warm_session: false,
+            allow_workbook_writes: true,
+            allow_disk_exports: true,
+            timeout_ms: Some(15_000),
+            max_memory_bytes: Some(256 * 1024 * 1024),
+        };
+
+        let outcome = backend
+            .execute(req, &host, &cancel, &mut |_| {})
+            .expect("os python exec");
+        assert!(outcome.ok, "os python failed: {:?}", outcome.error);
+        assert_eq!(outcome.value["total"], json!(2000.0_f64));
+        assert_eq!(outcome.value["has_secret"], json!(false));
+        assert_eq!(outcome.value["has_userprofile"], json!(false));
+        assert_eq!(outcome.value["py_utf8"], json!("1"));
+        assert!(outcome.stdout.contains("ospy-ok 2000.0"));
+        assert_eq!(outcome.exported_files.len(), 1);
+        assert!(out_dir.join("summary.xlsx").is_file());
+        assert_eq!(outcome.extra_metadata["isolation"]["job_object_applied"], json!(true));
+        assert_eq!(
+            outcome.extra_metadata["isolation"]["ui_restrictions_applied"],
+            json!(true)
+        );
+        assert_eq!(
+            outcome.extra_metadata["isolation"]["isolated_cwd_used"],
+            json!(true)
+        );
+        let rt_applied = outcome.extra_metadata["isolation"]["restricted_token_applied"]
+            .as_bool()
+            .unwrap_or(false);
+        let rt_reason = outcome.extra_metadata["isolation"]["restricted_token_fallback_reason"]
+            .as_str();
+        assert!(
+            rt_applied || rt_reason.is_some_and(|s| !s.is_empty()),
+            "isolation diagnostics must report either restricted_token_applied=true or explicit fallback reason"
+        );
+        let patch_box = outcome.staged_patch.expect("staged workbook patch");
+        let receipt = host
+            .commit_staged_sandbox_patch(patch_box, None, &cancel)
+            .expect("commit patch");
+        assert_eq!(receipt.stats.cells_written, 2);
+
+        // 2. Verify read-only policy blocks workbook mutation cleanly in OS Python.
+        let ro_req = CodeExecRequest {
+            code: "wb_set_cell(5, 1, 'nope', sheet='Ledger')".to_owned(),
+            summary: "os python read-only guard".to_owned(),
+            backend: SandboxBackendKind::OsPython,
+            mounts: Vec::new(),
+            output_dir: None,
+            slice: None,
+            warm_session: false,
+            allow_workbook_writes: false,
+            allow_disk_exports: false,
+            timeout_ms: Some(15_000),
+            max_memory_bytes: Some(256 * 1024 * 1024),
+        };
+        let ro_out = backend
+            .execute(ro_req, &host, &cancel, &mut |_| {})
+            .expect("ro exec");
+        assert!(!ro_out.ok);
+        assert_eq!(ro_out.error_code.as_deref(), Some("script_error"));
+        assert!(ro_out.staged_patch.is_none());
+
+        // 3. Verify internalized SliceSpec works end-to-end on OsPythonBackend.
+        let slice_req = CodeExecRequest {
+            code: "edits = [{'row': i + 5, 'col': 1, 'value': f'ospy-{i}'} for i in range(batch_start, batch_end)]\nwb_set_cells(edits, sheet='Ledger')\n{'end': batch_end}".to_owned(),
+            summary: "os python slice".to_owned(),
+            backend: SandboxBackendKind::OsPython,
+            mounts: Vec::new(),
+            output_dir: None,
+            slice: Some(crate::ai_runtime::traits::SliceSpec {
+                total: 4,
+                batch_size: 2,
+                mode: crate::ai_runtime::traits::SliceMode::Workbook,
+                unit: Some("rows".to_owned()),
+                bytes_per_item: 0,
+            }),
+            warm_session: false,
+            allow_workbook_writes: true,
+            allow_disk_exports: false,
+            timeout_ms: Some(15_000),
+            max_memory_bytes: Some(256 * 1024 * 1024),
+        };
+        let slice_out = backend
+            .execute(slice_req, &host, &cancel, &mut |_| {})
+            .expect("os python slice exec");
+        assert!(slice_out.ok, "os python slice failed: {:?}", slice_out.error);
+        let slice_rep = slice_out.slice_report.expect("slice_report");
+        assert_eq!(slice_rep["completed"], json!(4));
+        assert_eq!(slice_rep["cells_written"], json!(4));
+
+        // 4. Verify instant cancellation terminates infinite loop via Job Object with zero hang.
+        let cancel_loop = CancelToken::new();
+        let killer = cancel_loop.clone();
+        let killer_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(250));
+            killer.cancel();
+        });
+        let loop_req = CodeExecRequest {
+            code: "x = 0\nwhile True:\n    x += 1\n".to_owned(),
+            summary: "cancel infinite loop".to_owned(),
+            backend: SandboxBackendKind::OsPython,
+            mounts: Vec::new(),
+            output_dir: None,
+            slice: None,
+            warm_session: false,
+            allow_workbook_writes: false,
+            allow_disk_exports: false,
+            timeout_ms: Some(30_000),
+            max_memory_bytes: Some(128 * 1024 * 1024),
+        };
+        let started = Instant::now();
+        let loop_out = backend
+            .execute(loop_req, &host, &cancel_loop, &mut |_| {})
+            .expect("cancelled outcome");
+        let _ = killer_thread.join();
+        assert!(!loop_out.ok);
+        assert_eq!(loop_out.error_code.as_deref(), Some("cancelled"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn windows_job_object_guard_creates_and_terminates_cleanly() {
+        let guard = OsPythonJobGuard::create(128 * 1024 * 1024, 2).expect("create job object");
+        guard.terminate();
+        assert!(!guard.is_oom_violated());
+    }
+
+    #[test]
+    fn os_python_mount_sanitization_never_leaks_host_paths() {
+        let env = TestEnv::new("os-python-mount");
+        let input_dir = env.path("secret_folder_xyz");
+        fs::create_dir_all(&input_dir).unwrap();
+        fs::write(input_dir.join("note.txt"), "hello").unwrap();
+
+        let att = AttachmentRef {
+            virtual_path: "/input".to_owned(),
+            host_path: input_dir.clone(),
+            is_dir: true,
+        };
+        let specs = mount_specs_from_attachments(&[att]);
+        let mounts = ReadOnlyMounts::from_specs(&specs).unwrap();
+        let scrubbed = mounts.sanitize_error(&format!(
+            "failed to open {}",
+            input_dir.join("note.txt").display()
+        ));
+        assert!(!scrubbed.contains("secret_folder_xyz"), "leaked: {scrubbed}");
+    }
 }
