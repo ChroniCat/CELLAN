@@ -1038,6 +1038,9 @@ impl MontyBackend {
                 Err(err) => {
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let steering_hint = crate::ai_agent::sandbox_error_steering_hint(&err)
+                        .unwrap_or("脚本预检未通过（尚未执行任何写入），请先修正语法、参数或工作表/文件路径。")
+                        .to_owned();
                     return Ok(SliceAttemptOutcome {
                         exec: CodeExecOutcome {
                             ok: false,
@@ -1045,9 +1048,7 @@ impl MontyBackend {
                             stdout: String::new(),
                             error: Some(err),
                             error_code: Some("preflight_error".to_owned()),
-                            steering_hint: Some(
-                                "脚本预检未通过（尚未执行任何写入），请先修正语法、参数或工作表/文件路径。".to_owned(),
-                            ),
+                            steering_hint: Some(steering_hint),
                             elapsed_ms,
                             host_elapsed_ms: 0,
                             session_reset: false,
@@ -1283,12 +1284,13 @@ fn classify_monty_error(
                 kind,
             }
             .user_message();
-            let hint = match kind {
-                TimeoutKind::Idle => "脚本长时间无宿主进展，请缩小批大小或避免阻塞循环。",
-                TimeoutKind::Turn | TimeoutKind::Feed | TimeoutKind::Wall => {
-                    "脚本执行超时，请缩小处理区间（使用 slice 参数）或减少每批计算量。"
-                }
-            };
+            let hint = crate::ai_agent::sandbox_error_steering_hint(&msg)
+                .unwrap_or(match kind {
+                    TimeoutKind::Idle => "脚本长时间无宿主进展，请缩小批大小或避免阻塞循环。",
+                    TimeoutKind::Turn | TimeoutKind::Feed | TimeoutKind::Wall => {
+                        "脚本执行超时，请缩小处理区间（使用 slice 参数）或减少每批计算量。"
+                    }
+                });
             ("timeout", msg, stdout, elapsed_ms, 0, 0, hint.to_owned())
         }
         SandboxError::MemoryLimitExceeded {
@@ -1316,6 +1318,8 @@ fn classify_monty_error(
             };
             let hint = if code == "image_limit" {
                 "超出单次插图数量或总字节上限，请使用 slice 分批或降低 max_dim_px。".to_owned()
+            } else if let Some(specific) = crate::ai_agent::sandbox_error_steering_hint(&message) {
+                specific.to_owned()
             } else {
                 "脚本运行报错，已自动回滚未提交变量和工作簿修改，请根据错误修正脚本。".to_owned()
             };
@@ -1413,13 +1417,16 @@ impl CodeExecutionBackend for MontyBackend {
         if let Some(spec) = req.slice.clone() {
             // Preflight base script syntax once before running slices.
             if let Err(err) = standalone_monty_preflight(&req.code) {
+                let steering_hint = crate::ai_agent::sandbox_error_steering_hint(&err)
+                    .unwrap_or("分批脚本预检失败，尚未启动任何批次。")
+                    .to_owned();
                 return Ok(CodeExecOutcome {
                     ok: false,
                     value: JsonValue::Null,
                     stdout: String::new(),
                     error: Some(err),
                     error_code: Some("preflight_error".to_owned()),
-                    steering_hint: Some("分批脚本预检失败，尚未启动任何批次。".to_owned()),
+                    steering_hint: Some(steering_hint),
                     elapsed_ms: 0,
                     host_elapsed_ms: 0,
                     session_reset: false,

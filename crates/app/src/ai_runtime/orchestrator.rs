@@ -212,12 +212,47 @@ impl ToolOrchestrator {
 
         let runs = partition_execution_runs(invocations, router, enable_parallel_reads);
         let mut outcomes = Vec::with_capacity(invocations.len());
+        let mut room_rejected_reason: Option<String> = None;
 
         for run in runs {
+            if let Some(ref reason) = room_rejected_reason {
+                match run {
+                    ExecutionRun::Serial(idx) => {
+                        outcomes.push(skipped_after_room_rejection_outcome(
+                            &invocations[idx],
+                            reason,
+                        ));
+                    }
+                    ExecutionRun::ParallelReads(start, end) => {
+                        for inv in &invocations[start..end] {
+                            outcomes.push(skipped_after_room_rejection_outcome(inv, reason));
+                        }
+                    }
+                }
+                continue;
+            }
             match run {
                 ExecutionRun::Serial(idx) => {
                     let inv = &invocations[idx];
-                    outcomes.push(self.execute_single(inv, router, ctx, prompter));
+                    let outcome = self.execute_single(inv, router, ctx, prompter);
+                    if !outcome.result.ok
+                        && outcome
+                            .result
+                            .output
+                            .get("error_code")
+                            .and_then(JsonValue::as_str)
+                            == Some("room_rejected")
+                    {
+                        let reason = outcome
+                            .result
+                            .output
+                            .get("error")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("协作房间拒绝操作")
+                            .to_owned();
+                        room_rejected_reason = Some(reason);
+                    }
+                    outcomes.push(outcome);
                 }
                 ExecutionRun::ParallelReads(start, end) => {
                     let slice = &invocations[start..end];
@@ -316,15 +351,23 @@ impl ToolOrchestrator {
                 } else {
                     "preflight_failed"
                 };
+                let mut result = ToolExecutionResult::failure(
+                    format!("工具 {} 预检查失败", inv.name),
+                    code,
+                    err.clone(),
+                );
+                if inv.name == "run_python"
+                    && let Some(hint) = crate::ai_agent::sandbox_error_steering_hint(&err)
+                    && let Some(map) = result.output.as_object_mut()
+                {
+                    map.insert("hint".to_owned(), json!(hint));
+                    map.insert("steering_hint".to_owned(), json!(hint));
+                }
                 return OrchestratedCallOutcome {
                     call_id: inv.call_id.clone(),
                     tool_name: inv.name.clone(),
                     is_denied: false,
-                    result: ToolExecutionResult::failure(
-                        format!("工具 {} 预检查失败", inv.name),
-                        code,
-                        err,
-                    ),
+                    result,
                 };
             }
         };
@@ -578,6 +621,31 @@ fn cancelled_outcome(inv: &ToolInvocation) -> OrchestratedCallOutcome {
             "cancelled",
             "已停止生成",
         ),
+    }
+}
+
+fn skipped_after_room_rejection_outcome(
+    inv: &ToolInvocation,
+    reason: &str,
+) -> OrchestratedCallOutcome {
+    OrchestratedCallOutcome {
+        call_id: inv.call_id.clone(),
+        tool_name: inv.name.clone(),
+        is_denied: false,
+        result: ToolExecutionResult {
+            ok: false,
+            output: json!({
+                "ok": false,
+                "executed": false,
+                "error_code": "skipped_after_room_rejection",
+                "error": format!("前序协作操作被房间拒绝（{reason}），已跳过后续依赖操作"),
+            }),
+            summary: format!("已跳过 {}（前序协作操作被拒绝）", inv.name),
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+            mutated_workbook: false,
+            warnings: Vec::new(),
+        },
     }
 }
 
@@ -1263,5 +1331,105 @@ mod tests {
             }),
             RiskLevel::DestructiveOrExternal
         ));
+    }
+
+    #[test]
+    fn room_rejected_mutation_short_circuits_subsequent_calls_in_batch() {
+        struct RoomRejectTool {
+            executed: Arc<AtomicUsize>,
+            reject: bool,
+            name: &'static str,
+        }
+        impl ToolRuntime for RoomRejectTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: self.name.to_owned(),
+                    description: "test".to_owned(),
+                    parameters: json!({"type": "object"}),
+                    strict: false,
+                }
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn assess_approval(
+                &self,
+                _inv: &ToolInvocation,
+                _ctx: &ToolExecutionContext<'_>,
+            ) -> Result<ApprovalRequirement, String> {
+                Ok(ApprovalRequirement::Approved)
+            }
+            fn execute(
+                &self,
+                _inv: &ToolInvocation,
+                _ctx: &ToolExecutionContext<'_>,
+            ) -> Result<ToolExecutionResult, String> {
+                self.executed.fetch_add(1, Ordering::SeqCst);
+                if self.reject {
+                    Ok(ToolExecutionResult::failure(
+                        "房间拒绝",
+                        "room_rejected",
+                        "工作表重命名被房主拒绝",
+                    ))
+                } else {
+                    Ok(ToolExecutionResult::success("ok", json!({"ok": true})))
+                }
+            }
+        }
+
+        let exec_first = Arc::new(AtomicUsize::new(0));
+        let exec_second = Arc::new(AtomicUsize::new(0));
+        let router = ToolRouter::new();
+        router.register(Arc::new(RoomRejectTool {
+            executed: Arc::clone(&exec_first),
+            reject: true,
+            name: "manage_sheet",
+        }));
+        router.register(Arc::new(RoomRejectTool {
+            executed: Arc::clone(&exec_second),
+            reject: false,
+            name: "set_cells",
+        }));
+
+        let host = DummyHost::new(WorkbookRevision::new(1, 1, 1));
+        let cancel = CancelToken::new();
+        let ctx = make_ctx(&host, &cancel, ApprovalPolicy::Never);
+        let prompter = ScriptedPrompter::new(vec![]);
+        let orch = ToolOrchestrator::new();
+
+        let outcomes = orch.execute_batch(
+            &[
+                ToolInvocation {
+                    turn_id: 1,
+                    call_id: "c1".to_owned(),
+                    name: "manage_sheet".to_owned(),
+                    arguments: json!({}),
+                },
+                ToolInvocation {
+                    turn_id: 1,
+                    call_id: "c2".to_owned(),
+                    name: "set_cells".to_owned(),
+                    arguments: json!({}),
+                },
+            ],
+            &router,
+            &ctx,
+            &prompter,
+            true,
+        );
+
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(exec_first.load(Ordering::SeqCst), 1);
+        assert_eq!(exec_second.load(Ordering::SeqCst), 0);
+        assert_eq!(outcomes[0].result.output["error_code"], json!("room_rejected"));
+        assert_eq!(outcomes[1].result.output["ok"], json!(false));
+        assert_eq!(outcomes[1].result.output["executed"], json!(false));
+        assert_eq!(
+            outcomes[1].result.output["error_code"],
+            json!("skipped_after_room_rejection")
+        );
     }
 }

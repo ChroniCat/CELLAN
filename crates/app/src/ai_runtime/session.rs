@@ -742,6 +742,7 @@ impl SessionWorker {
         custom_instructions: Option<&str>,
         force: bool,
         keep_recent_override: Option<usize>,
+        deterministic_only: bool,
         cancel: &CancelToken,
     ) -> Result<Option<super::context::CompactionOutcome>, String> {
         let outcome = context_mgr.maybe_compact(
@@ -755,6 +756,7 @@ impl SessionWorker {
                 custom_instructions,
                 force,
                 keep_recent_override,
+                deterministic_only,
             },
             cancel,
         )?;
@@ -821,6 +823,7 @@ impl SessionWorker {
             instructions.as_deref(),
             true,
             None,
+            false,
             &cancel,
         );
 
@@ -945,14 +948,10 @@ impl SessionWorker {
                 .collect();
             env_notes.push(format!("[已授权只读挂载] {}", mount_list.join(", ")));
         }
-        if let Some(out_dir) = &active_output_dir {
-            env_notes.push(format!(
-                "[已授权导出目录 /output] 仅新建写入（{}）",
-                out_dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("output")
-            ));
+        if active_output_dir.is_some() {
+            env_notes.push(
+                "[已授权导出目录 /output] 仅新建写入（不可覆盖已有文件）".to_owned(),
+            );
         }
         self.maybe_append_env_delta(turn_id, &context_mgr, &env_notes);
 
@@ -989,6 +988,7 @@ impl SessionWorker {
                 None,
                 false,
                 None,
+                false,
                 &cancel,
             ) {
                 Ok(Some(done)) => {
@@ -1185,6 +1185,13 @@ impl SessionWorker {
                         .keep_recent_items
                         .saturating_div(1usize << overflow_compactions.min(4))
                         .max(2);
+                    // On ChatCompletions (no `/responses/compact` endpoint), avoid sending
+                    // another LLM summarization call that would overflow the same window;
+                    // fold locally with deterministic compaction and retry immediately.
+                    let deterministic_only = !self
+                        .deps
+                        .provider
+                        .supports_remote_compaction(&config.provider);
                     match self.run_compaction_pass(
                         turn_id,
                         &context_mgr,
@@ -1193,6 +1200,7 @@ impl SessionWorker {
                         Some("上下文超限应急压缩，请最大限度精简细节并保留关键结论"),
                         true,
                         Some(shrink),
+                        deterministic_only,
                         &cancel,
                     ) {
                         Ok(Some(done)) => {
@@ -2704,25 +2712,14 @@ mod tests {
                 ));
                 Ok(())
             }),
-            // Compaction local LLM call: return concise summary
-            Box::new(|_req, _cancel, on_event| {
-                on_event(ProviderEvent::Completed {
-                    response_id: None,
-                    visible_text: "应急压缩摘要：已完成 Sheet1 读取".to_owned(),
-                    reasoning: None,
-                    encrypted_reasoning: None,
-                    tool_calls: Vec::new(),
-                    parse_errors: Vec::new(),
-                    finish_reason: Some("stop".to_owned()),
-                    usage: TokenUsage::default(),
-                });
-                Ok(())
-            }),
-            // Round 3 (retry after compaction): succeeds!
+            // Round 3 (immediate retry after deterministic local compaction on ChatCompletions): succeeds!
             Box::new(|req, _cancel, on_event| {
                 assert!(req.items.iter().any(|it| matches!(
                     it,
-                    AgentItem::CompactionSummary { mode: CompactionMode::LocalLlm, .. }
+                    AgentItem::CompactionSummary {
+                        mode: CompactionMode::DeterministicFallback,
+                        ..
+                    }
                 )));
                 on_event(ProviderEvent::Completed {
                     response_id: Some("r3".to_owned()),
@@ -2759,7 +2756,7 @@ mod tests {
         assert!(events.iter().any(|m| matches!(
             m,
             EventMsg::Compacted {
-                mode: CompactionMode::LocalLlm,
+                mode: CompactionMode::DeterministicFallback,
                 ..
             }
         )));
@@ -2773,5 +2770,60 @@ mod tests {
         )));
 
         handle.stop_and_join();
+    }
+
+    #[test]
+    fn output_dir_env_context_never_leaks_host_folder_basename() {
+        let host = Arc::new(MockHost::new());
+        let router = Arc::new(ToolRouter::new());
+        let captured_env = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_clone = Arc::clone(&captured_env);
+
+        let provider = Arc::new(ScriptedProvider::new(vec![Box::new(
+            move |req, _cancel, on_event| {
+                for item in &req.items {
+                    if let AgentItem::EnvironmentContext { content, .. } = item {
+                        captured_clone.lock().unwrap().push(content.clone());
+                    }
+                }
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r1".to_owned()),
+                    visible_text: "ok".to_owned(),
+                    reasoning: None,
+                    encrypted_reasoning: None,
+                    tool_calls: Vec::new(),
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("stop".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            },
+        )]));
+
+        let handle = AgentSession::spawn(
+            "sess-no-leak".to_owned(),
+            base_deps(provider, host, router, None),
+        );
+        handle
+            .submit(Op::SubmitTurn {
+                turn_id: Some(1),
+                input: UserInput {
+                    display_text: "导出测试".to_owned(),
+                    wire_text: "导出测试".to_owned(),
+                    output_dir: Some(PathBuf::from("C:\\Users\\Alice\\内部机密导出")),
+                    ..UserInput::default()
+                },
+                config: TurnConfig::default(),
+            })
+            .unwrap();
+
+        let _ = drain_until_turn_completed(&handle);
+        handle.stop_and_join();
+
+        let envs = captured_env.lock().unwrap();
+        let joined = envs.join("\n");
+        assert!(joined.contains("[已授权导出目录 /output] 仅新建写入（不可覆盖已有文件）"));
+        assert!(!joined.contains("内部机密导出"));
+        assert!(!joined.contains("Alice"));
     }
 }

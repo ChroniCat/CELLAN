@@ -291,6 +291,14 @@ impl SheetApp {
     /// (Python disk export, clearing sheet contents, deleting rows/columns/objects/comments, or
     /// bulk destructive overwrites of existing data).
     pub(crate) fn pending_confirmation_is_high_risk(&self) -> bool {
+        if let Some(req) = self.ai.pending_approval.as_ref() {
+            let bulk_or_private = req.preview.as_ref().is_some_and(|p| {
+                p.overwritten_non_blank_cells >= AUTO_BULK_OVERWRITE_THRESHOLD
+                    || p.requires_private_parts_consent
+            });
+            return req.risk >= crate::ai_runtime::protocol::RiskLevel::DestructiveOrExternal
+                || bulk_or_private;
+        }
         if let Some(py) = self.ai.pending_python.as_ref() {
             return self.effective_ai_output_dir().is_some()
                 && python_code_may_export_disk(&py.code);

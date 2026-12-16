@@ -803,6 +803,11 @@ pub struct CompactionOptions<'a> {
     pub custom_instructions: Option<&'a str>,
     pub force: bool,
     pub keep_recent_override: Option<usize>,
+    /// When `true` (e.g. reactive HTTP 400 context overflow on ChatCompletions
+    /// without a `/responses/compact` endpoint), skip remote/LLM compaction
+    /// calls and fold locally with [`CompactionMode::DeterministicFallback`]
+    /// so we do not send another overflowing completion request.
+    pub deterministic_only: bool,
 }
 
 /// Summary returned when [`ContextManager::maybe_compact`] compacts a transcript.
@@ -1186,39 +1191,41 @@ impl ContextManager {
 
         let semantic_instructions = build_semantic_compaction_instructions(opts.custom_instructions);
 
-        // Tier 1: Provider-native compaction (remote `/responses/compact` or provider-handled).
-        let compact_req = CompactionRequest {
-            config: opts.config.clone(),
-            system_prompt: opts.system_prompt.to_owned(),
-            items: older.clone(),
-            previous_response_id: opts.previous_response_id.map(str::to_owned),
-            custom_instructions: Some(semantic_instructions.clone()),
-        };
-
         let mut selected: Option<CompactionResponse> = None;
-        if let Ok(resp) = provider.compact(compact_req, cancel.clone()) {
-            let has_replacement = resp
-                .replacement_items
-                .as_ref()
-                .is_some_and(|r| !r.is_empty());
-            if has_replacement || !resp.summary_text.trim().is_empty() {
-                selected = Some(resp);
-            }
-        }
-        cancel.check()?;
+        if !opts.deterministic_only {
+            // Tier 1: Provider-native compaction (remote `/responses/compact` or provider-handled).
+            let compact_req = CompactionRequest {
+                config: opts.config.clone(),
+                system_prompt: opts.system_prompt.to_owned(),
+                items: older.clone(),
+                previous_response_id: opts.previous_response_id.map(str::to_owned),
+                custom_instructions: Some(semantic_instructions.clone()),
+            };
 
-        // Tier 2: Model-driven semantic summarization prompt via `stream_round`.
-        if selected.is_none() {
-            if let Ok(Some(resp)) = run_local_llm_compaction(
-                provider,
-                opts.config,
-                &older,
-                &semantic_instructions,
-                cancel,
-            ) {
-                selected = Some(resp);
+            if let Ok(resp) = provider.compact(compact_req, cancel.clone()) {
+                let has_replacement = resp
+                    .replacement_items
+                    .as_ref()
+                    .is_some_and(|r| !r.is_empty());
+                if has_replacement || !resp.summary_text.trim().is_empty() {
+                    selected = Some(resp);
+                }
             }
             cancel.check()?;
+
+            // Tier 2: Model-driven semantic summarization prompt via `stream_round`.
+            if selected.is_none() {
+                if let Ok(Some(resp)) = run_local_llm_compaction(
+                    provider,
+                    opts.config,
+                    &older,
+                    &semantic_instructions,
+                    cancel,
+                ) {
+                    selected = Some(resp);
+                }
+                cancel.check()?;
+            }
         }
 
         // Tier 3: Deterministic structured fold fallback.
@@ -1350,6 +1357,7 @@ impl ContextManager {
                 custom_instructions: None,
                 force: true,
                 keep_recent_override: None,
+                deterministic_only: false,
             },
             cancel,
         )?;
@@ -2087,6 +2095,7 @@ mod tests {
                     custom_instructions: None,
                     force: false,
                     keep_recent_override: None,
+                    deterministic_only: false,
                 },
                 &cancel,
             )
@@ -2121,6 +2130,7 @@ mod tests {
                     custom_instructions: Some("保留发票号"),
                     force: false,
                     keep_recent_override: None,
+                    deterministic_only: false,
                 },
                 &cancel,
             )
@@ -2150,6 +2160,7 @@ mod tests {
                     custom_instructions: None,
                     force: false,
                     keep_recent_override: None,
+                    deterministic_only: false,
                 },
                 &cancel,
             )

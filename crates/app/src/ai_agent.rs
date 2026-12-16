@@ -355,6 +355,44 @@ pub struct AiState {
             )>,
         >,
     >,
+    // === Codex-style decoupled ai_runtime session handles ===
+    pub(super) runtime_session: Option<crate::ai_runtime::session::AgentSessionHandle>,
+    pub(super) runtime_stopping: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) runtime_wake_ctx: Arc<std::sync::Mutex<Option<egui::Context>>>,
+    pub(super) runtime_bootstrap_snapshot: Arc<
+        std::sync::Mutex<
+            Option<(
+                crate::ai_runtime::protocol::WorkbookRevision,
+                crate::ai_runtime::WorkbookEnvSnapshot,
+            )>,
+        >,
+    >,
+    pub(super) runtime_rpc_rx: Option<mpsc::Receiver<turn::HostRpcRequest>>,
+    pub(super) runtime_pending_host_ops: Vec<turn::PendingHostOp>,
+    pub(super) runtime_pending_room_edits: std::collections::HashMap<u64, turn::StashedRoomEdit>,
+    pub(super) runtime_next_synth_room_tx: u64,
+    pub(super) runtime_orchestrator: Option<Arc<crate::ai_runtime::orchestrator::ToolOrchestrator>>,
+    pub(super) runtime_code_backend: Option<Arc<crate::ai_runtime::sandbox_backend::CompositeCodeBackend>>,
+    pub(super) runtime_mcp_manager: Option<Arc<crate::ai_runtime::mcp::McpManager>>,
+    pub(super) runtime_session_doc_uid: Option<u64>,
+    pub(super) runtime_session_cfg_sig: Option<turn::RuntimeSessionCfgSig>,
+    pub(super) runtime_turn_view: Option<turn::AiView>,
+    pub(super) runtime_active_turn_id: Option<crate::ai_runtime::protocol::TurnId>,
+    pub(super) runtime_turn_calls: std::collections::HashMap<String, (String, JsonValue)>,
+    pub(super) runtime_buffered_room_text: String,
+    pub(super) runtime_sandbox_running: bool,
+    pub(super) runtime_last_prompt: Option<(String, Option<String>)>,
+    pub(super) runtime_can_retry: bool,
+    pub(crate) pending_approval: Option<crate::ai_runtime::protocol::ApprovalRequest>,
+    pub(crate) deny_reason_draft: String,
+    pub(crate) session_approval_count: usize,
+    pub(crate) token_usage: crate::ai_runtime::protocol::TokenUsage,
+    pub(crate) active_wire_api: crate::ai_runtime::protocol::WireApi,
+    pub(crate) active_backend_label: String,
+    pub(crate) detected_os_python: Option<Option<crate::ai_runtime::os_python::DetectedPythonRuntime>>,
+    pub(crate) available_rollouts: Vec<std::path::PathBuf>,
+    pub(crate) rollouts_scanned_doc: Option<(u64, Option<std::path::PathBuf>)>,
+    pub(crate) last_compaction_notice: Option<String>,
 }
 
 fn ai_demo_enabled() -> bool {
@@ -514,7 +552,43 @@ impl Default for AiState {
             card_heights: std::collections::HashMap::new(),
             markdown_cache: markdown::MarkdownRenderCache::default(),
             pending_search_cache: Arc::new(std::sync::Mutex::new(None)),
+            runtime_session: None,
+            runtime_stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            runtime_wake_ctx: Arc::new(std::sync::Mutex::new(None)),
+            runtime_bootstrap_snapshot: Arc::new(std::sync::Mutex::new(None)),
+            runtime_rpc_rx: None,
+            runtime_pending_host_ops: Vec::new(),
+            runtime_pending_room_edits: std::collections::HashMap::new(),
+            runtime_next_synth_room_tx: 1,
+            runtime_orchestrator: None,
+            runtime_code_backend: None,
+            runtime_mcp_manager: None,
+            runtime_session_doc_uid: None,
+            runtime_session_cfg_sig: None,
+            runtime_turn_view: None,
+            runtime_active_turn_id: None,
+            runtime_turn_calls: std::collections::HashMap::new(),
+            runtime_buffered_room_text: String::new(),
+            runtime_sandbox_running: false,
+            runtime_last_prompt: None,
+            runtime_can_retry: false,
+            pending_approval: None,
+            deny_reason_draft: String::new(),
+            session_approval_count: 0,
+            token_usage: crate::ai_runtime::protocol::TokenUsage::default(),
+            active_wire_api: crate::ai_runtime::protocol::WireApi::Auto,
+            active_backend_label: "Monty".to_owned(),
+            detected_os_python: None,
+            available_rollouts: Vec::new(),
+            rollouts_scanned_doc: None,
+            last_compaction_notice: None,
         }
+    }
+}
+
+impl Drop for AiState {
+    fn drop(&mut self) {
+        self.stop_runtime_resources();
     }
 }
 
@@ -648,8 +722,52 @@ impl AiState {
         }
     }
 
+    /// 释放后台 `AgentSession`、MCP 服务器与所有待处理宿主 RPC（严禁调用 `.shutdown()`）。
+    pub(crate) fn stop_runtime_resources(&mut self) {
+        self.runtime_stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.runtime_session.take() {
+            handle.stop();
+        }
+        if let Some(mcp) = self.runtime_mcp_manager.take() {
+            use crate::ai_runtime::traits::McpToolBridge;
+            mcp.close_all();
+        }
+        if let Some(orch) = self.runtime_orchestrator.take() {
+            orch.approval_store().clear();
+        }
+        if let Some(backend) = self.runtime_code_backend.take() {
+            use crate::ai_runtime::traits::CodeExecutionBackend;
+            backend.reset_session();
+        }
+        if let Ok(mut guard) = self.runtime_bootstrap_snapshot.lock() {
+            *guard = None;
+        }
+        self.runtime_rpc_rx = None;
+        self.runtime_pending_host_ops.clear();
+        self.runtime_pending_room_edits.clear();
+        self.runtime_session_doc_uid = None;
+        self.runtime_session_cfg_sig = None;
+        self.runtime_turn_view = None;
+        self.runtime_active_turn_id = None;
+        self.runtime_turn_calls.clear();
+        self.runtime_buffered_room_text.clear();
+        self.runtime_sandbox_running = false;
+        self.runtime_can_retry = false;
+        self.pending_approval = None;
+        self.deny_reason_draft.clear();
+        self.session_approval_count = 0;
+    }
+
     /// 清空当前对话与会话级沙箱目录挂载（「新对话」入口调用）。
     pub(crate) fn clear_conversation(&mut self) {
+        self.stop_runtime_resources();
+        self.busy = false;
+        self.round = 0;
+        self.runtime_last_prompt = None;
+        self.token_usage = crate::ai_runtime::protocol::TokenUsage::default();
+        self.last_compaction_notice = None;
+        self.rollouts_scanned_doc = None;
         self.schedule_board.progress = None;
         self.messages.clear();
         self.pending_python_exports.clear();
@@ -2501,12 +2619,18 @@ impl SheetApp {
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         let mut close_panel = false;
         let mut send_prompt: Option<(String, Option<String>)> = None;
+        let mut steer_prompt: Option<String> = None;
         let mut retry_requested = false;
+        let mut compact_requested = false;
+        let mut resume_rollout_path: Option<std::path::PathBuf> = None;
         let mut schedule_action = None;
         if !self.ai.busy {
             self.ai.schedule_board.reload(self.wb.path.as_deref());
+            self.refresh_ai_rollouts();
         }
         let mut tool_approval = None;
+        let mut runtime_approval_decision: Option<crate::ai_runtime::protocol::ApprovalDecision> =
+            None;
         let mut jump_preview = false;
         let mut undo_requested_idx: Option<usize> = None;
         let mut clear_chat = false;
@@ -2637,6 +2761,7 @@ impl SheetApp {
                                 self.ai.settings_error = None;
                                 self.ai.advanced_settings_open = false;
                                 self.ai.confirm_new_chat = false;
+                                self.ai.detected_os_python = None;
                             } else {
                                 self.ai.draft_mode_explicitly_set = false;
                                 if self.ai.pending_turbo_confirm
@@ -2697,6 +2822,95 @@ impl SheetApp {
                 };
                 let body_rect = body_ui.max_rect();
                 body_ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                // 1.8 会话运行时工具条（压缩上下文 / 恢复上次会话 / Token 与缓存命中率 / 已记住规则数）
+                {
+                    let can_compact = !self.ai.busy
+                        && self.ai.runtime_session.is_some()
+                        && !self.ai.messages.is_empty();
+                    let latest_rollout = (!self.ai.busy && self.ai.messages.is_empty())
+                        .then(|| self.ai.available_rollouts.first().cloned())
+                        .flatten();
+                    let usage = self.ai.token_usage;
+                    let has_usage = usage.total_tokens > 0;
+                    let has_rules = self.ai.session_approval_count > 0;
+                    if !self.ai.settings_open
+                        && !self.ai.confirm_new_chat
+                        && body_rect.height() >= 220.0
+                        && (can_compact || latest_rollout.is_some() || has_usage || has_rules)
+                    {
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin {
+                                left: 10,
+                                right: 10,
+                                top: 6,
+                                bottom: 2,
+                            })
+                            .show(&mut body_ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    if can_compact
+                                        && ui_kit::compact_button(
+                                            ui,
+                                            crate::i18n::pick("压缩上下文", "Compact"),
+                                        )
+                                        .on_hover_text(crate::i18n::pick(
+                                            "压缩较早的对话与工具轨迹，释放上下文窗口空间",
+                                            "Compact older transcript items to free context window",
+                                        ))
+                                        .clicked()
+                                    {
+                                        compact_requested = true;
+                                    }
+                                    if let Some(path) = latest_rollout
+                                        && ui_kit::compact_button(
+                                            ui,
+                                            crate::i18n::pick("恢复上次会话", "Resume Last"),
+                                        )
+                                        .on_hover_text(crate::i18n::pick(
+                                            "从本工作簿最近的 JSONL 会话日志恢复对话与授权规则",
+                                            "Resume the most recent persisted JSONL session for this workbook",
+                                        ))
+                                        .clicked()
+                                    {
+                                        resume_rollout_path = Some(path);
+                                    }
+                                    if has_usage {
+                                        let tok_txt = if usage.total_tokens >= 1000 {
+                                            format!("{:.1}k tok", usage.total_tokens as f64 / 1000.0)
+                                        } else {
+                                            format!("{} tok", usage.total_tokens)
+                                        };
+                                        let badge = if usage.cached_input_tokens > 0
+                                            && usage.input_tokens > 0
+                                        {
+                                            let pct = (usage.cached_input_tokens.saturating_mul(100)
+                                                / usage.input_tokens.max(1))
+                                            .min(100);
+                                            format!("{tok_txt} · 缓存 {pct}%")
+                                        } else {
+                                            tok_txt
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(badge)
+                                                .size(11.0)
+                                                .color(pal.text_weak),
+                                        );
+                                    }
+                                    if has_rules {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "已记住 {} 项同类授权",
+                                                self.ai.session_approval_count
+                                            ))
+                                            .size(11.0)
+                                            .color(pal.brand_ink()),
+                                        );
+                                    }
+                                });
+                            });
+                    }
+                }
 
                 // 2.0 「新对话」防误触轻量确认条（仅在当前存在对话记录时拦截单次点击）
                 if self.ai.confirm_new_chat && !self.ai.busy && !self.ai.messages.is_empty() {
@@ -2769,7 +2983,7 @@ impl SheetApp {
 
                 // 2a. 可折叠模型设置卡片
                 if self.ai.settings_open && !self.ai.busy {
-                    let settings_max_h = (body_rect.height() * 0.72).clamp(156.0, 560.0);
+                    let settings_max_h = (body_rect.height() * 0.84).clamp(156.0, 640.0);
                     egui::Frame::NONE
                         .inner_margin(egui::Margin {
                             left: 10,
@@ -2786,9 +3000,10 @@ impl SheetApp {
                                 .inner_margin(egui::Margin::same(12))
                                 .show(ui, |ui| {
                                     ui.set_width((ui.available_width() - 2.0).max(80.0));
+                                    let scroll_max_h = (settings_max_h - 40.0).max(120.0);
                                     egui::ScrollArea::vertical()
                                         .id_salt("ai_settings_scroll")
-                                        .max_height(settings_max_h)
+                                        .max_height(scroll_max_h)
                                         .auto_shrink([false, true])
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
@@ -3117,6 +3332,127 @@ impl SheetApp {
                                             {
                                                 self.ai.settings_error = None;
                                             }
+                                            // Wire API 协议选择（Auto / Responses / Chat Completions）
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                                ui.label(
+                                                    egui::RichText::new(crate::i18n::pick(
+                                                        "接口协议",
+                                                        "Wire API",
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                                );
+                                                for (wire, lbl) in [
+                                                    (
+                                                        crate::ai_runtime::protocol::WireApi::Auto,
+                                                        crate::i18n::pick("自动", "Auto"),
+                                                    ),
+                                                    (
+                                                        crate::ai_runtime::protocol::WireApi::Responses,
+                                                        "Responses",
+                                                    ),
+                                                    (
+                                                        crate::ai_runtime::protocol::WireApi::ChatCompletions,
+                                                        "Chat Completions",
+                                                    ),
+                                                ] {
+                                                    let active = self.ai.draft_cfg.wire_api == wire;
+                                                    if ui_kit::compact_toggle_button(ui, lbl, active)
+                                                        .clicked()
+                                                    {
+                                                        self.ai.draft_cfg.wire_api = wire;
+                                                    }
+                                                }
+                                            });
+                                            // Python 执行引擎选择（内置 Monty / 本机 Python OS 沙箱）
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                                ui.label(
+                                                    egui::RichText::new(crate::i18n::pick(
+                                                        "沙箱引擎",
+                                                        "Sandbox",
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                                );
+                                                for (kind, lbl) in [
+                                                    (
+                                                        crate::ai_runtime::traits::SandboxBackendKind::Monty,
+                                                        crate::i18n::pick("内置 Monty", "Built-in Monty"),
+                                                    ),
+                                                    (
+                                                        crate::ai_runtime::traits::SandboxBackendKind::OsPython,
+                                                        crate::i18n::pick("本机 Python OS 沙箱", "Local Python OS Sandbox"),
+                                                    ),
+                                                ] {
+                                                    let active =
+                                                        self.ai.draft_cfg.code_backend == kind;
+                                                    if ui_kit::compact_toggle_button(ui, lbl, active)
+                                                        .clicked()
+                                                    {
+                                                        self.ai.draft_cfg.code_backend = kind;
+                                                        if kind
+                                                            == crate::ai_runtime::traits::SandboxBackendKind::OsPython
+                                                        {
+                                                            self.ai.detected_os_python = None;
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            if self.ai.draft_cfg.code_backend
+                                                == crate::ai_runtime::traits::SandboxBackendKind::OsPython
+                                            {
+                                                let detected = self.probe_os_python_cached();
+                                                let (det_txt, det_col) = match &detected {
+                                                    Some(rt) => (
+                                                        format!(
+                                                            "已检测到 Python {}（{}）",
+                                                            rt.version, rt.source
+                                                        ),
+                                                        pal.brand_ink(),
+                                                    ),
+                                                    None => (
+                                                        "未检测到本机 Python 3.8+ 运行时".to_owned(),
+                                                        pal.warn_fg,
+                                                    ),
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(det_txt)
+                                                            .size(11.0)
+                                                            .color(det_col),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                if ui_kit::compact_text_input(
+                                                    ui,
+                                                    Some(egui::Id::new("ai_python_exe_path")),
+                                                    &mut self.ai.draft_cfg.python_exe_path,
+                                                    crate::i18n::pick(
+                                                        "可选：指定 python.exe 路径（留空自动探测）",
+                                                        "Optional python.exe path (auto-detect if blank)",
+                                                    ),
+                                                )
+                                                .changed()
+                                                {
+                                                    self.ai.detected_os_python = None;
+                                                }
+                                                ui.checkbox(
+                                                    &mut self.ai.draft_cfg.fallback_to_monty,
+                                                    crate::i18n::pick(
+                                                        "本机 Python 不可用时自动回退内置 Monty",
+                                                        "Fall back to built-in Monty if OS Python is unavailable",
+                                                    ),
+                                                );
+                                            }
+                                            ui.checkbox(
+                                                &mut self.ai.draft_cfg.enable_rollout,
+                                                crate::i18n::pick(
+                                                    "保存会话记录（支持恢复上次会话）",
+                                                    "Persist session rollout (enables Resume Last)",
+                                                ),
+                                            );
                                             // 可折叠高级连接设置（默认收起，隔离底层协议开关）
                                             let (adv_r, adv_resp) = ui.allocate_exact_size(
                                                 Vec2::new(ui.available_width(), 22.0),
@@ -3221,98 +3557,119 @@ impl SheetApp {
                                                     adv_box.response.scroll_to_me(Some(egui::Align::BOTTOM));
                                                 }
                                             }
-                                            ui.add_space(2.0);
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                if ui_kit::primary_button(
-                                                    ui,
-                                                    crate::i18n::pick("保存设置", "Save Settings"),
-                                                )
-                                                .clicked()
-                                                {
-                                                    let next = self.ai.draft_cfg.clone();
-                                                    match next.endpoint() {
-                                                        Err(error) => {
-                                                            self.ai.settings_error =
-                                                                Some(error.clone());
-                                                            self.ai.status_hint = error;
+                                        });
+                                    ui.add_space(4.0);
+                                    let (fdiv, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 1.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(fdiv, 0.0, pal.chrome_separator());
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if ui_kit::primary_button(
+                                            ui,
+                                            crate::i18n::pick("保存设置", "Save Settings"),
+                                        )
+                                        .clicked()
+                                        {
+                                            let next = self.ai.draft_cfg.clone();
+                                            match next.endpoint() {
+                                                Err(error) => {
+                                                    self.ai.settings_error = Some(error.clone());
+                                                    self.ai.status_hint = error;
+                                                }
+                                                Ok(_) => {
+                                                    self.ai.settings_error = None;
+                                                    let runtime_changed = self
+                                                        .ai
+                                                        .cfg
+                                                        .base_url
+                                                        .trim()
+                                                        != next.base_url.trim()
+                                                        || self.ai.cfg.code_backend
+                                                            != next.code_backend
+                                                        || self
+                                                            .ai
+                                                            .cfg
+                                                            .python_exe_path
+                                                            .trim()
+                                                            != next.python_exe_path.trim()
+                                                        || self.ai.cfg.fallback_to_monty
+                                                            != next.fallback_to_monty
+                                                        || self.ai.cfg.enable_rollout
+                                                            != next.enable_rollout
+                                                        || self.ai.cfg.mcp_servers
+                                                            != next.mcp_servers;
+                                                    if self.ai.cfg.base_url.trim()
+                                                        != next.base_url.trim()
+                                                    {
+                                                        self.ai.wire_history.clear();
+                                                        self.ai.business_rules = None;
+                                                        self.ai.active_round = None;
+                                                    }
+                                                    if runtime_changed {
+                                                        self.reset_ai_runtime_session();
+                                                    }
+                                                    self.ai.detected_os_python = None;
+                                                    self.ai.update_retry_tool_protocol(&next);
+                                                    let mode_to_persist = if next.execution_mode
+                                                        == AiExecutionMode::Turbo
+                                                    {
+                                                        self.ai.persisted_exec_mode
+                                                    } else if self.ai.draft_mode_explicitly_set {
+                                                        let m =
+                                                            next.execution_mode.persisted_mode();
+                                                        self.ai.persisted_exec_mode = m;
+                                                        m
+                                                    } else {
+                                                        self.ai.persisted_exec_mode
+                                                    };
+                                                    self.ai.cfg = next;
+                                                    self.ai.draft_mode_explicitly_set = false;
+                                                    match self
+                                                        .ai
+                                                        .cfg
+                                                        .try_save_with_persisted_mode(
+                                                            mode_to_persist,
+                                                        )
+                                                    {
+                                                        Ok(()) => {
+                                                            self.ai.settings_open = false;
+                                                            self.ai.show_key = false;
+                                                            self.ai.status_hint =
+                                                                "模型配置已保存".into();
                                                         }
-                                                        Ok(_) => {
-                                                            self.ai.settings_error = None;
-                                                            if self.ai.cfg.base_url.trim()
-                                                                != next.base_url.trim()
-                                                            {
-                                                                self.ai.wire_history.clear();
-                                                                self.ai.business_rules = None;
-                                                                self.ai.active_round = None;
-                                                            }
-                                                            self.ai
-                                                                .update_retry_tool_protocol(&next);
-                                                            let mode_to_persist = if next
-                                                                .execution_mode
-                                                                == AiExecutionMode::Turbo
-                                                            {
-                                                                self.ai.persisted_exec_mode
-                                                            } else if self
-                                                                .ai
-                                                                .draft_mode_explicitly_set
-                                                            {
-                                                                let m = next
-                                                                    .execution_mode
-                                                                    .persisted_mode();
-                                                                self.ai.persisted_exec_mode = m;
-                                                                m
-                                                            } else {
-                                                                self.ai.persisted_exec_mode
-                                                            };
-                                                            self.ai.cfg = next;
-                                                            self.ai.draft_mode_explicitly_set =
-                                                                false;
-                                                            match self
-                                                                .ai
-                                                                .cfg
-                                                                .try_save_with_persisted_mode(
-                                                                    mode_to_persist,
-                                                                )
-                                                            {
-                                                                Ok(()) => {
-                                                                    self.ai.settings_open = false;
-                                                                    self.ai.show_key = false;
-                                                                    self.ai.status_hint =
-                                                                        "模型配置已保存".into();
-                                                                }
-                                                                Err(e) => {
-                                                                    let msg = format!(
-                                                                        "模型配置已生效，但写入磁盘失败：{e}"
-                                                                    );
-                                                                    self.ai.settings_error =
-                                                                        Some(msg.clone());
-                                                                    self.ai.status_hint = msg;
-                                                                }
-                                                            }
+                                                        Err(e) => {
+                                                            let msg = format!(
+                                                                "模型配置已生效，但写入磁盘失败：{e}"
+                                                            );
+                                                            self.ai.settings_error =
+                                                                Some(msg.clone());
+                                                            self.ai.status_hint = msg;
                                                         }
                                                     }
                                                 }
-                                                if ui_kit::secondary_button(
-                                                    ui,
-                                                    crate::i18n::pick("恢复默认", "Reset Defaults"),
-                                                )
-                                                    .on_hover_text(crate::i18n::pick(
-                                                        "将当前表单重置为默认配置草稿，点击「保存设置」后生效",
-                                                        "Reset form to default draft; click Save Settings to apply",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    self.ai.draft_cfg = AiConfig::default();
-                                                    self.ai.draft_mode_explicitly_set = true;
-                                                    self.ai.show_key = false;
-                                                    self.ai.settings_error = None;
-                                                    self.ai.status_hint =
-                                                        "已恢复默认草稿，点击「保存设置」后生效"
-                                                            .into();
-                                                }
-                                            });
-                                        });
+                                            }
+                                        }
+                                        if ui_kit::secondary_button(
+                                            ui,
+                                            crate::i18n::pick("恢复默认", "Reset Defaults"),
+                                        )
+                                        .on_hover_text(crate::i18n::pick(
+                                            "将当前表单重置为默认配置草稿，点击「保存设置」后生效",
+                                            "Reset form to default draft; click Save Settings to apply",
+                                        ))
+                                        .clicked()
+                                        {
+                                            self.ai.draft_cfg = AiConfig::default();
+                                            self.ai.draft_mode_explicitly_set = true;
+                                            self.ai.show_key = false;
+                                            self.ai.settings_error = None;
+                                            self.ai.status_hint =
+                                                "已恢复默认草稿，点击「保存设置」后生效".into();
+                                        }
+                                    });
                                 });
                         });
                 }
@@ -3397,9 +3754,19 @@ impl SheetApp {
                                         13.0,
                                         accent_fg,
                                     );
+                                    let risk_override = self.ai.pending_approval.as_ref().map(|r| r.risk);
+                                    let display_risk_badge = match risk_override {
+                                        Some(crate::ai_runtime::protocol::RiskLevel::DestructiveOrExternal) => {
+                                            crate::i18n::pick("高风险", "High Risk")
+                                        }
+                                        Some(crate::ai_runtime::protocol::RiskLevel::BulkOrStructural) => {
+                                            crate::i18n::pick("批量/结构", "Bulk/Struct")
+                                        }
+                                        _ => risk_badge,
+                                    };
                                     let badge_font = ui_kit::medium_in(ui.ctx(), 11.0);
                                     let bg_galley = ui.painter().layout_no_wrap(
-                                        risk_badge.to_owned(),
+                                        display_risk_badge.to_owned(),
                                         badge_font.clone(),
                                         badge_fg,
                                     );
@@ -3418,7 +3785,7 @@ impl SheetApp {
                                     ui.painter().text(
                                         badge_r.center(),
                                         Align2::CENTER_CENTER,
-                                        risk_badge,
+                                        display_risk_badge,
                                         badge_font,
                                         badge_fg,
                                     );
@@ -3436,6 +3803,22 @@ impl SheetApp {
                                                 )
                                                 .wrap(),
                                             );
+                                            if let Some(detail) = self
+                                                .ai
+                                                .pending_approval
+                                                .as_ref()
+                                                .and_then(|r| r.detail.as_deref())
+                                                .filter(|d| !d.trim().is_empty())
+                                            {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(detail)
+                                                            .size(11.0)
+                                                            .color(pal.text_weak),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
                                         });
 
                                     let workbook_only = self.ai.active_round.as_ref().is_some_and(ActiveTurn::workbook_schedule);
@@ -3690,43 +4073,128 @@ impl SheetApp {
                                     ui.painter().rect_filled(cdiv, 0.0, card_border);
                                     let allow_quick_auto =
                                         self.pending_confirmation_allows_auto() && !is_high_risk;
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                        if ui_kit::primary_button(
+                                    if let Some(req) = self.ai.pending_approval.clone() {
+                                        ui_kit::compact_text_input(
                                             ui,
-                                            crate::i18n::pick("执行此操作", "Run Action"),
-                                        )
-                                        .clicked()
-                                        {
-                                            tool_approval = Some(true);
-                                        }
-                                        if !is_python_confirm
-                                            && self
-                                                .ai
-                                                .pending_preview
-                                                .as_ref()
-                                                .is_some_and(|p| !p.rects.is_empty())
-                                            && ui_kit::secondary_button(
+                                            Some(egui::Id::new("ai_deny_reason_input")),
+                                            &mut self.ai.deny_reason_draft,
+                                            crate::i18n::pick(
+                                                "可选：填写拒绝原因（AI 将据此调整方案继续）…",
+                                                "Optional deny reason (AI will adapt and continue)…",
+                                            ),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                            if ui_kit::primary_button(
                                                 ui,
-                                                crate::i18n::pick("定位预览", "Preview"),
+                                                crate::i18n::pick("允许本次", "Approve"),
+                                            )
+                                            .clicked()
+                                            {
+                                                runtime_approval_decision = Some(
+                                                    crate::ai_runtime::protocol::ApprovalDecision::Approve,
+                                                );
+                                            }
+                                            if let Some(rule) = req.suggested_session_rule
+                                                && ui_kit::secondary_button(
+                                                    ui,
+                                                    crate::i18n::pick(
+                                                        "本会话记住同类",
+                                                        "Remember for Session",
+                                                    ),
+                                                )
+                                                .on_hover_text(crate::i18n::pick(
+                                                    "批准本次并在本会话内自动允许同类安全操作",
+                                                    "Approve and auto-allow similar actions in this session",
+                                                ))
+                                                .clicked()
+                                            {
+                                                runtime_approval_decision = Some(
+                                                    crate::ai_runtime::protocol::ApprovalDecision::ApproveForSession {
+                                                        rule,
+                                                    },
+                                                );
+                                            }
+                                            if !is_python_confirm
+                                                && self
+                                                    .ai
+                                                    .pending_preview
+                                                    .as_ref()
+                                                    .is_some_and(|p| !p.rects.is_empty())
+                                                && ui_kit::secondary_button(
+                                                    ui,
+                                                    crate::i18n::pick("定位预览", "Preview"),
+                                                )
+                                                .on_hover_text(crate::i18n::pick(
+                                                    "在表格中高亮并定位到即将修改的单元格区域",
+                                                    "Highlight and jump to the target cell range",
+                                                ))
+                                                .clicked()
+                                            {
+                                                jump_preview = true;
+                                            }
+                                            if ui_kit::secondary_button(
+                                                ui,
+                                                crate::i18n::pick("拒绝", "Deny"),
                                             )
                                             .on_hover_text(crate::i18n::pick(
-                                                "在表格中高亮并定位到即将修改的单元格区域",
-                                                "Highlight and jump to the target cell range",
+                                                "拒绝此步并把原因反馈给 AI，继续当前对话",
+                                                "Deny this action with feedback so AI adjusts its plan",
                                             ))
                                             .clicked()
-                                        {
-                                            jump_preview = true;
-                                        }
-                                        if ui_kit::secondary_button(
-                                            ui,
-                                            crate::i18n::pick("取消", "Cancel"),
-                                        )
-                                        .clicked()
-                                        {
-                                            tool_approval = Some(false);
-                                        }
-                                    });
+                                            {
+                                                let trimmed = self.ai.deny_reason_draft.trim();
+                                                let reason = if trimmed.is_empty() {
+                                                    "用户拒绝了本次操作".to_owned()
+                                                } else {
+                                                    trimmed.to_owned()
+                                                };
+                                                runtime_approval_decision = Some(
+                                                    crate::ai_runtime::protocol::ApprovalDecision::Deny {
+                                                        reason,
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                            if ui_kit::primary_button(
+                                                ui,
+                                                crate::i18n::pick("执行此操作", "Run Action"),
+                                            )
+                                            .clicked()
+                                            {
+                                                tool_approval = Some(true);
+                                            }
+                                            if !is_python_confirm
+                                                && self
+                                                    .ai
+                                                    .pending_preview
+                                                    .as_ref()
+                                                    .is_some_and(|p| !p.rects.is_empty())
+                                                && ui_kit::secondary_button(
+                                                    ui,
+                                                    crate::i18n::pick("定位预览", "Preview"),
+                                                )
+                                                .on_hover_text(crate::i18n::pick(
+                                                    "在表格中高亮并定位到即将修改的单元格区域",
+                                                    "Highlight and jump to the target cell range",
+                                                ))
+                                                .clicked()
+                                            {
+                                                jump_preview = true;
+                                            }
+                                            if ui_kit::secondary_button(
+                                                ui,
+                                                crate::i18n::pick("取消", "Cancel"),
+                                            )
+                                            .clicked()
+                                            {
+                                                tool_approval = Some(false);
+                                            }
+                                        });
+                                    }
                                     if allow_quick_auto {
                                         ui.horizontal(|ui| {
                                             if ui_kit::secondary_button(
@@ -3943,10 +4411,17 @@ impl SheetApp {
                                                     Key::Enter,
                                                 )))
                                                 .hint_text(
-                                                    egui::RichText::new(crate::i18n::pick(
-                                                        "输入需求，可拖入文件或粘贴路径…（Enter 发送）",
-                                                        "Ask AI, drop files, or paste a path… (Enter to send)",
-                                                    ))
+                                                    egui::RichText::new(if self.ai.busy {
+                                                        crate::i18n::pick(
+                                                            "执行中可继续输入插话纠偏…（Enter 发送）",
+                                                            "Type to steer mid-turn… (Enter to send)",
+                                                        )
+                                                    } else {
+                                                        crate::i18n::pick(
+                                                            "输入需求，可拖入文件或粘贴路径…（Enter 发送）",
+                                                            "Ask AI, drop files, or paste a path… (Enter to send)",
+                                                        )
+                                                    })
                                                     .size(12.0)
                                                     .color(pal.text_muted),
                                                 ),
@@ -4077,6 +4552,23 @@ impl SheetApp {
                                                     self.stop_ai_generation();
                                                     composer_control_clicked = true;
                                                 }
+                                                let has_draft = !self.ai.draft.trim().is_empty();
+                                                if has_draft
+                                                    && ui_kit::compact_primary_button(
+                                                        ui,
+                                                        crate::i18n::pick("插话", "Steer"),
+                                                    )
+                                                    .on_hover_text(crate::i18n::pick(
+                                                        "向正在执行的任务插入纠偏指令，不中断当前步骤",
+                                                        "Inject mid-turn steering without cancelling",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    let msg = self.ai.draft.trim().to_string();
+                                                    self.ai.draft.clear();
+                                                    steer_prompt = Some(msg);
+                                                    composer_control_clicked = true;
+                                                }
                                             } else {
                                                 let has_draft = !self.ai.draft.trim().is_empty();
                                                 if ai_send_stop_btn(ui, false, has_draft).clicked()
@@ -4115,7 +4607,6 @@ impl SheetApp {
                             te_resp.request_focus();
                         }
                         if had_focus
-                            && !self.ai.busy
                             // 以按下时的修饰键为准，Shift 可能在同一帧内已松开。
                             && ui.input(|i| i.events.iter().any(|e| matches!(
                                 e, egui::Event::Key {
@@ -4127,7 +4618,11 @@ impl SheetApp {
                             let msg = self.ai.draft.trim().to_string();
                             if !msg.is_empty() {
                                 self.ai.draft.clear();
-                                send_prompt = Some((msg, None));
+                                if self.ai.busy {
+                                    steer_prompt = Some(msg);
+                                } else {
+                                    send_prompt = Some((msg, None));
+                                }
                             }
                         }
                     });
@@ -4491,6 +4986,7 @@ impl SheetApp {
                                                 confirmation_label,
                                                 status_hint,
                                                 active_round,
+                                                runtime_sandbox_running,
                                                 last_quick_action_wire,
                                                 ..
                                             } = &mut self.ai;
@@ -4499,9 +4995,10 @@ impl SheetApp {
                                             let reason_open = msg.reasoning_open;
                                             let ai_busy = *busy;
                                             let has_confirm = confirmation_label.is_some();
-                                            let sandbox_running = active_round
-                                                .as_ref()
-                                                .is_some_and(ActiveTurn::is_sandbox_running);
+                                            let sandbox_running = *runtime_sandbox_running
+                                                || active_round
+                                                    .as_ref()
+                                                    .is_some_and(ActiveTurn::is_sandbox_running);
                                             let live_status = status_hint.as_str();
                                             let mut toggle_reason = false;
 
@@ -5832,7 +6329,15 @@ impl SheetApp {
             self.ai_schedule_action(action, ctx);
         }
         if clear_chat {
-            self.ai.clear_conversation();
+            self.new_ai_chat();
+        }
+        if compact_requested {
+            self.compact_ai_session();
+        }
+        if let Some(path) = resume_rollout_path
+            && let Err(err) = self.resume_ai_rollout(&path)
+        {
+            self.ai.status_hint = err;
         }
         if pick_ro_files && !self.ai.busy {
             if let Some(files) = rfd::FileDialog::new()
@@ -5892,11 +6397,15 @@ impl SheetApp {
         }
         if let Some((mode, persist)) = next_exec_mode {
             self.set_ai_execution_mode_with_persist(mode, persist, ctx);
+        } else if let Some(decision) = runtime_approval_decision {
+            self.resolve_ai_approval(decision, ctx);
         } else if let Some(approved) = tool_approval {
             self.answer_ai_confirmation(approved, ctx);
         }
         if retry_requested {
             self.retry_failed_ai_round();
+        } else if let Some(steer_msg) = steer_prompt {
+            self.steer_ai_turn(steer_msg);
         } else if let Some((display, wire)) = send_prompt {
             self.start_ai_prompt_with_wire(display, wire);
         }
@@ -8006,10 +8515,11 @@ mod grouped_undo_tests {
         );
         let wire_prompt = app
             .ai
-            .active_round
+            .runtime_last_prompt
             .as_ref()
-            .expect("active round")
-            .prompt_text();
+            .and_then(|(display, wire)| wire.as_deref().or(Some(display.as_str())))
+            .or_else(|| app.ai.active_round.as_ref().map(|r| r.prompt_text()))
+            .expect("wire prompt recorded");
         assert!(
             wire_prompt.contains("run_python") && wire_prompt.contains("/input"),
             "wire prompt sent to model should retain full technical instructions: {wire_prompt}"
@@ -8386,15 +8896,20 @@ mod grouped_undo_tests {
             rects: vec![(0, 0, 0, 0)],
             cells: vec![(0, 0, "100".into(), "200".into())],
         }));
-        app.ai.active_round.as_mut().unwrap().push_pending_call_for_test(
-            WireToolCall {
-                id: "call_med".into(),
-                spec: ToolCallSpec {
-                    name: "set_cells".into(),
-                    arguments: json!({"sheet": "Sheet1", "edits": [{"cell": "A1", "value": 200}]}),
-                },
-            },
-        );
+        app.ai.pending_approval = Some(crate::ai_runtime::protocol::ApprovalRequest {
+            approval_id: 1,
+            turn_id: 1,
+            call_id: "call_med".into(),
+            tool_name: "set_cells".into(),
+            risk: crate::ai_runtime::protocol::RiskLevel::ReversibleWrite,
+            summary: "覆盖「Sheet1」中已有内容的 1 个单元格：A1".into(),
+            detail: None,
+            suggested_session_rule: Some(crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                category: "set_cells".into(),
+            }),
+            preview: None,
+            captured_revision: None,
+        });
         assert!(app.pending_confirmation_allows_auto());
         assert!(!app.pending_confirmation_is_high_risk());
         let out2 = ctx.run(raw, |ctx| app.draw_ai_panel(ctx));
@@ -8403,9 +8918,9 @@ mod grouped_undo_tests {
             collect_texts(std::slice::from_ref(&cs.shape), &mut texts2);
         }
         let joined2 = texts2.join("\n");
-        assert!(joined2.contains("执行此操作"), "{joined2}");
+        assert!(joined2.contains("允许本次") || joined2.contains("执行此操作"), "{joined2}");
         assert!(joined2.contains("切至自动继续"), "{joined2}");
-        assert!(joined2.contains("取消"), "{joined2}");
+        assert!(joined2.contains("拒绝") || joined2.contains("取消"), "{joined2}");
         assert!(!joined2.contains("切至极速继续") && !joined2.contains("切至跳过确认继续"), "{joined2}");
         app.stop_ai_generation();
     }

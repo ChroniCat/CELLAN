@@ -730,8 +730,9 @@ impl PatchTool {
             PatchToolKind::DataOperation => {
                 let obj = expect_object(args)?;
                 let op = parse_data_operation_op(obj)?;
-                let range = req_non_empty_str(obj, "range")?;
-                Ok(WorkbookPatch::single(format!("数据操作：{range}"), op))
+                let range_label =
+                    opt_non_empty_str(obj, "range")?.unwrap_or_else(|| "当前选区".to_owned());
+                Ok(WorkbookPatch::single(format!("数据操作：{range_label}"), op))
             }
             PatchToolKind::ManageComments => {
                 let obj = expect_object(args)?;
@@ -933,7 +934,7 @@ impl ToolRuntime for PatchTool {
                             "enum": ["sort_asc", "sort_desc", "highlight_duplicates", "deduplicate", "merge_same", "clear_contents"]
                         }
                     },
-                    "required": ["op", "range"]
+                    "required": ["op"]
                 }),
                 strict: false,
             },
@@ -977,7 +978,7 @@ impl ToolRuntime for PatchTool {
                         "title": str_schema,
                         "target": str_schema
                     },
-                    "required": ["sheet", "range", "operation"]
+                    "required": ["range", "operation"]
                 }),
                 strict: false,
             },
@@ -998,7 +999,7 @@ impl ToolRuntime for PatchTool {
                         },
                         "destination": str_schema
                     },
-                    "required": ["sheet", "range", "operation"]
+                    "required": ["range", "operation"]
                 }),
                 strict: false,
             },
@@ -1020,7 +1021,7 @@ impl ToolRuntime for PatchTool {
                         "value": str_schema,
                         "second": str_schema
                     },
-                    "required": ["sheet", "range", "operation"]
+                    "required": ["range", "operation"]
                 }),
                 strict: false,
             },
@@ -1037,7 +1038,7 @@ impl ToolRuntime for PatchTool {
                         "mid_color": str_schema,
                         "high_color": str_schema
                     },
-                    "required": ["sheet", "range", "operation"]
+                    "required": ["range", "operation"]
                 }),
                 strict: false,
             },
@@ -1057,7 +1058,7 @@ impl ToolRuntime for PatchTool {
                         "allow_blank": bool_schema,
                         "multi_select": bool_schema
                     },
-                    "required": ["sheet", "range", "kind"]
+                    "required": ["range", "kind"]
                 }),
                 strict: false,
             },
@@ -1071,7 +1072,7 @@ impl ToolRuntime for PatchTool {
                         "range": str_schema,
                         "operation": {"type": "string", "enum": ["insert_rows", "delete_rows", "insert_columns", "delete_columns"]}
                     },
-                    "required": ["sheet", "range", "operation"]
+                    "required": ["range", "operation"]
                 }),
                 strict: false,
             },
@@ -1091,7 +1092,8 @@ impl ToolRuntime for PatchTool {
         invocation: &ToolInvocation,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<ApprovalRequirement, String> {
-        let patch = self.compile_patch(&invocation.arguments)?;
+        let mut patch = self.compile_patch(&invocation.arguments)?;
+        resolve_patch_defaults(&mut patch, ctx.host)?;
         assess_workbook_patch(&patch, self.name(), ctx)
     }
 
@@ -1100,7 +1102,8 @@ impl ToolRuntime for PatchTool {
         invocation: &ToolInvocation,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<ToolExecutionResult, String> {
-        let patch = self.compile_patch(&invocation.arguments)?;
+        let mut patch = self.compile_patch(&invocation.arguments)?;
+        resolve_patch_defaults(&mut patch, ctx.host)?;
         commit_workbook_patch(patch, ctx)
     }
 }
@@ -1200,6 +1203,52 @@ fn assess_workbook_patch(
     })
 }
 
+/// Resolves omitted `sheet` (default active sheet) and `range` (default current
+/// selection) on patch ops lazily against the live environment snapshot.
+fn resolve_patch_defaults(
+    patch: &mut WorkbookPatch,
+    host: &dyn super::traits::WorkbookHostPort,
+) -> Result<(), String> {
+    let needs_env = patch.ops.iter().any(|op| match op {
+        PatchOp::Structure { sheet, .. }
+        | PatchOp::Filter { sheet, .. }
+        | PatchOp::ConditionalFormat { sheet, .. }
+        | PatchOp::Validation { sheet, .. }
+        | PatchOp::Chart { sheet, .. }
+        | PatchOp::Pivot { sheet, .. } => sheet.trim().is_empty(),
+        PatchOp::DataOperation { range, .. } => range.trim().is_empty(),
+        _ => false,
+    });
+    if !needs_env {
+        return Ok(());
+    }
+    let env = host.environment_snapshot()?;
+    for op in &mut patch.ops {
+        match op {
+            PatchOp::Structure { sheet, .. }
+            | PatchOp::Filter { sheet, .. }
+            | PatchOp::ConditionalFormat { sheet, .. }
+            | PatchOp::Validation { sheet, .. }
+            | PatchOp::Chart { sheet, .. }
+            | PatchOp::Pivot { sheet, .. }
+                if sheet.trim().is_empty() =>
+            {
+                if env.active_sheet_name.trim().is_empty() {
+                    return Err("无法确定当前活动工作表，请显式指定 sheet".to_owned());
+                }
+                sheet.clone_from(&env.active_sheet_name);
+            }
+            PatchOp::DataOperation { range, .. } if range.trim().is_empty() => {
+                if !env.selection_a1.trim().is_empty() {
+                    range.clone_from(&env.selection_a1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Shared atomic commit + collaboration receipt handling for all patch tools.
 fn commit_workbook_patch(
     patch: WorkbookPatch,
@@ -1211,7 +1260,7 @@ fn commit_workbook_patch(
         Ok(receipt) => Ok(receipt_to_tool_result(receipt)),
         Err(reason) => Ok(ToolExecutionResult::failure(
             format!("协作房间拒绝了本次修改：{reason}"),
-            "collab_rejected",
+            "room_rejected",
             reason,
         )),
     }
@@ -1241,6 +1290,7 @@ fn receipt_to_tool_result(receipt: PatchCommitReceipt) -> ToolExecutionResult {
         "ok": true,
         "summary": receipt.summary,
         "mutated_workbook": receipt.mutated_workbook,
+        "sheet": receipt.active_sheet,
         "active_sheet": receipt.active_sheet,
         "revision_after": receipt.revision_after,
         "stats": receipt.stats,
@@ -1302,7 +1352,7 @@ impl RunPythonTool {
             }
             (Some(flag), _) => flag,
             (None, true) => true,
-            (None, false) => false,
+            (None, false) => script_requests_disk_export(&code),
         };
 
         let warm_session = opt_bool(obj, "warm_session")?.unwrap_or(true);
@@ -1335,6 +1385,125 @@ impl RunPythonTool {
     }
 }
 
+/// Detects whether a Python script invokes a disk-exporting host API
+/// (`export_new_xlsx`, `export_filtered_xlsx`, `export_sheet_image`,
+/// `export_sheet_images`, or `combine_tables`/`reconcile_ledgers`/`settle_accounts`
+/// with a non-`None` `report` target). Intentionally does NOT trigger on read-only
+/// probes such as `list_files('/output')`.
+fn script_requests_disk_export(code: &str) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use ruff_python_ast::{Expr, ExprCall};
+
+    struct ExportFinder {
+        found: bool,
+    }
+
+    impl ExportFinder {
+        fn is_non_none(expr: &Expr) -> bool {
+            !matches!(expr, Expr::NoneLiteral(_))
+        }
+
+        fn inspect_call(&mut self, call: &ExprCall) {
+            if let Expr::Name(name) = call.func.as_ref() {
+                match name.id.as_str() {
+                    "export_new_xlsx"
+                    | "export_filtered_xlsx"
+                    | "export_sheet_image"
+                    | "export_sheet_images" => {
+                        self.found = true;
+                        return;
+                    }
+                    "combine_tables" => {
+                        let has_pos = call
+                            .arguments
+                            .args
+                            .get(1)
+                            .is_some_and(Self::is_non_none);
+                        let has_kw = call.arguments.keywords.iter().any(|kw| {
+                            kw.arg.as_ref().is_some_and(|id| id.as_str() == "report")
+                                && Self::is_non_none(&kw.value)
+                        });
+                        if has_pos || has_kw {
+                            self.found = true;
+                            return;
+                        }
+                    }
+                    "reconcile_ledgers" => {
+                        let has_pos = call
+                            .arguments
+                            .args
+                            .get(3)
+                            .is_some_and(Self::is_non_none);
+                        let has_kw = call.arguments.keywords.iter().any(|kw| {
+                            kw.arg.as_ref().is_some_and(|id| id.as_str() == "report")
+                                && Self::is_non_none(&kw.value)
+                        });
+                        if has_pos || has_kw {
+                            self.found = true;
+                            return;
+                        }
+                    }
+                    "settle_accounts" => {
+                        let has_kw = call.arguments.keywords.iter().any(|kw| {
+                            kw.arg
+                                .as_ref()
+                                .is_some_and(|id| matches!(id.as_str(), "report" | "output"))
+                                && Self::is_non_none(&kw.value)
+                        });
+                        if has_kw {
+                            self.found = true;
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl<'a> Visitor<'a> for ExportFinder {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Call(call) = expr {
+                self.inspect_call(call);
+                if self.found {
+                    return;
+                }
+            }
+            walk_expr(self, expr);
+        }
+
+        fn visit_stmt(&mut self, stmt: &'a ruff_python_ast::Stmt) {
+            if self.found {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+
+    if let Ok(parsed) = ruff_python_parser::parse_module(code) {
+        let mut finder = ExportFinder { found: false };
+        for stmt in &parsed.syntax().body {
+            finder.visit_stmt(stmt);
+            if finder.found {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Fallback for scripts with syntax errors before preflight runs:
+    const DIRECT_EXPORTS: &[&str] = &[
+        "export_new_xlsx",
+        "export_filtered_xlsx",
+        "export_sheet_image",
+        "export_sheet_images",
+    ];
+    DIRECT_EXPORTS.iter().any(|name| code.contains(name))
+}
+
 impl ToolRuntime for RunPythonTool {
     fn name(&self) -> &str {
         "run_python"
@@ -1349,7 +1518,8 @@ impl ToolRuntime for RunPythonTool {
             name: "run_python".to_owned(),
             description: concat!(
                 "在隔离 Python 沙箱中执行数据处理、跨表核销、批量插图或新建导出脚本（热会话保留变量，工作簿写入通过暂存补丁原子提交并支持一键撤销）。",
-                "挂载文件位于只读 /files 或 /input，新建导出需将 allow_disk_exports 设为 true 并仅通过宿主 export_* / report 函数写入 /output。",
+                "挂载文件位于只读 /files 或 /input，新建导出仅通过宿主函数写入 /output（不可覆盖）。",
+                "常用宿主函数：wb_set_cells、wb_insert_images（支持 fit=\"contain\" / fit=\"embed\" / fit=\"stretch\"）、export_new_xlsx(rel_path, sheets_data)、export_filtered_xlsx(rel_path, row_indices, sheet=None, header_rows=1, include_images=True, values_only=False)。",
                 "复杂批量任务可传 slice 参数由后端自动分片并回报进度；专业财务对账、多表汇总、批量插图与分组拆分请先调用 load_skill 获取操作手册。"
             )
             .to_owned(),
@@ -1590,7 +1760,7 @@ impl ToolRuntime for RunPythonTool {
                         ok: false,
                         output: json!({
                             "ok": false,
-                            "error_code": "collab_rejected",
+                            "error_code": "room_rejected",
                             "error": reason,
                             "exported_files": outcome.exported_files,
                             "session_reset": outcome.session_reset,
@@ -1613,13 +1783,21 @@ impl ToolRuntime for RunPythonTool {
             format!("Python 脚本执行失败：{summary_label}")
         };
 
+        let resolved_hint = outcome.steering_hint.clone().or_else(|| {
+            outcome
+                .error
+                .as_deref()
+                .and_then(crate::ai_agent::sandbox_error_steering_hint)
+                .map(str::to_owned)
+        });
         let output = json!({
             "ok": outcome.ok,
             "value": outcome.value,
             "stdout": outcome.stdout,
             "error": outcome.error,
             "error_code": outcome.error_code,
-            "steering_hint": outcome.steering_hint,
+            "hint": resolved_hint,
+            "steering_hint": resolved_hint,
             "elapsed_ms": outcome.elapsed_ms,
             "host_elapsed_ms": outcome.host_elapsed_ms,
             "session_reset": outcome.session_reset,
@@ -1904,7 +2082,7 @@ fn parse_manage_sheet_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pat
 
 fn parse_data_operation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
     let sheet = opt_non_empty_str(obj, "sheet")?;
-    let range = req_non_empty_str(obj, "range")?;
+    let range = opt_non_empty_str(obj, "range")?.unwrap_or_default();
     let key_column = opt_non_empty_str(obj, "key_column")?;
     let action_str = opt_non_empty_str(obj, "action")?
         .or(opt_non_empty_str(obj, "op")?)
@@ -1967,7 +2145,7 @@ fn parse_comments_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp
 }
 
 fn parse_structure_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = req_non_empty_str(obj, "sheet")?;
+    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let action_str = opt_non_empty_str(obj, "action")?
         .or(opt_non_empty_str(obj, "operation")?)
@@ -1987,7 +2165,7 @@ fn parse_structure_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchO
 }
 
 fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = req_non_empty_str(obj, "sheet")?;
+    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2037,7 +2215,7 @@ fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, 
 }
 
 fn parse_cf_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = req_non_empty_str(obj, "sheet")?;
+    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2060,7 +2238,7 @@ fn parse_cf_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, Stri
 }
 
 fn parse_validation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = req_non_empty_str(obj, "sheet")?;
+    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2090,7 +2268,7 @@ fn parse_validation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Patch
 }
 
 fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = req_non_empty_str(obj, "sheet")?;
+    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2137,7 +2315,7 @@ fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, S
 }
 
 fn parse_pivot_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = req_non_empty_str(obj, "sheet")?;
+    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2517,7 +2695,12 @@ mod tests {
         }
 
         fn environment_snapshot(&self) -> Result<WorkbookEnvSnapshot, String> {
-            Ok(WorkbookEnvSnapshot::default())
+            Ok(WorkbookEnvSnapshot {
+                revision: *self.revision.lock().unwrap(),
+                active_sheet_name: "Sheet1".to_owned(),
+                selection_a1: "A1:C10".to_owned(),
+                ..WorkbookEnvSnapshot::default()
+            })
         }
 
         fn check_staleness(&self, expected: WorkbookRevision) -> Result<StaleCheckResult, String> {
@@ -3308,5 +3491,84 @@ mod tests {
         assert_eq!(prompter.count.load(Ordering::SeqCst), 0);
         assert_eq!(outcomes[1].result.output["query"]["exact"], json!(true));
         assert_eq!(outcomes[4].result.output["query"]["query"], json!("#REF!"));
+    }
+
+    #[test]
+    fn optional_sheet_range_defaults_and_python_export_autodetect_work_cleanly() {
+        // 1. Export auto-detect catches direct export calls and business report=... calls,
+        //    without false-positiving on read-only probes like list_files('/output').
+        assert!(script_requests_disk_export(
+            "export_new_xlsx('out.xlsx', {'S': [['A', 1]]})"
+        ));
+        assert!(script_requests_disk_export(
+            "combine_tables([{'folder': '/input'}], report='汇总.xlsx')"
+        ));
+        assert!(script_requests_disk_export(
+            "reconcile_ledgers(a, b, mode='strict', report='核销.xlsx')"
+        ));
+        assert!(!script_requests_disk_export("list_files('/output')"));
+        assert!(!script_requests_disk_export("wb_set_cell(1, 1, 'Q1汇总')"));
+        assert!(!script_requests_disk_export(
+            "combine_tables([{'folder': '/input'}], report=None)"
+        ));
+
+        // 2. Compat tools accept omitted `sheet` / `range` and resolve defaults from host env.
+        let skills = Arc::new(SkillRegistry::with_builtins());
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, skills);
+        let host = MockHost::new();
+        let cancel = CancelToken::new();
+        let ctx = ToolExecutionContext {
+            host: &host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::Never,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let prompter = AutoApprovePrompter::new();
+        let orch = ToolOrchestrator::new();
+
+        let chart_res = orch.execute_single(
+            &ToolInvocation {
+                turn_id: 1,
+                call_id: "ch1".to_owned(),
+                name: "manage_chart".to_owned(),
+                arguments: json!({
+                    "range": "A1:B5",
+                    "operation": "create",
+                    "kind": "column"
+                }),
+            },
+            &router,
+            &ctx,
+            &prompter,
+        );
+        assert!(chart_res.result.ok, "{}", chart_res.result.output);
+        assert_eq!(chart_res.result.output["sheet"], json!("Sheet1"));
+
+        let data_res = orch.execute_single(
+            &ToolInvocation {
+                turn_id: 1,
+                call_id: "do1".to_owned(),
+                name: "data_operation".to_owned(),
+                arguments: json!({ "op": "sort_asc" }),
+            },
+            &router,
+            &ctx,
+            &prompter,
+        );
+        assert!(data_res.result.ok, "{}", data_res.result.output);
+        let committed = host.committed_patches.lock().unwrap();
+        assert!(matches!(
+            &committed[0].ops[0],
+            PatchOp::Chart { sheet, .. } if sheet == "Sheet1"
+        ));
+        assert!(matches!(
+            &committed[1].ops[0],
+            PatchOp::DataOperation { range, .. } if range == "A1:C10"
+        ));
     }
 }

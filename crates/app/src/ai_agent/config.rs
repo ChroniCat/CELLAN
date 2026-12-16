@@ -1,3 +1,5 @@
+use crate::ai_runtime::protocol::{ApprovalPolicy, ModelProviderConfig, WireApi};
+use crate::ai_runtime::traits::{McpServerConfig, SandboxBackendKind};
 use crate::update;
 use std::path::{Path, PathBuf};
 
@@ -73,6 +75,15 @@ impl AiExecutionMode {
     }
 
     #[must_use]
+    pub const fn to_approval_policy(self) -> ApprovalPolicy {
+        match self {
+            Self::Confirm => ApprovalPolicy::AskEveryMutation,
+            Self::Auto => ApprovalPolicy::OnRequest,
+            Self::Turbo => ApprovalPolicy::Never,
+        }
+    }
+
+    #[must_use]
     #[allow(dead_code)]
     pub const fn switch_status_text(self) -> &'static str {
         match self {
@@ -97,10 +108,23 @@ pub struct AiConfig {
     pub execution_mode: AiExecutionMode,
     pub native_tools: bool,
     pub allow_unframed_text: bool,
+    /// Wire protocol dialect: `Auto` (default) / `Responses` / `ChatCompletions`.
+    pub wire_api: WireApi,
+    /// Python sandbox execution engine: `Monty` (default) / `OsPython`.
+    pub code_backend: SandboxBackendKind,
+    /// Optional explicit path to `python.exe` when `OsPython` backend is selected.
+    pub python_exe_path: String,
+    /// Automatically fall back to built-in Monty sandbox when OS Python is unavailable.
+    pub fallback_to_monty: bool,
+    /// Persist JSONL rollout logs for session audit and recovery (`TestEnv`-isolated).
+    pub enable_rollout: bool,
+    /// Configured external stdio MCP servers.
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 impl std::fmt::Debug for AiConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mcp_names: Vec<&str> = self.mcp_servers.iter().map(|s| s.name.as_str()).collect();
         f.debug_struct("AiConfig")
             .field("provider_id", &self.provider_id)
             .field("display_name", &self.display_name)
@@ -117,6 +141,12 @@ impl std::fmt::Debug for AiConfig {
             .field("execution_mode", &self.execution_mode)
             .field("native_tools", &self.native_tools)
             .field("allow_unframed_text", &self.allow_unframed_text)
+            .field("wire_api", &self.wire_api)
+            .field("code_backend", &self.code_backend)
+            .field("python_exe_path", &self.python_exe_path)
+            .field("fallback_to_monty", &self.fallback_to_monty)
+            .field("enable_rollout", &self.enable_rollout)
+            .field("mcp_servers", &mcp_names)
             .finish()
     }
 }
@@ -134,7 +164,45 @@ impl Default for AiConfig {
             execution_mode: AiExecutionMode::Confirm,
             native_tools: true,
             allow_unframed_text: false,
+            wire_api: WireApi::Auto,
+            code_backend: SandboxBackendKind::Monty,
+            python_exe_path: String::new(),
+            fallback_to_monty: true,
+            enable_rollout: true,
+            mcp_servers: Vec::new(),
         }
+    }
+}
+
+pub(crate) const fn wire_api_as_str(wire: WireApi) -> &'static str {
+    match wire {
+        WireApi::Auto => "auto",
+        WireApi::Responses => "responses",
+        WireApi::ChatCompletions => "chat_completions",
+    }
+}
+
+pub(crate) fn wire_api_from_str(raw: &str) -> Option<WireApi> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(WireApi::Auto),
+        "responses" => Some(WireApi::Responses),
+        "chat_completions" | "chat" => Some(WireApi::ChatCompletions),
+        _ => None,
+    }
+}
+
+pub(crate) const fn code_backend_as_str(kind: SandboxBackendKind) -> &'static str {
+    match kind {
+        SandboxBackendKind::Monty => "monty",
+        SandboxBackendKind::OsPython => "os_python",
+    }
+}
+
+pub(crate) fn code_backend_from_str(raw: &str) -> Option<SandboxBackendKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "monty" => Some(SandboxBackendKind::Monty),
+        "os_python" | "ospython" | "python" => Some(SandboxBackendKind::OsPython),
+        _ => None,
     }
 }
 
@@ -152,6 +220,20 @@ fn config_path() -> Option<PathBuf> {
 impl AiConfig {
     pub fn has_api_key(&self) -> bool {
         !self.api_key.trim().is_empty()
+    }
+
+    pub fn to_provider_config(&self) -> ModelProviderConfig {
+        ModelProviderConfig {
+            provider_id: self.provider_id.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            wire_api: self.wire_api,
+            trusted_lan_endpoint: self.trusted_lan_endpoint.clone(),
+            native_tools: self.native_tools,
+            allow_unframed_text: self.allow_unframed_text,
+            ..ModelProviderConfig::default()
+        }
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -215,6 +297,31 @@ impl AiConfig {
                 "model" if !v.is_empty() => cfg.model = v.to_string(),
                 "native_tools" => cfg.native_tools = v != "0",
                 "allow_unframed_text" => cfg.allow_unframed_text = v == "1",
+                "wire_api" => {
+                    if let Some(wire) = wire_api_from_str(v) {
+                        cfg.wire_api = wire;
+                    }
+                }
+                "code_backend" => {
+                    if let Some(kind) = code_backend_from_str(v) {
+                        cfg.code_backend = kind;
+                    }
+                }
+                "enable_os_python" => {
+                    cfg.code_backend = if v == "1" || v.eq_ignore_ascii_case("true") {
+                        SandboxBackendKind::OsPython
+                    } else {
+                        SandboxBackendKind::Monty
+                    };
+                }
+                "python_exe_path" => cfg.python_exe_path = v.to_string(),
+                "fallback_to_monty" => cfg.fallback_to_monty = v != "0",
+                "enable_rollout" => cfg.enable_rollout = v != "0",
+                "mcp_servers_json" if !v.is_empty() => {
+                    if let Ok(parsed) = serde_json::from_str::<Vec<McpServerConfig>>(v) {
+                        cfg.mcp_servers = parsed;
+                    }
+                }
                 _ => {}
             }
         }
@@ -307,8 +414,15 @@ impl AiConfig {
                 })
                 .collect::<String>()
         } else {
+            let mcp_json = if self.mcp_servers.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&self.mcp_servers)
+                    .map(|s| clean_line(&s))
+                    .unwrap_or_default()
+            };
             format!(
-                "provider_id={}\ndisplay_name={}\nbase_url={}\napi_key={}\nmodel={}\ntrusted_lan_endpoint={}\nconfirm_blank_writes={}\nexecution_mode={}\nnative_tools={}\nallow_unframed_text={}\n",
+                "provider_id={}\ndisplay_name={}\nbase_url={}\napi_key={}\nmodel={}\ntrusted_lan_endpoint={}\nconfirm_blank_writes={}\nexecution_mode={}\nnative_tools={}\nallow_unframed_text={}\nwire_api={}\ncode_backend={}\npython_exe_path={}\nfallback_to_monty={}\nenable_rollout={}\nmcp_servers_json={}\n",
                 clean_line(&self.provider_id),
                 clean_line(&self.display_name),
                 clean_line(&self.base_url),
@@ -319,6 +433,12 @@ impl AiConfig {
                 persisted_mode.persisted_mode().as_str(),
                 u8::from(self.native_tools),
                 u8::from(self.allow_unframed_text),
+                wire_api_as_str(self.wire_api),
+                code_backend_as_str(self.code_backend),
+                clean_line(&self.python_exe_path),
+                u8::from(self.fallback_to_monty),
+                u8::from(self.enable_rollout),
+                mcp_json,
             )
         };
         let file_name = path
